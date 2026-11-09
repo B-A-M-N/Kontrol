@@ -44,7 +44,6 @@ mcpSessions.set(sessionId, {
   authenticatedPrincipalId: "reviewer-token",
   listenerKind: "owner",
   authSource: "reviewer_token",
-  listenerKind: "owner",
   createdAt: Date.now(),
   lastTransportActivityAt: Date.now(),
   lastApplicationActivityAt: Date.now(),
@@ -154,7 +153,6 @@ mcpSessions.set(peerSessionId, {
   sessionId: peerSessionId,
   listenerKind: "peer",
   authenticatedPrincipalId: "peer-installation-9",
-  listenerKind: "peer",
 } as unknown as McpSessionState);
 operationDiagnostics.begin({
   operationId: "op-peer-1",
