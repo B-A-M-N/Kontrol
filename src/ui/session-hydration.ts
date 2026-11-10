@@ -7,7 +7,7 @@
  * host accessors so this module owns no hidden state beyond the
  * in-flight-hydration de-dup map it was given.
  */
-import { approvalCenterId, isApprovalCenterId } from "./approval-center.js";
+import { approvalCenterId, isApprovalCenterId, isSelectionValidForWorkspace } from "./approval-center.js";
 import {
   ensureWorkSessionView,
   mergePendingApproval,
@@ -214,9 +214,12 @@ export async function rehydrateActiveSessions(): Promise<void> {
     const newestRecent = [...(recentSurface?.sessions ?? [])]
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
     const recentSelection = host.getSelectedWorkSessionId();
-    if (newestRecent && (!recentSelection
-      || workSessionViews.get(recentSelection)?.workspaceSessionId !== workspaceId
-      || isApprovalCenterId(recentSelection))) {
+    // B.1/B.6: an explicitly or automatically selected approval center of
+    // THIS workspace is a live selection, not a stale bootstrap default.
+    // Only a missing or foreign selection falls back to the newest session;
+    // the validity rule itself lives in approval-center.ts so this site and
+    // the end-of-hydration fallback cannot drift apart.
+    if (newestRecent && !isSelectionValidForWorkspace(recentSelection, workspaceId)) {
       host.setSelectedWorkSessionId(newestRecent.sessionId);
     }
     host.scheduleRender();
@@ -320,13 +323,15 @@ export async function rehydrateActiveSessions(): Promise<void> {
     // If the previous selection disappeared, choose the newest remaining one.
     // P0.5: a selection belonging to another workspace (or another
     // workspace's approval center) is not a valid fallback either.
+    // B.1: THIS workspace's own approval center is always a valid selection —
+    // a reviewer standing on it (explicitly or via the attention auto-switch)
+    // must not be pulled off it by the end-of-hydration session fallback.
     const recoveredSessionIds = new Set(sessions.map((session) => session.sessionId));
     const currentSelection = host.getSelectedWorkSessionId();
     if (sessions.length
-      && (!currentSelection
-        || !recoveredSessionIds.has(currentSelection)
-        || workSessionViews.get(currentSelection)?.workspaceSessionId !== workspaceId
-        || isApprovalCenterId(currentSelection))) {
+      && (!isSelectionValidForWorkspace(currentSelection, workspaceId)
+        || (!isApprovalCenterId(currentSelection)
+          && (!currentSelection || !recoveredSessionIds.has(currentSelection))))) {
       host.setSelectedWorkSessionId(sessions[0].sessionId);
     }
 
@@ -338,7 +343,6 @@ export async function rehydrateActiveSessions(): Promise<void> {
     // committed, response lost, callServerToolChecked correctly refusing to
     // re-mutate) must remove the stale local card, not resurrect it.
     const approvalHydrationStartedAt = performance.now();
-    const directApprovals: PendingApprovalRecord[] = [];
     try {
       const approvalResult = await callServerToolChecked({
         name: "list_pending_approvals",
@@ -347,15 +351,7 @@ export async function rehydrateActiveSessions(): Promise<void> {
       if (!host.getApp() || host.getActiveWorkspaceId() !== workspaceId) return;
       host.setApprovalRecoveryState("healthy");
       const pending = getStructuredContent<{ approvals?: PendingApprovalRecord[] }>(approvalResult)?.approvals ?? [];
-      const serverApprovalIds = new Set(pending.map((approval) => approval.approvalId));
-      reconcileAuthoritativeApprovals(pending, serverApprovalIds, workspaceId);
-      for (const approval of pending) {
-        const target = approval.workSessionId
-          ? ensureWorkSessionView(approval.workSessionId, approval.workspaceSessionId ?? workspaceId, "")
-          : ensureWorkSessionView(approvalCenterId(workspaceId), workspaceId, "");
-        if (target) mergePendingApproval(target, approval, workspaceId);
-        else directApprovals.push(approval);
-      }
+      mergeAuthoritativeApprovals(pending, workspaceId);
     } catch (approvalError) {
       // Approval visibility must not prevent the rest of the workspace from
       // rehydrating. The live watcher remains the fallback for new requests,
@@ -369,10 +365,6 @@ export async function rehydrateActiveSessions(): Promise<void> {
           : "disconnected");
     }
     recordStartupDuration("approval_hydration_ms", approvalHydrationStartedAt);
-    if (directApprovals.length > 0) {
-      const target = ensureWorkSessionView(approvalCenterId(workspaceId), workspaceId, "");
-      for (const approval of directApprovals) mergePendingApproval(target, approval, workspaceId);
-    }
     // Workspace-scoped grants and grants from every work session in this
     // workspace are durable authority. Ask the server for that exact
     // projection: the initial session surface is intentionally paginated and
@@ -500,6 +492,61 @@ export function reconcileAuthoritativeApprovals(
     view.pendingApprovalCount = Math.max(view.pendingApprovalCount, pending.filter(
       (approval) => approval.workSessionId === view.workSessionId,
     ).length);
+  }
+}
+
+/**
+ * Merge one authoritative pending-approval listing into the workspace's
+ * views: drop rows the server no longer lists, then merge each row into its
+ * owning work-session view or the workspace approval center. Work-session
+ * rows keep their own correlation; direct MCP rows belong to the
+ * workspace-scoped center (P0.4). Shared by full workspace hydration and the
+ * prompt single-workspace rehydration so both apply identical rules.
+ */
+export function mergeAuthoritativeApprovals(
+  pending: PendingApprovalRecord[],
+  workspaceId: string,
+): void {
+  const serverApprovalIds = new Set(pending.map((approval) => approval.approvalId));
+  reconcileAuthoritativeApprovals(pending, serverApprovalIds, workspaceId);
+  for (const approval of pending) {
+    const target = approval.workSessionId
+      ? ensureWorkSessionView(approval.workSessionId, approval.workspaceSessionId ?? workspaceId, "")
+      : ensureWorkSessionView(approvalCenterId(workspaceId), workspaceId, "");
+    mergePendingApproval(target, approval, workspaceId);
+  }
+}
+
+/**
+ * C.3/C.4: promptly rehydrate the authoritative pending approvals for one
+ * workspace, independently of unrelated session-history hydration. A partial
+ * approval_required tool result never carries the server-created options
+ * (the durable row is authoritative for them), and a reviewer must not have
+ * to wait for — or depend on — a full session-surface hydration for the
+ * options to become actionable. Authorization and recovery failures are
+ * surfaced as control-plane state (C.7) instead of an empty selectable
+ * state: the approval center renders its recovery indicator.
+ */
+export async function rehydrateWorkspaceApprovals(workspaceId: string): Promise<void> {
+  if (!host.getApp() || host.getActiveWorkspaceId() !== workspaceId) return;
+  try {
+    const approvalResult = await callServerToolChecked({
+      name: "list_pending_approvals",
+      arguments: { workspaceId },
+    });
+    if (!host.getApp() || host.getActiveWorkspaceId() !== workspaceId) return;
+    const pending = getStructuredContent<{ approvals?: PendingApprovalRecord[] }>(approvalResult)?.approvals ?? [];
+    mergeAuthoritativeApprovals(pending, workspaceId);
+    host.setApprovalRecoveryState("healthy");
+    host.scheduleRender();
+  } catch (approvalError) {
+    const message = approvalError instanceof Error ? approvalError.message : String(approvalError);
+    host.setApprovalRecoveryState(/forbidden|reviewer authority|requires reviewer/i.test(message)
+      ? "forbidden"
+      : host.connected()
+        ? "degraded"
+        : "disconnected");
+    host.scheduleRender();
   }
 }
 

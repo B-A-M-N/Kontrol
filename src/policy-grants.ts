@@ -33,7 +33,7 @@ export function createSqliteGrantStore(
           where ws.id = g.scope_id and ws.workspace_session_id = ?
         ))
       )
-      and (? is null or g.principal_id = ? or (g.scope = 'work_session' and exists (
+      and (? is null or g.principal_id in (?, ?) or (g.scope = 'work_session' and exists (
         select 1 from work_sessions owner_ws
         where owner_ws.id = g.scope_id and owner_ws.workspace_session_id = ? and owner_ws.owner_context_id = ?
       )))
@@ -159,7 +159,7 @@ export function createSqliteGrantStore(
         .map(rowToGrant);
     },
 
-    listEffectiveForWorkspace(workspaceSessionId, afterId, limit, ownerContextId): EffectiveGrantPage {
+    listEffectiveForWorkspace(workspaceSessionId, afterId, limit, ownerContextId, ownerPrincipalId): EffectiveGrantPage {
       const now = new Date().toISOString();
       const boundedLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(200, limit)) : 100;
       const rows = listWorkspaceEffective.all(
@@ -169,6 +169,11 @@ export function createSqliteGrantStore(
         workspaceSessionId,
         ownerContextId ?? null,
         ownerContextId ?? null,
+        // A grant belongs to the principal it was granted to. The owner
+        // context string is `principal:<id>|conversation:<id>`; its principal
+        // component is the durable authority, so a reviewer sees the grants
+        // of their own principal instead of a permanently empty list.
+        ownerPrincipalId ?? ownerContextId ?? null,
         workspaceSessionId,
         ownerContextId ?? "",
         boundedLimit + 1,

@@ -69,6 +69,9 @@ setFeedbackHost({
   getSelectedWorkSessionId: () => null,
   setSelectedWorkSessionId: () => undefined,
   setLastToolCard: () => undefined,
+  replaceSurfaceChildren: () => undefined,
+  maybeAppendAgentBar: () => undefined,
+  rehydrateWorkspaceApprovals: () => undefined,
 });
 
 function pendingView(approvalId: string): WorkSessionViewState {

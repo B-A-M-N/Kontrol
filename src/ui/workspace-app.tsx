@@ -111,6 +111,7 @@ import {
   renderWorkspaceApprovalGate,
   setLifecycleHost,
 } from "./connection-lifecycle.js";
+import { renderApprovalNotification } from "./approval-notification.js";
 import {
   maybeAppendAgentBar,
   maybeRestoreAfterApprovalResolved,
@@ -129,6 +130,7 @@ import {
   queueSessionRehydration,
   reconcileAuthoritativeApprovals,
   rehydrateActiveSessions,
+  rehydrateWorkspaceApprovals,
   refreshMission,
   setHydrationHost,
   watchWorkspaceEvents,
@@ -512,6 +514,9 @@ setLifecycleHost({
     getSelectedWorkSessionId: () => selectedWorkSessionId,
     setSelectedWorkSessionId: (v) => { selectedWorkSessionId = v; },
     setLastToolCard: (v) => { lastToolCard = v; },
+    replaceSurfaceChildren: (...children) => { appRoot.replaceChildren(...children); },
+    maybeAppendAgentBar: () => maybeAppendAgentBar(),
+    rehydrateWorkspaceApprovals: (workspaceId) => { void rehydrateWorkspaceApprovals(workspaceId); },
   });
 
 if (!uiTestMode) void boot().catch(reportBootstrapFailure);
@@ -614,6 +619,11 @@ async function bootInternal(): Promise<void> {
           origin: "direct_mcp",
         }, resultWorkspaceId);
         surfaceNewDirectApproval(resultWorkspaceId, approvalId);
+        // C.3/C.4: the tool result is a PARTIAL record — the authoritative
+        // options, expiry, and lifecycle live in the durable row. Rehydrate
+        // them promptly for this workspace alone, without waiting for (or
+        // depending on) unrelated session-history hydration.
+        void rehydrateWorkspaceApprovals(resultWorkspaceId);
         scheduleRender();
       }
     }
@@ -792,7 +802,11 @@ function invalidateSelectionForWorkspaceTransition(): void {
 
 function reviewerInputHasFocus(): boolean {
   const active = document.activeElement;
-  return active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
+  if (!(active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)) return false;
+  // Focus outside the app root (a torn-down surface, another document) is not
+  // live reviewer input: it must not suppress the approval auto-switch and
+  // bury the pending approval behind a stale banner (B.5).
+  return appRoot.contains(active);
 }
 
 function applyHostContext(): void {
@@ -873,7 +887,7 @@ function renderNowInternal(): void {
   ensureSurface(`tool:${card.tool}`);
   if (card.tool === "list_peer_status") {
     const currentProjection = (card.summary ?? {}) as PeerStatusProjection;
-    appRoot.replaceChildren(renderPeerStatusPanel(currentProjection, {
+    const panel = renderPeerStatusPanel(currentProjection, {
       previousAvailable: peerStatusPageHistory.length > 1,
       loading: peerStatusLoading,
       reconcilingJobId: peerStatusReconcilingJobId,
@@ -965,11 +979,13 @@ function renderNowInternal(): void {
             render();
           });
       },
-    }));
+    });
+    appendApprovalNotification(panel);
+    appRoot.replaceChildren(panel);
     return;
   }
   if (card.tool === "ingress_management") {
-    appRoot.replaceChildren(renderIngressManagementPanel(card.summary ?? {}, {
+    const panel = renderIngressManagementPanel(card.summary ?? {}, {
       manage: async (action, profileId, preferredEndpointIds) => {
         try {
           const result = await callServerToolChecked({
@@ -990,7 +1006,9 @@ function renderNowInternal(): void {
         }
         render();
       },
-    }, errorMessage));
+    }, errorMessage);
+    appendApprovalNotification(panel);
+    appRoot.replaceChildren(panel);
     return;
   }
   const display = getToolDisplay(card);
@@ -1047,6 +1065,7 @@ function renderNowInternal(): void {
   }
 
   main.append(section);
+  appendApprovalNotification(main);
   appRoot.replaceChildren(main);
   maybeAppendAgentBar();
   renderPayloadIfNeeded();
@@ -1058,6 +1077,21 @@ function renderEmpty(message: string, tone: "muted" | "error" = "muted"): void {
   main.append(element("section", { className: `empty ${tone}`, text: message }));
   appRoot.replaceChildren(main);
   maybeAppendAgentBar();
+}
+
+/**
+ * B.2: the shared pending-approval notification belongs to the shell, so it
+ * renders on tool-card surfaces too — an approval that arrives while a
+ * generic tool card, panel, or empty surface is displayed must not be
+ * silently invisible (and must not steal reviewer input focus).
+ */
+function appendApprovalNotification(main: HTMLElement): void {
+  const notification = renderApprovalNotification({
+    activeWorkspaceId,
+    visibleApprovalCount: 0,
+    onOpen: (centerWorkSessionId) => selectWorkSession(centerWorkSessionId),
+  });
+  if (notification) main.append(notification);
 }
 
 function renderConnectionError(message: string): void {

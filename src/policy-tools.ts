@@ -59,6 +59,23 @@ function liveOwner(config: PolicyToolConfig): string | undefined {
   return mcpOwnerContextId(config.connectionContext ?? {}) ?? config.ownerContextId;
 }
 
+/**
+ * The durable principal inside an owner context string. Owner strings are
+ * `principal:<id>|conversation:<id>` (or bare `conversation:<id>`); the
+ * principal component is the stable authority a grant belongs to, while the
+ * conversation suffix is correlation only. Grants recorded by the approval
+ * flow carry the bare principal as their principalId, so ownership must be
+ * compared against this component — comparing the whole string made every
+ * durable workspace grant invisible to the conversation-scoped reviewer that
+ * created it (an empty "Current permissions" state hiding real authority).
+ */
+function ownerPrincipalId(config: PolicyToolConfig): string | undefined {
+  const owner = liveOwner(config);
+  if (!owner) return undefined;
+  const match = /^principal:([^|]+)\|/.exec(owner);
+  return match ? match[1] : undefined;
+}
+
 function missingOwnerResponse() {
   return { content: [{ type: "text" as const, text: "Forbidden: this reviewer connection has no live transport identity." }], isError: true as const };
 }
@@ -67,6 +84,11 @@ function grantOwnedBy(config: PolicyToolConfig, grant: { principalId: string; sc
   const owner = liveOwner(config);
   if (!owner) return true;
   if (grant.principalId === owner) return true;
+  // A grant belongs to the principal it was granted to: the owner string's
+  // principal component is the durable authority (conversation is
+  // correlation), so the creating reviewer's own grants are visible and
+  // revocable instead of disappearing behind an empty grants list.
+  if (grant.principalId === ownerPrincipalId(config)) return true;
   return grant.scope === "work_session"
     ? config.workSessions?.get(grant.scopeId)?.ownerContextId === owner
     : false;
@@ -293,6 +315,17 @@ export function registerPolicyTools(
       outputSchema: {
         approvals: z.array(approvalCardSchema),
         count: z.number(),
+        // Explicit workspace binding: the workspace this center is scoped to,
+        // or null when pending approvals span several workspaces (or none
+        // exist). Never inferred by the client.
+        workspaceId: z.string().nullable(),
+        // The global chooser projection: every workspace that currently has
+        // pending approvals, with its count. Lets a reviewer pick a workspace
+        // when approvals span more than one instead of silently binding one.
+        workspaces: z.array(z.object({
+          workspaceId: z.string(),
+          count: z.number(),
+        })),
       },
       _meta: approvalCenterMeta,
       annotations: { readOnlyHint: true, destructiveHint: false },
@@ -306,14 +339,26 @@ export function registerPolicyTools(
       }
       if (config.connectionContext && !config.connectionContext.mcpSessionId?.trim()) return missingOwnerResponse();
       const approvals = listAllApprovals(config, workspaceId);
+      const workspaceCounts = new Map<string, number>();
+      for (const approval of approvals) {
+        workspaceCounts.set(approval.workspaceId, (workspaceCounts.get(approval.workspaceId) ?? 0) + 1);
+      }
+      const workspaces = [...workspaceCounts.entries()]
+        .map(([id, count]) => ({ workspaceId: id, count }))
+        .sort((left, right) => left.workspaceId.localeCompare(right.workspaceId));
+      // An explicit filter binds that exact workspace; otherwise a single
+      // populated workspace binds itself and an ambiguous set stays null so
+      // the client offers the chooser instead of guessing.
+      const resolvedWorkspaceId = workspaceId ?? (workspaces.length === 1 ? workspaces[0].workspaceId : null);
+      const scopeSuffix = workspaces.length > 1 ? ` across ${workspaces.length} workspaces` : "";
       return {
-        content: [{ type: "text" as const, text: `${approvals.length} pending approval(s).` }],
-        structuredContent: { approvals, count: approvals.length },
+        content: [{ type: "text" as const, text: `${approvals.length} pending approval(s)${scopeSuffix}.` }],
+        structuredContent: { approvals, count: approvals.length, workspaceId: resolvedWorkspaceId, workspaces },
         _meta: {
           tool: "open_approval_center",
           card: {
             tool: "open_approval_center",
-            summary: { approvals, count: approvals.length, status: "pending" },
+            summary: { approvals, count: approvals.length, status: "pending", workspaceId: resolvedWorkspaceId, workspaces },
           },
         },
       };
@@ -544,6 +589,20 @@ export function registerPolicyTools(
           isError: true,
         };
       }
+      // Phase D: render/submit ONLY server-authorized decisions. The durable
+      // row carries the authoritative options the server created for this
+      // exact operation; a decision the server never offered (e.g. a
+      // workspace-wide grant for an operation authorized once) must be
+      // rejected here rather than broadening the grant through the client's
+      // chosen string. Rows created before options existed carry none and
+      // keep the structural checks above as their authority.
+      const authorizedOptions = match.options ?? [];
+      if (authorizedOptions.length > 0 && !authorizedOptions.some((option) => option.id === decision)) {
+        return {
+          content: [{ type: "text" as const, text: `Decision "${decision}" is not one of the server-authorized options for approval ${approvalId}.` }],
+          isError: true,
+        };
+      }
       if ((decision === "approve_session" || scope === "work_session") && !match.workSessionId) {
         return {
           content: [{ type: "text" as const, text: "This approval has no work session; approve once or choose a workspace grant explicitly." }],
@@ -555,11 +614,16 @@ export function registerPolicyTools(
       // here too, so a durable approval remains useful if the original live
       // waiter disappeared before the reviewer responded. The live enforcer
       // repeats this operation idempotently when it resumes.
-      const approvalScope: ApprovalScope = decision === "approve_session"
-        ? "work_session"
-        : decision === "approve_workspace"
-          ? "workspace"
-          : (scope ?? "once");
+      // Phase D: the granted breadth is the server-authorized option's own
+      // scope, never a client-supplied one — an option authorized once can
+      // never be widened into a workspace grant through the request.
+      const authorizedOption = authorizedOptions.find((option) => option.id === decision);
+      const approvalScope: ApprovalScope = authorizedOption?.scope
+        ?? (decision === "approve_session"
+          ? "work_session"
+          : decision === "approve_workspace"
+            ? "workspace"
+            : (scope ?? "once"));
       if (approvalScope === "workspace" && /^(?:transport|ephemeral-workspace):/.test(match.principalId)) {
         return {
           content: [{ type: "text" as const, text: "A durable workspace grant requires a stable authenticated principal. This request is transport-scoped; approve it once or authenticate with a stable principal." }],
@@ -627,7 +691,7 @@ export function registerPolicyTools(
         if (scope || scopeId) {
           return { content: [{ type: "text" as const, text: "Workspace-scoped grant listing cannot be combined with scope filters." }], isError: true };
         }
-        const page = config.policyEngine.listGrantsForWorkspace(workspaceId, afterId, limit, liveOwner(config));
+        const page = config.policyEngine.listGrantsForWorkspace(workspaceId, afterId, limit, liveOwner(config), ownerPrincipalId(config));
         const grants = page.grants.filter((grant) => grantOwnedBy(config, grant));
         return {
           content: [{ type: "text" as const, text: `${grants.length} effective policy grant(s) in this page.` }],

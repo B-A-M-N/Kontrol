@@ -42,6 +42,9 @@ export interface FeedbackHost {
   getSelectedWorkSessionId(): string | null;
   setSelectedWorkSessionId(v: string | null): void;
   setLastToolCard(v: ToolResultCard | null): void;
+  replaceSurfaceChildren(...children: HTMLElement[]): void;
+  maybeAppendAgentBar(): void;
+  rehydrateWorkspaceApprovals(workspaceId: string): void;
 }
 
 let host: FeedbackHost;
@@ -200,9 +203,48 @@ export function renderFeedbackSubmittedGlobal(): HTMLElement {
 }
 
 export function renderApprovalCenterCard(card: ToolResultCard): void {
-  const approvals = Array.isArray(card.summary?.approvals)
-    ? card.summary.approvals as Array<Record<string, unknown>>
+  const summary = (card.summary ?? {}) as Record<string, unknown>;
+  const approvals = Array.isArray(summary.approvals)
+    ? summary.approvals as Array<Record<string, unknown>>
     : [];
+  // C.1: the tool result declares its workspace context explicitly. A null
+  // binding with an explicit (possibly empty) chooser set is authoritative —
+  // never silent, never inferred.
+  const declaresWorkspaceContext = typeof summary.workspaceId === "string" || summary.workspaceId === null;
+  const declaredWorkspaceId = typeof summary.workspaceId === "string" && summary.workspaceId.length > 0
+    ? summary.workspaceId
+    : null;
+  const workspaces = Array.isArray(summary.workspaces)
+    ? (summary.workspaces as Array<unknown>).flatMap((entry): Array<{ workspaceId: string; count: number }> => {
+      if (!entry || typeof entry !== "object") return [];
+      const obj = entry as Record<string, unknown>;
+      return typeof obj.workspaceId === "string" && typeof obj.count === "number"
+        ? [{ workspaceId: obj.workspaceId, count: obj.count }]
+        : [];
+    })
+    : [];
+  if (declaredWorkspaceId) {
+    openApprovalCenterForWorkspace(declaredWorkspaceId, approvals);
+    return;
+  }
+  if (declaresWorkspaceContext) {
+    // C.2: approvals spanning multiple workspaces get a usable chooser
+    // instead of silently binding one workspace.
+    if (workspaces.length > 1) {
+      renderApprovalWorkspaceChooser(workspaces);
+      return;
+    }
+    if (workspaces.length === 1) {
+      openApprovalCenterForWorkspace(workspaces[0].workspaceId, approvals);
+      return;
+    }
+    // C.7: an explicitly empty center is an honest empty state, not an
+    // authorization or recovery failure and not a workspace-context error.
+    renderApprovalCenterEmpty();
+    return;
+  }
+  // Legacy cards (no declared context): bind the active workspace, else the
+  // first approval's own workspace, else fail closed with an explicit error.
   const inferredWorkspaceId = host.getActiveWorkspaceId()
     ?? (typeof approvals[0]?.workspaceId === "string" ? approvals[0].workspaceId : undefined)
     ?? (typeof approvals[0]?.workspaceSessionId === "string" ? approvals[0].workspaceSessionId : undefined);
@@ -210,14 +252,19 @@ export function renderApprovalCenterCard(card: ToolResultCard): void {
     host.renderEmpty("Approval center requires a workspace context.", "error");
     return;
   }
-  if (host.getActiveWorkspaceId() !== inferredWorkspaceId) host.activateWorkspace(inferredWorkspaceId);
-  const center = ensureWorkSessionView(approvalCenterId(inferredWorkspaceId), inferredWorkspaceId, "");
+  openApprovalCenterForWorkspace(inferredWorkspaceId, approvals);
+}
+
+/** Open one workspace's approval center from a card payload, then select it. */
+function openApprovalCenterForWorkspace(workspaceId: string, approvals: Array<Record<string, unknown>>): void {
+  if (host.getActiveWorkspaceId() !== workspaceId) host.activateWorkspace(workspaceId);
+  const center = ensureWorkSessionView(approvalCenterId(workspaceId), workspaceId, "");
   center.policyApprovals.clear();
   for (const approval of approvals) {
     mergePendingApproval(center, {
       approvalId: String(approval.id ?? approval.approvalId ?? ""),
-      workspaceId: typeof approval.workspaceId === "string" ? approval.workspaceId : inferredWorkspaceId,
-      workspaceSessionId: typeof approval.workspaceSessionId === "string" ? approval.workspaceSessionId : inferredWorkspaceId,
+      workspaceId: typeof approval.workspaceId === "string" ? approval.workspaceId : workspaceId,
+      workspaceSessionId: typeof approval.workspaceSessionId === "string" ? approval.workspaceSessionId : workspaceId,
       workSessionId: typeof approval.workSessionId === "string" ? approval.workSessionId : undefined,
       kind: typeof approval.kind === "string" ? approval.kind : undefined,
       title: typeof approval.title === "string" ? approval.title : undefined,
@@ -235,12 +282,64 @@ export function renderApprovalCenterCard(card: ToolResultCard): void {
       createdAt: typeof approval.createdAt === "string" ? approval.createdAt : undefined,
       expiresAt: typeof approval.expiresAt === "string" ? approval.expiresAt : undefined,
       options: parsePolicyApprovalOptions(approval.options),
-    }, inferredWorkspaceId);
+    }, workspaceId);
   }
   center.pendingApprovalCount = center.policyApprovals.size;
   host.setSelectedWorkSessionId(center.workSessionId);
   host.setLastToolCard(null);
   host.scheduleRender();
+}
+
+/**
+ * C.2: the global workspace chooser. When pending approvals span more than
+ * one workspace the reviewer picks which workspace's center to open instead
+ * of the client silently binding one.
+ */
+function renderApprovalWorkspaceChooser(workspaces: Array<{ workspaceId: string; count: number }>): void {
+  const main = element("main", { className: "shell" });
+  const section = element("section", { className: "tool-card agent" });
+  section.append(
+    element("div", { className: "tool-title", text: "Workspace approvals" }),
+    element("div", {
+      className: "tool-label",
+      text: "Pending approvals span multiple workspaces. Choose a workspace to review its approvals.",
+    }),
+  );
+  const list = element("div", { className: "approval-list" });
+  for (const entry of workspaces) {
+    const button = element("button", {
+      className: "session-switcher-item approval-workspace-choice",
+      type: "button",
+      text: `${entry.workspaceId} — ${entry.count} pending operation${entry.count === 1 ? "" : "s"}`,
+      ariaLabel: `Open approvals for workspace ${entry.workspaceId}`,
+    });
+    button.dataset.focusKey = `approval-workspace-choice:${entry.workspaceId}`;
+    button.addEventListener("click", () => {
+      host.setLastToolCard(null);
+      openApprovalCenterForWorkspace(entry.workspaceId, []);
+      // The card payload is global; the chosen workspace's own pending rows
+      // are re-read from the authoritative listing promptly (C.3).
+      host.rehydrateWorkspaceApprovals(entry.workspaceId);
+    });
+    list.append(button);
+  }
+  section.append(list);
+  main.append(section);
+  host.replaceSurfaceChildren(main);
+  host.maybeAppendAgentBar();
+}
+
+/** C.7: the honest, explicitly empty approval-center state. */
+function renderApprovalCenterEmpty(): void {
+  const main = element("main", { className: "shell" });
+  const section = element("section", { className: "tool-card agent" });
+  section.append(
+    element("div", { className: "tool-title", text: "Workspace approvals" }),
+    element("div", { className: "empty muted", text: "No pending approvals." }),
+  );
+  main.append(section);
+  host.replaceSurfaceChildren(main);
+  host.maybeAppendAgentBar();
 }
 
 // ── Work-session feedback form ────────────────────────

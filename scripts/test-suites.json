@@ -69,6 +69,17 @@
       "retryPolicy": "none"
     },
     {
+      "id": "policy-approval-e2e",
+      "suite": "integration",
+      "command": [
+        "tsx",
+        "src/policy-approval-e2e.test.ts"
+      ],
+      "timeoutMs": 300000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
       "id": "startup-recovery",
       "suite": "integration",
       "command": [
@@ -456,6 +467,18 @@
         "node",
         "node_modules/tsx/dist/cli.mjs",
         "src/ui/submit-approval-click.dom.test.ts"
+      ],
+      "timeoutMs": 300000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
+      "id": "workspace-approval-visibility.dom",
+      "suite": "ui",
+      "command": [
+        "node",
+        "node_modules/tsx/dist/cli.mjs",
+        "src/ui/workspace-approval-visibility.dom.test.tsx"
       ],
       "timeoutMs": 300000,
       "resourceProfile": "isolated-subprocess",

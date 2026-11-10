@@ -124,6 +124,9 @@ setFeedbackHost({
   getSelectedWorkSessionId: () => null,
   setSelectedWorkSessionId: () => undefined,
   setLastToolCard: () => undefined,
+  replaceSurfaceChildren: () => undefined,
+  maybeAppendAgentBar: () => undefined,
+  rehydrateWorkspaceApprovals: () => undefined,
 });
 
 const view = __workspaceAppTest.ensureWorkSessionView("__approval_center__:workspace-dom", "workspace-dom", "") as WorkSessionViewState;

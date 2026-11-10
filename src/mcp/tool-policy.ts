@@ -48,7 +48,7 @@ export function policyFailureResponse(
   structuredContent?: Record<string, unknown>;
 } {
   if (result.approvalRequired && result.approvalId) {
-    const message = `Approval required. Approve ${result.approvalId} in the Kontrol review UI, then retry this exact tool call with approvalResumeId set to ${result.approvalId}. The retry consumes the human decision without prompting again.`;
+    const message = `Approval required. Approve ${result.approvalId} in the Kontrol review UI — call the open_approval_center tool to render the workspace approval center if this card is not visible — then retry this exact tool call with approvalResumeId set to ${result.approvalId}. The retry consumes the human decision without prompting again.`;
     const card: Record<string, unknown> = {
       tool: context.tool,
       workspaceId: context.workspaceId,
@@ -56,9 +56,15 @@ export function policyFailureResponse(
       approvalId: result.approvalId,
       resumeArgument: "approvalResumeId",
       retryable: true,
+      // Phase E: the host is never assumed to mount this card's widget (MCP
+      // cannot force a native modal). Name the renderer entry point that
+      // always surfaces the approval so the model/host can drive the reviewer
+      // to the exact approval center instead of a dead end.
+      rendererAction: "open_approval_center",
       summary: {
         status: "approval_required",
         approvalId: result.approvalId,
+        rendererAction: "open_approval_center",
         command: context.command === undefined ? undefined : shellTelemetrySync(context.command).commandPreview,
       },
     };

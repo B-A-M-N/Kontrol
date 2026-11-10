@@ -160,7 +160,7 @@ export interface GrantStore {
   /** All currently-effective (non-revoked, non-expired) grants. */
   listEffective(): GrantRecord[];
   /** Keyset-paginated effective grants scoped to a workspace and its work sessions. */
-  listEffectiveForWorkspace(workspaceSessionId: string, afterId: string | undefined, limit: number, ownerContextId?: string): EffectiveGrantPage;
+  listEffectiveForWorkspace(workspaceSessionId: string, afterId: string | undefined, limit: number, ownerContextId?: string, ownerPrincipalId?: string): EffectiveGrantPage;
 }
 
 export interface PolicyEngine {
@@ -229,7 +229,7 @@ export interface PolicyEngine {
   /** List effective durable grants for reviewer diagnostics/tools. */
   listGrants(scope?: ApprovalScope, scopeId?: string): GrantRecord[];
   /** Page effective workspace grants plus grants for every work session in that workspace. */
-  listGrantsForWorkspace(workspaceSessionId: string, afterId?: string, limit?: number, ownerContextId?: string): EffectiveGrantPage;
+  listGrantsForWorkspace(workspaceSessionId: string, afterId?: string, limit?: number, ownerContextId?: string, ownerPrincipalId?: string): EffectiveGrantPage;
 }
 
 export interface PolicyConfig {
@@ -678,7 +678,13 @@ export function createPolicyEngine(
           expiresAt: request.expiresAt,
         }));
     }
-    const all = Array.from(pendingApprovals.values());
+    // C.6: a stale or expired approval is never actionable, on either store
+    // path. The durable manager enforces this in SQL; the in-memory path
+    // applies the same rule here so an elapsed row cannot be listed, reused,
+    // or decided.
+    const nowMs = Date.now();
+    const all = Array.from(pendingApprovals.values())
+      .filter((request) => !request.expiresAt || Date.parse(request.expiresAt) > nowMs);
     return workspaceId ? all.filter((r) => r.workspaceId === workspaceId) : all;
   }
 
@@ -854,10 +860,10 @@ export function createPolicyEngine(
     return grants.filter((grant) => (!scope || grant.scope === scope) && (!scopeId || grant.scopeId === scopeId));
   }
 
-  function listGrantsForWorkspace(workspaceSessionId: string, afterId?: string, limit = 100, ownerContextId?: string): EffectiveGrantPage {
+  function listGrantsForWorkspace(workspaceSessionId: string, afterId?: string, limit = 100, ownerContextId?: string, ownerPrincipalId?: string): EffectiveGrantPage {
     if (!grantStore) return { grants: [] };
     const boundedLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(200, limit)) : 100;
-    return grantStore.listEffectiveForWorkspace(workspaceSessionId, afterId, boundedLimit, ownerContextId);
+    return grantStore.listEffectiveForWorkspace(workspaceSessionId, afterId, boundedLimit, ownerContextId, ownerPrincipalId);
   }
 
   return {

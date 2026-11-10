@@ -5,8 +5,8 @@
  * (P1.4); app-level cells are reached through the shared host binding.
  */
 import { approvalCenterId } from "./approval-center.js";
+import { renderApprovalNotification } from "./approval-notification.js";
 import { element } from "./ui-dom.js";
-import { workSessionViews } from "./session-views.js";
 import { renderPolicyApproval, renderPolicyGrants } from "./review-feedback.js";
 import { queueSessionRehydration } from "./session-hydration.js";
 import { ensureSurface } from "./payload-mount.js";
@@ -240,11 +240,11 @@ export function renderApprovalCenterView(view: WorkSessionViewState): void {
     element("div", { className: "tool-title", text: "Workspace approvals" }),
     element("div", { className: "tool-label", text: `${view.policyApprovals.size} pending direct MCP operation(s)` }),
   );
-  if (view.policyApprovals.size === 0 && host.approvalRecoveryState() === "healthy") {
+  if (view.policyApprovals.size === 0) {
     section.append(element("div", { className: "empty muted", text: "No pending approvals." }));
-  } else if (view.policyApprovals.size === 0) {
-    section.append(element("div", { className: "empty muted", text: "No pending approvals." }));
-    section.append(renderApprovalRecoveryIndicator());
+    // C.7: an unhealthy recovery state means the empty state may be a failed
+    // authorization/recovery, not a quiet workspace — surface it explicitly.
+    if (host.approvalRecoveryState() !== "healthy") section.append(renderApprovalRecoveryIndicator());
   } else {
     const list = element("div", { className: "approval-list" });
     for (const approval of view.policyApprovals.values()) list.append(renderPolicyApproval(view, approval));
@@ -277,28 +277,20 @@ export function renderApprovalRecoveryIndicator(): HTMLElement {
 }
 
 /**
- * P0.3: prominent "Needs approval" banner shown in every current Kontrol
- * surface while a direct approval for the active workspace is pending but
- * not currently displayed. Returns true when the banner was rendered into a
- * standalone gated surface.
+ * P0.3: the shared shell-location "Needs approval" gate. It renders the
+ * single approval-notification control (approval-notification.ts) into a
+ * standalone gated surface and reports whether it did. Returns true when
+ * the banner was rendered into a standalone gated surface.
  */
 export function renderWorkspaceApprovalGate(): boolean {
-  const center = host.getActiveWorkspaceId() ? workSessionViews.get(approvalCenterId(host.getActiveWorkspaceId())) : undefined;
-  if (!host.getActiveWorkspaceId() || !center || center.policyApprovals.size === 0) return false;
-  const main = element("main", { className: "shell" });
-  const section = element("section", { className: "session-notice warning approval-gate", role: "alert" });
-  const review = element("button", {
-    className: "notice-action approval-gate-action",
-    type: "button",
-    text: `Needs approval — ${center.policyApprovals.size} pending operation${center.policyApprovals.size === 1 ? "" : "s"}`,
-    ariaLabel: "Open workspace approvals",
+  const gate = renderApprovalNotification({
+    activeWorkspaceId: host.getActiveWorkspaceId(),
+    visibleApprovalCount: 0,
+    onOpen: (centerWorkSessionId) => host.selectWorkSession(centerWorkSessionId),
   });
-  review.addEventListener("click", () => host.selectWorkSession(center.workSessionId));
-  section.append(
-    element("span", { className: "approval-gate-message", text: "A direct MCP operation is blocked and waiting for your decision." }),
-    review,
-  );
-  main.append(section);
+  if (!gate) return false;
+  const main = element("main", { className: "shell" });
+  main.append(gate);
   host.replaceSurfaceChildren(main);
   host.maybeAppendAgentBar();
   return true;

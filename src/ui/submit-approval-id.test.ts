@@ -64,6 +64,9 @@ setFeedbackHost({
   getSelectedWorkSessionId: () => null,
   setSelectedWorkSessionId: () => undefined,
   setLastToolCard: () => undefined,
+  replaceSurfaceChildren: () => undefined,
+  maybeAppendAgentBar: () => undefined,
+  rehydrateWorkspaceApprovals: () => undefined,
 });
 
 {

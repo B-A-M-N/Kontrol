@@ -19,6 +19,7 @@ import { humanizeStatus } from "./ui-format.js";
 import { isLiveAgentSession, relativeSessionAge } from "./session-view-helpers.js";
 import { sessionCategory } from "./session-view-helpers.js";
 import { approvalCenterId, isApprovalCenterId } from "./approval-center.js";
+import { renderApprovalNotification } from "./approval-notification.js";
 import { ensureWorkSessionView, workSessionViews } from "./session-views.js";
 import type {
   AgentActivityEvent,
@@ -432,35 +433,25 @@ export function renderSessionSwitcher(container: HTMLElement): void {
   }
 }
 
-/** P0.3: prominent in-surface "Needs approval" banner for direct approvals. */
+/** P0.3: prominent in-surface "Needs approval" banner for direct approvals.
+ * The visibility rule and the rendered control live in approval-notification.ts
+ * so every surface (session, tool card, empty state) advertises the same
+ * pending action with the same open-center behavior (B.2/B.4/B.6). */
 export function renderSessionApprovalGateBanner(dom: WorkSessionDom, view: WorkSessionViewState): void {
-  const center = host.getActiveWorkspaceId() ? workSessionViews.get(approvalCenterId(host.getActiveWorkspaceId())) : undefined;
   const banner = dom.section.querySelector<HTMLElement>(":scope > .approval-gate");
-  if (!center || center.policyApprovals.size === 0) {
-    banner?.remove();
-    return;
-  }
-  // The banner must not cover the selected work session's own approvals.
-  if (view.policyApprovals.size > 0) {
-    banner?.remove();
-    return;
-  }
-  if (banner && banner.dataset.approvalCount === String(center.policyApprovals.size)) return;
-  banner?.remove();
-  const gate = element("div", { className: "session-notice warning approval-gate", role: "alert" });
-  gate.dataset.approvalCount = String(center.policyApprovals.size);
-  const review = element("button", {
-    className: "notice-action approval-gate-action",
-    type: "button",
-    text: `Needs approval — ${center.policyApprovals.size} pending operation${center.policyApprovals.size === 1 ? "" : "s"}`,
-    ariaLabel: "Open workspace approvals",
+  const next = renderApprovalNotification({
+    activeWorkspaceId: host.getActiveWorkspaceId(),
+    // The banner must not cover the selected work session's own approvals.
+    visibleApprovalCount: view.policyApprovals.size,
+    onOpen: (centerWorkSessionId) => selectWorkSession(centerWorkSessionId),
   });
-  review.addEventListener("click", () => selectWorkSession(center.workSessionId));
-  gate.append(
-    element("span", { className: "approval-gate-message", text: "A direct MCP operation is blocked and waiting for your decision." }),
-    review,
-  );
-  dom.section.prepend(gate);
+  if (!next) {
+    banner?.remove();
+    return;
+  }
+  if (banner && banner.dataset.approvalCount === next.dataset.approvalCount) return;
+  banner?.remove();
+  dom.section.prepend(next);
 }
 
 export function selectWorkSession(workSessionId: string): void {
@@ -1043,6 +1034,14 @@ export function renderReviewCard(card: ToolResultCard, display: ToolDisplay): vo
 
   setPayloadContainer(dom.body);
   if (!dom.main.isConnected) host.replaceSurfaceChildren(dom.main);
+  // B.2: the shared notification renders on every tool surface, including
+  // legacy review cards, so a pending approval is never surface-invisible.
+  const notification = renderApprovalNotification({
+    activeWorkspaceId: host.getActiveWorkspaceId(),
+    visibleApprovalCount: 0,
+    onOpen: (centerWorkSessionId) => selectWorkSession(centerWorkSessionId),
+  });
+  if (notification) dom.main.append(notification);
   renderPayloadIfNeeded(card, visibleFiles.length);
   maybeAppendAgentBar();
 }

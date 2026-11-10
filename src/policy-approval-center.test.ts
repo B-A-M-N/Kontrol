@@ -1,0 +1,287 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "./db/client.js";
+import { createEventStore } from "./event-log.js";
+import { createApprovalRequestManager } from "./approval-requests.js";
+import { createPolicyEngine, type ToolApprovalRequest } from "./policy.js";
+import { createSqliteGrantStore } from "./policy-grants.js";
+import { SqliteWorkspaceStore } from "./workspace-store.js";
+import { registerPolicyTools } from "./policy-tools.js";
+import { brandWorkspaceId } from "./branded.js";
+
+// Phase A/B/C failing-first coverage for the workspace approval center data
+// contracts: explicit workspace context from open_approval_center, a usable
+// multi-workspace chooser projection, stale/expired approvals never being
+// actionable, and server-authorized decisions only.
+function fakeServer(): {
+  registerTool: (n: string, c: unknown, h: (a: any) => any) => undefined;
+  handlers: Map<string, (a: any) => any>;
+} {
+  const handlers = new Map<string, (a: any) => any>();
+  return {
+    registerTool: (name, _cfg, handler) => {
+      handlers.set(name, handler);
+      return undefined;
+    },
+    handlers,
+  };
+}
+
+const root = mkdtempSync(join(tmpdir(), "kontrol-approval-center-"));
+const database = openDatabase(root);
+const workspaceStore = new SqliteWorkspaceStore(database);
+const workspaceOne = workspaceStore.createSession({ id: "ws-center-one", root: "/tmp/approval-center-one" });
+const workspaceTwo = workspaceStore.createSession({ id: "ws-center-two", root: "/tmp/approval-center-two" });
+const eventStore = createEventStore(database);
+const policyEngine = createPolicyEngine({ defaultMode: "ask", toolRules: { bash: "ask" }, pathRules: [] });
+const approvalRequests = createApprovalRequestManager(database);
+
+const OWNER = "conversation:conv-a";
+const PRINCIPAL = "principal-a";
+
+function reviewerServer() {
+  const server = fakeServer();
+  registerPolicyTools(server as any, {
+    eventStore,
+    policyEngine,
+    approvalRequests,
+    principalRole: "reviewer",
+    principalId: "test-reviewer",
+    connectionContext: { conversationId: "conv-a", mcpSessionId: "sess-center" } as any,
+  });
+  return server;
+}
+
+const server = reviewerServer();
+const openCenter = (args: Record<string, unknown> = {}) =>
+  server.handlers.get("open_approval_center")!(args) as Promise<{
+    isError?: boolean;
+    structuredContent: Record<string, any>;
+  }>;
+const provide = (args: Record<string, unknown>) =>
+  server.handlers.get("provide_policy_approval")!(args) as Promise<{
+    isError?: boolean;
+    content?: Array<{ type: string; text: string }>;
+    structuredContent?: Record<string, unknown>;
+  }>;
+const statusOf = (approvalId: string) =>
+  server.handlers.get("get_approval_status")!({ approvalId }).then((r: any) => r.structuredContent.approval);
+
+const SERVER_OPTIONS = [
+  { id: "approve", label: "Approve Once", effect: "approve" as const, scope: "once" as const },
+  { id: "approve_workspace", label: "Approve Workspace", effect: "approve" as const, scope: "workspace" as const },
+  { id: "deny", label: "Deny", effect: "deny" as const },
+];
+
+function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER_OPTIONS, ownerContextId = OWNER): ToolApprovalRequest {
+  return {
+    id,
+    principalId: PRINCIPAL,
+    workspaceId: brandWorkspaceId(workspaceId),
+    approvalKey: "bash",
+    waiterKey: `operation:${id}`,
+    origin: "direct_mcp",
+    tool: "bash",
+    ownerContextId,
+    requestedAt: new Date().toISOString(),
+    options,
+  };
+}
+
+// ── open_approval_center with no pending approvals and no workspace filter ──
+// must return explicit workspace context (a null binding plus an explicit
+// chooser set) instead of a contextless payload the client has to guess at.
+{
+  const result = await openCenter({});
+  assert.notEqual(result.isError, true, "an empty approval center is not an error");
+  assert.equal(result.structuredContent.count, 0);
+  assert.deepEqual(result.structuredContent.approvals, []);
+  assert.equal(
+    result.structuredContent.workspaceId,
+    null,
+    "open_approval_center must return explicit (null) workspace context when no workspace is bound",
+  );
+  assert.deepEqual(
+    result.structuredContent.workspaces,
+    [],
+    "open_approval_center must return an explicit workspace chooser set even when empty",
+  );
+}
+
+// ── Pending approvals spanning two workspaces ── must produce a usable
+// global chooser projection and refuse to silently bind one workspace.
+{
+  policyEngine.addPending(pendingPolicyApproval("approval-center-one", workspaceOne.id));
+  policyEngine.addPending(pendingPolicyApproval("approval-center-two", workspaceTwo.id));
+  const all = await openCenter({});
+  assert.equal(all.structuredContent.count, 2, "both workspaces' approvals are listed");
+  assert.equal(
+    all.structuredContent.workspaceId,
+    null,
+    "ambiguous multi-workspace context must not silently bind one workspace",
+  );
+  assert.deepEqual(
+    all.structuredContent.workspaces,
+    [
+      { workspaceId: workspaceOne.id, count: 1 },
+      { workspaceId: workspaceTwo.id, count: 1 },
+    ],
+    "the chooser set names every workspace with pending approvals and its count",
+  );
+
+  // Single workspace: explicit binding, no ambiguity.
+  const scoped = await openCenter({ workspaceId: workspaceOne.id });
+  assert.equal(scoped.structuredContent.workspaceId, workspaceOne.id, "a filtered center binds that workspace");
+  assert.deepEqual(
+    scoped.structuredContent.approvals.map((a: any) => a.approvalId),
+    ["approval-center-one"],
+    "a filtered center lists only that workspace's approvals",
+  );
+  assert.deepEqual(
+    scoped.structuredContent.workspaces,
+    [{ workspaceId: workspaceOne.id, count: 1 }],
+    "the chooser set matches the filter",
+  );
+}
+
+// ── Stale/expired approvals are never actionable ──
+{
+  const expired = approvalRequests.create({
+    kind: "tool",
+    workspaceSessionId: workspaceOne.id,
+    ownerContextId: OWNER,
+    principalId: PRINCIPAL,
+    title: "expired tool operation",
+    waiterKey: "waiter-expired-tool",
+    tool: "bash",
+    approvalKey: "bash",
+    options: SERVER_OPTIONS,
+    expiresAt: new Date(Date.now() - 60_000).toISOString(),
+  });
+  const listed = await openCenter({ workspaceId: workspaceOne.id });
+  assert.ok(
+    !listed.structuredContent.approvals.some((a: any) => a.approvalId === expired.approvalId),
+    "an elapsed approval is not listed as pending",
+  );
+  const decideExpired = await provide({ approvalId: expired.approvalId, decision: "approve" });
+  assert.equal(decideExpired.isError, true, "an elapsed approval cannot be decided");
+  const expiredStatus = await statusOf(expired.approvalId);
+  assert.equal(expiredStatus.status, "expired", "the authoritative status of an elapsed approval is expired");
+  assert.equal(expiredStatus.consumed, false, "an elapsed approval never authorizes anything");
+}
+
+// ── Server-authorized decisions only ── a decision the authoritative options
+// do not carry must be rejected instead of broadening the grant server-side.
+{
+  const narrow = pendingPolicyApproval("approval-center-narrow", workspaceOne.id, [
+    { id: "approve", label: "Approve Once", effect: "approve" as const, scope: "once" as const },
+    { id: "deny", label: "Deny", effect: "deny" as const },
+  ]);
+  policyEngine.addPending(narrow);
+  const broad = await provide({ approvalId: narrow.id, decision: "approve_workspace" });
+  assert.equal(broad.isError, true, "a workspace-wide decision the server did not authorize must be rejected");
+  assert.match(
+    JSON.stringify(broad.content ?? ""),
+    /option|authoriz|not valid/i,
+    "the rejection explains the decision is not server-authorized",
+  );
+  assert.ok(
+    policyEngine.getPendingApprovals().some((row) => row.id === narrow.id),
+    "a rejected decision leaves the approval pending and unconsumed",
+  );
+  assert.equal(narrow.options?.some((option) => option.id === "approve_workspace"), false,
+    "the server never fabricated the option");
+}
+
+// ── Authorization failures are explicit at the tool boundary ──
+{
+  const workerServer = fakeServer();
+  registerPolicyTools(workerServer as any, {
+    eventStore,
+    policyEngine,
+    approvalRequests,
+    principalRole: "worker",
+    principalId: "test-worker",
+    connectionContext: { conversationId: "conv-a", mcpSessionId: "sess-center" } as any,
+  });
+  const denied = await workerServer.handlers.get("open_approval_center")!({});
+  assert.equal(denied.isError, true, "a non-reviewer cannot open the approval center");
+  assert.match(JSON.stringify(denied.content ?? ""), /reviewer authority/);
+}
+
+// ── Durable workspace grants are visible to their own principal ──
+// The approval center's "Current permissions" surface reads this listing. A
+// grant belongs to the principal it was granted to; the owner context
+// string's principal component must match the grant's principalId or the
+// creating reviewer sees an empty list while durable authority exists.
+{
+  const grantStore = createSqliteGrantStore(database);
+  const grantedEngine = createPolicyEngine(
+    { defaultMode: "ask", toolRules: { bash: "ask" }, pathRules: [] },
+    grantStore,
+    approvalRequests,
+  );
+  const ownerServer = fakeServer();
+  registerPolicyTools(ownerServer as any, {
+    eventStore,
+    policyEngine: grantedEngine,
+    approvalRequests,
+    principalRole: "reviewer",
+    principalId: "principal-a",
+    connectionContext: {
+      conversationId: "conv-a",
+      mcpSessionId: "sess-grant-owner",
+      authenticatedPrincipalId: "principal-a",
+    } as any,
+  });
+  // Production shape: the creating session's own owner context string
+  // (`principal:<id>|conversation:<id>`) is what the durable row carries.
+  const ownerContext = "principal:principal-a|conversation:conv-a";
+  grantedEngine.addPending(pendingPolicyApproval("approval-center-grant", workspaceOne.id, SERVER_OPTIONS, ownerContext));
+  const decidedGrant = await ownerServer.handlers.get("provide_policy_approval")!({
+    approvalId: "approval-center-grant", decision: "approve_workspace",
+  });
+  assert.notEqual(decidedGrant?.isError, true, JSON.stringify(decidedGrant));
+
+  const grants = await ownerServer.handlers.get("list_policy_grants")!({ workspaceId: workspaceOne.id });
+  const workspaceGrants = (grants.structuredContent?.grants ?? []).filter((grant: any) => grant.scope === "workspace");
+  assert.equal(workspaceGrants.length, 1,
+    `the durable workspace grant is visible to the principal it was granted to: ${JSON.stringify(grants.structuredContent)}`);
+  assert.equal(workspaceGrants[0].principalId, "principal-a", "the grant records its granting principal");
+
+  const grantId = workspaceGrants[0].id;
+  const revoked = await ownerServer.handlers.get("revoke_policy_grant")!({ grantId });
+  assert.notEqual(revoked?.isError, true, JSON.stringify(revoked));
+  const afterRevoke = await ownerServer.handlers.get("list_policy_grants")!({ workspaceId: workspaceOne.id });
+  assert.equal((afterRevoke.structuredContent?.grants ?? []).length, 0, "revocation removes exactly that grant");
+
+  // A different authenticated principal must not see the principal's grants.
+  grantedEngine.addPending(pendingPolicyApproval("approval-center-grant-other", workspaceOne.id, SERVER_OPTIONS, ownerContext));
+  await ownerServer.handlers.get("provide_policy_approval")!({
+    approvalId: "approval-center-grant-other", decision: "approve_workspace",
+  });
+  const otherPrincipalServer = fakeServer();
+  registerPolicyTools(otherPrincipalServer as any, {
+    eventStore,
+    policyEngine: grantedEngine,
+    approvalRequests,
+    principalRole: "reviewer",
+    principalId: "principal-b",
+    connectionContext: {
+      conversationId: "conv-b",
+      mcpSessionId: "sess-grant-other",
+      authenticatedPrincipalId: "principal-b",
+    } as any,
+  });
+  const otherGrants = await otherPrincipalServer.handlers.get("list_policy_grants")!({ workspaceId: workspaceOne.id });
+  assert.equal((otherGrants.structuredContent?.grants ?? []).length, 0,
+    "another principal's durable grants stay invisible");
+}
+
+approvalRequests.close();
+workspaceStore.close();
+database.close();
+rmSync(root, { recursive: true, force: true });
+console.log("policy-approval-center.test.ts: all assertions passed");
