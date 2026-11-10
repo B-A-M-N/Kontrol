@@ -580,6 +580,17 @@
       "retryPolicy": "none"
     },
     {
+      "id": "approval-visibility.browser",
+      "suite": "ui",
+      "command": [
+        "node",
+        "scripts/approval-visibility-browser.test.mjs"
+      ],
+      "timeoutMs": 300000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
       "id": "workspace-app-browser",
       "suite": "ui",
       "command": [

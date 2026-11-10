@@ -478,6 +478,86 @@ try {
       "tampered resume content must re-prompt");
     assert.notEqual(resumeTamper.payload?.result?.structuredContent?.approvalId, resumeApprovalId,
       "tampered resume must create its own durable row");
+
+    // ── Phase C.1 / C.2 / C.7 / Phase E: explicit workspace context and the
+    // renderer action. A pending approval in the primary workspace gives the
+    // unfiltered listing two workspaces to report.
+    const contextBash = await rpc("tools/call", {
+      name: "bash",
+      arguments: { workspaceId, command: "printf context-run" },
+    }, { sessionId });
+    assert.equal(contextBash.payload?.result?.structuredContent?.status, "approval_required");
+    const contextApprovalId = await waitForMatchingApproval(reviewerSessionId, workspaceId);
+
+    // Phase E: the blocked result names the renderer action that makes the
+    // approval decidable (MCP cannot force a native modal), on the card the
+    // host renders and on the card's summary the model reads.
+    const approvalText = (contextBash.payload?.result?.content ?? [])
+      .map((chunk: any) => chunk.text ?? "")
+      .join("\n");
+    assert.match(approvalText, /open_approval_center/,
+      "the approval_required result explains the open_approval_center renderer action");
+    const approvalCard = contextBash.payload?.result?._meta?.card ?? {};
+    assert.equal(approvalCard.rendererAction, "open_approval_center",
+      "the approval_required card carries the renderer action");
+    assert.equal(approvalCard.summary?.rendererAction, "open_approval_center",
+      "the approval_required card summary carries the renderer action");
+
+    // Phase C.1: the approval center returns explicit workspace context — the
+    // requested workspace, the per-workspace chooser projection with counts,
+    // and the same context on the render card the Workspace App consumes.
+    const centerFiltered = await rpc("tools/call", {
+      name: "open_approval_center",
+      arguments: { workspaceId },
+    }, { sessionId: reviewerSessionId, reviewer: true });
+    assert.notEqual(centerFiltered.payload?.result?.isError, true, JSON.stringify(centerFiltered.payload));
+    const filteredCards = centerFiltered.payload?.result?.structuredContent?.approvals ?? [];
+    assert.ok(filteredCards.some((card: any) => card.approvalId === contextApprovalId),
+      "the filtered approval center returns the workspace's pending approvals");
+    assert.equal(centerFiltered.payload?.result?.structuredContent?.workspaceId, workspaceId,
+      "open_approval_center returns the explicit requested workspace context");
+    assert.ok((centerFiltered.payload?.result?.structuredContent?.workspaces ?? [])
+      .some((entry: any) => entry.workspaceId === workspaceId && entry.count >= 1),
+      "open_approval_center enumerates the represented workspaces with their pending counts");
+    const filteredCardMeta = centerFiltered.payload?.result?._meta?.card?.summary ?? {};
+    assert.equal(filteredCardMeta.workspaceId, workspaceId,
+      "the render card carries the explicit workspace context for the UI");
+    assert.ok((filteredCardMeta.workspaces ?? [])
+      .some((entry: any) => entry.workspaceId === workspaceId),
+      "the render card carries every represented workspace for the UI chooser");
+
+    // Phase C.1/C.2: an unfiltered listing across two workspaces reports
+    // BOTH, and asserts no single workspace as the context (an explicit null,
+    // never an inferred binding), so the reviewer can choose.
+    const centerAll = await rpc("tools/call", {
+      name: "open_approval_center",
+      arguments: {},
+    }, { sessionId: reviewerSessionId, reviewer: true });
+    assert.notEqual(centerAll.payload?.result?.isError, true, JSON.stringify(centerAll.payload));
+    const allWorkspaces = centerAll.payload?.result?.structuredContent?.workspaces ?? [];
+    assert.ok(allWorkspaces.some((entry: any) => entry.workspaceId === workspaceId)
+      && allWorkspaces.some((entry: any) => entry.workspaceId === resumeWorkspaceId),
+      `an unfiltered approval center reports every workspace with pending approvals: ${JSON.stringify(allWorkspaces)}`);
+    assert.equal(centerAll.payload?.result?.structuredContent?.workspaceId, null,
+      "with approvals spanning workspaces no single workspace is asserted as the context");
+
+    // Phase C.7: with nothing pending the listing is an honest empty state.
+    const approveContext = await rpc("tools/call", {
+      name: "provide_policy_approval",
+      arguments: { approvalId: contextApprovalId, decision: "approve", reason: "close out the context probe" },
+    }, { sessionId: reviewerSessionId, reviewer: true });
+    assert.notEqual(approveContext.payload?.result?.isError, true);
+    const centerEmpty = await rpc("tools/call", {
+      name: "open_approval_center",
+      arguments: { workspaceId },
+    }, { sessionId: reviewerSessionId, reviewer: true });
+    assert.notEqual(centerEmpty.payload?.result?.isError, true, JSON.stringify(centerEmpty.payload));
+    assert.equal(centerEmpty.payload?.result?.structuredContent?.count, 0,
+      "an approval center with nothing pending reports an empty set");
+    assert.deepEqual(centerEmpty.payload?.result?.structuredContent?.workspaces, [],
+      "an empty approval center reports no represented workspace");
+    assert.equal(centerEmpty.payload?.result?.structuredContent?.workspaceId, workspaceId,
+      "an explicitly filtered empty center still names its requested workspace");
   }
 
   console.log("policy-ask-lifecycle.test.ts: all assertions passed");

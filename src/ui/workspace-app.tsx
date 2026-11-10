@@ -111,7 +111,7 @@ import {
   renderWorkspaceApprovalGate,
   setLifecycleHost,
 } from "./connection-lifecycle.js";
-import { renderApprovalNotification } from "./approval-notification.js";
+import { renderApprovalNotificationInto } from "./approval-notification.js";
 import {
   maybeAppendAgentBar,
   maybeRestoreAfterApprovalResolved,
@@ -984,8 +984,8 @@ function renderNowInternal(): void {
           });
       },
     });
-    appendApprovalNotification(panel);
     appRoot.replaceChildren(panel);
+    mountApprovalNotificationToShell();
     return;
   }
   if (card.tool === "ingress_management") {
@@ -1011,8 +1011,8 @@ function renderNowInternal(): void {
         render();
       },
     }, errorMessage);
-    appendApprovalNotification(panel);
     appRoot.replaceChildren(panel);
+    mountApprovalNotificationToShell();
     return;
   }
   const display = getToolDisplay(card);
@@ -1069,8 +1069,8 @@ function renderNowInternal(): void {
   }
 
   main.append(section);
-  appendApprovalNotification(main);
   appRoot.replaceChildren(main);
+  mountApprovalNotificationToShell();
   maybeAppendAgentBar();
   renderPayloadIfNeeded();
 }
@@ -1080,22 +1080,23 @@ function renderEmpty(message: string, tone: "muted" | "error" = "muted"): void {
   const main = element("main", { className: "shell" });
   main.append(element("section", { className: `empty ${tone}`, text: message }));
   appRoot.replaceChildren(main);
+  mountApprovalNotificationToShell();
   maybeAppendAgentBar();
 }
 
 /**
- * B.2: the shared pending-approval notification belongs to the shell, so it
- * renders on tool-card surfaces too — an approval that arrives while a
- * generic tool card, panel, or empty surface is displayed must not be
- * silently invisible (and must not steal reviewer input focus).
+ * B.2: the shared pending-approval notification belongs to the shell root
+ * (which survives re-renders), so it renders on tool-card surfaces too — an
+ * approval that arrives while a generic tool card, panel, or empty surface is
+ * displayed must not be silently invisible, must not steal reviewer input
+ * focus, and must not be rebuilt out from under a focused notice button.
  */
-function appendApprovalNotification(main: HTMLElement): void {
-  const notification = renderApprovalNotification({
+function mountApprovalNotificationToShell(): void {
+  renderApprovalNotificationInto(appRoot, {
     activeWorkspaceId,
     visibleApprovalCount: 0,
     onOpen: (centerWorkSessionId) => selectWorkSession(centerWorkSessionId),
   });
-  if (notification) main.append(notification);
 }
 
 function renderConnectionError(message: string): void {
@@ -1115,6 +1116,7 @@ function renderConnectionError(message: string): void {
   section.append(retry);
   main.append(section);
   appRoot.replaceChildren(main);
+  mountApprovalNotificationToShell();
   maybeAppendAgentBar();
 }
 

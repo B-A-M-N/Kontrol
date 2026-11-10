@@ -347,6 +347,12 @@ function approvalEvent(seq: number, approvalId: string, workspaceId: string) {
   assert.ok(banner, "the pending-approval notification is visible on the tool-card surface");
   assert.match(banner.textContent ?? "", /Needs approval/, "the notification names the pending action");
   assert.match(banner.textContent ?? "", /1 pending operation/, "the notification carries the pending count");
+  assert.match(banner.textContent ?? "", /bash/, "the notification identifies the waiting operation");
+  assert.match(
+    banner.dataset.approvalOperations ?? "",
+    /bash/,
+    "the notice carries the operation fingerprint renderers reuse",
+  );
   const bannerButton = banner.querySelector<HTMLButtonElement>("button");
   assert.ok(bannerButton instanceof dom.window.HTMLButtonElement, "the notification is a keyboard-accessible button");
   assert.equal(banner.getAttribute("role"), "alert", "the notification is asserted as an alert");

@@ -46,6 +46,7 @@ function loadUiEntries() {
   const PREREQUISITES = {
     "workspace-app-contract": ["workspace-app-size"],
     "workspace-app-browser": ["workspace-app-size"],
+    "approval-visibility.browser": ["workspace-app-size"],
   };
   const wanted = !onlyId ? null : new Set([onlyId, ...(PREREQUISITES[onlyId] ?? [])]);
   const entries = !wanted ? allEntries : allEntries.filter((entry) => wanted.has(entry.id));

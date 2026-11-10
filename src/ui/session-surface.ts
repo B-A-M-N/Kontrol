@@ -19,7 +19,7 @@ import { humanizeStatus } from "./ui-format.js";
 import { isLiveAgentSession, relativeSessionAge } from "./session-view-helpers.js";
 import { sessionCategory } from "./session-view-helpers.js";
 import { approvalCenterId, isApprovalCenterId } from "./approval-center.js";
-import { renderApprovalNotification } from "./approval-notification.js";
+import { renderApprovalNotificationInto } from "./approval-notification.js";
 import { ensureWorkSessionView, workSessionViews } from "./session-views.js";
 import type {
   AgentActivityEvent,
@@ -438,20 +438,12 @@ export function renderSessionSwitcher(container: HTMLElement): void {
  * so every surface (session, tool card, empty state) advertises the same
  * pending action with the same open-center behavior (B.2/B.4/B.6). */
 export function renderSessionApprovalGateBanner(dom: WorkSessionDom, view: WorkSessionViewState): void {
-  const banner = dom.section.querySelector<HTMLElement>(":scope > .approval-gate");
-  const next = renderApprovalNotification({
+  renderApprovalNotificationInto(dom.section, {
     activeWorkspaceId: host.getActiveWorkspaceId(),
     // The banner must not cover the selected work session's own approvals.
     visibleApprovalCount: view.policyApprovals.size,
     onOpen: (centerWorkSessionId) => selectWorkSession(centerWorkSessionId),
-  });
-  if (!next) {
-    banner?.remove();
-    return;
-  }
-  if (banner && banner.dataset.approvalCount === next.dataset.approvalCount) return;
-  banner?.remove();
-  dom.section.prepend(next);
+  }, "prepend");
 }
 
 export function selectWorkSession(workSessionId: string): void {
@@ -1036,12 +1028,11 @@ export function renderReviewCard(card: ToolResultCard, display: ToolDisplay): vo
   if (!dom.main.isConnected) host.replaceSurfaceChildren(dom.main);
   // B.2: the shared notification renders on every tool surface, including
   // legacy review cards, so a pending approval is never surface-invisible.
-  const notification = renderApprovalNotification({
+  renderApprovalNotificationInto(dom.main, {
     activeWorkspaceId: host.getActiveWorkspaceId(),
     visibleApprovalCount: 0,
     onOpen: (centerWorkSessionId) => selectWorkSession(centerWorkSessionId),
   });
-  if (notification) dom.main.append(notification);
   renderPayloadIfNeeded(card, visibleFiles.length);
   maybeAppendAgentBar();
 }

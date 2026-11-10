@@ -538,7 +538,7 @@ export function renderPolicyApproval(view: WorkSessionViewState, approval: Polic
     : "";
   const metadata = element("div", {
     className: "approval-meta",
-    text: `${source} · workspace ${workspace ?? "unknown"} · ${approval.tool}${approval.risk ? ` · risk ${approval.risk}` : ""}${age}${expiry}${lifecycle}`,
+    text: `${source} · workspace ${workspace ?? "unknown"} · ${approval.tool}${approval.risk ? ` · risk ${approval.risk}` : ""}${age}${expiry}${lifecycle} · approval ${approval.approvalId}`,
   });
   const detail = element("div", {
     className: "approval-detail",
