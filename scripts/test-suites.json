@@ -485,6 +485,18 @@
       "retryPolicy": "none"
     },
     {
+      "id": "workspace-approval-acceptance.dom",
+      "suite": "ui",
+      "command": [
+        "node",
+        "node_modules/tsx/dist/cli.mjs",
+        "src/ui/workspace-approval-acceptance.dom.test.tsx"
+      ],
+      "timeoutMs": 300000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
       "id": "agent-terminal-panel.dom",
       "suite": "ui",
       "command": [

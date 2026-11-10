@@ -16,7 +16,7 @@ import {
   getStructuredContent,
 } from "./server-tool-call.js";
 import { approvalCenterId } from "./approval-center.js";
-import { ensureWorkSessionView, mergePendingApproval, recordApprovalOutcome, workSessionViews } from "./session-views.js";
+import { bumpApprovalGeneration, ensureWorkSessionView, mergePendingApproval, recordApprovalOutcome, workSessionViews } from "./session-views.js";
 import type {
   ApprovalOutcome,
   MissionPacketView,
@@ -790,6 +790,9 @@ export async function submitPolicyApproval(
       recordApprovalOutcome(view, describeDecisionOutcome(decided, decision));
     }
     view.policyApprovals.delete(approvalId);
+    // The reviewer's committed decision is a local change: an authoritative
+    // listing already in flight must not resurrect it (spec item 2).
+    bumpApprovalGeneration(view.workspaceSessionId);
   } catch (err) {
     const latest = view.policyApprovals.get(approvalId);
     if (latest) {

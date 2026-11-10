@@ -9,6 +9,7 @@
  */
 import { approvalCenterId, isApprovalCenterId, isSelectionValidForWorkspace } from "./approval-center.js";
 import {
+  approvalGenerationOf,
   ensureWorkSessionView,
   mergePendingApproval,
   noteSubmission,
@@ -343,6 +344,7 @@ export async function rehydrateActiveSessions(): Promise<void> {
     // committed, response lost, callServerToolChecked correctly refusing to
     // re-mutate) must remove the stale local card, not resurrect it.
     const approvalHydrationStartedAt = performance.now();
+    const approvalGenerationAtRequest = approvalGenerationOf(workspaceId);
     try {
       const approvalResult = await callServerToolChecked({
         name: "list_pending_approvals",
@@ -351,7 +353,11 @@ export async function rehydrateActiveSessions(): Promise<void> {
       if (!host.getApp() || host.getActiveWorkspaceId() !== workspaceId) return;
       host.setApprovalRecoveryState("healthy");
       const pending = getStructuredContent<{ approvals?: PendingApprovalRecord[] }>(approvalResult)?.approvals ?? [];
-      mergeAuthoritativeApprovals(pending, workspaceId);
+      // Same generation fence as the prompt rehydration: a workspace event
+      // delivered while this listing was in flight is newer authority, and
+      // the listing may not erase it.
+      const allowDeletions = approvalGenerationOf(workspaceId) === approvalGenerationAtRequest;
+      mergeAuthoritativeApprovals(pending, workspaceId, { allowDeletions });
     } catch (approvalError) {
       // Approval visibility must not prevent the rest of the workspace from
       // rehydrating. The live watcher remains the fallback for new requests,
@@ -465,11 +471,13 @@ export function reconcileAuthoritativeApprovals(
   pending: PendingApprovalRecord[],
   serverApprovalIds: Set<string>,
   workspaceId: string,
+  options: { allowDeletions: boolean } = { allowDeletions: true },
 ): void {
   const center = workSessionViews.get(approvalCenterId(workspaceId));
   if (center) {
     for (const approvalId of [...center.policyApprovals.keys()]) {
       if (!serverApprovalIds.has(approvalId)) {
+        if (!options.allowDeletions) continue;
         center.policyApprovals.delete(approvalId);
         // An approval the server no longer lists can never be "new" again;
         // drop its attention-delivery record so the set cannot grow unboundedly.
@@ -484,6 +492,7 @@ export function reconcileAuthoritativeApprovals(
     let changed = false;
     for (const approvalId of [...view.policyApprovals.keys()]) {
       if (!serverApprovalIds.has(approvalId)) {
+        if (!options.allowDeletions) continue;
         view.policyApprovals.delete(approvalId);
         changed = true;
       }
@@ -501,14 +510,17 @@ export function reconcileAuthoritativeApprovals(
  * owning work-session view or the workspace approval center. Work-session
  * rows keep their own correlation; direct MCP rows belong to the
  * workspace-scoped center (P0.4). Shared by full workspace hydration and the
- * prompt single-workspace rehydration so both apply identical rules.
+ * prompt single-workspace rehydration so both apply identical rules —
+ * including the generation fence: a listing that began before a local
+ * approval change may merge newer state but never erase it.
  */
 export function mergeAuthoritativeApprovals(
   pending: PendingApprovalRecord[],
   workspaceId: string,
+  options: { allowDeletions: boolean } = { allowDeletions: true },
 ): void {
   const serverApprovalIds = new Set(pending.map((approval) => approval.approvalId));
-  reconcileAuthoritativeApprovals(pending, serverApprovalIds, workspaceId);
+  reconcileAuthoritativeApprovals(pending, serverApprovalIds, workspaceId, options);
   for (const approval of pending) {
     const target = approval.workSessionId
       ? ensureWorkSessionView(approval.workSessionId, approval.workspaceSessionId ?? workspaceId, "")
@@ -526,9 +538,15 @@ export function mergeAuthoritativeApprovals(
  * options to become actionable. Authorization and recovery failures are
  * surfaced as control-plane state (C.7) instead of an empty selectable
  * state: the approval center renders its recovery indicator.
+ *
+ * Workspace transition fence: a delayed result for a workspace the reviewer
+ * already left must not brand the new workspace's approval state (spec item
+ * 5), and a stale listing must not erase approvals created during its flight
+ * (spec item 2).
  */
 export async function rehydrateWorkspaceApprovals(workspaceId: string): Promise<void> {
   if (!host.getApp() || host.getActiveWorkspaceId() !== workspaceId) return;
+  const generationAtRequest = approvalGenerationOf(workspaceId);
   try {
     const approvalResult = await callServerToolChecked({
       name: "list_pending_approvals",
@@ -536,10 +554,16 @@ export async function rehydrateWorkspaceApprovals(workspaceId: string): Promise<
     });
     if (!host.getApp() || host.getActiveWorkspaceId() !== workspaceId) return;
     const pending = getStructuredContent<{ approvals?: PendingApprovalRecord[] }>(approvalResult)?.approvals ?? [];
-    mergeAuthoritativeApprovals(pending, workspaceId);
+    // The listing is stale when a local approval change happened while it was
+    // in flight: it may still merge newer rows, but it may not erase them.
+    const allowDeletions = approvalGenerationOf(workspaceId) === generationAtRequest;
+    mergeAuthoritativeApprovals(pending, workspaceId, { allowDeletions });
     host.setApprovalRecoveryState("healthy");
     host.scheduleRender();
   } catch (approvalError) {
+    // A delayed failure belongs to the workspace that requested it. Branding
+    // the workspace the reviewer switched to would hide the real state.
+    if (!host.getApp() || host.getActiveWorkspaceId() !== workspaceId) return;
     const message = approvalError instanceof Error ? approvalError.message : String(approvalError);
     host.setApprovalRecoveryState(/forbidden|reviewer authority|requires reviewer/i.test(message)
       ? "forbidden"

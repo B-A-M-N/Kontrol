@@ -17,6 +17,26 @@ export const workSessionViews = new Map<string, WorkSessionViewState>();
 /** Bounded recent-outcome history for resolved approvals (newest last). */
 export const MAX_RECENT_APPROVAL_OUTCOMES = 5;
 
+/**
+ * Monotonic per-workspace approval generation. Every local change to a
+ * workspace's pending-approval set bumps it, so an authoritative listing
+ * whose request began before a local change is recognizable as stale and is
+ * never allowed to erase an approval created during its flight (nor to
+ * resurrect one resolved afterward — resolved rows keep their committed
+ * outcome in mergePendingApproval).
+ */
+const approvalGenerations = new Map<string, number>();
+
+export function bumpApprovalGeneration(workspaceSessionId: string | undefined): void {
+  if (!workspaceSessionId) return;
+  approvalGenerations.set(workspaceSessionId, (approvalGenerations.get(workspaceSessionId) ?? 0) + 1);
+}
+
+export function approvalGenerationOf(workspaceSessionId: string | undefined): number {
+  if (!workspaceSessionId) return 0;
+  return approvalGenerations.get(workspaceSessionId) ?? 0;
+}
+
 export function recordApprovalOutcome(view: WorkSessionViewState, entry: ApprovalOutcomeRecord): void {
   const history = view.recentApprovalOutcomes ?? (view.recentApprovalOutcomes = []);
   const at = history.findIndex((existing) => existing.approvalId === entry.approvalId);
@@ -89,6 +109,7 @@ export function mergePendingApproval(view: WorkSessionViewState, approval: Pendi
     (entry) => entry.approvalId === approval.approvalId && COMMITTED_APPROVAL_OUTCOMES.has(entry.outcome),
   );
   if (committed) return;
+  const isNewApproval = !view.policyApprovals.has(approval.approvalId);
   // A hydration refresh must not clobber a local decision still in flight: a
   // record the user is submitting (or whose outcome is unknown after an
   // interruption) keeps its UI state until the outcome is known.
@@ -118,6 +139,11 @@ export function mergePendingApproval(view: WorkSessionViewState, approval: Pendi
     expiresAt: approval.expiresAt,
     ...inFlight,
   });
+  if (isNewApproval) {
+    // A brand-new pending approval is newer than any listing already in
+    // flight: fence that listing from erasing it (spec item 2).
+    bumpApprovalGeneration(approval.workspaceId ?? approval.workspaceSessionId ?? fallbackWorkspaceId);
+  }
   view.pendingApprovalCount = view.policyApprovals.size;
 }
 

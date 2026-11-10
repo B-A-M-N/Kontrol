@@ -594,20 +594,45 @@ export function registerPolicyTools(
       // exact operation; a decision the server never offered (e.g. a
       // workspace-wide grant for an operation authorized once) must be
       // rejected here rather than broadening the grant through the client's
-      // chosen string. Rows created before options existed carry none and
-      // keep the structural checks above as their authority.
+      // chosen string. An option is authoritative as a whole: its id, its
+      // effect and its scope must all cohere with the requested decision, or
+      // the decision is rejected (spec item 4).
       const authorizedOptions = match.options ?? [];
-      if (authorizedOptions.length > 0 && !authorizedOptions.some((option) => option.id === decision)) {
-        return {
-          content: [{ type: "text" as const, text: `Decision "${decision}" is not one of the server-authorized options for approval ${approvalId}.` }],
-          isError: true,
-        };
+      const authorizedOption = authorizedOptions.find((option) => option.id === decision);
+      if (authorizedOptions.length > 0) {
+        const expectedEffect = decision === "deny" ? "deny" : "approve";
+        const expectedScope = decision === "approve_session"
+          ? "work_session"
+          : decision === "approve_workspace"
+            ? "workspace"
+            : "once";
+        if (!authorizedOption
+          || (authorizedOption.effect ?? expectedEffect) !== expectedEffect
+          || (authorizedOption.scope ?? expectedScope) !== expectedScope) {
+          return {
+            content: [{ type: "text" as const, text: `Decision "${decision}" is not one of the server-authorized options for approval ${approvalId}.` }],
+            isError: true,
+          };
+        }
       }
       if ((decision === "approve_session" || scope === "work_session") && !match.workSessionId) {
         return {
           content: [{ type: "text" as const, text: "This approval has no work session; approve once or choose a workspace grant explicitly." }],
           isError: true,
         };
+      }
+      // Ordinary-session workspace ownership (spec item 5): a work-session
+      // decision may only stand when that session belongs to the approval's
+      // own workspace. A cross-workspace (or unresolvable) session fails
+      // closed instead of minting a grant scoped to another workspace.
+      if (match.workSessionId && (decision === "approve_session" || scope === "work_session") && config.workSessions) {
+        const sessionWorkspace = config.workSessions.get(match.workSessionId)?.workspaceSessionId;
+        if (sessionWorkspace === undefined || sessionWorkspace !== match.workspaceId) {
+          return {
+            content: [{ type: "text" as const, text: "This approval's work session does not belong to its workspace; the work-session decision is not available." }],
+            isError: true,
+          };
+        }
       }
 
       // Resolve the blocked tool call's waiter via event. Record scoped grants
@@ -616,14 +641,15 @@ export function registerPolicyTools(
       // repeats this operation idempotently when it resumes.
       // Phase D: the granted breadth is the server-authorized option's own
       // scope, never a client-supplied one — an option authorized once can
-      // never be widened into a workspace grant through the request.
-      const authorizedOption = authorizedOptions.find((option) => option.id === decision);
+      // never be widened into a workspace grant through the request, and a
+      // record without options fails closed at the breadth its decision id
+      // names (spec item 4).
       const approvalScope: ApprovalScope = authorizedOption?.scope
         ?? (decision === "approve_session"
           ? "work_session"
           : decision === "approve_workspace"
             ? "workspace"
-            : (scope ?? "once"));
+            : "once");
       if (approvalScope === "workspace" && /^(?:transport|ephemeral-workspace):/.test(match.principalId)) {
         return {
           content: [{ type: "text" as const, text: "A durable workspace grant requires a stable authenticated principal. This request is transport-scoped; approve it once or authenticate with a stable principal." }],

@@ -855,11 +855,15 @@ function renderNowInternal(): void {
   // render here, even if its view is still resident for a fast return.
   const selectedViewIsCurrentWorkspace = view && (view.workspaceSessionId === activeWorkspaceId
     || (isApprovalCenterId(view.workSessionId) && view.workSessionId === approvalCenterId(activeWorkspaceId)));
+  // Explicit approval-center navigation is a deliberate reviewer action, not
+  // a lower-priority generic card: an already-selected ordinary work session
+  // must never suppress it (it renders as soon as the center card is handled).
+  const explicitApprovalCenterCard = lastToolCard?.tool === "open_approval_center";
   // Preserve the last authoritative projection while a transport reconnects.
   // The projection is read-only until the connection is healthy again; wiping
   // it here made a short tunnel flap look like data loss and encouraged users
   // to repeat mutations whose outcome was still unknown.
-  if (selectedViewIsCurrentWorkspace) {
+  if (selectedViewIsCurrentWorkspace && !explicitApprovalCenterCard) {
     if (isApprovalCenterId(view.workSessionId)) {
       renderApprovalCenterView(view);
       return;
@@ -1142,4 +1146,5 @@ export const __workspaceAppTest = {
   reconcileAuthoritativeApprovals,
   loadHistoricalPendingReviews,
   isHistoricalPendingReviewsLoading: () => historicalPendingReviewsLoading,
+  getApprovalRecoveryState: () => approvalRecoveryState,
 };
