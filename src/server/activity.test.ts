@@ -59,19 +59,25 @@ mcpSessions.set(sessionId, {
 
 const operationDiagnostics = new McpOperationDiagnostics();
 // A real direct operation: no work session, no agent — just a tool call.
+// One deterministic timestamp pair: two independent Date.now() reads make the
+// elapsed-time assertion a coin flip whenever they straddle a millisecond
+// boundary under load.
+const finishedAtMs = 1_750_000_000_000;
+const startedAtMs = finishedAtMs - 42;
+
 operationDiagnostics.begin({
   operationId: "op-direct-1",
   sessionIdSha256: digest,
   method: "tools/call",
   rpcMethod: "tools/call",
   toolName: "open_workspace",
-  startedAtMs: Date.now() - 42,
+  startedAtMs,
   admissionClass: "execution",
   authenticatedPrincipalId: "reviewer-token",
   listenerKind: "owner",
 });
 operationDiagnostics.finish("op-direct-1", {
-  finishedAtMs: Date.now(),
+  finishedAtMs,
   httpStatus: 200,
   responseBytes: 1234,
   responseCloseClassification: "normal",

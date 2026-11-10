@@ -53,7 +53,9 @@ const foreground = await manager.start({
   workspaceId: "workspace-a",
   cwd: process.cwd(),
   command: `${node} -e "console.log('foreground')"`,
-  yieldTimeMs: 2_000,
+  // Same tsx-runner spawn overhead as the crash-fenced launches below: allow
+  // enough yield for completion so the snapshot is final under load.
+  yieldTimeMs: 8_000,
 });
 assert.equal(foreground.running, false);
 assert.equal(foreground.exitCode, 0);
@@ -95,7 +97,9 @@ const environment = await manager.start({
   workspaceId: "workspace-a",
   cwd: process.cwd(),
   command: `${node} -e "console.log([process.env.NO_COLOR, process.env.TERM, process.env.PAGER, process.env.GIT_PAGER, process.env.GH_PAGER, process.env.CODEX_CI].join(','))"`,
-  yieldTimeMs: 2_000,
+  // Same tsx-runner spawn overhead as the fixtures above: allow enough yield
+  // for completion so the snapshot is final under load.
+  yieldTimeMs: 8_000,
 });
 assert.equal(environment.running, false);
 assert.match(environment.output, /1,dumb,cat,cat,cat,1/);
@@ -107,7 +111,8 @@ try {
     workspaceId: "workspace-a",
     cwd: process.cwd(),
     command: `${node} -e "console.log(process.env.KONTROL_ACP_WORKER_SECRET ?? 'missing')"`,
-    yieldTimeMs: 2_000,
+    // Same tsx-runner spawn overhead as the fixtures above.
+    yieldTimeMs: 8_000,
   });
   assert.match(stripped.output, /missing/);
 } finally {
@@ -149,7 +154,12 @@ try {
   assert.ok(recoverable.recoveryCapability.length >= 40);
 
   let recoveredOutput = "";
-  const firstPollDeadline = Date.now() + 2_000;
+  // The child prints at boot; the tsx-runner spawn overhead makes a 2s poll
+  // budget marginal on a loaded chain, so use the file's load-tolerant
+  // deadline. Reads are explicit-cursor (non-consuming), so the observed
+  // property — the same principal reads the output after the owner changes —
+  // is unchanged.
+  const firstPollDeadline = Date.now() + 15_000;
   while (Date.now() < firstPollDeadline && !/recovered output/.test(recoveredOutput)) {
     const reattached = await recoveryManager.write({
       workspaceId: "workspace-recovery",
@@ -267,14 +277,36 @@ await assert.rejects(
   /does not belong to workspace/,
 );
 
-const completed = await manager.write({
+const completedWrite = await manager.write({
   workspaceId: "workspace-a",
   sessionId: background.sessionId,
   yieldTimeMs: 2_000,
 });
+// Same scheduling slack as the interactive cases below: under load the child
+// can print and exit in the window between the snapshot's stdout delivery and
+// its exit event, so one write can observe it still running. Poll briefly for
+// the terminal state instead of asserting on the first snapshot; the asserted
+// properties (exited, exit code 0, output) are unchanged.
+let completed = completedWrite;
+// Output is a per-read delta: the first write may consume the child's output
+// while observing it still running (the exit event lands a tick later), so a
+// later read can legitimately return an empty delta — and once the terminal
+// snapshot is observed the session is retired, so no further read is issued.
+// Accumulate the stream across reads and wait for the terminal state; the
+// asserted properties (exited, exit code 0, printed) are unchanged.
+let completedStream = completedWrite.output;
+const completedDeadline = Date.now() + 15_000;
+while (completed.running && Date.now() < completedDeadline) {
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  completed = await manager.write({
+    workspaceId: "workspace-a",
+    sessionId: background.sessionId,
+  });
+  completedStream += completed.output;
+}
 assert.equal(completed.running, false);
 assert.equal(completed.exitCode, 0);
-assert.match(completed.output, /finished/);
+assert.match(completedStream, /finished/);
 
 const interactive = await manager.start({
   workspaceId: "workspace-a",
@@ -293,9 +325,11 @@ let inputResult = await manager.write({
   yieldTimeMs: 2_000,
 });
 // Under a loaded chain the child may need longer than one yield budget to be
-// scheduled, read stdin, and exit. Poll briefly for the same terminal state
-// instead of asserting on the first snapshot; the asserted properties
-// (exited, correct output) are unchanged.
+// scheduled, read stdin, and exit, and its stdout can land after the exit
+// event. Output is a per-read delta, so accumulate the stream across reads and
+// wait for the terminal state; the asserted properties (exited, correct
+// output) are unchanged.
+let inputStream = inputResult.output;
 const inputDeadline = Date.now() + 15_000;
 while (inputResult.running && Date.now() < inputDeadline) {
   await new Promise((resolve) => setTimeout(resolve, 250));
@@ -303,9 +337,10 @@ while (inputResult.running && Date.now() < inputDeadline) {
     workspaceId: "workspace-a",
     sessionId: interactive.sessionId,
   });
+  inputStream += inputResult.output;
 }
 assert.equal(inputResult.running, false);
-assert.match(inputResult.output, /input:hello/);
+assert.match(inputStream, /input:hello/);
 
 const defaultInteractive = await manager.start({
   workspaceId: "workspace-a",
@@ -321,8 +356,10 @@ let defaultInputResult = await manager.write({
   sessionId: defaultInteractive.sessionId,
   chars: "hello\n",
 });
-// Same scheduling slack as the first interactive case: poll for the terminal
-// state instead of asserting on the first snapshot.
+// Same scheduling slack as the first interactive case, including the
+// stdout-after-exit window: accumulate the per-read deltas and wait for the
+// terminal state instead of asserting on the first snapshot.
+let defaultStream = defaultInputResult.output;
 const defaultInputDeadline = Date.now() + 15_000;
 while (defaultInputResult.running && Date.now() < defaultInputDeadline) {
   await new Promise((resolve) => setTimeout(resolve, 250));
@@ -330,9 +367,10 @@ while (defaultInputResult.running && Date.now() < defaultInputDeadline) {
     workspaceId: "workspace-a",
     sessionId: defaultInteractive.sessionId,
   });
+  defaultStream += defaultInputResult.output;
 }
 assert.equal(defaultInputResult.running, false);
-assert.match(defaultInputResult.output, /default-input:hello/);
+assert.match(defaultStream, /default-input:hello/);
 
 const noisyInteractive = await manager.start({
   workspaceId: "workspace-a",
@@ -345,14 +383,16 @@ assert.ok(noisyInteractive.sessionId);
 
 await new Promise((resolve) => setTimeout(resolve, 50));
 // Poll for the terminal state: under gate load the child may not have exited
-// within one yield budget. The asserted properties (exited + correct output)
-// are unchanged; only the wait shape is load-tolerant.
+// within one yield budget, and its stdout can land after the exit event. The
+// asserted properties (exited + correct output) are unchanged; only the wait
+// shape is load-tolerant.
 let noisyInputResult = await manager.write({
   workspaceId: "workspace-a",
   sessionId: noisyInteractive.sessionId,
   chars: "hello\n",
   yieldTimeMs: 2_000,
 });
+let noisyStream = noisyInputResult.output;
 const noisyDeadline = Date.now() + 10_000;
 while (noisyInputResult.running && Date.now() < noisyDeadline) {
   await new Promise((resolve) => setTimeout(resolve, 200));
@@ -362,9 +402,10 @@ while (noisyInputResult.running && Date.now() < noisyDeadline) {
     chars: "",
     yieldTimeMs: 1_000,
   });
+  noisyStream += noisyInputResult.output;
 }
 assert.equal(noisyInputResult.running, false);
-assert.match(noisyInputResult.output, /input:hello/);
+assert.match(noisyStream, /input:hello/);
 
 const interruptible = await manager.start({
   workspaceId: "workspace-a",
@@ -392,7 +433,12 @@ let buffered = await manager.start({
   yieldTimeMs: 50,
   maxOutputTokens: 100,
 });
-if (!buffered.outputTruncated && buffered.sessionId) {
+// The child prints 5000 characters, but under a loaded chain its tsx-wrapped
+// boot can outlast the first read. Poll for the bounded-output property (the
+// same 100-token limit must truncate) instead of assuming one retry is enough.
+const bufferedDeadline = Date.now() + 15_000;
+while (!buffered.outputTruncated && buffered.sessionId && Date.now() < bufferedDeadline) {
+  await new Promise((resolve) => setTimeout(resolve, 250));
   buffered = await manager.write({
     workspaceId: "workspace-a",
     sessionId: buffered.sessionId,
@@ -651,15 +697,30 @@ try {
     }),
     /owned by another client/,
   );
-  const continued = await continuity.write({
+  let continued = await continuity.write({
     workspaceId: "workspace-continuity",
     sessionId: trusted.sessionId,
     ownerId: "logical-client:conversation-alpha",
     chars: "hello\n",
     yieldTimeMs: 2_000,
   });
-  assert.equal(continued.running, false);
-  assert.match(continued.output, /continued:hello/);
+// Same load-tolerant shape as the other interactive cases: accumulate the
+// per-read deltas and wait for the terminal state; the asserted properties
+// (the trusted owner's write continues the session, output echoes the input)
+// are unchanged.
+let continuedStream = continued.output;
+const continuedDeadline = Date.now() + 15_000;
+while (continued.running && Date.now() < continuedDeadline) {
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  continued = await continuity.write({
+    workspaceId: "workspace-continuity",
+    sessionId: trusted.sessionId,
+    ownerId: "logical-client:conversation-alpha",
+  });
+  continuedStream += continued.output;
+}
+assert.equal(continued.running, false);
+assert.match(continuedStream, /continued:hello/);
 } finally {
   await continuity.shutdown();
 }
@@ -1016,8 +1077,12 @@ try {
         });
         assert.ok(launched.sessionId, "interactive worker launch returns a process session");
         let observation = ptyManager.observeAgentPty({ workSessionId: workSession.id, processSessionId: launched.sessionId! });
-        for (let index = 0; index < 20 && !(observation?.output ?? "").includes("pty-agent-output"); index += 1) {
-          await new Promise((resolve) => setTimeout(resolve, 25));
+        // Load-tolerant budget, same as the credential observation below: the
+        // PTY child's boot plus its output write can exceed a 500ms window on
+        // a loaded chain. The asserted property (the read-only reviewer
+        // observation sees the PTY output) is unchanged.
+        for (let index = 0; index < 60 && !(observation?.output ?? "").includes("pty-agent-output"); index += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
           observation = ptyManager.observeAgentPty({ workSessionId: workSession.id, processSessionId: launched.sessionId! });
         }
         assert.equal(observation?.binding.agentName, "pty-agent-fixture");
@@ -1061,8 +1126,13 @@ try {
           workSessionId: workSession.id,
           processSessionId: credentialLaunch.sessionId!,
         });
-        for (let index = 0; index < 20 && !credentialCleaned; index += 1) {
-          await new Promise((resolve) => setTimeout(resolve, 25));
+        // Same load-tolerant budget as the other polls in this file: the
+        // child's boot plus its credential-path write can exceed a 500ms
+        // window on a loaded chain. Both asserted properties (the PTY env
+        // carries the credential path and never the token; the private
+        // credential is removed after the PTY exits) are unchanged.
+        for (let index = 0; index < 60 && !credentialCleaned; index += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
           credentialObservation = ptyManager.observeAgentPty({
             workSessionId: workSession.id,
             processSessionId: credentialLaunch.sessionId!,
