@@ -16,8 +16,17 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright";
 
-const candidateDir = resolve(process.env.KONTROL_UI_TEST_CANDIDATE_DIR ?? "dist");
-const htmlPath = join(candidateDir, "ui", "workspace-app.html");
+// The candidate artifact under test. Explicit override wins; otherwise the
+// runtime test chain's own freshly built Workspace App
+// (KONTROL_WORKSPACE_APP_HTML_PATH, which `vite build` writes per
+// KONTROL_BUILD_OUTPUT_DIR) is preferred over the checkout's dist/ so the
+// gate qualifies the artifact the chain just built from the pinned source,
+// never a stale local projection.
+const htmlPath = process.env.KONTROL_UI_TEST_CANDIDATE_DIR
+  ? join(resolve(process.env.KONTROL_UI_TEST_CANDIDATE_DIR), "ui", "workspace-app.html")
+  : process.env.KONTROL_WORKSPACE_APP_HTML_PATH
+    ? resolve(process.env.KONTROL_WORKSPACE_APP_HTML_PATH)
+    : resolve("dist", "ui", "workspace-app.html");
 if (!existsSync(htmlPath)) {
   throw new Error(`Approval browser gate requires a built artifact at ${htmlPath}`);
 }
