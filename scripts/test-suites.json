@@ -437,6 +437,18 @@
       "retryPolicy": "none"
     },
     {
+      "id": "approval-notification.dom",
+      "suite": "ui",
+      "command": [
+        "node",
+        "node_modules/tsx/dist/cli.mjs",
+        "src/ui/approval-notification.dom.test.ts"
+      ],
+      "timeoutMs": 300000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
       "id": "session-views",
       "suite": "ui",
       "command": [

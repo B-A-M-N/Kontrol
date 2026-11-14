@@ -80,6 +80,12 @@ export function renderApprovalNotification(input: ApprovalNotificationInput): HT
   // identical node instead of rebuilding it (a rebuild steals keyboard focus
   // mid-interaction), while a changed operation set does force a rebuild.
   gate.dataset.approvalOperations = operations;
+  // The cache identity MUST include the canonical approval-center identity.
+  // Two workspaces can report the same count and the same operation names;
+  // reusing a node across that boundary would keep the previous workspace's
+  // onOpen selection (and focus key), so the click would open — or fail to
+  // open — the wrong workspace's approval center.
+  gate.dataset.approvalCenterId = center.workSessionId;
   const review = element("button", {
     className: "notice-action approval-gate-action",
     type: "button",
@@ -108,10 +114,11 @@ export function renderApprovalNotification(input: ApprovalNotificationInput): HT
 const noticeNodes = new WeakMap<HTMLElement, HTMLElement>();
 
 /** A stable fingerprint of what the notice must currently say. */
-function noticeMatches(notice: HTMLElement | null, count: number, operations: string): boolean {
+function noticeMatches(notice: HTMLElement | null, count: number, operations: string, centerId: string): boolean {
   if (!notice) return false;
   return notice.dataset.approvalCount === String(count)
-    && notice.dataset.approvalOperations === operations;
+    && notice.dataset.approvalOperations === operations
+    && notice.dataset.approvalCenterId === centerId;
 }
 
 /**
@@ -136,7 +143,7 @@ export function renderApprovalNotificationInto(
     return false;
   }
   const operations = describePendingApprovals(center);
-  const reusable = noticeMatches(existing, center.policyApprovals.size, operations) ? existing : null;
+  const reusable = noticeMatches(existing, center.policyApprovals.size, operations, center.workSessionId) ? existing : null;
   if (reusable) {
     const positioned = placement === "prepend"
       ? container.firstElementChild === reusable
