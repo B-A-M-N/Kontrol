@@ -13,6 +13,7 @@
   "files": [
     "dist",
     "scripts/lib/release-retention.mjs",
+ "scripts/lib/release-hash-v5.mjs",
     "skills",
     "docs",
     "deploy/bridge",
