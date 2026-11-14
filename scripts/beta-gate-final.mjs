@@ -11,6 +11,10 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MINIMUM_DEPLOYMENT_UPTIME_MS, validateBetaDeploymentUptimeReceipt, validateBetaFaultMatrix, validateBetaSoakAssertions } from "./beta-soak-contract.mjs";
 import { validateBetaExternalCatalogReceipt } from "./beta-external-catalog-contract.mjs";
+// The trusted, format-aware release verifier. Reused here rather than
+// re-implemented: a combined qualification receipt must not carry its own
+// integrity algorithm.
+import { verifyReleaseArtifact } from "./lib/release-retention.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const codeReceiptPath = resolve(process.env.KONTROL_BETA_CODE_RECEIPT ?? join(root, "beta-code-qualification.json"));
@@ -105,6 +109,26 @@ const candidateIdentity = Boolean(
   && candidateMetadata.gitSha === codeStart?.gitSha
   && Number(candidateMetadata.gitDirty) === 0,
 );
+// Independent candidate-byte verification, computed BEFORE the combined
+// predicate. A receipt must never read "qualified" on metadata alone: the
+// exact candidate bytes are re-hashed with the trusted format-aware verifier
+// and must agree with the candidate build identity.
+let artifactContentVerified = false;
+let artifactHashError;
+if (candidate?.artifactPath) {
+  const verification = verifyReleaseArtifact(resolve(root, candidate.artifactPath));
+  artifactContentVerified = verification.ok
+    && verification.buildId === candidateBuildId
+    && verification.contentSha256 === candidateMetadata?.contentSha256;
+  if (!verification.ok) artifactHashError = verification.reason;
+  else if (verification.buildId !== candidateBuildId) {
+    artifactHashError = `verified build ${verification.buildId} does not match candidate ${String(candidateBuildId)}`;
+  } else if (verification.contentSha256 !== candidateMetadata?.contentSha256) {
+    artifactHashError = "verified content hash does not match the candidate metadata";
+  }
+} else {
+  artifactHashError = "candidate receipt names no artifact path";
+}
 const soakIdentity = Boolean(
   soak?.status === "passed"
   && soak?.monitoring?.diagnosticsRequired !== false
@@ -113,8 +137,17 @@ const soakIdentity = Boolean(
   && soak?.expectedBuildId === candidateBuildId
   && soakStart?.buildId === candidateBuildId
   && soakFinish?.buildId === candidateBuildId
-  && soakStart?.generation?.activeBuildId === candidateBuildId
-  && soakFinish?.generation?.activeBuildId === candidateBuildId
+  // The active generation must be the candidate, derived from the live
+  // deployment authority (runtime lock → server identity → committed service
+  // manifest). A persisted tmux generation record is compared only when it
+  // belongs to the SAME deployment track; a record from another track is
+  // historical and is never live authority for the running service.
+  && soakStart?.generationAuthority?.activeBuildId === candidateBuildId
+  && soakFinish?.generationAuthority?.activeBuildId === candidateBuildId
+  && (soakStart?.generationAuthority?.generationRecordSameTrack !== true
+    || soakStart?.generationAuthority?.generationRecordActiveBuildId === candidateBuildId)
+  && (soakFinish?.generationAuthority?.generationRecordSameTrack !== true
+    || soakFinish?.generationAuthority?.generationRecordActiveBuildId === candidateBuildId)
   && soakStart?.gitSha === codeStart?.gitSha
   && soakFinish?.gitSha === codeStart?.gitSha
   && (soakFinish?.gitDirty === undefined || Number(soakFinish.gitDirty) === 0),
@@ -229,6 +262,7 @@ const receipt = {
     faultMatrixQualified: faultMatrixCheck.valid,
     supervisedMissionLoopQualified: faultMatrixCheck.valid,
     candidateIdentity,
+    artifactBytesVerified: artifactContentVerified,
     sourceUnchanged,
     soakWindowValid,
     soakIdentity,
@@ -246,20 +280,6 @@ receipt.status = receipt.qualified ? "qualified" : "failed";
 // against its metadata; deployment-qualified additionally requires observed
 // soak, real deployment uptime, and a verified external transport. A passing
 // test suite is never presented as an operationally qualified deployment.
-let artifactContentVerified = false;
-let artifactHashError;
-if (candidate?.artifactPath && candidateMetadata?.contentSha256) {
-  try {
-    // Canonical format-aware verifier (dist/release-integrity.js), lazy:
-    // the standalone gate tests run without a prior build. The candidate
-    // is re-hashed under its own release-format version.
-    const { verifyArtifactContent } = await import(new URL("../dist/release-integrity.js", import.meta.url).href);
-    artifactContentVerified =
-      verifyArtifactContent(resolve(root, candidate.artifactPath)).ok;
-  } catch (error) {
-    artifactHashError = error instanceof Error ? error.message : String(error);
-  }
-}
 const codeTierQualified = Boolean(code?.codeQualified === true && candidateIdentity && sourceUnchanged);
 const artifactTierQualified = Boolean(codeTierQualified && artifactContentVerified);
 const deploymentTierQualified = Boolean(

@@ -10,8 +10,9 @@ import {
 } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { releaseContentHashV5, RELEASE_CONTENT_HASH_FORMAT_VERSION } from "./release-hash-v5.mjs";
 
-const RELEASE_FORMAT_VERSION = 4;
+const LEGACY_RELEASE_FORMAT_VERSION = 4;
 const DEFAULT_GRACE_MS = 30 * 24 * 60 * 60 * 1_000;
 
 function readJson(path) {
@@ -41,9 +42,23 @@ export function verifyReleaseArtifact(path) {
       || !/^[a-f0-9]{16,64}$/.test(metadata.contentSha256) || !existsSync(join(artifactPath, "cli.js"))) {
       return { ok: false, reason: "missing or invalid build metadata/cli" };
     }
-    const hash = createHash("sha256").update(`kontrol-release-format:${RELEASE_FORMAT_VERSION}\n`);
-    hashTree(artifactPath, hash);
-    const actual = hash.digest("hex").slice(0, 16);
+    // Format-aware verification: format-4 releases keep the legacy
+    // truncated digest (read-only compatibility); format-5 releases use the
+    // framed full-digest algorithm. An unknown format is rejected rather than
+    // guessed at.
+    const formatVersion = typeof metadata.releaseFormatVersion === "number"
+      ? metadata.releaseFormatVersion
+      : (metadata.contentSha256.length === 16 ? LEGACY_RELEASE_FORMAT_VERSION : RELEASE_CONTENT_HASH_FORMAT_VERSION);
+    let actual;
+    if (formatVersion === LEGACY_RELEASE_FORMAT_VERSION) {
+      const hash = createHash("sha256").update(`kontrol-release-format:${LEGACY_RELEASE_FORMAT_VERSION}\n`);
+      hashTree(artifactPath, hash);
+      actual = hash.digest("hex").slice(0, 16);
+    } else if (formatVersion === RELEASE_CONTENT_HASH_FORMAT_VERSION) {
+      actual = releaseContentHashV5(artifactPath);
+    } else {
+      return { ok: false, reason: `unsupported release format version ${formatVersion}` };
+    }
     if (actual !== metadata.contentSha256) return { ok: false, reason: `content hash mismatch (${actual})` };
     return { ok: true, buildId: metadata.buildId, contentSha256: actual, artifactPath };
   } catch (error) {

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateBetaExternalCatalogReceipt } from "../scripts/beta-external-catalog-contract.mjs";
+import { releaseContentHashV5 } from "../scripts/lib/release-hash-v5.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const fixture = mkdtempSync(join(tmpdir(), "kontrol-beta-final-"));
@@ -17,8 +18,14 @@ const deploymentUptimeReceiptPath = join(fixture, "deployment-uptime.json");
 const externalCatalogReceiptPath = join(fixture, "beta-external-catalog.json");
 const receiptPath = join(fixture, "beta-final.json");
 mkdirSync(fixtureScripts, { recursive: true });
+mkdirSync(join(fixtureScripts, "lib"), { recursive: true });
 for (const script of ["beta-gate-final.mjs", "beta-soak-contract.mjs", "beta-external-catalog-contract.mjs"]) {
   copyFileSync(join(root, "scripts", script), join(fixtureScripts, script));
+}
+// The final gate reuses the trusted release verifier, so the fixture must
+// stage it and its hash helper too.
+for (const script of ["release-retention.mjs", "release-hash-v5.mjs"]) {
+  copyFileSync(join(root, "scripts", "lib", script), join(fixtureScripts, "lib", script));
 }
 execFileSync("git", ["init", "--quiet"], { cwd: checkout });
 execFileSync("git", ["add", "scripts"], { cwd: checkout });
@@ -36,7 +43,22 @@ const sha = execFileSync("git", ["commit-tree", fixtureTree, "-m", "beta gate fi
 }).trim();
 execFileSync("git", ["update-ref", "HEAD", sha], { cwd: checkout });
 const buildId = "candidate-build";
-const contentSha256 = "b".repeat(64);
+// A real immutable candidate artifact, outside the fixture checkout so it does
+// not dirty the git tree the gate validates. The candidate metadata's content
+// hash IS the artifact's own v5 content hash, so the final gate must re-hash
+// the exact bytes rather than trust the receipt.
+const artifactDir = join(fixture, "immutable", "releases", buildId);
+mkdirSync(artifactDir, { recursive: true });
+writeFileSync(join(artifactDir, "cli.js"), "console.log('kontrol candidate');\n");
+const contentSha256 = releaseContentHashV5(artifactDir);
+writeFileSync(join(artifactDir, "build-meta.json"), JSON.stringify({
+  buildId,
+  version: "1.0.4",
+  contentSha256,
+  releaseFormatVersion: 5,
+  gitSha: sha,
+  gitDirty: 0,
+}));
 const expectedMcpVersion = `1.0.4+${contentSha256}`;
 const sessionIdSha256 = "d".repeat(64);
 const captureId = "capture-fixture-1";
@@ -247,7 +269,7 @@ const code = {
   faultMatrix: { buildId, qualified: true, cases: [{ id: "supervised-mission-loop", passed: true }] },
   candidate: {
     buildId,
-    artifactPath: "/immutable/releases/candidate-build",
+    artifactPath: artifactDir,
     metadata: { buildId, version: "1.0.4", contentSha256, gitSha: sha, gitDirty: 0 },
   },
   source: {
@@ -279,6 +301,20 @@ const assertions = {
   conversationContinuityProven: true,
   supervisedMissionLoopQualified: true,
 };
+/**
+ * Authoritative active generation as /diagnostics now reports it. `sameTrack`
+ * marks whether the persisted tmux generation record belongs to the running
+ * deployment track; a cross-track record is historical, not live authority.
+ */
+const generationAuthority = (activeBuildId, sameTrack, recordActiveBuildId) => ({
+  activeBuildId,
+  generationId: "generation-fixture",
+  artifactPath: artifactDir,
+  source: "runtime-lock",
+  generationRecordSameTrack: sameTrack,
+  generationRecordActiveBuildId: recordActiveBuildId,
+  generationRecordStatus: sameTrack ? "live" : "historical",
+});
 const soak = {
   status: "passed",
   requestedHours: 12,
@@ -287,8 +323,8 @@ const soak = {
   expectedBuildId: buildId,
   monitoring: { diagnosticsRequired: true, tunnelRequired: true },
   snapshots: {
-    started: { buildId, gitSha: sha, gitDirty: 0, generation: { activeBuildId: buildId } },
-    finished: { buildId, gitSha: sha, gitDirty: 0, generation: { activeBuildId: buildId } },
+    started: { buildId, gitSha: sha, gitDirty: 0, generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
+    finished: { buildId, gitSha: sha, gitDirty: 0, generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
   },
   assertions,
   targetUrl: "https://kontrol.example.trycloudflare.com",
@@ -783,6 +819,39 @@ try {
     externalCatalog.externalHostObservation,
     "the final receipt preserves the content-addressed operator host observation and provenance");
 
+  // ── Artifact byte verification is part of the combined predicate ──
+  assert.equal(qualifiedReceipt.checks.artifactBytesVerified, true,
+    "the exact candidate bytes verify against the candidate metadata hash");
+  assert.equal(qualifiedReceipt.qualificationTiers.artifactQualified.status, "qualified");
+  const runWithCandidate = (candidate) => {
+    writeFileSync(codeReceiptPath, JSON.stringify({ ...code, candidate }));
+    const result = runFinal();
+    return { result, receipt: JSON.parse(readFileSync(receiptPath, "utf8")) };
+  };
+  const artifactMetadata = { buildId, version: "1.0.4", contentSha256, releaseFormatVersion: 5, gitSha: sha, gitDirty: 0 };
+  // Missing artifact: the named path does not exist.
+  const missing = runWithCandidate({ ...code.candidate, artifactPath: join(fixture, "immutable", "releases", "missing-build") });
+  assert.notEqual(missing.result.status, 0, "a missing candidate artifact must not qualify");
+  assert.equal(missing.receipt.checks.artifactBytesVerified, false, "a missing candidate artifact must not verify");
+  // Modified artifact: a byte changed under intact metadata.
+  const modifiedDir = join(fixture, "immutable", "releases", "modified-build");
+  mkdirSync(modifiedDir, { recursive: true });
+  writeFileSync(join(modifiedDir, "cli.js"), "console.log('kontrol candidate tampered');\n");
+  writeFileSync(join(modifiedDir, "build-meta.json"), JSON.stringify(artifactMetadata));
+  const modified = runWithCandidate({ ...code.candidate, artifactPath: modifiedDir });
+  assert.notEqual(modified.result.status, 0, "a modified candidate artifact must not qualify");
+  assert.equal(modified.receipt.checks.artifactBytesVerified, false, "a modified candidate artifact must not verify");
+  // Mismatched artifact identity: the verified build id is not the candidate.
+  const mismatchedDir = join(fixture, "immutable", "releases", "mismatched-build");
+  mkdirSync(mismatchedDir, { recursive: true });
+  writeFileSync(join(mismatchedDir, "cli.js"), "console.log('kontrol candidate');\n");
+  writeFileSync(join(mismatchedDir, "build-meta.json"), JSON.stringify({ ...artifactMetadata, buildId: "other-build" }));
+  const mismatched = runWithCandidate({ ...code.candidate, artifactPath: mismatchedDir });
+  assert.notEqual(mismatched.result.status, 0, "an artifact whose identity differs from the candidate must not qualify");
+  assert.equal(mismatched.receipt.checks.artifactBytesVerified, false,
+    "an artifact whose verified identity differs from the candidate must not verify");
+  writeFileSync(codeReceiptPath, JSON.stringify(code));
+
   writeFileSync(codeReceiptPath, JSON.stringify({
     ...code,
     faultMatrix: { ...code.faultMatrix, cases: [] },
@@ -850,6 +919,44 @@ try {
   const incompleteReceipt = JSON.parse(readFileSync(receiptPath, "utf8"));
   assert.equal(incompleteReceipt.checks.soakAssertionsPass, false);
   assert.ok(incompleteReceipt.soak.missingAssertions.includes("databaseIntegrityHealthy"));
+
+  // ── Deployment-track identity: cross-track history vs same-track drift ──
+  const runWithSoakSnapshots = (started, finished) => {
+    writeFileSync(soakReportPath, JSON.stringify({ ...soak, snapshots: { started, finished } }));
+    const result = runFinal();
+    return { result, receipt: JSON.parse(readFileSync(receiptPath, "utf8")) };
+  };
+  const snapshot = (authority) => ({
+    buildId, gitSha: sha, gitDirty: 0,
+    generation: { activeBuildId: buildId },
+    generationAuthority: authority,
+  });
+  // A generation record from another deployment track is historical: it is
+  // reported, not compared as live authority.
+  const crossTrack = runWithSoakSnapshots(
+    snapshot(generationAuthority(buildId, false, "other-track-build")),
+    snapshot(generationAuthority(buildId, false, "other-track-build")),
+  );
+  assert.equal(crossTrack.receipt.checks.soakIdentity, true,
+    "a cross-track generation record is historical and must not fail the soak identity");
+  // A same-track record that names another build is genuine drift: reject it.
+  const sameTrackDrift = runWithSoakSnapshots(
+    snapshot(generationAuthority(buildId, true, "drifted-build")),
+    snapshot(generationAuthority(buildId, true, "drifted-build")),
+  );
+  assert.notEqual(sameTrackDrift.result.status, 0, "a same-track generation record naming another build must not qualify");
+  assert.equal(sameTrackDrift.receipt.checks.soakIdentity, false,
+    "a same-track generation record naming another build must fail the soak identity");
+  // The live active generation itself must be the candidate.
+  const authorityDrift = runWithSoakSnapshots(
+    snapshot(generationAuthority("different-build", true, "different-build")),
+    snapshot(generationAuthority("different-build", true, "different-build")),
+  );
+  assert.notEqual(authorityDrift.result.status, 0, "an active generation that is not the candidate must not qualify");
+  assert.equal(authorityDrift.receipt.checks.soakIdentity, false,
+    "an active generation that is not the candidate must fail the soak identity");
+  writeFileSync(soakReportPath, JSON.stringify(soak));
+
   console.log("beta-gate-final.test.mjs: host registration provenance blocks final qualification as intended");
 } finally {
   rmSync(fixture, { recursive: true, force: true });

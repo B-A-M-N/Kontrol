@@ -21,6 +21,7 @@ import type { McpQualificationEvidenceJournal } from "./mcp-qualification-eviden
 import type { Request, Response } from "express";
 import { toolListCacheDiagnostics } from "../mcp-tool-list-cache.js";
 import { resolveReleaseBuildMeta } from "../build-identity.js";
+import { resolveGenerationAuthority } from "../deployment-authority.js";
 import { readMcpToolSurface } from "../mcp/tool-names.js";
 import { readIngressManagementProjection } from "../ingress/ingress-tools.js";
 
@@ -354,13 +355,17 @@ export async function handleDiagnostics(deps: DiagnosticsDeps, req: Request, res
     // resolve from the verified release location instead of adjacent to
     // this module; a miss/parse failure/validation mismatch is an explicit
     // diagnostic state, never a silent fallback.
-    const generationExpectedBuildId = (() => {
-      const active = (generationRecord as Record<string, unknown> | undefined)?.activeBuildId;
-      const requested = (generationRecord as Record<string, unknown> | undefined)?.requestedBuildId;
-      if (typeof active === "string" && active.length > 0) return active;
-      if (typeof requested === "string" && requested.length > 0) return requested;
-      return undefined;
-    })();
+    // The expected build identity comes from the live deployment authority
+    // (runtime lock → server identity → committed service manifest). A tmux
+    // generation.json record is used only when it is the sole evidence, and a
+    // record from another deployment track is reported as historical rather
+    // than compared as live authority.
+    const generationAuthority = resolveGenerationAuthority(config.stateDir);
+    const generationExpectedBuildId = generationAuthority.activeBuildId
+      ?? (() => {
+        const requested = (generationRecord as Record<string, unknown> | undefined)?.requestedBuildId;
+        return typeof requested === "string" && requested.length > 0 ? requested : undefined;
+      })();
     const releaseBuild = resolveReleaseBuildMeta({
       moduleDir: deps.buildMetaModuleDir ?? dirname(fileURLToPath(import.meta.url)),
       expectedBuildId: generationExpectedBuildId,
@@ -401,6 +406,16 @@ export async function handleDiagnostics(deps: DiagnosticsDeps, req: Request, res
       maintenance: { ...deps.maintenanceStats },
       snapshotStore: await deps.snapshotStoreDiagnostics(),
       generation: generationRecord,
+      generationAuthority: {
+        activeBuildId: generationAuthority.activeBuildId,
+        generationId: generationAuthority.generationId,
+        artifactPath: generationAuthority.artifactPath,
+        source: generationAuthority.source,
+        generationRecordSameTrack: generationAuthority.generationRecordSameTrack,
+        generationRecordActiveBuildId: generationAuthority.generationRecordActiveBuildId,
+        generationRecordStatus: generationAuthority.generationRecordStatus,
+        detail: generationAuthority.detail,
+      },
       supervisor: supervisorStatus,
       ingress: await readIngressManagementProjection(config),
       heapUsed: memUsage.heapUsed,

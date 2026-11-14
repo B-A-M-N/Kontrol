@@ -260,6 +260,19 @@ function summarizeDiagnostics(value) {
       status: value.generation.status,
       activeBuildId: value.generation.activeBuildId,
     } : undefined,
+    // The authoritative active generation (runtime lock → server identity →
+    // committed service manifest). The raw generation record above is kept for
+    // history only: a tmux record from another deployment track is not live
+    // authority for a systemd deployment.
+    generationAuthority: value.generationAuthority ? {
+      activeBuildId: value.generationAuthority.activeBuildId,
+      generationId: value.generationAuthority.generationId,
+      artifactPath: value.generationAuthority.artifactPath,
+      source: value.generationAuthority.source,
+      generationRecordSameTrack: value.generationAuthority.generationRecordSameTrack,
+      generationRecordActiveBuildId: value.generationAuthority.generationRecordActiveBuildId,
+      generationRecordStatus: value.generationAuthority.generationRecordStatus,
+    } : undefined,
   };
 }
 
