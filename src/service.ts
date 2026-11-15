@@ -721,7 +721,10 @@ export function renderUserServiceUnit(options: {
     "[Unit]",
     "Description=Kontrol local MCP core",
     "PartOf=kontrol.target",
-    "After=default.target",
+    // No After=default.target: default.target wants this aggregate target,
+    // which wants/requires this core, so ordering the core after
+    // default.target creates a boot-time cycle that makes systemd drop
+    // kontrol.target (verified live on systemd 249).
     "StartLimitIntervalSec=60",
     "StartLimitBurst=5",
     "",

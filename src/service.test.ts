@@ -11,7 +11,7 @@ import { captureMigrationBackup } from "./db/deployment-backup.js";
 import { acquireDeploymentLock, releaseDeploymentLock } from "./deployment-lock.js";
 import { readInstalledPort } from "./service.js";
 import { LATEST_SCHEMA_VERSION } from "./db/migrations.js";
-import { probeTunnelChannel, readServiceBuild, recoverTunnel, renderServiceComponentUnit, renderUserServiceUnit, requireTunnelReviewerWiring, runServiceCommand, servicePaths, waitForCoreReady, withTunnelReviewerAuth } from "./service.js";
+import { probeTunnelChannel, readServiceBuild, recoverTunnel, renderKontrolTargetUnit, renderServiceComponentUnit, renderUserServiceUnit, requireTunnelReviewerWiring, runServiceCommand, servicePaths, waitForCoreReady, withTunnelReviewerAuth } from "./service.js";
 import { writeKontrolAuth, writeKontrolConfig } from "./user-config.js";
 
 // Seal a fixture artifact with its real content identity (tree hash over
@@ -1285,6 +1285,76 @@ try {
       });
       assert.doesNotMatch(coreUnit, /ExecStartPre/);
       assert.match(coreUnit, /PartOf=kontrol\.target/);
+    }
+
+    // 22b. The generated boot graph must be acyclic. default.target wants the
+    // aggregate target, the target wants/requires the core, and the core must
+    // not order itself after default.target: that cycle made systemd delete
+    // kontrol.target at boot ("Found ordering cycle on kontrol.target/start"),
+    // leaving the aggregate inactive while the members kept running.
+    // systemd-analyze verify does not report this cycle (checked on systemd
+    // 249), so the rendered graph is checked directly.
+    {
+      const coreUnit = renderUserServiceUnit({
+        serviceName: "kontrol-core.service",
+        artifactPath: "/a",
+        buildId: "b",
+        schemaVersion: 1,
+        maxReadableSchemaVersion: 1,
+        deploymentId: "d",
+        stateDir: "/s",
+        environmentFile: "/e",
+        workingDirectory: "/w",
+      });
+      const tunnelUnit = renderServiceComponentUnit(
+        { name: "tunnel", kind: "tunnel", command: ["tunnel-client", "run"] },
+        { artifactPath: "/a", buildId: "b", environmentFile: "/e", workingDirectory: "/w" },
+      );
+      const targetUnit = renderKontrolTargetUnit(["kontrol-tunnel.service"], "kontrol-core.service");
+      const unitTexts: Record<string, string> = {
+        "default.target": "",
+        "kontrol.target": targetUnit,
+        "kontrol-core.service": coreUnit,
+        "kontrol-tunnel.service": tunnelUnit,
+      };
+      // Edge A -> B means "starting A pulls/orders B" (After/Wants/Requires),
+      // and WantedBy in [Install] contributes B -> A.
+      const edges = new Map<string, Set<string>>();
+      const addEdge = (from: string, to: string) => {
+        const set = edges.get(from) ?? new Set<string>();
+        set.add(to);
+        edges.set(from, set);
+      };
+      for (const [name, text] of Object.entries(unitTexts)) {
+        for (const line of text.split("\n")) {
+          const dependency = /^(After|Wants|Requires)=(.*)$/.exec(line.trim());
+          if (dependency) for (const dep of dependency[2].split(/\s+/).filter(Boolean)) addEdge(name, dep);
+          const before = /^Before=(.*)$/.exec(line.trim());
+          if (before) for (const dep of before[1].split(/\s+/).filter(Boolean)) addEdge(dep, name);
+          const wantedBy = /^WantedBy=(.*)$/.exec(line.trim());
+          if (wantedBy) for (const dep of wantedBy[1].split(/\s+/).filter(Boolean)) addEdge(dep, name);
+        }
+      }
+      // Kahn's algorithm: a directed cycle leaves nodes unprocessed.
+      const indegree = new Map<string, number>();
+      for (const node of Object.keys(unitTexts)) indegree.set(node, 0);
+      for (const tos of edges.values()) for (const to of tos) indegree.set(to, (indegree.get(to) ?? 0) + 1);
+      const queue = [...indegree.entries()].filter(([, degree]) => degree === 0).map(([node]) => node);
+      let processed = 0;
+      while (queue.length > 0) {
+        const node = queue.shift()!;
+        processed += 1;
+        for (const next of edges.get(node) ?? []) {
+          const degree = (indegree.get(next) ?? 0) - 1;
+          indegree.set(next, degree);
+          if (degree === 0) queue.push(next);
+        }
+      }
+      assert.equal(processed, Object.keys(unitTexts).length,
+        "generated unit dependency graph is acyclic (default.target -> kontrol.target -> core/tunnel)");
+      // Core-before-tunnel ordering is preserved.
+      assert.match(tunnelUnit, /After=kontrol-core\.service/);
+      assert.match(targetUnit, /Requires=kontrol-core\.service/);
     }
 
     // 23. wait-core-ready classifies identity on flags, not environment:
