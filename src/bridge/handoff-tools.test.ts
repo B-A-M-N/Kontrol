@@ -23,7 +23,7 @@ try {
     .prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values ('wsess-handoff', 'ws-handoff', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
     .run();
   const routes = createReviewRouteStore(db);
-  const ownerContextId = mcpOwnerContextId({ conversationId: "conv-b", principalId: "user-a" })!;
+  const ownerContextId = mcpOwnerContextId({ mcpSessionId: "mcp-reviewer-1", principalId: "user-a" })!;
   const route = routes.configure({
     workSessionId: "wsess-handoff",
     ownerPrincipalId: "user-a",

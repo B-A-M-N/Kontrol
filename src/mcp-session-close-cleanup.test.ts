@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "./server.js";
 import { loadConfig } from "./config.js";
+import { openDatabase } from "./db/client.js";
+import { ReviewerContextStore } from "./mcp/context-authority.js";
 
 const root = mkdtempSync(join(tmpdir(), "kontrol-session-close-root-"));
 const stateDir = mkdtempSync(join(tmpdir(), "kontrol-session-close-state-"));
@@ -29,6 +31,7 @@ const config = loadConfig({
   KONTROL_MCP_REUSABLE_SESSION_IDLE_MS: "3600000",
   KONTROL_MCP_SESSION_REAPER_INTERVAL_MS: "60000",
   KONTROL_DIAGNOSTICS_SECRET: "session-close-test-secret",
+  KONTROL_TUNNEL_REVIEWER_SECRET: "session-close-reviewer-secret",
 });
 
 const running = createServer(config);
@@ -38,8 +41,12 @@ const address = httpServer.address();
 assert.ok(address && typeof address === "object");
 const url = `http://127.0.0.1:${address.port}/mcp`;
 
+const ctxDb = openDatabase(stateDir);
+const ctxStore = new ReviewerContextStore(ctxDb);
+const capOrderly = ctxStore.issueContext({ principalId: "tunnel-reviewer", scopeKind: "scoped" });
+
 let nextId = 0;
-async function rpc(method: string, params: Record<string, unknown>, sessionId?: string, conversationId?: string): Promise<{ response: Response; payload?: any; sessionId?: string }> {
+async function rpc(method: string, params: Record<string, unknown>, sessionId?: string, conversationId?: string, reviewerContextToken?: string): Promise<{ response: Response; payload?: any; sessionId?: string }> {
   const response = await fetch(url, {
     method: "POST",
     headers: {
@@ -47,6 +54,11 @@ async function rpc(method: string, params: Record<string, unknown>, sessionId?: 
       accept: "application/json, text/event-stream",
       ...(sessionId ? { "mcp-session-id": sessionId } : {}),
       ...(conversationId ? { "x-kontrol-conversation-id": conversationId } : {}),
+      ...(reviewerContextToken ? {
+        "x-kontrol-tunnel-reviewer": "session-close-reviewer-secret",
+        "x-kontrol-reviewer-context": reviewerContextToken,
+        "x-kontrol-client-instance": "close-orderly-instance",
+      } : {}),
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++nextId, method, params }),
   });
@@ -62,16 +74,16 @@ async function rpc(method: string, params: Record<string, unknown>, sessionId?: 
   };
 }
 
-async function openSession(conversationId?: string): Promise<string> {
+async function openSession(conversationId?: string, reviewerContextToken?: string): Promise<string> {
   const initialized = await rpc("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},
     clientInfo: { name: "session-close-client", version: "1.0.0" },
-  }, undefined, conversationId);
+  }, undefined, conversationId, reviewerContextToken);
   assert.equal(initialized.response.status, 200, JSON.stringify(initialized.payload));
   const sessionId = initialized.sessionId;
   assert.ok(sessionId, "initialize did not return mcp-session-id");
-  const notification = await rpc("notifications/initialized", {}, sessionId, conversationId);
+  const notification = await rpc("notifications/initialized", {}, sessionId, conversationId, reviewerContextToken);
   assert.ok([200, 202].includes(notification.response.status));
   return sessionId;
 }
@@ -102,7 +114,7 @@ function hasSession(diag: any, sessionId: string): boolean {
 try {
   // An orderly MCP DELETE drives transport.close() -> onclose. Cleanup must
   // remove the session from the map using the callback-bound ID.
-  const orderly = await openSession("close-orderly");
+  const orderly = await openSession("close-orderly", capOrderly.token);
   const withOrderly = await diagnostics();
   assert.ok(hasSession(withOrderly, orderly), "session is registered before close");
   const deleteOrderly = await fetch(url, { method: "DELETE", headers: { "mcp-session-id": orderly } });
@@ -113,7 +125,7 @@ try {
   assert.ok(!hasSession(afterOrderly, orderly),
     `close must delete the session map entry via the callback-bound ID; sessions: ${JSON.stringify(afterOrderly.mcpSessionMetrics?.sessions?.map((s: any) => s.sessionLabel))}`);
   assert.ok((afterOrderly.mcpSessionMetrics?.logicalContinuity?.records ?? []).some(
-    (record: any) => record.identity === "conversation:close-orderly" && record.activeTransportCount === 0,
+    (record: any) => record.identity === capOrderly.record.ownerContextId && record.activeTransportCount === 0,
   ), "close must detach logical continuity for the closed transport");
 
   // Closing one GET SSE response is not session termination. The shared MCP

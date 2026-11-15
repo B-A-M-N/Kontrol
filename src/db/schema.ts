@@ -1276,3 +1276,42 @@ export const agentPtyBindings = sqliteTable("agent_pty_bindings", {
   index("agent_pty_bindings_run_idx").on(table.runId, table.processGeneration),
   index("agent_pty_bindings_status_idx").on(table.status, table.updatedAt),
 ]);
+
+/**
+ * Server-issued, revocable reviewer/owner context capabilities.
+ * Replaces client-supplied conversation headers as an authorization boundary.
+ */
+export const reviewerContexts = sqliteTable("reviewer_contexts", {
+  id: text("id").primaryKey(),
+  principalId: text("principal_id").notNull(),
+  scopeKind: text("scope_kind").notNull(),
+  scopeRef: text("scope_ref"),
+  routeEpoch: integer("route_epoch"),
+  generation: integer("generation").notNull().default(1),
+  tokenHash: text("token_hash").notNull().unique(),
+  ownerContextId: text("owner_context_id").notNull(),
+  conversationLabel: text("conversation_label"),
+  expiresAt: text("expires_at").notNull(),
+  revokedAt: text("revoked_at"),
+  createdAt: text("created_at").notNull(),
+}, (table) => [
+  index("reviewer_contexts_principal_idx").on(table.principalId, table.revokedAt, table.expiresAt),
+  index("reviewer_contexts_owner_idx").on(table.ownerContextId),
+]);
+
+/**
+ * Audit trail for authorized, unambiguous migrations of legacy conversation-derived
+ * owner records to v2 server-issued owner identities.
+ */
+export const ownershipMigrations = sqliteTable("ownership_migrations", {
+  id: text("id").primaryKey(),
+  legacyOwnerContextId: text("legacy_owner_context_id").notNull(),
+  targetOwnerContextId: text("target_owner_context_id").notNull(),
+  migratedByPrincipalId: text("migrated_by_principal_id").notNull(),
+  scopeKind: text("scope_kind").notNull(),
+  scopeId: text("scope_id").notNull(),
+  createdAt: text("created_at").notNull(),
+}, (table) => [
+  uniqueIndex("ownership_migrations_scope_unique").on(table.scopeKind, table.scopeId),
+  index("ownership_migrations_legacy_idx").on(table.legacyOwnerContextId),
+]);

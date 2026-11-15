@@ -23,16 +23,16 @@ const config = loadConfig({
   PORT: "1",
 });
 const workspace = workspaceStore.createSession({ id: "workspace-owner-review", root });
-const session = workSessions.create({ workspaceSessionId: workspace.id, submittedBy: "mcp", ownerContextId: "conversation:owner-b", principalId: "principal-owner" });
+const session = workSessions.create({ workspaceSessionId: workspace.id, submittedBy: "mcp", ownerContextId: "v2:context:owner-b", principalId: "principal-owner" });
 const bridgeBase = {
   workspaces: { getWorkspace: () => { throw new Error("not used"); } },
   workSessions,
   principalRole: "reviewer" as const,
 } as unknown as BridgeConfig;
-const scoped = requireWorkSessionRead({ ...bridgeBase, connectionConversationId: "owner-a" }, session.id);
+const scoped = requireWorkSessionRead({ ...bridgeBase, connectionContext: { trustedOwnerContextId: "v2:context:owner-a" } }, session.id);
 assert.equal(scoped?.isError, true, "owner A must not read owner B work-session details");
 assert.match(scoped?.content[0]?.text ?? "", /cross-conversation/);
-const owner = requireWorkSessionRead({ ...bridgeBase, connectionConversationId: "owner-b" }, session.id);
+const owner = requireWorkSessionRead({ ...bridgeBase, connectionContext: { trustedOwnerContextId: "v2:context:owner-b" } }, session.id);
 assert.equal(owner, null, "owner B can read its own work session");
 const globalReviewer = requireWorkSessionRead({ ...bridgeBase }, session.id);
 assert.equal(globalReviewer, null, "ownerless reviewer retains the explicit global review surface");

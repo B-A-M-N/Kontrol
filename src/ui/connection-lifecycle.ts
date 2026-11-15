@@ -14,8 +14,8 @@ import type { WorkSessionViewState } from "./session-view-types.js";
 
 export interface LifecycleHost {
   getActiveWorkspaceId(): string | null;
-  setApprovalRecoveryState(v: "healthy" | "degraded" | "forbidden" | "disconnected"): void;
-  approvalRecoveryState(): "healthy" | "degraded" | "forbidden" | "disconnected";
+  setApprovalRecoveryState(v: "healthy" | "recovering" | "degraded" | "forbidden" | "disconnected"): void;
+  approvalRecoveryState(): "healthy" | "recovering" | "degraded" | "forbidden" | "disconnected";
   queueSessionRehydration(): void;
   scheduleRender(): void;
   selectWorkSession(workSessionId: string): void;
@@ -259,16 +259,24 @@ export function renderApprovalCenterView(view: WorkSessionViewState): void {
 
 /** P1: explicit approval-recovery health indicator with a manual retry. */
 export function renderApprovalRecoveryIndicator(): HTMLElement {
+  const state = host.approvalRecoveryState();
   const indicator = element("div", { className: "session-notice warning", role: "status" });
-  const message = host.approvalRecoveryState() === "forbidden"
-    ? "Reviewer authorization failed: approval recovery is unavailable."
-    : host.approvalRecoveryState() === "disconnected"
-      ? "Approval recovery unavailable: the host connection is down."
-      : "Approval recovery unavailable: pending approvals may be stale.";
+  const message = state === "recovering"
+    ? "Recovering pending approvals..."
+    : state === "forbidden"
+      ? "Reviewer authorization failed: approval recovery is unavailable."
+      : state === "disconnected"
+        ? "Approval recovery unavailable: the host connection is down."
+        : "Approval recovery unavailable: pending approvals may be stale.";
   indicator.append(element("span", { text: message }));
-  const retry = element("button", { className: "notice-action", type: "button", text: "Retry" });
+  const retry = element("button", {
+    className: "notice-action",
+    type: "button",
+    text: state === "recovering" ? "Recovering..." : "Retry",
+    disabled: state === "recovering",
+  });
   retry.addEventListener("click", () => {
-    host.setApprovalRecoveryState("healthy");
+    host.setApprovalRecoveryState("recovering");
     host.queueSessionRehydration();
     host.scheduleRender();
   });

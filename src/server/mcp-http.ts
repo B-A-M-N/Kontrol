@@ -887,8 +887,8 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           const activityAt = Date.now();
           sessionState.lastTransportActivityAt = activityAt;
           if (!requestIsSseStream) sessionState.lastApplicationActivityAt = activityAt;
-          if (sessionState.identitySource !== "client_info_fallback") {
-            logicalContinuity.touch(sessionState.logicalClientId, sessionState.sessionId, activityAt);
+          if (sessionState.trustedOwnerContextId && sessionState.identitySource !== "client_info_fallback") {
+            logicalContinuity.touch(sessionState.trustedOwnerContextId, sessionState.sessionId, activityAt);
           }
           sessionRequestClass = requestIsSseStream ? "stream" : requestIsWaiter ? "waiter" : "execution";
           if (sessionRequestClass === "stream") {
@@ -928,8 +928,8 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
             const activityAt = Date.now();
             sessionState.lastTransportActivityAt = activityAt;
             sessionState.lastApplicationActivityAt = activityAt;
-            if (sessionState.identitySource !== "client_info_fallback") {
-              logicalContinuity.touch(sessionState.logicalClientId, sessionState.sessionId, activityAt);
+            if (sessionState.trustedOwnerContextId && sessionState.identitySource !== "client_info_fallback") {
+              logicalContinuity.touch(sessionState.trustedOwnerContextId, sessionState.sessionId, activityAt);
             }
           }
           // P0 resource admission: bounded even on the session fast path —
@@ -1053,7 +1053,8 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 peerAuthorizationRevision: peerPrincipal?.grantRevision,
                 peerAuthorizationHash: peerPrincipal?.grantHash,
                 conversationId: requestConversationId,
-                approvalCorrelationId: clientIdentity.source === "client_info_fallback" ? undefined : clientId,
+                trustedOwnerContextId: connectionContext.trustedOwnerContextId,
+                approvalCorrelationId: connectionContext.reviewerContextId,
                 workSessionId: connectionContext.workSessionId,
                 createdAt: Date.now(),
                 lastTransportActivityAt: Date.now(),
@@ -1080,9 +1081,9 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               catalogRefreshStats(createdState);
               if (sessionMcpServer) mcpServers.set(newSessionId, sessionMcpServer);
               let continuityAttachment: ReturnType<LogicalContinuityIndex["attach"]> | undefined;
-              if (requestConversationId && clientIdentity.source !== "client_info_fallback") {
+              if (connectionContext.trustedOwnerContextId && clientIdentity.source !== "client_info_fallback") {
                 continuityAttachment = logicalContinuity.attach({
-                  identity: clientId,
+                  identity: connectionContext.trustedOwnerContextId,
                   source: clientIdentity.source,
                   transportId: newSessionId,
                 });
@@ -1093,11 +1094,14 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               // to be safe; tool ownership must never fall back to the
               // workspace merely because that property is not populated yet.
               connectionContext.mcpSessionId = newSessionId;
+              connectionContext.transportSessionId = newSessionId;
               connectionContext.mcpSessionLabel = mcpSessions.get(newSessionId)?.sessionLabel;
               connectionContext.conversationId = mcpSessions.get(newSessionId)?.conversationId;
+              connectionContext.conversationLabel = mcpSessions.get(newSessionId)?.conversationId;
               connectionContext.approvalCorrelationId = mcpSessions.get(newSessionId)?.approvalCorrelationId;
               recordMcpSessionCreated(clientId);
               if (continuityAttachment?.reconnect) {
+                deps.recordMcpConnectionEvent?.({ kind: "reconnect_attempt", requestKind: "initialize" });
                 deps.recordFreshInitialization?.(true, Math.round(performance.now() - requestStartedAt));
                 logEvent(config.logging, "info", "mcp_logical_continuity_reconnected", {
                   requestId,
@@ -1240,8 +1244,10 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           ?? (transport.sessionId ? mcpSessions.get(transport.sessionId) : undefined);
         if (state) {
           connectionContext.mcpSessionId = state.sessionId;
+          connectionContext.transportSessionId = state.sessionId;
           connectionContext.mcpSessionLabel = state.sessionLabel;
           connectionContext.conversationId = state.conversationId;
+          connectionContext.conversationLabel = state.conversationId;
           connectionContext.approvalCorrelationId = state.approvalCorrelationId;
         }
         const transportConnectMs = performance.now() - transportConnectStarted;
@@ -1346,9 +1352,12 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
       await mcpRequestContext.run({
         signal: requestAbort.signal,
         mcpSessionId: sessionId,
+        transportSessionId: sessionId,
         mcpRequestId: requestId,
         conversationId: sessionState?.conversationId,
+        conversationLabel: sessionState?.conversationId,
         principalId: sessionState?.authenticatedPrincipalId,
+        trustedOwnerContextId: sessionState?.trustedOwnerContextId,
         approvalCorrelationId: sessionState?.approvalCorrelationId,
         onPolicyWaitStart,
         onPolicyWaitEnd,
@@ -1482,8 +1491,8 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           const activityAt = Date.now();
           state.lastTransportActivityAt = activityAt;
           if (sessionRequestClass !== "stream") state.lastApplicationActivityAt = activityAt;
-          if (state.identitySource !== "client_info_fallback") {
-            logicalContinuity.touch(state.logicalClientId, state.sessionId, activityAt);
+          if (state.trustedOwnerContextId && state.identitySource !== "client_info_fallback") {
+            logicalContinuity.touch(state.trustedOwnerContextId, state.sessionId, activityAt);
           }
         }
       }

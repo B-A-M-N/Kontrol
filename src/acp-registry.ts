@@ -45,18 +45,27 @@ function acpOutputText(value: unknown): string {
     .join("\n");
 }
 
-function withFinalOutput(source: Record<string, unknown>, outputText: string): Record<string, unknown> {
+function withFinalOutput(
+  source: Record<string, unknown>,
+  outputText: string,
+  meta?: { truncated: boolean; originalBytes: number; originalSha256: string },
+): Record<string, unknown> {
   return {
     ...source,
     output: [{
       role: "agent",
       parts: [{ content_type: "text/plain", content: outputText }],
     }],
+    ...(meta ? { kontrolOutputMeta: meta } : {}),
   };
 }
 
-function serializedUtf8(source: Record<string, unknown>, outputText: string): string {
-  return JSON.stringify(withFinalOutput(source, outputText));
+function serializedUtf8(
+  source: Record<string, unknown>,
+  outputText: string,
+  meta?: { truncated: boolean; originalBytes: number; originalSha256: string },
+): string {
+  return JSON.stringify(withFinalOutput(source, outputText, meta));
 }
 
 /** Fit the output by measuring the actual UTF-8 JSON serialization. */
@@ -64,12 +73,16 @@ function fitSerializedOutput(source: Record<string, unknown>, outputText: string
   const full = serializedUtf8(source, outputText);
   if (Buffer.byteLength(full, "utf8") <= FINAL_RESULT_MAX_BYTES) return full;
 
+  const originalBytes = Buffer.byteLength(outputText, "utf8");
+  const originalSha256 = createHash("sha256").update(outputText, "utf8").digest("hex");
+  const meta = { truncated: true, originalBytes, originalSha256 };
+
   let low = 0;
-  let high = Buffer.byteLength(outputText, "utf8");
-  let best = serializedUtf8(source, "");
+  let high = originalBytes;
+  let best = serializedUtf8(source, "", meta);
   while (low <= high) {
     const candidateBytes = Math.floor((low + high) / 2);
-    const candidate = serializedUtf8(source, truncateUtf8Tail(outputText, candidateBytes));
+    const candidate = serializedUtf8(source, truncateUtf8Tail(outputText, candidateBytes), meta);
     if (Buffer.byteLength(candidate, "utf8") <= FINAL_RESULT_MAX_BYTES) {
       best = candidate;
       low = candidateBytes + 1;
@@ -101,7 +114,92 @@ export function serializeFinalAcpResult(result: unknown, finalOutput?: string): 
   }
   const compactEncoded = fitSerializedOutput(compact, outputText);
   if (Buffer.byteLength(compactEncoded, "utf8") <= FINAL_RESULT_MAX_BYTES) return compactEncoded;
-  return serializedUtf8({}, "");
+  const originalBytes = Buffer.byteLength(outputText, "utf8");
+  const originalSha256 = createHash("sha256").update(outputText, "utf8").digest("hex");
+  return serializedUtf8({}, "", { truncated: true, originalBytes, originalSha256 });
+}
+
+export interface FinalAcpOutputInfo {
+  text: string;
+  totalBytes: number;
+  contentSha256: string;
+  storageTruncated: boolean;
+  originalBytes?: number;
+  originalSha256?: string;
+}
+
+/** Extract the persisted final ACP output text and truncation/digest metadata. */
+export function extractFinalAcpOutputInfo(outputJson: string | undefined, fallbackPreview?: string): FinalAcpOutputInfo {
+  let text = fallbackPreview ?? "";
+  let storageTruncated = false;
+  let originalBytes: number | undefined;
+  let originalSha256: string | undefined;
+
+  if (outputJson) {
+    try {
+      const parsed = JSON.parse(outputJson) as {
+        output?: unknown;
+        kontrolOutputMeta?: { truncated?: unknown; originalBytes?: unknown; originalSha256?: unknown };
+      };
+      const extracted = acpOutputText(parsed.output);
+      if (extracted || fallbackPreview === undefined) text = extracted;
+      if (parsed.kontrolOutputMeta && typeof parsed.kontrolOutputMeta === "object") {
+        storageTruncated = parsed.kontrolOutputMeta.truncated === true;
+        if (typeof parsed.kontrolOutputMeta.originalBytes === "number") {
+          originalBytes = parsed.kontrolOutputMeta.originalBytes;
+        }
+        if (typeof parsed.kontrolOutputMeta.originalSha256 === "string") {
+          originalSha256 = parsed.kontrolOutputMeta.originalSha256;
+        }
+      }
+    } catch {
+      // Fallback to preview if stored JSON is malformed.
+    }
+  }
+
+  const totalBytes = Buffer.byteLength(text, "utf8");
+  const contentSha256 = createHash("sha256").update(text, "utf8").digest("hex");
+  return {
+    text,
+    totalBytes,
+    contentSha256,
+    storageTruncated,
+    ...(originalBytes !== undefined ? { originalBytes } : {}),
+    ...(originalSha256 !== undefined ? { originalSha256 } : {}),
+  };
+}
+
+/** Slice a UTF-8 string by byte offset and byte limit aligned on codepoint boundaries. */
+export function sliceUtf8Page(
+  text: string,
+  offset: number,
+  limit: number,
+): { text: string; totalBytes: number; returnedBytes: number; nextOffset?: number; truncated: boolean } {
+  const buf = Buffer.from(text, "utf8");
+  const totalBytes = buf.byteLength;
+  let start = Math.max(0, Math.min(offset, totalBytes));
+  while (start > 0 && start < totalBytes && (buf[start]! & 0xc0) === 0x80) start += 1;
+
+  const boundedLimit = Math.max(1, limit);
+  let end = Math.min(totalBytes, start + boundedLimit);
+  if (end < totalBytes) {
+    while (end > start && (buf[end]! & 0xc0) === 0x80) end -= 1;
+    if (end === start) {
+      end = Math.min(totalBytes, start + 1);
+      while (end < totalBytes && (buf[end]! & 0xc0) === 0x80) end += 1;
+    }
+  }
+
+  const pageText = buf.subarray(start, end).toString("utf8");
+  const returnedBytes = end - start;
+  const hasMore = end < totalBytes;
+  return {
+    text: pageText,
+    totalBytes,
+    returnedBytes,
+    ...(hasMore ? { nextOffset: end } : {}),
+    truncated: hasMore,
+  };
 }
 
 export interface AgentRegistration {

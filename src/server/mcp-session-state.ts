@@ -48,6 +48,7 @@ export interface McpSessionState {
   /** Grant hash binding peer MCP sessions to their initialized grant set. */
   peerAuthorizationHash?: string;
   conversationId?: string;
+  trustedOwnerContextId?: string;
   approvalCorrelationId?: string;
   /** Durable work session that authenticated this worker transport, if any. */
   workSessionId?: string;
@@ -295,31 +296,19 @@ export interface RunningServer {
 }
 
 export function logicalClientIdentity(req: Request): { id: string; source: McpSessionState["identitySource"] } {
-  // Reconnectable interactive ownership partitions an ALREADY-AUTHENTICATED
-  // principal by conversation. A conversation value never broadens
-  // authorization: it only narrows which transports share one logical owner,
-  // so two conversations of the same client cannot touch each other's direct
-  // processes or reattach to each other's pending approvals.
-  const suppliedConversation = conversationId(req);
-  // A verified peer credential is a first-class authenticated identity: the
-  // logical client IS the peer principal. Unlike the OAuth branch, no
-  // conversation narrowing applies — user-supplied conversation correlation
-  // remains correlation only and never partitions or broadens peer identity.
+  // Client-supplied conversation headers (`x-kontrol-conversation-id`,
+  // `x-openai-conversation-id`) are attribution metadata only and NEVER
+  // participate in logical ownership or authorization identity.
   if (req.peerPrincipal) {
     return { id: req.peerPrincipal.principalId, source: "peer" };
   }
   if (req.auth?.clientId) {
-    return suppliedConversation
-      ? { id: `oauth:${req.auth.clientId}|conversation:${suppliedConversation}`, source: "oauth" }
-      : { id: `oauth:${req.auth.clientId}`, source: "oauth" };
+    return { id: `oauth:${req.auth.clientId}`, source: "oauth" };
   }
   const supplied = req.header("x-kontrol-client-instance")?.trim();
   if (supplied) {
-    return suppliedConversation
-      ? { id: `instance:${supplied.slice(0, 200)}|conversation:${suppliedConversation}`, source: "instance_header" }
-      : { id: `instance:${supplied.slice(0, 200)}`, source: "instance_header" };
+    return { id: `instance:${supplied.slice(0, 200)}`, source: "instance_header" };
   }
-  if (suppliedConversation) return { id: `conversation:${suppliedConversation}`, source: "conversation" };
   const clientInfo = (req.body as { params?: { clientInfo?: { name?: unknown; version?: unknown } } } | undefined)
     ?.params?.clientInfo;
   const name = typeof clientInfo?.name === "string" ? clientInfo.name : "unknown";

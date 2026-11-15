@@ -35,7 +35,7 @@ const eventStore = createEventStore(database);
 const policyEngine = createPolicyEngine({ defaultMode: "ask", toolRules: {}, pathRules: [] });
 const approvalRequests = createApprovalRequestManager(database);
 
-function reviewerServer(conversationId: string, role: "reviewer" | "worker" | "client" = "reviewer") {
+function reviewerServer(contextId: string, role: "reviewer" | "worker" | "client" = "reviewer", conversationId = contextId) {
   const server = fakeServer();
   registerPolicyTools(server as any, {
     eventStore,
@@ -43,7 +43,11 @@ function reviewerServer(conversationId: string, role: "reviewer" | "worker" | "c
     approvalRequests,
     principalRole: role,
     principalId: `test-${role}`,
-    connectionContext: { conversationId, mcpSessionId: `sess-${conversationId}-${role}` } as any,
+    connectionContext: {
+      conversationId,
+      trustedOwnerContextId: `v2:context:${contextId}`,
+      mcpSessionId: `sess-${contextId}-${role}`,
+    } as any,
   });
   return server;
 }
@@ -51,13 +55,13 @@ function reviewerServer(conversationId: string, role: "reviewer" | "worker" | "c
 const created = approvalRequests.create({
   kind: "agent_permission",
   workspaceSessionId: workspace.id,
-  ownerContextId: "conversation:conv-a",
+  ownerContextId: "v2:context:conv-a",
   principalId: "principal-a",
   title: "cross-conversation guarded op",
   waiterKey: "waiter-cross-conv",
 });
 
-const serverB = reviewerServer("conv-b");
+const serverB = reviewerServer("conv-b", "reviewer", "conv-a");
 const foreign = await serverB.handlers.get("provide_policy_approval")!({
   approvalId: created.approvalId,
   decision: "deny",

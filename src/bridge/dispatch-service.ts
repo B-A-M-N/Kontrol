@@ -351,7 +351,7 @@ export async function dispatchToRegisteredAgent(
     // The identity's task carries the SAME canonical intent (task +
     // mission-contract fingerprint) as the reservation fingerprint, so
     // one intent maps to one key and one reservation.
-    task: `${canonicalIntent}\n\n${workSessionInstructions(wsId, peer)}`,
+    task: `${canonicalIntent}\n\n${workSessionInstructions(wsId, peer, { task })}`,
   });
   const replay = checkDispatchReplay(config.agentRegistry, stableDispatchKey);
   if (replay.kind !== "none") {
@@ -463,7 +463,7 @@ export async function dispatchToRegisteredAgent(
         agentUrl: peer.url,
         agentName: selectedAgentName,
         agentId: peer.id,
-        task: `${dispatchTask}\n\n${workSessionInstructions(wsId, peer)}`,
+        task: `${dispatchTask}\n\n${workSessionInstructions(wsId, peer, { task })}`,
         workspaceSessionId,
         workSessionId: wsId,
         dispatchIdempotencyKey: stableDispatchKey,

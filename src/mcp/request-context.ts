@@ -8,9 +8,12 @@ import type { PolicyWaitContext, PolicyWaitOutcome } from "../policy-enforcement
 export interface McpRequestContext {
   signal: AbortSignal;
   mcpSessionId?: string;
+  transportSessionId?: string;
   mcpRequestId?: string;
   conversationId?: string;
+  conversationLabel?: string;
   principalId?: string;
+  trustedOwnerContextId?: string;
   approvalCorrelationId?: string;
   onPolicyWaitStart?: (context: PolicyWaitContext) => void | Promise<void>;
   onPolicyWaitEnd?: (context: PolicyWaitContext & { outcome: PolicyWaitOutcome }) => void | Promise<void>;

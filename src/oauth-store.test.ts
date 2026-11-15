@@ -160,6 +160,7 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 117, name: "review-mutation-reassessments" },
       { version: 118, name: "installation-binding" },
       { version: 119, name: "initial-dispatch-reservations" },
+      { version: 120, name: "reviewer-context-capabilities-and-ownership-migrations" },
     ]);
   } finally {
     database.close();

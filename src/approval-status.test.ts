@@ -43,7 +43,12 @@ function reviewerServer(conversationId: string, role: "reviewer" | "worker" | "c
     approvalRequests,
     principalRole: role,
     principalId: `test-${role}`,
-    connectionContext: { conversationId, mcpSessionId: `sess-${conversationId}-${role}` } as any,
+    connectionContext: {
+      authenticatedPrincipalId: `test-${role}`,
+      trustedOwnerContextId: `v2:context:${conversationId}`,
+      conversationId,
+      mcpSessionId: `sess-${conversationId}-${role}`,
+    } as any,
   });
   return server;
 }
@@ -56,7 +61,7 @@ const statusOf = (approvalId: string) =>
 const pending = approvalRequests.create({
   kind: "agent_permission",
   workspaceSessionId: workspace.id,
-  ownerContextId: "conversation:conv-a",
+  ownerContextId: "v2:context:conv-a",
   principalId: "principal-a",
   title: "status probe op",
   waiterKey: "waiter-status-probe",
@@ -87,7 +92,7 @@ assert.ok(typeof consumed.consumedAt === "string", "consumption carries a timest
 const deniedRow = approvalRequests.create({
   kind: "agent_permission",
   workspaceSessionId: workspace.id,
-  ownerContextId: "conversation:conv-a",
+  ownerContextId: "v2:context:conv-a",
   principalId: "principal-a",
   title: "denied probe op",
   waiterKey: "waiter-status-denied",

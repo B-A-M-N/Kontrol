@@ -386,6 +386,26 @@ export function createMcpServer(
     registerBridgeToolsFront(server, bridgeConfig);
   }
 
+  // Policy approval tools — register right after the front bridge slice and
+  // BEFORE workspace/back-slice tools so critical approval & recovery tools
+  // (open_approval_center, list_pending_approvals, get_approval_status,
+  // provide_policy_approval, list_policy_grants) always stay inside the
+  // capped ~55-tool host window.
+  if (policyEngine && eventStore) {
+    registerPolicyTools(server, {
+      db,
+      eventStore,
+      policyEngine,
+      approvalRequests,
+      workSessions,
+      principalRole: connectionContext?.authenticatedRole ?? "client",
+      principalId: mutationPrincipalId,
+      connectionContext,
+      ownerContextId: mcpOwnerContextId(connectionContext ?? {}),
+      mutationReceipts,
+    });
+  }
+
   const workspaceToolNames = registerWorkspaceTools(server, {
     config,
     workspaces,
@@ -599,24 +619,6 @@ export function createMcpServer(
   // the same single implementation in all modes.
   // P1-02: scheduled read-only execution policy is enforced at the tool boundary.
   registerProcessControlTools(server, config, workspaces, processSessions, workSessions, policyEnforcer, policyEngine, connectionContext, prepareForMutation, scheduledExecutionPolicyFor, reviewCheckpoints);
-
-  // Policy approval tools — available whenever policy engine is configured.
-  // The role is passed through from the authenticated transport: only a
-  // reviewer-authenticated session may decide approvals. Workers see the
-  // tools on some transports but are denied at execution by the role gate.
-  if (policyEngine && eventStore) {
-    registerPolicyTools(server, {
-      eventStore,
-      policyEngine,
-      approvalRequests,
-      workSessions,
-      principalRole: connectionContext?.authenticatedRole ?? "client",
-      principalId: mutationPrincipalId,
-      connectionContext,
-      ownerContextId: mcpOwnerContextId(connectionContext ?? {}),
-      mutationReceipts,
-    });
-  }
 
   // M5 WebUI visibility: reviewer/owner peer-status projection. The tool is
   // never in a peer capability profile (peer/tool-profile.ts) and the peer

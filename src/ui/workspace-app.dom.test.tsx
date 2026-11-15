@@ -349,7 +349,9 @@ const fakeApp = {
       return { isError: false, content: [], structuredContent: { status: "presented" } };
     }
     if (name === "await_workspace_events") {
-      if (workspaceId.startsWith("workspace-") && !parkedWorkspaceWatchers.has(workspaceId)) {
+      const timeoutMs = Number((request.arguments as { timeoutMs?: number } | undefined)?.timeoutMs ?? 0);
+      if ((timeoutMs === 0 && workspaceId !== "workspace-dom")
+        || (workspaceId.startsWith("workspace-") && !parkedWorkspaceWatchers.has(workspaceId))) {
         parkedWorkspaceWatchers.add(workspaceId);
         return { isError: false, content: [], structuredContent: { events: [], nextSeq: Number((request.arguments as { afterSeq?: number } | undefined)?.afterSeq ?? 0) } };
       }

@@ -557,12 +557,30 @@ export function renderPolicyApproval(view: WorkSessionViewState, approval: Polic
   const suppliedOptions = approval.options;
   const invalidOptions = suppliedOptions?.some((option) => option.scope === "work_session" && !approval.workSessionId) ?? false;
   if (!suppliedOptions?.length || invalidOptions) {
-    item.append(element("div", {
-      className: "feedback-error",
-      text: invalidOptions
-        ? "Approval options are inconsistent with the bound work session. No action is available until the server refreshes this request."
-        : "Approval options were not supplied by the server. No action is available (fail-closed).",
-    }));
+    item.append(title, metadata, detail);
+    if (approval.approvalRecoveryUnavailable) {
+      item.dataset.approvalCondition = "approval_recovery_unavailable";
+      item.append(element("div", {
+        className: "feedback-error",
+        text: `Authoritative approval options could not be retrieved (${approval.recoveryError ?? "recovery unavailable"}). Decision buttons remain disabled until options are retrieved from the server.`,
+      }));
+      const retry = element("button", {
+        className: "notice-action",
+        type: "button",
+        text: "Retry authoritative retrieval",
+      });
+      retry.addEventListener("click", () => {
+        host.rehydrateWorkspaceApprovals(view.workspaceSessionId);
+      });
+      item.append(retry);
+    } else {
+      item.append(element("div", {
+        className: "feedback-error",
+        text: invalidOptions
+          ? "Approval options are inconsistent with the bound work session. No action is available until the server refreshes this request."
+          : "Approval options were not supplied by the server. No action is available (fail-closed).",
+      }));
+    }
     if (approval.error) item.append(element("div", { className: "feedback-error", text: approval.error }));
     return item;
   }
@@ -760,11 +778,15 @@ export async function submitPolicyApproval(
   approvalId: string,
   decision: string,
 ): Promise<void> {
-  if (!host.getApp()) return;
+  if (!host.getApp() || !host.uiMutationsAllowed()) return;
+  const approval = view.policyApprovals.get(approvalId);
+  if (!approval) return;
+  const expectedWorkspaceId = view.workspaceSessionId ?? host.getActiveWorkspaceId();
+  if (approval.workspaceId && expectedWorkspaceId && approval.workspaceId !== expectedWorkspaceId) return;
+  if (!approval.options?.some((option) => option.id === decision)) return;
   // Duplicate clicks while a decision is in flight must not mint a second
   // attempt: the in-flight request keeps its idempotency key.
-  if (view.policyApprovals.get(approvalId)?.uiState === "submitting") return;
-  const approval = view.policyApprovals.get(approvalId);
+  if (approval.uiState === "submitting") return;
   // One idempotency key per {approvalId, decision} pair: reuse the stored
   // key only when retrying the identical decision whose outcome is still
   // unknown. A changed decision mints a distinct key — the server rejects

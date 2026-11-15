@@ -13,7 +13,9 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
-import { requireWorkSessionRead } from "./shared.js";
+import { extractFinalAcpOutputInfo, sliceUtf8Page } from "../acp-registry.js";
+import { evaluateAuditCompleteness } from "../mission/audit-completeness.js";
+import { requireWorkSessionRead, reviewerAuthorityDenial } from "./shared.js";
 import { workSessionTerminalOutcome } from "../work-session-lifecycle.js";
 import { z } from "zod/v4";
 
@@ -34,6 +36,11 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
   if (!session) return undefined;
 
   const run = config.agentRegistry.getRunByWorkSessionId(sessionId);
+  const runOutputInfo = run ? extractFinalAcpOutputInfo(run.outputJson, run.outputPreview) : undefined;
+  const previewBytes = Buffer.byteLength(run?.outputPreview ?? "", "utf8");
+  const outputPreviewTruncated = Boolean(
+    run && runOutputInfo && (previewBytes < runOutputInfo.totalBytes || runOutputInfo.storageTruncated),
+  );
   const dispatchAttempt = run
     ? config.agentRegistry.getLatestDispatchAttemptForRun(run.runId)
     : undefined;
@@ -82,7 +89,33 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
 
   const supervisor = config.supervisorRuns?.getByWorkSession(sessionId);
   const mission = config.missionLedger?.getMissionByWorkSession(sessionId);
+  const missionPacket = mission ? config.missionLedger?.getPacket(sessionId) : undefined;
   const missionReceipt = config.missionLedger?.getResultReceipt(sessionId);
+  const inspectedPaths = [
+    ...(latestSubmission?.files ?? []).map((f) => f.path),
+    ...toolActivity.map((t) => t.path).filter((p): p is string => Boolean(p)),
+  ];
+  const uninspectedCriteria = (missionPacket?.criterionStates ?? [])
+    .filter((c) => c.status !== "verified")
+    .map((c) => `criterion:${c.criterionId}:${c.status}`);
+  const auditCompleteness = evaluateAuditCompleteness({
+    source: run ? `acp:${run.agentName}:${run.runId}` : `work_session:${session.id}`,
+    revision: latestSubmission?.snapshotRef
+      ?? (run ? `run:${run.runId}:attempt:${run.attemptNumber}` : `epoch:${session.reviewEpoch}`),
+    truncated: Boolean(runOutputInfo?.storageTruncated),
+    continuationPending: session.status === "in_progress"
+      || session.status === "resuming"
+      || session.status === "cancelling"
+      || Boolean(supervisor && !["completed", "failed", "cancelled", "stopped", "paused"].includes(supervisor.status)),
+    inspectedComponents: inspectedPaths,
+    uninspectedComponents: uninspectedCriteria,
+    evidenceReferences: [
+      run?.runId,
+      latestSubmission?.id,
+      missionReceipt?.completionReport?.id,
+      ...(missionReceipt?.verificationEvidenceIds ?? []),
+    ].filter((v): v is string => Boolean(v)),
+  });
 
   const submissionSummary = latestSubmission ? parseJsonSafe(latestSubmission.summaryJson) : {};
   const failures: Array<{ source: string; message: string }> = [];
@@ -118,6 +151,15 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
       attemptNumber: run.attemptNumber,
       errorMessage: run.errorMessage,
       outputPreview: run.outputPreview,
+      outputPreviewTruncated,
+      outputTotalBytes: runOutputInfo?.totalBytes,
+      outputSha256: runOutputInfo?.contentSha256,
+      outputStorageTruncated: runOutputInfo?.storageTruncated,
+      ...(outputPreviewTruncated
+        ? {
+            fullOutputHint: `Preview only (${previewBytes} of ${runOutputInfo?.totalBytes ?? previewBytes} bytes). Call get_acp_run_output({ runId: "${run.runId}", offset: 0, limit: 16384 }) to read the full persisted output.`,
+          }
+        : {}),
       lastHeartbeatAt: run.lastHeartbeatAt,
       workerLeaseUntil: run.workerLeaseUntil,
       createdAt: run.createdAt,
@@ -212,6 +254,7 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
       status: terminalOutcome?.status ?? session.status,
       terminalEventType: terminalEvent?.type,
     },
+    auditCompleteness,
     failures,
   };
 }
@@ -252,6 +295,11 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           attemptNumber: z.number(),
           errorMessage: z.string().optional(),
           outputPreview: z.string().optional(),
+          outputPreviewTruncated: z.boolean().optional(),
+          outputTotalBytes: z.number().int().nonnegative().optional(),
+          outputSha256: z.string().optional(),
+          outputStorageTruncated: z.boolean().optional(),
+          fullOutputHint: z.string().optional(),
           lastHeartbeatAt: z.string().optional(),
           workerLeaseUntil: z.string().optional().nullable(),
           createdAt: z.string(),
@@ -355,6 +403,16 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           status: z.string(),
           terminalEventType: z.string().optional(),
         }),
+        auditCompleteness: z.object({
+          source: z.string(),
+          revision: z.string(),
+          inspectionComplete: z.boolean(),
+          truncated: z.boolean(),
+          continuationPending: z.boolean(),
+          inspectedComponents: z.array(z.string()),
+          uninspectedComponents: z.array(z.string()),
+          evidenceReferences: z.array(z.string()),
+        }),
         failures: z.array(z.object({ source: z.string(), message: z.string() })),
       },
       _meta: {},
@@ -370,12 +428,74 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       const text = [
         `Work result for ${projection.session.sessionId}: status=${projection.session.status} dispatch=${projection.dispatch.status} outcome=${projection.outcome.status} terminal=${projection.outcome.terminal}.`,
         projection.run ? `Run ${projection.run.runId} (${projection.run.agentName}) status=${projection.run.status} attempt=${projection.run.attemptNumber}.` : "No run dispatched yet.",
+        projection.run?.fullOutputHint ? projection.run.fullOutputHint : undefined,
         projection.submissions.latest ? `Latest submission #${projection.submissions.latest.submissionNumber} (${projection.submissions.latest.status}) diff=${projection.submissions.latest.diffSha256 ?? "unknown"}.` : "No submissions yet.",
         projection.failures.length ? `Failures: ${projection.failures.map((f) => `${f.source}: ${f.message}`).join("; ")}` : "No failures recorded.",
-      ].join("\n");
+      ].filter(Boolean).join("\n");
       return {
         content: [{ type: "text" as const, text }],
         structuredContent: projection,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "get_acp_run_output",
+    {
+      title: "Get ACP run output",
+      description: "Read the full persisted ACP run output in bounded UTF-8 byte pages. Bound to authenticated work-session read authorization.",
+      inputSchema: {
+        runId: z.string().min(1),
+        offset: z.number().int().min(0).default(0),
+        limit: z.number().int().min(1).max(65536).default(16384),
+      },
+      outputSchema: {
+        runId: z.string(),
+        text: z.string(),
+        totalBytes: z.number().int().nonnegative(),
+        returnedBytes: z.number().int().nonnegative(),
+        nextOffset: z.number().int().nonnegative().optional(),
+        truncated: z.boolean(),
+        contentSha256: z.string(),
+        storageTruncated: z.boolean().optional(),
+        originalBytes: z.number().int().nonnegative().optional(),
+        originalSha256: z.string().optional(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: true },
+    },
+    async ({ runId, offset, limit }) => {
+      const run = config.agentRegistry.getRun(runId);
+      if (!run) {
+        return { content: [{ type: "text" as const, text: "ACP run not found." }], isError: true };
+      }
+      if (run.workSessionId) {
+        const access = requireWorkSessionRead(config, run.workSessionId);
+        if (access) return access;
+      } else {
+        const denied = reviewerAuthorityDenial(config);
+        if (denied) return denied;
+      }
+      const info = extractFinalAcpOutputInfo(run.outputJson, run.outputPreview);
+      const page = sliceUtf8Page(info.text, offset, limit);
+      const truncated = page.truncated || info.storageTruncated;
+      return {
+        content: [{ type: "text" as const, text: page.text }],
+        structuredContent: {
+          runId: run.runId,
+          text: page.text,
+          totalBytes: page.totalBytes,
+          returnedBytes: page.returnedBytes,
+          ...(page.nextOffset !== undefined ? { nextOffset: page.nextOffset } : {}),
+          truncated,
+          contentSha256: info.contentSha256,
+          ...(info.storageTruncated ? {
+            storageTruncated: true,
+            originalBytes: info.originalBytes,
+            originalSha256: info.originalSha256,
+          } : {}),
+        },
       };
     },
   );

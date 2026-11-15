@@ -469,8 +469,8 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
     transports.delete(sessionId);
     mcpServers.delete(sessionId);
     recordMcpSessionEnd(state, reason, now);
-    if (state.identitySource !== "client_info_fallback") {
-      logicalContinuity.detach(state.logicalClientId, state.sessionId, now);
+    if (state.trustedOwnerContextId && state.identitySource !== "client_info_fallback") {
+      logicalContinuity.detach(state.trustedOwnerContextId, state.sessionId, now);
     }
     deps.cancelPolicyWaitersForSession(sessionId, reason === "expired" ? "session_expired" : "transport_closed");
     mcpSessions.delete(sessionId);

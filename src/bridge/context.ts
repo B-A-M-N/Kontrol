@@ -286,7 +286,7 @@ export async function dispatchAgentTask(
     const wsId = input.workSessionId;
     const task = input.appendSessionInstructions === false
       ? input.task
-      : `${input.task}\n\n${workSessionInstructions(wsId, selection.agent)}`;
+      : `${input.task}\n\n${workSessionInstructions(wsId, selection.agent, { task: input.task })}`;
     const result = await callRemoteAgent(
       {
         agentRegistry: config.agentRegistry,

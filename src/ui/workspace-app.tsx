@@ -205,7 +205,7 @@ const workspaceApprovalConfirmations = new Set<string>();
 const messageMutationOutcomeUnknown = new Set<string>();
 // P1: approval-recovery control-plane health. Rehydration stays resilient,
 // but the exact failure mode must stay visible instead of silently swallowed.
-type ApprovalRecoveryState = "healthy" | "degraded" | "forbidden" | "disconnected";
+type ApprovalRecoveryState = "healthy" | "recovering" | "degraded" | "forbidden" | "disconnected";
 let approvalRecoveryState: ApprovalRecoveryState = "healthy";
 let lastToolCard: ToolResultCard | null = null;
 let peerStatusPageHistory: PeerStatusProjection[] = [];

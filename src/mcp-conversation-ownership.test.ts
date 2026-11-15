@@ -137,8 +137,8 @@ try {
     .filter((session: any) => typeof session.logicalClientId === "string")
     .map((session: any) => session.logicalClientId));
   assert.ok(
-    logicalIds.has(`instance:${instanceId}|conversation:ownership-conversation-a`),
-    `conversation A must own a partitioned logical identity; saw ${[...logicalIds].join(", ")}`,
+    logicalIds.has(`instance:${instanceId}`),
+    `logicalClientId must not derive from conversation headers; saw ${[...logicalIds].join(", ")}`,
   );
 
   const conversationB = await openSession("ownership-conversation-b");
@@ -222,16 +222,17 @@ try {
   await fetch(url, { method: "DELETE", headers: { "mcp-session-id": headerlessA.sessionId } });
   await fetch(url, { method: "DELETE", headers: { "mcp-session-id": headerlessB.sessionId } });
 
-  // A fresh transport for the SAME conversation retains ownership.
+  // A fresh transport copying the SAME conversation header must NOT gain
+  // ownership of conversation A's process without a server-issued capability.
   const conversationAFresh = await openSession("ownership-conversation-a");
   assert.notEqual(conversationAFresh.sessionId, conversationA.sessionId);
-  const continued = await rpc("tools/call", {
+  const copiedHeaderDenied = await rpc("tools/call", {
     name: "write_stdin",
-    arguments: { workspaceId: conversationA.workspaceId, sessionId: processId, chars: "hello\n", yieldTimeMs: 2_000 },
+    arguments: { workspaceId: conversationA.workspaceId, sessionId: processId, chars: "hello\n", yieldTimeMs: 200 },
   }, { sessionId: conversationAFresh.sessionId, conversationId: "ownership-conversation-a" });
-  assert.equal(continued.response.status, 200, JSON.stringify(continued.payload));
-  assert.notEqual(continued.payload?.result?.isError, true, JSON.stringify(continued.payload));
-  assert.match(resultText(continued.payload), /continued:hello/);
+  assert.equal(copiedHeaderDenied.response.status, 200, JSON.stringify(copiedHeaderDenied.payload));
+  assert.equal(copiedHeaderDenied.payload?.result?.isError, true,
+    `copying conversation header must not grant process ownership: ${JSON.stringify(copiedHeaderDenied.payload)}`);
 
   await fetch(url, { method: "DELETE", headers: { "mcp-session-id": conversationAFresh.sessionId } });
   await fetch(url, { method: "DELETE", headers: { "mcp-session-id": conversationB.sessionId } });

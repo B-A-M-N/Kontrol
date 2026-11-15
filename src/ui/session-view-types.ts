@@ -83,6 +83,10 @@ export interface PolicyApprovalView {
   }>;
   uiState?: "idle" | "submitting" | "resolved" | "error" | "outcome_unknown";
   error?: string;
+  /** Distinct UI condition when authoritative options could not be retrieved. */
+  approvalRecoveryUnavailable?: boolean;
+  recoveryError?: string;
+  retryArgs?: Record<string, unknown>;
   /**
    * Stable idempotency key for the in-flight approval decision. Bound to
    * the exact {approvalId, decision} pair (see clientMutationDecision):

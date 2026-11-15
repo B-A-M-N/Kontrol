@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "./server.js";
 import { loadConfig } from "./config.js";
+import { openDatabase } from "./db/client.js";
+import { ReviewerContextStore } from "./mcp/context-authority.js";
 
 const root = mkdtempSync(join(tmpdir(), "kontrol-mcp-session-reuse-root-"));
 const stateDir = mkdtempSync(join(tmpdir(), "kontrol-mcp-session-reuse-state-"));
@@ -28,6 +30,7 @@ const config = loadConfig({
   KONTROL_MCP_SESSION_REAPER_INTERVAL_MS: "25",
   KONTROL_MCP_SESSION_MAX_PER_CLIENT: "20",
   KONTROL_DIAGNOSTICS_SECRET: "session-reuse-test-secret",
+  KONTROL_TUNNEL_REVIEWER_SECRET: "session-reuse-reviewer-secret",
 });
 
 const running = createServer(config);
@@ -37,8 +40,12 @@ const address = httpServer.address();
 assert.ok(address && typeof address === "object");
 const url = `http://127.0.0.1:${address.port}/mcp`;
 
+const ctxDb = openDatabase(stateDir);
+const ctxStore = new ReviewerContextStore(ctxDb);
+const capReconnect = ctxStore.issueContext({ principalId: "tunnel-reviewer", scopeKind: "scoped" });
+
 let nextId = 0;
-async function rpc(method: string, params: Record<string, unknown>, sessionId?: string, conversationId?: string): Promise<{ response: Response; payload?: any; sessionId?: string }> {
+async function rpc(method: string, params: Record<string, unknown>, sessionId?: string, conversationId?: string, reviewerContextToken?: string): Promise<{ response: Response; payload?: any; sessionId?: string }> {
   const response = await fetch(url, {
     method: "POST",
     headers: {
@@ -46,6 +53,11 @@ async function rpc(method: string, params: Record<string, unknown>, sessionId?: 
       accept: "application/json, text/event-stream",
       ...(sessionId ? { "mcp-session-id": sessionId } : {}),
       ...(conversationId ? { "x-kontrol-conversation-id": conversationId } : {}),
+      ...(reviewerContextToken ? {
+        "x-kontrol-tunnel-reviewer": "session-reuse-reviewer-secret",
+        "x-kontrol-reviewer-context": reviewerContextToken,
+        "x-kontrol-client-instance": "reconnect-instance-a",
+      } : {}),
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++nextId, method, params }),
   });
@@ -61,25 +73,25 @@ async function rpc(method: string, params: Record<string, unknown>, sessionId?: 
   };
 }
 
-async function notify(method: string, sessionId: string, conversationId?: string): Promise<void> {
-  const result = await rpc(method, {}, sessionId, conversationId);
+async function notify(method: string, sessionId: string, conversationId?: string, reviewerContextToken?: string): Promise<void> {
+  const result = await rpc(method, {}, sessionId, conversationId, reviewerContextToken);
   assert.ok(result.response.status === 202 || result.response.status === 200, `${method} returned HTTP ${result.response.status}`);
 }
 
-async function openSession(conversationId?: string): Promise<{ sessionId: string; workspaceId: string }> {
+async function openSession(conversationId?: string, reviewerContextToken?: string): Promise<{ sessionId: string; workspaceId: string }> {
   const initialized = await rpc("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},
     clientInfo: { name: "mcp:openai-mcp", version: "1.0.0" },
-  }, undefined, conversationId);
+  }, undefined, conversationId, reviewerContextToken);
   assert.equal(initialized.response.status, 200);
   const sessionId = initialized.sessionId;
   assert.ok(sessionId, "initialize did not return mcp-session-id");
-  await notify("notifications/initialized", sessionId, conversationId);
+  await notify("notifications/initialized", sessionId, conversationId, reviewerContextToken);
   const opened = await rpc("tools/call", {
     name: "open_workspace",
     arguments: { path: root, mode: "checkout" },
-  }, sessionId, conversationId);
+  }, sessionId, conversationId, reviewerContextToken);
   assert.equal(opened.response.status, 200);
   assert.equal(opened.payload?.error, undefined, JSON.stringify(opened.payload));
   const workspaceId = opened.payload?.result?.structuredContent?.workspaceId ?? opened.payload?.result?.workspaceId;
@@ -117,7 +129,7 @@ async function waitFor(predicate: () => Promise<boolean>, timeoutMs = 2_000): Pr
     if (await predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  assert.fail("timed out waiting for MCP continuity state");
+  assert.fail(`timed out waiting for MCP continuity state: ${JSON.stringify((await diagnostics()).mcpSessionMetrics.logicalContinuity)}`);
 }
 
 try {
@@ -151,24 +163,24 @@ try {
   // session ID. A fresh initialize with the same trusted conversation gets a
   // new isolated transport while the server-side continuity index records the
   // predecessor and reconnect.
-  const reconnectBefore = await openSession("reconnect-a");
+  const reconnectBefore = await openSession("reconnect-a", capReconnect.token);
   await closeSession(reconnectBefore.sessionId);
   await waitFor(async () => (await diagnostics()).mcpSessionMetrics.logicalContinuity.records.some(
-    (record: any) => record.identity === "conversation:reconnect-a" && record.detachedTransportCount >= 1,
+    (record: any) => record.identity === capReconnect.record.ownerContextId && record.detachedTransportCount >= 1,
   ));
-  const reconnectAfter = await openSession("reconnect-a");
+  const reconnectAfter = await openSession("reconnect-a", capReconnect.token);
   assert.notEqual(reconnectAfter.sessionId, reconnectBefore.sessionId);
   const durableReadAfterReconnect = await rpc("tools/call", {
     name: "read",
     arguments: { workspaceId: reconnectBefore.workspaceId, path: "missing-after-reconnect.txt" },
-  }, reconnectAfter.sessionId, "reconnect-a");
+  }, reconnectAfter.sessionId, "reconnect-a", capReconnect.token);
   assert.equal(durableReadAfterReconnect.response.status, 200, "a fresh MCP initialize must retain access to the explicit durable workspace ID");
   assert.notEqual(durableReadAfterReconnect.payload?.error?.code, -32001, JSON.stringify(durableReadAfterReconnect.payload));
   const continuitySnapshot = await diagnostics();
   const continuityRecord = continuitySnapshot.mcpSessionMetrics.logicalContinuity.records.find(
-    (record: any) => record.identity === "conversation:reconnect-a",
+    (record: any) => record.identity === capReconnect.record.ownerContextId,
   );
-  assert.equal(continuityRecord?.source, "conversation");
+  assert.equal(continuityRecord?.source, "instance_header");
   assert.ok((continuityRecord?.reconnectCount ?? 0) >= 1);
   assert.equal(continuityRecord?.activeTransportCount, 1);
   await closeSession(reconnectAfter.sessionId);
@@ -214,7 +226,8 @@ try {
   // Closing one GET SSE response must not detach or finalize the shared
   // transport. A fresh request must still use the same session ID; explicit
   // DELETE is the terminal continuity path.
-  const socketSession = await openSession("socket-loss-a");
+  const capSocket = ctxStore.issueContext({ principalId: "tunnel-reviewer", scopeKind: "scoped" });
+  const socketSession = await openSession("socket-loss-a", capSocket.token);
   const sse = await fetch(url, {
     headers: { accept: "text/event-stream", "mcp-session-id": socketSession.sessionId },
   });
@@ -229,14 +242,14 @@ try {
     (session: any) => session.sessionLabel.endsWith(`/mcp:${socketSession.sessionId.slice(0, 8)}`),
   );
   assert.equal(detachedSession?.transportAttached, false);
-  const socketReuse = await rpc("tools/list", {}, socketSession.sessionId, "socket-loss-a");
+  const socketReuse = await rpc("tools/list", {}, socketSession.sessionId, "socket-loss-a", capSocket.token);
   assert.equal(socketReuse.response.status, 200, "SSE disconnect must leave the shared session reusable");
   assert.equal(socketReuse.sessionId, socketSession.sessionId);
   await closeSession(socketSession.sessionId);
   await waitFor(async () => (await diagnostics()).mcpSessionMetrics.logicalContinuity.records.some(
-    (record: any) => record.identity === "conversation:socket-loss-a" && record.detachedTransportCount >= 1,
+    (record: any) => record.identity === capSocket.record.ownerContextId && record.detachedTransportCount >= 1,
   ));
-  const socketReconnect = await openSession("socket-loss-a");
+  const socketReconnect = await openSession("socket-loss-a", capSocket.token);
   assert.notEqual(socketReconnect.sessionId, socketSession.sessionId);
   await closeSession(socketReconnect.sessionId);
 
@@ -326,9 +339,10 @@ try {
   await closeSession(freshAfterExpiry.sessionId);
 
   const continuityConversation = "session-reuse-continuity";
-  const continuityFirst = await openSession(continuityConversation);
+  const capContinuity = ctxStore.issueContext({ principalId: "tunnel-reviewer", scopeKind: "scoped" });
+  const continuityFirst = await openSession(continuityConversation, capContinuity.token);
   await closeSession(continuityFirst.sessionId);
-  const continuitySecond = await openSession(continuityConversation);
+  const continuitySecond = await openSession(continuityConversation, capContinuity.token);
   const afterContinuity = await diagnostics();
   const connectionRecovery = afterContinuity.mcpSessionMetrics.connectionRecovery;
   assert.ok(connectionRecovery.reconnectAttempts >= 1, "trusted reconnect attempts must be visible");

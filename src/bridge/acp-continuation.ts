@@ -47,7 +47,7 @@ export async function defaultResume(
       ? `Immutable cross-agent context transfer (sha256 ${contextTransfer.sha256}):\n${JSON.stringify(contextTransfer.packet, null, 2)}`
       : undefined,
     missionPrompt,
-    `Continue from review feedback. ${workSessionInstructions(continuation.sessionId, agent)}`,
+    `Continue from review feedback. ${workSessionInstructions(continuation.sessionId, agent, { task: continuation.promptText })}`,
   ].filter(Boolean).join("\n\n");
   try {
     const result = await callRemoteAgent(

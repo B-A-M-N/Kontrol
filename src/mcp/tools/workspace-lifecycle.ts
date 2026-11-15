@@ -490,12 +490,13 @@ export function registerLifecycleTools(
         const bindingErr = assertWorkerWorkspaceBinding(connectionContext, workSessions, workspaceId);
         if (bindingErr) return bindingErr;
       }
+        const presentationOwnerId = processSessionOwnerId(connectionContext);
         const review = await reviewCheckpoints.reviewChanges({
           workspaceId,
           root: workspace.root,
           since: since ?? "last_shown",
           markReviewed: false,
-          presentationOwnerId: processSessionOwnerId(connectionContext) ?? "default",
+          ...(presentationOwnerId ? { presentationOwnerId } : {}),
         });
 
         const content = [textBlock(review.result)];
@@ -554,12 +555,19 @@ export function registerLifecycleTools(
         if (connectionContext?.authenticatedRole === "peer" || connectionContext?.authenticatedRole === "worker") {
           return { content: [textBlock("Only the workspace owner may acknowledge displayed changes.")], isError: true };
         }
+        const presentationOwnerId = processSessionOwnerId(connectionContext);
+        if (!presentationOwnerId) {
+          return {
+            content: [textBlock("Forbidden: acknowledging displayed changes requires a trusted caller identity.")],
+            isError: true,
+          };
+        }
         const workspace = workspaces.getWorkspace(workspaceId);
         const acknowledged = await reviewCheckpoints.acknowledgePresentation({
           workspaceId,
           root: workspace.root,
           snapshot: { kind: snapshotKind, ref: snapshotRef },
-          presentationOwnerId: processSessionOwnerId(connectionContext) ?? "default",
+          presentationOwnerId,
         });
         return {
           content: [textBlock(acknowledged

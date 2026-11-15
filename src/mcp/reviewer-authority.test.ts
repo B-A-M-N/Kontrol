@@ -31,25 +31,40 @@ const base = { principalRole: "reviewer" as const };
 }
 
 {
-  // Stateful transport with a conversation: conversation-scoped owner.
+  // Stateful transport with an untrusted conversationId header: conversationId
+  // is attribution only and never alters ownerContextId.
   const authority = resolveReviewerAuthority({
     ...base,
     connectionContext: { authenticatedPrincipalId: "p1", mcpSessionId: "sess-1", conversationId: "conv-1" },
   });
   assert.equal(authority.kind, "stateful");
-  assert.equal(authority.ownerContextId, "principal:p1|conversation:conv-1");
+  assert.equal(authority.ownerContextId, undefined);
 }
 
 {
-  // Stateless scoped by conversation — the case the old mcpSessionId gate
-  // rejected.
+  // Stateless request with ONLY an untrusted conversationId header must fail
+  // closed — conversation headers never establish reviewer authority.
   const authority = resolveReviewerAuthority({
     ...base,
-    connectionContext: { authenticatedPrincipalId: "p1", conversationId: "conv-1" },
+    connectionContext: { authenticatedPrincipalId: "p1", authSource: "oauth", conversationId: "conv-1" },
+  });
+  assert.equal(authority.kind, "none");
+  assert.equal(authority.reason, "review_context_missing");
+}
+
+{
+  // Stateless scoped by a server-issued trustedOwnerContextId.
+  const authority = resolveReviewerAuthority({
+    ...base,
+    connectionContext: {
+      authenticatedPrincipalId: "p1",
+      reviewerContextId: "rc_1",
+      trustedOwnerContextId: "v2:principal:p1|ctx:rc_1",
+    },
   });
   assert.equal(authority.kind, "stateless_scoped");
-  assert.equal(authority.reviewContextId, "conv-1");
-  assert.equal(authority.ownerContextId, "principal:p1|conversation:conv-1");
+  assert.equal(authority.reviewContextId, "rc_1");
+  assert.equal(authority.ownerContextId, "v2:principal:p1|ctx:rc_1");
 }
 
 {
@@ -59,30 +74,46 @@ const base = { principalRole: "reviewer" as const };
     connectionContext: { authenticatedPrincipalId: "p1", approvalCorrelationId: "corr-1" },
   });
   assert.equal(authority.kind, "stateless_scoped");
-  assert.equal(authority.ownerContextId, "principal:p1|review:corr-1");
+  assert.equal(authority.ownerContextId, "v2:principal:p1|review:corr-1");
 }
 
 {
-  // Stateless with no scope and a local reviewer credential: explicit global
-  // recovery, not an inferred one.
+  // Explicit global-recovery capability is honored.
   const authority = resolveReviewerAuthority({
     ...base,
-    connectionContext: { authenticatedPrincipalId: "p1", authSource: "reviewer_token" },
+    connectionContext: { authenticatedPrincipalId: "p1", authSource: "reviewer_token", globalRecoveryCapability: true },
   });
   assert.equal(authority.kind, "global_recovery");
   assert.equal(authority.ownerContextId, undefined);
 }
 
 {
-  // Stateless with no scope and no explicit grant: missing identity, never
-  // global.
+  // Revoked or expired reviewer-context capability fails closed even if
+  // globalRecoveryCapability would otherwise apply.
+  const revoked = resolveReviewerAuthority({
+    ...base,
+    connectionContext: {
+      authenticatedPrincipalId: "p1",
+      authSource: "reviewer_token",
+      globalRecoveryCapability: false,
+      reviewerContextDenialReason: "review_context_revoked",
+    },
+  });
+  assert.equal(revoked.kind, "none");
+  assert.equal(revoked.reason, "review_context_revoked");
+  assert.match(reviewerAuthorityErrorText(revoked), /\[review_context_revoked\]/);
+}
+
+{
+  // Stateless with no scope and no explicit grant: missing review context,
+  // never global.
   const authority = resolveReviewerAuthority({
     ...base,
     connectionContext: { authenticatedPrincipalId: "p1", authSource: "oauth" },
   });
   assert.equal(authority.kind, "none");
-  assert.equal(authority.reason, "reviewer_identity_unavailable");
-  assert.match(reviewerAuthorityErrorText(authority), /identity is unavailable/);
+  assert.equal(authority.reason, "review_context_missing");
+  assert.match(reviewerAuthorityErrorText(authority), /\[review_context_missing\]/);
   assert.doesNotMatch(reviewerAuthorityErrorText(authority), /different role/);
 }
 

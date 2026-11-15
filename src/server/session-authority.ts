@@ -57,6 +57,7 @@ import type { LiveWaiterRegistry } from "../acp-bridge.js";
 import type { Request, Response } from "express";
 import { readMcpToolSurface } from "../mcp/tool-names.js";
 import { fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
+import { ReviewerContextStore } from "../mcp/context-authority.js";
 
 import type { McpHttpDeps } from "./request-context.js";
 
@@ -155,6 +156,54 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     scope === "kontrol" || scope === "kontrol:review" || scope === "kontrol:approve"
       || scope === "kontrol:mission" || scope === "kontrol:dispatch",
   );
+  const authenticatedPrincipalId = workerClaims
+    ? `worker-work-session:${workerClaims.workSessionId}`
+    : req.auth?.clientId
+      ? `oauth-client:${req.auth.clientId}`
+      : verifiedReviewer
+        ? "reviewer-token"
+        : verifiedTunnelReviewer
+          ? "tunnel-reviewer"
+          : undefined;
+  const presentedReviewerContext = req.header("x-kontrol-reviewer-context")?.trim();
+  let trustedOwnerContextId: string | undefined;
+  let reviewerContextId: string | undefined;
+  let reviewerContextScope: ConnectionContext["reviewerContextScope"];
+  let reviewerContextGeneration: number | undefined;
+  let reviewerContextDenialReason: ConnectionContext["reviewerContextDenialReason"];
+  let globalRecoveryCapability = Boolean(verifiedReviewer || verifiedTunnelReviewer);
+
+  if (presentedReviewerContext) {
+    // A presented capability token overrides implicit token-level global recovery;
+    // if it is invalid/expired/revoked, fail closed instead of falling back.
+    globalRecoveryCapability = false;
+    if (!deps.db) {
+      reviewerContextDenialReason = "review_context_invalid";
+    } else {
+      const store = new ReviewerContextStore(deps.db);
+      const verification = store.verifyToken(presentedReviewerContext, {
+        principalId: authenticatedPrincipalId,
+      });
+      if (verification.ok) {
+        trustedOwnerContextId = verification.record.ownerContextId;
+        reviewerContextId = verification.record.id;
+        reviewerContextScope = verification.record.scopeKind;
+        reviewerContextGeneration = verification.record.generation;
+        globalRecoveryCapability = verification.record.scopeKind === "global_recovery";
+      } else if (
+        verification.reason === "review_context_invalid"
+        || verification.reason === "review_context_expired"
+        || verification.reason === "review_context_revoked"
+        || verification.reason === "review_scope_forbidden"
+      ) {
+        reviewerContextDenialReason = verification.reason;
+      } else {
+        reviewerContextDenialReason = "review_context_invalid";
+      }
+    }
+  }
+
+  const label = conversationId(req);
   const context: ConnectionContext = {
     authenticatedRole: workerClaims
       ? "worker"
@@ -171,15 +220,13 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
           : deps.oauthEnabled()
             ? "oauth"
             : "anonymous",
-    authenticatedPrincipalId: workerClaims
-      ? `worker-work-session:${workerClaims.workSessionId}`
-      : req.auth?.clientId
-        ? `oauth-client:${req.auth.clientId}`
-        : verifiedReviewer
-          ? "reviewer-token"
-          : verifiedTunnelReviewer
-            ? "tunnel-reviewer"
-            : undefined,
+    authenticatedPrincipalId,
+    ...(trustedOwnerContextId ? { trustedOwnerContextId } : {}),
+    ...(reviewerContextId ? { reviewerContextId } : {}),
+    ...(reviewerContextScope ? { reviewerContextScope } : {}),
+    ...(reviewerContextGeneration !== undefined ? { reviewerContextGeneration } : {}),
+    ...(globalRecoveryCapability ? { globalRecoveryCapability: true } : {}),
+    ...(reviewerContextDenialReason ? { reviewerContextDenialReason } : {}),
     workspaceSessionId: workerClaims?.workspaceSessionId || req.header("x-kontrol-workspace-session") || undefined,
     workSessionId: workerClaims?.workSessionId,
     runId: workerClaims?.runId || req.header("x-kontrol-run") || undefined,
@@ -192,7 +239,8 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     workspaceLeaseNonce:
       (workerClaims as (WorkerTokenClaims & { workspaceLeaseNonce?: string }) | undefined)?.workspaceLeaseNonce
       || (workerClaims ? req.header("x-kontrol-workspace-lease-nonce") ?? undefined : undefined),
-    conversationId: conversationId(req),
+    conversationId: label,
+    ...(label ? { conversationLabel: label } : {}),
     clientPlatformHint,
     clientCapabilities: capabilities,
   };

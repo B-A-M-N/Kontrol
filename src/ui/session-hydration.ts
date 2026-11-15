@@ -71,8 +71,8 @@ export interface HydrationHost {
   setHistoricalPendingReviewsCursor(v: { updatedAt: string; sessionId: string } | null): void;
   historicalPendingReviewsLoading(): boolean;
   setHistoricalPendingReviewsLoading(v: boolean): void;
-  approvalRecoveryState(): "healthy" | "degraded" | "forbidden" | "disconnected";
-  setApprovalRecoveryState(v: "healthy" | "degraded" | "forbidden" | "disconnected"): void;
+  approvalRecoveryState(): "healthy" | "recovering" | "degraded" | "forbidden" | "disconnected";
+  setApprovalRecoveryState(v: "healthy" | "recovering" | "degraded" | "forbidden" | "disconnected"): void;
   approvalAttentionDelivered: Set<string>;
   setErrorMessage(v: string | null): void;
   render(): void;
@@ -358,12 +358,14 @@ export async function rehydrateActiveSessions(): Promise<void> {
       // the listing may not erase it.
       const allowDeletions = approvalGenerationOf(workspaceId) === approvalGenerationAtRequest;
       mergeAuthoritativeApprovals(pending, workspaceId, { allowDeletions });
+      clearApprovalRecoveryUnavailable(workspaceId);
     } catch (approvalError) {
       // Approval visibility must not prevent the rest of the workspace from
       // rehydrating. The live watcher remains the fallback for new requests,
       // but P1: the exact recovery failure is surfaced as control-plane
       // state instead of being silently discarded.
       const message = approvalError instanceof Error ? approvalError.message : String(approvalError);
+      markApprovalRecoveryUnavailable(workspaceId, message);
       host.setApprovalRecoveryState(/forbidden|reviewer authority|requires reviewer/i.test(message)
         ? "forbidden"
         : host.connected()
@@ -440,7 +442,8 @@ export function queueSessionRehydration(): void {
   host.setRehydrationRequested(true);
   if (host.rehydrationPromise()) return;
 
-  const localPromise = (async () => {
+  let localPromise: Promise<void>;
+  localPromise = (async () => {
     // Coalesce boot, workspace-result, and event-triggered requests while
     // guaranteeing that only one snapshot/cursor handoff owns the watcher at
     // a time. If the workspace changes during a run, the next iteration uses
@@ -461,9 +464,15 @@ export function queueSessionRehydration(): void {
       }
     }
   })().finally(() => {
-    host.setRehydrationPromise(null);
+    // Only the run that still owns the guard may clear it; a newer run that
+    // replaced it must not be erased by this stale completion.
+    if (host.rehydrationPromise() === localPromise) host.setRehydrationPromise(null);
     if (host.rehydrationRequested()) queueSessionRehydration();
   });
+  // Install the single-flight guard. Without this assignment the early-return
+  // check above never fires and concurrent reconnect/workspace-change triggers
+  // run overlapping hydration loops.
+  host.setRehydrationPromise(localPromise);
 }
 
 
@@ -544,9 +553,33 @@ export function mergeAuthoritativeApprovals(
  * 5), and a stale listing must not erase approvals created during its flight
  * (spec item 2).
  */
+export function clearApprovalRecoveryUnavailable(workspaceId: string): void {
+  for (const view of workSessionViews.values()) {
+    if (view.workspaceSessionId !== workspaceId) continue;
+    for (const approval of view.policyApprovals.values()) {
+      approval.approvalRecoveryUnavailable = false;
+      approval.recoveryError = undefined;
+    }
+  }
+}
+
+export function markApprovalRecoveryUnavailable(workspaceId: string, message: string): void {
+  for (const view of workSessionViews.values()) {
+    if (view.workspaceSessionId !== workspaceId) continue;
+    for (const approval of view.policyApprovals.values()) {
+      if (!approval.options?.length) {
+        approval.approvalRecoveryUnavailable = true;
+        approval.recoveryError = message;
+      }
+    }
+  }
+}
+
 export async function rehydrateWorkspaceApprovals(workspaceId: string): Promise<void> {
   if (!host.getApp() || host.getActiveWorkspaceId() !== workspaceId) return;
   const generationAtRequest = approvalGenerationOf(workspaceId);
+  host.setApprovalRecoveryState("recovering");
+  host.scheduleRender();
   try {
     const approvalResult = await callServerToolChecked({
       name: "list_pending_approvals",
@@ -558,6 +591,7 @@ export async function rehydrateWorkspaceApprovals(workspaceId: string): Promise<
     // in flight: it may still merge newer rows, but it may not erase them.
     const allowDeletions = approvalGenerationOf(workspaceId) === generationAtRequest;
     mergeAuthoritativeApprovals(pending, workspaceId, { allowDeletions });
+    clearApprovalRecoveryUnavailable(workspaceId);
     host.setApprovalRecoveryState("healthy");
     host.scheduleRender();
   } catch (approvalError) {
@@ -565,6 +599,7 @@ export async function rehydrateWorkspaceApprovals(workspaceId: string): Promise<
     // the workspace the reviewer switched to would hide the real state.
     if (!host.getApp() || host.getActiveWorkspaceId() !== workspaceId) return;
     const message = approvalError instanceof Error ? approvalError.message : String(approvalError);
+    markApprovalRecoveryUnavailable(workspaceId, message);
     host.setApprovalRecoveryState(/forbidden|reviewer authority|requires reviewer/i.test(message)
       ? "forbidden"
       : host.connected()
@@ -833,7 +868,7 @@ export async function refreshMission(view: WorkSessionViewState): Promise<void> 
 
 export async function loadHistoricalPendingReviews(): Promise<void> {
   const workspaceId = host.getActiveWorkspaceId();
-  if (!workspaceId || !host.uiMutationsAllowed() || host.historicalPendingReviewsLoaded() || host.historicalPendingReviewsLoading()) return;
+  if (!workspaceId || !host.connected() || !host.getApp() || host.historicalPendingReviewsLoaded() || host.historicalPendingReviewsLoading()) return;
   const requestGeneration = ++historicalLoadGeneration;
   host.setHistoricalPendingReviewsLoading(true);
   host.render();

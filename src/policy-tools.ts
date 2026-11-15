@@ -1,6 +1,7 @@
 import * as z from "zod/v4";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/server";
+import type { DatabaseHandle } from "./db/client.js";
 import type { EventStore } from "./event-log.js";
 import type { PolicyEngine } from "./policy.js";
 import type { ApprovalScope } from "./policy.js";
@@ -13,9 +14,10 @@ import {
 } from "./workspace-app-resource.js";
 import { mutationPrincipalId, runWithMutationReceipt, type MutationReceiptStore } from "./mutation-receipts.js";
 import { mcpOwnerContextId } from "./mcp/owner-context.js";
-import { resolveReviewerAuthority, reviewerAuthorityErrorText, type ReviewerAuthorityReason } from "./mcp/reviewer-authority.js";
+import { resolveReviewerAuthority, reviewerAuthorityErrorText, type ReviewerAuthority, type ReviewerAuthorityReason } from "./mcp/reviewer-authority.js";
 
 interface PolicyToolConfig {
+  db?: DatabaseHandle;
   eventStore: EventStore;
   policyEngine: PolicyEngine;
   approvalRequests?: ApprovalRequestManager;
@@ -32,6 +34,7 @@ interface PolicyToolConfig {
   ownerContextId?: string;
   connectionContext?: import("./mcp/connection-context.js").ConnectionContext;
   mutationReceipts?: MutationReceiptStore;
+  globalRecoveryAllowed?: boolean;
 }
 
 function isReviewer(role?: PrincipalRole): boolean {
@@ -50,35 +53,35 @@ export function genericApprovalScope(option: { scope?: "once" | "work_session" |
 }
 
 function liveOwner(config: PolicyToolConfig): string | undefined {
-  // A reviewer transport without an explicit conversation header is the
-  // global approval surface. Its disposable MCP transport identity must not
-  // hide cards created by another conversation. Conversation-scoped reviewer
-  // connections remain isolated through the durable conversation owner.
-  if (config.connectionContext && !config.connectionContext.conversationId?.trim()) {
-    return undefined;
-  }
   return mcpOwnerContextId(config.connectionContext ?? {}) ?? config.ownerContextId;
 }
 
-/**
- * The durable principal inside an owner context string. Owner strings are
- * `principal:<id>|conversation:<id>` (or bare `conversation:<id>`); the
- * principal component is the stable authority a grant belongs to, while the
- * conversation suffix is correlation only. Grants recorded by the approval
- * flow carry the bare principal as their principalId, so ownership must be
- * compared against this component — comparing the whole string made every
- * durable workspace grant invisible to the conversation-scoped reviewer that
- * created it (an empty "Current permissions" state hiding real authority).
- */
 function ownerPrincipalId(config: PolicyToolConfig): string | undefined {
   const owner = liveOwner(config);
   if (!owner) return undefined;
-  const match = /^principal:([^|]+)\|/.exec(owner);
+  const match = /^(?:v2:)?principal:([^|]+)\|/.exec(owner);
   return match ? match[1] : undefined;
 }
 
 function authorityErrorResponse(authority: { kind: "none"; reason: ReviewerAuthorityReason }) {
   return { content: [{ type: "text" as const, text: reviewerAuthorityErrorText(authority) }], isError: true as const };
+}
+
+function resolvePolicyReviewerAuthority(config: PolicyToolConfig): ReviewerAuthority {
+  return resolveReviewerAuthority({
+    principalRole: config.principalRole,
+    connectionContext: config.connectionContext,
+    ownerContextId: config.ownerContextId,
+    globalRecoveryAllowed: config.globalRecoveryAllowed,
+  });
+}
+
+function isGlobalRecoveryAuthority(config: PolicyToolConfig, authority: ReviewerAuthority): boolean {
+  if (authority.kind === "global_recovery") return true;
+  if (authority.kind === "stateful" && authority.ownerContextId === undefined) {
+    return Boolean(config.globalRecoveryAllowed || config.connectionContext?.globalRecoveryCapability);
+  }
+  return false;
 }
 
 /**
@@ -88,22 +91,50 @@ function authorityErrorResponse(authority: { kind: "none"; reason: ReviewerAutho
  * surface).
  */
 function reviewerOwnerContextId(config: PolicyToolConfig): string | undefined {
-  const authority = resolveReviewerAuthority(config);
+  const authority = resolvePolicyReviewerAuthority(config);
   return authority.kind === "none" ? undefined : authority.ownerContextId;
 }
 
-function grantOwnedBy(config: PolicyToolConfig, grant: { principalId: string; scope: string; scopeId: string }): boolean {
-  const owner = liveOwner(config);
-  if (!owner) return true;
-  if (grant.principalId === owner) return true;
-  // A grant belongs to the principal it was granted to: the owner string's
-  // principal component is the durable authority (conversation is
-  // correlation), so the creating reviewer's own grants are visible and
-  // revocable instead of disappearing behind an empty grants list.
-  if (grant.principalId === ownerPrincipalId(config)) return true;
-  return grant.scope === "work_session"
-    ? config.workSessions?.get(grant.scopeId)?.ownerContextId === owner
-    : false;
+function approvalOwnedByAnotherContext(
+  config: PolicyToolConfig,
+  authority: ReviewerAuthority,
+  approvalOwnerContextId?: string,
+): boolean {
+  if (!approvalOwnerContextId) return false;
+  if (isGlobalRecoveryAuthority(config, authority)) return false;
+  const reviewerOwner = authority.kind === "none" ? undefined : authority.ownerContextId;
+  return !reviewerOwner || approvalOwnerContextId !== reviewerOwner;
+}
+
+/**
+ * Capability-aware grant authorization:
+ * - Denied authority never owns any grant.
+ * - Explicit global-recovery capability may manage grants across scopes.
+ * - A scoped reviewer sees and manages ONLY grants within its own trusted
+ *   ownerContextId scope (or work-session grants belonging to that exact
+ *   ownerContextId). Same principal with a different scoped context is denied.
+ */
+function grantAuthorizedForAuthority(
+  config: PolicyToolConfig,
+  authority: ReviewerAuthority,
+  grant: { principalId: string; scope: string; scopeId: string },
+): boolean {
+  if (authority.kind === "none") return false;
+  if (isGlobalRecoveryAuthority(config, authority)) return true;
+  const scopedOwner = authority.ownerContextId;
+  if (!scopedOwner) return false;
+  if (grant.principalId === scopedOwner) return true;
+  if (grant.scope === "work_session") {
+    return config.workSessions?.get(grant.scopeId)?.ownerContextId === scopedOwner;
+  }
+  return false;
+}
+
+function runAtomicPersistence<T>(config: PolicyToolConfig, fn: () => T): T {
+  if (config.db) {
+    return config.db.sqlite.transaction(fn)();
+  }
+  return fn();
 }
 
 function workspaceAppCallableMeta() {
@@ -294,8 +325,8 @@ function listAllApprovals(config: PolicyToolConfig, workspaceId?: string) {
       .map(genericApprovalToCard) ?? []),
   ];
   return owner ? all.filter((approval) => {
-    const candidate = approval as { conversationId?: string; ownerContextId?: string };
-    return candidate.ownerContextId === owner || candidate.conversationId === owner;
+    const candidate = approval as { ownerContextId?: string };
+    return candidate.ownerContextId === owner;
   }) : all;
 }
 
@@ -349,7 +380,7 @@ export function registerPolicyTools(
           isError: true,
         };
       }
-      const authority = resolveReviewerAuthority(config);
+      const authority = resolvePolicyReviewerAuthority(config);
       if (authority.kind === "none") return authorityErrorResponse(authority);
       const approvals = listAllApprovals(config, workspaceId);
       const workspaceCounts = new Map<string, number>();
@@ -401,7 +432,7 @@ export function registerPolicyTools(
           isError: true,
         };
       }
-      const authority = resolveReviewerAuthority(config);
+      const authority = resolvePolicyReviewerAuthority(config);
       if (authority.kind === "none") return authorityErrorResponse(authority);
       const pending = listAllApprovals(config, workspaceId);
 
@@ -437,7 +468,7 @@ export function registerPolicyTools(
           isError: true,
         };
       }
-      const authority = resolveReviewerAuthority(config);
+      const authority = resolvePolicyReviewerAuthority(config);
       if (authority.kind === "none") return authorityErrorResponse(authority);
       const owner = reviewerOwnerContextId(config);
       const forbidOtherConversation = {
@@ -525,7 +556,7 @@ export function registerPolicyTools(
           isError: true,
         };
       }
-      const authority = resolveReviewerAuthority(config);
+      const authority = resolvePolicyReviewerAuthority(config);
       if (authority.kind === "none") return authorityErrorResponse(authority);
 
       // Lookup the workspace session for this approval (so waiter resolves)
@@ -535,7 +566,7 @@ export function registerPolicyTools(
       if (!match) {
         const generic = config.approvalRequests?.get(approvalId);
         if (generic?.status === "pending") {
-          if (reviewerOwnerContextId(config) && generic.ownerContextId && generic.ownerContextId !== reviewerOwnerContextId(config)) {
+          if (approvalOwnedByAnotherContext(config, authority, generic.ownerContextId)) {
             return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true };
           }
           const option = generic.options.find((candidate) => candidate.id === decision);
@@ -597,7 +628,7 @@ export function registerPolicyTools(
           isError: true,
         };
       }
-      if (reviewerOwnerContextId(config) && match.ownerContextId && match.ownerContextId !== reviewerOwnerContextId(config)) {
+      if (approvalOwnedByAnotherContext(config, authority, match.ownerContextId)) {
         return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true };
       }
       if (decision !== "approve" && decision !== "approve_session" && decision !== "approve_workspace" && decision !== "deny") {
@@ -631,6 +662,17 @@ export function registerPolicyTools(
             isError: true,
           };
         }
+      } else if (
+        decision === "approve_workspace"
+        || decision === "approve_session"
+      ) {
+        // Section 10: Legacy optionless approval records must never mint
+        // workspace-wide or work-session-wide grants. Only one-shot recovery
+        // ("approve" or "deny") is permitted until reconciled/replaced.
+        return {
+          content: [{ type: "text" as const, text: `Decision "${decision}" requires authoritative option metadata; legacy optionless approvals permit only one-shot "approve" or "deny".` }],
+          isError: true,
+        };
       }
       if ((decision === "approve_session" || scope === "work_session") && !match.workSessionId) {
         return {
@@ -673,31 +715,36 @@ export function registerPolicyTools(
           isError: true,
         };
       }
-      if (decision !== "deny" && match.approvalKey) {
-        config.policyEngine.recordApproval(
-          match.principalId,
-          match.approvalKey,
-          approvalScope,
-          { workspaceId: match.workspaceId, workSessionId: match.workSessionId },
-          "reviewer",
-        );
-      }
-      config.policyEngine.resolvePending(
-        approvalId,
-        decision === "deny" ? "denied" : "approved",
-        reason,
-        { scope: approvalScope, optionId: decision },
-      );
-      config.eventStore.appendEvent({
-        type: "policy.approval.provided",
-        sessionId: match.workSessionId ?? match.workspaceId,
-        payload: {
+      runAtomicPersistence(config, () => {
+        if (decision !== "deny" && match.approvalKey) {
+          config.policyEngine.recordApproval(
+            match.principalId,
+            match.approvalKey,
+            approvalScope,
+            { workspaceId: match.workspaceId, workSessionId: match.workSessionId },
+            "reviewer",
+          );
+        }
+        config.policyEngine.resolvePending(
           approvalId,
-          decision: decision === "deny" ? "deny" : "approve",
-          scope: approvalScope,
+          decision === "deny" ? "denied" : "approved",
           reason,
-          ownerContextId: reviewerOwnerContextId(config),
-        },
+          { scope: approvalScope, optionId: decision },
+        );
+        config.eventStore.appendEvent({
+          type: "policy.approval.provided",
+          sessionId: match.workSessionId ?? match.workspaceId,
+          payload: {
+            approvalId,
+            decision: decision === "deny" ? "deny" : "approve",
+            optionId: decision,
+            authorizedOptionScope: authorizedOption?.scope,
+            authorizedOptionEffect: authorizedOption?.effect,
+            scope: approvalScope,
+            reason,
+            ownerContextId: reviewerOwnerContextId(config),
+          },
+        });
       });
 
       return {
@@ -727,15 +774,15 @@ export function registerPolicyTools(
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async ({ scope, scopeId, workspaceId, afterId, limit }) => {
-      if (!isReviewer(config.principalRole)) {
-        return { content: [{ type: "text" as const, text: "Forbidden: list_policy_grants requires reviewer authority." }], isError: true };
-      }
+      const authority = resolvePolicyReviewerAuthority(config);
+      if (authority.kind === "none") return authorityErrorResponse(authority);
+      const scopedOwner = authority.ownerContextId;
       if (workspaceId) {
         if (scope || scopeId) {
           return { content: [{ type: "text" as const, text: "Workspace-scoped grant listing cannot be combined with scope filters." }], isError: true };
         }
-        const page = config.policyEngine.listGrantsForWorkspace(workspaceId, afterId, limit, liveOwner(config), ownerPrincipalId(config));
-        const grants = page.grants.filter((grant) => grantOwnedBy(config, grant));
+        const page = config.policyEngine.listGrantsForWorkspace(workspaceId, afterId, limit, scopedOwner, ownerPrincipalId(config));
+        const grants = page.grants.filter((grant) => grantAuthorizedForAuthority(config, authority, grant));
         return {
           content: [{ type: "text" as const, text: `${grants.length} effective policy grant(s) in this page.` }],
           structuredContent: { grants, ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) },
@@ -745,7 +792,7 @@ export function registerPolicyTools(
         return { content: [{ type: "text" as const, text: "afterId requires workspaceId." }], isError: true };
       }
       const grants = config.policyEngine.listGrants(scope as ApprovalScope | undefined, scopeId)
-        .filter((grant) => grantOwnedBy(config, grant));
+        .filter((grant) => grantAuthorizedForAuthority(config, authority, grant));
       return { content: [{ type: "text" as const, text: `${grants.length} effective policy grant(s).` }], structuredContent: { grants } };
     },
   );
@@ -769,22 +816,35 @@ export function registerPolicyTools(
     },
     config,
     async ({ grantId }) => {
-      if (!isReviewer(config.principalRole)) {
-        return { content: [{ type: "text" as const, text: "Forbidden: revoke_policy_grant requires reviewer authority." }], isError: true };
-      }
+      // 1. Load the exact grant.
       const grant = config.policyEngine.listGrants().find((candidate) => candidate.id === grantId);
-      if (liveOwner(config) && grant && !grantOwnedBy(config, grant)) {
-        return { content: [{ type: "text" as const, text: "Forbidden: policy grant belongs to another conversation." }], isError: true };
-      }
+      // 2. Resolve the calling reviewer's authority.
+      const authority = resolvePolicyReviewerAuthority(config);
+      if (authority.kind === "none") return authorityErrorResponse(authority);
       if (!grant) {
         return { content: [{ type: "text" as const, text: `Unknown or already-revoked policy grant: ${grantId}.` }], isError: true };
       }
-      config.policyEngine.revokeGrant(grantId);
-      config.eventStore.appendEvent({
-        type: "policy.grants.revoked",
-        sessionId: grant.scopeId,
-        payload: { scope: grant.scope, scopeId: grant.scopeId, grantId, principalId: grant.principalId, ownerContextId: liveOwner(config), exact: true },
+      // 3-4. Verify ownership or global-recovery authority and scope boundaries.
+      if (!grantAuthorizedForAuthority(config, authority, grant)) {
+        return { content: [{ type: "text" as const, text: "Forbidden: policy grant is outside this reviewer's authorized scope." }], isError: true };
+      }
+      // 5-6. Persist the revocation and append its audit event atomically.
+      runAtomicPersistence(config, () => {
+        config.policyEngine.revokeGrant(grantId);
+        config.eventStore.appendEvent({
+          type: "policy.grants.revoked",
+          sessionId: grant.scopeId,
+          payload: {
+            scope: grant.scope,
+            scopeId: grant.scopeId,
+            grantId,
+            principalId: grant.principalId,
+            ownerContextId: authority.ownerContextId,
+            exact: true,
+          },
+        });
       });
+      // 7. Return an authoritative result.
       return {
         content: [{ type: "text" as const, text: `Revoked policy grant ${grantId} (${grant.scope}:${grant.scopeId}).` }],
         structuredContent: { status: "revoked", grantId },
@@ -812,17 +872,19 @@ export function registerPolicyTools(
     },
     config,
     async ({ scope, scopeId }) => {
-      if (!isReviewer(config.principalRole)) {
-        return { content: [{ type: "text" as const, text: "Forbidden: revoke_policy_grants requires reviewer authority." }], isError: true };
+      const authority = resolvePolicyReviewerAuthority(config);
+      if (authority.kind === "none") return authorityErrorResponse(authority);
+      const grants = config.policyEngine.listGrants(scope as ApprovalScope | undefined, scopeId);
+      if (grants.some((grant) => !grantAuthorizedForAuthority(config, authority, grant))) {
+        return { content: [{ type: "text" as const, text: "Forbidden: scope contains grants outside this reviewer's authorized scope." }], isError: true };
       }
-      if (liveOwner(config) && config.policyEngine.listGrants(scope as ApprovalScope, scopeId).some((grant) => !grantOwnedBy(config, grant))) {
-        return { content: [{ type: "text" as const, text: "Forbidden: scope contains grants from another conversation." }], isError: true };
-      }
-      config.policyEngine.revokeScope(scope as ApprovalScope, scopeId);
-      config.eventStore.appendEvent({
-        type: "policy.grants.revoked",
-        sessionId: scopeId,
-        payload: { scope, scopeId, bulk: true, ownerContextId: liveOwner(config) },
+      runAtomicPersistence(config, () => {
+        config.policyEngine.revokeScope(scope as ApprovalScope, scopeId);
+        config.eventStore.appendEvent({
+          type: "policy.grants.revoked",
+          sessionId: scopeId,
+          payload: { scope, scopeId, bulk: true, ownerContextId: authority.ownerContextId },
+        });
       });
       return { content: [{ type: "text" as const, text: `Revoked ${scope} policy grants for ${scopeId}.` }], structuredContent: { status: "revoked", scope, scopeId } };
     },

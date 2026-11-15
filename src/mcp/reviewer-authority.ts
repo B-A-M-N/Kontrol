@@ -24,6 +24,9 @@ export type ReviewerAuthorityReason =
   | "role_forbidden"
   | "reviewer_identity_unavailable"
   | "review_context_missing"
+  | "review_context_invalid"
+  | "review_context_expired"
+  | "review_context_revoked"
   | "review_scope_forbidden";
 
 export type ReviewerAuthority =
@@ -37,7 +40,7 @@ export type ReviewerAuthority =
   | {
       kind: "stateless_scoped";
       principalId: string;
-      /** Trusted review context (conversation or server-issued correlation). */
+      /** Server-issued trusted review context ID. */
       reviewContextId: string;
       ownerContextId: string;
     }
@@ -70,18 +73,21 @@ export function resolveReviewerAuthority(config: ReviewerAuthorityConfig): Revie
     return { kind: "none", reason: "role_forbidden" };
   }
   const ctx = config.connectionContext;
+  if (ctx?.reviewerContextDenialReason) {
+    return { kind: "none", reason: ctx.reviewerContextDenialReason };
+  }
   const principal = (ctx?.authenticatedPrincipalId ?? "").trim();
-  const transport = ctx?.mcpSessionId?.trim();
-  const conversation = ctx?.conversationId?.trim();
+  const transport = (ctx?.transportSessionId ?? ctx?.mcpSessionId)?.trim();
+  const trustedOwner = ctx?.trustedOwnerContextId?.trim();
   const correlation = ctx?.approvalCorrelationId?.trim();
+  const globalAllowed = Boolean(config.globalRecoveryAllowed || ctx?.globalRecoveryCapability);
 
-  // Legacy stateful transport: the persistent session id is the scope. A
-  // stateful reviewer with no conversation is the intentional global surface,
-  // matching the durable owner semantics.
+  // Legacy stateful transport: the persistent server-issued session id is the
+  // scope. A stateful reviewer with no trusted scoped context and explicit
+  // global capability (or legacy local stateful transport) keeps its
+  // intentional global surface, while a trustedOwnerContextId scopes it.
   if (transport) {
-    const ownerContextId = ctx && !ctx.conversationId?.trim()
-      ? undefined
-      : (mcpOwnerContextId(ctx ?? {}) ?? config.ownerContextId);
+    const ownerContextId = trustedOwner ?? config.ownerContextId;
     return {
       kind: "stateful",
       principalId: principal,
@@ -90,50 +96,56 @@ export function resolveReviewerAuthority(config: ReviewerAuthorityConfig): Revie
     };
   }
 
-  // Modern stateless transport: scope by a trusted review context. The
-  // conversation scope is the durable owner format already recorded on
-  // approvals, so it wins; a bare server-issued correlation is the fallback
-  // when no conversation is present.
-  if (conversation) {
+  // Explicit global-recovery capability (when issued as global_recovery scope)
+  // grants global_recovery authority rather than narrowing to a single context.
+  if (globalAllowed && ctx?.reviewerContextScope === "global_recovery") {
+    return { kind: "global_recovery", principalId: principal, ownerContextId: undefined };
+  }
+
+  // Modern stateless transport: scope ONLY by a server-issued trusted review
+  // context or server-issued correlation — NEVER by client-supplied
+  // conversationId headers.
+  if (trustedOwner) {
     return {
       kind: "stateless_scoped",
       principalId: principal,
-      reviewContextId: conversation,
-      ownerContextId: mcpOwnerContextId(ctx ?? {}) ?? `conversation:${conversation}`,
+      reviewContextId: ctx?.reviewerContextId?.trim() || trustedOwner,
+      ownerContextId: trustedOwner,
     };
   }
-  if (correlation) {
+  if (correlation && principal) {
     return {
       kind: "stateless_scoped",
       principalId: principal,
       reviewContextId: correlation,
-      ownerContextId: `principal:${principal}|review:${correlation}`,
+      ownerContextId: `v2:principal:${principal}|review:${correlation}`,
     };
   }
 
-  // No scoped identity. Global recovery is allowed only when the caller
-  // authenticates with the explicitly permissive local/tunnel reviewer
-  // credential (or the caller granted it directly). It is never inferred from
-  // the mere absence of a transport identity.
-  const globalAllowed = config.globalRecoveryAllowed
-    || ctx?.authSource === "reviewer_token"
-    || ctx?.authSource === "tunnel_reviewer";
+  // No scoped identity. Global recovery is allowed ONLY via an explicit
+  // global-recovery capability (never inferred from missing context).
   if (globalAllowed) {
     return { kind: "global_recovery", principalId: principal, ownerContextId: undefined };
   }
-  return { kind: "none", reason: "reviewer_identity_unavailable" };
+  return { kind: "none", reason: "review_context_missing" };
 }
 
 /** Stable, actionable error text for a denied authority. */
 export function reviewerAuthorityErrorText(authority: { kind: "none"; reason: ReviewerAuthorityReason }): string {
   switch (authority.reason) {
     case "role_forbidden":
-      return "Forbidden: this tool requires reviewer authority.";
+      return "[role_forbidden] Forbidden: this tool requires reviewer authority.";
     case "reviewer_identity_unavailable":
-      return "Forbidden: the authenticated reviewer identity is unavailable on this transport. Reconnect with a review context or use a scoped reviewer connection.";
+      return "[reviewer_identity_unavailable] Forbidden: the authenticated reviewer identity is unavailable on this transport. Reconnect with a review context or use a scoped reviewer connection.";
     case "review_context_missing":
-      return "Forbidden: this reviewer connection has no review-context binding.";
+      return "[review_context_missing] Forbidden: this reviewer connection has no server-issued review-context binding.";
+    case "review_context_invalid":
+      return "[review_context_invalid] Forbidden: the presented review-context capability is invalid.";
+    case "review_context_expired":
+      return "[review_context_expired] Forbidden: the presented review-context capability has expired.";
+    case "review_context_revoked":
+      return "[review_context_revoked] Forbidden: the presented review-context capability has been revoked.";
     case "review_scope_forbidden":
-      return "Forbidden: the requested scope is outside this reviewer's authority.";
+      return "[review_scope_forbidden] Forbidden: the requested scope is outside this reviewer's authority.";
   }
 }

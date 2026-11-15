@@ -12,8 +12,27 @@ export interface ConnectionContext {
    */
   authenticatedRole?: "worker" | "reviewer" | "client" | "peer";
   authSource?: "oauth" | "reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
-  /** Authenticated principal for durable client mutation identities. */
+  /** Authenticated principal for durable client mutation identities (only from verified auth). */
   authenticatedPrincipalId?: string;
+  /**
+   * Server-issued or server-validated durable owner context ID.
+   * Never derived from client-supplied conversation headers.
+   */
+  trustedOwnerContextId?: string;
+  /** Server-issued reviewer-context capability ID, when authenticated via capability. */
+  reviewerContextId?: string;
+  /** Validated scope kind for the server-issued reviewer context. */
+  reviewerContextScope?: "scoped" | "global_recovery" | "review_thread";
+  /** Generation of the validated reviewer context capability. */
+  reviewerContextGeneration?: number;
+  /** Explicit global-recovery capability (never inferred from missing context). */
+  globalRecoveryCapability?: boolean;
+  /** If a presented reviewer-context capability failed validation, record the machine-readable reason. */
+  reviewerContextDenialReason?:
+    | "review_context_invalid"
+    | "review_context_expired"
+    | "review_context_revoked"
+    | "review_scope_forbidden";
   /**
    * Which HTTP listener accepted this connection. Sessions are bound to their
    * listener at initialization; a session created on the peer listener can
@@ -39,13 +58,17 @@ export interface ConnectionContext {
   workspaceLeaseNonce?: string;
   /** Transport identity, never shared across MCP sessions. */
   mcpSessionId?: string;
+  /** Explicit transport session ID, separate from durable reviewer-context identity. */
+  transportSessionId?: string;
   /** Human-readable diagnostic label for this isolated transport. */
   mcpSessionLabel?: string;
-  /** Optional upstream conversation correlation; not an authorization key. */
+  /** Optional upstream conversation correlation; attribution metadata only, never an authorization key. */
   conversationId?: string;
+  /** Explicit attribution-only conversation label; never used for authorization or ownership. */
+  conversationLabel?: string;
   /** Untrusted MCP clientInfo.name hint used only to prefer a native ACP peer. */
   clientPlatformHint?: string;
-  /** Stable trusted identity used only for reconnecting one approval operation. */
+  /** Server-issued trusted identity used only for reconnecting one approval or process operation. */
   approvalCorrelationId?: string;
   /** Exact catalog observed for this authenticated modern-protocol client. */
   toolCatalogFingerprint?: { sha256: string; toolCount: number };
@@ -54,14 +77,23 @@ export interface ConnectionContext {
 }
 
 /**
- * Direct process sessions normally belong to the transport that opened them,
- * but a trusted reconnect identity or durable work session can outlive one
- * MCP transport. Generic clientInfo fallback remains deliberately ephemeral.
+ * Direct process sessions belong to the server-issued transport or a
+ * server-issued trusted owner/recovery capability. Client-supplied
+ * conversation headers never participate in process ownership.
  */
 export function processSessionOwnerId(context?: ConnectionContext): string | undefined {
   if (context?.authenticatedRole === "worker" && context.workSessionId) {
     return `work-session:${context.workSessionId}`;
   }
+  if (context?.trustedOwnerContextId) {
+    return context.trustedOwnerContextId;
+  }
   if (context?.approvalCorrelationId) return `logical-client:${context.approvalCorrelationId}`;
-  return context?.mcpSessionId;
+  if (context?.transportSessionId ?? context?.mcpSessionId) {
+    return context?.transportSessionId ?? context?.mcpSessionId;
+  }
+  if (context?.authenticatedPrincipalId) {
+    return `v2:principal:${context.authenticatedPrincipalId}`;
+  }
+  return undefined;
 }

@@ -249,6 +249,48 @@ if (askCapable) {
   const approvalCenter = await reviewerRpc("tools/call", { name: "open_approval_center", arguments: {} });
   assert.notEqual(approvalCenter?.isError, true,
     `open_approval_center failed with reviewer authority: ${JSON.stringify(approvalCenter)}`);
+  const pendingApprovals = await reviewerRpc("tools/call", { name: "list_pending_approvals", arguments: {} });
+  assert.notEqual(pendingApprovals?.isError, true,
+    `list_pending_approvals failed with reviewer authority: ${JSON.stringify(pendingApprovals)}`);
+
+  // Also probe the 2026 modern stateless MCP path with the same reviewer credential.
+  const modernReviewerRpc = async (method, params) => {
+    const headers = {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      "mcp-protocol-version": "2026-07-28",
+      "mcp-method": method,
+      [reviewerHeaderName]: reviewerToken,
+    };
+    if (token) headers.authorization = `Bearer ${token}`;
+    const response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: ++reviewerRequestId,
+        method,
+        params: {
+          ...params,
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": { name: "kontrol-readiness-modern-reviewer-probe", version: "1" },
+          },
+        },
+      }),
+      signal: AbortSignal.timeout(rpcTimeoutMs),
+    });
+    const payload = decode(await response.text());
+    assert.equal(response.status, 200, `modern reviewer ${method} returned HTTP ${response.status}: ${JSON.stringify(payload)}`);
+    assert.ok(!payload.error, `modern reviewer ${method}: ${payload.error?.message ?? "JSON-RPC error"}`);
+    return payload.result;
+  };
+  const modernApprovalCenter = await modernReviewerRpc("tools/call", { name: "open_approval_center", arguments: {} });
+  assert.notEqual(modernApprovalCenter?.isError, true,
+    `modern stateless open_approval_center failed with reviewer authority: ${JSON.stringify(modernApprovalCenter)}`);
+  const modernPending = await modernReviewerRpc("tools/call", { name: "list_pending_approvals", arguments: {} });
+  assert.notEqual(modernPending?.isError, true,
+    `modern stateless list_pending_approvals failed with reviewer authority: ${JSON.stringify(modernPending)}`);
 
   await fetch(url, {
     method: "DELETE",

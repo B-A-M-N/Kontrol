@@ -34,7 +34,7 @@ import { registerBridgeToolsFront } from "./bridge/register.js";
   registerBridgeToolsFront(fakeServer as never, {} as never);
   const CRITICAL = [
     "get_work_session", "submit_to_coding_agent", "call_acp_agent",
-    "discover_agents", "get_work_result", "await_work_session_events",
+    "discover_agents", "get_work_result", "get_acp_run_output", "await_work_session_events",
     "post_reviewer_message", "post_agent_message", "resolve_agent_message",
     "ack_agent_reply", "provide_review_feedback", "submit_for_review",
     "check_review_status", "list_pending_reviews",
@@ -144,10 +144,12 @@ try {
       // this fails — do not weaken the cap constant.
       const CRITICAL_CHATGPT_WORKFLOW_TOOLS = [
         "open_workspace", "get_work_session", "submit_to_coding_agent", "call_acp_agent",
-        "discover_agents", "get_work_result", "await_work_session_events",
+        "discover_agents", "get_work_result", "get_acp_run_output", "await_work_session_events",
         "post_reviewer_message", "post_agent_message", "resolve_agent_message",
         "ack_agent_reply", "provide_review_feedback", "submit_for_review",
         "check_review_status", "list_pending_reviews",
+        "open_approval_center", "list_pending_approvals", "get_approval_status",
+        "provide_policy_approval", "list_policy_grants",
       ];
       const orderedNames = listed.tools.map((tool: { name: string }) => tool.name);
       for (const critical of CRITICAL_CHATGPT_WORKFLOW_TOOLS) {

@@ -76,8 +76,11 @@ export function policyFailureResponse(
       _meta: { tool: context.tool, card },
       structuredContent: {
         result: message,
+        tool: context.tool,
+        workspaceId: context.workspaceId,
         status: "approval_required",
         approvalId: result.approvalId,
+        rendererAction: "open_approval_center",
         retryable: true,
         ...(context.tool === "apply_patch" ? { additions: 0, removals: 0, files: [] } : {}),
       },
@@ -139,7 +142,8 @@ export async function enforceToolPolicy(
     ownerContextId: workSessionId
       ? workSessions?.get(workSessionId)?.ownerContextId
       : mcpOwnerContextId({
-          conversationId: mcpRequestContext.getStore()?.conversationId,
+          trustedOwnerContextId: mcpRequestContext.getStore()?.trustedOwnerContextId,
+          transportSessionId: mcpRequestContext.getStore()?.transportSessionId,
           mcpSessionId: mcpRequestContext.getStore()?.mcpSessionId,
           principalId: mcpRequestContext.getStore()?.principalId,
         }),

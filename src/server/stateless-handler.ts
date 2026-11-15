@@ -65,9 +65,19 @@ export async function handleModernMcpHttpRequest(
     deps,
     res.locals.requestId as string | undefined,
   );
-  const conversation = connectionContext.conversationId;
   const principalId = connectionContext.authenticatedPrincipalId;
   const peer = req.peerPrincipal;
+  // Security model for modern catalog acknowledgement (compatibility receipt ONLY,
+  // never an authorization grant):
+  // - Per authenticated client context when a server-issued context
+  //   (`trustedOwnerContextId` / `reviewerContextId`) or explicit instance header
+  //   is bound.
+  // - Principal-wide acknowledgement when no per-client context is bound (do not
+  //   claim per-client catalog parity across distinct instances in that mode, and
+  //   never partition by untrusted conversation headers).
+  const clientContextKey = connectionContext.trustedOwnerContextId
+    ?? connectionContext.reviewerContextId
+    ?? req.header("x-kontrol-client-instance")?.trim();
   const catalogIdentity = principalId
     ? JSON.stringify([
         connectionContext.listenerKind,
@@ -75,7 +85,7 @@ export async function handleModernMcpHttpRequest(
         connectionContext.authenticatedRole,
         connectionContext.workSessionId,
         connectionContext.workspaceSessionId,
-        conversation,
+        clientContextKey ?? null,
         [...(connectionContext.peerCapabilities ?? [])].sort(),
       ])
     : undefined;
@@ -103,7 +113,12 @@ export async function handleModernMcpHttpRequest(
     });
     return;
   }
-  const requestKey = peer?.principalId ?? workerClaims?.workSessionId ?? req.auth?.clientId ?? req.ip ?? "anonymous";
+  const requestKey = peer?.principalId
+    ?? workerClaims?.workSessionId
+    ?? connectionContext.trustedOwnerContextId
+    ?? connectionContext.authenticatedPrincipalId
+    ?? req.auth?.clientId
+    ?? "anonymous";
   const controller = new AbortController();
   const abortFromWeb = () => controller.abort(webRequest.signal.reason);
   webRequest.signal.addEventListener("abort", abortFromWeb, { once: true });
@@ -197,8 +212,10 @@ export async function handleModernMcpHttpRequest(
       signal: controller.signal,
       mcpRequestId: rpcId ?? requestId,
       conversationId: connectionContext.conversationId,
+      conversationLabel: connectionContext.conversationLabel,
       principalId: connectionContext.authenticatedPrincipalId,
-      approvalCorrelationId: conversation && principalId ? `${principalId}|conversation:${conversation}` : undefined,
+      trustedOwnerContextId: connectionContext.trustedOwnerContextId,
+      approvalCorrelationId: connectionContext.reviewerContextId,
     }, () => handler.fetch(scopedRequest));
     void fetchPromise.then(
       () => {

@@ -15,6 +15,8 @@ export function resultOutputSchema(extra: z.ZodRawShape = {}) {
       ),
     status: z.string().optional(),
     approvalId: z.string().optional(),
+    workspaceId: z.string().optional(),
+    rendererAction: z.string().optional(),
     retryable: z.boolean().optional(),
     ...extra,
   });

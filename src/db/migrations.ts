@@ -142,6 +142,7 @@ const migrations: Migration[] = [
   { version: 117, name: "review-mutation-reassessments", up: migrateReviewMutationReassessments },
   { version: 118, name: "installation-binding", up: migrateInstallationBinding },
   { version: 119, name: "initial-dispatch-reservations", up: migrateInitialDispatchReservations },
+  { version: 120, name: "reviewer-context-capabilities-and-ownership-migrations", up: migrateReviewerContextCapabilitiesAndOwnershipMigrations },
 ];
 
 function migrateWorkspaceGoals(sqlite: Database.Database): void {
@@ -2648,4 +2649,41 @@ function migrateScheduledJobReconcileBackoff(sqlite: Database.Database): void {
   addColumnIfMissing(sqlite, "scheduled_job_attempts", "next_reconcile_at", "text");
   addColumnIfMissing(sqlite, "scheduled_job_attempts", "last_reconcile_evidence", "text");
   sqlite.exec("create index if not exists scheduled_job_attempts_reconcile_idx on scheduled_job_attempts(next_reconcile_at)");
+}
+
+function migrateReviewerContextCapabilitiesAndOwnershipMigrations(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists reviewer_contexts (
+      id text primary key not null,
+      principal_id text not null,
+      scope_kind text not null,
+      scope_ref text,
+      route_epoch integer,
+      generation integer not null default 1,
+      token_hash text not null unique,
+      owner_context_id text not null,
+      conversation_label text,
+      expires_at text not null,
+      revoked_at text,
+      created_at text not null
+    );
+    create index if not exists reviewer_contexts_principal_idx
+      on reviewer_contexts(principal_id, revoked_at, expires_at);
+    create index if not exists reviewer_contexts_owner_idx
+      on reviewer_contexts(owner_context_id);
+
+    create table if not exists ownership_migrations (
+      id text primary key not null,
+      legacy_owner_context_id text not null,
+      target_owner_context_id text not null,
+      migrated_by_principal_id text not null,
+      scope_kind text not null,
+      scope_id text not null,
+      created_at text not null
+    );
+    create unique index if not exists ownership_migrations_scope_unique
+      on ownership_migrations(scope_kind, scope_id);
+    create index if not exists ownership_migrations_legacy_idx
+      on ownership_migrations(legacy_owner_context_id);
+  `);
 }

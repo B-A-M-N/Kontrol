@@ -69,9 +69,14 @@ setFeedbackHost({
   rehydrateWorkspaceApprovals: () => undefined,
 });
 
+const TEST_OPTIONS = [
+  { id: "approve", label: "Approve", effect: "approve", scope: "once" },
+  { id: "deny", label: "Deny", effect: "deny" },
+] as const;
+
 {
   const view = emptyView();
-  mergePendingApproval(view, { approvalId: "b1", title: "op" } as never, "ws-id");
+  mergePendingApproval(view, { approvalId: "b1", title: "op", options: TEST_OPTIONS } as never, "ws-id");
 
   failNext = "ambiguous";
   await submitPolicyApproval(view, "b1", "approve");
@@ -97,7 +102,7 @@ setFeedbackHost({
 
 {
   const view = emptyView();
-  mergePendingApproval(view, { approvalId: "b2", title: "op" } as never, "ws-id");
+  mergePendingApproval(view, { approvalId: "b2", title: "op", options: TEST_OPTIONS } as never, "ws-id");
 
   failNext = "rejected";
   await submitPolicyApproval(view, "b2", "approve");
@@ -136,9 +141,9 @@ setFeedbackHost({
 // instead of silently discarding an unresolved action.
 {
   const view = emptyView();
-  mergePendingApproval(view, { approvalId: "r1", title: "op r1" } as never, "ws-id");
-  mergePendingApproval(view, { approvalId: "r2", title: "op r2" } as never, "ws-id");
-  mergePendingApproval(view, { approvalId: "r3", title: "op r3" } as never, "ws-id");
+  mergePendingApproval(view, { approvalId: "r1", title: "op r1", options: TEST_OPTIONS } as never, "ws-id");
+  mergePendingApproval(view, { approvalId: "r2", title: "op r2", options: TEST_OPTIONS } as never, "ws-id");
+  mergePendingApproval(view, { approvalId: "r3", title: "op r3", options: TEST_OPTIONS } as never, "ws-id");
   listedApprovals = [];
   statusById = {
     r1: { approvalId: "r1", found: true, status: "approved", consumed: true, consumedAt: "2026-01-01T00:00:00Z" },
@@ -163,7 +168,7 @@ setFeedbackHost({
   assert.equal((view.recentApprovalOutcomes ?? []).length, before, "unknown outcomes are not fabricated");
 
   statusThrows = true;
-  mergePendingApproval(view, { approvalId: "r4", title: "op r4" } as never, "ws-id");
+  mergePendingApproval(view, { approvalId: "r4", title: "op r4", options: TEST_OPTIONS } as never, "ws-id");
   await reconcilePolicyApproval(view, "r4");
   statusThrows = false;
   assert.equal(view.policyApprovals.has("r4"), true, "an endpoint failure preserves the card");
@@ -175,7 +180,7 @@ setFeedbackHost({
 // in-flight request keeps its idempotency key and no second attempt starts.
 {
   const view = emptyView();
-  mergePendingApproval(view, { approvalId: "dup", title: "op" } as never, "ws-id");
+  mergePendingApproval(view, { approvalId: "dup", title: "op", options: TEST_OPTIONS } as never, "ws-id");
   view.policyApprovals.get("dup")!.uiState = "submitting";
   const before = sent.length;
   await submitPolicyApproval(view, "dup", "approve");
@@ -219,12 +224,12 @@ setFeedbackHost({
 // mints a fresh key bound to the then-chosen decision.
 {
   const view = emptyView();
-  mergePendingApproval(view, { approvalId: "rec", title: "op" } as never, "ws-id");
+  mergePendingApproval(view, { approvalId: "rec", title: "op", options: TEST_OPTIONS } as never, "ws-id");
   failNext = "ambiguous";
   await submitPolicyApproval(view, "rec", "approve");
   assert.equal(view.policyApprovals.get("rec")?.uiState, "outcome_unknown");
 
-  listedApprovals = [{ approvalId: "rec", title: "op" }];
+  listedApprovals = [{ approvalId: "rec", title: "op", options: TEST_OPTIONS }];
   await reconcilePolicyApproval(view, "rec");
   const idle = view.policyApprovals.get("rec")!;
   assert.equal(idle.uiState, "idle");
@@ -242,12 +247,12 @@ setFeedbackHost({
 // outcome survives the refresh that still lists the approval.
 {
   const view = emptyView();
-  mergePendingApproval(view, { approvalId: "stale", title: "op" } as never, "ws-id");
+  mergePendingApproval(view, { approvalId: "stale", title: "op", options: TEST_OPTIONS } as never, "ws-id");
   await submitPolicyApproval(view, "stale", "approve");
   assert.equal(view.policyApprovals.has("stale"), false, "success deletes the card");
   assert.ok((view.recentApprovalOutcomes ?? []).some((entry) => entry.approvalId === "stale"));
 
-  mergePendingApproval(view, { approvalId: "stale", title: "op" } as never, "ws-id");
+  mergePendingApproval(view, { approvalId: "stale", title: "op", options: TEST_OPTIONS } as never, "ws-id");
   assert.equal(view.policyApprovals.has("stale"), false, "stale pending data never reopens a committed decision");
 }
 

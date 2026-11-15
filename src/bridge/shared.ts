@@ -203,11 +203,15 @@ export function isReviewer(role?: PrincipalRole): boolean {
 }
 
 export function liveConnectionIdentity(config: BridgeConfig): {
+  trustedOwnerContextId?: string;
+  transportSessionId?: string;
   mcpSessionId?: string;
   conversationId?: string;
   principalId?: string;
 } {
   return {
+    trustedOwnerContextId: config.connectionContext?.trustedOwnerContextId,
+    transportSessionId: config.connectionContext?.transportSessionId,
     mcpSessionId: config.connectionContext?.mcpSessionId ?? config.connectionMcpSessionId,
     conversationId: config.connectionContext?.conversationId ?? config.connectionConversationId,
     principalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
@@ -229,10 +233,14 @@ export function reviewOwnerContextId(config: BridgeConfig): string {
  * supplied by the host and can be copied by another conversation.
  */
 export function reviewerThreadContextId(config: BridgeConfig): string | undefined {
+  if (config.connectionContext?.reviewerContextDenialReason) return undefined;
   const identity = liveConnectionIdentity(config);
   const principalId = identity.principalId?.trim();
-  const mcpSessionId = identity.mcpSessionId?.trim();
-  if (!principalId || !mcpSessionId) return undefined;
+  if (!principalId) return undefined;
+  const trusted = config.connectionContext?.trustedOwnerContextId?.trim();
+  if (trusted) return trusted;
+  const mcpSessionId = (config.connectionContext?.transportSessionId ?? identity.mcpSessionId)?.trim();
+  if (!mcpSessionId) return undefined;
   return `principal:${principalId}|mcp-session:${mcpSessionId}`;
 }
 
@@ -292,9 +300,29 @@ export function supportsMcpReplyProtocol(agent?: Pick<AgentInfo, "capabilities">
   return !usesExternalReviewBarrier(agent);
 }
 
-export function workSessionInstructions(workSessionId: string, agent?: Pick<AgentInfo, "capabilities">): string {
+export interface WorkSessionInstructionOptions {
+  task?: string;
+  executionMode?: string;
+}
+
+const AUDIT_TASK_PATTERN = /\b(audit|review|security\s+review|code\s+audit|inspection|findings|vulnerability|remediation\s+plan|gap\s+analysis)\b/i;
+
+export function isAuditReportingTask(options?: WorkSessionInstructionOptions): boolean {
+  if (options?.executionMode === "read_only_audit") return true;
+  if (options?.task && AUDIT_TASK_PATTERN.test(options.task)) return true;
+  return false;
+}
+
+export function workSessionInstructions(
+  workSessionId: string,
+  agent?: Pick<AgentInfo, "capabilities">,
+  options?: WorkSessionInstructionOptions,
+): string {
   if (usesExternalReviewBarrier(agent)) {
-    return `[Kontrol work session ${workSessionId}] This is a native ACP turn. Complete the bounded work order, run the requested checks, and return a concise summary. Kontrol will capture the review submission and enforce the review barrier after your turn returns. Do not wait for or search for submit_for_review, await_review_feedback, or start_work_session tools.`;
+    const reportingRequirement = isAuditReportingTask(options)
+      ? "Preserve the original user's requested depth and reporting format. Distinguish any brief execution status from the complete audit deliverable: include file-specific findings (paths, line numbers, symbols), supporting evidence, exact code edits or remediation details, negative tests, and outstanding verification gaps."
+      : "Preserve the original user's requested depth and reporting format (or provide a concise execution status with key verification results if no deeper format was requested).";
+    return `[Kontrol work session ${workSessionId}] This is a native ACP turn. Complete the bounded work order, run the requested checks, and ${reportingRequirement.charAt(0).toLowerCase()}${reportingRequirement.slice(1)} Kontrol will capture the review submission and enforce the human-review barrier after your turn returns; report depth does not affect approval authority. Do not wait for or search for submit_for_review, await_review_feedback, or start_work_session tools.`;
   }
   return `[Kontrol work session ${workSessionId}] Use this existing session: call submit_for_review with sessionId="${workSessionId}" when done, then await_review_feedback(sessionId="${workSessionId}"). Do NOT call start_work_session.`;
 }

@@ -832,7 +832,9 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         taskSha256: run.inputTaskSha256,
         taskComplete: run.inputTask !== undefined,
         priorWork: {
+          latestRunId: run.runId,
           latestRunOutput: run.outputPreview,
+          latestRunOutputTruncated: (run.outputPreview?.length ?? 0) >= 2000,
           latestSubmission: latestSubmission ? {
             submissionId: latestSubmission.id,
             message: latestSubmission.message,

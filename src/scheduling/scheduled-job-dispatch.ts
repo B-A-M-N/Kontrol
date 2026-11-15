@@ -392,7 +392,7 @@ export async function dispatchScheduledJob(
   }
 
   try {
-    const task = `${instruction}\n\n${workSessionInstructions(workSessionId, peer)}`;
+    const task = `${instruction}\n\n${workSessionInstructions(workSessionId, peer, { task: instruction, executionMode: job.executionMode })}`;
     const result = await callRemoteAgent(
       {
         agentRegistry: config.agentRegistry,

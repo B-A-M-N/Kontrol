@@ -38,7 +38,7 @@ const config = loadConfig({
   KONTROL_ACP_REVIEWER_SECRET: "parity-test-reviewer-secret-32chars",
   KONTROL_ACP_ADAPTER_SECRET: "parity-test-adapter-secret-32chars",
   KONTROL_TUNNEL_REVIEWER_SECRET: reviewerSecret,
-  KONTROL_POLICY_MODE: "allow",
+  KONTROL_POLICY_MODE: "ask",
   KONTROL_TOOL_MODE: "full",
   KONTROL_LOG_LEVEL: "error",
   KONTROL_DIAGNOSTICS_SECRET: "parity-test-diagnostics-secret",
@@ -321,6 +321,69 @@ try {
   // S7: an unknown legacy session id fails closed.
   const ghost = await legacyRpc("tools/list", {}, "parity-ghost-session-id");
   assert.ok([400, 404].includes(ghost.response.status), `unknown session fails closed, got ${ghost.response.status}`);
+
+  // S8: full durable approval lifecycle parity on BOTH legacy stateful and
+  // modern stateless transports (approve, resume, one-shot consumed, deny,
+  // worker self-approval denial).
+  for (const mode of ["legacy", "modern"] as const) {
+    const callInMode = async (name: string, args: Record<string, unknown>, secret: SecretKind = "valid") => {
+      const res = mode === "legacy"
+        ? await legacyRpc("tools/call", { name, arguments: args }, validSession, secret)
+        : await modernRpc("tools/call", { name, arguments: args }, secret);
+      return res.payload?.result;
+    };
+    const opened = await callInMode("open_workspace", { path: workspaceRoot, mode: "checkout" });
+    const wsId = opened?.structuredContent?.workspaceId as string;
+    assert.ok(wsId, `${mode}: open_workspace returns workspaceId`);
+
+    // 1. Trigger approval_required
+    const gated = await callInMode("bash", { workspaceId: wsId, command: `echo parity-${mode}` });
+    assert.equal(gated?.structuredContent?.status, "approval_required", `${mode}: bash requires approval`);
+    const approvalId = gated?.structuredContent?.approvalId as string;
+    assert.ok(approvalId, `${mode}: approvalId is returned`);
+
+    // 2. Unprivileged / wrong secret cannot approve
+    const deniedWrong = mode === "legacy"
+      ? await legacyRpc("tools/call", { name: "provide_policy_approval", arguments: { approvalId, decision: "approve" } }, undefined, "wrong")
+      : await modernRpc("tools/call", { name: "provide_policy_approval", arguments: { approvalId, decision: "approve" } }, "wrong");
+    assert.ok(
+      deniedWrong.response.status === 401 || Boolean(deniedWrong.payload?.error) || deniedWrong.payload?.result?.isError === true,
+      `${mode}: wrong secret cannot approve (status=${deniedWrong.response.status})`,
+    );
+
+    // 3. Reviewer lists & inspects pending approval, then approves once
+    const listedPending = await callInMode("list_pending_approvals", { workspaceId: wsId });
+    assert.ok((listedPending?.structuredContent?.approvals ?? []).some((a: any) => a.approvalId === approvalId),
+      `${mode}: pending approval is visible`);
+    const statusBefore = await callInMode("get_approval_status", { approvalId });
+    assert.equal(statusBefore?.structuredContent?.approval?.status, "pending", `${mode}: status is pending`);
+
+    const approved = await callInMode("provide_policy_approval", { approvalId, decision: "approve" });
+    assert.notEqual(approved?.isError, true, `${mode}: reviewer approval succeeds`);
+
+    // 4. Resume with approvalResumeId succeeds
+    const resumed = await callInMode("bash", { workspaceId: wsId, command: `echo parity-${mode}`, approvalResumeId: approvalId });
+    assert.notEqual(resumed?.isError, true, `${mode}: resumed bash succeeds: ${JSON.stringify(resumed)}`);
+
+    // 5. One-shot consumed: replaying the same approvalResumeId cannot bypass approval
+    const replayed = await callInMode("bash", { workspaceId: wsId, command: `echo parity-${mode}`, approvalResumeId: approvalId });
+    assert.ok(
+      replayed?.isError === true || (replayed?.structuredContent?.status === "approval_required" && replayed?.structuredContent?.approvalId !== approvalId),
+      `${mode}: consumed one-shot approvalResumeId cannot bypass approval`,
+    );
+
+    // 6. Deny lifecycle
+    const gated2 = await callInMode("bash", { workspaceId: wsId, command: `echo parity-deny-${mode}` });
+    const denyId = gated2?.structuredContent?.approvalId as string;
+    assert.ok(denyId);
+    const denied = await callInMode("provide_policy_approval", { approvalId: denyId, decision: "deny" });
+    assert.notEqual(denied?.isError, true, `${mode}: deny succeeds`);
+    const afterDeny = await callInMode("bash", { workspaceId: wsId, command: `echo parity-deny-${mode}`, approvalResumeId: denyId });
+    assert.ok(
+      afterDeny?.isError === true || afterDeny?.structuredContent?.status === "approval_required",
+      `${mode}: denied approval cannot execute`,
+    );
+  }
 } finally {
   try {
     // Reject new work and drain existing MCP activity. This also finalizes

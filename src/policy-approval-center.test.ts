@@ -38,7 +38,7 @@ const eventStore = createEventStore(database);
 const policyEngine = createPolicyEngine({ defaultMode: "ask", toolRules: { bash: "ask" }, pathRules: [] });
 const approvalRequests = createApprovalRequestManager(database);
 
-const OWNER = "conversation:conv-a";
+const OWNER = "v2:context:conv-a";
 const PRINCIPAL = "principal-a";
 
 function reviewerServer() {
@@ -49,7 +49,12 @@ function reviewerServer() {
     approvalRequests,
     principalRole: "reviewer",
     principalId: "test-reviewer",
-    connectionContext: { conversationId: "conv-a", mcpSessionId: "sess-center" } as any,
+    connectionContext: {
+      authenticatedPrincipalId: "test-reviewer",
+      trustedOwnerContextId: OWNER,
+      conversationId: "conv-a",
+      mcpSessionId: "sess-center",
+    } as any,
   });
   return server;
 }
@@ -223,6 +228,7 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
     grantStore,
     approvalRequests,
   );
+  const ownerContext = "v2:principal:principal-a|ctx:rc-grant-a";
   const ownerServer = fakeServer();
   registerPolicyTools(ownerServer as any, {
     eventStore,
@@ -234,12 +240,14 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
       conversationId: "conv-a",
       mcpSessionId: "sess-grant-owner",
       authenticatedPrincipalId: "principal-a",
+      reviewerContextId: "rc-grant-a",
+      trustedOwnerContextId: ownerContext,
     } as any,
   });
-  // Production shape: the creating session's own owner context string
-  // (`principal:<id>|conversation:<id>`) is what the durable row carries.
-  const ownerContext = "principal:principal-a|conversation:conv-a";
-  grantedEngine.addPending(pendingPolicyApproval("approval-center-grant", workspaceOne.id, SERVER_OPTIONS, ownerContext));
+  grantedEngine.addPending({
+    ...pendingPolicyApproval("approval-center-grant", workspaceOne.id, SERVER_OPTIONS, ownerContext),
+    principalId: ownerContext,
+  });
   const decidedGrant = await ownerServer.handlers.get("provide_policy_approval")!({
     approvalId: "approval-center-grant", decision: "approve_workspace",
   });
@@ -248,8 +256,8 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   const grants = await ownerServer.handlers.get("list_policy_grants")!({ workspaceId: workspaceOne.id });
   const workspaceGrants = (grants.structuredContent?.grants ?? []).filter((grant: any) => grant.scope === "workspace");
   assert.equal(workspaceGrants.length, 1,
-    `the durable workspace grant is visible to the principal it was granted to: ${JSON.stringify(grants.structuredContent)}`);
-  assert.equal(workspaceGrants[0].principalId, "principal-a", "the grant records its granting principal");
+    `the durable workspace grant is visible to the scoped context it was granted to: ${JSON.stringify(grants.structuredContent)}`);
+  assert.equal(workspaceGrants[0].principalId, ownerContext, "the grant records its scoped owner identity");
 
   const grantId = workspaceGrants[0].id;
   const revoked = await ownerServer.handlers.get("revoke_policy_grant")!({ grantId });
@@ -257,8 +265,12 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   const afterRevoke = await ownerServer.handlers.get("list_policy_grants")!({ workspaceId: workspaceOne.id });
   assert.equal((afterRevoke.structuredContent?.grants ?? []).length, 0, "revocation removes exactly that grant");
 
-  // A different authenticated principal must not see the principal's grants.
-  grantedEngine.addPending(pendingPolicyApproval("approval-center-grant-other", workspaceOne.id, SERVER_OPTIONS, ownerContext));
+  // A different authenticated principal — or the same principal in a different
+  // scoped context — must not see or revoke this context's grants.
+  grantedEngine.addPending({
+    ...pendingPolicyApproval("approval-center-grant-other", workspaceOne.id, SERVER_OPTIONS, ownerContext),
+    principalId: ownerContext,
+  });
   await ownerServer.handlers.get("provide_policy_approval")!({
     approvalId: "approval-center-grant-other", decision: "approve_workspace",
   });
@@ -273,6 +285,8 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
       conversationId: "conv-b",
       mcpSessionId: "sess-grant-other",
       authenticatedPrincipalId: "principal-b",
+      reviewerContextId: "rc-grant-b",
+      trustedOwnerContextId: "v2:principal:principal-b|ctx:rc-grant-b",
     } as any,
   });
   const otherGrants = await otherPrincipalServer.handlers.get("list_policy_grants")!({ workspaceId: workspaceOne.id });
@@ -280,10 +294,22 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
     "another principal's durable grants stay invisible");
 }
 
-// Stateless modern-transport reviewer: no mcpSessionId. A conversation scope
-// must be enough to open/list/decide; a missing identity must be a distinct
-// denial, never a wrong-role error.
+// Stateless modern-transport reviewer: no mcpSessionId. A server-issued
+// trustedOwnerContextId is required; a bare conversationId header must fail closed.
 {
+  const statelessNoContext = fakeServer();
+  registerPolicyTools(statelessNoContext as any, {
+    eventStore,
+    policyEngine,
+    approvalRequests,
+    principalRole: "reviewer",
+    principalId: "test-reviewer",
+    connectionContext: { authenticatedPrincipalId: "test-reviewer", conversationId: "conv-a" } as any,
+  });
+  const deniedNoContext = await statelessNoContext.handlers.get("open_approval_center")!({});
+  assert.equal(deniedNoContext?.isError, true, "conversationId alone must fail closed on stateless transport");
+
+  const statelessOwner = "v2:principal:test-reviewer|ctx:rc-stateless";
   const stateless = fakeServer();
   registerPolicyTools(stateless as any, {
     eventStore,
@@ -291,9 +317,14 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
     approvalRequests,
     principalRole: "reviewer",
     principalId: "test-reviewer",
-    connectionContext: { conversationId: "conv-a" } as any,
+    connectionContext: {
+      authenticatedPrincipalId: "test-reviewer",
+      reviewerContextId: "rc-stateless",
+      trustedOwnerContextId: statelessOwner,
+      conversationId: "conv-a",
+    } as any,
   });
-  policyEngine.addPending(pendingPolicyApproval("approval-center-stateless", workspaceOne.id, SERVER_OPTIONS, OWNER));
+  policyEngine.addPending(pendingPolicyApproval("approval-center-stateless", workspaceOne.id, SERVER_OPTIONS, statelessOwner));
   const opened = await stateless.handlers.get("open_approval_center")!({});
   assert.notEqual(opened?.isError, true, JSON.stringify(opened));
   const listed = await stateless.handlers.get("list_pending_approvals")!({});
@@ -316,7 +347,7 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   });
   const denied = await anonymous.handlers.get("open_approval_center")!({});
   assert.equal(denied?.isError, true, "a stateless reviewer with no scope is denied");
-  assert.match(denied?.content?.[0]?.text ?? "", /identity is unavailable/);
+  assert.match(denied?.content?.[0]?.text ?? "", /review_context_missing/);
   assert.doesNotMatch(denied?.content?.[0]?.text ?? "", /different role/);
 }
 

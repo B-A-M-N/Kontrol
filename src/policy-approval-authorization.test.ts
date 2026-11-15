@@ -48,7 +48,7 @@ const workSessions = createWorkSessionManager(database);
 const approvalRequests = createApprovalRequestManager(database);
 const policyEngine = createPolicyEngine({ defaultMode: "ask", toolRules: { bash: "ask" }, pathRules: [] }, grantStore, approvalRequests);
 
-const OWNER = "principal:principal-a|conversation:conv-a";
+const OWNER = "v2:principal:principal-a|ctx:conv-a";
 const PRINCIPAL = "principal-a";
 
 const server = fakeServer();
@@ -59,7 +59,12 @@ registerPolicyTools(server as any, {
   workSessions,
   principalRole: "reviewer",
   principalId: "test-reviewer",
-  connectionContext: { conversationId: "conv-a", mcpSessionId: "sess-authz", authenticatedPrincipalId: "principal-a" } as any,
+  connectionContext: {
+    conversationId: "conv-a",
+    mcpSessionId: "sess-authz",
+    authenticatedPrincipalId: "principal-a",
+    trustedOwnerContextId: OWNER,
+  } as any,
 });
 const provide = (args: Record<string, unknown>) =>
   server.handlers.get("provide_policy_approval")!(args) as Promise<{ isError?: boolean; content?: Array<{ type: string; text: string }> }>;
@@ -96,7 +101,12 @@ function pendingPolicyApproval(id: string, workspaceId: string, options?: ToolAp
     workSessions,
     principalRole: "reviewer",
     principalId: "test-reviewer",
-    connectionContext: { conversationId: "conv-a", mcpSessionId: "sess-authz-legacy", authenticatedPrincipalId: "principal-a" } as any,
+    connectionContext: {
+      conversationId: "conv-a",
+      mcpSessionId: "sess-authz-legacy",
+      authenticatedPrincipalId: "principal-a",
+      trustedOwnerContextId: OWNER,
+    } as any,
   });
   legacyEngine.addPending(pendingPolicyApproval("approval-authz-legacy", workspaceOne.id, undefined));
   const broadened = await legacyServer.handlers.get("provide_policy_approval")!({

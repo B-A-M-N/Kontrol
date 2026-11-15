@@ -160,8 +160,12 @@ export function registerAgentTools(server: McpServer, config: BridgeConfig): voi
         };
       }
       const output = result.output ?? "";
+      const preview = output.slice(0, 5000);
+      const truncationNotice = output.length > 5000 && result.runId
+        ? `\n\n[Preview truncated at 5000 of ${output.length} chars. Call get_acp_run_output({ runId: "${result.runId}", offset: 0, limit: 16384 }) to read the full output.]`
+        : "";
       return {
-        content: [{ type: "text" as const, text: `${displayName}: ${result.status}\n${output.slice(0, 5000)}${result.error ? `\nError: ${result.error}` : ""}` }],
+        content: [{ type: "text" as const, text: `${displayName}: ${result.status}\n${preview}${truncationNotice}${result.error ? `\nError: ${result.error}` : ""}` }],
         structuredContent: { runId: result.runId, workSessionId: result.workSessionId, workspaceSessionId: result.workspaceSessionId, status: result.status, dispatchStatus: "accepted", workerStatus: "unknown", outcomeObserved: false, output, error: result.error },
       };
     },

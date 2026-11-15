@@ -15,6 +15,7 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { createReviewPacket } from "../review-thread/review-packet.js";
 import { ManualAuthenticationRequiredError } from "../review-browser/browser-controller.js";
 import { reviewBrowserTurnResolutions, reviewBrowserTurns, reviewThreadMessages } from "../db/schema.js";
+import { ReviewerContextStore } from "../mcp/context-authority.js";
 import { createHash } from "node:crypto";
 import { workspaceAppRenderToolMeta } from "../workspace-app-resource.js";
 import {
@@ -411,8 +412,13 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "requeue_review_thread_delivery");
       if (!config.db || !config.reviewThreads) return { content: [{ type: "text" as const, text: "Review thread storage is unavailable." }], isError: true };
       const thread = config.reviewThreads.getById(threadId);
+      const boundCap = config.connectionContext?.reviewerContextId
+        ? new ReviewerContextStore(config.db).getContext(config.connectionContext.reviewerContextId)
+        : undefined;
       if (!thread || thread.status !== "active" || thread.reviewerPrincipalId !== (config.principalId ?? `role:${config.principalRole ?? "reviewer"}`)
-        || thread.reviewerContextId !== reviewerThreadContextId(config)) return { content: [{ type: "text" as const, text: "Review thread access denied." }], isError: true };
+        || thread.reviewerContextId !== reviewerThreadContextId(config)
+        || (boundCap?.scopeRef && boundCap.scopeRef !== thread.id)
+        || (boundCap?.routeEpoch !== undefined && boundCap.routeEpoch !== thread.routeEpoch)) return { content: [{ type: "text" as const, text: "Review thread access denied." }], isError: true };
       const message = thread && config.db.db.select().from(reviewThreadMessages).where(and(
         eq(reviewThreadMessages.threadId, thread.id), eq(reviewThreadMessages.handoffId, handoffId),
       )).get();
@@ -576,19 +582,35 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
       title: "Activate reviewer thread",
       description: "Consume a one-time owner-issued grant and bind this authenticated reviewer context to the persistent Kontrol review thread.",
       inputSchema: { activationSecret: z.string().min(20), hostKind: z.enum(["chatgpt", "kontrol_ui", "external"]).optional(), hostConversationId: z.string().optional() },
-      outputSchema: { tool: z.literal("activate_review_thread"), threadId: z.string(), reviewThreadId: z.string(), routeId: z.string(), routeEpoch: z.number(), workspaceId: z.string(), status: z.string(), hostBindingVerified: z.boolean() },
+      outputSchema: { tool: z.literal("activate_review_thread"), threadId: z.string(), reviewThreadId: z.string(), routeId: z.string(), routeEpoch: z.number(), workspaceId: z.string(), status: z.string(), hostBindingVerified: z.boolean(), reviewThreadContextToken: z.string().optional() },
       _meta: workspaceAppRenderToolMeta(),
       annotations: { readOnlyHint: false },
     },
     async ({ activationSecret, hostKind, hostConversationId }: { activationSecret: string; hostKind?: "chatgpt" | "kontrol_ui" | "external"; hostConversationId?: string }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "activate_review_thread");
       if (!config.reviewThreads) return { content: [{ type: "text" as const, text: "Review thread storage is unavailable." }], isError: true };
-      const contextId = reviewerThreadContextId(config);
-      if (!contextId) return { content: [{ type: "text" as const, text: "A server-issued authenticated MCP reviewer session is required to activate this thread." }], isError: true };
+      if (config.connectionContext?.reviewerContextDenialReason) {
+        return { content: [{ type: "text" as const, text: `Review thread context denied: ${config.connectionContext.reviewerContextDenialReason}.` }], isError: true };
+      }
+      let contextId = reviewerThreadContextId(config);
+      let issuedToken: string | undefined;
       try {
         const principalId = config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
         const target = config.reviewThreads.getActivationTarget({ activationSecret, principalId });
         if (!target) throw new Error("Review thread activation is invalid, expired, or already consumed.");
+        if (!contextId) {
+          if (!config.db || !config.connectionContext?.authenticatedPrincipalId) {
+            return { content: [{ type: "text" as const, text: "A server-issued authenticated MCP reviewer session or principal is required to activate this thread." }], isError: true };
+          }
+          const issued = new ReviewerContextStore(config.db).issueContext({
+            principalId: config.connectionContext.authenticatedPrincipalId,
+            scopeKind: "review_thread",
+            scopeRef: target.id,
+            routeEpoch: target.routeEpoch,
+          });
+          contextId = issued.record.ownerContextId;
+          issuedToken = issued.token;
+        }
         const workspaceId = config.workSessions.get(target.workSessionId)?.workspaceSessionId;
         if (!workspaceId) throw new Error("The review thread workspace could not be resolved.");
         const thread = config.reviewThreads.activate({
@@ -599,7 +621,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
           hostConversationId,
         });
         config.eventStore.appendEvent({ type: "review.thread.activated", sessionId: thread.workSessionId, workspaceSessionId: workspaceId, payload: { threadId: thread.id, routeId: thread.routeId, routeEpoch: thread.routeEpoch, reviewerPrincipalId: thread.reviewerPrincipalId, hostBindingVerified: false } });
-        return { content: [{ type: "text" as const, text: `Review thread ${thread.id} activated for route epoch ${thread.routeEpoch}. Host conversation identity remains unverified.` }], structuredContent: { tool: "activate_review_thread", threadId: thread.id, reviewThreadId: thread.id, routeId: thread.routeId, routeEpoch: thread.routeEpoch, workspaceId, status: thread.status, hostBindingVerified: thread.hostBindingVerified } };
+        return { content: [{ type: "text" as const, text: `Review thread ${thread.id} activated for route epoch ${thread.routeEpoch}. Host conversation identity remains unverified.` }], structuredContent: { tool: "activate_review_thread", threadId: thread.id, reviewThreadId: thread.id, routeId: thread.routeId, routeEpoch: thread.routeEpoch, workspaceId, status: thread.status, hostBindingVerified: thread.hostBindingVerified, ...(issuedToken ? { reviewThreadContextToken: issuedToken } : {}) } };
       } catch (error) {
         return { content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }], isError: true };
       }
@@ -613,19 +635,35 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
       title: "Reattach reviewer thread",
       description: "Consume an owner-issued, one-time recovery grant to move the existing reviewer thread to this authenticated replacement context. The thread ID and round budget are preserved; uncertain presenting messages remain fenced for explicit recovery.",
       inputSchema: { activationSecret: z.string().min(20), hostKind: z.enum(["chatgpt", "kontrol_ui", "external"]).optional(), hostConversationId: z.string().optional() },
-      outputSchema: { tool: z.literal("reattach_review_thread"), threadId: z.string(), reviewThreadId: z.string(), routeId: z.string(), routeEpoch: z.number(), workspaceId: z.string(), status: z.string(), hostBindingVerified: z.boolean() },
+      outputSchema: { tool: z.literal("reattach_review_thread"), threadId: z.string(), reviewThreadId: z.string(), routeId: z.string(), routeEpoch: z.number(), workspaceId: z.string(), status: z.string(), hostBindingVerified: z.boolean(), reviewThreadContextToken: z.string().optional() },
       _meta: workspaceAppRenderToolMeta(),
       annotations: { readOnlyHint: false },
     },
     async ({ activationSecret, hostKind, hostConversationId }: { activationSecret: string; hostKind?: "chatgpt" | "kontrol_ui" | "external"; hostConversationId?: string }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "reattach_review_thread");
       if (!config.reviewThreads) return { content: [{ type: "text" as const, text: "Review thread storage is unavailable." }], isError: true };
-      const contextId = reviewerThreadContextId(config);
-      if (!contextId) return { content: [{ type: "text" as const, text: "A server-issued authenticated MCP reviewer session is required to reattach this thread." }], isError: true };
+      if (config.connectionContext?.reviewerContextDenialReason) {
+        return { content: [{ type: "text" as const, text: `Review thread context denied: ${config.connectionContext.reviewerContextDenialReason}.` }], isError: true };
+      }
+      let contextId = reviewerThreadContextId(config);
+      let issuedToken: string | undefined;
       try {
         const principalId = config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
         const target = config.reviewThreads.getActivationTarget({ activationSecret, principalId });
         if (!target) throw new Error("Review thread activation is invalid, expired, or already consumed.");
+        if (!contextId) {
+          if (!config.db || !config.connectionContext?.authenticatedPrincipalId) {
+            return { content: [{ type: "text" as const, text: "A server-issued authenticated MCP reviewer session or principal is required to reattach this thread." }], isError: true };
+          }
+          const issued = new ReviewerContextStore(config.db).issueContext({
+            principalId: config.connectionContext.authenticatedPrincipalId,
+            scopeKind: "review_thread",
+            scopeRef: target.id,
+            routeEpoch: target.routeEpoch,
+          });
+          contextId = issued.record.ownerContextId;
+          issuedToken = issued.token;
+        }
         const workspaceId = config.workSessions.get(target.workSessionId)?.workspaceSessionId;
         if (!workspaceId) throw new Error("The review thread workspace could not be resolved.");
         const thread = config.reviewThreads.activate({
@@ -637,7 +675,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
           reattachOnly: true,
         });
         config.eventStore.appendEvent({ type: "review.thread.reattached", sessionId: thread.workSessionId, workspaceSessionId: workspaceId, payload: { threadId: thread.id, routeId: thread.routeId, routeEpoch: thread.routeEpoch, reviewerPrincipalId: thread.reviewerPrincipalId, hostBindingVerified: false } });
-        return { content: [{ type: "text" as const, text: `Review thread ${thread.id} reattached in route epoch ${thread.routeEpoch}.` }], structuredContent: { tool: "reattach_review_thread", threadId: thread.id, reviewThreadId: thread.id, routeId: thread.routeId, routeEpoch: thread.routeEpoch, workspaceId, status: thread.status, hostBindingVerified: thread.hostBindingVerified } };
+        return { content: [{ type: "text" as const, text: `Review thread ${thread.id} reattached in route epoch ${thread.routeEpoch}.` }], structuredContent: { tool: "reattach_review_thread", threadId: thread.id, reviewThreadId: thread.id, routeId: thread.routeId, routeEpoch: thread.routeEpoch, workspaceId, status: thread.status, hostBindingVerified: thread.hostBindingVerified, ...(issuedToken ? { reviewThreadContextToken: issuedToken } : {}) } };
       } catch (error) {
         return { content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }], isError: true };
       }
@@ -660,8 +698,16 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
       if (!config.db || !config.reviewThreads) return { content: [{ type: "text" as const, text: "Review thread storage is unavailable." }], isError: true };
       const contextId = reviewerThreadContextId(config);
       if (!contextId) return { content: [{ type: "text" as const, text: "A server-issued authenticated MCP reviewer session is required." }], isError: true };
+      const boundCap = config.connectionContext?.reviewerContextId
+        ? new ReviewerContextStore(config.db).getContext(config.connectionContext.reviewerContextId)
+        : undefined;
       const threads = config.reviewThreads.listForContext(config.principalId ?? `role:${config.principalRole ?? "reviewer"}`, contextId)
-        .filter((thread) => (!routeId || thread.routeId === routeId) && (routeEpoch === undefined || thread.routeEpoch === routeEpoch));
+        .filter((thread) =>
+          (!routeId || thread.routeId === routeId)
+          && (routeEpoch === undefined || thread.routeEpoch === routeEpoch)
+          && (!boundCap?.scopeRef || boundCap.scopeRef === thread.id)
+          && (boundCap?.routeEpoch === undefined || boundCap.routeEpoch === thread.routeEpoch),
+        );
       const messages = config.db.sqlite.transaction(() => {
         const claimed: Array<{ threadId: string; handoffId: string; handoffRevision: number; payloadSha256: string; packet: Record<string, unknown> }> = [];
         for (const thread of threads) {
@@ -702,8 +748,13 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "acknowledge_review_thread_delivery");
       if (!config.db || !config.reviewThreads) return { content: [{ type: "text" as const, text: "Review thread storage is unavailable." }], isError: true };
       const thread = config.reviewThreads.getById(threadId);
+      const boundCap = config.connectionContext?.reviewerContextId
+        ? new ReviewerContextStore(config.db).getContext(config.connectionContext.reviewerContextId)
+        : undefined;
       if (!thread || thread.status !== "active" || thread.reviewerPrincipalId !== (config.principalId ?? `role:${config.principalRole ?? "reviewer"}`)
-        || thread.reviewerContextId !== reviewerThreadContextId(config)) return { content: [{ type: "text" as const, text: "Review thread access denied." }], isError: true };
+        || thread.reviewerContextId !== reviewerThreadContextId(config)
+        || (boundCap?.scopeRef && boundCap.scopeRef !== thread.id)
+        || (boundCap?.routeEpoch !== undefined && boundCap.routeEpoch !== thread.routeEpoch)) return { content: [{ type: "text" as const, text: "Review thread access denied." }], isError: true };
       const route = routes?.getRouteBySession(thread.workSessionId);
       if (!route || route.routeEpoch !== thread.routeEpoch || route.status !== "active") return { content: [{ type: "text" as const, text: "The active review thread route is unavailable." }], isError: true };
       const result = config.db.db.update(reviewThreadMessages).set({ status: outcome === "accepted" ? "presented" : "failed", revision: sql`${reviewThreadMessages.revision} + 1`, updatedAt: new Date().toISOString() })
