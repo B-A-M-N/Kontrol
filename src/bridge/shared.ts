@@ -447,6 +447,9 @@ function canMutateWorkSession(config: BridgeConfig, sessionId: string): boolean 
     return true;
   }
   const session = config.workSessions.get(sessionId);
+  if (config.connectionContext?.globalRecoveryCapability === true && isReviewer(config.principalRole)) {
+    return true;
+  }
   const owner = liveOwnerContextId(config);
   if (config.connectionContext || owner) {
     if (!owner) return false;
@@ -457,6 +460,9 @@ function canMutateWorkSession(config: BridgeConfig, sessionId: string): boolean 
 
 export function requireWorkSessionRead(config: BridgeConfig, sessionId: string) {
   if (config.principalRole === "worker" && (config.connectionWorkSessionId === sessionId || !config.connectionWorkSessionId)) return null;
+  if (config.connectionContext?.globalRecoveryCapability === true && isReviewer(config.principalRole)) {
+    return null;
+  }
   const session = config.workSessions.get(sessionId);
   const owner = liveOwnerContextId(config);
   const principal = livePrincipalId(config);

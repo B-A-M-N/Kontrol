@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "./server.js";
 import { loadConfig } from "./config.js";
+import { openDatabase } from "./db/client.js";
+import { ReviewerContextStore } from "./mcp/context-authority.js";
 
 const root = mkdtempSync(join(tmpdir(), "kontrol-minimal-process-root-"));
 const stateDir = mkdtempSync(join(tmpdir(), "kontrol-minimal-process-state-"));
@@ -24,6 +26,7 @@ const config = loadConfig({
   KONTROL_LOG_LEVEL: "error",
   KONTROL_LOG_REQUESTS: "0",
   KONTROL_DIAGNOSTICS_SECRET: "minimal-process-secret",
+  KONTROL_TUNNEL_REVIEWER_SECRET: "minimal-process-reviewer-secret",
 });
 
 const running = createServer(config);
@@ -32,6 +35,18 @@ await new Promise<void>((resolve) => httpServer.once("listening", resolve));
 const address = httpServer.address();
 assert.ok(address && typeof address === "object");
 const url = `http://127.0.0.1:${address.port}/mcp`;
+const ctxDb = openDatabase(stateDir);
+const ctxStore = new ReviewerContextStore(ctxDb);
+const contextTokens = new Map<string, string>();
+function tokenFor(conversationId?: string): string | undefined {
+  if (!conversationId) return undefined;
+  let tok = contextTokens.get(conversationId);
+  if (!tok) {
+    tok = ctxStore.issueContext({ principalId: "tunnel-reviewer", scopeKind: "scoped" }).token;
+    contextTokens.set(conversationId, tok);
+  }
+  return tok;
+}
 let nextId = 0;
 
 function parseRpc(text: string): any {
@@ -47,13 +62,21 @@ async function rpc(
   params: Record<string, unknown>,
   options: { sessionId?: string; conversationId?: string } = {},
 ): Promise<{ response: Response; payload?: any; sessionId?: string }> {
+  const tok = tokenFor(options.conversationId);
   const response = await fetch(url, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
       ...(options.sessionId ? { "mcp-session-id": options.sessionId } : {}),
-      ...(options.conversationId ? { "x-kontrol-conversation-id": options.conversationId } : {}),
+      ...(options.conversationId ? {
+        "x-kontrol-conversation-id": options.conversationId,
+        "x-kontrol-client-instance": options.conversationId,
+      } : {}),
+      ...(tok ? {
+        "x-kontrol-tunnel-reviewer": "minimal-process-reviewer-secret",
+        "x-kontrol-reviewer-context": tok,
+      } : {}),
     },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++nextId, method, params }),
   });
@@ -106,6 +129,9 @@ async function lostLaunch(
       accept: "application/json, text/event-stream",
       "mcp-session-id": sessionId,
       "x-kontrol-conversation-id": conversationId,
+      "x-kontrol-client-instance": conversationId,
+      "x-kontrol-tunnel-reviewer": "minimal-process-reviewer-secret",
+      "x-kontrol-reviewer-context": tokenFor(conversationId)!,
     },
     body: JSON.stringify({
       jsonrpc: "2.0",

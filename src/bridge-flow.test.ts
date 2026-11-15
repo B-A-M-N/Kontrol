@@ -412,7 +412,11 @@ try {
   const workerServer = fakeServer();
   registerBridgeTools(workerServer as any, { ...config, principalRole: "worker" });
   const reviewerServer = fakeServer();
-  registerBridgeTools(reviewerServer as any, { ...config, principalRole: "reviewer" });
+  registerBridgeTools(reviewerServer as any, {
+    ...config,
+    principalRole: "reviewer",
+    connectionContext: { authenticatedPrincipalId: "test-reviewer", globalRecoveryCapability: true },
+  });
   const reviewerOpenAIServer = fakeServer();
   registerBridgeTools(reviewerOpenAIServer as any, {
     ...config,
@@ -420,16 +424,22 @@ try {
     connectionContext: { clientPlatformHint: "ChatGPT OpenAI" },
   });
   const reviewerOwnerAServer = fakeServer();
-  registerBridgeTools(reviewerOwnerAServer as any, { ...config, principalRole: "reviewer", connectionConversationId: "owner-a" });
+  registerBridgeTools(reviewerOwnerAServer as any, { ...config, principalRole: "reviewer", connectionContext: { trustedOwnerContextId: "v2:context:owner-a" } });
   const reviewerOwnerBServer = fakeServer();
-  registerBridgeTools(reviewerOwnerBServer as any, { ...config, principalRole: "reviewer", connectionConversationId: "owner-b" });
+  registerBridgeTools(reviewerOwnerBServer as any, { ...config, principalRole: "reviewer", connectionContext: { trustedOwnerContextId: "v2:context:owner-b" } });
   const reviewerTransportAServer = fakeServer();
-  registerBridgeTools(reviewerTransportAServer as any, { ...config, principalRole: "reviewer", connectionMcpSessionId: "transport-a" });
+  registerBridgeTools(reviewerTransportAServer as any, { ...config, principalRole: "reviewer", connectionContext: { transportSessionId: "transport-a", mcpSessionId: "transport-a" } });
   const reviewerTransportBServer = fakeServer();
-  registerBridgeTools(reviewerTransportBServer as any, { ...config, principalRole: "reviewer", connectionMcpSessionId: "transport-b" });
+  registerBridgeTools(reviewerTransportBServer as any, { ...config, principalRole: "reviewer", connectionContext: { transportSessionId: "transport-b", mcpSessionId: "transport-b" } });
   const clientServer = fakeServer();
   registerBridgeTools(clientServer as any, { ...config, principalRole: "client" });
-  registerPolicyTools(reviewerServer as any, { eventStore, policyEngine, approvalRequests, principalRole: "reviewer" });
+  registerPolicyTools(reviewerServer as any, {
+    eventStore,
+    policyEngine,
+    approvalRequests,
+    principalRole: "reviewer",
+    connectionContext: { authenticatedPrincipalId: "test-reviewer", globalRecoveryCapability: true } as any,
+  });
   const workspaceGrantOldSession = workSessions.create({ workspaceSessionId: WS, submittedBy: "fixture", ownerContextId: "owner-a" }).id;
   const sameWorkspaceOtherOwnerSession = workSessions.create({ workspaceSessionId: WS, submittedBy: "fixture", ownerContextId: "owner-b" }).id;
   const otherWorkspaceSession = workSessions.create({ workspaceSessionId: VERIFY_WS, submittedBy: "fixture" }).id;
@@ -473,6 +483,7 @@ try {
     approvalRequests,
     workSessions,
     principalRole: "reviewer",
+    connectionContext: { authenticatedPrincipalId: "reviewer-fixture", globalRecoveryCapability: true } as any,
   });
   const firstGrantPage = await workspaceGrantServer.handlers.get("list_policy_grants")!({ workspaceId: WS, limit: 1 });
   assert.deepEqual(firstGrantPage.structuredContent.grants.map((grant: { id: string }) => grant.id), ["a-policy-workspace-grant"]);
@@ -501,6 +512,7 @@ try {
     workSessions,
     principalRole: "reviewer",
     ownerContextId: "owner-a",
+    connectionContext: { authenticatedPrincipalId: "owner-a", trustedOwnerContextId: "owner-a" } as any,
   });
   const ownerGrantPage = await ownerGrantServer.handlers.get("list_policy_grants")!({ workspaceId: WS, limit: 10 });
   assert.deepEqual(ownerGrantPage.structuredContent.grants.map((grant: { id: string }) => grant.id), [
@@ -1609,7 +1621,7 @@ try {
       workspaceSessionId: WS,
       submittedBy: "mcp",
       title: "owner-a-only",
-      ownerContextId: "conversation:owner-a",
+      ownerContextId: "v2:context:owner-a",
     });
     const beforeOwnerAEvent = workSessions.getWorkspaceEventCursor(WS);
     eventStore.appendEvent({
@@ -1630,7 +1642,7 @@ try {
       workspaceSessionId: WS,
       submittedBy: "mcp",
       title: "transport-a-only",
-      ownerContextId: "transport:transport-a",
+      ownerContextId: "v2:transport:transport-a",
     });
     const transportASurface = await callTransportA("get_workspace_session_surface", { workspaceId: WS });
     const transportBSurface = await callTransportB("get_workspace_session_surface", { workspaceId: WS });
@@ -2179,7 +2191,7 @@ try {
   // ── Scenario 12c: R06 — a governed route blocks unclaimed feedback and admits
   //    the exact claimed handoff through the authoritative workflow ──
   {
-    const sessionId = workSessions.create({ workspaceSessionId: WS, submittedBy: "webui", ownerContextId: "conversation:owner-a" }).id;
+    const sessionId = workSessions.create({ workspaceSessionId: WS, submittedBy: "webui", ownerContextId: "v2:context:owner-a" }).id;
     const configured = await callOwnerA("configure_review_loop", {
       workSessionId: sessionId, enabled: true, mode: "isolated_review", maxReviewRounds: 2,
     });

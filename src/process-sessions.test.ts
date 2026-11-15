@@ -1216,7 +1216,7 @@ try {
       cwd: process.cwd(),
       command: `${node} -e "process.stdin.once('data', d => { console.log('got:' + d.toString().trim()); process.exit(0); })"`,
       clientMutationId: "mut-shared",
-      yieldTimeMs: 5,
+      yieldTimeMs: 50,
     });
     assert.equal(startedA.running, true);
 
@@ -1244,7 +1244,7 @@ try {
       cwd: process.cwd(),
       command: `${node} -e "console.log('separate')"`,
       clientMutationId: "mut-shared",
-      yieldTimeMs: 5,
+      yieldTimeMs: 50,
     });
     assert.notEqual(startedB.sessionId, startedA.sessionId,
       "a client mutation id cannot adopt another owner's launch");

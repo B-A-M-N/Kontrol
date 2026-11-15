@@ -11,6 +11,7 @@ import { cancelRemoteRun, selectHealthyAgent } from "../acp-gateway.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { assertWorkerSessionBinding, forbidden, isReviewer, liveConnectionIdentity, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, reviewerAuthorityDenial, workspaceAppModelAndAppMeta } from "./shared.js";
+import { resolveReviewerAuthority, reviewerAuthorityErrorText } from "../mcp/reviewer-authority.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { createHash, randomUUID } from "node:crypto";
@@ -655,9 +656,15 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         // Conversation-scoped reviewers receive only their own work-session
         // projection. An ownerless reviewer intentionally retains the global
         // review surface for operational recovery.
-        const authorityDenial = reviewerAuthorityDenial(config);
-        if (authorityDenial) return authorityDenial;
-        const owner = liveOwnerContextId(config);
+        const authority = resolveReviewerAuthority({
+          principalRole: config.principalRole,
+          connectionContext: config.connectionContext,
+        });
+        if (authority.kind === "none") {
+          return { content: [{ type: "text" as const, text: reviewerAuthorityErrorText(authority) }], isError: true as const };
+        }
+        const owner = authority.kind === "global_recovery" ? undefined : liveOwnerContextId(config);
+        const principal = authority.kind === "global_recovery" ? undefined : livePrincipalId(config);
         const readSurface = () => ({
           lastSeq: config.workSessions.getWorkspaceEventCursor(workspaceId),
           sessions: config.workSessions.getWorkspaceSessionSurface(
@@ -666,7 +673,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
             filter,
             afterUpdatedAt && afterSessionId ? { updatedAt: afterUpdatedAt, sessionId: afterSessionId } : undefined,
             owner,
-            livePrincipalId(config),
+            principal,
           ),
         });
         const surface = config.db
