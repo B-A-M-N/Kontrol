@@ -23,6 +23,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "./server.js";
 import { loadConfig } from "./config.js";
+import { openDatabase } from "./db/client.js";
+import { ReviewerContextStore } from "./mcp/context-authority.js";
 
 const root = mkdtempSync(join(tmpdir(), "kontrol-approval-e2e-root-"));
 const stateDir = mkdtempSync(join(tmpdir(), "kontrol-approval-e2e-state-"));
@@ -54,6 +56,13 @@ const address = httpServer.address();
 assert.ok(address && typeof address === "object");
 const url = `http://127.0.0.1:${address.port}/mcp`;
 
+const testDb = openDatabase(stateDir);
+const ctxStore = new ReviewerContextStore(testDb);
+const reviewerContexts = new Map<string, string>([
+  ["approval-e2e-main", ctxStore.issueContext({ principalId: "reviewer-token", scopeKind: "scoped" }).token],
+  ["approval-e2e-foreign", ctxStore.issueContext({ principalId: "reviewer-token", scopeKind: "scoped" }).token],
+]);
+
 let nextId = 0;
 function parseRpc(text: string): any {
   const data = text.split(/\r?\n/)
@@ -74,6 +83,9 @@ async function rpc(
     ...(opts.sessionId ? { "mcp-session-id": opts.sessionId } : {}),
     "x-kontrol-conversation-id": opts.conversation,
     ...(opts.reviewer ? { "x-kontrol-reviewer-token": reviewerToken } : {}),
+    ...(opts.reviewer && reviewerContexts.get(opts.conversation)
+      ? { "x-kontrol-reviewer-context": reviewerContexts.get(opts.conversation)! }
+      : {}),
   };
   const response = await fetch(url, {
     method: "POST",
@@ -223,6 +235,7 @@ try {
   console.log(JSON.stringify(evidence, null, 2));
   console.log("real approval interaction: PASS");
 } finally {
+  testDb.close();
   await running.drain?.();
   await new Promise<void>((resolve) => httpServer.close(() => resolve()));
 }

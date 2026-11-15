@@ -17,6 +17,8 @@ import { shellTelemetrySync } from "../redaction.js";
 
 function directPolicyPrincipal(workspaceId: string): string {
   const context = mcpRequestContext.getStore();
+  const trustedOwner = context?.trustedOwnerContextId?.trim();
+  if (trustedOwner) return trustedOwner;
   const authenticated = context?.principalId?.trim();
   if (authenticated) return authenticated;
   // Keep operation identity stable enough to reconnect exact approval cards,
