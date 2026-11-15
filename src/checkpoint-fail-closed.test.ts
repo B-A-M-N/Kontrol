@@ -62,6 +62,16 @@ async function startClient(env: Record<string, string>, snapshotStoreRoot: strin
     workspaces,
     checkpoints,
     processSessions,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    { authenticatedPrincipalId: "checkpoint-test", mcpSessionId: "in-memory-checkpoint" },
   );
   const client = new Client({ name: "checkpoint-fail-closed-test", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();

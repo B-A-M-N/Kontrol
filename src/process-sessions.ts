@@ -263,8 +263,13 @@ export class ProcessSessionManager {
     if (input.agentPtyBinding && (!input.tty || process.platform === "win32" || !this.agentPtyBindings)) {
       throw new Error("Agent PTY binding requires an interactive Unix PTY and durable binding store.");
     }
-    const launchKey = this.launchKey(input);
-    const launchFingerprint = this.launchFingerprint(input);
+    const ownerId = input.ownerId?.trim();
+    if (!ownerId) {
+      throw new Error("Process creation requires a stable caller owner; refusing to fall back to workspace-wide ownership.");
+    }
+    const normalized: StartCommandInput & { ownerId: string } = { ...input, ownerId };
+    const launchKey = this.launchKey(normalized);
+    const launchFingerprint = this.launchFingerprint(normalized);
     if (launchKey) {
       const existing = this.launches.get(launchKey);
       if (existing) {
@@ -283,8 +288,8 @@ export class ProcessSessionManager {
         return snapshot;
       }
     }
-    this.assertCapacity(input.ownerId ?? `workspace:${input.workspaceId}`);
-    const session = this.createSession(input);
+    this.assertCapacity(ownerId);
+    const session = this.createSession(normalized);
     session.launchKey = launchKey;
     this.sessions.set(session.id, session);
     if (launchKey) this.launches.set(launchKey, { fingerprint: launchFingerprint, sessionId: session.id });
@@ -624,7 +629,7 @@ export class ProcessSessionManager {
     return !session.running;
   }
 
-  private createSession(input: StartCommandInput): ProcessSession {
+  private createSession(input: StartCommandInput & { ownerId: string }): ProcessSession {
     let resolveExit = (): void => undefined;
     const exitPromise = new Promise<void>((resolve) => {
       resolveExit = resolve;
@@ -633,7 +638,7 @@ export class ProcessSessionManager {
     const session: ProcessSession = {
       id: `proc_${randomUUID()}`,
       workspaceId: input.workspaceId,
-      ownerId: input.ownerId ?? `workspace:${input.workspaceId}`,
+      ownerId: input.ownerId,
       workSessionId: input.workSessionId,
       principalId: input.principalId,
       command: input.command,
@@ -927,9 +932,9 @@ export class ProcessSessionManager {
     return snapshot;
   }
 
-  private launchKey(input: StartCommandInput): string | undefined {
+  private launchKey(input: StartCommandInput & { ownerId: string }): string | undefined {
     if (!input.clientMutationId) return undefined;
-    return `${input.ownerId ?? `workspace:${input.workspaceId}`}\u0000${input.clientMutationId}`;
+    return `${input.ownerId}\u0000${input.clientMutationId}`;
   }
 
   private launchFingerprint(input: StartCommandInput): string {
@@ -957,8 +962,13 @@ export class ProcessSessionManager {
     if (session.workspaceId !== workspaceId) {
       throw new Error(`Process session ${sessionId} does not belong to workspace ${workspaceId}.`);
     }
-    const expectedOwner = ownerId ?? `workspace:${workspaceId}`;
-    if (session.ownerId !== expectedOwner) {
+    if (!ownerId?.trim()) {
+      // No stable caller owner: control and input are denied. A verified
+      // durable principal may still read output through the separate
+      // getDurablePrincipalSession path.
+      return undefined;
+    }
+    if (session.ownerId !== ownerId) {
       // A verified durable principal may inspect output across transports,
       // but this helper deliberately returns undefined so control/input still
       // requires the original owner or an explicit recovery capability.

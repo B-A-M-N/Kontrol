@@ -51,7 +51,8 @@ const node = process.platform === "win32"
 
 const foreground = await manager.start({
   workspaceId: "workspace-a",
-  cwd: process.cwd(),
+  
+  ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "console.log('foreground')"`,
   // Same tsx-runner spawn overhead as the crash-fenced launches below: allow
   // enough yield for completion so the snapshot is final under load.
@@ -95,7 +96,8 @@ await assert.rejects(
 
 const environment = await manager.start({
   workspaceId: "workspace-a",
-  cwd: process.cwd(),
+  
+  ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "console.log([process.env.NO_COLOR, process.env.TERM, process.env.PAGER, process.env.GIT_PAGER, process.env.GH_PAGER, process.env.CODEX_CI].join(','))"`,
   // Same tsx-runner spawn overhead as the fixtures above: allow enough yield
   // for completion so the snapshot is final under load.
@@ -109,7 +111,8 @@ process.env.KONTROL_ACP_WORKER_SECRET = "must-not-cross-process-boundary";
 try {
   const stripped = await manager.start({
     workspaceId: "workspace-a",
-    cwd: process.cwd(),
+    
+    ownerId: "transport-test",cwd: process.cwd(),
     command: `${node} -e "console.log(process.env.KONTROL_ACP_WORKER_SECRET ?? 'missing')"`,
     // Same tsx-runner spawn overhead as the fixtures above.
     yieldTimeMs: 8_000,
@@ -122,7 +125,8 @@ try {
 
 const background = await manager.start({
   workspaceId: "workspace-a",
-  cwd: process.cwd(),
+  
+  ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "setTimeout(() => console.log('finished'), 100)"`,
   yieldTimeMs: 5,
 });
@@ -191,7 +195,8 @@ try {
 
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-recovery",
-    sessionId: recoverable.sessionId!,
+    
+    ownerId: "transport-test",sessionId: recoverable.sessionId!,
     principalId: "principal-B",
     recoveryCapability: recoverable.recoveryCapability,
     afterCursor: 0,
@@ -199,7 +204,8 @@ try {
   }), /another principal/);
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-other",
-    sessionId: recoverable.sessionId!,
+    
+    ownerId: "transport-test",sessionId: recoverable.sessionId!,
     principalId: "principal-A",
     recoveryCapability: recoverable.recoveryCapability,
     afterCursor: 0,
@@ -207,7 +213,8 @@ try {
   }), /another workspace/);
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-recovery",
-    sessionId: "proc_wrong_process",
+    
+    ownerId: "transport-test",sessionId: "proc_wrong_process",
     principalId: "principal-A",
     recoveryCapability: recoverable.recoveryCapability,
     afterCursor: 0,
@@ -215,14 +222,16 @@ try {
   }), /another process/);
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-recovery",
-    sessionId: recoverable.sessionId!,
+    
+    ownerId: "transport-test",sessionId: recoverable.sessionId!,
     recoveryCapability: recoverable.recoveryCapability,
     afterCursor: 0,
     yieldTimeMs: 1,
   }), /authenticated principal/);
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-recovery",
-    sessionId: recoverable.sessionId!,
+    
+    ownerId: "transport-test",sessionId: recoverable.sessionId!,
     principalId: "principal-A",
     recoveryCapability: recoverable.recoveryCapability,
     chars: "must not reach stdin\n",
@@ -233,7 +242,8 @@ try {
   record.expiresAt = Date.now() - 1;
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-recovery",
-    sessionId: recoverable.sessionId!,
+    
+    ownerId: "transport-test",sessionId: recoverable.sessionId!,
     principalId: "principal-A",
     recoveryCapability: recoverable.recoveryCapability,
     afterCursor: 0,
@@ -271,7 +281,8 @@ try {
 await assert.rejects(
   manager.write({
     workspaceId: "workspace-b",
-    sessionId: background.sessionId,
+    
+    ownerId: "transport-test",sessionId: background.sessionId,
     yieldTimeMs: 1,
   }),
   /does not belong to workspace/,
@@ -279,7 +290,8 @@ await assert.rejects(
 
 const completedWrite = await manager.write({
   workspaceId: "workspace-a",
-  sessionId: background.sessionId,
+  
+  ownerId: "transport-test",sessionId: background.sessionId,
   yieldTimeMs: 2_000,
 });
 // Same scheduling slack as the interactive cases below: under load the child
@@ -300,7 +312,8 @@ while (completed.running && Date.now() < completedDeadline) {
   await new Promise((resolve) => setTimeout(resolve, 250));
   completed = await manager.write({
     workspaceId: "workspace-a",
-    sessionId: background.sessionId,
+    
+    ownerId: "transport-test",sessionId: background.sessionId,
   });
   completedStream += completed.output;
 }
@@ -310,7 +323,8 @@ assert.match(completedStream, /finished/);
 
 const interactive = await manager.start({
   workspaceId: "workspace-a",
-  cwd: process.cwd(),
+  
+  ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "process.stdin.once('data', data => { console.log('input:' + data.toString().trim()); process.exit(0); })"`,
   yieldTimeMs: 5,
 });
@@ -320,7 +334,8 @@ assert.equal(typeof interactive.sessionId, "string");
 
 let inputResult = await manager.write({
   workspaceId: "workspace-a",
-  sessionId: interactive.sessionId,
+  
+  ownerId: "transport-test",sessionId: interactive.sessionId,
   chars: "hello\n",
   yieldTimeMs: 2_000,
 });
@@ -335,7 +350,8 @@ while (inputResult.running && Date.now() < inputDeadline) {
   await new Promise((resolve) => setTimeout(resolve, 250));
   inputResult = await manager.write({
     workspaceId: "workspace-a",
-    sessionId: interactive.sessionId,
+    
+    ownerId: "transport-test",sessionId: interactive.sessionId,
   });
   inputStream += inputResult.output;
 }
@@ -344,7 +360,8 @@ assert.match(inputStream, /input:hello/);
 
 const defaultInteractive = await manager.start({
   workspaceId: "workspace-a",
-  cwd: process.cwd(),
+  
+  ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "process.stdin.once('data', data => setTimeout(() => { console.log('default-input:' + data.toString().trim()); process.exit(0); }, 100))"`,
   yieldTimeMs: 5,
 });
@@ -353,7 +370,8 @@ assert.ok(defaultInteractive.sessionId);
 
 let defaultInputResult = await manager.write({
   workspaceId: "workspace-a",
-  sessionId: defaultInteractive.sessionId,
+  
+  ownerId: "transport-test",sessionId: defaultInteractive.sessionId,
   chars: "hello\n",
 });
 // Same scheduling slack as the first interactive case, including the
@@ -365,7 +383,8 @@ while (defaultInputResult.running && Date.now() < defaultInputDeadline) {
   await new Promise((resolve) => setTimeout(resolve, 250));
   defaultInputResult = await manager.write({
     workspaceId: "workspace-a",
-    sessionId: defaultInteractive.sessionId,
+    
+    ownerId: "transport-test",sessionId: defaultInteractive.sessionId,
   });
   defaultStream += defaultInputResult.output;
 }
@@ -374,7 +393,8 @@ assert.match(defaultStream, /default-input:hello/);
 
 const noisyInteractive = await manager.start({
   workspaceId: "workspace-a",
-  cwd: process.cwd(),
+  
+  ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "setInterval(() => console.log('tick'), 10); process.stdin.once('data', data => { console.log('input:' + data.toString().trim()); process.exit(0); })"`,
   yieldTimeMs: 100,
 });
@@ -388,7 +408,8 @@ await new Promise((resolve) => setTimeout(resolve, 50));
 // shape is load-tolerant.
 let noisyInputResult = await manager.write({
   workspaceId: "workspace-a",
-  sessionId: noisyInteractive.sessionId,
+  
+  ownerId: "transport-test",sessionId: noisyInteractive.sessionId,
   chars: "hello\n",
   yieldTimeMs: 2_000,
 });
@@ -398,7 +419,8 @@ while (noisyInputResult.running && Date.now() < noisyDeadline) {
   await new Promise((resolve) => setTimeout(resolve, 200));
   noisyInputResult = await manager.write({
     workspaceId: "workspace-a",
-    sessionId: noisyInteractive.sessionId,
+    
+    ownerId: "transport-test",sessionId: noisyInteractive.sessionId,
     chars: "",
     yieldTimeMs: 1_000,
   });
@@ -409,7 +431,8 @@ assert.match(noisyStream, /input:hello/);
 
 const interruptible = await manager.start({
   workspaceId: "workspace-a",
-  cwd: process.cwd(),
+  
+  ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "setInterval(() => console.log('tick'), 10)"`,
   yieldTimeMs: 100,
 });
@@ -419,7 +442,8 @@ assert.ok(interruptible.sessionId);
 await new Promise((resolve) => setTimeout(resolve, 50));
 const interrupted = await manager.write({
   workspaceId: "workspace-a",
-  sessionId: interruptible.sessionId,
+  
+  ownerId: "transport-test",sessionId: interruptible.sessionId,
   chars: "\u0003",
   yieldTimeMs: 2_000,
 });
@@ -428,7 +452,8 @@ if (process.platform !== "win32") assert.equal(interrupted.signal, "SIGINT");
 
 let buffered = await manager.start({
   workspaceId: "workspace-a",
-  cwd: process.cwd(),
+  
+  ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "console.log('x'.repeat(5000)); setTimeout(() => {}, 100)"`,
   yieldTimeMs: 50,
   maxOutputTokens: 100,
@@ -441,7 +466,8 @@ while (!buffered.outputTruncated && buffered.sessionId && Date.now() < bufferedD
   await new Promise((resolve) => setTimeout(resolve, 250));
   buffered = await manager.write({
     workspaceId: "workspace-a",
-    sessionId: buffered.sessionId,
+    
+    ownerId: "transport-test",sessionId: buffered.sessionId,
     yieldTimeMs: 2_000,
     maxOutputTokens: 100,
   });
@@ -453,7 +479,8 @@ try {
   if (process.platform === "win32") {
     const pty = await manager.start({
       workspaceId: "workspace-a",
-      cwd: process.cwd(),
+      
+      ownerId: "transport-test",cwd: process.cwd(),
       command: "echo pty-ok",
       tty: true,
       yieldTimeMs: 10_000,
@@ -463,7 +490,8 @@ try {
   } else {
     const pty = await manager.start({
       workspaceId: "workspace-a",
-      cwd: process.cwd(),
+      
+      ownerId: "transport-test",cwd: process.cwd(),
       command: `${node} -e "setTimeout(() => console.log('columns:' + process.stdout.columns), 250)"`,
       tty: true,
       columns: 80,
@@ -475,7 +503,8 @@ try {
 
     const resizedPty = await manager.write({
       workspaceId: "workspace-a",
-      sessionId: pty.sessionId,
+      
+      ownerId: "transport-test",sessionId: pty.sessionId,
       columns: 120,
       rows: 30,
       yieldTimeMs: 2_000,
@@ -531,7 +560,8 @@ if (process.platform !== "win32") {
   try {
     const pendingWrite = await terminalProcesses.start({
       workspaceId: "workspace-terminal",
-      workSessionId: "work-session-terminal",
+      
+      ownerId: "transport-test",workSessionId: "work-session-terminal",
       cwd: terminalRoot,
       command: `sleep 1; printf late > ${JSON.stringify(lateWritePath)}`,
       yieldTimeMs: 20,
@@ -541,7 +571,8 @@ if (process.platform !== "win32") {
     assert.equal(terminalProcesses.getMetrics().running, 0, "terminal cleanup confirms the owned child stopped");
     await assert.rejects(terminalProcesses.start({
       workspaceId: "workspace-terminal",
-      workSessionId: "work-session-terminal",
+      
+      ownerId: "transport-test",workSessionId: "work-session-terminal",
       cwd: terminalRoot,
       command: "printf should-not-run",
     }), /terminal; new process operations are fenced/);
@@ -581,7 +612,7 @@ if (process.platform === "linux") {
       'const lease = workSessions.acquireWorkspaceLease({ canonicalRoot: root, workspaceSessionId: "crash-fixture-workspace", workSessionId: workSession.id });',
       'if (!lease.acquired) throw new Error("fixture could not acquire checkout lease");',
       "const manager = new ProcessSessionManager({ maxRuntimeMs: 10000, reaperIntervalMs: 25 });",
-      `await manager.start({ workspaceId: "crash-fixture-workspace", workSessionId: workSession.id, cwd: root, command: ${JSON.stringify(delayedCommand)}, yieldTimeMs: 20 });`,
+      `await manager.start({ workspaceId: "crash-fixture-workspace", ownerId: "transport-crash-fixture", workSessionId: workSession.id, cwd: root, command: ${JSON.stringify(delayedCommand)}, yieldTimeMs: 20 });`,
       "workSessions.updateStatus(workSession.id, 'cancelled');",
       "process.stdout.write('terminal lease persisted\\n');",
       "setInterval(() => {}, 1000);",
@@ -1162,6 +1193,63 @@ try {
     workspaces.close?.();
     db.close();
     await rm(stateDir, { recursive: true, force: true });
+  }
+}
+
+// Two independent clients in one workspace must not share a process-ownership
+// namespace, and process creation without a stable owner is rejected rather
+// than collapsing to workspace-wide ownership.
+{
+  const iso = new ProcessSessionManager({ childEnvironmentAllowlist: [] });
+  try {
+    await assert.rejects(iso.start({
+      workspaceId: "workspace-iso",
+      cwd: process.cwd(),
+      command: "printf no-owner",
+      yieldTimeMs: 5,
+    }), /stable caller owner/, "process creation without a stable owner is rejected");
+
+    const node = JSON.stringify(process.execPath);
+    const startedA = await iso.start({
+      workspaceId: "workspace-iso",
+      ownerId: "client-a",
+      cwd: process.cwd(),
+      command: `${node} -e "process.stdin.once('data', d => { console.log('got:' + d.toString().trim()); process.exit(0); })"`,
+      clientMutationId: "mut-shared",
+      yieldTimeMs: 5,
+    });
+    assert.equal(startedA.running, true);
+
+    await assert.rejects(iso.write({
+      workspaceId: "workspace-iso",
+      sessionId: startedA.sessionId!,
+      ownerId: "client-b",
+      chars: "hello\n",
+      yieldTimeMs: 20,
+    }), /another client|another principal|does not belong/, "a different owner cannot write to A's process");
+
+    iso.terminate("workspace-iso", startedA.sessionId!, "client-b");
+    const afterB = await iso.write({
+      workspaceId: "workspace-iso",
+      sessionId: startedA.sessionId!,
+      ownerId: "client-a",
+      chars: "ok\n",
+      yieldTimeMs: 2_000,
+    });
+    assert.match(afterB.output, /got:ok/, "A's process survives B's terminate and still accepts A's input");
+
+    const startedB = await iso.start({
+      workspaceId: "workspace-iso",
+      ownerId: "client-b",
+      cwd: process.cwd(),
+      command: `${node} -e "console.log('separate')"`,
+      clientMutationId: "mut-shared",
+      yieldTimeMs: 5,
+    });
+    assert.notEqual(startedB.sessionId, startedA.sessionId,
+      "a client mutation id cannot adopt another owner's launch");
+  } finally {
+    await iso.shutdown();
   }
 }
 

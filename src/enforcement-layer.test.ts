@@ -458,6 +458,7 @@ try {
     if (process.platform !== "win32") {
       const pendingCommand = await correctionProcesses.start({
         workspaceId: WS,
+        ownerId: `work-session:${sessionId}`,
         workSessionId: sessionId,
         cwd: root,
         command: `sleep 1; printf late > ${JSON.stringify(delayedWrite)}`,
@@ -481,6 +482,7 @@ try {
       assert.equal(correctionProcesses.getMetrics().running, 0, "correction feedback waits for the prior shell to stop");
       const correctedAttempt = await correctionProcesses.start({
         workspaceId: WS,
+        ownerId: `work-session:${sessionId}`,
         workSessionId: sessionId,
         cwd: root,
         command: `${JSON.stringify(process.execPath)} -e "console.log('corrected attempt')"`,
