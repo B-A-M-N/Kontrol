@@ -557,6 +557,18 @@
       "retryPolicy": "none"
     },
     {
+      "id": "recovery-concurrency.dom",
+      "suite": "ui",
+      "command": [
+        "node",
+        "node_modules/tsx/dist/cli.mjs",
+        "src/ui/recovery-concurrency.dom.test.ts"
+      ],
+      "timeoutMs": 300000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
       "id": "connection-lifecycle.bootstrap",
       "suite": "ui",
       "command": [
