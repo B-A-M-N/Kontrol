@@ -98,16 +98,31 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
   const uninspectedCriteria = (missionPacket?.criterionStates ?? [])
     .filter((c) => c.status !== "verified")
     .map((c) => `criterion:${c.criterionId}:${c.status}`);
+  const requiredComponents = [
+    ...(session.taskContract?.requiredComponents ?? []),
+    ...(missionPacket?.criterionStates ?? []).map((c) => c.criterionId),
+  ];
+  const verifiedCriteria = (missionPacket?.criterionStates ?? [])
+    .filter((c) => c.status === "verified")
+    .map((c) => c.criterionId);
+  const allCriteriaVerified = (missionPacket?.criterionStates?.length ?? 0) > 0
+    && uninspectedCriteria.length === 0;
+  const reportDeliveryState = run && runOutputInfo
+    ? (runOutputInfo.storageTruncated
+        ? "storage_truncated"
+        : run.reportDeliveryState ?? (outputPreviewTruncated ? "execution_completed" : "report_delivered"))
+    : undefined;
   const auditCompleteness = evaluateAuditCompleteness({
     source: run ? `acp:${run.agentName}:${run.runId}` : `work_session:${session.id}`,
     revision: latestSubmission?.snapshotRef
       ?? (run ? `run:${run.runId}:attempt:${run.attemptNumber}` : `epoch:${session.reviewEpoch}`),
-    truncated: Boolean(runOutputInfo?.storageTruncated),
+    truncated: Boolean(runOutputInfo?.storageTruncated || (reportDeliveryState !== undefined && reportDeliveryState !== "report_delivered")),
     continuationPending: session.status === "in_progress"
       || session.status === "resuming"
       || session.status === "cancelling"
       || Boolean(supervisor && !["completed", "failed", "cancelled", "stopped", "paused"].includes(supervisor.status)),
-    inspectedComponents: inspectedPaths,
+    requiredComponents,
+    inspectedComponents: [...inspectedPaths, ...verifiedCriteria],
     uninspectedComponents: uninspectedCriteria,
     evidenceReferences: [
       run?.runId,
@@ -115,6 +130,8 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
       missionReceipt?.completionReport?.id,
       ...(missionReceipt?.verificationEvidenceIds ?? []),
     ].filter((v): v is string => Boolean(v)),
+    verificationComplete: allCriteriaVerified,
+    releaseQualified: false,
   });
 
   const submissionSummary = latestSubmission ? parseJsonSafe(latestSubmission.summaryJson) : {};
@@ -137,6 +154,7 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
       runtimeState: session.runtimeState,
       completionPolicy: session.completionPolicy,
       title: session.title,
+      taskKind: session.taskKind,
       submittedBy: session.submittedBy,
       reviewEpoch: session.reviewEpoch,
       createdAt: session.createdAt,
@@ -155,6 +173,8 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
       outputTotalBytes: runOutputInfo?.totalBytes,
       outputSha256: runOutputInfo?.contentSha256,
       outputStorageTruncated: runOutputInfo?.storageTruncated,
+      reportDeliveryState,
+      outputDeliveredBytes: run.reportDeliveredBytes ?? (reportDeliveryState === "report_delivered" ? runOutputInfo?.totalBytes : 0),
       ...(outputPreviewTruncated
         ? {
             fullOutputHint: `Preview only (${previewBytes} of ${runOutputInfo?.totalBytes ?? previewBytes} bytes). Call get_acp_run_output({ runId: "${run.runId}", offset: 0, limit: 16384 }) to read the full persisted output.`,
@@ -281,6 +301,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           runtimeState: z.string(),
           completionPolicy: z.string(),
           title: z.string().optional(),
+          taskKind: z.string().optional(),
           submittedBy: z.string(),
           reviewEpoch: z.number(),
           createdAt: z.string(),
@@ -299,6 +320,8 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           outputTotalBytes: z.number().int().nonnegative().optional(),
           outputSha256: z.string().optional(),
           outputStorageTruncated: z.boolean().optional(),
+          reportDeliveryState: z.string().optional(),
+          outputDeliveredBytes: z.number().int().nonnegative().optional(),
           fullOutputHint: z.string().optional(),
           lastHeartbeatAt: z.string().optional(),
           workerLeaseUntil: z.string().optional().nullable(),
@@ -407,8 +430,21 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           source: z.string(),
           revision: z.string(),
           inspectionComplete: z.boolean(),
+          verificationComplete: z.boolean(),
+          releaseQualified: z.boolean(),
           truncated: z.boolean(),
           continuationPending: z.boolean(),
+          evidenceRevisionMismatch: z.boolean(),
+          coverage: z.object({
+            requiredComponents: z.array(z.string()),
+            inspectedComponents: z.array(z.string()),
+            blockedComponents: z.array(z.object({
+              component: z.string(),
+              reason: z.string(),
+              evidenceReference: z.string().optional(),
+            })),
+          }),
+          missingComponents: z.array(z.string()),
           inspectedComponents: z.array(z.string()),
           uninspectedComponents: z.array(z.string()),
           evidenceReferences: z.array(z.string()),
@@ -427,7 +463,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       if (!projection) return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
       const text = [
         `Work result for ${projection.session.sessionId}: status=${projection.session.status} dispatch=${projection.dispatch.status} outcome=${projection.outcome.status} terminal=${projection.outcome.terminal}.`,
-        projection.run ? `Run ${projection.run.runId} (${projection.run.agentName}) status=${projection.run.status} attempt=${projection.run.attemptNumber}.` : "No run dispatched yet.",
+        projection.run ? `Run ${projection.run.runId} (${projection.run.agentName}) status=${projection.run.status} attempt=${projection.run.attemptNumber} reportDelivery=${projection.run.reportDeliveryState ?? "unknown"}.` : "No run dispatched yet.",
         projection.run?.fullOutputHint ? projection.run.fullOutputHint : undefined,
         projection.submissions.latest ? `Latest submission #${projection.submissions.latest.submissionNumber} (${projection.submissions.latest.status}) diff=${projection.submissions.latest.diffSha256 ?? "unknown"}.` : "No submissions yet.",
         projection.failures.length ? `Failures: ${projection.failures.map((f) => `${f.source}: ${f.message}`).join("; ")}` : "No failures recorded.",
@@ -458,6 +494,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         nextOffset: z.number().int().nonnegative().optional(),
         truncated: z.boolean(),
         contentSha256: z.string(),
+        reportDeliveryState: z.string(),
         storageTruncated: z.boolean().optional(),
         originalBytes: z.number().int().nonnegative().optional(),
         originalSha256: z.string().optional(),
@@ -480,6 +517,16 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       const info = extractFinalAcpOutputInfo(run.outputJson, run.outputPreview);
       const page = sliceUtf8Page(info.text, offset, limit);
       const truncated = page.truncated || info.storageTruncated;
+      const deliveredBytes = Math.max(run.reportDeliveredBytes ?? 0, offset + page.returnedBytes);
+      const reportDeliveryState = info.storageTruncated
+        ? "storage_truncated"
+        : page.truncated
+          ? (run.reportDeliveryState === "report_delivered" ? "report_delivered" : "report_partial")
+          : "report_delivered";
+      config.agentRegistry.updateRun(run.runId, {
+        reportDeliveryState,
+        reportDeliveredBytes: reportDeliveryState === "report_delivered" ? info.totalBytes : Math.min(info.totalBytes, deliveredBytes),
+      });
       return {
         content: [{ type: "text" as const, text: page.text }],
         structuredContent: {
@@ -490,6 +537,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           ...(page.nextOffset !== undefined ? { nextOffset: page.nextOffset } : {}),
           truncated,
           contentSha256: info.contentSha256,
+          reportDeliveryState,
           ...(info.storageTruncated ? {
             storageTruncated: true,
             originalBytes: info.originalBytes,

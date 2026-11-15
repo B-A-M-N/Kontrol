@@ -331,6 +331,8 @@ export const workSessions = sqliteTable("work_sessions", {
    * Authenticated by the state-directory ownership fence, never self-asserted. */
   installationId: text("installation_id"),
   title: text("title"),
+  taskKind: text("task_kind"),
+  taskContractJson: text("task_contract_json"),
   lastConsumedFeedbackId: text("last_consumed_feedback_id"),
   lastConsumedReviewEpoch: integer("last_consumed_review_epoch").notNull().default(0),
   createdAt: text("created_at").notNull(),
@@ -484,6 +486,8 @@ export const acpRuns = sqliteTable("acp_runs", {
   inputPreview: text("input_preview"),
   outputPreview: text("output_preview"),
   outputJson: text("output_json"),
+  reportDeliveryState: text("report_delivery_state"),
+  reportDeliveredBytes: integer("report_delivered_bytes"),
   errorMessage: text("error_message"),
   webhookUrl: text("webhook_url"),
   webhookDelivered: integer("webhook_delivered").notNull().default(0),

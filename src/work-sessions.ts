@@ -19,6 +19,8 @@ export type {
   WorkSessionRuntimeState,
   WorkSessionStatus,
   WorkSessionSubmission,
+  WorkSessionTaskContract,
+  WorkSessionTaskKind,
   WorkspaceLease,
   WorkspaceLeaseResult,
   WorkspaceSessionSurfaceCursor,

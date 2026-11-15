@@ -30,8 +30,10 @@ import type { ApprovalMode, AutonomyMode, SupervisorStatus } from "../supervisor
 
 import {
   acquireCheckoutModifyLease,
+  buildWorkSessionTaskContract,
   captureMissionBaseline,
   checkoutLeaseMetadata,
+  classifyWorkSessionTaskKind,
   liveOwnerContextId,
   livePrincipalId,
   requireWorkSessionRead,
@@ -250,6 +252,11 @@ export async function dispatchToRegisteredAgent(
     }
   }
   if (!wsId) {
+    const taskKind = classifyWorkSessionTaskKind(task);
+    const taskContract = buildWorkSessionTaskContract(task, {
+      taskKind,
+      requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.description),
+    });
     const created = config.workSessions.create({
       workspaceSessionId,
       submittedBy: input.submittedBy ?? "webui",
@@ -257,6 +264,8 @@ export async function dispatchToRegisteredAgent(
       completionPolicy: input.mission ? "webui_approval_required" : input.completionPolicy ?? "webui_approval_required",
       ownerContextId: liveOwnerContextId(config) ?? config.principalId,
       principalId: livePrincipalId(config),
+      taskKind,
+      taskContract,
     });
     wsId = created.id;
     createdSessionForDispatch = true;
@@ -351,7 +360,7 @@ export async function dispatchToRegisteredAgent(
     // The identity's task carries the SAME canonical intent (task +
     // mission-contract fingerprint) as the reservation fingerprint, so
     // one intent maps to one key and one reservation.
-    task: `${canonicalIntent}\n\n${workSessionInstructions(wsId, peer, { task })}`,
+    task: `${canonicalIntent}\n\n${workSessionInstructions(wsId, peer, { task, taskKind: wsForIdentity?.taskKind, taskContract: wsForIdentity?.taskContract })}`,
   });
   const replay = checkDispatchReplay(config.agentRegistry, stableDispatchKey);
   if (replay.kind !== "none") {
@@ -463,7 +472,7 @@ export async function dispatchToRegisteredAgent(
         agentUrl: peer.url,
         agentName: selectedAgentName,
         agentId: peer.id,
-        task: `${dispatchTask}\n\n${workSessionInstructions(wsId, peer, { task })}`,
+        task: `${dispatchTask}\n\n${workSessionInstructions(wsId, peer, { task, taskKind: wsForIdentity?.taskKind, taskContract: wsForIdentity?.taskContract })}`,
         workspaceSessionId,
         workSessionId: wsId,
         dispatchIdempotencyKey: stableDispatchKey,

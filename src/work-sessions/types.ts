@@ -26,6 +26,14 @@ export type WorkSessionStatus =
 
 export type SubmissionVerdict = "approve" | "changes_requested" | "reject";
 export type CompletionPolicy = "agent_completion" | "webui_approval_required";
+export type WorkSessionTaskKind = "audit" | "implementation" | "general";
+
+export interface WorkSessionTaskContract {
+  taskKind: WorkSessionTaskKind;
+  originalTask?: string;
+  requiredComponents?: string[];
+  requireCompleteReport?: boolean;
+}
 
 export interface WorkSession {
   id: string;
@@ -39,6 +47,8 @@ export interface WorkSession {
   principalId?: string;
   installationId?: string;
   title?: string;
+  taskKind?: WorkSessionTaskKind;
+  taskContract?: WorkSessionTaskContract;
   lastConsumedFeedbackId?: string;
   lastConsumedReviewEpoch: number;
   createdAt: string;

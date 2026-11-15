@@ -7,6 +7,7 @@
  */
 import { selectHealthyAgent } from "../acp-gateway.js";
 import type { AgentInfo } from "../acp-registry.js";
+import type { WorkSessionTaskContract, WorkSessionTaskKind } from "../work-sessions.js";
 import type { MissionReviewPacket } from "../mission-ledger.js";
 import type { PrincipalRole } from "../policy-enforcement.js";
 import { workspaceAppCallableToolMeta } from "../workspace-app-resource.js";
@@ -303,11 +304,38 @@ export function supportsMcpReplyProtocol(agent?: Pick<AgentInfo, "capabilities">
 export interface WorkSessionInstructionOptions {
   task?: string;
   executionMode?: string;
+  taskKind?: WorkSessionTaskKind;
+  taskContract?: WorkSessionTaskContract;
+  isContinuation?: boolean;
 }
 
 const AUDIT_TASK_PATTERN = /\b(audit|review|security\s+review|code\s+audit|inspection|findings|vulnerability|remediation\s+plan|gap\s+analysis)\b/i;
 
+export function classifyWorkSessionTaskKind(
+  task?: string,
+  executionMode?: string,
+): WorkSessionTaskKind {
+  if (executionMode === "read_only_audit") return "audit";
+  if (task && AUDIT_TASK_PATTERN.test(task)) return "audit";
+  return "implementation";
+}
+
+export function buildWorkSessionTaskContract(
+  task: string,
+  options?: { executionMode?: string; taskKind?: WorkSessionTaskKind; requiredComponents?: string[] },
+): WorkSessionTaskContract {
+  const taskKind = options?.taskKind ?? classifyWorkSessionTaskKind(task, options?.executionMode);
+  return {
+    taskKind,
+    originalTask: task,
+    ...(options?.requiredComponents?.length ? { requiredComponents: options.requiredComponents } : {}),
+    requireCompleteReport: taskKind === "audit",
+  };
+}
+
 export function isAuditReportingTask(options?: WorkSessionInstructionOptions): boolean {
+  if (options?.taskKind === "audit" || options?.taskContract?.taskKind === "audit") return true;
+  if (options?.taskKind === "implementation" || options?.taskContract?.taskKind === "implementation") return false;
   if (options?.executionMode === "read_only_audit") return true;
   if (options?.task && AUDIT_TASK_PATTERN.test(options.task)) return true;
   return false;
@@ -320,9 +348,19 @@ export function workSessionInstructions(
 ): string {
   if (usesExternalReviewBarrier(agent)) {
     const reportingRequirement = isAuditReportingTask(options)
-      ? "Preserve the original user's requested depth and reporting format. Distinguish any brief execution status from the complete audit deliverable: include file-specific findings (paths, line numbers, symbols), supporting evidence, exact code edits or remediation details, negative tests, and outstanding verification gaps."
+      ? [
+          "You are performing a source-backed audit of the specified repository and exact revision.",
+          "Maintain the required coverage checklist throughout the run. For every required area: inspect the relevant implementation, identify applicable test coverage, record file-specific findings (file paths, symbols, and line references) with supporting evidence, provide concrete correction instructions and negative tests, mark unverified behavior and outstanding verification gaps explicitly, and record blockers with their causes and impact.",
+          "Do not equate completion of an agent turn with completion of the audit. Do not declare the audit complete while required coverage remains unaccounted for. A report summary is not a substitute for the complete deliverable; preserve the original user's requested depth and format and report the coverage matrix plus every unresolved verification requirement.",
+          options?.isContinuation && options?.taskContract?.originalTask
+            ? `Original persisted audit contract (must remain preserved across this continuation): ${options.taskContract.originalTask}`
+            : undefined,
+          options?.taskContract?.requiredComponents?.length
+            ? `Required audit coverage areas: ${options.taskContract.requiredComponents.join(", ")}.`
+            : undefined,
+        ].filter(Boolean).join(" ")
       : "Preserve the original user's requested depth and reporting format (or provide a concise execution status with key verification results if no deeper format was requested).";
-    return `[Kontrol work session ${workSessionId}] This is a native ACP turn. Complete the bounded work order, run the requested checks, and ${reportingRequirement.charAt(0).toLowerCase()}${reportingRequirement.slice(1)} Kontrol will capture the review submission and enforce the human-review barrier after your turn returns; report depth does not affect approval authority. Do not wait for or search for submit_for_review, await_review_feedback, or start_work_session tools.`;
+    return `[Kontrol work session ${workSessionId}] This is a native ACP turn. Complete the bounded work order, run the requested checks. ${reportingRequirement} Kontrol will capture the review submission and enforce the human-review barrier after your turn returns; report depth does not affect approval authority. Do not wait for or search for submit_for_review, await_review_feedback, or start_work_session tools.`;
   }
   return `[Kontrol work session ${workSessionId}] Use this existing session: call submit_for_review with sessionId="${workSessionId}" when done, then await_review_feedback(sessionId="${workSessionId}"). Do NOT call start_work_session.`;
 }

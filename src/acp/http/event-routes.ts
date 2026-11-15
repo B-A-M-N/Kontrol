@@ -8,7 +8,7 @@
  */
 import type { Router } from "express";
 import { realpath } from "node:fs/promises";
-import { serializeFinalAcpResult } from "../../acp-registry.js";
+import { initialReportDeliveryFields, serializeFinalAcpResult } from "../../acp-registry.js";
 import { verifyReadOnlyExecutionGrant } from "../../read-only-execution.mjs";
 import type { ApprovalOption, ApprovalRequestManager } from "../../approval-requests.js";
 import type { AcpContext, AcpRole } from "./context.js";
@@ -483,12 +483,14 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
       ...(body.type === "completed" || body.type === "failed" || body.type === "cancelled"
         ? (() => {
             const finalOutput = stringPayload(body.payload?.final_output);
-            return finalOutput === undefined
-              ? {}
-              : {
-                  outputPreview: finalOutput.slice(0, 2000),
-                  outputJson: serializeFinalAcpResult({}, finalOutput),
-                };
+            if (finalOutput === undefined) return {};
+            const outputPreview = finalOutput.slice(0, 2000);
+            const outputJson = serializeFinalAcpResult({}, finalOutput);
+            return {
+              outputPreview,
+              outputJson,
+              ...initialReportDeliveryFields(outputJson, outputPreview),
+            };
           })()
         : {}),
     });

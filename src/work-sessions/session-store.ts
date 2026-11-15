@@ -19,10 +19,24 @@ import type {
   CompletionPolicy,
   WorkSession,
   WorkSessionStatus,
+  WorkSessionTaskContract,
+  WorkSessionTaskKind,
 } from "./types.js";
 import { isTerminalStatus, lifecycleForRuntimeState } from "./internal.js";
 import { runtimeStateFor } from "./runtime-state.js";
 import { getLatestSubmission, getLatestFeedback } from "./review-store.js";
+
+function parseTaskContract(raw: string | null | undefined): WorkSessionTaskContract | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as WorkSessionTaskContract;
+    return parsed && typeof parsed === "object" && typeof parsed.taskKind === "string"
+      ? parsed
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface WorkSessionStoreDeps {
   db: DatabaseHandle;
@@ -89,6 +103,8 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
       principalId: row.principalId ?? undefined,
       installationId: row.installationId ?? undefined,
       title: row.title ?? undefined,
+      taskKind: (row.taskKind as WorkSessionTaskKind | null | undefined) ?? undefined,
+      taskContract: parseTaskContract(row.taskContractJson),
       lastConsumedFeedbackId: row.lastConsumedFeedbackId ?? undefined,
       lastConsumedReviewEpoch: row.lastConsumedReviewEpoch ?? 0,
       createdAt: row.createdAt,
@@ -104,7 +120,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
     /** Hydrate a raw row into the enriched WorkSession projection. */
     enrichSession,
 
-    create(input: { workspaceSessionId: string; submittedBy: string; title?: string; completionPolicy?: CompletionPolicy; ownerContextId?: string; principalId?: string }): WorkSession {
+    create(input: { workspaceSessionId: string; submittedBy: string; title?: string; completionPolicy?: CompletionPolicy; ownerContextId?: string; principalId?: string; taskKind?: WorkSessionTaskKind; taskContract?: WorkSessionTaskContract }): WorkSession {
       const now = new Date().toISOString();
       return db.sqlite.transaction(() => {
         const workspace = db.sqlite.prepare("select status from workspace_sessions where id = ?")
@@ -113,6 +129,8 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           throw new Error(`Workspace ${input.workspaceSessionId} is not active and cannot accept a new work session.`);
         }
         const projectId = projectIdForWorkspace(input.workspaceSessionId);
+        const taskKind = input.taskKind ?? input.taskContract?.taskKind;
+        const taskContract = input.taskContract ?? (taskKind ? { taskKind } : undefined);
         const session: WorkSession = {
           id: `wsess_${randomUUID()}`,
           projectId,
@@ -124,6 +142,8 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           ownerContextId: input.ownerContextId,
           principalId: input.principalId,
           title: input.title,
+          taskKind,
+          taskContract,
           lastConsumedFeedbackId: undefined,
           lastConsumedReviewEpoch: 0,
           createdAt: now,
@@ -148,6 +168,8 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
             principalId: session.principalId ?? null,
             installationId: deps.installationId ?? null,
             title: session.title ?? null,
+            taskKind: session.taskKind ?? null,
+            taskContractJson: session.taskContract ? JSON.stringify(session.taskContract) : null,
             lastConsumedFeedbackId: null,
             lastConsumedReviewEpoch: 0,
             createdAt: session.createdAt,

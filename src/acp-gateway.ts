@@ -4,6 +4,7 @@ import { z } from "zod/v4";
 import { createReadOnlyExecutionGrant } from "./read-only-execution.mjs";
 import { createBoundedFileWriteGrant } from "./bounded-file-write.mjs";
 import {
+  initialReportDeliveryFields,
   serializeFinalAcpResult,
   truncateUtf8Tail,
   type AgentRegistryManager,
@@ -1046,10 +1047,13 @@ export async function callRemoteAgent(
 
     const elapsedMs = Date.now() - started;
 
+    const outputPreview = outputText.slice(0, 2000);
+    const outputJson = serializeFinalAcpResult(result, outputText);
     config.agentRegistry.updateRun(run.runId, {
       status,
-      outputPreview: outputText.slice(0, 2000),
-      outputJson: serializeFinalAcpResult(result, outputText),
+      outputPreview,
+      outputJson,
+      ...initialReportDeliveryFields(outputJson, outputPreview),
       errorMessage,
       finishedAt: new Date().toISOString(),
     });

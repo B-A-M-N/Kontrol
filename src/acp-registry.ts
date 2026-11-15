@@ -169,6 +169,20 @@ export function extractFinalAcpOutputInfo(outputJson: string | undefined, fallba
   };
 }
 
+export function initialReportDeliveryFields(
+  outputJson: string,
+  outputPreview: string,
+): { reportDeliveryState: ReportDeliveryState; reportDeliveredBytes: number } {
+  const info = extractFinalAcpOutputInfo(outputJson, outputPreview);
+  if (info.storageTruncated) {
+    return { reportDeliveryState: "storage_truncated", reportDeliveredBytes: 0 };
+  }
+  const previewBytes = Buffer.byteLength(outputPreview, "utf8");
+  return previewBytes < info.totalBytes
+    ? { reportDeliveryState: "execution_completed", reportDeliveredBytes: 0 }
+    : { reportDeliveryState: "report_delivered", reportDeliveredBytes: info.totalBytes };
+}
+
 /** Slice a UTF-8 string by byte offset and byte limit aligned on codepoint boundaries. */
 export function sliceUtf8Page(
   text: string,
@@ -255,6 +269,12 @@ export interface AgentInfo {
   alive: boolean;
 }
 
+export type ReportDeliveryState =
+  | "execution_completed"
+  | "report_partial"
+  | "report_delivered"
+  | "storage_truncated";
+
 export interface PersistentAcpRun {
   runId: RunId;
   agentName: string;
@@ -274,6 +294,8 @@ export interface PersistentAcpRun {
   inputPreview?: string;
   outputPreview?: string;
   outputJson?: string;
+  reportDeliveryState?: ReportDeliveryState;
+  reportDeliveredBytes?: number;
   errorMessage?: string;
   webhookUrl?: string;
   webhookDelivered: boolean;
@@ -722,6 +744,8 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
     if (updates.inputTaskSha256 !== undefined) values.inputTaskSha256 = updates.inputTaskSha256;
     if (updates.outputPreview !== undefined) values.outputPreview = updates.outputPreview;
     if (updates.outputJson !== undefined) values.outputJson = updates.outputJson;
+    if (updates.reportDeliveryState !== undefined) values.reportDeliveryState = updates.reportDeliveryState;
+    if (updates.reportDeliveredBytes !== undefined) values.reportDeliveredBytes = updates.reportDeliveredBytes;
     if (updates.errorMessage !== undefined) values.errorMessage = updates.errorMessage;
     if (updates.webhookDelivered !== undefined) values.webhookDelivered = updates.webhookDelivered ? 1 : 0;
     if (Object.prototype.hasOwnProperty.call(updates, "finishedAt")) values.finishedAt = updates.finishedAt ?? null;
@@ -1093,6 +1117,8 @@ function runUpdateValues(updates: Partial<PersistentAcpRun>): Record<string, unk
   if (updates.status !== undefined) values.status = updates.status;
   if (updates.outputPreview !== undefined) values.outputPreview = updates.outputPreview;
   if (updates.outputJson !== undefined) values.outputJson = updates.outputJson;
+  if (updates.reportDeliveryState !== undefined) values.reportDeliveryState = updates.reportDeliveryState;
+  if (updates.reportDeliveredBytes !== undefined) values.reportDeliveredBytes = updates.reportDeliveredBytes;
   if (updates.errorMessage !== undefined) values.errorMessage = updates.errorMessage;
   if (updates.webhookDelivered !== undefined) values.webhookDelivered = updates.webhookDelivered ? 1 : 0;
   if (updates.finishedAt !== undefined) values.finishedAt = updates.finishedAt;
@@ -1142,6 +1168,8 @@ function rowToPersistentRun(row: AcpRunRow): PersistentAcpRun {
     inputPreview: row.inputPreview ?? undefined,
     outputPreview: row.outputPreview ?? undefined,
     outputJson: row.outputJson ?? undefined,
+    reportDeliveryState: (row.reportDeliveryState as ReportDeliveryState | null | undefined) ?? undefined,
+    reportDeliveredBytes: row.reportDeliveredBytes ?? undefined,
     errorMessage: row.errorMessage ?? undefined,
     webhookUrl: row.webhookUrl ?? undefined,
     webhookDelivered: row.webhookDelivered === 1,

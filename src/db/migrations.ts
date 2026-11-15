@@ -143,6 +143,7 @@ const migrations: Migration[] = [
   { version: 118, name: "installation-binding", up: migrateInstallationBinding },
   { version: 119, name: "initial-dispatch-reservations", up: migrateInitialDispatchReservations },
   { version: 120, name: "reviewer-context-capabilities-and-ownership-migrations", up: migrateReviewerContextCapabilitiesAndOwnershipMigrations },
+  { version: 121, name: "work-session-task-contract-and-report-delivery", up: migrateWorkSessionTaskContractAndReportDelivery },
 ];
 
 function migrateWorkspaceGoals(sqlite: Database.Database): void {
@@ -2686,4 +2687,11 @@ function migrateReviewerContextCapabilitiesAndOwnershipMigrations(sqlite: Databa
     create index if not exists ownership_migrations_legacy_idx
       on ownership_migrations(legacy_owner_context_id);
   `);
+}
+
+function migrateWorkSessionTaskContractAndReportDelivery(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "work_sessions", "task_kind", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "task_contract_json", "text");
+  addColumnIfMissing(sqlite, "acp_runs", "report_delivery_state", "text");
+  addColumnIfMissing(sqlite, "acp_runs", "report_delivered_bytes", "integer");
 }

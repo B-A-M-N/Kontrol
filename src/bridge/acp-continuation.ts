@@ -39,6 +39,7 @@ export async function defaultResume(
   }
   const takeoverLease = config.workSessions.getWorkspaceLeaseForSession(continuation.sessionId);
   const run = config.agentRegistry.getRunByWorkSessionId(continuation.sessionId);
+  const workSession = config.workSessions.get(continuation.sessionId);
   const agent = config.agentRegistry.listAlive().find((candidate) => candidate.name === agentName);
   const missionPrompt = renderMissionPrompt(config, continuation.sessionId, continuation.promptText);
   const task = [
@@ -47,7 +48,12 @@ export async function defaultResume(
       ? `Immutable cross-agent context transfer (sha256 ${contextTransfer.sha256}):\n${JSON.stringify(contextTransfer.packet, null, 2)}`
       : undefined,
     missionPrompt,
-    `Continue from review feedback. ${workSessionInstructions(continuation.sessionId, agent, { task: continuation.promptText })}`,
+    `Continue from review feedback. ${workSessionInstructions(continuation.sessionId, agent, {
+      task: continuation.promptText,
+      taskKind: workSession?.taskKind,
+      taskContract: workSession?.taskContract,
+      isContinuation: true,
+    })}`,
   ].filter(Boolean).join("\n\n");
   try {
     const result = await callRemoteAgent(

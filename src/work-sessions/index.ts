@@ -16,6 +16,8 @@ import type {
   WorkSessionFeedback,
   WorkSessionStatus,
   WorkSessionSubmission,
+  WorkSessionTaskContract,
+  WorkSessionTaskKind,
   WorkspaceLease,
   WorkspaceLeaseResult,
   WorkspaceSessionSurfaceCursor,
@@ -42,6 +44,8 @@ export interface WorkSessionManager {
     completionPolicy?: CompletionPolicy;
     ownerContextId?: string;
     principalId?: string;
+    taskKind?: WorkSessionTaskKind;
+    taskContract?: WorkSessionTaskContract;
   }): WorkSession;
   get(id: string): WorkSession | undefined;
   listByWorkspace(workspaceSessionId: string, limit?: number): WorkSession[];

@@ -20,7 +20,7 @@ import {
   extractFinalAcpOutputInfo,
   serializeFinalAcpResult,
 } from "./acp-registry.js";
-import { workSessionInstructions } from "./bridge/shared.js";
+import { buildWorkSessionTaskContract, classifyWorkSessionTaskKind, workSessionInstructions } from "./bridge/shared.js";
 import { registerWorkResultTools } from "./bridge/work-result-tools.js";
 import { openDatabase } from "./db/client.js";
 import { createEventStore } from "./event-log.js";
@@ -92,15 +92,90 @@ import { WorkspaceRegistry } from "./workspaces.js";
   });
   assert.equal(incompleteUninspected.inspectionComplete, false);
 
+  // Empty coverage never passes (reproduces audit finding 1)
+  const emptyCoverage = evaluateAuditCompleteness({
+    source: "repro",
+    revision: "dd81ad19",
+    truncated: false,
+    continuationPending: false,
+    inspectedComponents: [],
+    uninspectedComponents: [],
+    evidenceReferences: [],
+  });
+  assert.equal(emptyCoverage.inspectionComplete, false);
+  assert.equal(emptyCoverage.verificationComplete, false);
+  assert.equal(emptyCoverage.releaseQualified, false);
+
+  // Completed ACP run without evidence cannot satisfy completeness
+  const noEvidence = evaluateAuditCompleteness({
+    source: "acp:codex:run-1",
+    revision: "rev-1",
+    truncated: false,
+    continuationPending: false,
+    requiredComponents: ["src/a.ts"],
+    inspectedComponents: ["src/a.ts"],
+    evidenceReferences: [],
+  });
+  assert.equal(noEvidence.inspectionComplete, false);
+
+  // Missing required component fails completeness
+  const missingRequired = evaluateAuditCompleteness({
+    source: "acp:codex:run-1",
+    revision: "rev-1",
+    truncated: false,
+    continuationPending: false,
+    requiredComponents: ["src/a.ts", "src/b.ts"],
+    inspectedComponents: ["src/a.ts"],
+    evidenceReferences: ["run-1"],
+  });
+  assert.equal(missingRequired.inspectionComplete, false);
+  assert.deepEqual(missingRequired.missingComponents, ["src/b.ts"]);
+
+  // Blocked component accounts for coverage, but verificationComplete remains false
+  const blockedCoverage = evaluateAuditCompleteness({
+    source: "acp:codex:run-1",
+    revision: "rev-1",
+    truncated: false,
+    continuationPending: false,
+    requiredComponents: ["src/a.ts", "src/b.ts"],
+    inspectedComponents: ["src/a.ts"],
+    blockedComponents: [{ component: "src/b.ts", reason: "sandbox unavailable", evidenceReference: "err-1" }],
+    evidenceReferences: ["run-1"],
+    verificationComplete: true,
+    releaseQualified: true,
+  });
+  assert.equal(blockedCoverage.inspectionComplete, true);
+  assert.equal(blockedCoverage.verificationComplete, false);
+  assert.equal(blockedCoverage.releaseQualified, false);
+
+  // Evidence from another commit cannot satisfy current revision
+  const staleEvidence = evaluateAuditCompleteness({
+    source: "acp:codex:run-1",
+    revision: "rev-2",
+    evidenceRevision: "rev-1",
+    truncated: false,
+    continuationPending: false,
+    requiredComponents: ["src/a.ts"],
+    inspectedComponents: ["src/a.ts"],
+    evidenceReferences: ["run-1"],
+  });
+  assert.equal(staleEvidence.inspectionComplete, false);
+  assert.equal(staleEvidence.evidenceRevisionMismatch, true);
+
   const complete = evaluateAuditCompleteness({
     source: "acp:codex:run-1",
     revision: "rev-1",
     truncated: false,
     continuationPending: false,
+    requiredComponents: ["src/a.ts", "src/b.ts"],
     inspectedComponents: ["src/a.ts", "src/b.ts"],
     evidenceReferences: ["run-1", "sub-1"],
+    verificationComplete: true,
+    releaseQualified: false,
   });
   assert.equal(complete.inspectionComplete, true);
+  assert.equal(complete.verificationComplete, true);
+  assert.equal(complete.releaseQualified, false);
 }
 
 // ── 4. Section 1B: 20,000-char audit report pagination + auth boundary ──
@@ -188,8 +263,8 @@ try {
   assert.equal(wrStructured.run.outputPreviewTruncated, true);
   assert.equal(wrStructured.run.outputTotalBytes, Buffer.byteLength(report, "utf8"));
   assert.match(wrStructured.run.fullOutputHint ?? "", /get_acp_run_output/);
-  assert.equal(wrStructured.auditCompleteness.inspectionComplete, true);
-  assert.equal(wrStructured.auditCompleteness.truncated, false);
+  assert.equal(wrStructured.auditCompleteness.inspectionComplete, false);
+  assert.equal(wrStructured.auditCompleteness.truncated, true);
 
   let offset = 0;
   const chunks: string[] = [];
@@ -230,6 +305,14 @@ try {
   assert.match(reassembled, /FINDING_12000/);
   assert.match(reassembled, /FINDING_19500/);
 
+  // After reading all pages, reportDeliveryState transitions to report_delivered
+  const deliveredWorkResult = await reviewerClient.callTool({
+    name: "get_work_result",
+    arguments: { sessionId: sessionA.id },
+  });
+  assert.equal((deliveredWorkResult.structuredContent as any).run.reportDeliveryState, "report_delivered");
+  assert.equal((deliveredWorkResult.structuredContent as any).auditCompleteness.truncated, false);
+
   // Worker bound to session B cannot read session A's run output by guessing runId
   const workerBClient = await createTestClient({
     authenticatedRole: "worker",
@@ -241,6 +324,39 @@ try {
     arguments: { runId: runA.runId, offset: 0, limit: 1000 },
   });
   assert.equal(denied.isError, true, "caller bound to session B must be denied session A's run output");
+
+  // Multi-round audit continuation test: persisted taskKind/taskContract survives without "audit" keyword, restart, and agent transfer
+  const originalAuditTask = "Conduct a comprehensive security and production audit of the auth layer.";
+  const taskKind = classifyWorkSessionTaskKind(originalAuditTask);
+  assert.equal(taskKind, "audit");
+  const taskContract = buildWorkSessionTaskContract(originalAuditTask, {
+    taskKind,
+    requiredComponents: ["auth", "session-store"],
+  });
+  const persistedAuditSession = workSessions.create({
+    workspaceSessionId: wsId,
+    submittedBy: "reviewer-a",
+    title: "Multi-round audit",
+    taskKind,
+    taskContract,
+  });
+  const reloadedManager = createWorkSessionManager(db);
+  const reloadedSession = reloadedManager.get(persistedAuditSession.id)!;
+  assert.equal(reloadedSession.taskKind, "audit");
+  assert.deepEqual(reloadedSession.taskContract?.requiredComponents, ["auth", "session-store"]);
+  const round2Instructions = workSessionInstructions(
+    reloadedSession.id,
+    { capabilities: ["native-acp"] },
+    {
+      task: "Correct the remaining issues from the last review.",
+      taskKind: reloadedSession.taskKind,
+      taskContract: reloadedSession.taskContract,
+      isContinuation: true,
+    },
+  );
+  assert.match(round2Instructions, /coverage checklist/i);
+  assert.match(round2Instructions, /Original persisted audit contract/i);
+  assert.match(round2Instructions, /auth, session-store/);
 
   await reviewerClient.close();
   await workerBClient.close();
