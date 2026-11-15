@@ -10,7 +10,7 @@ import type { BridgeConfig } from "./context.js";
 import { cancelRemoteRun, selectHealthyAgent } from "../acp-gateway.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
 import { registerMutationAppTool } from "./app-tool.js";
-import { assertWorkerSessionBinding, forbidden, isReviewer, liveConnectionIdentity, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, workspaceAppModelAndAppMeta } from "./shared.js";
+import { assertWorkerSessionBinding, forbidden, isReviewer, liveConnectionIdentity, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, reviewerAuthorityDenial, workspaceAppModelAndAppMeta } from "./shared.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { createHash, randomUUID } from "node:crypto";
@@ -655,8 +655,9 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         // Conversation-scoped reviewers receive only their own work-session
         // projection. An ownerless reviewer intentionally retains the global
         // review surface for operational recovery.
+        const authorityDenial = reviewerAuthorityDenial(config);
+        if (authorityDenial) return authorityDenial;
         const owner = liveOwnerContextId(config);
-        if (config.connectionContext && !owner) return forbidden(config.principalRole, "get_workspace_session_surface");
         const readSurface = () => ({
           lastSeq: config.workSessions.getWorkspaceEventCursor(workspaceId),
           sessions: config.workSessions.getWorkspaceSessionSurface(
@@ -716,8 +717,9 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "list_active_work_sessions");
       }
+      const authorityDenial = reviewerAuthorityDenial(config);
+      if (authorityDenial) return authorityDenial;
       const owner = liveOwnerContextId(config);
-      if (config.connectionContext && !owner) return forbidden(config.principalRole, "list_active_work_sessions");
       const surface = config.workSessions.getWorkspaceSessionSurface(workspaceId, 50, "live", undefined, owner, livePrincipalId(config));
       const mapped = surface.map((s) => {
         return {

@@ -280,6 +280,46 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
     "another principal's durable grants stay invisible");
 }
 
+// Stateless modern-transport reviewer: no mcpSessionId. A conversation scope
+// must be enough to open/list/decide; a missing identity must be a distinct
+// denial, never a wrong-role error.
+{
+  const stateless = fakeServer();
+  registerPolicyTools(stateless as any, {
+    eventStore,
+    policyEngine,
+    approvalRequests,
+    principalRole: "reviewer",
+    principalId: "test-reviewer",
+    connectionContext: { conversationId: "conv-a" } as any,
+  });
+  policyEngine.addPending(pendingPolicyApproval("approval-center-stateless", workspaceOne.id, SERVER_OPTIONS, OWNER));
+  const opened = await stateless.handlers.get("open_approval_center")!({});
+  assert.notEqual(opened?.isError, true, JSON.stringify(opened));
+  const listed = await stateless.handlers.get("list_pending_approvals")!({});
+  assert.notEqual(listed?.isError, true, JSON.stringify(listed));
+  assert.ok((listed.structuredContent?.approvals ?? []).some((a: any) => a.approvalId === "approval-center-stateless"),
+    "a stateless reviewer with a conversation scope lists its pending approval");
+  const decided = await stateless.handlers.get("provide_policy_approval")!({
+    approvalId: "approval-center-stateless", decision: "approve",
+  });
+  assert.notEqual(decided?.isError, true, JSON.stringify(decided));
+
+  const anonymous = fakeServer();
+  registerPolicyTools(anonymous as any, {
+    eventStore,
+    policyEngine,
+    approvalRequests,
+    principalRole: "reviewer",
+    principalId: "test-reviewer",
+    connectionContext: { authenticatedPrincipalId: "principal-a", authSource: "oauth" } as any,
+  });
+  const denied = await anonymous.handlers.get("open_approval_center")!({});
+  assert.equal(denied?.isError, true, "a stateless reviewer with no scope is denied");
+  assert.match(denied?.content?.[0]?.text ?? "", /identity is unavailable/);
+  assert.doesNotMatch(denied?.content?.[0]?.text ?? "", /different role/);
+}
+
 approvalRequests.close();
 workspaceStore.close();
 database.close();

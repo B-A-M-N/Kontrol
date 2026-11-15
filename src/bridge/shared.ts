@@ -14,6 +14,7 @@ import type { BridgeConfig } from "./context.js";
 import type { WorkspaceSnapshotKind } from "../review-checkpoints.js";
 import { realpath } from "node:fs/promises";
 import { mcpOwnerContextId } from "../mcp/owner-context.js";
+import { resolveReviewerAuthority, reviewerAuthorityErrorText } from "../mcp/reviewer-authority.js";
 
 export interface LiveWaiterRegistry {
   add(sessionId: string): string;
@@ -303,6 +304,24 @@ export function forbidden(role?: PrincipalRole, tool?: string): { content: Array
     content: [{ type: "text" as const, text: `Forbidden: ${tool ?? "this tool"} requires a different role (current: ${role ?? "unknown"}).` }],
     isError: true,
   };
+}
+
+/**
+ * Deny a reviewer-only bridge tool when the connection has no resolvable
+ * reviewer authority. Returns the tool error, or undefined when the authority
+ * is valid. A valid reviewer on a stateless transport is never reported as a
+ * wrong-role client, and a missing identity never silently becomes the global
+ * recovery surface.
+ */
+export function reviewerAuthorityDenial(config: BridgeConfig): { content: Array<{ type: "text"; text: string }>; isError: true } | undefined {
+  const authority = resolveReviewerAuthority({
+    principalRole: config.principalRole,
+    connectionContext: config.connectionContext,
+  });
+  if (authority.kind === "none") {
+    return { content: [{ type: "text" as const, text: reviewerAuthorityErrorText(authority) }], isError: true as const };
+  }
+  return undefined;
 }
 
 export function resolveDelegationContext(

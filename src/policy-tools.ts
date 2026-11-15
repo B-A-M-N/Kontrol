@@ -13,6 +13,7 @@ import {
 } from "./workspace-app-resource.js";
 import { mutationPrincipalId, runWithMutationReceipt, type MutationReceiptStore } from "./mutation-receipts.js";
 import { mcpOwnerContextId } from "./mcp/owner-context.js";
+import { resolveReviewerAuthority, reviewerAuthorityErrorText, type ReviewerAuthorityReason } from "./mcp/reviewer-authority.js";
 
 interface PolicyToolConfig {
   eventStore: EventStore;
@@ -76,8 +77,19 @@ function ownerPrincipalId(config: PolicyToolConfig): string | undefined {
   return match ? match[1] : undefined;
 }
 
-function missingOwnerResponse() {
-  return { content: [{ type: "text" as const, text: "Forbidden: this reviewer connection has no live transport identity." }], isError: true as const };
+function authorityErrorResponse(authority: { kind: "none"; reason: ReviewerAuthorityReason }) {
+  return { content: [{ type: "text" as const, text: reviewerAuthorityErrorText(authority) }], isError: true as const };
+}
+
+/**
+ * Durable owner scope for reviewer tools, resolved through the central
+ * reviewer-authority resolver. A denied authority has no owner (callers deny
+ * first); an explicit global authority has no owner (the intentional global
+ * surface).
+ */
+function reviewerOwnerContextId(config: PolicyToolConfig): string | undefined {
+  const authority = resolveReviewerAuthority(config);
+  return authority.kind === "none" ? undefined : authority.ownerContextId;
 }
 
 function grantOwnedBy(config: PolicyToolConfig, grant: { principalId: string; scope: string; scopeId: string }): boolean {
@@ -274,7 +286,7 @@ function genericApprovalToCard(a: ApprovalRequest) {
 }
 
 function listAllApprovals(config: PolicyToolConfig, workspaceId?: string) {
-  const owner = liveOwner(config);
+  const owner = reviewerOwnerContextId(config);
   const all = [
     ...config.policyEngine.getPendingApprovals(workspaceId).map(policyApprovalToCard),
     ...(config.approvalRequests?.listPending(workspaceId)
@@ -337,7 +349,8 @@ export function registerPolicyTools(
           isError: true,
         };
       }
-      if (config.connectionContext && !config.connectionContext.mcpSessionId?.trim()) return missingOwnerResponse();
+      const authority = resolveReviewerAuthority(config);
+      if (authority.kind === "none") return authorityErrorResponse(authority);
       const approvals = listAllApprovals(config, workspaceId);
       const workspaceCounts = new Map<string, number>();
       for (const approval of approvals) {
@@ -388,7 +401,8 @@ export function registerPolicyTools(
           isError: true,
         };
       }
-      if (config.connectionContext && !config.connectionContext.mcpSessionId?.trim()) return missingOwnerResponse();
+      const authority = resolveReviewerAuthority(config);
+      if (authority.kind === "none") return authorityErrorResponse(authority);
       const pending = listAllApprovals(config, workspaceId);
 
       return {
@@ -423,8 +437,9 @@ export function registerPolicyTools(
           isError: true,
         };
       }
-      if (config.connectionContext && !config.connectionContext.mcpSessionId?.trim()) return missingOwnerResponse();
-      const owner = liveOwner(config);
+      const authority = resolveReviewerAuthority(config);
+      if (authority.kind === "none") return authorityErrorResponse(authority);
+      const owner = reviewerOwnerContextId(config);
       const forbidOtherConversation = {
         content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }],
         isError: true as const,
@@ -510,6 +525,8 @@ export function registerPolicyTools(
           isError: true,
         };
       }
+      const authority = resolveReviewerAuthority(config);
+      if (authority.kind === "none") return authorityErrorResponse(authority);
 
       // Lookup the workspace session for this approval (so waiter resolves)
       const pending = config.policyEngine.getPendingApprovals();
@@ -518,7 +535,7 @@ export function registerPolicyTools(
       if (!match) {
         const generic = config.approvalRequests?.get(approvalId);
         if (generic?.status === "pending") {
-          if (liveOwner(config) && generic.ownerContextId && generic.ownerContextId !== liveOwner(config)) {
+          if (reviewerOwnerContextId(config) && generic.ownerContextId && generic.ownerContextId !== reviewerOwnerContextId(config)) {
             return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true };
           }
           const option = generic.options.find((candidate) => candidate.id === decision);
@@ -539,7 +556,7 @@ export function registerPolicyTools(
             config.eventStore.appendEvent({
               type: "approval.resolved",
               sessionId: generic.workSessionId ?? generic.workspaceSessionId,
-              payload: { approvalId, kind: generic.kind, decision: "changes_requested", optionId: decision, effect: option.effect, status: resolved?.status ?? "denied", reason, ownerContextId: liveOwner(config) },
+              payload: { approvalId, kind: generic.kind, decision: "changes_requested", optionId: decision, effect: option.effect, status: resolved?.status ?? "denied", reason, ownerContextId: reviewerOwnerContextId(config) },
             });
             return {
               content: [{ type: "text" as const, text: `Decision recorded: ${decision} for approval ${approvalId}.` }],
@@ -580,7 +597,7 @@ export function registerPolicyTools(
           isError: true,
         };
       }
-      if (liveOwner(config) && match.ownerContextId && match.ownerContextId !== liveOwner(config)) {
+      if (reviewerOwnerContextId(config) && match.ownerContextId && match.ownerContextId !== reviewerOwnerContextId(config)) {
         return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true };
       }
       if (decision !== "approve" && decision !== "approve_session" && decision !== "approve_workspace" && decision !== "deny") {
@@ -679,7 +696,7 @@ export function registerPolicyTools(
           decision: decision === "deny" ? "deny" : "approve",
           scope: approvalScope,
           reason,
-          ownerContextId: liveOwner(config),
+          ownerContextId: reviewerOwnerContextId(config),
         },
       });
 
