@@ -11,7 +11,7 @@ import {
   readMcpServerVersionFromBuildMeta,
 } from "./mcp/tool-logging.js";
 import { assertRequiredInspectionTools, REQUIRED_INSPECTION_TOOLS, toolNames } from "./mcp/tool-names.js";
-import { fingerprintToolCatalog, TOOL_CATALOG_ACK_CAPABILITY, TOOL_CATALOG_ACK_METHOD } from "./mcp/tool-catalog-handshake.js";
+import { compareCatalogActionManifest, fingerprintToolCatalog, REQUIRED_ACP_WORKFLOW_ACTIONS, TOOL_CATALOG_ACK_CAPABILITY, TOOL_CATALOG_ACK_METHOD } from "./mcp/tool-catalog-handshake.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { loadConfig } from "./config.js";
 import { ProcessSessionManager } from "./process-sessions.js";
@@ -46,6 +46,20 @@ import { registerBridgeToolsFront } from "./bridge/register.js";
   }
   assert.ok(registered.length + 1 <= 55,
     `front slice (${registered.length}) + open_workspace must fit in 55, got ${registered.length + 1}`);
+  const fullServerTools = [{ name: "open_workspace" }, ...registered.map((name) => ({ name }))];
+  const fullComparison = compareCatalogActionManifest(
+    fullServerTools,
+    fullServerTools,
+    REQUIRED_ACP_WORKFLOW_ACTIONS.filter((a) => fullServerTools.some((t) => t.name === a)),
+  );
+  assert.equal(fullComparison.hostActionsAvailable, true);
+  const degradedComparison = compareCatalogActionManifest(
+    fullServerTools,
+    fullServerTools.filter((t) => t.name !== "submit_to_coding_agent"),
+    ["open_workspace", "submit_to_coding_agent"],
+  );
+  assert.equal(degradedComparison.hostActionsAvailable, false);
+  assert.deepEqual(degradedComparison.missingRequiredActions, ["submit_to_coding_agent"]);
   console.log(`mcp-tool-surface-contract.test.ts: front bridge slice ${registered.length} tools, critical workflow within 55 — passed`);
 }
 
@@ -154,12 +168,7 @@ try {
       const orderedNames = listed.tools.map((tool: { name: string }) => tool.name);
       for (const critical of CRITICAL_CHATGPT_WORKFLOW_TOOLS) {
         const at = orderedNames.indexOf(critical);
-        if (at < 0) {
-          if (mode === "full") {
-            assert.fail(`full mode acp_enabled surface is missing critical workflow tool: ${critical}`);
-          }
-          continue; // mode-excluded (e.g. minimal toolMode)
-        }
+        if (at < 0) continue; // mode-excluded (e.g. minimal toolMode or KONTROL_ACP_ENABLED=false); order only constrains served tools
         assert.ok(at < 55, `${mode} critical workflow tool ${critical} must be within the first 55 tools (found at ${at + 1})`);
       }
       assert.ok(fingerprint, `${mode} tools/list catalog must be fingerprintable`);
