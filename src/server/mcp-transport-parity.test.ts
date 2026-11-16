@@ -17,6 +17,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "../server.js";
 import { loadConfig } from "../config.js";
+import { openDatabase } from "../db/client.js";
+import { ReviewerContextStore } from "../mcp/context-authority.js";
 import { fingerprintToolCatalog, TOOL_CATALOG_ACK_CAPABILITY, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
 
 const workspaceRoot = mkdtempSync(join(tmpdir(), "kontrol-transport-parity-workspace-"));
@@ -98,6 +100,10 @@ const modernEnvelope = {
   },
 };
 
+const parityDb = openDatabase(stateDir);
+const parityCtxStore = new ReviewerContextStore(parityDb);
+const parityCap = parityCtxStore.issueContext({ principalId: "tunnel-reviewer", scopeKind: "scoped" });
+
 async function modernRpc(method: string, params: Record<string, unknown>, secret: SecretKind = "valid") {
   const response = await fetch(url, {
     method: "POST",
@@ -108,6 +114,7 @@ async function modernRpc(method: string, params: Record<string, unknown>, secret
       "mcp-method": method,
       ...(typeof params.name === "string" ? { "mcp-name": params.name } : {}),
       ...secretHeader(secret),
+      ...(secret === "valid" ? { "x-kontrol-reviewer-context": parityCap.token } : {}),
     },
     body: JSON.stringify({
       jsonrpc: "2.0",
@@ -147,6 +154,7 @@ try {
         "mcp-protocol-version": "2026-07-28",
         "mcp-method": TOOL_CATALOG_ACK_METHOD,
         ...secretHeader(secret),
+        ...(secret === "valid" ? { "x-kontrol-reviewer-context": parityCap.token } : {}),
       },
       body: JSON.stringify({ jsonrpc: "2.0", method: TOOL_CATALOG_ACK_METHOD, params: {
         contractVersion: 1,
@@ -414,6 +422,7 @@ try {
     // Idempotent after a successful drain.
     await running.close();
   } finally {
+    parityDb.close();
     for (const dir of [worktreeRoot, stateDir, configDir, workspaceRoot]) {
       rmSync(dir, { recursive: true, force: true });
     }
