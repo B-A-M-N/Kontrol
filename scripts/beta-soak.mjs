@@ -161,10 +161,10 @@ function classifyFailure(error) {
   else if (normalizedStatus === 429 || normalizedStatus >= 500 || normalizedStatus === 0) report.transientFailures++;
 }
 
-async function requestAt(origin, path, init = {}) {
+async function requestAt(origin, path, init = {}, timeoutMs = 10_000) {
   const response = await fetch(`${origin}${path}`, {
     ...init,
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) {
     const error = new Error(`HTTP ${response.status} from ${path}`);
@@ -174,14 +174,14 @@ async function requestAt(origin, path, init = {}) {
   return response;
 }
 
-async function request(path, init = {}) {
-  return requestAt(baseUrl, path, init);
+async function request(path, init = {}, timeoutMs = 10_000) {
+  return requestAt(baseUrl, path, init, timeoutMs);
 }
 
 async function diagnostics() {
   if (skipDiagnostics) return undefined;
   if (!diagnosticsSecret) throw new Error("stable-beta soak requires KONTROL_DIAGNOSTICS_SECRET or --diagnostics-secret (use --skip-diagnostics only for transport-only diagnostics)");
-  const response = await request("/diagnostics", { headers: { "x-kontrol-diagnostics": diagnosticsSecret } });
+  const response = await request("/diagnostics", { headers: { "x-kontrol-diagnostics": diagnosticsSecret } }, 30_000);
   return await response.json();
 }
 

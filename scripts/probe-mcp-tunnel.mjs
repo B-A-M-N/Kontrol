@@ -1026,7 +1026,7 @@ async function diagnostics(qualificationFilter) {
   }
   const response = await fetch(url, {
     headers: { "x-kontrol-diagnostics": diagnosticsSecret },
-    signal: AbortSignal.timeout(3_000),
+    signal: AbortSignal.timeout(30_000),
   });
   assert.equal(response.status, 200, `diagnostics returned HTTP ${response.status}`);
   return response.json();

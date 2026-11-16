@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { openDatabase } from "./db/client.js";
 import { ReviewerContextStore } from "./mcp/context-authority.js";
 import { isLegacyOwnerContextId, mcpOwnerContextId } from "./mcp/owner-context.js";
+import { processSessionOwnerId } from "./mcp/connection-context.js";
 import { resolveReviewerAuthority } from "./mcp/reviewer-authority.js";
 import { createEventStore } from "./event-log.js";
 import { createApprovalRequestManager } from "./approval-requests.js";
@@ -562,6 +563,11 @@ function fakeServer() {
     rmSync(stateDir, { recursive: true, force: true });
     rmSync(worktreeRoot, { recursive: true, force: true });
   }
+  assert.equal(
+    processSessionOwnerId({ authenticatedPrincipalId: "oauth-client:shared" }),
+    undefined,
+    "unscoped principal without trustedOwnerContextId/transport/correlation must not synthesize a shared process owner",
+  );
 }
 
 console.log("trusted-ownership-isolation.test.ts: all assertions passed");

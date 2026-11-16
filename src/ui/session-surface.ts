@@ -747,6 +747,12 @@ export function renderAgentSubmitBar(): HTMLElement {
   const referenceWarning = element("div", { className: "agent-submit-reference-warning", role: "alert", hidden: true });
   const refresh = element("button", { className: "notice-action", type: "button", text: "Refresh state", hidden: true });
   let dispatchOutcomeUnknown = false;
+  let pendingDispatch: {
+    clientMutationId: string;
+    workspaceSessionId: string;
+    task: string;
+    startedAtMs: number;
+  } | null = null;
   let unresolvedReferencePayload = false;
   let recoveredReferencePayload = false;
   type DispatchableAgent = { name: string; role: string; alive: boolean; healthy: boolean; dispatchable: boolean; probeNote?: string };
@@ -820,17 +826,67 @@ export function renderAgentSubmitBar(): HTMLElement {
       .then(async () => {
         host.queueSessionRehydration();
         if (host.rehydrationPromise()) await host.rehydrationPromise();
+        if (!pendingDispatch) return { outcome: "none" as const };
+        const surfaceResult = await host.callServerToolChecked({
+          name: "get_workspace_session_surface",
+          arguments: { workspaceId: pendingDispatch.workspaceSessionId },
+        });
+        const surface = getStructuredContent<{
+          sessions?: Array<{
+            sessionId: string;
+            title?: string;
+            status?: string;
+            runtimeState?: string;
+            runId?: string;
+            updatedAt?: string;
+          }>;
+        }>(surfaceResult);
+        if (!Array.isArray(surface?.sessions)) {
+          throw new Error("Workspace session surface returned no authoritative session list.");
+        }
+        const expectedTitle = pendingDispatch.task.slice(0, 80);
+        const matched = surface.sessions.find((session) =>
+          session.title === expectedTitle
+          && (!session.updatedAt || Date.parse(session.updatedAt) >= pendingDispatch!.startedAtMs - 5_000),
+        );
+        if (matched) {
+          if (matched.status === "dispatch_uncertain" || matched.runtimeState === "uncertain") {
+            return { outcome: "uncertain" as const, sessionId: matched.sessionId };
+          }
+          return { outcome: "landed" as const, sessionId: matched.sessionId };
+        }
+        return { outcome: "absent" as const };
       })
-      .then(() => {
+      .then((proof) => {
+        if (proof.outcome === "uncertain") {
+          dispatchOutcomeUnknown = true;
+          btn.disabled = true;
+          refresh.hidden = false;
+          refresh.disabled = false;
+          status.textContent = `Original dispatch (${proof.sessionId}) is still uncertain on the server. Keep dispatch paused and inspect the session.`;
+          return;
+        }
+        if (proof.outcome === "landed") {
+          pendingDispatch = null;
+          dispatchOutcomeUnknown = false;
+          input.value = "";
+          resizeInput();
+          refresh.hidden = true;
+          refresh.disabled = false;
+          selectWorkSession(proof.sessionId);
+          status.textContent = `Confirmed existing dispatch (${proof.sessionId}); agent is working.`;
+          return;
+        }
+        pendingDispatch = null;
         dispatchOutcomeUnknown = false;
-        btn.disabled = false;
+        updateSubmitAvailability();
         refresh.hidden = true;
         refresh.disabled = false;
-        status.textContent = "State refreshed. Confirm the session before sending the task again.";
+        status.textContent = "Verified no session was created for the interrupted dispatch. Confirm before sending again.";
       })
       .catch((error) => {
         refresh.disabled = false;
-        status.textContent = `State refresh did not complete: ${error instanceof Error ? error.message : String(error)}. Keep the dispatch paused.`;
+        status.textContent = `State refresh did not prove dispatch outcome: ${error instanceof Error ? error.message : String(error)}. Keep the dispatch paused.`;
       });
   });
 
@@ -881,14 +937,22 @@ export function renderAgentSubmitBar(): HTMLElement {
           throw new Error(`${requestedAgent} is unavailable: ${current?.probeNote || "it is no longer registered or dispatchable"}. No alternate agent was selected.`);
         }
         status.textContent = `Dispatching to ${requestedAgent}…`;
+        const workspaceSessionId = host.getActiveWorkspaceId()!;
+        const clientMutationId = host.newClientMutationId();
+        pendingDispatch = {
+          clientMutationId,
+          workspaceSessionId,
+          task,
+          startedAtMs: Date.now(),
+        };
         return host.callServerToolChecked({
           name: "submit_to_coding_agent",
           arguments: {
             task,
-            workspaceSessionId: host.getActiveWorkspaceId(),
+            workspaceSessionId,
             agentName: requestedAgent,
             dispatchIntent: "required_delegate",
-            clientMutationId: host.newClientMutationId(),
+            clientMutationId,
           },
         });
       })
@@ -905,9 +969,11 @@ export function renderAgentSubmitBar(): HTMLElement {
         }>(result);
 
         if (!dispatch?.workSessionId) {
+          pendingDispatch = null;
           status.textContent = dispatch?.error ?? "Coding-agent dispatch returned no workSessionId.";
           return;
         }
+        pendingDispatch = null;
 
         const view = ensureWorkSessionView(
           dispatch.workSessionId,
@@ -931,6 +997,7 @@ export function renderAgentSubmitBar(): HTMLElement {
           status.textContent = "Dispatch outcome unknown after a connection interruption. Refresh state before retrying.";
           refresh.hidden = false;
         } else {
+          pendingDispatch = null;
           status.textContent = `Dispatch failed: ${err instanceof Error ? err.message : String(err)}`;
         }
       })

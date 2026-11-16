@@ -92,8 +92,5 @@ export function processSessionOwnerId(context?: ConnectionContext): string | und
   if (context?.transportSessionId ?? context?.mcpSessionId) {
     return context?.transportSessionId ?? context?.mcpSessionId;
   }
-  if (context?.authenticatedPrincipalId) {
-    return `v2:principal:${context.authenticatedPrincipalId}`;
-  }
   return undefined;
 }
