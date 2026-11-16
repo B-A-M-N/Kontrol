@@ -15,6 +15,7 @@ import { resolveReviewerAuthority, reviewerAuthorityErrorText } from "../mcp/rev
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { createHash, randomUUID } from "node:crypto";
+import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
 
 export function registerSessionTools(server: McpServer, config: BridgeConfig): void {
   registerMutationAppTool(
@@ -293,6 +294,27 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
             generationFinishedAt: z.string().optional(),
           }).optional(),
         }).optional(),
+        auditCompleteness: z.object({
+          auditLifecycleState: z.string(),
+          inspectionComplete: z.boolean(),
+          verificationComplete: z.boolean(),
+          completionEligible: z.boolean(),
+          reportDeliveryState: z.string().optional(),
+          reportDelivered: z.boolean(),
+          coverage: z.object({
+            requiredComponents: z.array(z.string()),
+            inspectedComponents: z.array(z.string()),
+            inProgressComponents: z.array(z.string()).optional(),
+            blockedComponents: z.array(z.object({
+              component: z.string(),
+              reason: z.string(),
+              evidenceReference: z.string().optional(),
+            })),
+          }),
+          missingComponents: z.array(z.string()),
+          evidenceReferences: z.array(z.string()),
+          blockingReasons: z.array(z.string()),
+        }).optional(),
       },
       _meta: {},
       annotations: { readOnlyHint: true },
@@ -518,6 +540,33 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
                       } : undefined,
                     }
                   : undefined;
+              })()
+            : undefined,
+          auditCompleteness: (session.taskKind === "audit" || session.taskContract?.requireCompleteReport || (session.auditCoverage?.length ?? 0) > 0)
+            ? (() => {
+                const missionPacket = hasMission ? config.missionLedger?.getPacket(sessionId) : undefined;
+                const missionReceipt = hasMission ? config.missionLedger?.getResultReceipt(sessionId) : undefined;
+                const result = evaluateWorkSessionAuditCompletion({
+                  session,
+                  run,
+                  latestSubmission,
+                  criterionStates: missionPacket?.criterionStates,
+                  evidenceIds: missionReceipt?.verificationEvidenceIds,
+                  completionReportId: missionReceipt?.completionReport?.id,
+                  supervisorStatus: config.supervisorRuns?.getByWorkSession(sessionId)?.status,
+                });
+                return {
+                  auditLifecycleState: result.auditLifecycleState,
+                  inspectionComplete: result.inspectionComplete,
+                  verificationComplete: result.verificationComplete,
+                  completionEligible: result.completionEligible,
+                  reportDeliveryState: result.reportDeliveryState,
+                  reportDelivered: result.reportDelivered,
+                  coverage: result.coverage,
+                  missingComponents: result.missingComponents,
+                  evidenceReferences: result.evidenceReferences,
+                  blockingReasons: result.blockingReasons,
+                };
               })()
             : undefined,
         },

@@ -9,6 +9,8 @@
  * surface so existing consumers keep their import paths.
  */
 export type {
+  AuditAreaRecord,
+  AuditAreaStatus,
   CompletionPolicy,
   RuntimeReconciliationPage,
   SubmissionVerdict,

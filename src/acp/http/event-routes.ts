@@ -9,6 +9,7 @@
 import type { Router } from "express";
 import { realpath } from "node:fs/promises";
 import { initialReportDeliveryFields, serializeFinalAcpResult } from "../../acp-registry.js";
+import { evaluateWorkSessionAuditCompletion } from "../../mission/audit-completeness.js";
 import { verifyReadOnlyExecutionGrant } from "../../read-only-execution.mjs";
 import type { ApprovalOption, ApprovalRequestManager } from "../../approval-requests.js";
 import type { AcpContext, AcpRole } from "./context.js";
@@ -495,6 +496,27 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
         : {}),
     });
 
+    if (body.type === "completed" && session && (session.taskKind === "audit" || session.taskContract?.requireCompleteReport)) {
+      const auditCompletion = evaluateWorkSessionAuditCompletion({
+        session,
+        run: agentRegistry.getRun(run.runId),
+        latestSubmission: session.latestSubmission,
+      });
+      eventStore?.appendEvent({
+        type: "audit.completeness.evaluated",
+        sessionId: session.id,
+        payload: {
+          runId: run.runId,
+          auditLifecycleState: auditCompletion.auditLifecycleState,
+          inspectionComplete: auditCompletion.inspectionComplete,
+          completionEligible: auditCompletion.completionEligible,
+          missingComponents: auditCompletion.missingComponents,
+          blockingReasons: auditCompletion.blockingReasons,
+          reportDeliveryState: auditCompletion.reportDeliveryState,
+        },
+      });
+    }
+
     // Defect #1: a worker CRASH while the review is still open must not emit the
     // terminal agent.run.failed — the WebUI would drop a resumable session. That
     // case is handled below with the non-terminal worker.attempt.failed event.
@@ -591,7 +613,7 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
           payload: eventPayload,
         });
       } else {
-        eventStore.appendEvent({
+        eventStore?.appendEvent({
           id: body.event_id,
           type: eventType,
           sessionId,

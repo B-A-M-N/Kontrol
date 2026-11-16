@@ -10,6 +10,8 @@
  */
 import { openDatabase, type DatabaseHandle } from "../db/client.js";
 import type {
+  AuditAreaRecord,
+  AuditAreaStatus,
   RuntimeReconciliationPage,
   ToolEvent,
   WorkSession,
@@ -48,6 +50,16 @@ export interface WorkSessionManager {
     taskContract?: WorkSessionTaskContract;
   }): WorkSession;
   get(id: string): WorkSession | undefined;
+  updateAuditCoverage(
+    id: string,
+    updates: Array<{
+      area: string;
+      status: AuditAreaStatus;
+      evidenceReferences?: string[];
+      sourceRevision?: string;
+      blockerReason?: string;
+    }>,
+  ): AuditAreaRecord[];
   listByWorkspace(workspaceSessionId: string, limit?: number): WorkSession[];
   updateStatus(id: string, status: WorkSessionStatus): void;
   acquireWorkspaceLease(input: {
@@ -191,6 +203,7 @@ export function createWorkSessionManager(
   return {
     create: (input) => sessions.create(input),
     get: (id) => sessions.get(id),
+    updateAuditCoverage: (id, updates) => sessions.updateAuditCoverage(id, updates),
     listByWorkspace: (workspaceSessionId, limit) => sessions.listByWorkspace(workspaceSessionId, limit),
     updateStatus: (id, status) => sessions.updateStatus(id, status),
     acquireWorkspaceLease: (input) => leases.acquireWorkspaceLease(input),

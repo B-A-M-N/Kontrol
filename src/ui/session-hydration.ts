@@ -635,6 +635,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
       lastSeq: number;
       recentActivity?: AgentActivityEvent[];
       hasMission: boolean;
+      auditCompleteness?: WorkSessionViewState["auditCompleteness"];
       latestSubmission?: { submissionId: string; submissionNumber: number; status: string; additions: number; removals: number; diffSha256?: string; reviewEpoch?: number };
       latestFeedback?: { id: string; submissionId?: string; verdict: string; comments?: string; reviewerId?: string };
       missionSummary?: { objective?: string; status?: string; cycleNumber?: number; maxCycles?: number };
@@ -668,6 +669,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
       view.lastHeartbeatAt = snap.lastHeartbeatAt;
       view.agentPtys = snap.agentPtys ?? [];
       view.reviewLoop = snap.reviewLoop;
+      view.auditCompleteness = snap.auditCompleteness;
       if (snap.recentActivity) {
         view.activity = snap.recentActivity.slice(-200);
       }

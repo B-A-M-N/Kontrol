@@ -69,8 +69,8 @@ const db = openDatabase(migRoot);
 const tables = db.sqlite.prepare("select name from sqlite_master where type='table' and name='initial_dispatch_reservations'").get();
 assert.ok(tables, "migration 119 created initial_dispatch_reservations");
 const version = db.sqlite.prepare("select max(version) as v from kontrol_schema_migrations").get();
-assert.equal(version.v, 121, `latest schema is 121 (got ${version.v})`);
+assert.equal(version.v, 122, `latest schema is 122 (got ${version.v})`);
 db.close();
-console.log("F4/F121: reservation table present; schema 121");
+console.log("F4/F122: reservation table present; schema 122");
 
 console.log("failure-injection qualification: all assertions passed");

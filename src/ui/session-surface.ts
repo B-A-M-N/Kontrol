@@ -50,7 +50,7 @@ import {
   renderFeedbackSubmittedGlobal,
   renderPolicyApproval,
 } from "./review-feedback.js";
-import { eventLabel, renderMissionPanel } from "./mission-panel.js";
+import { eventLabel, renderAuditCoveragePanel, renderMissionPanel } from "./mission-panel.js";
 import { disposeAgentTerminalPanels, renderAgentTerminalPanels } from "./agent-terminal-panel.js";
 import {
   hydrateWorkSessionSnapshot,
@@ -253,15 +253,20 @@ export function renderWorkSessionView(view: WorkSessionViewState): void {
   // When the reviewer's focus is inside an input/textarea, focus is preserved
   // and the high-priority banner carries the action instead.
   renderSessionApprovalGateBanner(dom, view);
-  const missionKey = `${view.missionLoading ? "loading" : "ready"}:${view.missionError ?? ""}:${view.mission ? JSON.stringify(view.mission) : "none"}`;
+  const missionKey = `${view.missionLoading ? "loading" : "ready"}:${view.missionError ?? ""}:${view.mission ? JSON.stringify(view.mission) : "none"}:${view.auditCompleteness ? JSON.stringify(view.auditCompleteness) : "no-audit"}`;
   if (dom.mission.dataset.stateKey !== missionKey) {
     dom.mission.replaceChildren();
     if (view.missionLoading) {
       dom.mission.append(element("div", { className: "status muted", text: "Loading supervision state…" }));
-    } else if (view.mission) {
-      dom.mission.append(renderMissionPanel(view));
-    } else if (view.missionError) {
-      dom.mission.append(element("div", { className: "status error", text: `Supervision state could not be loaded: ${view.missionError}` }));
+    } else {
+      if (view.mission) {
+        dom.mission.append(renderMissionPanel(view));
+      } else if (view.missionError) {
+        dom.mission.append(element("div", { className: "status error", text: `Supervision state could not be loaded: ${view.missionError}` }));
+      }
+      if (view.auditCompleteness) {
+        dom.mission.append(renderAuditCoveragePanel(view));
+      }
     }
     dom.mission.dataset.stateKey = missionKey;
   }

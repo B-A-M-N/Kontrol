@@ -7,7 +7,8 @@
  */
 import { selectHealthyAgent } from "../acp-gateway.js";
 import type { AgentInfo } from "../acp-registry.js";
-import type { WorkSessionTaskContract, WorkSessionTaskKind } from "../work-sessions.js";
+import type { AuditAreaRecord, WorkSessionTaskContract, WorkSessionTaskKind } from "../work-sessions.js";
+import { DEFAULT_AUDIT_COVERAGE_AREAS } from "../mission/audit-completeness.js";
 import type { MissionReviewPacket } from "../mission-ledger.js";
 import type { PrincipalRole } from "../policy-enforcement.js";
 import { workspaceAppCallableToolMeta } from "../workspace-app-resource.js";
@@ -306,10 +307,11 @@ export interface WorkSessionInstructionOptions {
   executionMode?: string;
   taskKind?: WorkSessionTaskKind;
   taskContract?: WorkSessionTaskContract;
+  auditCoverage?: AuditAreaRecord[];
   isContinuation?: boolean;
 }
 
-const AUDIT_TASK_PATTERN = /\b(audit|review|security\s+review|code\s+audit|inspection|findings|vulnerability|remediation\s+plan|gap\s+analysis)\b/i;
+const AUDIT_TASK_PATTERN = /\b(audit|review|security\s+review|code\s+audit|inspection|findings|vulnerability|remediation\s+plan|gap\s+analysis|production[- ]readiness)\b/i;
 
 export function classifyWorkSessionTaskKind(
   task?: string,
@@ -320,15 +322,48 @@ export function classifyWorkSessionTaskKind(
   return "implementation";
 }
 
+export function extractAuditRequiredComponents(
+  task: string,
+  explicitCriteria?: string[],
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (item: string) => {
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    out.push(trimmed);
+  };
+  for (const item of explicitCriteria ?? []) push(item);
+  if (out.length > 0) return out;
+
+  // Extract explicit file/directory paths mentioned in the audit request.
+  const pathMatches = task.match(/\b(?:src|scripts|docs|test|tests)\/[A-Za-z0-9_./-]+/g) ?? [];
+  for (const match of pathMatches) push(match.replace(/[.,;:)]+$/, ""));
+  if (out.length > 0) return out;
+
+  // Extract explicit bulleted or numbered scope items if present.
+  for (const line of task.split(/\r?\n/)) {
+    const bullet = line.match(/^\s*(?:[-*]|\d+\.)\s+(.{3,100})$/);
+    if (bullet?.[1]) push(bullet[1]);
+  }
+  if (out.length > 0) return out;
+
+  return [...DEFAULT_AUDIT_COVERAGE_AREAS];
+}
+
 export function buildWorkSessionTaskContract(
   task: string,
   options?: { executionMode?: string; taskKind?: WorkSessionTaskKind; requiredComponents?: string[] },
 ): WorkSessionTaskContract {
   const taskKind = options?.taskKind ?? classifyWorkSessionTaskKind(task, options?.executionMode);
+  const requiredComponents = taskKind === "audit"
+    ? extractAuditRequiredComponents(task, options?.requiredComponents)
+    : options?.requiredComponents;
   return {
     taskKind,
     originalTask: task,
-    ...(options?.requiredComponents?.length ? { requiredComponents: options.requiredComponents } : {}),
+    ...(requiredComponents?.length ? { requiredComponents } : {}),
     requireCompleteReport: taskKind === "audit",
   };
 }
@@ -346,8 +381,27 @@ export function workSessionInstructions(
   agent?: Pick<AgentInfo, "capabilities">,
   options?: WorkSessionInstructionOptions,
 ): string {
+  const isAudit = isAuditReportingTask(options);
+  const coverageLines = (() => {
+    if (!isAudit) return [];
+    const coverage = options?.auditCoverage ?? [];
+    if (coverage.length > 0) {
+      const inspected = coverage.filter((a) => a.status === "inspected").map((a) => a.area);
+      const remaining = coverage.filter((a) => a.status === "uninspected" || a.status === "in_progress").map((a) => a.area);
+      const blocked = coverage.filter((a) => a.status === "blocked").map((a) => `${a.area} (${a.blockerReason ?? "blocked"})`);
+      return [
+        inspected.length ? `Already inspected areas (do not repeat): ${inspected.join(", ")}.` : undefined,
+        remaining.length ? `Remaining required audit areas: ${remaining.join(", ")}.` : undefined,
+        blocked.length ? `Blocked audit areas: ${blocked.join(", ")}.` : undefined,
+      ].filter(Boolean) as string[];
+    }
+    return options?.taskContract?.requiredComponents?.length
+      ? [`Required audit coverage areas: ${options.taskContract.requiredComponents.join(", ")}.`]
+      : [];
+  })();
+
   if (usesExternalReviewBarrier(agent)) {
-    const reportingRequirement = isAuditReportingTask(options)
+    const reportingRequirement = isAudit
       ? [
           "You are performing a source-backed audit of the specified repository and exact revision.",
           "Maintain the required coverage checklist throughout the run. For every required area: inspect the relevant implementation, identify applicable test coverage, record file-specific findings (file paths, symbols, and line references) with supporting evidence, provide concrete correction instructions and negative tests, mark unverified behavior and outstanding verification gaps explicitly, and record blockers with their causes and impact.",
@@ -355,14 +409,18 @@ export function workSessionInstructions(
           options?.isContinuation && options?.taskContract?.originalTask
             ? `Original persisted audit contract (must remain preserved across this continuation): ${options.taskContract.originalTask}`
             : undefined,
-          options?.taskContract?.requiredComponents?.length
-            ? `Required audit coverage areas: ${options.taskContract.requiredComponents.join(", ")}.`
-            : undefined,
+          ...coverageLines,
         ].filter(Boolean).join(" ")
       : "Preserve the original user's requested depth and reporting format (or provide a concise execution status with key verification results if no deeper format was requested).";
     return `[Kontrol work session ${workSessionId}] This is a native ACP turn. Complete the bounded work order, run the requested checks. ${reportingRequirement} Kontrol will capture the review submission and enforce the human-review barrier after your turn returns; report depth does not affect approval authority. Do not wait for or search for submit_for_review, await_review_feedback, or start_work_session tools.`;
   }
-  return `[Kontrol work session ${workSessionId}] Use this existing session: call submit_for_review with sessionId="${workSessionId}" when done, then await_review_feedback(sessionId="${workSessionId}"). Do NOT call start_work_session.`;
+  const mcpAuditSuffix = isAudit
+    ? ` ${[
+        "Maintain durable audit coverage via update_audit_coverage as you inspect each required area with source evidence; do not submit_for_review as complete while required coverage remains uninspected.",
+        ...coverageLines,
+      ].join(" ")}`
+    : "";
+  return `[Kontrol work session ${workSessionId}] Use this existing session: call submit_for_review with sessionId="${workSessionId}" when done, then await_review_feedback(sessionId="${workSessionId}"). Do NOT call start_work_session.${mcpAuditSuffix}`;
 }
 
 export function forbidden(role?: PrincipalRole, tool?: string): { content: Array<{ type: "text"; text: string }>; isError: true } {

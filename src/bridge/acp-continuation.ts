@@ -52,6 +52,7 @@ export async function defaultResume(
       task: continuation.promptText,
       taskKind: workSession?.taskKind,
       taskContract: workSession?.taskContract,
+      auditCoverage: workSession?.auditCoverage,
       isContinuation: true,
     })}`,
   ].filter(Boolean).join("\n\n");

@@ -28,6 +28,51 @@ export function setMissionHost(next: MissionHost): void {
   host = next;
 }
 
+export function renderAuditCoveragePanel(view: WorkSessionViewState): HTMLElement {
+  const audit = view.auditCompleteness!;
+  const panel = element("section", { className: "approval-card" });
+  panel.append(element("div", { className: "approval-title", text: `Audit coverage · ${humanizeStatus(audit.auditLifecycleState)}` }));
+  const reqCount = audit.coverage.requiredComponents.length;
+  const doneCount = audit.coverage.inspectedComponents.length;
+  const blockedCount = audit.coverage.blockedComponents.length;
+  const outstanding = audit.missingComponents;
+  panel.append(element("div", {
+    className: "approval-detail",
+    text: `Required areas (${reqCount}): ${audit.coverage.requiredComponents.join(", ") || "none"} · Completed (${doneCount}): ${audit.coverage.inspectedComponents.join(", ") || "none"}`,
+  }));
+  panel.append(element("div", {
+    className: "approval-detail",
+    text: `Outstanding (${outstanding.length}): ${outstanding.join(", ") || "none"} · Evidence refs: ${audit.evidenceReferences.length}${audit.reportDeliveryState ? ` · Report: ${humanizeStatus(audit.reportDeliveryState)}` : ""}`,
+  }));
+  if (blockedCount > 0) {
+    panel.append(element("div", {
+      className: "feedback-error",
+      text: `Blocked areas: ${audit.coverage.blockedComponents.map((b) => `${b.component} (${b.reason})`).join("; ")}`,
+    }));
+  }
+  panel.append(element("div", {
+    className: audit.completionEligible ? "approval-detail" : "feedback-error",
+    text: audit.completionEligible
+      ? "Completion eligibility: eligible for reviewer approval."
+      : `Completion eligibility: blocked (${audit.blockingReasons.join(", ") || "requirements outstanding"}).`,
+  }));
+  if (view.runId && audit.reportDeliveryState && audit.reportDeliveryState !== "report_delivered") {
+    const loadBtn = element("button", { className: "feedback-btn changes", type: "button", text: "Load full audit report" });
+    loadBtn.addEventListener("click", () => {
+      if (!host?.getApp()) return;
+      loadBtn.setAttribute("disabled", "true");
+      void host.callServerToolChecked({ name: "get_acp_run_output", arguments: { runId: view.runId, offset: 0, limit: 65536 } })
+        .then(() => host.refreshMission(view))
+        .catch((error) => {
+          view.notice = { tone: "error", message: `Full report retrieval failed: ${error instanceof Error ? error.message : String(error)}` };
+          host.scheduleRender();
+        });
+    });
+    panel.append(loadBtn);
+  }
+  return panel;
+}
+
 export function renderMissionPanel(view: WorkSessionViewState): HTMLElement {
   const packet = view.mission!;
   const panel = element("section", { className: "approval-card" });

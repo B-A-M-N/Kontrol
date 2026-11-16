@@ -16,6 +16,8 @@ import {
   type WorkSessionRow,
 } from "../db/schema.js";
 import type {
+  AuditAreaRecord,
+  AuditAreaStatus,
   CompletionPolicy,
   WorkSession,
   WorkSessionStatus,
@@ -33,6 +35,16 @@ function parseTaskContract(raw: string | null | undefined): WorkSessionTaskContr
     return parsed && typeof parsed === "object" && typeof parsed.taskKind === "string"
       ? parsed
       : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseAuditCoverage(raw: string | null | undefined): AuditAreaRecord[] | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as AuditAreaRecord[]) : undefined;
   } catch {
     return undefined;
   }
@@ -105,6 +117,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
       title: row.title ?? undefined,
       taskKind: (row.taskKind as WorkSessionTaskKind | null | undefined) ?? undefined,
       taskContract: parseTaskContract(row.taskContractJson),
+      auditCoverage: parseAuditCoverage(row.auditCoverageJson),
       lastConsumedFeedbackId: row.lastConsumedFeedbackId ?? undefined,
       lastConsumedReviewEpoch: row.lastConsumedReviewEpoch ?? 0,
       createdAt: row.createdAt,
@@ -131,6 +144,15 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
         const projectId = projectIdForWorkspace(input.workspaceSessionId);
         const taskKind = input.taskKind ?? input.taskContract?.taskKind;
         const taskContract = input.taskContract ?? (taskKind ? { taskKind } : undefined);
+        const initialAuditCoverage: AuditAreaRecord[] | undefined =
+          taskContract?.requiredComponents?.length
+            ? taskContract.requiredComponents.map((area) => ({
+                area,
+                status: "uninspected" as const,
+                evidenceReferences: [],
+                updatedAt: now,
+              }))
+            : undefined;
         const session: WorkSession = {
           id: `wsess_${randomUUID()}`,
           projectId,
@@ -144,6 +166,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           title: input.title,
           taskKind,
           taskContract,
+          auditCoverage: initialAuditCoverage,
           lastConsumedFeedbackId: undefined,
           lastConsumedReviewEpoch: 0,
           createdAt: now,
@@ -170,6 +193,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
             title: session.title ?? null,
             taskKind: session.taskKind ?? null,
             taskContractJson: session.taskContract ? JSON.stringify(session.taskContract) : null,
+            auditCoverageJson: initialAuditCoverage ? JSON.stringify(initialAuditCoverage) : null,
             lastConsumedFeedbackId: null,
             lastConsumedReviewEpoch: 0,
             createdAt: session.createdAt,
@@ -185,6 +209,53 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
       const row = db.db.select().from(workSessions).where(eq(workSessions.id, id)).get();
       if (!row) return undefined;
       return enrichSession(row);
+    },
+
+    updateAuditCoverage(
+      id: string,
+      updates: Array<{
+        area: string;
+        status: AuditAreaStatus;
+        evidenceReferences?: string[];
+        sourceRevision?: string;
+        blockerReason?: string;
+      }>,
+    ): AuditAreaRecord[] {
+      const now = new Date().toISOString();
+      return db.sqlite.transaction(() => {
+        const row = db.db.select().from(workSessions).where(eq(workSessions.id, id)).get();
+        if (!row) throw new Error(`Unknown work session: ${id}`);
+        const existing = parseAuditCoverage(row.auditCoverageJson) ?? [];
+        const byArea = new Map<string, AuditAreaRecord>();
+        for (const item of existing) {
+          byArea.set(item.area, item);
+        }
+        for (const update of updates) {
+          const area = update.area.trim();
+          if (!area) continue;
+          const prev = byArea.get(area);
+          const mergedEvidence = Array.from(new Set([
+            ...(prev?.evidenceReferences ?? []),
+            ...(update.evidenceReferences ?? []).map((e) => e.trim()).filter(Boolean),
+          ]));
+          byArea.set(area, {
+            area,
+            status: update.status,
+            evidenceReferences: mergedEvidence,
+            sourceRevision: update.sourceRevision?.trim() || prev?.sourceRevision,
+            blockerReason: update.status === "blocked"
+              ? (update.blockerReason?.trim() || prev?.blockerReason)
+              : undefined,
+            updatedAt: now,
+          });
+        }
+        const next = [...byArea.values()];
+        db.db.update(workSessions)
+          .set({ auditCoverageJson: JSON.stringify(next), updatedAt: now })
+          .where(eq(workSessions.id, id))
+          .run();
+        return next;
+      }).immediate();
     },
 
     listByWorkspace(workspaceSessionId: string, limit = 10): WorkSession[] {

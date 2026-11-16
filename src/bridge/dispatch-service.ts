@@ -255,7 +255,7 @@ export async function dispatchToRegisteredAgent(
     const taskKind = classifyWorkSessionTaskKind(task);
     const taskContract = buildWorkSessionTaskContract(task, {
       taskKind,
-      requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.description),
+      requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.id ?? c.description),
     });
     const created = config.workSessions.create({
       workspaceSessionId,
@@ -360,7 +360,7 @@ export async function dispatchToRegisteredAgent(
     // The identity's task carries the SAME canonical intent (task +
     // mission-contract fingerprint) as the reservation fingerprint, so
     // one intent maps to one key and one reservation.
-    task: `${canonicalIntent}\n\n${workSessionInstructions(wsId, peer, { task, taskKind: wsForIdentity?.taskKind, taskContract: wsForIdentity?.taskContract })}`,
+    task: `${canonicalIntent}\n\n${workSessionInstructions(wsId, peer, { task, taskKind: wsForIdentity?.taskKind, taskContract: wsForIdentity?.taskContract, auditCoverage: wsForIdentity?.auditCoverage })}`,
   });
   const replay = checkDispatchReplay(config.agentRegistry, stableDispatchKey);
   if (replay.kind !== "none") {
@@ -472,7 +472,7 @@ export async function dispatchToRegisteredAgent(
         agentUrl: peer.url,
         agentName: selectedAgentName,
         agentId: peer.id,
-        task: `${dispatchTask}\n\n${workSessionInstructions(wsId, peer, { task, taskKind: wsForIdentity?.taskKind, taskContract: wsForIdentity?.taskContract })}`,
+        task: `${dispatchTask}\n\n${workSessionInstructions(wsId, peer, { task, taskKind: wsForIdentity?.taskKind, taskContract: wsForIdentity?.taskContract, auditCoverage: wsForIdentity?.auditCoverage })}`,
         workspaceSessionId,
         workSessionId: wsId,
         dispatchIdempotencyKey: stableDispatchKey,

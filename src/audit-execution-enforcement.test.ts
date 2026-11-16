@@ -1,0 +1,411 @@
+/**
+ * Adversarial regression suite for Permanent Audit Execution & Completion Enforcement.
+ *
+ * Verifies all 14 negative-control scenarios against persisted SQLite state,
+ * reviewWorkflow terminal transitions, ACP event handling, and work-session restarts.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "./db/client.js";
+import { createWorkSessionManager } from "./work-sessions.js";
+import { createEventStore } from "./event-log.js";
+import { createAgentRegistryManager } from "./acp-registry.js";
+import { createContinuationManager } from "./continuation.js";
+import { createReviewWorkflowService, WorkflowError } from "./review-workflow.js";
+import { WorkspaceRegistry } from "./workspaces.js";
+import { SqliteWorkspaceStore } from "./workspace-store.js";
+import { createReviewCheckpointManager } from "./review-checkpoints.js";
+import { buildWorkSessionTaskContract, classifyWorkSessionTaskKind, workSessionInstructions } from "./bridge/shared.js";
+import { evaluateWorkSessionAuditCompletion } from "./mission/audit-completeness.js";
+import { projectWorkResult } from "./bridge/work-result-tools.js";
+import { createServer } from "./server.js";
+import { loadConfig } from "./config.js";
+
+const tmpDir = mkdtempSync(join(tmpdir(), "kontrol-audit-enforce-"));
+const repoDir = join(tmpDir, "repo");
+const stateDir = join(tmpDir, "state");
+const worktreeDir = join(tmpDir, "worktrees");
+const configDir = join(tmpDir, "config");
+mkdirSync(repoDir, { recursive: true });
+mkdirSync(stateDir, { recursive: true });
+mkdirSync(worktreeDir, { recursive: true });
+mkdirSync(configDir, { recursive: true });
+writeFileSync(join(repoDir, "README.md"), "# Test repo\n");
+
+try {
+  const db = openDatabase(stateDir);
+  const workSessions = createWorkSessionManager(db);
+  const eventStore = createEventStore(db);
+  const agentRegistry = createAgentRegistryManager(db);
+  const continuationManager = createContinuationManager(db);
+  const testCfg = loadConfig({
+    KONTROL_CONFIG_DIR: configDir,
+    KONTROL_ALLOWED_ROOTS: repoDir,
+    KONTROL_STATE_DIR: stateDir,
+    KONTROL_WORKTREE_ROOT: worktreeDir,
+    KONTROL_AUTH_MODE: "tunnel",
+    KONTROL_POLICY_MODE: "allow",
+  });
+  const workspaces = new WorkspaceRegistry(testCfg, new SqliteWorkspaceStore(db));
+  const reviewCheckpoints = createReviewCheckpointManager({ snapshotStoreRoot: worktreeDir });
+  const reviewWorkflow = createReviewWorkflowService({
+    workSessions,
+    eventStore,
+    continuationManager,
+    agentRegistry,
+    db,
+    workspaces,
+    reviewCheckpoints,
+  });
+
+  const ws = (await workspaces.openWorkspace({ path: repoDir, mode: "checkout" })).workspace;
+  const snap = (await reviewCheckpoints.reviewChanges({
+    workspaceId: ws.id,
+    root: repoDir,
+    since: "workspace_open",
+    markReviewed: false,
+  })).snapshot!;
+
+  const makeAuditSession = (task: string, explicitAreas?: string[]) => {
+    const taskKind = classifyWorkSessionTaskKind(task);
+    const taskContract = buildWorkSessionTaskContract(task, {
+      taskKind,
+      requiredComponents: explicitAreas,
+    });
+    return workSessions.create({
+      workspaceSessionId: ws.id,
+      submittedBy: "reviewer-1",
+      title: task.slice(0, 80),
+      completionPolicy: "webui_approval_required",
+      ownerContextId: "v2:context:audit-test",
+      taskKind,
+      taskContract,
+    });
+  };
+
+  // 1. Agent inspects only half the requested areas -> rejected
+  {
+    const s = makeAuditSession("Audit src/auth/ and src/billing/ for security issues.", ["src/auth/", "src/billing/"]);
+    workSessions.updateAuditCoverage(s.id, [
+      { area: "src/auth/", status: "inspected", evidenceReferences: ["src/auth/index.ts:10"] },
+    ]);
+    const eval1 = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s.id)! });
+    assert.equal(eval1.inspectionComplete, false);
+    assert.equal(eval1.completionEligible, false);
+    assert.deepEqual(eval1.missingComponents, ["src/billing/"]);
+    assert.equal(eval1.auditLifecycleState, "investigation_in_progress");
+  }
+
+  // 2. Agent produces an intermediate report and tries to terminate -> intermediate_report_delivered, NOT audit_complete
+  {
+    const s = makeAuditSession("Audit auth and billing.", ["auth", "billing"]);
+    workSessions.updateAuditCoverage(s.id, [
+      { area: "auth", status: "inspected", evidenceReferences: ["auth.ts:1"] },
+    ]);
+    const run = agentRegistry.createRun({
+      agentName: "codex",
+      workspaceSessionId: ws.id,
+      workSessionId: s.id,
+      inputTask: "Audit auth and billing.",
+    });
+    agentRegistry.updateRun(run.runId, {
+      status: "completed",
+      outputPreview: "Intermediate report",
+      outputJson: JSON.stringify({ output: [{ role: "agent", parts: [{ content_type: "text/plain", content: "Intermediate report" }] }] }),
+      reportDeliveryState: "report_delivered",
+    });
+    const eval2 = evaluateWorkSessionAuditCompletion({
+      session: workSessions.get(s.id)!,
+      run: agentRegistry.getRun(run.runId),
+    });
+    assert.equal(eval2.auditLifecycleState, "intermediate_report_delivered");
+    assert.equal(eval2.completionEligible, false);
+  }
+
+  // 3 & 6. Polished final answer / claimed tool use without source evidence -> rejected
+  {
+    const s = makeAuditSession("Audit src/server/.", ["src/server/"]);
+    workSessions.updateAuditCoverage(s.id, [
+      { area: "src/server/", status: "inspected", evidenceReferences: [] },
+    ]);
+    const eval3 = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s.id)! });
+    assert.equal(eval3.inspectionComplete, false);
+    assert.equal(eval3.completionEligible, false);
+    assert.ok(eval3.blockingReasons.some((r) => r.includes("missing_components") || r.includes("empty_audit_coverage")));
+  }
+
+  // 4 & 5. Context compaction + restart during incomplete audit -> preserves completed/remaining areas without repeating completed
+  {
+    const s = makeAuditSession("Conduct a full audit of src/auth/ and src/db/.", ["src/auth/", "src/db/"]);
+    workSessions.updateAuditCoverage(s.id, [
+      { area: "src/auth/", status: "inspected", evidenceReferences: ["src/auth/verify.ts:42"] },
+    ]);
+    const restarted = createWorkSessionManager(db);
+    const reloaded = restarted.get(s.id)!;
+    assert.equal(reloaded.taskKind, "audit");
+    assert.deepEqual(reloaded.taskContract?.requiredComponents, ["src/auth/", "src/db/"]);
+    const nextPrompt = workSessionInstructions(
+      reloaded.id,
+      { capabilities: ["native-acp"] },
+      {
+        task: "Continue fixing remaining issues.",
+        taskKind: reloaded.taskKind,
+        taskContract: reloaded.taskContract,
+        auditCoverage: reloaded.auditCoverage,
+        isContinuation: true,
+      },
+    );
+    assert.match(nextPrompt, /Already inspected areas \(do not repeat\): src\/auth\//);
+    assert.match(nextPrompt, /Remaining required audit areas: src\/db\//);
+  }
+
+  // 7. Reviewer attempts to approve an incomplete audit -> WorkflowError 409; persisted status stays awaiting_review
+  {
+    const s = makeAuditSession("Audit src/policy.ts and src/server.ts.", ["src/policy.ts", "src/server.ts"]);
+    workSessions.updateAuditCoverage(s.id, [
+      { area: "src/policy.ts", status: "inspected", evidenceReferences: ["src/policy.ts:12"] },
+    ]);
+    const subRes = await reviewWorkflow.submitForReview({ workSessionId: s.id, snapshotKind: snap.kind, snapshotRef: snap.ref });
+    const sub = workSessions.get(s.id)!.latestSubmission!;
+    await assert.rejects(
+      () => reviewWorkflow.provideFeedback({
+        sessionId: s.id,
+        submissionId: sub.id,
+        diffSha256: sub.diffSha256,
+        reviewEpoch: sub.reviewEpoch,
+        verdict: "approve",
+        invocationOrigin: "authenticated_reviewer",
+        reviewerId: "reviewer-1",
+      }),
+      (err: unknown) => err instanceof WorkflowError && err.httpStatus === 409 && /Audit completion requirements not met/.test(err.message),
+    );
+    assert.equal(workSessions.get(s.id)!.status, "awaiting_review", "session must remain non-terminal after blocked approval");
+  }
+
+  // 8. Audit without mission packet -> still gets durable taskKind/requiredComponents & enforced completion
+  {
+    const s = makeAuditSession("Audit DevSpace and provide detailed source-backed remediation.");
+    assert.equal(s.taskKind, "audit");
+    assert.ok((s.taskContract?.requiredComponents?.length ?? 0) >= 4);
+    const proj = projectWorkResult({
+      workSessions,
+      agentRegistry,
+      eventStore,
+      workspaces,
+    } as any, s.id)!;
+    assert.equal(proj.auditCompleteness.completionEligible, false);
+  }
+
+  // 9. Partially retrieved report (execution_completed / report_partial) -> approval blocked until report_delivered
+  {
+    const s = makeAuditSession("Audit src/a.ts.", ["src/a.ts"]);
+    await reviewWorkflow.submitForReview({ workSessionId: s.id, snapshotKind: snap.kind, snapshotRef: snap.ref });
+    const sub = workSessions.get(s.id)!.latestSubmission!;
+    workSessions.updateAuditCoverage(s.id, [
+      { area: "src/a.ts", status: "inspected", evidenceReferences: ["src/a.ts:5"], sourceRevision: sub.snapshotRef },
+    ]);
+    const longReport = "FINDING: ".padEnd(5000, "x");
+    const run = agentRegistry.createRun({
+      agentName: "codex",
+      workspaceSessionId: ws.id,
+      workSessionId: s.id,
+      inputTask: "Audit src/a.ts.",
+    });
+    agentRegistry.updateRun(run.runId, {
+      status: "completed",
+      outputPreview: longReport.slice(0, 2000),
+      outputJson: JSON.stringify({ output: [{ role: "agent", parts: [{ content_type: "text/plain", content: longReport }] }] }),
+      reportDeliveryState: "execution_completed",
+      reportDeliveredBytes: 0,
+    });
+    await assert.rejects(
+      () => reviewWorkflow.provideFeedback({
+        sessionId: s.id,
+        submissionId: sub.id,
+        diffSha256: sub.diffSha256,
+        reviewEpoch: sub.reviewEpoch,
+        verdict: "approve",
+        invocationOrigin: "authenticated_reviewer",
+        reviewerId: "reviewer-1",
+      }),
+      /report_not_delivered|report_truncated/,
+    );
+    // Once full report is delivered, approval succeeds and session reaches approved
+    agentRegistry.updateRun(run.runId, {
+      reportDeliveryState: "report_delivered",
+      reportDeliveredBytes: Buffer.byteLength(longReport, "utf8"),
+    });
+    await reviewWorkflow.provideFeedback({
+      sessionId: s.id,
+      submissionId: sub.id,
+      diffSha256: sub.diffSha256,
+      reviewEpoch: sub.reviewEpoch,
+      verdict: "approve",
+      invocationOrigin: "authenticated_reviewer",
+      reviewerId: "reviewer-1",
+    });
+    assert.equal(workSessions.get(s.id)!.status, "approved");
+    const finalEval = evaluateWorkSessionAuditCompletion({
+      session: workSessions.get(s.id)!,
+      run: agentRegistry.getRun(run.runId),
+      latestSubmission: sub,
+    });
+    assert.equal(finalEval.auditLifecycleState, "audit_complete");
+  }
+
+  // 10. Legitimately blocked area -> inspection_blocked, verificationComplete: false, never silently marked inspected
+  {
+    const s = makeAuditSession("Audit src/a.ts and src/b.ts.", ["src/a.ts", "src/b.ts"]);
+    workSessions.updateAuditCoverage(s.id, [
+      { area: "src/a.ts", status: "inspected", evidenceReferences: ["src/a.ts:1"] },
+      { area: "src/b.ts", status: "blocked", blockerReason: "upstream sandbox unavailable", evidenceReferences: ["err-1"] },
+    ]);
+    workSessions.updateStatus(s.id, "awaiting_review");
+    const eval10 = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s.id)! });
+    assert.equal(eval10.inspectionComplete, true);
+    assert.equal(eval10.verificationComplete, false);
+    assert.equal(eval10.completionEligible, false);
+    assert.equal(eval10.auditLifecycleState, "inspection_blocked");
+  }
+
+  // 11. Concurrent independent audits -> isolated per workSessionId
+  {
+    const s1 = makeAuditSession("Audit module-1.", ["module-1"]);
+    const s2 = makeAuditSession("Audit module-2.", ["module-2"]);
+    workSessions.updateAuditCoverage(s1.id, [
+      { area: "module-1", status: "inspected", evidenceReferences: ["m1.ts:1"] },
+    ]);
+    workSessions.updateStatus(s1.id, "awaiting_review");
+    workSessions.updateStatus(s2.id, "awaiting_review");
+    const e1 = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s1.id)! });
+    const e2 = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s2.id)! });
+    assert.equal(e1.inspectionComplete, true);
+    assert.equal(e2.inspectionComplete, false);
+    assert.deepEqual(e2.missingComponents, ["module-2"]);
+  }
+
+  // 12. User explicitly cancels an incomplete audit -> terminal cancelled cleanly
+  {
+    const s = makeAuditSession("Audit module-x.", ["module-x"]);
+    workSessions.updateStatus(s.id, "cancelled");
+    assert.equal(workSessions.get(s.id)!.status, "cancelled");
+  }
+
+  // 13. Normal non-audit task -> implementation, no audit block
+  {
+    const task = "Fix typo in README.md";
+    const taskKind = classifyWorkSessionTaskKind(task);
+    assert.equal(taskKind, "implementation");
+    const s = workSessions.create({
+      workspaceSessionId: ws.id,
+      submittedBy: "reviewer-1",
+      title: task,
+      completionPolicy: "webui_approval_required",
+      ownerContextId: "v2:context:impl-test",
+      taskKind,
+      taskContract: buildWorkSessionTaskContract(task, { taskKind }),
+    });
+    await reviewWorkflow.submitForReview({ workSessionId: s.id, snapshotKind: snap.kind, snapshotRef: snap.ref });
+    const sub = workSessions.get(s.id)!.latestSubmission!;
+    await reviewWorkflow.provideFeedback({
+      sessionId: s.id,
+      submissionId: sub.id,
+      diffSha256: sub.diffSha256,
+      reviewEpoch: sub.reviewEpoch,
+      verdict: "approve",
+      invocationOrigin: "authenticated_reviewer",
+      reviewerId: "reviewer-1",
+    });
+    assert.equal(workSessions.get(s.id)!.status, "approved");
+  }
+
+  db.close();
+
+  // 14. Real HTTP ACP event route: worker reports completed while audit coverage is incomplete
+  {
+    const stateDir14 = join(tmpDir, "state14");
+    mkdirSync(stateDir14, { recursive: true });
+    const cfg = loadConfig({
+      KONTROL_CONFIG_DIR: configDir,
+      KONTROL_ALLOWED_ROOTS: repoDir,
+      KONTROL_STATE_DIR: stateDir14,
+      KONTROL_WORKTREE_ROOT: worktreeDir,
+      KONTROL_AUTH_MODE: "tunnel",
+      KONTROL_POLICY_MODE: "allow",
+      KONTROL_ACP_ENABLED: "true",
+      KONTROL_ACP_AGENT_SECRET: "audit-test-agent-secret-long-enough",
+      KONTROL_ACP_REVIEWER_SECRET: "audit-test-reviewer-secret-long-enough",
+      KONTROL_LOG_LEVEL: "error",
+    });
+    const srv = createServer(cfg);
+    const http = srv.app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => http.once("listening", resolve));
+    const port = (http.address() as { port: number }).port;
+    const db14 = openDatabase(stateDir14);
+    const ws14 = createWorkSessionManager(db14);
+    const reg14 = createAgentRegistryManager(db14);
+    const ev14 = createEventStore(db14);
+    try {
+      const ws2Id = "ws-http-acp-14";
+      db14.sqlite
+        .prepare("insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values (?, ?, 'active', 'checkout', 'false', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')")
+        .run(ws2Id, repoDir);
+      const auditSession = ws14.create({
+        workspaceSessionId: ws2Id,
+        submittedBy: "reviewer-1",
+        title: "Audit HTTP ACP",
+        completionPolicy: "webui_approval_required",
+        taskKind: "audit",
+        taskContract: buildWorkSessionTaskContract("Audit src/auth/ and src/db/.", {
+          taskKind: "audit",
+          requiredComponents: ["src/auth/", "src/db/"],
+        }),
+      });
+      const agent = reg14.register({
+        name: "codex",
+        url: "http://127.0.0.1:9999",
+        role: "agent",
+        capabilities: ["native-acp"],
+      });
+      const run = reg14.createRun({
+        agentName: "codex",
+        agentId: agent.id,
+        workspaceSessionId: ws2Id,
+        workSessionId: auditSession.id,
+        inputTask: "Audit src/auth/ and src/db/.",
+      });
+      const res = await fetch(`http://127.0.0.1:${port}/acp/runs/${run.runId}/events`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer audit-test-agent-secret-long-enough",
+          "x-kontrol-agent-id": agent.id,
+          "x-kontrol-agent-credential": agent.agentCredential!,
+        },
+        body: JSON.stringify({
+          type: "completed",
+          agent_id: agent.id,
+          work_session_id: auditSession.id,
+          payload: { final_output: "Short summary without inspecting src/auth/ or src/db/." },
+        }),
+      });
+      assert.ok(res.status === 200 || res.status === 202, `unexpected status ${res.status}`);
+      const events = ev14.getEventsForSession(auditSession.id);
+      const evaluated = events.find((e) => e.type === "audit.completeness.evaluated");
+      assert.ok(evaluated, "ACP completed event must emit audit.completeness.evaluated");
+      assert.equal(evaluated.payload?.completionEligible, false);
+      assert.equal(evaluated.payload?.inspectionComplete, false);
+      assert.notEqual(ws14.get(auditSession.id)!.status, "approved");
+    } finally {
+      db14.close();
+      await srv.drain?.();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+    }
+  }
+
+  console.log("audit-execution-enforcement.test.ts: all 14 negative-control assertions passed");
+} finally {
+  rmSync(tmpDir, { recursive: true, force: true });
+}

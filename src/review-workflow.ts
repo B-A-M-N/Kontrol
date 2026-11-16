@@ -18,6 +18,7 @@ import type { MissionLedger } from "./mission-ledger.js";
 import type { DispatchOutbox } from "./dispatch-outbox.js";
 import { reviewThreads, reviewThreadMessages } from "./db/schema.js";
 import { createReviewPacket } from "./review-thread/review-packet.js";
+import { evaluateWorkSessionAuditCompletion } from "./mission/audit-completeness.js";
 
 export type WorkflowVerdict = "approve" | "changes_requested" | "reject";
 
@@ -710,6 +711,27 @@ export function createReviewWorkflowService(
     // identical checks (the ACP reviewer endpoint previously skipped it).
     // Scoped to approval only: a reviewer must still be able to reject or
     // request changes on a stale/changed workspace.
+    if (input.verdict === "approve" && (session.taskKind === "audit" || session.taskContract?.requireCompleteReport)) {
+      const missionPacket = missionLedger?.getPacket(input.sessionId);
+      const missionReceipt = missionLedger?.getResultReceipt(input.sessionId);
+      const auditCompletion = evaluateWorkSessionAuditCompletion({
+        session,
+        run: agentRegistry.getRunByWorkSessionId(input.sessionId),
+        latestSubmission: currentPending,
+        criterionStates: missionPacket?.criterionStates,
+        evidenceIds: missionReceipt?.verificationEvidenceIds,
+        completionReportId: missionReceipt?.completionReport?.id,
+        allowPendingSessionApproval: true,
+      });
+      if (!auditCompletion.completionEligible) {
+        throw new WorkflowError(
+          `Audit completion requirements not met: ${auditCompletion.blockingReasons.join("; ")}`,
+          "conflict",
+          409,
+        );
+      }
+    }
+
     if (session.completionPolicy === "webui_approval_required" && input.verdict === "approve") {
       const pendingSnapshot: WorkspaceSnapshot | undefined = currentPending.snapshotKind && currentPending.snapshotRef
         ? { kind: currentPending.snapshotKind, ref: currentPending.snapshotRef, createdAt: currentPending.createdAt }

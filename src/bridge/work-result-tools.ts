@@ -14,8 +14,8 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { extractFinalAcpOutputInfo, sliceUtf8Page } from "../acp-registry.js";
-import { evaluateAuditCompleteness } from "../mission/audit-completeness.js";
-import { requireWorkSessionRead, reviewerAuthorityDenial } from "./shared.js";
+import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
+import { assertWorkerSessionBinding, requireWorkSessionMutation, requireWorkSessionRead, reviewerAuthorityDenial } from "./shared.js";
 import { workSessionTerminalOutcome } from "../work-session-lifecycle.js";
 import { z } from "zod/v4";
 
@@ -91,48 +91,16 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
   const mission = config.missionLedger?.getMissionByWorkSession(sessionId);
   const missionPacket = mission ? config.missionLedger?.getPacket(sessionId) : undefined;
   const missionReceipt = config.missionLedger?.getResultReceipt(sessionId);
-  const inspectedPaths = [
-    ...(latestSubmission?.files ?? []).map((f) => f.path),
-    ...toolActivity.map((t) => t.path).filter((p): p is string => Boolean(p)),
-  ];
-  const uninspectedCriteria = (missionPacket?.criterionStates ?? [])
-    .filter((c) => c.status !== "verified")
-    .map((c) => `criterion:${c.criterionId}:${c.status}`);
-  const requiredComponents = [
-    ...(session.taskContract?.requiredComponents ?? []),
-    ...(missionPacket?.criterionStates ?? []).map((c) => c.criterionId),
-  ];
-  const verifiedCriteria = (missionPacket?.criterionStates ?? [])
-    .filter((c) => c.status === "verified")
-    .map((c) => c.criterionId);
-  const allCriteriaVerified = (missionPacket?.criterionStates?.length ?? 0) > 0
-    && uninspectedCriteria.length === 0;
-  const reportDeliveryState = run && runOutputInfo
-    ? (runOutputInfo.storageTruncated
-        ? "storage_truncated"
-        : run.reportDeliveryState ?? (outputPreviewTruncated ? "execution_completed" : "report_delivered"))
-    : undefined;
-  const auditCompleteness = evaluateAuditCompleteness({
-    source: run ? `acp:${run.agentName}:${run.runId}` : `work_session:${session.id}`,
-    revision: latestSubmission?.snapshotRef
-      ?? (run ? `run:${run.runId}:attempt:${run.attemptNumber}` : `epoch:${session.reviewEpoch}`),
-    truncated: Boolean(runOutputInfo?.storageTruncated || (reportDeliveryState !== undefined && reportDeliveryState !== "report_delivered")),
-    continuationPending: session.status === "in_progress"
-      || session.status === "resuming"
-      || session.status === "cancelling"
-      || Boolean(supervisor && !["completed", "failed", "cancelled", "stopped", "paused"].includes(supervisor.status)),
-    requiredComponents,
-    inspectedComponents: [...inspectedPaths, ...verifiedCriteria],
-    uninspectedComponents: uninspectedCriteria,
-    evidenceReferences: [
-      run?.runId,
-      latestSubmission?.id,
-      missionReceipt?.completionReport?.id,
-      ...(missionReceipt?.verificationEvidenceIds ?? []),
-    ].filter((v): v is string => Boolean(v)),
-    verificationComplete: allCriteriaVerified,
-    releaseQualified: false,
+  const auditCompleteness = evaluateWorkSessionAuditCompletion({
+    session,
+    run,
+    latestSubmission,
+    criterionStates: missionPacket?.criterionStates,
+    evidenceIds: missionReceipt?.verificationEvidenceIds,
+    completionReportId: missionReceipt?.completionReport?.id,
+    supervisorStatus: supervisor?.status,
   });
+  const reportDeliveryState = auditCompleteness.reportDeliveryState;
 
   const submissionSummary = latestSubmission ? parseJsonSafe(latestSubmission.summaryJson) : {};
   const failures: Array<{ source: string; message: string }> = [];
@@ -432,12 +400,17 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           inspectionComplete: z.boolean(),
           verificationComplete: z.boolean(),
           releaseQualified: z.boolean(),
+          completionEligible: z.boolean(),
+          auditLifecycleState: z.string(),
+          reportDeliveryState: z.string().optional(),
+          reportDelivered: z.boolean(),
           truncated: z.boolean(),
           continuationPending: z.boolean(),
           evidenceRevisionMismatch: z.boolean(),
           coverage: z.object({
             requiredComponents: z.array(z.string()),
             inspectedComponents: z.array(z.string()),
+            inProgressComponents: z.array(z.string()).optional(),
             blockedComponents: z.array(z.object({
               component: z.string(),
               reason: z.string(),
@@ -448,6 +421,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           inspectedComponents: z.array(z.string()),
           uninspectedComponents: z.array(z.string()),
           evidenceReferences: z.array(z.string()),
+          blockingReasons: z.array(z.string()),
         }),
         failures: z.array(z.object({ source: z.string(), message: z.string() })),
       },
@@ -543,6 +517,82 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
             originalBytes: info.originalBytes,
             originalSha256: info.originalSha256,
           } : {}),
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "update_audit_coverage",
+    {
+      title: "Update audit coverage",
+      description: "Record durable per-area audit inspection progress, source-backed evidence references, or explicit blockers on a work session.",
+      inputSchema: {
+        sessionId: z.string().min(1),
+        updates: z.array(z.object({
+          area: z.string().min(1),
+          status: z.enum(["uninspected", "in_progress", "inspected", "blocked"]),
+          evidenceReferences: z.array(z.string()).optional(),
+          sourceRevision: z.string().optional(),
+          blockerReason: z.string().optional(),
+        })).min(1),
+      },
+      outputSchema: {
+        sessionId: z.string(),
+        coverage: z.array(z.object({
+          area: z.string(),
+          status: z.string(),
+          evidenceReferences: z.array(z.string()),
+          sourceRevision: z.string().optional(),
+          blockerReason: z.string().optional(),
+          updatedAt: z.string(),
+        })),
+        auditCompleteness: z.object({
+          auditLifecycleState: z.string(),
+          inspectionComplete: z.boolean(),
+          completionEligible: z.boolean(),
+          missingComponents: z.array(z.string()),
+          blockingReasons: z.array(z.string()),
+        }),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({ sessionId, updates }) => {
+      if (config.principalRole === "worker") {
+        const denied = assertWorkerSessionBinding(config, sessionId);
+        if (denied) return denied;
+      } else {
+        const denied = requireWorkSessionMutation(config, sessionId);
+        if (denied) return denied;
+      }
+      const session = config.workSessions.get(sessionId);
+      if (!session) {
+        return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
+      }
+      const coverage = config.workSessions.updateAuditCoverage(sessionId, updates);
+      config.eventStore.appendEvent({
+        type: "audit.coverage.updated",
+        sessionId,
+        payload: { areas: updates.map((u) => ({ area: u.area, status: u.status })) },
+      });
+      const projection = projectWorkResult(config, sessionId)!;
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Updated audit coverage for ${sessionId}: state=${projection.auditCompleteness.auditLifecycleState} eligible=${projection.auditCompleteness.completionEligible}.`,
+        }],
+        structuredContent: {
+          sessionId,
+          coverage,
+          auditCompleteness: {
+            auditLifecycleState: projection.auditCompleteness.auditLifecycleState,
+            inspectionComplete: projection.auditCompleteness.inspectionComplete,
+            completionEligible: projection.auditCompleteness.completionEligible,
+            missingComponents: projection.auditCompleteness.missingComponents,
+            blockingReasons: projection.auditCompleteness.blockingReasons,
+          },
         },
       };
     },

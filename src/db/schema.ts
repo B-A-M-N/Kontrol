@@ -333,6 +333,7 @@ export const workSessions = sqliteTable("work_sessions", {
   title: text("title"),
   taskKind: text("task_kind"),
   taskContractJson: text("task_contract_json"),
+  auditCoverageJson: text("audit_coverage_json"),
   lastConsumedFeedbackId: text("last_consumed_feedback_id"),
   lastConsumedReviewEpoch: integer("last_consumed_review_epoch").notNull().default(0),
   createdAt: text("created_at").notNull(),

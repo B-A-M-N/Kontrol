@@ -5,6 +5,25 @@
  * components never masquerade as a complete audit.
  */
 
+import { extractFinalAcpOutputInfo, type ReportDeliveryState } from "../acp-registry.js";
+import type { AuditAreaRecord, WorkSessionTaskContract, WorkSessionTaskKind } from "../work-sessions.js";
+
+export const DEFAULT_AUDIT_COVERAGE_AREAS = Object.freeze([
+  "scope_analysis",
+  "implementation_inspection",
+  "test_and_verification_review",
+  "findings_and_report",
+]);
+
+export type AuditLifecycleState =
+  | "investigation_in_progress"
+  | "intermediate_report_delivered"
+  | "inspection_complete"
+  | "inspection_blocked"
+  | "implementation_verified"
+  | "reviewer_approved"
+  | "audit_complete";
+
 export interface BlockedAuditComponent {
   component: string;
   reason: string;
@@ -14,6 +33,7 @@ export interface BlockedAuditComponent {
 export interface AuditCoverage {
   requiredComponents: string[];
   inspectedComponents: string[];
+  inProgressComponents?: string[];
   blockedComponents: BlockedAuditComponent[];
 }
 
@@ -23,6 +43,10 @@ export interface AuditCompletenessContract {
   inspectionComplete: boolean;
   verificationComplete: boolean;
   releaseQualified: boolean;
+  completionEligible: boolean;
+  auditLifecycleState: AuditLifecycleState;
+  reportDeliveryState?: ReportDeliveryState;
+  reportDelivered: boolean;
   truncated: boolean;
   continuationPending: boolean;
   evidenceRevisionMismatch: boolean;
@@ -31,6 +55,7 @@ export interface AuditCompletenessContract {
   inspectedComponents: string[];
   uninspectedComponents: string[];
   evidenceReferences: string[];
+  blockingReasons: string[];
 }
 
 export interface EvaluateAuditCompletenessInput {
@@ -40,12 +65,16 @@ export interface EvaluateAuditCompletenessInput {
   continuationPending: boolean;
   requiredComponents?: string[];
   inspectedComponents?: string[];
+  inProgressComponents?: string[];
   uninspectedComponents?: string[];
   blockedComponents?: BlockedAuditComponent[];
   evidenceReferences?: string[];
   evidenceRevision?: string;
   verificationComplete?: boolean;
   releaseQualified?: boolean;
+  reportDeliveryState?: ReportDeliveryState;
+  requireCompleteReport?: boolean;
+  reviewerApproved?: boolean;
 }
 
 function uniqueNonEmpty(items: Array<string | undefined>): string[] {
@@ -84,6 +113,7 @@ export function evaluateAuditCompleteness(
 ): AuditCompletenessContract {
   const requiredComponents = uniqueNonEmpty(input.requiredComponents ?? []);
   const inspectedComponents = uniqueNonEmpty(input.inspectedComponents ?? []);
+  const inProgressComponents = uniqueNonEmpty(input.inProgressComponents ?? []);
   const uninspectedComponents = uniqueNonEmpty(input.uninspectedComponents ?? []);
   const blockedComponents = normalizeBlocked(input.blockedComponents ?? []);
   const evidenceReferences = uniqueNonEmpty(input.evidenceReferences ?? []);
@@ -92,11 +122,12 @@ export function evaluateAuditCompleteness(
   );
 
   const inspectedSet = new Set(inspectedComponents);
+  const inProgressSet = new Set(inProgressComponents);
   const uninspectedSet = new Set(uninspectedComponents);
   const blockedSet = new Set(blockedComponents.map((b) => b.component));
 
   const missingComponents = requiredComponents.filter((component) => {
-    if (uninspectedSet.has(component)) return true;
+    if (uninspectedSet.has(component) || inProgressSet.has(component)) return true;
     if (inspectedSet.has(component)) return false;
     if (blockedSet.has(component)) return false;
     return true;
@@ -113,6 +144,7 @@ export function evaluateAuditCompleteness(
     && hasAnyCoverage
     && hasRequiredEvidence
     && missingComponents.length === 0
+    && inProgressComponents.length === 0
     && uninspectedComponents.length === 0;
 
   const verificationComplete = Boolean(input.verificationComplete)
@@ -122,23 +154,203 @@ export function evaluateAuditCompleteness(
   const releaseQualified = Boolean(input.releaseQualified)
     && verificationComplete;
 
+  const reportDelivered = input.reportDeliveryState === "report_delivered";
+
+  const blockingReasons: string[] = [];
+  if (input.truncated) blockingReasons.push("report_truncated");
+  if (input.continuationPending) blockingReasons.push("continuation_pending");
+  if (evidenceRevisionMismatch) blockingReasons.push("evidence_revision_mismatch");
+  if (!hasAnyCoverage) blockingReasons.push("empty_audit_coverage");
+  if (!hasRequiredEvidence) blockingReasons.push("missing_evidence_references");
+  if (missingComponents.length > 0) blockingReasons.push(`missing_components:${missingComponents.join(",")}`);
+  if (inProgressComponents.length > 0) blockingReasons.push(`in_progress_components:${inProgressComponents.join(",")}`);
+  if (uninspectedComponents.length > 0) blockingReasons.push(`uninspected_components:${uninspectedComponents.join(",")}`);
+  if (blockedComponents.length > 0) blockingReasons.push(`blocked_components:${blockedComponents.map((b) => b.component).join(",")}`);
+  if (input.requireCompleteReport && input.reportDeliveryState !== undefined && !reportDelivered) {
+    blockingReasons.push(`report_not_delivered:${input.reportDeliveryState}`);
+  }
+
+  const reportSatisfied = !input.requireCompleteReport || input.reportDeliveryState === undefined || reportDelivered;
+  const completionEligible = inspectionComplete
+    && blockedComponents.length === 0
+    && reportSatisfied;
+
+  let auditLifecycleState: AuditLifecycleState;
+  if (input.reviewerApproved && completionEligible) {
+    auditLifecycleState = "audit_complete";
+  } else if (input.reviewerApproved) {
+    auditLifecycleState = "reviewer_approved";
+  } else if (verificationComplete) {
+    auditLifecycleState = "implementation_verified";
+  } else if (blockedComponents.length > 0 && missingComponents.length === 0 && inProgressComponents.length === 0) {
+    auditLifecycleState = "inspection_blocked";
+  } else if (inspectionComplete && reportSatisfied) {
+    auditLifecycleState = "inspection_complete";
+  } else if (reportDelivered && (missingComponents.length > 0 || uninspectedComponents.length > 0 || inProgressComponents.length > 0)) {
+    auditLifecycleState = "intermediate_report_delivered";
+  } else {
+    auditLifecycleState = "investigation_in_progress";
+  }
+
   return {
     source: input.source,
     revision: input.revision,
     inspectionComplete,
     verificationComplete,
     releaseQualified,
+    completionEligible,
+    auditLifecycleState,
+    ...(input.reportDeliveryState !== undefined ? { reportDeliveryState: input.reportDeliveryState } : {}),
+    reportDelivered,
     truncated: input.truncated,
     continuationPending: input.continuationPending,
     evidenceRevisionMismatch,
     coverage: {
       requiredComponents,
       inspectedComponents,
+      inProgressComponents,
       blockedComponents,
     },
     missingComponents,
     inspectedComponents,
     uninspectedComponents,
     evidenceReferences,
+    blockingReasons,
   };
+}
+
+export function evaluateWorkSessionAuditCompletion(params: {
+  session: {
+    id: string;
+    status: string;
+    reviewEpoch: number;
+    taskKind?: WorkSessionTaskKind;
+    taskContract?: WorkSessionTaskContract;
+    auditCoverage?: AuditAreaRecord[];
+  };
+  run?: {
+    runId: string;
+    agentName: string;
+    attemptNumber: number;
+    outputJson?: string;
+    outputPreview?: string;
+    reportDeliveryState?: ReportDeliveryState;
+  };
+  latestSubmission?: {
+    id: string;
+    snapshotRef?: string;
+  };
+  criterionStates?: Array<{ criterionId: string; status: string }>;
+  evidenceIds?: string[];
+  completionReportId?: string;
+  supervisorStatus?: string;
+  allowPendingSessionApproval?: boolean;
+}): AuditCompletenessContract {
+  const { session, run, latestSubmission } = params;
+  const runOutputInfo = run ? extractFinalAcpOutputInfo(run.outputJson, run.outputPreview) : undefined;
+  const previewBytes = Buffer.byteLength(run?.outputPreview ?? "", "utf8");
+  const outputPreviewTruncated = Boolean(
+    run && runOutputInfo && (previewBytes < runOutputInfo.totalBytes || runOutputInfo.storageTruncated),
+  );
+  const reportDeliveryState: ReportDeliveryState | undefined = run && runOutputInfo
+    ? (runOutputInfo.storageTruncated
+        ? "storage_truncated"
+        : run.reportDeliveryState ?? (outputPreviewTruncated ? "execution_completed" : "report_delivered"))
+    : undefined;
+
+  const revision = latestSubmission?.snapshotRef
+    ?? (run ? `run:${run.runId}:attempt:${run.attemptNumber}` : `epoch:${session.reviewEpoch}`);
+
+  const areaRecords = session.auditCoverage ?? [];
+  const criterionStates = params.criterionStates ?? [];
+  const isAuditSession = session.taskKind === "audit" || Boolean(session.taskContract?.requireCompleteReport);
+
+  const requiredComponents = uniqueNonEmpty([
+    ...(session.taskContract?.requiredComponents ?? []),
+    ...areaRecords.map((a) => a.area),
+    ...criterionStates.map((c) => c.criterionId),
+    ...(isAuditSession && !session.taskContract?.requiredComponents?.length && !areaRecords.length && !criterionStates.length
+      ? DEFAULT_AUDIT_COVERAGE_AREAS
+      : []),
+  ]);
+
+  const inspectedFromAreas: string[] = [];
+  const inProgressFromAreas: string[] = [];
+  const uninspectedFromAreas: string[] = [];
+  const blockedFromAreas: BlockedAuditComponent[] = [];
+  const areaEvidenceRefs: string[] = [];
+  let mismatchedRevision: string | undefined;
+
+  for (const record of areaRecords) {
+    if (record.sourceRevision && record.sourceRevision !== revision) {
+      mismatchedRevision = record.sourceRevision;
+    }
+    if (record.status === "inspected") {
+      if (record.evidenceReferences.length > 0) {
+        inspectedFromAreas.push(record.area);
+        areaEvidenceRefs.push(...record.evidenceReferences);
+      } else {
+        uninspectedFromAreas.push(record.area);
+      }
+    } else if (record.status === "in_progress") {
+      inProgressFromAreas.push(record.area);
+    } else if (record.status === "blocked") {
+      if (record.blockerReason?.trim()) {
+        blockedFromAreas.push({
+          component: record.area,
+          reason: record.blockerReason.trim(),
+          evidenceReference: record.evidenceReferences[0],
+        });
+      } else {
+        uninspectedFromAreas.push(record.area);
+      }
+    } else {
+      uninspectedFromAreas.push(record.area);
+    }
+  }
+
+  const verifiedCriteria = criterionStates
+    .filter((c) => c.status === "verified")
+    .map((c) => c.criterionId);
+  const uninspectedCriteria = criterionStates
+    .filter((c) => c.status !== "verified")
+    .map((c) => c.criterionId);
+
+  const allCriteriaVerified = criterionStates.length > 0
+    ? uninspectedCriteria.length === 0
+    : inspectedFromAreas.length > 0 && blockedFromAreas.length === 0;
+
+  const continuationPending = params.allowPendingSessionApproval
+    ? session.status === "cancelling"
+    : session.status === "in_progress"
+      || session.status === "resuming"
+      || session.status === "cancelling"
+      || Boolean(params.supervisorStatus && !["completed", "failed", "cancelled", "stopped", "paused"].includes(params.supervisorStatus));
+
+  return evaluateAuditCompleteness({
+    source: run ? `acp:${run.agentName}:${run.runId}` : `work_session:${session.id}`,
+    revision,
+    evidenceRevision: mismatchedRevision,
+    truncated: Boolean(
+      runOutputInfo?.storageTruncated
+      || (reportDeliveryState !== undefined && reportDeliveryState !== "report_delivered"),
+    ),
+    continuationPending,
+    requiredComponents,
+    inspectedComponents: [...inspectedFromAreas, ...verifiedCriteria],
+    inProgressComponents: inProgressFromAreas,
+    uninspectedComponents: [...uninspectedFromAreas, ...uninspectedCriteria],
+    blockedComponents: blockedFromAreas,
+    evidenceReferences: [
+      ...areaEvidenceRefs,
+      ...(params.evidenceIds ?? []),
+      ...(params.completionReportId ? [params.completionReportId] : []),
+      ...(latestSubmission?.id ? [latestSubmission.id] : []),
+    ],
+    verificationComplete: allCriteriaVerified,
+    releaseQualified: false,
+    reportDeliveryState,
+    requireCompleteReport: Boolean(session.taskContract?.requireCompleteReport || session.taskKind === "audit"),
+    reviewerApproved: session.status === "approved",
+  });
 }

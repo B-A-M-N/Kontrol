@@ -28,6 +28,17 @@ export type SubmissionVerdict = "approve" | "changes_requested" | "reject";
 export type CompletionPolicy = "agent_completion" | "webui_approval_required";
 export type WorkSessionTaskKind = "audit" | "implementation" | "general";
 
+export type AuditAreaStatus = "uninspected" | "in_progress" | "inspected" | "blocked";
+
+export interface AuditAreaRecord {
+  area: string;
+  status: AuditAreaStatus;
+  evidenceReferences: string[];
+  sourceRevision?: string;
+  blockerReason?: string;
+  updatedAt: string;
+}
+
 export interface WorkSessionTaskContract {
   taskKind: WorkSessionTaskKind;
   originalTask?: string;
@@ -49,6 +60,7 @@ export interface WorkSession {
   title?: string;
   taskKind?: WorkSessionTaskKind;
   taskContract?: WorkSessionTaskContract;
+  auditCoverage?: AuditAreaRecord[];
   lastConsumedFeedbackId?: string;
   lastConsumedReviewEpoch: number;
   createdAt: string;

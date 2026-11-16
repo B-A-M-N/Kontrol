@@ -168,6 +168,24 @@ export interface MissionPacketView {
 
 export type FeedbackState = "idle" | "submitting" | "submitted" | "error" | "outcome_unknown";
 
+export interface AuditCompletenessView {
+  auditLifecycleState: string;
+  inspectionComplete: boolean;
+  verificationComplete: boolean;
+  completionEligible: boolean;
+  reportDeliveryState?: string;
+  reportDelivered: boolean;
+  coverage: {
+    requiredComponents: string[];
+    inspectedComponents: string[];
+    inProgressComponents?: string[];
+    blockedComponents: Array<{ component: string; reason: string; evidenceReference?: string }>;
+  };
+  missingComponents: string[];
+  evidenceReferences: string[];
+  blockingReasons: string[];
+}
+
 export interface WorkSessionViewState {
   workspaceSessionId: string;
   workSessionId: string;
@@ -177,6 +195,7 @@ export interface WorkSessionViewState {
   status: string;
   updatedAt?: string;
   lastHeartbeatAt?: string;
+  auditCompleteness?: AuditCompletenessView;
   agentPtys?: Array<{
     processSessionId: string;
     agentName: string;
