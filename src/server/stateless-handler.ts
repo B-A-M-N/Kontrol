@@ -75,9 +75,10 @@ export async function handleModernMcpHttpRequest(
   // - Principal-wide acknowledgement when no per-client context is bound (do not
   //   claim per-client catalog parity across distinct instances in that mode, and
   //   never partition by untrusted conversation headers).
+  const clientInstance = req.header("x-kontrol-client-instance")?.trim();
   const clientContextKey = connectionContext.trustedOwnerContextId
     ?? connectionContext.reviewerContextId
-    ?? req.header("x-kontrol-client-instance")?.trim();
+    ?? clientInstance;
   const catalogIdentity = principalId
     ? JSON.stringify([
         connectionContext.listenerKind,
@@ -93,6 +94,9 @@ export async function handleModernMcpHttpRequest(
   const acknowledgementMap = modernCatalogAcknowledgementMap(deps);
   const contextForModernRequest: ConnectionContext = {
     ...connectionContext,
+    ...(clientInstance && principalId && !connectionContext.approvalCorrelationId
+      ? { approvalCorrelationId: `client-instance:${principalId}:${clientInstance}` }
+      : {}),
     toolCatalogFingerprint: catalogIdentity ? catalogMap.get(catalogIdentity) : undefined,
   };
 

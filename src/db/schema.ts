@@ -489,6 +489,8 @@ export const acpRuns = sqliteTable("acp_runs", {
   outputJson: text("output_json"),
   reportDeliveryState: text("report_delivery_state"),
   reportDeliveredBytes: integer("report_delivered_bytes"),
+  reportDeliveredRangesJson: text("report_delivered_ranges_json"),
+  reportAcknowledgedSha256: text("report_acknowledged_sha256"),
   errorMessage: text("error_message"),
   webhookUrl: text("webhook_url"),
   webhookDelivered: integer("webhook_delivered").notNull().default(0),

@@ -54,7 +54,9 @@ export interface AuditCompletenessContract {
   missingComponents: string[];
   inspectedComponents: string[];
   uninspectedComponents: string[];
+  unverifiedEvidenceComponents?: string[];
   evidenceReferences: string[];
+  reportAcknowledged?: boolean;
   blockingReasons: string[];
 }
 
@@ -67,12 +69,14 @@ export interface EvaluateAuditCompletenessInput {
   inspectedComponents?: string[];
   inProgressComponents?: string[];
   uninspectedComponents?: string[];
+  unverifiedEvidenceComponents?: string[];
   blockedComponents?: BlockedAuditComponent[];
   evidenceReferences?: string[];
   evidenceRevision?: string;
   verificationComplete?: boolean;
   releaseQualified?: boolean;
   reportDeliveryState?: ReportDeliveryState;
+  reportAcknowledged?: boolean;
   requireCompleteReport?: boolean;
   reviewerApproved?: boolean;
 }
@@ -115,6 +119,7 @@ export function evaluateAuditCompleteness(
   const inspectedComponents = uniqueNonEmpty(input.inspectedComponents ?? []);
   const inProgressComponents = uniqueNonEmpty(input.inProgressComponents ?? []);
   const uninspectedComponents = uniqueNonEmpty(input.uninspectedComponents ?? []);
+  const unverifiedEvidenceComponents = uniqueNonEmpty(input.unverifiedEvidenceComponents ?? []);
   const blockedComponents = normalizeBlocked(input.blockedComponents ?? []);
   const evidenceReferences = uniqueNonEmpty(input.evidenceReferences ?? []);
   const evidenceRevisionMismatch = Boolean(
@@ -124,10 +129,11 @@ export function evaluateAuditCompleteness(
   const inspectedSet = new Set(inspectedComponents);
   const inProgressSet = new Set(inProgressComponents);
   const uninspectedSet = new Set(uninspectedComponents);
+  const unverifiedSet = new Set(unverifiedEvidenceComponents);
   const blockedSet = new Set(blockedComponents.map((b) => b.component));
 
   const missingComponents = requiredComponents.filter((component) => {
-    if (uninspectedSet.has(component) || inProgressSet.has(component)) return true;
+    if (uninspectedSet.has(component) || inProgressSet.has(component) || unverifiedSet.has(component)) return true;
     if (inspectedSet.has(component)) return false;
     if (blockedSet.has(component)) return false;
     return true;
@@ -145,7 +151,8 @@ export function evaluateAuditCompleteness(
     && hasRequiredEvidence
     && missingComponents.length === 0
     && inProgressComponents.length === 0
-    && uninspectedComponents.length === 0;
+    && uninspectedComponents.length === 0
+    && unverifiedEvidenceComponents.length === 0;
 
   const verificationComplete = Boolean(input.verificationComplete)
     && inspectionComplete
@@ -155,6 +162,9 @@ export function evaluateAuditCompleteness(
     && verificationComplete;
 
   const reportDelivered = input.reportDeliveryState === "report_delivered";
+  const reportRequired = Boolean(input.requireCompleteReport);
+  const reportSatisfied = !reportRequired
+    || (reportDelivered && input.reportAcknowledged !== false);
 
   const blockingReasons: string[] = [];
   if (input.truncated) blockingReasons.push("report_truncated");
@@ -165,12 +175,18 @@ export function evaluateAuditCompleteness(
   if (missingComponents.length > 0) blockingReasons.push(`missing_components:${missingComponents.join(",")}`);
   if (inProgressComponents.length > 0) blockingReasons.push(`in_progress_components:${inProgressComponents.join(",")}`);
   if (uninspectedComponents.length > 0) blockingReasons.push(`uninspected_components:${uninspectedComponents.join(",")}`);
+  if (unverifiedEvidenceComponents.length > 0) blockingReasons.push(`unverified_evidence:${unverifiedEvidenceComponents.join(",")}`);
   if (blockedComponents.length > 0) blockingReasons.push(`blocked_components:${blockedComponents.map((b) => b.component).join(",")}`);
-  if (input.requireCompleteReport && input.reportDeliveryState !== undefined && !reportDelivered) {
-    blockingReasons.push(`report_not_delivered:${input.reportDeliveryState}`);
+  if (reportRequired) {
+    if (input.reportDeliveryState === undefined) {
+      blockingReasons.push("report_missing");
+    } else if (!reportDelivered) {
+      blockingReasons.push(`report_not_delivered:${input.reportDeliveryState}`);
+    } else if (input.reportAcknowledged === false) {
+      blockingReasons.push("report_not_acknowledged");
+    }
   }
 
-  const reportSatisfied = !input.requireCompleteReport || input.reportDeliveryState === undefined || reportDelivered;
   const completionEligible = inspectionComplete
     && blockedComponents.length === 0
     && reportSatisfied;
@@ -202,6 +218,7 @@ export function evaluateAuditCompleteness(
     auditLifecycleState,
     ...(input.reportDeliveryState !== undefined ? { reportDeliveryState: input.reportDeliveryState } : {}),
     reportDelivered,
+    ...(input.reportAcknowledged !== undefined ? { reportAcknowledged: input.reportAcknowledged } : {}),
     truncated: input.truncated,
     continuationPending: input.continuationPending,
     evidenceRevisionMismatch,
@@ -214,6 +231,7 @@ export function evaluateAuditCompleteness(
     missingComponents,
     inspectedComponents,
     uninspectedComponents,
+    ...(unverifiedEvidenceComponents.length > 0 ? { unverifiedEvidenceComponents } : {}),
     evidenceReferences,
     blockingReasons,
   };
@@ -235,11 +253,19 @@ export function evaluateWorkSessionAuditCompletion(params: {
     outputJson?: string;
     outputPreview?: string;
     reportDeliveryState?: ReportDeliveryState;
+    reportAcknowledgedSha256?: string;
   };
   latestSubmission?: {
     id: string;
     snapshotRef?: string;
+    files?: Array<{ path: string }>;
   };
+  observedToolEvents?: Array<{
+    tool: string;
+    path?: string;
+    inputJson?: string;
+    outputSummary?: string;
+  }>;
   criterionStates?: Array<{ criterionId: string; status: string }>;
   evidenceIds?: string[];
   completionReportId?: string;
@@ -256,6 +282,9 @@ export function evaluateWorkSessionAuditCompletion(params: {
     ? (runOutputInfo.storageTruncated
         ? "storage_truncated"
         : run.reportDeliveryState ?? (outputPreviewTruncated ? "execution_completed" : "report_delivered"))
+    : (params.completionReportId || latestSubmission?.id ? "report_delivered" : undefined);
+  const reportAcknowledged = run && runOutputInfo
+    ? Boolean(run.reportAcknowledgedSha256 && run.reportAcknowledgedSha256 === runOutputInfo.contentSha256)
     : undefined;
 
   const revision = latestSubmission?.snapshotRef
@@ -274,9 +303,28 @@ export function evaluateWorkSessionAuditCompletion(params: {
       : []),
   ]);
 
+  const observedTokens = uniqueNonEmpty([
+    ...(params.observedToolEvents ?? []).flatMap((e) => [e.path, e.tool, e.inputJson]),
+    ...(latestSubmission?.files ?? []).map((f) => f.path),
+    ...(params.evidenceIds ?? []),
+    ...(params.completionReportId ? [params.completionReportId] : []),
+    ...(latestSubmission?.id ? [latestSubmission.id] : []),
+    ...(run?.runId ? [run.runId] : []),
+  ]);
+  const validateEvidenceRef = (ref: string): boolean => {
+    if (params.observedToolEvents === undefined) return true;
+    const baseTarget = ref.replace(/:\d+(?:-\d+)?$/, "").trim();
+    return observedTokens.some((token) =>
+      token === ref
+      || token === baseTarget
+      || (baseTarget.length >= 3 && (token.includes(baseTarget) || baseTarget.endsWith(token) || token.endsWith(baseTarget))),
+    );
+  };
+
   const inspectedFromAreas: string[] = [];
   const inProgressFromAreas: string[] = [];
   const uninspectedFromAreas: string[] = [];
+  const unverifiedEvidenceFromAreas: string[] = [];
   const blockedFromAreas: BlockedAuditComponent[] = [];
   const areaEvidenceRefs: string[] = [];
   let mismatchedRevision: string | undefined;
@@ -287,8 +335,13 @@ export function evaluateWorkSessionAuditCompletion(params: {
     }
     if (record.status === "inspected") {
       if (record.evidenceReferences.length > 0) {
-        inspectedFromAreas.push(record.area);
-        areaEvidenceRefs.push(...record.evidenceReferences);
+        const verifiedRefs = record.evidenceReferences.filter(validateEvidenceRef);
+        if (verifiedRefs.length > 0) {
+          inspectedFromAreas.push(record.area);
+          areaEvidenceRefs.push(...verifiedRefs);
+        } else {
+          unverifiedEvidenceFromAreas.push(record.area);
+        }
       } else {
         uninspectedFromAreas.push(record.area);
       }
@@ -340,6 +393,7 @@ export function evaluateWorkSessionAuditCompletion(params: {
     inspectedComponents: [...inspectedFromAreas, ...verifiedCriteria],
     inProgressComponents: inProgressFromAreas,
     uninspectedComponents: [...uninspectedFromAreas, ...uninspectedCriteria],
+    unverifiedEvidenceComponents: unverifiedEvidenceFromAreas,
     blockedComponents: blockedFromAreas,
     evidenceReferences: [
       ...areaEvidenceRefs,
@@ -350,6 +404,7 @@ export function evaluateWorkSessionAuditCompletion(params: {
     verificationComplete: allCriteriaVerified,
     releaseQualified: false,
     reportDeliveryState,
+    reportAcknowledged,
     requireCompleteReport: Boolean(session.taskContract?.requireCompleteReport || session.taskKind === "audit"),
     reviewerApproved: session.status === "approved",
   });

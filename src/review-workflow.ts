@@ -718,6 +718,7 @@ export function createReviewWorkflowService(
         session,
         run: agentRegistry.getRunByWorkSessionId(input.sessionId),
         latestSubmission: currentPending,
+        observedToolEvents: workSessions.getToolEvents(input.sessionId, 200),
         criterionStates: missionPacket?.criterionStates,
         evidenceIds: missionReceipt?.verificationEvidenceIds,
         completionReportId: missionReceipt?.completionReport?.id,

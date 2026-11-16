@@ -13,9 +13,25 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
-import { extractFinalAcpOutputInfo, sliceUtf8Page } from "../acp-registry.js";
+import {
+  coversFullByteRange,
+  extractFinalAcpOutputInfo,
+  mergeByteRanges,
+  parseByteRanges,
+  sliceUtf8Page,
+  totalCoveredBytes,
+} from "../acp-registry.js";
 import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
-import { assertWorkerSessionBinding, requireWorkSessionMutation, requireWorkSessionRead, reviewerAuthorityDenial } from "./shared.js";
+import {
+  assertWorkerSessionBinding,
+  buildWorkSessionTaskContract,
+  classifyWorkSessionTaskKind,
+  liveOwnerContextId,
+  livePrincipalId,
+  requireWorkSessionMutation,
+  requireWorkSessionRead,
+  reviewerAuthorityDenial,
+} from "./shared.js";
 import { workSessionTerminalOutcome } from "../work-session-lifecycle.js";
 import { z } from "zod/v4";
 
@@ -72,16 +88,33 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
     createdAt: e.createdAt,
   }));
 
-  const events = config.eventStore.getEventsForSession(sessionId);
   const eventLimit = Math.min(Math.max(options.eventLimit ?? 20, 1), 100);
-  const recentEvents = events.slice(-eventLimit).map((e) => ({
+  const events = typeof config.eventStore.getRecentEventsForSession === "function"
+    ? config.eventStore.getRecentEventsForSession(sessionId, eventLimit)
+    : config.eventStore.getEventsForSession(sessionId).slice(-eventLimit);
+  const recentEvents = events.map((e) => ({
     seq: e.seq,
     id: e.id,
     type: e.type,
     createdAt: e.createdAt,
   }));
-  const lastSeq = events.length ? events[events.length - 1].seq : 0;
-  const terminalEvent = [...events].reverse().find((e) => workSessionTerminalOutcome(e.type, session.completionPolicy));
+  const lastSeq = typeof config.eventStore.getLatestEventSequenceForSession === "function"
+    ? config.eventStore.getLatestEventSequenceForSession(sessionId)
+    : (events.length ? events[events.length - 1].seq : 0);
+  const TERMINAL_OUTCOME_EVENT_TYPES = [
+    "review.approved",
+    "review.rejected",
+    "work_session.cancelled",
+    "agent.run.failed",
+    "agent.run.failed_protocol",
+    "agent.run.completed",
+    "work_session.completed",
+    "work_session.failed",
+    "work_session.rejected",
+  ] as const;
+  const terminalEvent = typeof config.eventStore.getLatestEventByTypesForSession === "function"
+    ? config.eventStore.getLatestEventByTypesForSession(sessionId, TERMINAL_OUTCOME_EVENT_TYPES)
+    : [...events].reverse().find((e) => workSessionTerminalOutcome(e.type, session.completionPolicy));
   const terminalOutcome = terminalEvent ? workSessionTerminalOutcome(terminalEvent.type, session.completionPolicy) : undefined;
 
   const lease = config.workSessions.getWorkspaceLeaseForSession(sessionId);
@@ -91,13 +124,18 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
   const mission = config.missionLedger?.getMissionByWorkSession(sessionId);
   const missionPacket = mission ? config.missionLedger?.getPacket(sessionId) : undefined;
   const missionReceipt = config.missionLedger?.getResultReceipt(sessionId);
+  const directReportEvent = typeof config.eventStore.getLatestEventByTypesForSession === "function"
+    ? config.eventStore.getLatestEventByTypesForSession(sessionId, ["audit.direct_report.recorded"])
+    : undefined;
+  const observedToolEvents = config.workSessions.getToolEvents(sessionId, 200);
   const auditCompleteness = evaluateWorkSessionAuditCompletion({
     session,
     run,
     latestSubmission,
+    observedToolEvents,
     criterionStates: missionPacket?.criterionStates,
     evidenceIds: missionReceipt?.verificationEvidenceIds,
-    completionReportId: missionReceipt?.completionReport?.id,
+    completionReportId: missionReceipt?.completionReport?.id ?? directReportEvent?.id,
     supervisorStatus: supervisor?.status,
   });
   const reportDeliveryState = auditCompleteness.reportDeliveryState;
@@ -491,15 +529,25 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       const info = extractFinalAcpOutputInfo(run.outputJson, run.outputPreview);
       const page = sliceUtf8Page(info.text, offset, limit);
       const truncated = page.truncated || info.storageTruncated;
-      const deliveredBytes = Math.max(run.reportDeliveredBytes ?? 0, offset + page.returnedBytes);
+      const clampedStart = Math.max(0, Math.min(offset, info.totalBytes));
+      const mergedRanges = mergeByteRanges(
+        parseByteRanges(run.reportDeliveredRangesJson),
+        clampedStart,
+        clampedStart + page.returnedBytes,
+      );
+      const deliveredBytes = totalCoveredBytes(mergedRanges);
+      const fullCoverage = !info.storageTruncated && coversFullByteRange(mergedRanges, info.totalBytes);
       const reportDeliveryState = info.storageTruncated
         ? "storage_truncated"
-        : page.truncated
-          ? (run.reportDeliveryState === "report_delivered" ? "report_delivered" : "report_partial")
-          : "report_delivered";
+        : fullCoverage
+          ? "report_delivered"
+          : deliveredBytes > 0
+            ? "report_partial"
+            : "execution_completed";
       config.agentRegistry.updateRun(run.runId, {
         reportDeliveryState,
-        reportDeliveredBytes: reportDeliveryState === "report_delivered" ? info.totalBytes : Math.min(info.totalBytes, deliveredBytes),
+        reportDeliveredBytes: Math.min(info.totalBytes, deliveredBytes),
+        reportDeliveredRangesJson: JSON.stringify(mergedRanges),
       });
       return {
         content: [{ type: "text" as const, text: page.text }],
@@ -593,6 +641,183 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
             missingComponents: projection.auditCompleteness.missingComponents,
             blockingReasons: projection.auditCompleteness.blockingReasons,
           },
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "acknowledge_acp_run_output",
+    {
+      title: "Acknowledge complete ACP run output",
+      description: "Explicitly acknowledge receipt of the complete ACP run output by matching contentSha256 after all byte ranges [0, totalBytes] have been delivered.",
+      inputSchema: {
+        runId: z.string().min(1),
+        contentSha256: z.string().min(1),
+      },
+      outputSchema: {
+        runId: z.string(),
+        acknowledged: z.boolean(),
+        contentSha256: z.string(),
+        reportDeliveryState: z.string(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({ runId, contentSha256 }) => {
+      const run = config.agentRegistry.getRun(runId);
+      if (!run) {
+        return { content: [{ type: "text" as const, text: "ACP run not found." }], isError: true };
+      }
+      if (run.workSessionId) {
+        const access = requireWorkSessionMutation(config, run.workSessionId);
+        if (access) return access;
+      } else {
+        const denied = reviewerAuthorityDenial(config);
+        if (denied) return denied;
+      }
+      const info = extractFinalAcpOutputInfo(run.outputJson, run.outputPreview);
+      if (info.storageTruncated || run.reportDeliveryState !== "report_delivered") {
+        return {
+          content: [{ type: "text" as const, text: `Cannot acknowledge incomplete report (${run.reportDeliveryState ?? "unknown"}). Retrieve all byte ranges [0, ${info.totalBytes}] first.` }],
+          isError: true,
+        };
+      }
+      if (contentSha256 !== info.contentSha256) {
+        return {
+          content: [{ type: "text" as const, text: `Report SHA-256 mismatch: expected ${info.contentSha256}, got ${contentSha256}.` }],
+          isError: true,
+        };
+      }
+      config.agentRegistry.updateRun(run.runId, { reportAcknowledgedSha256: info.contentSha256 });
+      return {
+        content: [{ type: "text" as const, text: `Acknowledged complete report for ${run.runId} (${info.contentSha256}).` }],
+        structuredContent: {
+          runId: run.runId,
+          acknowledged: true,
+          contentSha256: info.contentSha256,
+          reportDeliveryState: run.reportDeliveryState,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "begin_direct_audit",
+    {
+      title: "Begin direct audit session",
+      description: "Create a durable server-owned audit execution session for direct MCP/WebUI audits without delegating to an ACP agent.",
+      inputSchema: {
+        workspaceId: z.string().min(1),
+        task: z.string().min(1),
+        requiredComponents: z.array(z.string().min(1)).optional(),
+        title: z.string().optional(),
+      },
+      outputSchema: {
+        sessionId: z.string(),
+        taskKind: z.string(),
+        requiredComponents: z.array(z.string()),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({ workspaceId, task, requiredComponents, title }) => {
+      const denied = reviewerAuthorityDenial(config);
+      if (denied) return denied;
+      const taskKind = classifyWorkSessionTaskKind(task, "read_only_audit");
+      const taskContract = buildWorkSessionTaskContract(task, {
+        taskKind,
+        requiredComponents,
+      });
+      const session = config.workSessions.create({
+        workspaceSessionId: workspaceId,
+        submittedBy: "direct-audit",
+        title: title ?? task.slice(0, 80),
+        completionPolicy: "webui_approval_required",
+        ownerContextId: liveOwnerContextId(config) ?? config.principalId,
+        principalId: livePrincipalId(config),
+        taskKind,
+        taskContract,
+      });
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Direct audit session ${session.id} created with ${taskContract.requiredComponents?.length ?? 0} required area(s).`,
+        }],
+        structuredContent: {
+          sessionId: session.id,
+          taskKind,
+          requiredComponents: taskContract.requiredComponents ?? [],
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "complete_direct_audit",
+    {
+      title: "Complete direct audit session",
+      description: "Validate durable audit coverage, recorded source evidence, blockers, and final report before allowing a direct audit to conclude.",
+      inputSchema: {
+        sessionId: z.string().min(1),
+        reportSummary: z.string().min(1),
+      },
+      outputSchema: {
+        sessionId: z.string(),
+        completed: z.boolean(),
+        auditLifecycleState: z.string(),
+        blockingReasons: z.array(z.string()),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({ sessionId, reportSummary }) => {
+      const access = requireWorkSessionMutation(config, sessionId);
+      if (access) return access;
+      const session = config.workSessions.get(sessionId);
+      if (!session) {
+        return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
+      }
+      const reportEvent = config.eventStore.appendEvent({
+        type: "audit.direct_report.recorded",
+        sessionId,
+        payload: { summary: reportSummary },
+      });
+      const evaluation = evaluateWorkSessionAuditCompletion({
+        session,
+        observedToolEvents: config.workSessions.getToolEvents(sessionId, 200),
+        completionReportId: reportEvent.id,
+        allowPendingSessionApproval: true,
+      });
+      if (!evaluation.completionEligible) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Direct audit cannot complete yet (${evaluation.auditLifecycleState}): ${evaluation.blockingReasons.join("; ")}`,
+          }],
+          structuredContent: {
+            sessionId,
+            completed: false,
+            auditLifecycleState: evaluation.auditLifecycleState,
+            blockingReasons: evaluation.blockingReasons,
+          },
+          isError: true,
+        };
+      }
+      config.workSessions.updateStatus(sessionId, "awaiting_review");
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Direct audit ${sessionId} inspection & report verified; awaiting reviewer approval.`,
+        }],
+        structuredContent: {
+          sessionId,
+          completed: true,
+          auditLifecycleState: evaluation.auditLifecycleState,
+          blockingReasons: [],
         },
       };
     },

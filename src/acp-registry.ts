@@ -169,18 +169,72 @@ export function extractFinalAcpOutputInfo(outputJson: string | undefined, fallba
   };
 }
 
+export type ByteRange = [number, number];
+
+export function parseByteRanges(raw?: string | null): ByteRange[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const valid: ByteRange[] = [];
+    for (const item of parsed) {
+      if (Array.isArray(item) && item.length === 2 && Number.isFinite(item[0]) && Number.isFinite(item[1])) {
+        const start = Math.max(0, Math.floor(Number(item[0])));
+        const end = Math.max(start, Math.floor(Number(item[1])));
+        if (end > start) valid.push([start, end]);
+      }
+    }
+    return mergeByteRanges(valid);
+  } catch {
+    return [];
+  }
+}
+
+export function mergeByteRanges(existing: ByteRange[], start?: number, end?: number): ByteRange[] {
+  const all = [...existing];
+  if (start !== undefined && end !== undefined && end > start) {
+    all.push([Math.max(0, Math.floor(start)), Math.max(0, Math.floor(end))]);
+  }
+  if (all.length === 0) return [];
+  all.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: ByteRange[] = [[all[0]![0], all[0]![1]]];
+  for (let i = 1; i < all.length; i++) {
+    const [s, e] = all[i]!;
+    const last = merged[merged.length - 1]!;
+    if (s <= last[1]) {
+      last[1] = Math.max(last[1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  return merged;
+}
+
+export function totalCoveredBytes(ranges: ByteRange[]): number {
+  return ranges.reduce((sum, [s, e]) => sum + Math.max(0, e - s), 0);
+}
+
+export function coversFullByteRange(ranges: ByteRange[], totalBytes: number): boolean {
+  if (totalBytes === 0) return true;
+  return ranges.length === 1 && ranges[0]![0] === 0 && ranges[0]![1] >= totalBytes;
+}
+
 export function initialReportDeliveryFields(
   outputJson: string,
   outputPreview: string,
-): { reportDeliveryState: ReportDeliveryState; reportDeliveredBytes: number } {
+): { reportDeliveryState: ReportDeliveryState; reportDeliveredBytes: number; reportDeliveredRangesJson: string } {
   const info = extractFinalAcpOutputInfo(outputJson, outputPreview);
   if (info.storageTruncated) {
-    return { reportDeliveryState: "storage_truncated", reportDeliveredBytes: 0 };
+    return { reportDeliveryState: "storage_truncated", reportDeliveredBytes: 0, reportDeliveredRangesJson: "[]" };
   }
   const previewBytes = Buffer.byteLength(outputPreview, "utf8");
   return previewBytes < info.totalBytes
-    ? { reportDeliveryState: "execution_completed", reportDeliveredBytes: 0 }
-    : { reportDeliveryState: "report_delivered", reportDeliveredBytes: info.totalBytes };
+    ? { reportDeliveryState: "execution_completed", reportDeliveredBytes: 0, reportDeliveredRangesJson: "[]" }
+    : {
+        reportDeliveryState: "report_delivered",
+        reportDeliveredBytes: info.totalBytes,
+        reportDeliveredRangesJson: JSON.stringify(info.totalBytes > 0 ? [[0, info.totalBytes]] : []),
+      };
 }
 
 /** Slice a UTF-8 string by byte offset and byte limit aligned on codepoint boundaries. */
@@ -296,6 +350,8 @@ export interface PersistentAcpRun {
   outputJson?: string;
   reportDeliveryState?: ReportDeliveryState;
   reportDeliveredBytes?: number;
+  reportDeliveredRangesJson?: string;
+  reportAcknowledgedSha256?: string;
   errorMessage?: string;
   webhookUrl?: string;
   webhookDelivered: boolean;
@@ -746,6 +802,8 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
     if (updates.outputJson !== undefined) values.outputJson = updates.outputJson;
     if (updates.reportDeliveryState !== undefined) values.reportDeliveryState = updates.reportDeliveryState;
     if (updates.reportDeliveredBytes !== undefined) values.reportDeliveredBytes = updates.reportDeliveredBytes;
+    if (updates.reportDeliveredRangesJson !== undefined) values.reportDeliveredRangesJson = updates.reportDeliveredRangesJson;
+    if (updates.reportAcknowledgedSha256 !== undefined) values.reportAcknowledgedSha256 = updates.reportAcknowledgedSha256;
     if (updates.errorMessage !== undefined) values.errorMessage = updates.errorMessage;
     if (updates.webhookDelivered !== undefined) values.webhookDelivered = updates.webhookDelivered ? 1 : 0;
     if (Object.prototype.hasOwnProperty.call(updates, "finishedAt")) values.finishedAt = updates.finishedAt ?? null;
@@ -1119,6 +1177,8 @@ function runUpdateValues(updates: Partial<PersistentAcpRun>): Record<string, unk
   if (updates.outputJson !== undefined) values.outputJson = updates.outputJson;
   if (updates.reportDeliveryState !== undefined) values.reportDeliveryState = updates.reportDeliveryState;
   if (updates.reportDeliveredBytes !== undefined) values.reportDeliveredBytes = updates.reportDeliveredBytes;
+  if (updates.reportDeliveredRangesJson !== undefined) values.reportDeliveredRangesJson = updates.reportDeliveredRangesJson;
+  if (updates.reportAcknowledgedSha256 !== undefined) values.reportAcknowledgedSha256 = updates.reportAcknowledgedSha256;
   if (updates.errorMessage !== undefined) values.errorMessage = updates.errorMessage;
   if (updates.webhookDelivered !== undefined) values.webhookDelivered = updates.webhookDelivered ? 1 : 0;
   if (updates.finishedAt !== undefined) values.finishedAt = updates.finishedAt;
@@ -1170,6 +1230,8 @@ function rowToPersistentRun(row: AcpRunRow): PersistentAcpRun {
     outputJson: row.outputJson ?? undefined,
     reportDeliveryState: (row.reportDeliveryState as ReportDeliveryState | null | undefined) ?? undefined,
     reportDeliveredBytes: row.reportDeliveredBytes ?? undefined,
+    reportDeliveredRangesJson: row.reportDeliveredRangesJson ?? undefined,
+    reportAcknowledgedSha256: row.reportAcknowledgedSha256 ?? undefined,
     errorMessage: row.errorMessage ?? undefined,
     webhookUrl: row.webhookUrl ?? undefined,
     webhookDelivered: row.webhookDelivered === 1,

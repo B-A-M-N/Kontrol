@@ -266,6 +266,15 @@ try {
   assert.equal(wrStructured.auditCompleteness.inspectionComplete, false);
   assert.equal(wrStructured.auditCompleteness.truncated, true);
 
+  // Last-page-only fetch must NOT mark report_delivered when earlier bytes [0, offset) were skipped
+  const reportBytes = Buffer.byteLength(report, "utf8");
+  const tailOnlyRes = await reviewerClient.callTool({
+    name: "get_acp_run_output",
+    arguments: { runId: runA.runId, offset: reportBytes - 500, limit: 1000 },
+  });
+  assert.equal((tailOnlyRes.structuredContent as any).reportDeliveryState, "report_partial");
+  assert.equal((tailOnlyRes.structuredContent as any).nextOffset, undefined);
+
   let offset = 0;
   const chunks: string[] = [];
   let expectedSha = "";
@@ -312,6 +321,19 @@ try {
   });
   assert.equal((deliveredWorkResult.structuredContent as any).run.reportDeliveryState, "report_delivered");
   assert.equal((deliveredWorkResult.structuredContent as any).auditCompleteness.truncated, false);
+
+  // Wrong-hash acknowledgment must fail; exact SHA-256 acknowledgment must succeed
+  const badAck = await reviewerClient.callTool({
+    name: "acknowledge_acp_run_output",
+    arguments: { runId: runA.runId, contentSha256: "0".repeat(64) },
+  });
+  assert.equal(badAck.isError, true);
+  const goodAck = await reviewerClient.callTool({
+    name: "acknowledge_acp_run_output",
+    arguments: { runId: runA.runId, contentSha256: expectedSha },
+  });
+  assert.notEqual(goodAck.isError, true);
+  assert.equal((goodAck.structuredContent as any).acknowledged, true);
 
   // Worker bound to session B cannot read session A's run output by guessing runId
   const workerBClient = await createTestClient({

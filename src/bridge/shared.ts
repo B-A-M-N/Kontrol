@@ -349,6 +349,17 @@ export function extractAuditRequiredComponents(
   }
   if (out.length > 0) return out;
 
+  // Extract explicit named targets (e.g. "Audit DevSpace and Remote Desktop Commander").
+  const namedMatch = task.match(/\b(?:[Aa]udit|[Rr]eview|[Ii]nspect|[Aa]ssess)\s+([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*)*(?:\s*(?:,|and|\+|\/)\s*[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*)*)+)/);
+  if (namedMatch?.[1]) {
+    const parts = namedMatch[1].split(/\s*,\s*|\s+and\s+|\s*[+/]\s*/);
+    for (const part of parts) {
+      const cleaned = part.replace(/[.,;:)]+$/, "").trim();
+      if (cleaned.length >= 2) push(cleaned);
+    }
+  }
+  if (out.length > 0) return out;
+
   return [...DEFAULT_AUDIT_COVERAGE_AREAS];
 }
 

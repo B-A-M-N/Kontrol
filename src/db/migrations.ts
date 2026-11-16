@@ -145,6 +145,7 @@ const migrations: Migration[] = [
   { version: 120, name: "reviewer-context-capabilities-and-ownership-migrations", up: migrateReviewerContextCapabilitiesAndOwnershipMigrations },
   { version: 121, name: "work-session-task-contract-and-report-delivery", up: migrateWorkSessionTaskContractAndReportDelivery },
   { version: 122, name: "work-session-audit-coverage", up: migrateWorkSessionAuditCoverage },
+  { version: 123, name: "acp-report-delivery-ranges-and-ack", up: migrateAcpReportDeliveryRangesAndAck },
 ];
 
 function migrateWorkspaceGoals(sqlite: Database.Database): void {
@@ -2699,4 +2700,9 @@ function migrateWorkSessionTaskContractAndReportDelivery(sqlite: Database.Databa
 
 function migrateWorkSessionAuditCoverage(sqlite: Database.Database): void {
   addColumnIfMissing(sqlite, "work_sessions", "audit_coverage_json", "text");
+}
+
+function migrateAcpReportDeliveryRangesAndAck(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "acp_runs", "report_delivered_ranges_json", "text");
+  addColumnIfMissing(sqlite, "acp_runs", "report_acknowledged_sha256", "text");
 }

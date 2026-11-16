@@ -71,6 +71,10 @@ export interface EventStore {
 
  getEventsForSession(sessionId: string): EventStoreEvent[];
 
+ getRecentEventsForSession(sessionId: string, limit: number, beforeSeq?: number): EventStoreEvent[];
+
+ getLatestEventByTypesForSession(sessionId: string, types: readonly string[]): EventStoreEvent | undefined;
+
  /** Read the durable session watermark without decoding its event history. */
  getLatestEventSequenceForSession(sessionId: string): number;
 
@@ -722,6 +726,77 @@ export function createEventStore(
     }));
   }
 
+  function getRecentEventsForSession(sessionId: string, limit: number, beforeSeq?: number): EventStoreEvent[] {
+    const bounded = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = (beforeSeq !== undefined
+      ? database.sqlite.prepare(
+          `select id, seq, type, session_id, workspace_session_id, payload, created_at
+           from event_log
+           where session_id = ? and seq < ?
+           order by seq desc
+           limit ?`,
+        ).all(sessionId, beforeSeq, bounded)
+      : database.sqlite.prepare(
+          `select id, seq, type, session_id, workspace_session_id, payload, created_at
+           from event_log
+           where session_id = ?
+           order by seq desc
+           limit ?`,
+        ).all(sessionId, bounded)) as Array<{
+      id: string;
+      seq: number;
+      type: string;
+      session_id: string;
+      workspace_session_id?: string | null;
+      payload: string;
+      created_at: string;
+    }>;
+
+    return rows.reverse().map((row) => ({
+      id: row.id,
+      seq: row.seq,
+      durable: true,
+      type: row.type,
+      sessionId: row.session_id,
+      workspaceSessionId: row.workspace_session_id ?? undefined,
+      workspaceProjectId: projectIdForWorkspaceSession(row.workspace_session_id ?? undefined),
+      payload: JSON.parse(row.payload) as Record<string, unknown>,
+      createdAt: row.created_at,
+    }));
+  }
+
+  function getLatestEventByTypesForSession(sessionId: string, types: readonly string[]): EventStoreEvent | undefined {
+    if (types.length === 0) return undefined;
+    const placeholders = types.map(() => "?").join(", ");
+    const row = database.sqlite.prepare(
+      `select id, seq, type, session_id, workspace_session_id, payload, created_at
+       from event_log
+       where session_id = ? and type in (${placeholders})
+       order by seq desc
+       limit 1`,
+    ).get(sessionId, ...types) as {
+      id: string;
+      seq: number;
+      type: string;
+      session_id: string;
+      workspace_session_id?: string | null;
+      payload: string;
+      created_at: string;
+    } | undefined;
+    if (!row) return undefined;
+    return {
+      id: row.id,
+      seq: row.seq,
+      durable: true,
+      type: row.type,
+      sessionId: row.session_id,
+      workspaceSessionId: row.workspace_session_id ?? undefined,
+      workspaceProjectId: projectIdForWorkspaceSession(row.workspace_session_id ?? undefined),
+      payload: JSON.parse(row.payload) as Record<string, unknown>,
+      createdAt: row.created_at,
+    };
+  }
+
   function getLatestEventSequenceForSession(sessionId: string): number {
     const row = database.sqlite.prepare(
       "select coalesce(max(seq), 0) as seq from event_log where session_id = ?",
@@ -1226,6 +1301,8 @@ export function createEventStore(
       for (const event of events) publish(event);
     },
     getEventsForSession,
+    getRecentEventsForSession,
+    getLatestEventByTypesForSession,
     getLatestEventSequenceForSession,
     getLatestEventForSession,
     getEventById,

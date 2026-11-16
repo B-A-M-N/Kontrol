@@ -17,7 +17,9 @@ import { createReviewWorkflowService, WorkflowError } from "./review-workflow.js
 import { WorkspaceRegistry } from "./workspaces.js";
 import { SqliteWorkspaceStore } from "./workspace-store.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
-import { buildWorkSessionTaskContract, classifyWorkSessionTaskKind, workSessionInstructions } from "./bridge/shared.js";
+import { createHash } from "node:crypto";
+import { buildWorkSessionTaskContract, classifyWorkSessionTaskKind, extractAuditRequiredComponents, workSessionInstructions } from "./bridge/shared.js";
+import { processSessionOwnerId } from "./mcp/connection-context.js";
 import { evaluateWorkSessionAuditCompletion } from "./mission/audit-completeness.js";
 import { projectWorkResult } from "./bridge/work-result-tools.js";
 import { createServer } from "./server.js";
@@ -203,6 +205,15 @@ try {
     const s = makeAuditSession("Audit src/a.ts.", ["src/a.ts"]);
     await reviewWorkflow.submitForReview({ workSessionId: s.id, snapshotKind: snap.kind, snapshotRef: snap.ref });
     const sub = workSessions.get(s.id)!.latestSubmission!;
+    workSessions.logToolEvent({
+      workSessionId: s.id,
+      workspaceSessionId: ws.id,
+      tool: "read",
+      path: "src/a.ts",
+      inputJson: JSON.stringify({ path: "src/a.ts" }),
+      success: true,
+      elapsedMs: 5,
+    });
     workSessions.updateAuditCoverage(s.id, [
       { area: "src/a.ts", status: "inspected", evidenceReferences: ["src/a.ts:5"], sourceRevision: sub.snapshotRef },
     ]);
@@ -232,10 +243,28 @@ try {
       }),
       /report_not_delivered|report_truncated/,
     );
-    // Once full report is delivered, approval succeeds and session reaches approved
+    // Once full report is delivered AND acknowledged by SHA-256, approval succeeds
+    const reportSha = createHash("sha256").update(longReport, "utf8").digest("hex");
     agentRegistry.updateRun(run.runId, {
       reportDeliveryState: "report_delivered",
       reportDeliveredBytes: Buffer.byteLength(longReport, "utf8"),
+      reportDeliveredRangesJson: JSON.stringify([[0, Buffer.byteLength(longReport, "utf8")]]),
+    });
+    // Delivered but unacknowledged still blocks approval
+    await assert.rejects(
+      () => reviewWorkflow.provideFeedback({
+        sessionId: s.id,
+        submissionId: sub.id,
+        diffSha256: sub.diffSha256,
+        reviewEpoch: sub.reviewEpoch,
+        verdict: "approve",
+        invocationOrigin: "authenticated_reviewer",
+        reviewerId: "reviewer-1",
+      }),
+      /report_not_acknowledged/,
+    );
+    agentRegistry.updateRun(run.runId, {
+      reportAcknowledgedSha256: reportSha,
     });
     await reviewWorkflow.provideFeedback({
       sessionId: s.id,
@@ -405,7 +434,49 @@ try {
     }
   }
 
-  console.log("audit-execution-enforcement.test.ts: all 14 negative-control assertions passed");
+  // 15. Additional P0/P1 regressions: invented evidence, named targets, missing report, and global-recovery process ownership
+  {
+    const namedTargets = extractAuditRequiredComponents("Audit DevSpace and Remote Desktop Commander.");
+    assert.deepEqual(namedTargets, ["DevSpace", "Remote Desktop Commander"]);
+
+    assert.equal(
+      processSessionOwnerId({ globalRecoveryCapability: true, authenticatedPrincipalId: "tunnel-reviewer" }),
+      "global-recovery:tunnel-reviewer",
+    );
+    assert.equal(
+      processSessionOwnerId({ authenticatedPrincipalId: "oauth-client:shared" }),
+      undefined,
+    );
+
+    const db15 = openDatabase(stateDir);
+    const ws15 = createWorkSessionManager(db15);
+    const s15 = ws15.create({
+      workspaceSessionId: ws.id,
+      submittedBy: "direct-audit",
+      title: "Invented evidence test",
+      completionPolicy: "webui_approval_required",
+      taskKind: "audit",
+      taskContract: buildWorkSessionTaskContract("Audit src/auth/.", {
+        taskKind: "audit",
+        requiredComponents: ["src/auth/"],
+      }),
+    });
+    ws15.updateAuditCoverage(s15.id, [
+      { area: "src/auth/", status: "inspected", evidenceReferences: ["src/fake-never-read.ts:99"] },
+    ]);
+    ws15.updateStatus(s15.id, "awaiting_review");
+    const evalFake = evaluateWorkSessionAuditCompletion({
+      session: ws15.get(s15.id)!,
+      observedToolEvents: ws15.getToolEvents(s15.id, 200),
+    });
+    assert.equal(evalFake.inspectionComplete, false);
+    assert.equal(evalFake.completionEligible, false);
+    assert.ok(evalFake.blockingReasons.some((r) => r.includes("unverified_evidence:src/auth/")));
+    assert.ok(evalFake.blockingReasons.includes("report_missing"));
+    db15.close();
+  }
+
+  console.log("audit-execution-enforcement.test.ts: all 15 negative-control assertions passed");
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });
 }
