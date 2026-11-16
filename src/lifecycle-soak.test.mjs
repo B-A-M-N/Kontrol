@@ -295,12 +295,12 @@ try {
     // A full aggregate run can have several cold tsx children competing for
     // CPU at once. Keep a bounded startup budget, but do not turn that
     // contention into an opaque null exitCode assertion.
-    delay(30000).then(() => ({ code: null, signal: null, timedOut: true })),
+    delay(60000).then(() => ({ code: null, signal: null, timedOut: true })),
   ]);
   if (competitorOutcome.timedOut) {
     competitor.kill("SIGKILL");
     await competitorExit;
-    assert.fail(`competing launch did not report its bind failure within 30s: ${competitorOutput}`);
+    assert.fail(`competing launch did not report its bind failure within 60s: ${competitorOutput}`);
   }
   assert.equal(competitorOutcome.signal, null, `competing launch did not exit normally: ${competitorOutput}`);
   assert.equal(competitorOutcome.code, 1, `competing launch unexpectedly succeeded: ${competitorOutput}`);
