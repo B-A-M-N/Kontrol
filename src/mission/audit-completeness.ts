@@ -282,7 +282,7 @@ export function evaluateWorkSessionAuditCompletion(params: {
     ? (runOutputInfo.storageTruncated
         ? "storage_truncated"
         : run.reportDeliveryState ?? (outputPreviewTruncated ? "execution_completed" : "report_delivered"))
-    : (params.completionReportId || latestSubmission?.id ? "report_delivered" : undefined);
+    : (params.completionReportId ? "report_delivered" : undefined);
   const reportAcknowledged = run && runOutputInfo
     ? Boolean(run.reportAcknowledgedSha256 && run.reportAcknowledgedSha256 === runOutputInfo.contentSha256)
     : undefined;
@@ -313,12 +313,11 @@ export function evaluateWorkSessionAuditCompletion(params: {
   ]);
   const validateEvidenceRef = (ref: string): boolean => {
     if (params.observedToolEvents === undefined) return true;
-    const baseTarget = ref.replace(/:\d+(?:-\d+)?$/, "").trim();
-    return observedTokens.some((token) =>
-      token === ref
-      || token === baseTarget
-      || (baseTarget.length >= 3 && (token.includes(baseTarget) || baseTarget.endsWith(token) || token.endsWith(baseTarget))),
-    );
+    const baseTarget = ref.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
+    return observedTokens.some((token) => {
+      const normalized = token.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
+      return token === ref || normalized === baseTarget;
+    });
   };
 
   const inspectedFromAreas: string[] = [];

@@ -337,19 +337,8 @@ export function extractAuditRequiredComponents(
   for (const item of explicitCriteria ?? []) push(item);
   if (out.length > 0) return out;
 
-  // Extract explicit file/directory paths mentioned in the audit request.
-  const pathMatches = task.match(/\b(?:src|scripts|docs|test|tests)\/[A-Za-z0-9_./-]+/g) ?? [];
-  for (const match of pathMatches) push(match.replace(/[.,;:)]+$/, ""));
-  if (out.length > 0) return out;
-
-  // Extract explicit bulleted or numbered scope items if present.
-  for (const line of task.split(/\r?\n/)) {
-    const bullet = line.match(/^\s*(?:[-*]|\d+\.)\s+(.{3,100})$/);
-    if (bullet?.[1]) push(bullet[1]);
-  }
-  if (out.length > 0) return out;
-
-  // Extract explicit named targets (e.g. "Audit DevSpace and Remote Desktop Commander").
+  // Combine named targets, bulleted/numbered scope items, and explicit paths so
+  // an incidental file mention never drops broader product-level scope.
   const namedMatch = task.match(/\b(?:[Aa]udit|[Rr]eview|[Ii]nspect|[Aa]ssess)\s+([A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*)*(?:\s*(?:,|and|\+|\/)\s*[A-Z][A-Za-z0-9_.-]*(?:\s+[A-Z][A-Za-z0-9_.-]*)*)+)/);
   if (namedMatch?.[1]) {
     const parts = namedMatch[1].split(/\s*,\s*|\s+and\s+|\s*[+/]\s*/);
@@ -358,6 +347,14 @@ export function extractAuditRequiredComponents(
       if (cleaned.length >= 2) push(cleaned);
     }
   }
+
+  for (const line of task.split(/\r?\n/)) {
+    const bullet = line.match(/^\s*(?:[-*]|\d+\.)\s+(.{3,100})$/);
+    if (bullet?.[1]) push(bullet[1]);
+  }
+
+  const pathMatches = task.match(/\b(?:src|scripts|docs|test|tests)\/[A-Za-z0-9_./-]+/g) ?? [];
+  for (const match of pathMatches) push(match.replace(/[.,;:)]+$/, ""));
   if (out.length > 0) return out;
 
   return [...DEFAULT_AUDIT_COVERAGE_AREAS];

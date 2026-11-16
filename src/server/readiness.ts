@@ -9,7 +9,23 @@ import { policyCanAsk } from "../policy.js";
 import { readRuntimeIdentity } from "../runtime-identity.js";
 import type { Request, Response } from "express";
 
-export type ReadinessCheck = { ok: boolean; detail?: string; agents?: unknown[] };
+export type ReadinessCheck = {
+  ok: boolean;
+  detail?: string;
+  agents?: unknown[];
+  profile?: "workspace_only" | "acp_enabled";
+  signals?: {
+    coreReady: boolean;
+    tunnelReady: boolean;
+    acpConfigured: boolean;
+    requiredAdaptersRunning: boolean;
+    agentsRegistered: boolean;
+    agentsDispatchable: boolean;
+    hostActionsAvailable: boolean;
+    approvalUIOperational: boolean;
+    reviewRoundTripQualified: boolean;
+  };
+};
 export interface AgentDispatchabilityEvidence {
   dispatchable: boolean;
   checkedAt: string;
@@ -170,12 +186,43 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
       alive: Boolean(found?.alive),
     };
   }));
+  const deploymentProfile: "workspace_only" | "acp_enabled" =
+    configuredAgents.length > 0 || process.env.KONTROL_DEPLOYMENT_PROFILE === "acp_enabled"
+      ? "acp_enabled"
+      : "workspace_only";
+  const allAgentsHealthy = agentResults.every((agent) => agent.healthy);
+  const agentsOk = deploymentProfile === "acp_enabled"
+    ? configuredAgents.length > 0 && allAgentsHealthy
+    : allAgentsHealthy;
+  const anyRegistered = registeredAgents.some((agent) => agent.role === "agent" && agent.alive);
+  const anyDispatchable = agentResults.some((agent) => agent.dispatchable);
+  const coreReady = Object.values(checks).every((c) => c.ok);
+  const tunnelReady = config.authMode === "tunnel" ? Boolean(checks.approvalReviewerConfig?.ok) : true;
+  const acpConfigured = configuredAgents.length > 0;
+  const requiredAdaptersRunning = acpConfigured ? allAgentsHealthy : false;
+  const agentsRegistered = acpConfigured ? agentResults.every((a) => a.registered) : anyRegistered;
+  const agentsDispatchable = acpConfigured ? allAgentsHealthy : anyDispatchable;
+
   checks.agents = {
-    ok: agentResults.every((agent) => agent.healthy),
+    ok: agentsOk,
+    profile: deploymentProfile,
     detail: configuredAgents.length > 0
       ? "required agents checked"
-      : "no agents configured; deployments without ACP workers are ready",
+      : deploymentProfile === "acp_enabled"
+        ? "ACP unavailable: acp_enabled profile has no workers configured"
+        : "ACP unavailable: no workers configured",
     agents: agentResults,
+    signals: {
+      coreReady,
+      tunnelReady,
+      acpConfigured,
+      requiredAdaptersRunning,
+      agentsRegistered,
+      agentsDispatchable,
+      hostActionsAvailable: checks.mcpHandler?.ok ?? false,
+      approvalUIOperational: checks.reviewSubsystem?.ok ?? false,
+      reviewRoundTripQualified: Boolean(coreReady && acpConfigured && agentsDispatchable),
+    },
   };
   return checks;
 }

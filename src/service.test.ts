@@ -231,10 +231,13 @@ try {
       KONTROL_USER_ENV_FILE: join(componentRoot, "environment"),
     };
     writeFileSync(join(componentRoot, "environment"), "PORT=7676\n", { mode: 0o600 });
+    const fixtureAdapterPath = join(componentRoot, "service data", "releases", "scripts", "acp-hermes-native-adapter.mjs");
+    mkdirSync(join(componentRoot, "service data", "releases", "scripts"), { recursive: true });
+    writeFileSync(fixtureAdapterPath, "// fixture\n");
     writeKontrolConfig({
       serviceComponents: [
-        { name: "hermes", kind: "adapter", command: ["node", "@ARTIFACT/../scripts/acp-hermes-native-adapter.mjs"], port: 9911 },
-        { name: "tunnel", kind: "tunnel", command: ["tunnel-client", "run", "--profile", "sample_mcp_with_dcr"] },
+        { name: "hermes", kind: "adapter", command: ["node", "@ARTIFACT/../scripts/acp-hermes-native-adapter.mjs"], port: 9911, required: true },
+        { name: "tunnel", kind: "tunnel", command: ["tunnel-client", "run", "--profile", "sample_mcp_with_dcr"], required: true },
       ],
     }, env);
 
@@ -263,6 +266,13 @@ try {
     // header names the dedicated variable (server precedence #1), never the
     // legacy ACP secret.
     assert.match(tunnelUnit, /ExecStart=\/usr\/bin\/env tunnel-client run --profile sample_mcp_with_dcr --mcp\.extra-headers "X-Kontrol-Tunnel-Reviewer: env:KONTROL_TUNNEL_REVIEWER_SECRET"/);
+
+    // Deleting a required adapter entrypoint must fail installation before modifying systemd state.
+    rmSync(fixtureAdapterPath, { force: true });
+    await assert.rejects(
+      () => runServiceCommand(["install"], env, dependencies),
+      /adapter "hermes" entrypoint is missing/,
+    );
     assert.doesNotMatch(tunnelUnit, /bearer|token=\S+|secret=\S+/i);
     // Adapter units are unaffected by tunnel reviewer wiring.
     assert.doesNotMatch(hermesUnit, /X-Kontrol-Tunnel-Reviewer/);

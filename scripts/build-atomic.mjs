@@ -186,9 +186,73 @@ try {
   if (existsSync(boundedFileWrite)) copyFileSync(boundedFileWrite, join(tempDist, "bounded-file-write.mjs"));
   const bundledSkills = join(root, "skills");
   if (existsSync(bundledSkills)) cpSync(bundledSkills, join(tempDist, "skills"), { recursive: true });
+
+  // Stage supported ACP adapter entrypoints and their complete release-local
+  // dependency closure so systemd adapter units run strictly from @ARTIFACT.
+  const stagedScriptsDir = join(tempDist, "scripts");
+  const stagedScriptsLibDir = join(stagedScriptsDir, "lib");
+  mkdirSync(stagedScriptsLibDir, { recursive: true });
+  const adapterFiles = [
+    "acp-hermes-native-adapter.mjs",
+    "hermes-native-runner.py",
+    "acp-stdio-duplex-adapter.mjs",
+    "acp-crush-adapter.mjs",
+  ];
+  for (const file of adapterFiles) {
+    const srcPath = join(root, "scripts", file);
+    if (!existsSync(srcPath)) throw new Error(`Atomic build candidate missing adapter source ${file}`);
+    copyFileSync(srcPath, join(stagedScriptsDir, file));
+  }
+  const sourceLibDir = join(root, "scripts", "lib");
+  for (const entry of readdirSync(sourceLibDir)) {
+    if (entry.endsWith(".test.mjs") || entry.endsWith(".test.py") || !entry.endsWith(".mjs")) continue;
+    copyFileSync(join(sourceLibDir, entry), join(stagedScriptsLibDir, entry));
+  }
+  const adapterManifest = {
+    version: 1,
+    adapters: [
+      {
+        profile: "hermes-agent",
+        entrypoint: "scripts/acp-hermes-native-adapter.mjs",
+        requiredFiles: ["scripts/hermes-native-runner.py"],
+        defaultPort: 9911,
+        protocolVersions: ["acp-v1"],
+      },
+      {
+        profile: "stdio-duplex",
+        entrypoint: "scripts/acp-stdio-duplex-adapter.mjs",
+        requiredFiles: [],
+        defaultPort: 9922,
+        protocolVersions: ["acp-v1"],
+      },
+      {
+        profile: "crush",
+        entrypoint: "scripts/acp-crush-adapter.mjs",
+        requiredFiles: [],
+        defaultPort: 9925,
+        protocolVersions: ["acp-v1"],
+      },
+    ],
+  };
+  writeFileSync(join(tempDist, "adapter-manifest.json"), JSON.stringify(adapterManifest, null, 2) + "\n", "utf8");
+
   chmodSync(join(tempDist, "cli.js"), 0o755);
 
-  for (const required of ["cli.js", "server.js", "acp-duplex.js", "read-only-execution.mjs", "bounded-file-write.mjs", "build-meta.json", "ui/workspace-app.html", "skills/local-agent-delegation/SKILL.md"]) {
+  for (const required of [
+    "cli.js",
+    "server.js",
+    "acp-duplex.js",
+    "read-only-execution.mjs",
+    "bounded-file-write.mjs",
+    "build-meta.json",
+    "adapter-manifest.json",
+    "scripts/acp-hermes-native-adapter.mjs",
+    "scripts/hermes-native-runner.py",
+    "scripts/acp-stdio-duplex-adapter.mjs",
+    "scripts/acp-crush-adapter.mjs",
+    "ui/workspace-app.html",
+    "skills/local-agent-delegation/SKILL.md",
+  ]) {
     if (required !== "build-meta.json" && !existsSync(join(tempDist, required))) {
       throw new Error(`Atomic build candidate is missing ${required}`);
     }

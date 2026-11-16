@@ -83,3 +83,60 @@ export const ToolCatalogAcceptedNotificationSchema = z.object({
 });
 
 export type ToolCatalogAcceptedNotification = z.infer<typeof ToolCatalogAcceptedNotificationSchema>;
+
+export const REQUIRED_ACP_WORKFLOW_ACTIONS = Object.freeze([
+  "open_workspace",
+  "discover_agents",
+  "call_acp_agent",
+  "submit_to_coding_agent",
+  "get_work_result",
+  "get_acp_run_output",
+  "acknowledge_acp_run_output",
+  "submit_for_review",
+  "provide_review_feedback",
+  "open_approval_center",
+  "list_pending_approvals",
+  "provide_policy_approval",
+  "begin_supervised_work",
+  "update_audit_coverage",
+  "begin_direct_audit",
+  "complete_direct_audit",
+]);
+
+export interface CatalogActionManifestComparison {
+  serverCatalogSha256?: string;
+  serverToolCount: number;
+  hostAckCatalogSha256?: string;
+  hostAckToolCount: number;
+  missingRequiredActions: string[];
+  missingOptionalActions: string[];
+  extraHostActions: string[];
+  hostActionsAvailable: boolean;
+}
+
+export function compareCatalogActionManifest(
+  serverTools: Array<{ name: string }>,
+  hostTools: Array<{ name: string }>,
+  requiredActions: readonly string[] = REQUIRED_ACP_WORKFLOW_ACTIONS,
+): CatalogActionManifestComparison {
+  const serverFp = fingerprintToolCatalog({ tools: serverTools });
+  const hostFp = fingerprintToolCatalog({ tools: hostTools });
+  const serverSet = new Set(serverTools.map((t) => t.name));
+  const hostSet = new Set(hostTools.map((t) => t.name));
+  const requiredSet = new Set(requiredActions);
+
+  const missingRequiredActions = requiredActions.filter((name) => !hostSet.has(name));
+  const missingOptionalActions = [...serverSet].filter((name) => !requiredSet.has(name) && !hostSet.has(name));
+  const extraHostActions = [...hostSet].filter((name) => !serverSet.has(name));
+
+  return {
+    serverCatalogSha256: serverFp?.sha256,
+    serverToolCount: serverTools.length,
+    hostAckCatalogSha256: hostFp?.sha256,
+    hostAckToolCount: hostTools.length,
+    missingRequiredActions,
+    missingOptionalActions,
+    extraHostActions,
+    hostActionsAvailable: missingRequiredActions.length === 0,
+  };
+}

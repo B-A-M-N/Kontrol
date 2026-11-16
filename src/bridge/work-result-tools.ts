@@ -767,7 +767,9 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       },
       outputSchema: {
         sessionId: z.string(),
-        completed: z.boolean(),
+        inspectionReadyForReview: z.boolean(),
+        reviewApproved: z.boolean(),
+        auditComplete: z.boolean(),
         auditLifecycleState: z.string(),
         blockingReasons: z.array(z.string()),
       },
@@ -800,7 +802,9 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           }],
           structuredContent: {
             sessionId,
-            completed: false,
+            inspectionReadyForReview: false,
+            reviewApproved: false,
+            auditComplete: false,
             auditLifecycleState: evaluation.auditLifecycleState,
             blockingReasons: evaluation.blockingReasons,
           },
@@ -815,7 +819,9 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         }],
         structuredContent: {
           sessionId,
-          completed: true,
+          inspectionReadyForReview: true,
+          reviewApproved: false,
+          auditComplete: false,
           auditLifecycleState: evaluation.auditLifecycleState,
           blockingReasons: [],
         },

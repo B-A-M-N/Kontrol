@@ -714,6 +714,9 @@ export function createReviewWorkflowService(
     if (input.verdict === "approve" && (session.taskKind === "audit" || session.taskContract?.requireCompleteReport)) {
       const missionPacket = missionLedger?.getPacket(input.sessionId);
       const missionReceipt = missionLedger?.getResultReceipt(input.sessionId);
+      const directReportEvent = typeof eventStore.getLatestEventByTypesForSession === "function"
+        ? eventStore.getLatestEventByTypesForSession(input.sessionId, ["audit.direct_report.recorded"])
+        : undefined;
       const auditCompletion = evaluateWorkSessionAuditCompletion({
         session,
         run: agentRegistry.getRunByWorkSessionId(input.sessionId),
@@ -721,7 +724,7 @@ export function createReviewWorkflowService(
         observedToolEvents: workSessions.getToolEvents(input.sessionId, 200),
         criterionStates: missionPacket?.criterionStates,
         evidenceIds: missionReceipt?.verificationEvidenceIds,
-        completionReportId: missionReceipt?.completionReport?.id,
+        completionReportId: missionReceipt?.completionReport?.id ?? directReportEvent?.id,
         allowPendingSessionApproval: true,
       });
       if (!auditCompletion.completionEligible) {

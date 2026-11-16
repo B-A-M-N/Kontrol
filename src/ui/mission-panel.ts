@@ -56,17 +56,57 @@ export function renderAuditCoveragePanel(view: WorkSessionViewState): HTMLElemen
       ? "Completion eligibility: eligible for reviewer approval."
       : `Completion eligibility: blocked (${audit.blockingReasons.join(", ") || "requirements outstanding"}).`,
   }));
-  if (view.runId && audit.reportDeliveryState && audit.reportDeliveryState !== "report_delivered") {
-    const loadBtn = element("button", { className: "feedback-btn changes", type: "button", text: "Load full audit report" });
+  const needsReportLoad = Boolean(
+    view.runId && (
+      (audit.reportDeliveryState && audit.reportDeliveryState !== "report_delivered")
+      || audit.blockingReasons.includes("report_not_acknowledged")
+    ),
+  );
+  if (needsReportLoad) {
+    const label = audit.reportDeliveryState === "report_delivered"
+      ? "Acknowledge full audit report"
+      : "Load & acknowledge full audit report";
+    const loadBtn = element("button", { className: "feedback-btn changes", type: "button", text: label });
     loadBtn.addEventListener("click", () => {
-      if (!host?.getApp()) return;
+      if (!host?.getApp() || !view.runId) return;
+      const targetRunId = view.runId;
       loadBtn.setAttribute("disabled", "true");
-      void host.callServerToolChecked({ name: "get_acp_run_output", arguments: { runId: view.runId, offset: 0, limit: 65536 } })
-        .then(() => host.refreshMission(view))
-        .catch((error) => {
-          view.notice = { tone: "error", message: `Full report retrieval failed: ${error instanceof Error ? error.message : String(error)}` };
-          host.scheduleRender();
-        });
+      void (async () => {
+        let offset = 0;
+        let lastSha = "";
+        let deliveryState = audit.reportDeliveryState ?? "execution_completed";
+        for (let pageCount = 0; pageCount < 256; pageCount++) {
+          if (view.runId !== targetRunId) {
+            throw new Error("Active run changed during report retrieval; aborted stale load.");
+          }
+          const res = await host.callServerToolChecked({
+            name: "get_acp_run_output",
+            arguments: { runId: targetRunId, offset, limit: 65536 },
+          });
+          const page = res.structuredContent as {
+            nextOffset?: number;
+            contentSha256?: string;
+            reportDeliveryState?: string;
+          } | undefined;
+          if (!page?.contentSha256) throw new Error("ACP output page returned no contentSha256.");
+          lastSha = page.contentSha256;
+          deliveryState = page.reportDeliveryState ?? deliveryState;
+          if (page.nextOffset === undefined) break;
+          if (page.nextOffset <= offset) throw new Error("ACP output pagination did not advance offset.");
+          offset = page.nextOffset;
+        }
+        if (deliveryState === "report_delivered" && lastSha) {
+          await host.callServerToolChecked({
+            name: "acknowledge_acp_run_output",
+            arguments: { runId: targetRunId, contentSha256: lastSha },
+          });
+        }
+        await host.refreshMission(view);
+      })().catch((error) => {
+        loadBtn.removeAttribute("disabled");
+        view.notice = { tone: "error", message: `Full report retrieval failed: ${error instanceof Error ? error.message : String(error)}` };
+        host.scheduleRender();
+      });
     });
     panel.append(loadBtn);
   }
@@ -126,7 +166,7 @@ export function renderMissionPanel(view: WorkSessionViewState): HTMLElement {
   for (const item of progress) panel.append(element("div", { className: "approval-detail", text: item }));
   const blockers = packet.approval.reasons;
   if (blockers.length) {
-    panel.append(element("div", { className: "feedback-error", text: `Mission approval blocked: ${blockers.join("; ")}` }));
+    panel.append(element("div", { className: "feedback-error", text: `Mission predicate unmet (not a pending policy approval): ${blockers.join("; ")}` }));
   } else {
     panel.append(element("div", { className: "feedback-submitted", text: "Mission evidence is complete and approval is available." }));
   }

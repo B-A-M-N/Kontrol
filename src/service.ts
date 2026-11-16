@@ -585,7 +585,16 @@ function validateServiceComponents(components: unknown): KontrolServiceComponent
     if (entry.port !== undefined && (!Number.isInteger(entry.port) || entry.port < 1 || entry.port > 65535)) {
       throw new Error(`serviceComponents[${name}].port must be a TCP port number.`);
     }
-    return { name: name!, kind: entry.kind, command: entry.command, ...(entry.port !== undefined ? { port: entry.port } : {}) };
+    if (entry.required !== undefined && typeof entry.required !== "boolean") {
+      throw new Error(`serviceComponents[${name}].required must be a boolean.`);
+    }
+    return {
+      name: name!,
+      kind: entry.kind,
+      command: entry.command,
+      ...(entry.port !== undefined ? { port: entry.port } : {}),
+      ...(entry.required !== undefined ? { required: entry.required } : {}),
+    };
   });
 }
 
@@ -780,6 +789,16 @@ function writeUnit(paths: ServicePaths, state: InstalledServiceState, components
   // P1.9: auxiliary component units + the grouping target. Units removed from
   // the configuration are deleted so the installed unit set matches exactly.
   const configRoot = dirname(paths.unitPath);
+  for (const component of components) {
+    if (component.kind !== "adapter") continue;
+    for (const part of component.command) {
+      if (!part.includes("@ARTIFACT")) continue;
+      const resolvedPart = resolve(part.replaceAll("@ARTIFACT", state.artifactPath));
+      if (!existsSync(resolvedPart)) {
+        throw new Error(`Refusing service installation: adapter "${component.name}" entrypoint is missing at ${resolvedPart}.`);
+      }
+    }
+  }
   mkdirSync(configRoot, { recursive: true, mode: 0o700 });
   const activeNames = new Set<string>([paths.serviceName]);
   for (const component of components) {

@@ -25,6 +25,7 @@ export interface KontrolServiceComponent {
   kind: "adapter" | "tunnel";
   command: string[];
   port?: number;
+  required?: boolean;
 }
 
 export interface KontrolUserConfig {

@@ -154,7 +154,12 @@ try {
       const orderedNames = listed.tools.map((tool: { name: string }) => tool.name);
       for (const critical of CRITICAL_CHATGPT_WORKFLOW_TOOLS) {
         const at = orderedNames.indexOf(critical);
-        if (at < 0) continue; // mode-excluded (e.g. minimal toolMode); order only constrains served tools
+        if (at < 0) {
+          if (mode === "full") {
+            assert.fail(`full mode acp_enabled surface is missing critical workflow tool: ${critical}`);
+          }
+          continue; // mode-excluded (e.g. minimal toolMode)
+        }
         assert.ok(at < 55, `${mode} critical workflow tool ${critical} must be within the first 55 tools (found at ${at + 1})`);
       }
       assert.ok(fingerprint, `${mode} tools/list catalog must be fingerprintable`);
