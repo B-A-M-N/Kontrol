@@ -197,16 +197,44 @@ try {
     "hermes-native-runner.py",
     "acp-stdio-duplex-adapter.mjs",
     "acp-crush-adapter.mjs",
+    "hermes-acp-compat/sitecustomize.py",
   ];
   for (const file of adapterFiles) {
     const srcPath = join(root, "scripts", file);
     if (!existsSync(srcPath)) throw new Error(`Atomic build candidate missing adapter source ${file}`);
-    copyFileSync(srcPath, join(stagedScriptsDir, file));
+    const destPath = join(stagedScriptsDir, file);
+    mkdirSync(resolve(destPath, ".."), { recursive: true });
+    if (file === "acp-stdio-duplex-adapter.mjs") {
+      const rewritten = readFileSync(srcPath, "utf8").replace(
+        'new URL("../dist/acp-duplex.js", import.meta.url)',
+        'new URL("../acp-duplex.js", import.meta.url)',
+      );
+      writeFileSync(destPath, rewritten);
+    } else {
+      copyFileSync(srcPath, destPath);
+    }
   }
+  const adapterRuntimeLibFiles = [
+    "acp-agent-identity.mjs",
+    "acp-worker-token.mjs",
+    "adapter-diagnostics.mjs",
+    "adapter-dispatch-receipts.mjs",
+    "adapter-event-spool.mjs",
+    "adapter-http.mjs",
+    "bounded-file-write.mjs",
+    "hermes-acp-entry.mjs",
+    "hermes-python-runtime.mjs",
+    "hermes-stop-reason.mjs",
+    "managed-agent-process.mjs",
+    "read-only-execution.mjs",
+    "tool-environment.mjs",
+    "workspace-lease.mjs",
+  ];
   const sourceLibDir = join(root, "scripts", "lib");
-  for (const entry of readdirSync(sourceLibDir)) {
-    if (entry.endsWith(".test.mjs") || entry.endsWith(".test.py") || !entry.endsWith(".mjs")) continue;
-    copyFileSync(join(sourceLibDir, entry), join(stagedScriptsLibDir, entry));
+  for (const entry of adapterRuntimeLibFiles) {
+    const srcPath = join(sourceLibDir, entry);
+    if (!existsSync(srcPath)) throw new Error(`Atomic build candidate missing adapter lib ${entry}`);
+    copyFileSync(srcPath, join(stagedScriptsLibDir, entry));
   }
   const adapterManifest = {
     version: 1,
@@ -214,7 +242,10 @@ try {
       {
         profile: "hermes-agent",
         entrypoint: "scripts/acp-hermes-native-adapter.mjs",
-        requiredFiles: ["scripts/hermes-native-runner.py"],
+        requiredFiles: [
+          "scripts/hermes-native-runner.py",
+          "scripts/hermes-acp-compat/sitecustomize.py",
+        ],
         defaultPort: 9911,
         protocolVersions: ["acp-v1"],
       },

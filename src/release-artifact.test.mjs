@@ -29,6 +29,7 @@ function lstatIfPresent(path) {
 
 function writeRequiredFiles(artifact) {
   mkdirSync(join(artifact, "ui"), { recursive: true });
+  mkdirSync(join(artifact, "scripts"), { recursive: true });
   const workspaceAppHtml = "<!doctype html>\n";
   writeFileSync(join(artifact, "build-meta.json"), JSON.stringify({
     buildId: "fixture",
@@ -40,7 +41,19 @@ function writeRequiredFiles(artifact) {
     workspaceAppBuildId: createHash("sha256").update(workspaceAppHtml).digest("hex").slice(0, 12),
     workspaceAppHistory: [],
   }) + "\n");
-  for (const file of ["cli.js", "server.js", "acp-duplex.js", "read-only-execution.mjs", "acp-worker-token.mjs"]) {
+  writeFileSync(join(artifact, "adapter-manifest.json"), JSON.stringify({
+    version: 1,
+    adapters: [
+      {
+        profile: "hermes-agent",
+        entrypoint: "scripts/acp-hermes-native-adapter.mjs",
+        requiredFiles: [],
+        defaultPort: 9911,
+        protocolVersions: ["acp-v1"],
+      },
+    ],
+  }) + "\n");
+  for (const file of ["cli.js", "server.js", "acp-duplex.js", "read-only-execution.mjs", "acp-worker-token.mjs", "scripts/acp-hermes-native-adapter.mjs"]) {
     writeFileSync(join(artifact, file), "export {};\n");
   }
   writeFileSync(join(artifact, "ui", "workspace-app.html"), workspaceAppHtml);
