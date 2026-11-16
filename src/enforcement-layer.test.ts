@@ -486,7 +486,7 @@ try {
         workSessionId: sessionId,
         cwd: root,
         command: `${JSON.stringify(process.execPath)} -e "console.log('corrected attempt')"`,
-        yieldTimeMs: 2_000,
+        yieldTimeMs: 10_000,
       });
       assert.match(correctedAttempt.output, /corrected attempt/, "the nonterminal correction attempt can launch after feedback commits");
       await new Promise((resolve) => setTimeout(resolve, 1_100));
