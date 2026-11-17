@@ -52,7 +52,10 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
     result: { content: ToolContent[]; isError?: boolean },
     startedAt: number,
   ): void {
-    if (!workSessions || !config.acpEnabled || !eventStore) return;
+    // P0-01: telemetry depends on a bound work session, not on ACP being
+    // enabled — a direct audit created by begin_direct_audit must see its
+    // own inspection events even with ACP disabled.
+    if (!workSessions || !eventStore) return;
     try {
       // Attribution is part of the execution envelope: prefer the work session
       // bound to THIS MCP connection, falling back to the per-transport active

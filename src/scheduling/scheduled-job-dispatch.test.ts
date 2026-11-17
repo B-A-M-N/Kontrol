@@ -118,6 +118,7 @@ try {
     };
     let session: any;
     let workSessionCreates = 0;
+    const scheduledSessionCreateInputs: any[] = [];
     const schedulerConfig = {
       workspaces: {
         getWorkspace: () => ({
@@ -131,6 +132,7 @@ try {
       workSessions: {
         create: (input: any) => {
           workSessionCreates += 1;
+          scheduledSessionCreateInputs.push(input);
           session = { id: "wsess-scheduled-peer", workspaceSessionId: input.workspaceSessionId, status: "in_progress" };
           return session;
         },
@@ -157,6 +159,17 @@ try {
     const first = await dispatchScheduledJob(schedulerConfig, scheduledStore, scheduledJob, dispatchOptions);
     assert.equal(first.status, "dispatched");
     assert.equal(first.workSessionId, "wsess-scheduled-peer");
+    // P0-02: the scheduled read-only audit session is server-classified as an
+    // audit with a durable contract and complete-report requirement.
+    {
+      const created = scheduledSessionCreateInputs[0];
+      assert.ok(created, "the dispatch created its work session with a recorded input");
+      assert.equal(created.taskKind, "audit");
+      assert.equal(created.completionPolicy, "webui_approval_required");
+      assert.equal(created.taskContract?.taskKind, "audit");
+      assert.equal(created.taskContract?.requireCompleteReport, true);
+      assert.ok((created.taskContract?.requiredComponents ?? []).length > 0, "the audit contract carries required areas");
+    }
     const firstPeerJobId = first.probeResult?.peerJobId as string;
     assert.match(firstPeerJobId, /^job_[0-9a-f-]{36}$/i);
     const firstPeerJob = peerStore.getJob(firstPeerJobId)!;

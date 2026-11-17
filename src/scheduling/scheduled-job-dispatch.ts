@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { callRemoteAgent, probeAgent, selectHealthyAgent } from "../acp-gateway.js";
 import type { ReadOnlyExecutionReceipt } from "../acp-gateway.js";
 import type { BridgeConfig } from "../bridge/context.js";
-import { acquireCheckoutModifyLease, checkoutLeaseMetadata, workSessionInstructions } from "../bridge/shared.js";
+import { acquireCheckoutModifyLease, buildWorkSessionTaskContract, checkoutLeaseMetadata, classifyWorkSessionTaskKind, workSessionInstructions } from "../bridge/shared.js";
 import type { ScheduledJob, ScheduledJobStore } from "./scheduled-job-store.js";
 import type { PeerJobStore } from "../peer/jobs/store.js";
 import { enforcePeerJobsCap } from "../peer/jobs/service.js";
@@ -165,6 +165,12 @@ export async function dispatchScheduledJob(
         };
       }
     } else {
+      // P0-02: peer-pull scheduled audits are also server-classified as an
+      // audit with a durable contract and complete-report requirement.
+      const peerTaskKind = job.executionMode === "read_only_audit"
+        ? "audit" as const
+        : classifyWorkSessionTaskKind(undefined, job.executionMode);
+      const peerTaskContract = buildWorkSessionTaskContract(instruction, { taskKind: peerTaskKind });
       const created = config.workSessions.create({
         workspaceSessionId,
         submittedBy: "scheduler",
@@ -172,6 +178,8 @@ export async function dispatchScheduledJob(
         completionPolicy: "webui_approval_required",
         ownerContextId: job.ownerContextId,
         principalId: job.principalId,
+        taskKind: peerTaskKind,
+        taskContract: peerTaskContract,
       });
       workSessionId = created.id;
       createdWorkSessionThisAttempt = true;
@@ -344,6 +352,16 @@ export async function dispatchScheduledJob(
     ? job.instructionJson.instructions
     : "Perform the scheduled bounded task and report results with execution receipts.";
 
+  // P0-02: a scheduled read-only audit is server-classified as an audit with
+  // a durable task contract and complete-report requirement. These properties
+  // are derived from the execution mode, never from request arguments, so a
+  // worker cannot weaken its own completion gate.
+  const scheduledTaskKind = job.executionMode === "read_only_audit"
+    ? "audit" as const
+    : classifyWorkSessionTaskKind(undefined, job.executionMode);
+  const scheduledTaskContract = buildWorkSessionTaskContract(instruction, {
+    taskKind: scheduledTaskKind,
+  });
   const created = config.workSessions.create({
     workspaceSessionId,
     submittedBy: "scheduler",
@@ -351,6 +369,8 @@ export async function dispatchScheduledJob(
     completionPolicy: job.executionMode === "bounded_file_write" ? "agent_completion" : "webui_approval_required",
     ownerContextId: job.ownerContextId,
     principalId: job.principalId,
+    taskKind: scheduledTaskKind,
+    taskContract: scheduledTaskContract,
   });
   const workSessionId = created.id;
   // Bind correlation before the worker can call Kontrol. Publication and

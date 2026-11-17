@@ -93,7 +93,18 @@ try {
     workSessions.updateAuditCoverage(s.id, [
       { area: "src/auth/", status: "inspected", evidenceReferences: ["src/auth/index.ts:10"] },
     ]);
-    const eval1 = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s.id)! });
+    // P0-04: evidence references are fail-closed — without a supplied tool
+    // event history the claimed observation is NOT accepted by default, so
+    // the inspected area counts as unverified evidence.
+    const evalWithoutEvents = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s.id)! });
+    assert.equal(evalWithoutEvents.inspectionComplete, false);
+    assert.deepEqual(evalWithoutEvents.missingComponents, ["src/auth/", "src/billing/"]);
+    const eval1 = evaluateWorkSessionAuditCompletion({
+      session: workSessions.get(s.id)!,
+      observedToolEvents: [
+        { tool: "read", path: "src/auth/index.ts", success: true },
+      ],
+    });
     assert.equal(eval1.inspectionComplete, false);
     assert.equal(eval1.completionEligible, false);
     assert.deepEqual(eval1.missingComponents, ["src/billing/"]);
@@ -280,6 +291,8 @@ try {
       session: workSessions.get(s.id)!,
       run: agentRegistry.getRun(run.runId),
       latestSubmission: sub,
+      // P0-04: qualification consumes the full durable tool-event history.
+      observedToolEvents: workSessions.getAllToolEvents(s.id),
     });
     assert.equal(finalEval.auditLifecycleState, "audit_complete");
   }
@@ -292,7 +305,12 @@ try {
       { area: "src/b.ts", status: "blocked", blockerReason: "upstream sandbox unavailable", evidenceReferences: ["err-1"] },
     ]);
     workSessions.updateStatus(s.id, "awaiting_review");
-    const eval10 = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s.id)! });
+    const eval10 = evaluateWorkSessionAuditCompletion({
+      session: workSessions.get(s.id)!,
+      // P0-04: the inspected area is proven by a successful tool event; the
+      // blocked area is documented by its blocker reason instead.
+      observedToolEvents: [{ tool: "read", path: "src/a.ts", success: true }],
+    });
     assert.equal(eval10.inspectionComplete, true);
     assert.equal(eval10.verificationComplete, false);
     assert.equal(eval10.completionEligible, false);
@@ -308,7 +326,10 @@ try {
     ]);
     workSessions.updateStatus(s1.id, "awaiting_review");
     workSessions.updateStatus(s2.id, "awaiting_review");
-    const e1 = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s1.id)! });
+    const e1 = evaluateWorkSessionAuditCompletion({
+      session: workSessions.get(s1.id)!,
+      observedToolEvents: [{ tool: "read", path: "m1.ts", success: true }],
+    });
     const e2 = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s2.id)! });
     assert.equal(e1.inspectionComplete, true);
     assert.equal(e2.inspectionComplete, false);
@@ -476,7 +497,103 @@ try {
     db15.close();
   }
 
-  console.log("audit-execution-enforcement.test.ts: all 15 negative-control assertions passed");
+  // 16. Failed tool events can never validate evidence; blocked-only audits
+  // finish their report without ever claiming verification; a successful
+  // observation older than a short tail stays valid with full history.
+  {
+    const db16 = openDatabase(stateDir);
+    const ws16 = createWorkSessionManager(db16);
+    const mk = (title: string) => ws16.create({
+      workspaceSessionId: ws.id,
+      submittedBy: "direct-audit",
+      title,
+      completionPolicy: "webui_approval_required",
+      taskKind: "audit",
+      taskContract: buildWorkSessionTaskContract("Audit src/auth/.", {
+        taskKind: "audit",
+        requiredComponents: ["src/auth/"],
+      }),
+    });
+
+    const sFail = mk("Failed read evidence");
+    ws16.updateAuditCoverage(sFail.id, [
+      { area: "src/auth/", status: "inspected", evidenceReferences: ["src/auth/index.ts"] },
+    ]);
+    ws16.logToolEvent({
+      workSessionId: sFail.id,
+      workspaceSessionId: ws.id,
+      tool: "read",
+      inputJson: JSON.stringify({ path: "src/auth/index.ts" }),
+      path: "src/auth/index.ts",
+      success: false,
+      elapsedMs: 3,
+    });
+    const evalFail = evaluateWorkSessionAuditCompletion({
+      session: ws16.get(sFail.id)!,
+      observedToolEvents: ws16.getAllToolEvents(sFail.id),
+    });
+    assert.equal(evalFail.inspectionComplete, false, "a failed read can never validate evidence");
+    assert.ok(evalFail.blockingReasons.some((r) => r.includes("unverified_evidence:src/auth/")));
+
+    const sBlocked = mk("Blockers finish the report without verification");
+    ws16.updateAuditCoverage(sBlocked.id, [
+      { area: "src/auth/", status: "blocked", blockerReason: "sandbox unavailable" },
+    ]);
+    ws16.logToolEvent({
+      workSessionId: sBlocked.id,
+      workspaceSessionId: ws.id,
+      tool: "read",
+      inputJson: JSON.stringify({ path: "src/other.ts" }),
+      path: "src/other.ts",
+      success: true,
+      elapsedMs: 3,
+    });
+    const evalBlocked = evaluateWorkSessionAuditCompletion({
+      session: ws16.get(sBlocked.id)!,
+      observedToolEvents: ws16.getAllToolEvents(sBlocked.id),
+      completionReportId: "evt-report-1",
+      allowPendingSessionApproval: true,
+    });
+    assert.equal(evalBlocked.coverageAccountedFor, true, "a documented blocker accounts for its area");
+    assert.equal(evalBlocked.completionEligible, true, "an accounted-for audit with blockers may complete its report");
+    assert.equal(evalBlocked.verificationComplete, false, "blockers never pass verification");
+    assert.equal(evalBlocked.releaseQualified, false);
+    assert.equal(evalBlocked.auditLifecycleState, "report_complete_with_blockers");
+
+    const sOld = mk("Evidence older than a short tail stays valid");
+    for (let i = 0; i < 250; i++) {
+      ws16.logToolEvent({
+        workSessionId: sOld.id,
+        workspaceSessionId: ws.id,
+        tool: "grep",
+        inputJson: JSON.stringify({ pattern: `noise-${i}` }),
+        success: true,
+        elapsedMs: 1,
+      });
+    }
+    ws16.updateAuditCoverage(sOld.id, [
+      { area: "src/auth/", status: "inspected", evidenceReferences: ["src/auth/index.ts"] },
+    ]);
+    ws16.logToolEvent({
+      workSessionId: sOld.id,
+      workspaceSessionId: ws.id,
+      tool: "read",
+      inputJson: JSON.stringify({ path: "src/auth/index.ts" }),
+      path: "src/auth/index.ts",
+      success: true,
+      elapsedMs: 2,
+    });
+    const evalOld = evaluateWorkSessionAuditCompletion({
+      session: ws16.get(sOld.id)!,
+      observedToolEvents: ws16.getAllToolEvents(sOld.id),
+      completionReportId: "evt-report-2",
+      allowPendingSessionApproval: true,
+    });
+    assert.equal(evalOld.coverageAccountedFor, true, "evidence older than any short tail qualifies with full history");
+    db16.close();
+  }
+
+  console.log("audit-execution-enforcement.test.ts: all 16 negative-control assertions passed");
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });
 }

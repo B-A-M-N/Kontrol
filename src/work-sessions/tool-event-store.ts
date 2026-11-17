@@ -111,6 +111,16 @@ export function createWorkSessionToolEventStore(db: DatabaseHandle) {
     getToolEvents(workSessionId: string, limit = 50): ToolEvent[] {
       return this.getRecentToolEvents(workSessionId, limit);
     },
+
+    /**
+     * P0-04: complete bounded history for authoritative evidence
+     * qualification. Evidence validation must not depend on a fixed 200-event
+     * tail; the ceiling keeps the query bounded while covering sessions whose
+     * evidence sits older than any short tail.
+     */
+    getAllToolEvents(workSessionId: string, limit = 5000): ToolEvent[] {
+      return this.getRecentToolEvents(workSessionId, limit);
+    },
   };
 }
 

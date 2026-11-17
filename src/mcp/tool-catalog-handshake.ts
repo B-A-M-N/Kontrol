@@ -103,6 +103,34 @@ export const REQUIRED_ACP_WORKFLOW_ACTIONS = Object.freeze([
   "complete_direct_audit",
 ]);
 
+// P0: role-specific required-action sets. A reviewer connection must not be
+// certified complete while reviewer-only actions are absent, and a worker
+// connection must not be certified complete while worker-only actions are
+// absent; the union alone can hide exactly the role's missing surface.
+export const REQUIRED_REVIEWER_WORKFLOW_ACTIONS = Object.freeze([
+  "open_workspace",
+  "discover_agents",
+  "submit_to_coding_agent",
+  "get_work_result",
+  "provide_review_feedback",
+  "open_approval_center",
+  "list_pending_approvals",
+  "provide_policy_approval",
+  "begin_supervised_work",
+  "update_audit_coverage",
+  "begin_direct_audit",
+  "complete_direct_audit",
+]);
+
+export const REQUIRED_WORKER_WORKFLOW_ACTIONS = Object.freeze([
+  "open_workspace",
+  "get_work_result",
+  "get_acp_run_output",
+  "acknowledge_acp_run_output",
+  "submit_for_review",
+  "update_audit_coverage",
+]);
+
 export interface CatalogActionManifestComparison {
   serverCatalogSha256?: string;
   serverToolCount: number;

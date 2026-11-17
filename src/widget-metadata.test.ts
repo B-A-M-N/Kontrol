@@ -36,7 +36,10 @@ try {
     import("./bridge/shared.js"),
   ]);
   const bridgeCallableMeta = workspaceAppModelAndAppMeta() as { ui?: Record<string, unknown>; "openai/outputTemplate"?: string };
-  assert.deepEqual(bridgeCallableMeta.ui?.visibility, ["app"], "bridge data tools remain callable from the Workspace App");
+  // P0 correction: workflow tools stay Workspace-App-callable AND
+  // model-callable; the old app-only visibility hid the review/delegation
+  // workflow from the model entirely.
+  assert.deepEqual(bridgeCallableMeta.ui?.visibility, ["model", "app"], "bridge workflow tools remain callable from the Workspace App and the model");
   assert.equal(bridgeCallableMeta.ui?.resourceUri, undefined, "bridge data tools must not select the Workspace App renderer");
   assert.equal(bridgeCallableMeta["openai/outputTemplate"], undefined, "bridge data tools must not advertise a ChatGPT renderer");
   mkdirSync(join(root, "src"), { recursive: true });
@@ -109,7 +112,9 @@ try {
         assert.ok(approvalCenterUi?.resourceUri, "open_approval_center is a deliberate render entry point");
         assert.equal(approvalCenterMeta?.["openai/outputTemplate"], appResources.OPENAI_WORKSPACE_APP_URI);
         const pendingApprovalsUi = byName.get("list_pending_approvals")?._meta?.ui as { resourceUri?: string; visibility?: string[] } | undefined;
-        assert.deepEqual(pendingApprovalsUi?.visibility, ["app"], "pending approval data remains callable from the app");
+        // P0 correction: approval data tools stay app-callable AND
+        // model-callable; the old app-only visibility hid them from the model.
+        assert.deepEqual(pendingApprovalsUi?.visibility, ["model", "app"], "pending approval data remains callable from the app and the model");
         assert.equal(pendingApprovalsUi?.resourceUri, undefined, "approval data must not select the app renderer");
       }
       const workspaceAppResource = appResources.workspaceAppResourceMeta();

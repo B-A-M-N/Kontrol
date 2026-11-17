@@ -20,6 +20,7 @@ export type AuditLifecycleState =
   | "intermediate_report_delivered"
   | "inspection_complete"
   | "inspection_blocked"
+  | "report_complete_with_blockers"
   | "implementation_verified"
   | "reviewer_approved"
   | "audit_complete";
@@ -41,6 +42,7 @@ export interface AuditCompletenessContract {
   source: string;
   revision: string;
   inspectionComplete: boolean;
+  coverageAccountedFor: boolean;
   verificationComplete: boolean;
   releaseQualified: boolean;
   completionEligible: boolean;
@@ -187,8 +189,13 @@ export function evaluateAuditCompleteness(
     }
   }
 
-  const completionEligible = inspectionComplete
-    && blockedComponents.length === 0
+  // P0-05: an audit that documented every area as inspected OR explicitly
+  // blocked has accounted for its scope and may complete its report. That is
+  // distinct from verification success: documented blockers keep the audit
+  // eligible for report completion but never for verification or release
+  // qualification, so the system never rewards suppressing blockers.
+  const coverageAccountedFor = inspectionComplete;
+  const completionEligible = coverageAccountedFor
     && reportSatisfied;
 
   let auditLifecycleState: AuditLifecycleState;
@@ -198,6 +205,8 @@ export function evaluateAuditCompleteness(
     auditLifecycleState = "reviewer_approved";
   } else if (verificationComplete) {
     auditLifecycleState = "implementation_verified";
+  } else if (coverageAccountedFor && reportSatisfied && blockedComponents.length > 0) {
+    auditLifecycleState = "report_complete_with_blockers";
   } else if (blockedComponents.length > 0 && missingComponents.length === 0 && inProgressComponents.length === 0) {
     auditLifecycleState = "inspection_blocked";
   } else if (inspectionComplete && reportSatisfied) {
@@ -212,6 +221,7 @@ export function evaluateAuditCompleteness(
     source: input.source,
     revision: input.revision,
     inspectionComplete,
+    coverageAccountedFor,
     verificationComplete,
     releaseQualified,
     completionEligible,
@@ -265,6 +275,7 @@ export function evaluateWorkSessionAuditCompletion(params: {
     path?: string;
     inputJson?: string;
     outputSummary?: string;
+    success?: boolean;
   }>;
   criterionStates?: Array<{ criterionId: string; status: string }>;
   evidenceIds?: string[];
@@ -303,8 +314,12 @@ export function evaluateWorkSessionAuditCompletion(params: {
       : []),
   ]);
 
+  // P0-04: only SUCCESSFUL tool observations count as evidence. A failed
+  // read/grep can never validate a claimed inspection, and tokens are built
+  // exclusively from successful events.
+  const successfulToolEvents = (params.observedToolEvents ?? []).filter((e) => e.success !== false);
   const observedTokens = uniqueNonEmpty([
-    ...(params.observedToolEvents ?? []).flatMap((e) => [e.path, e.tool, e.inputJson]),
+    ...successfulToolEvents.flatMap((e) => [e.path, e.tool, e.inputJson]),
     ...(latestSubmission?.files ?? []).map((f) => f.path),
     ...(params.evidenceIds ?? []),
     ...(params.completionReportId ? [params.completionReportId] : []),
@@ -312,7 +327,11 @@ export function evaluateWorkSessionAuditCompletion(params: {
     ...(run?.runId ? [run.runId] : []),
   ]);
   const validateEvidenceRef = (ref: string): boolean => {
-    if (params.observedToolEvents === undefined) return true;
+    // P0-04: fail-closed. When no tool-event history was supplied, evidence
+    // references are NOT accepted by default — the caller must prove the
+    // observation through the event store (use getAllToolEvents for the
+    // complete bounded history, not a fixed tail).
+    if (params.observedToolEvents === undefined) return false;
     const baseTarget = ref.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
     return observedTokens.some((token) => {
       const normalized = token.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();

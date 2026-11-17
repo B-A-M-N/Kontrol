@@ -30,8 +30,31 @@ export interface LiveWaiterRegistry {
   has(sessionId: string): boolean;
 }
 
+// P0: workflow tools must stay MODEL-callable. The blanket app-only
+// visibility ("ui.visibility: ["app"]") hid the entire review/delegation
+// workflow from hosts that honor visibility, so the model could not call
+// submit_to_coding_agent, provide_review_feedback, provide_policy_approval,
+// or the audit tools at all. Role-specific helpers now state intent
+// explicitly; the shared name keeps the same call sites. Workflow tools
+// never select the Workspace App renderer (no resourceUri).
+const reviewerWorkflowMetadata = Object.freeze({
+  ui: Object.freeze({ visibility: Object.freeze(["model", "app"]) }),
+  "openai/widgetAccessible": true,
+});
+const workerWorkflowMetadata = Object.freeze({
+  ui: Object.freeze({ visibility: Object.freeze(["model"]) }),
+});
+
+export function reviewerWorkflowToolMeta() {
+  return reviewerWorkflowMetadata;
+}
+
+export function workerWorkflowToolMeta() {
+  return workerWorkflowMetadata;
+}
+
 export function workspaceAppModelAndAppMeta() {
-  return workspaceAppCallableToolMeta();
+  return reviewerWorkflowToolMeta();
 }
 
 export function compactMissionPacket(packet: MissionReviewPacket): MissionReviewPacket {

@@ -12,6 +12,7 @@ import {
   workspaceAppCallableToolMeta,
   workspaceAppRenderToolMeta,
 } from "./workspace-app-resource.js";
+import { workspaceAppModelAndAppMeta } from "./bridge/shared.js";
 import { mutationPrincipalId, runWithMutationReceipt, type MutationReceiptStore } from "./mutation-receipts.js";
 import { mcpOwnerContextId } from "./mcp/owner-context.js";
 import { resolveReviewerAuthority, reviewerAuthorityErrorText, type ReviewerAuthority, type ReviewerAuthorityReason } from "./mcp/reviewer-authority.js";
@@ -356,8 +357,18 @@ export function registerPolicyTools(
         workspaceId: z.string().optional().describe("Filter by workspace session ID."),
       },
       outputSchema: {
+        // P0: hosts that drop _meta.card must still see the complete approval
+        // payload; tool + summary mirror the card envelope here.
+        tool: z.string(),
         approvals: z.array(approvalCardSchema),
         count: z.number(),
+        summary: z.object({
+          status: z.string(),
+          count: z.number(),
+          workspaceId: z.string().nullable(),
+          workspaces: z.array(z.object({ workspaceId: z.string(), count: z.number() })),
+          approvals: z.array(approvalCardSchema),
+        }),
         // Explicit workspace binding: the workspace this center is scoped to,
         // or null when pending approvals span several workspaces (or none
         // exist). Never inferred by the client.
@@ -397,7 +408,20 @@ export function registerPolicyTools(
       const scopeSuffix = workspaces.length > 1 ? ` across ${workspaces.length} workspaces` : "";
       return {
         content: [{ type: "text" as const, text: `${approvals.length} pending approval(s)${scopeSuffix}.` }],
-        structuredContent: { approvals, count: approvals.length, workspaceId: resolvedWorkspaceId, workspaces },
+        structuredContent: {
+          tool: "open_approval_center",
+          approvals,
+          count: approvals.length,
+          workspaceId: resolvedWorkspaceId,
+          workspaces,
+          summary: {
+            status: "pending",
+            count: approvals.length,
+            workspaceId: resolvedWorkspaceId,
+            workspaces,
+            approvals,
+          },
+        },
         _meta: {
           tool: "open_approval_center",
           card: {
@@ -422,7 +446,7 @@ export function registerPolicyTools(
         approvals: z.array(approvalCardSchema),
         count: z.number(),
       },
-      _meta: workspaceAppCallableMeta(),
+      _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async ({ workspaceId }) => {
@@ -458,7 +482,7 @@ export function registerPolicyTools(
       outputSchema: {
         approval: approvalStatusSchema,
       },
-      _meta: workspaceAppCallableMeta(),
+      _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async ({ approvalId }) => {
@@ -543,7 +567,7 @@ export function registerPolicyTools(
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: { status: z.string(), approvalId: z.string() },
-      _meta: workspaceAppCallableMeta(),
+      _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     config,
@@ -770,7 +794,7 @@ export function registerPolicyTools(
       outputSchema: { grants: z.array(z.object({
         id: z.string(), principalId: z.string(), scope: z.string(), scopeId: z.string(), approvalKey: z.string(), createdAt: z.string(), expiresAt: z.string().optional(), reviewerId: z.string().optional(),
       })), nextCursor: z.string().optional() },
-      _meta: workspaceAppCallableMeta(),
+      _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async ({ scope, scopeId, workspaceId, afterId, limit }) => {
@@ -811,7 +835,7 @@ export function registerPolicyTools(
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: { status: z.string(), grantId: z.string() },
-      _meta: workspaceAppCallableMeta(),
+      _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     config,
@@ -867,7 +891,7 @@ export function registerPolicyTools(
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: { status: z.string(), scope: z.string(), scopeId: z.string() },
-      _meta: workspaceAppCallableMeta(),
+      _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     config,

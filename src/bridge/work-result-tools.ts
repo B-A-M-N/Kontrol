@@ -13,6 +13,7 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
+import { registerMutationAppTool } from "./app-tool.js";
 import {
   coversFullByteRange,
   extractFinalAcpOutputInfo,
@@ -26,6 +27,7 @@ import {
   assertWorkerSessionBinding,
   buildWorkSessionTaskContract,
   classifyWorkSessionTaskKind,
+  liveConnectionIdentity,
   liveOwnerContextId,
   livePrincipalId,
   requireWorkSessionMutation,
@@ -33,6 +35,8 @@ import {
   reviewerAuthorityDenial,
 } from "./shared.js";
 import { workSessionTerminalOutcome } from "../work-session-lifecycle.js";
+import { TERMINAL_STATUSES as TERMINAL_WORK_SESSION_STATUSES } from "../review-workflow.js";
+import { createHash } from "node:crypto";
 import { z } from "zod/v4";
 
 function parseJsonSafe(text: string | undefined): Record<string, unknown> {
@@ -127,7 +131,7 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
   const directReportEvent = typeof config.eventStore.getLatestEventByTypesForSession === "function"
     ? config.eventStore.getLatestEventByTypesForSession(sessionId, ["audit.direct_report.recorded"])
     : undefined;
-  const observedToolEvents = config.workSessions.getToolEvents(sessionId, 200);
+  const observedToolEvents = config.workSessions.getAllToolEvents(sessionId);
   const auditCompleteness = evaluateWorkSessionAuditCompletion({
     session,
     run,
@@ -703,7 +707,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
     },
   );
 
-  registerAppTool(
+  registerMutationAppTool(
     server,
     "begin_direct_audit",
     {
@@ -714,6 +718,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         task: z.string().min(1),
         requiredComponents: z.array(z.string().min(1)).optional(),
         title: z.string().optional(),
+        clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: {
         sessionId: z.string(),
@@ -723,6 +728,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       _meta: {},
       annotations: { readOnlyHint: false },
     },
+    config,
     async ({ workspaceId, task, requiredComponents, title }) => {
       const denied = reviewerAuthorityDenial(config);
       if (denied) return denied;
@@ -741,6 +747,12 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         taskKind,
         taskContract,
       });
+      // P0-01: bind the audit session to THIS MCP transport so subsequent
+      // inspection telemetry attributes to the audit automatically. The
+      // session keeps its durable owner/principal identity, so a new
+      // transport reattaches explicitly (reattach_direct_audit) instead of
+      // inheriting an unscoped global active session.
+      config.workspaces.setActiveSession(workspaceId, session.id, liveConnectionIdentity(config).mcpSessionId);
       return {
         content: [{
           type: "text" as const,
@@ -755,7 +767,60 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
     },
   );
 
-  registerAppTool(
+  registerMutationAppTool(
+    server,
+    "reattach_direct_audit",
+    {
+      title: "Reattach direct audit session",
+      description: "Bind an existing direct-audit work session to the current MCP transport so subsequent inspection telemetry attributes to that audit. Requires the same authorized owner/principal; foreign conversations and workspaces are rejected.",
+      inputSchema: {
+        sessionId: z.string().min(1),
+        clientMutationId: z.string().min(1).max(200).optional(),
+      },
+      outputSchema: {
+        sessionId: z.string(),
+        workspaceId: z.string(),
+        reattached: z.boolean(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    config,
+    async ({ sessionId }) => {
+      const denied = reviewerAuthorityDenial(config);
+      if (denied) return denied;
+      const session = config.workSessions.get(sessionId);
+      if (!session) {
+        return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
+      }
+      // Authorization: the reattaching transport must carry the same durable
+      // principal or owner context that created the audit. A missing identity
+      // never matches.
+      const owner = liveOwnerContextId(config) ?? config.principalId;
+      const principal = livePrincipalId(config);
+      const ownerMatches = Boolean(session.ownerContextId && owner && session.ownerContextId === owner);
+      const principalMatches = Boolean(session.principalId && principal && session.principalId === principal);
+      if (!ownerMatches && !principalMatches) {
+        return {
+          content: [{ type: "text" as const, text: "Forbidden: this audit belongs to another authorized conversation context." }],
+          isError: true,
+        };
+      }
+      if (TERMINAL_WORK_SESSION_STATUSES.has(session.status)) {
+        return {
+          content: [{ type: "text" as const, text: `Session ${sessionId} is ${session.status}; it can no longer be reattached.` }],
+          isError: true,
+        };
+      }
+      config.workspaces.setActiveSession(session.workspaceSessionId, session.id, liveConnectionIdentity(config).mcpSessionId);
+      return {
+        content: [{ type: "text" as const, text: `Audit session ${sessionId} reattached to this transport; tool telemetry now attributes to it.` }],
+        structuredContent: { sessionId, workspaceId: session.workspaceSessionId, reattached: true },
+      };
+    },
+  );
+
+  registerMutationAppTool(
     server,
     "complete_direct_audit",
     {
@@ -764,6 +829,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       inputSchema: {
         sessionId: z.string().min(1),
         reportSummary: z.string().min(1),
+        clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: {
         sessionId: z.string(),
@@ -772,10 +838,12 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         auditComplete: z.boolean(),
         auditLifecycleState: z.string(),
         blockingReasons: z.array(z.string()),
+        submissionId: z.string().optional(),
       },
       _meta: {},
       annotations: { readOnlyHint: false },
     },
+    config,
     async ({ sessionId, reportSummary }) => {
       const access = requireWorkSessionMutation(config, sessionId);
       if (access) return access;
@@ -790,10 +858,29 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       });
       const evaluation = evaluateWorkSessionAuditCompletion({
         session,
-        observedToolEvents: config.workSessions.getToolEvents(sessionId, 200),
+        observedToolEvents: config.workSessions.getAllToolEvents(sessionId),
         completionReportId: reportEvent.id,
         allowPendingSessionApproval: true,
       });
+      // P0-03: an idempotent redelivery after a lost MCP response must not
+      // duplicate the report event or submission. A session already carrying
+      // this exact report in awaiting_review returns its existing state.
+      if (session.status === "awaiting_review") {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Direct audit ${sessionId} report is already recorded and awaiting reviewer approval.`,
+          }],
+          structuredContent: {
+            sessionId,
+            inspectionReadyForReview: true,
+            reviewApproved: false,
+            auditComplete: false,
+            auditLifecycleState: evaluation.auditLifecycleState,
+            blockingReasons: [],
+          },
+        };
+      }
       if (!evaluation.completionEligible) {
         return {
           content: [{
@@ -811,11 +898,52 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           isError: true,
         };
       }
-      config.workSessions.updateStatus(sessionId, "awaiting_review");
+      // P0-03: finalization creates an immutable, approvable review
+      // submission bound to the report hash and coverage evaluation, then the
+      // authoritative workflow service performs the atomic awaiting_review
+      // transition. A read-only audit report is a distinct submission shape:
+      // no diff, no additions/removals.
+      const reportSha256 = createHash("sha256").update("utf8:" + reportSummary).digest("hex");
+      let submissionId: string | undefined;
+      try {
+        const submitted = await config.reviewWorkflow.submitForReview({
+          workSessionId: sessionId,
+          message: `Direct audit report (${evaluation.auditLifecycleState})\n\n${reportSummary}`,
+          summaryJson: JSON.stringify({
+            kind: "audit_report",
+            reportSha256,
+            reportEventId: reportEvent.id,
+            auditLifecycleState: evaluation.auditLifecycleState,
+            coverage: evaluation.coverage,
+            evidenceReferences: evaluation.evidenceReferences,
+            blockers: evaluation.coverage.blockedComponents,
+          }),
+          files: 0,
+          additions: 0,
+          removals: 0,
+        });
+        submissionId = submitted.submissionId;
+      } catch (error) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Direct audit ${sessionId} report validated (${evaluation.auditLifecycleState}) but review submission failed: ${error instanceof Error ? error.message : String(error)}`,
+          }],
+          structuredContent: {
+            sessionId,
+            inspectionReadyForReview: true,
+            reviewApproved: false,
+            auditComplete: false,
+            auditLifecycleState: evaluation.auditLifecycleState,
+            blockingReasons: [],
+          },
+          isError: true,
+        };
+      }
       return {
         content: [{
           type: "text" as const,
-          text: `Direct audit ${sessionId} inspection & report verified; awaiting reviewer approval.`,
+          text: `Direct audit ${sessionId} report submitted for review as ${submissionId} (${evaluation.auditLifecycleState}).`,
         }],
         structuredContent: {
           sessionId,
@@ -824,6 +952,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           auditComplete: false,
           auditLifecycleState: evaluation.auditLifecycleState,
           blockingReasons: [],
+          submissionId,
         },
       };
     },

@@ -395,18 +395,29 @@ export function renderSessionSwitcher(container: HTMLElement): void {
       const bt = Date.parse(b.updatedAt ?? "") || 0;
       return bt - at || b.lastSeq - a.lastSeq;
     });
-  if (approvalCenter && approvalCenter.policyApprovals.size > 0) {
-    const button = element("button", {
-      className: `session-switcher-item${host.getSelectedWorkSessionId() === approvalCenter.workSessionId ? " selected" : ""}`,
-      type: "button",
-      text: `Workspace approvals · ${approvalCenter.policyApprovals.size}`,
-      ariaPressed: String(host.getSelectedWorkSessionId() === approvalCenter.workSessionId),
-    });
-    button.dataset.focusKey = `session:${approvalCenter.workSessionId}`;
-    button.addEventListener("click", () => selectWorkSession(approvalCenter.workSessionId));
-    container.append(button);
-  }
   if (host.getActiveWorkspaceId()) {
+    // P0: the approval interface is always reachable. The pending count is
+    // shown when known; selecting the entry with no locally known pending
+    // approvals triggers an authoritative rehydrate so an empty list is
+    // evidence, not absence of an interface.
+    const activeWorkspaceId = host.getActiveWorkspaceId();
+    if (activeWorkspaceId) {
+      const pendingCount = approvalCenter?.policyApprovals.size ?? 0;
+      const approvalButton = element("button", {
+        className: `session-switcher-item${host.getSelectedWorkSessionId() === approvalCenter?.workSessionId ? " selected" : ""}`,
+        type: "button",
+        text: pendingCount > 0 ? `Pending approvals · ${pendingCount}` : "Pending approvals",
+        ariaPressed: String(host.getSelectedWorkSessionId() === approvalCenter?.workSessionId),
+      });
+      approvalButton.dataset.focusKey = "session:pending-approvals";
+      approvalButton.addEventListener("click", () => {
+        if (approvalCenter) selectWorkSession(approvalCenter.workSessionId);
+        if (pendingCount === 0) {
+          void import("./session-hydration.js").then((hydration) => hydration.rehydrateWorkspaceApprovals(activeWorkspaceId));
+        }
+      });
+      container.append(approvalButton);
+    }
     const historyLoaded = host.historicalPendingReviewsLoaded();
     const historyLoading = host.historicalPendingReviewsLoading();
     const history = element("button", {

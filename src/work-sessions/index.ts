@@ -118,6 +118,7 @@ export interface WorkSessionManager {
   listToolEvents(workSessionId: string, afterId?: string, limit?: number): ToolEvent[];
   /** @deprecated Use getRecentToolEvents() or listToolEvents() */
   getToolEvents(workSessionId: string, limit?: number): ToolEvent[];
+  getAllToolEvents(workSessionId: string, limit?: number): ToolEvent[];
   getSubmissions(workSessionId: string): WorkSessionSubmission[];
   getLatestSubmission(workSessionId: string): WorkSessionSubmission | undefined;
   getLatestFeedback(workSessionId: string): WorkSessionFeedback | undefined;
@@ -221,6 +222,7 @@ export function createWorkSessionManager(
     getRecentToolEvents: (workSessionId, limit) => toolEvents.getRecentToolEvents(workSessionId, limit),
     listToolEvents: (workSessionId, afterId, limit) => toolEvents.listToolEvents(workSessionId, afterId, limit),
     getToolEvents: (workSessionId, limit) => toolEvents.getToolEvents(workSessionId, limit),
+    getAllToolEvents: (workSessionId, limit) => toolEvents.getAllToolEvents(workSessionId, limit),
     getSubmissions: (workSessionId) => reviews.getSubmissions(workSessionId),
     getLatestSubmission: (workSessionId) => reviews.getLatestSubmission(workSessionId),
     getLatestFeedback: (workSessionId) => reviews.getLatestFeedback(workSessionId),
