@@ -639,6 +639,10 @@ for (const flag of ["-v", "--version"]) {
       allowedHosts: ["node.ts.net:8443"],
     };
     const tripwireEnv = {
+      // Hermetic: a developer-machine .env with KONTROL_AUTH_MODE=tunnel must
+      // not refuse the public_oauth_listener profile before the facts layer
+      // runs; pin OAuth mode explicitly like the other scenarios here.
+      KONTROL_AUTH_MODE: "oauth",
       KONTROL_TAILSCALE_BIN: sentinelScript,
       KONTROL_PUBLIC_BASE_URL: "https://node.ts.net:8443",
       KONTROL_INGRESS_PROFILES: JSON.stringify([serveProfile]),

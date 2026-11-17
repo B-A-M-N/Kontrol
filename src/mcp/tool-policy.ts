@@ -100,7 +100,14 @@ export function policyFailureResponse(
     content: [{ type: "text", text: deniedMessage }],
     isError: true,
     _meta: { tool: context.tool, card },
-    structuredContent: { result: deniedMessage },
+    // Audit item 7: hosts that drop _meta.card still need the exact result
+    // identity (tool, workspaceId, status) from structuredContent alone.
+    structuredContent: {
+      result: deniedMessage,
+      tool: context.tool,
+      workspaceId: context.workspaceId,
+      status: "policy_denied",
+    },
   };
 }
 

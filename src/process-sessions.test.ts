@@ -1234,7 +1234,10 @@ try {
       sessionId: startedA.sessionId!,
       ownerId: "client-a",
       chars: "ok\n",
-      yieldTimeMs: 2_000,
+      // A cold node startup under a fully loaded gate run can exceed 2s; a
+      // generous interactive yield keeps this asserting ownership isolation,
+      // not scheduler speed.
+      yieldTimeMs: 10_000,
     });
     assert.match(afterB.output, /got:ok/, "A's process survives B's terminate and still accepts A's input");
 
