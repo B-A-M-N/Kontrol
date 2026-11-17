@@ -335,13 +335,27 @@ export interface WorkSessionInstructionOptions {
 }
 
 const AUDIT_TASK_PATTERN = /\b(audit|review|security\s+review|code\s+audit|inspection|findings|vulnerability|remediation\s+plan|gap\s+analysis|production[- ]readiness)\b/i;
+// P1: an implementation verb leading the task is an explicit implementation
+// intent. The word "review" inside "the review approval UI" is a product
+// noun, not an audit instruction — the classifier must not mislabel it.
+const IMPLEMENTATION_INTENT_PATTERN = /^\s*(?:please\s+)?(?:implement|add|build|create|fix|refactor|write|update|extend|migrate|port|introduce|design|ship)\b/i;
+// Strong audit intent: "audit"/"inspect" used as a VERB over an object, or an
+// explicit audit noun phrase ("perform a security review", "code audit").
+const EXPLICIT_AUDIT_ACTION_PATTERN = /\b(?:audits?|auditing|inspect)\s+(?:the\s+|this\s+|our\s+|all\s+)?[a-z]|\b(?:perform|conduct|run|do)\s+(?:an?\s+)?(?:audit|code\s+audit|security\s+review|gap\s+analysis|inspection)\b|\bsecurity\s+review\b|\bcode\s+audit\b|\bgap\s+analysis\b|\bvulnerability\b|\bproduction[- ]readiness\b/i;
 
 export function classifyWorkSessionTaskKind(
   task?: string,
   executionMode?: string,
 ): WorkSessionTaskKind {
   if (executionMode === "read_only_audit") return "audit";
-  if (task && AUDIT_TASK_PATTERN.test(task)) return "audit";
+  if (task) {
+    // Explicit audit intent wins even alongside implementation verbs
+    // ("Implement X, then audit Y" carries both obligations; the audit
+    // contract is the safer authority to enforce).
+    if (EXPLICIT_AUDIT_ACTION_PATTERN.test(task)) return "audit";
+    if (IMPLEMENTATION_INTENT_PATTERN.test(task)) return "implementation";
+    if (AUDIT_TASK_PATTERN.test(task)) return "audit";
+  }
   return "implementation";
 }
 
@@ -368,6 +382,19 @@ export function extractAuditRequiredComponents(
     for (const part of parts) {
       const cleaned = part.replace(/[.,;:)]+$/, "").trim();
       if (cleaned.length >= 2) push(cleaned);
+    }
+  }
+
+  // P1: an explicit subarea enumeration ("naming permissions, UI, runtime,
+  // supervision, evidence, review loop, and deployment") is the reviewer's
+  // actual scope — the capitalized named-target matcher above would otherwise
+  // drop every lowercase subarea and reduce the audit to the product name.
+  const enumerationMatch = task.match(/\b(?:naming|covering|including|across|of)\s+((?:[A-Za-z0-9_./-]+(?:\s+[A-Za-z0-9_./-]+)?(?:\s+and\s+|\s*,\s*|\s*,?\s*(?:and|plus)\s+)?)+[A-Za-z0-9_./-]+)\s*[.;]?/);
+  if (enumerationMatch?.[1] && !/[.!?]\s/.test(enumerationMatch[1])) {
+    const parts = enumerationMatch[1].split(/\s*,\s*|\s*,?\s*(?:and|plus)\s+/);
+    for (const part of parts) {
+      const cleaned = part.replace(/[.,;:)]+$/, "").trim();
+      if (cleaned.length >= 2 && cleaned.length <= 80) push(cleaned);
     }
   }
 

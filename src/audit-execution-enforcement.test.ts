@@ -214,8 +214,8 @@ try {
   // 9. Partially retrieved report (execution_completed / report_partial) -> approval blocked until report_delivered
   {
     const s = makeAuditSession("Audit src/a.ts.", ["src/a.ts"]);
-    await reviewWorkflow.submitForReview({ workSessionId: s.id, snapshotKind: snap.kind, snapshotRef: snap.ref });
-    const sub = workSessions.get(s.id)!.latestSubmission!;
+    // Coverage and its evidence are frozen at submission (P0 lifecycle fence),
+    // so the observation and its reference are recorded BEFORE submitting.
     workSessions.logToolEvent({
       workSessionId: s.id,
       workspaceSessionId: ws.id,
@@ -226,8 +226,10 @@ try {
       elapsedMs: 5,
     });
     workSessions.updateAuditCoverage(s.id, [
-      { area: "src/a.ts", status: "inspected", evidenceReferences: ["src/a.ts:5"], sourceRevision: sub.snapshotRef },
+      { area: "src/a.ts", status: "inspected", evidenceReferences: ["src/a.ts:5"] },
     ]);
+    await reviewWorkflow.submitForReview({ workSessionId: s.id, snapshotKind: snap.kind, snapshotRef: snap.ref });
+    const sub = workSessions.get(s.id)!.latestSubmission!;
     const longReport = "FINDING: ".padEnd(5000, "x");
     const run = agentRegistry.createRun({
       agentName: "codex",
@@ -319,21 +321,21 @@ try {
 
   // 11. Concurrent independent audits -> isolated per workSessionId
   {
-    const s1 = makeAuditSession("Audit module-1.", ["module-1"]);
-    const s2 = makeAuditSession("Audit module-2.", ["module-2"]);
+    const s1 = makeAuditSession("Audit src/module-1/.", ["src/module-1/"]);
+    const s2 = makeAuditSession("Audit src/module-2/.", ["src/module-2/"]);
     workSessions.updateAuditCoverage(s1.id, [
-      { area: "module-1", status: "inspected", evidenceReferences: ["m1.ts:1"] },
+      { area: "src/module-1/", status: "inspected", evidenceReferences: ["src/module-1/x.ts:1"] },
     ]);
     workSessions.updateStatus(s1.id, "awaiting_review");
     workSessions.updateStatus(s2.id, "awaiting_review");
     const e1 = evaluateWorkSessionAuditCompletion({
       session: workSessions.get(s1.id)!,
-      observedToolEvents: [{ tool: "read", path: "m1.ts", success: true }],
+      observedToolEvents: [{ tool: "read", path: "src/module-1/x.ts", success: true }],
     });
     const e2 = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s2.id)! });
     assert.equal(e1.inspectionComplete, true);
     assert.equal(e2.inspectionComplete, false);
-    assert.deepEqual(e2.missingComponents, ["module-2"]);
+    assert.deepEqual(e2.missingComponents, ["src/module-2/"]);
   }
 
   // 12. User explicitly cancels an incomplete audit -> terminal cancelled cleanly
@@ -594,6 +596,111 @@ try {
   }
 
   console.log("audit-execution-enforcement.test.ts: all 16 negative-control assertions passed");
+
+  // 17. P0: unrelated evidence cannot complete an audit — the exact
+  // reproduced false positive (generic tool-name reference + unrelated read)
+  // must be refused.
+  {
+    const db17 = openDatabase(stateDir);
+    const ws17 = createWorkSessionManager(db17);
+    const s17 = ws17.create({
+      workspaceSessionId: ws.id,
+      submittedBy: "direct-audit",
+      title: "Unrelated evidence repro",
+      completionPolicy: "webui_approval_required",
+      taskKind: "audit",
+      taskContract: buildWorkSessionTaskContract("Audit auth and billing.", {
+        taskKind: "audit",
+        requiredComponents: ["src/auth/", "src/billing/"],
+      }),
+    });
+    ws17.updateAuditCoverage(s17.id, [
+      { area: "src/auth/", status: "inspected", evidenceReferences: ["read"] },
+      { area: "src/billing/", status: "inspected", evidenceReferences: ["read"] },
+    ]);
+    ws17.logToolEvent({
+      workSessionId: s17.id,
+      workspaceSessionId: ws.id,
+      tool: "read",
+      path: "unrelated.ts",
+      inputJson: JSON.stringify({ path: "unrelated.ts" }),
+      success: true,
+      elapsedMs: 2,
+    });
+    const evalUnrelated = evaluateWorkSessionAuditCompletion({
+      session: ws17.get(s17.id)!,
+      observedToolEvents: ws17.getAllToolEvents(s17.id),
+      completionReportId: "audit_report:repro:hash",
+      allowPendingSessionApproval: true,
+    });
+    assert.equal(evalUnrelated.inspectionComplete, false, "a generic tool-name reference is not evidence");
+    assert.equal(evalUnrelated.completionEligible, false, "unrelated successful reads cannot complete an audit");
+    assert.ok(evalUnrelated.blockingReasons.some((r) => r.includes("unverified_evidence:src/auth/")));
+    db17.close();
+  }
+
+  // 18. P0: coverage is frozen once the session enters review, and terminal
+  // sessions are immutable outright.
+  {
+    const db18 = openDatabase(stateDir);
+    const ws18 = createWorkSessionManager(db18);
+    const s18 = ws18.create({
+      workspaceSessionId: ws.id,
+      submittedBy: "direct-audit",
+      title: "Coverage fence",
+      completionPolicy: "webui_approval_required",
+      taskKind: "audit",
+      taskContract: buildWorkSessionTaskContract("Audit src/auth/.", { taskKind: "audit", requiredComponents: ["src/auth/"] }),
+    });
+    ws18.updateStatus(s18.id, "awaiting_review");
+    assert.throws(
+      () => ws18.updateAuditCoverage(s18.id, [{ area: "src/auth/", status: "inspected", evidenceReferences: ["src/auth/x.ts"] }]),
+      /frozen pending review/,
+      "coverage cannot change after submission without a new review epoch",
+    );
+    ws18.updateStatus(s18.id, "approved");
+    assert.throws(
+      () => ws18.updateAuditCoverage(s18.id, [{ area: "src/auth/", status: "inspected" }]),
+      /immutable/,
+      "terminal sessions reject coverage updates outright",
+    );
+    db18.close();
+  }
+
+  // 19. P1: task classification — implementation prompts that merely mention
+  // review/test/security nouns are implementation, while explicit audit verbs
+  // and noun phrases still classify as audit.
+  {
+    assert.equal(
+      classifyWorkSessionTaskKind("Implement the review approval UI and add regression tests."),
+      "implementation",
+      "an implementation verb leading the task overrides the review noun",
+    );
+    assert.equal(
+      classifyWorkSessionTaskKind("Add security tests for the approval flow."),
+      "implementation",
+      "security-test authoring is implementation work",
+    );
+    assert.equal(
+      classifyWorkSessionTaskKind("Audit src/auth/ for permission bypasses."),
+      "audit",
+      "an explicit audit verb over an object is audit work",
+    );
+    assert.equal(
+      classifyWorkSessionTaskKind("Perform a security review of the deployment path."),
+      "audit",
+      "an explicit audit noun phrase is audit work",
+    );
+    assert.deepEqual(
+      extractAuditRequiredComponents(
+        "Conduct a comprehensive Devspace/Kontrol audit naming permissions, UI, runtime, supervision, evidence, review loop, and deployment.",
+      ),
+      ["permissions", "UI", "runtime", "supervision", "evidence", "review loop", "deployment"],
+      "an explicit subarea enumeration is preserved verbatim",
+    );
+  }
+
+  console.log("audit-execution-enforcement.test.ts: all 19 negative-control assertions passed");
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });
 }

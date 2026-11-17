@@ -318,8 +318,20 @@ export function evaluateWorkSessionAuditCompletion(params: {
   // read/grep can never validate a claimed inspection, and tokens are built
   // exclusively from successful events.
   const successfulToolEvents = (params.observedToolEvents ?? []).filter((e) => e.success !== false);
+  // P0: a generic tool name or an arbitrary input string is NOT evidence —
+  // the observed inspected PATH is. A successful `read` of unrelated.ts does
+  // not demonstrate that a required area was inspected, so a bare tool-name
+  // reference like "read" never validates. inputJson contributes only its
+  // structured path field, never its raw text.
+  const inputJsonPaths = successfulToolEvents.map((e) => {
+    try {
+      const parsed = e.inputJson ? JSON.parse(e.inputJson) as { path?: unknown } : undefined;
+      return typeof parsed?.path === "string" ? parsed.path : undefined;
+    } catch { return undefined; }
+  });
   const observedTokens = uniqueNonEmpty([
-    ...successfulToolEvents.flatMap((e) => [e.path, e.tool, e.inputJson]),
+    ...successfulToolEvents.map((e) => e.path),
+    ...inputJsonPaths,
     ...(latestSubmission?.files ?? []).map((f) => f.path),
     ...(params.evidenceIds ?? []),
     ...(params.completionReportId ? [params.completionReportId] : []),
@@ -333,9 +345,25 @@ export function evaluateWorkSessionAuditCompletion(params: {
     // complete bounded history, not a fixed tail).
     if (params.observedToolEvents === undefined) return false;
     const baseTarget = ref.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
+    if (!baseTarget) return false;
+    // Server-issued identities (evidence receipts, run/submission/report IDs)
+    // qualify by exact match; they are not model-invented path claims.
+    if (ref === run?.runId
+      || ref === latestSubmission?.id
+      || (params.evidenceIds ?? []).includes(ref)
+      || ref === params.completionReportId) {
+      return true;
+    }
+    // A bare tool name (or any token without a path separator) cannot prove
+    // an inspection of a specific location.
+    if (!baseTarget.includes("/")) return false;
     return observedTokens.some((token) => {
+      if (!token) return false;
       const normalized = token.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
-      return token === ref || normalized === baseTarget;
+      if (token === ref || normalized === baseTarget) return true;
+      // A directory-shaped reference is proven by any successful observation
+      // strictly inside it (area prefix evidence).
+      return baseTarget.endsWith("/") && normalized.startsWith(baseTarget);
     });
   };
 

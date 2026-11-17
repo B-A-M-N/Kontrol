@@ -71,6 +71,7 @@ export interface ToolApprovalRequest {
   approvalKey?: string;
   operationHash?: string;
   commandDigest?: string;
+  commandLength?: number;
   mcpSessionId?: string;
   mcpRequestId?: string;
   waiterKey?: string;
@@ -786,6 +787,10 @@ export function createPolicyEngine(
       ...request,
       command: commandTelemetry?.commandPreview,
       commandDigest: request.commandDigest ?? commandTelemetry?.commandHash,
+      // P0: the persisted command is a redacted PREVIEW. The approval card
+      // must say so: the full length and digest let the UI show truncation
+      // prominently instead of presenting an incomplete command as complete.
+      commandLength: commandTelemetry?.commandLength,
     };
     pendingApprovals.set(safeRequest.id, safeRequest);
     if (safeRequest.liveWaiterId) {

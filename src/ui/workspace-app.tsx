@@ -199,6 +199,9 @@ let approvalAttention: ApprovalAttentionState = initialApprovalAttentionState;
 // stream can redeliver the same row after reconnect and must not re-yank.
 const approvalAttentionDelivered = new Set<string>();
 const workspaceApprovalConfirmations = new Set<string>();
+// P0: approvals whose truncated command preview the reviewer explicitly
+// acknowledged; cleared per session lifetime, never persisted.
+const truncationAcknowledgedApprovals = new Set<string>();
 // A message mutation that lost its response is intentionally not made
 // clickable again until the authoritative session projection has been
 // refreshed. This keeps a transport retry from becoming a second mutation.
@@ -510,6 +513,7 @@ setLifecycleHost({
     renderEmpty,
     hydrateWorkSessionSnapshot: (view) => hydrateWorkSessionSnapshot(view),
     workspaceApprovalConfirmations,
+    truncationAcknowledgedApprovals,
     getActiveWorkspaceId: () => activeWorkspaceId,
     getSelectedWorkSessionId: () => selectedWorkSessionId,
     setSelectedWorkSessionId: (v) => { selectedWorkSessionId = v; },

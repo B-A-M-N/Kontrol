@@ -65,6 +65,10 @@ export interface PolicyApprovalView {
   tool: string;
   path?: string;
   command?: string;
+  /** P0: the persisted command is a redacted preview; these carry its true size and identity. */
+  commandSha256?: string;
+  commandLength?: number;
+  previewTruncated?: boolean;
   approvalKey?: string;
   matchedPattern?: string;
   origin?: "direct_mcp" | "work_session";
@@ -113,6 +117,9 @@ export interface PendingApprovalRecord {
   tool?: string;
   path?: string;
   command?: string;
+  commandSha256?: string;
+  commandLength?: number;
+  previewTruncated?: boolean;
   options?: PolicyApprovalView["options"];
   origin?: PolicyApprovalView["origin"];
   conversationId?: string;

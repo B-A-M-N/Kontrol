@@ -225,6 +225,19 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
       return db.sqlite.transaction(() => {
         const row = db.db.select().from(workSessions).where(eq(workSessions.id, id)).get();
         if (!row) throw new Error(`Unknown work session: ${id}`);
+        // P0 lifecycle fence: coverage and its evidence are frozen once the
+        // session enters review. The reviewer must approve exactly the
+        // coverage and evidence projection the submission showed; mutating it
+        // afterwards without a new review epoch would invalidate the
+        // checkpoint. Terminal sessions are immutable outright.
+        const FROZEN_COVERAGE_STATUSES = new Set(["awaiting_review", "in_review", "review_in_progress"]);
+        const TERMINAL_COVERAGE_STATUSES = new Set(["approved", "rejected", "stale", "cancelled", "failed"]);
+        if (TERMINAL_COVERAGE_STATUSES.has(row.status)) {
+          throw new Error(`Work session ${id} is ${row.status}; its audit coverage is immutable.`);
+        }
+        if (FROZEN_COVERAGE_STATUSES.has(row.status)) {
+          throw new Error(`Work session ${id} is ${row.status}; audit coverage is frozen pending review. Request changes or start a new review epoch to revise coverage.`);
+        }
         const existing = parseAuditCoverage(row.auditCoverageJson) ?? [];
         const byArea = new Map<string, AuditAreaRecord>();
         for (const item of existing) {

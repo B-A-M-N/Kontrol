@@ -623,7 +623,33 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       if (!session) {
         return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
       }
-      const coverage = config.workSessions.updateAuditCoverage(sessionId, updates);
+      // P0 lifecycle fence: the store rejects frozen (awaiting/in review) and
+      // terminal sessions; surface that as an explicit conflict instead of a
+      // generic failure so the caller knows a new review epoch is required.
+      let coverage;
+      try {
+        coverage = config.workSessions.updateAuditCoverage(sessionId, updates);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/frozen|immutable/.test(message)) {
+          return {
+            content: [{ type: "text" as const, text: `Coverage update rejected: ${message}` }],
+            structuredContent: {
+              sessionId,
+              coverage: [],
+              auditCompleteness: {
+                auditLifecycleState: "coverage_frozen",
+                inspectionComplete: false,
+                completionEligible: false,
+                missingComponents: [],
+                blockingReasons: ["coverage_frozen_pending_review"],
+              },
+            },
+            isError: true,
+          };
+        }
+        throw error;
+      }
       config.eventStore.appendEvent({
         type: "audit.coverage.updated",
         sessionId,
@@ -851,25 +877,50 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       if (!session) {
         return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
       }
-      const reportEvent = config.eventStore.appendEvent({
-        type: "audit.direct_report.recorded",
-        sessionId,
-        payload: { summary: reportSummary },
-      });
+      // P0: validate BEFORE persisting anything. An ineligible or duplicate
+      // finalization attempt must never manufacture an accepted-report event;
+      // attempted reports are not accepted reports. The prospective report
+      // identity is deterministic content hash + session, so an identical
+      // retry resolves to the same identity and changed content cannot alias.
+      const reportSha256 = createHash("sha256").update("utf8:" + reportSummary).digest("hex");
+      const prospectiveReportId = `audit_report:${sessionId}:${reportSha256}`;
       const evaluation = evaluateWorkSessionAuditCompletion({
         session,
         observedToolEvents: config.workSessions.getAllToolEvents(sessionId),
-        completionReportId: reportEvent.id,
+        completionReportId: prospectiveReportId,
         allowPendingSessionApproval: true,
       });
-      // P0-03: an idempotent redelivery after a lost MCP response must not
-      // duplicate the report event or submission. A session already carrying
-      // this exact report in awaiting_review returns its existing state.
+      const latestSubmission = config.workSessions.getLatestSubmission(sessionId);
+      const priorReportSha = (() => {
+        try {
+          const parsed = latestSubmission?.summaryJson ? JSON.parse(latestSubmission.summaryJson) as { reportSha256?: string } : undefined;
+          return parsed?.reportSha256;
+        } catch { return undefined; }
+      })();
       if (session.status === "awaiting_review") {
+        // An identical redelivery returns the existing accepted identity; a
+        // DIFFERENT report may not overwrite the pending review checkpoint.
+        if (priorReportSha && priorReportSha !== reportSha256) {
+          return {
+            content: [{
+              type: "text" as const,
+              text: `Conflict: session ${sessionId} already has a pending review checkpoint for a different report (${priorReportSha}). Submit through a new review epoch instead.`,
+            }],
+            structuredContent: {
+              sessionId,
+              inspectionReadyForReview: true,
+              reviewApproved: false,
+              auditComplete: false,
+              auditLifecycleState: evaluation.auditLifecycleState,
+              blockingReasons: ["report_conflict_with_pending_checkpoint"],
+            },
+            isError: true,
+          };
+        }
         return {
           content: [{
             type: "text" as const,
-            text: `Direct audit ${sessionId} report is already recorded and awaiting reviewer approval.`,
+            text: `Direct audit ${sessionId} report is already accepted and awaiting reviewer approval (${latestSubmission?.id ?? "existing submission"}).`,
           }],
           structuredContent: {
             sessionId,
@@ -878,6 +929,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
             auditComplete: false,
             auditLifecycleState: evaluation.auditLifecycleState,
             blockingReasons: [],
+            submissionId: latestSubmission?.id,
           },
         };
       }
@@ -898,12 +950,12 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           isError: true,
         };
       }
-      // P0-03: finalization creates an immutable, approvable review
-      // submission bound to the report hash and coverage evaluation, then the
-      // authoritative workflow service performs the atomic awaiting_review
-      // transition. A read-only audit report is a distinct submission shape:
-      // no diff, no additions/removals.
-      const reportSha256 = createHash("sha256").update("utf8:" + reportSummary).digest("hex");
+      // P0: only an ELIGIBLE finalization persists the accepted-report event,
+      // and only after the authoritative workflow service atomically accepts
+      // the submission (awaiting_review transition). A crash between the two
+      // is recoverable: the awaiting_review session carries the exact report
+      // hash in its submission summary, so the idempotent retry above resolves
+      // it without a duplicate.
       let submissionId: string | undefined;
       try {
         const submitted = await config.reviewWorkflow.submitForReview({
@@ -912,7 +964,6 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           summaryJson: JSON.stringify({
             kind: "audit_report",
             reportSha256,
-            reportEventId: reportEvent.id,
             auditLifecycleState: evaluation.auditLifecycleState,
             coverage: evaluation.coverage,
             evidenceReferences: evaluation.evidenceReferences,
@@ -940,6 +991,17 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           isError: true,
         };
       }
+      config.eventStore.appendEvent({
+        type: "audit.direct_report.recorded",
+        sessionId,
+        payload: {
+          summary: reportSummary,
+          reportSha256,
+          accepted: true,
+          submissionId,
+          coverageRevision: (session as { coverageRevision?: number }).coverageRevision,
+        },
+      });
       return {
         content: [{
           type: "text" as const,

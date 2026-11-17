@@ -38,6 +38,8 @@ export interface FeedbackHost {
   activateWorkspace(workspaceId: string): void;
   renderEmpty(message: string, tone: "muted" | "error"): void;
   workspaceApprovalConfirmations: Set<string>;
+  /** Approvals whose truncated command preview the reviewer explicitly acknowledged. */
+  truncationAcknowledgedApprovals?: Set<string>;
   getActiveWorkspaceId(): string | null;
   getSelectedWorkSessionId(): string | null;
   setSelectedWorkSessionId(v: string | null): void;
@@ -589,6 +591,28 @@ export function renderPolicyApproval(view: WorkSessionViewState, approval: Polic
     item.append(element("div", { className: "feedback-error", text: "No valid approval option is available for this request." }));
     return item;
   }
+  // P0: the persisted command is a redacted PREVIEW. A command could carry
+  // important effects beyond the previewed prefix, so an incomplete preview
+  // can never support an ordinary approval: the reviewer must explicitly
+  // acknowledge the truncation first, every time.
+  const truncatedApproval = approval.previewTruncated === true && Boolean(approval.command);
+  const truncationAcknowledged = !truncatedApproval || Boolean(host.truncationAcknowledgedApprovals?.has(approval.approvalId));
+  if (truncatedApproval) {
+    item.append(element("div", {
+      className: "feedback-error",
+      text: `Command preview is TRUNCATED: the full command is ${approval.commandLength ?? "unknown"} characters and only a redacted preview is shown. Review the full command out-of-band before approving; approving without seeing it authorizes effects you have not read.`,
+    }));
+    const acknowledge = element("label", { className: "approval-option" });
+    const checkbox = element("input", { type: "checkbox" }) as HTMLInputElement;
+    checkbox.checked = host.truncationAcknowledgedApprovals?.has(approval.approvalId) ?? false;
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) host.truncationAcknowledgedApprovals?.add(approval.approvalId);
+      else host.truncationAcknowledgedApprovals?.delete(approval.approvalId);
+      host.render();
+    });
+    acknowledge.append(checkbox, Object.assign(document.createElement("span"), { textContent: "I understand the preview is incomplete and have verified the full command another way" }));
+    item.append(acknowledge);
+  }
   const makeButton = (option: NonNullable<PolicyApprovalView["options"]>[number]): HTMLButtonElement => {
     const cls = option.effect === "deny" ? "reject" : option.effect === "changes_requested" ? "changes" : "approve";
     const confirmationKey = `${approval.approvalId}:${option.id}`;
@@ -597,7 +621,7 @@ export function renderPolicyApproval(view: WorkSessionViewState, approval: Polic
       className: `feedback-btn ${cls}${option.scope === "workspace" ? " broad-scope" : ""}`,
       type: "button",
       text: needsConfirmation ? `Confirm ${option.label}` : option.label,
-      disabled: !host.uiMutationsAllowed() || approval.uiState === "submitting" || approval.uiState === "outcome_unknown",
+      disabled: !host.uiMutationsAllowed() || approval.uiState === "submitting" || approval.uiState === "outcome_unknown" || !truncationAcknowledged,
     });
     btn.dataset.focusKey = `approval:${approval.approvalId}:${option.id}`;
     const scopeDescription = option.scope === "workspace"
