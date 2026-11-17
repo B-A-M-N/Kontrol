@@ -351,6 +351,43 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   assert.doesNotMatch(denied?.content?.[0]?.text ?? "", /different role/);
 }
 
+// P2: the effective-policy inspector explains WHY an operation is allowed,
+// denied, or needs approval — without approving, denying, or mutating.
+{
+  const inspectorServer = fakeServer();
+  registerPolicyTools(inspectorServer as any, {
+    eventStore,
+    policyEngine,
+    approvalRequests,
+    principalRole: "reviewer",
+    principalId: "test-reviewer",
+    connectionContext: {
+      authenticatedPrincipalId: "test-reviewer",
+      trustedOwnerContextId: OWNER,
+      conversationId: "conv-a",
+      mcpSessionId: "sess-center",
+    } as any,
+  });
+  const describePolicy = (args: Record<string, unknown>) =>
+    inspectorServer.handlers.get("describe_effective_policy")!(args) as Promise<{
+      isError?: boolean;
+      structuredContent: Record<string, any>;
+    }>;
+  const bashDecision = await describePolicy({ workspaceId: "ws-center-one", tool: "bash", command: "npm run ci" });
+  assert.equal(bashDecision.isError, undefined);
+  assert.equal(bashDecision.structuredContent.decision, "approval_required");
+  assert.equal(bashDecision.structuredContent.matchedRule.approvalKey, "tool:bash");
+  assert.equal(bashDecision.structuredContent.grant, null);
+  assert.equal(bashDecision.structuredContent.approvalInterface.available, true);
+
+  const readDecision = await describePolicy({ workspaceId: "ws-center-one", tool: "read", path: "src/a.ts" });
+  // This engine's default mode is "ask", so an unconfigured read falls to the
+  // default rule and still needs an approval — the inspector says exactly why.
+  assert.equal(readDecision.structuredContent.decision, "approval_required");
+  assert.equal(readDecision.structuredContent.matchedRule.source, "default");
+  assert.equal(readDecision.structuredContent.matchedRule.approvalKey, "default:read");
+}
+
 approvalRequests.close();
 workspaceStore.close();
 database.close();

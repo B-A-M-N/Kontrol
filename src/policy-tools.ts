@@ -444,6 +444,106 @@ export function registerPolicyTools(
 
   registerAppTool(
     server,
+    "describe_effective_policy",
+    {
+      title: "Describe effective policy",
+      description: "Explain, for one operation, whether policy allows it, denies it, or requires a human approval — including the matched rule, the covering grant and its scope/expiry, and whether a usable approval interface exists. Read-only: it never approves, denies, or mutates anything.",
+      inputSchema: {
+        workspaceId: z.string().min(1),
+        tool: z.string().min(1),
+        command: z.string().optional(),
+        path: z.string().optional(),
+      },
+      outputSchema: {
+        tool: z.string(),
+        decision: z.enum(["allowed", "approval_required", "denied"]),
+        matchedRule: z.object({
+          source: z.string(),
+          approvalKey: z.string(),
+          pattern: z.string().optional(),
+        }),
+        grant: z.object({
+          id: z.string(),
+          scope: z.string(),
+          scopeId: z.string(),
+          expiresAt: z.string().optional(),
+        }).nullable(),
+        approvalInterface: z.object({
+          available: z.boolean(),
+          reason: z.string(),
+        }),
+        notes: z.array(z.string()),
+      },
+      _meta: workspaceAppModelAndAppMeta(),
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ workspaceId, tool, command, path }) => {
+      const authority = resolvePolicyReviewerAuthority(config);
+      if (authority.kind === "none") return authorityErrorResponse(authority);
+      const decision = config.policyEngine.evaluate(tool, path, workspaceId);
+      const principalId = config.principalId ?? "client";
+      const now = Date.now();
+      const coveringGrant = config.policyEngine.listGrants().find((grant) => {
+        if (grant.approvalKey !== decision.approvalKey) return false;
+        if (grant.revokedAt) return false;
+        if (grant.expiresAt && Date.parse(grant.expiresAt) <= now) return false;
+        if (grant.scope === "workspace") return grant.scopeId === workspaceId;
+        if (grant.scope === "work_session") return grant.scopeId === workspaceId;
+        return false;
+      });
+      const approvalInterfaceAvailable = true;
+      const notes: string[] = [];
+      if (decision.source === "default" && decision.mode === "ask") {
+        notes.push("The secure baseline asks for approval on mutating tools when no explicit policy is configured.");
+      }
+      if (command !== undefined) {
+        notes.push("Command previews in approval cards are redacted and may be truncated; the card states the truncation.");
+      }
+      const effectiveDecision = decision.mode === "allow"
+        ? "allowed"
+        : decision.mode === "deny"
+          ? "denied"
+          : coveringGrant
+            ? "allowed"
+            : "approval_required";
+      if (coveringGrant) {
+        notes.push(`Covered by an existing ${coveringGrant.scope} grant for ${coveringGrant.approvalKey}${coveringGrant.expiresAt ? ` (expires ${coveringGrant.expiresAt})` : " (no expiry)"}.`);
+      }
+      return {
+        content: [{
+          type: "text" as const,
+          text: `${tool}: ${effectiveDecision} (rule ${decision.source}:${decision.approvalKey}${decision.matchedPattern ? ` / ${decision.matchedPattern}` : ""})${coveringGrant ? ` · grant ${coveringGrant.id}` : ""}`,
+        }],
+        structuredContent: {
+          tool,
+          decision: effectiveDecision,
+          matchedRule: {
+            source: decision.source,
+            approvalKey: decision.approvalKey,
+            ...(decision.matchedPattern ? { pattern: decision.matchedPattern } : {}),
+          },
+          grant: coveringGrant
+            ? {
+              id: coveringGrant.id,
+              scope: coveringGrant.scope,
+              scopeId: coveringGrant.scopeId,
+              ...(coveringGrant.expiresAt ? { expiresAt: coveringGrant.expiresAt } : {}),
+            }
+            : null,
+          approvalInterface: {
+            available: approvalInterfaceAvailable,
+            reason: approvalInterfaceAvailable
+              ? "The approval center (open_approval_center) and the pending-approvals entry point are always reachable."
+              : "No approval interface is available; escalate to an operator instead of proceeding.",
+          },
+          notes,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
     "list_pending_approvals",
     {
       title: "List pending approvals",

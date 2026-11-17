@@ -23,6 +23,7 @@ import {
   totalCoveredBytes,
 } from "../acp-registry.js";
 import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
+import { validateAuditReport } from "../mission/audit-report.js";
 import {
   assertWorkerSessionBinding,
   buildWorkSessionTaskContract,
@@ -855,6 +856,10 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       inputSchema: {
         sessionId: z.string().min(1),
         reportSummary: z.string().min(1),
+        // P1: the structured report contract. An explicit array (possibly
+        // empty) states the findings; each finding carries its disposition,
+        // and a FIXED finding must carry independent verification evidence.
+        findings: z.array(z.unknown()).optional().describe("Structured audit findings with dispositions. Required: pass an explicit array (empty when the audit found nothing)."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: {
@@ -870,12 +875,32 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, reportSummary }) => {
+    async ({ sessionId, reportSummary, findings }) => {
       const access = requireWorkSessionMutation(config, sessionId);
       if (access) return access;
       const session = config.workSessions.get(sessionId);
       if (!session) {
         return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
+      }
+      // P1: report substance is a server-validated contract, not a model
+      // claim. An omitted findings array is refused: the audit must state
+      // its findings explicitly (an empty array is a valid "nothing found").
+      if (findings === undefined) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: "Direct audit finalization requires the structured findings array (pass [] when the audit found nothing). Every finding needs a disposition, and a FIXED finding needs independent verification evidence.",
+          }],
+          structuredContent: {
+            sessionId,
+            inspectionReadyForReview: false,
+            reviewApproved: false,
+            auditComplete: false,
+            auditLifecycleState: "report_contract_missing",
+            blockingReasons: ["findings_required"],
+          },
+          isError: true,
+        };
       }
       // P0: validate BEFORE persisting anything. An ineligible or duplicate
       // finalization attempt must never manufacture an accepted-report event;
@@ -890,6 +915,30 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         completionReportId: prospectiveReportId,
         allowPendingSessionApproval: true,
       });
+      // P1: validate the structured report against the audit contract before
+      // anything is persisted: every finding must be well-formed, belong to a
+      // required area, carry a disposition, and a FIXED claim must carry
+      // independent verification evidence.
+      const requiredAreas = evaluation.coverage.requiredComponents;
+      const blockedAreas = evaluation.coverage.blockedComponents.map((component) => component.component);
+      const reportValidation = validateAuditReport({ findings, requiredAreas, blockedAreas });
+      if (!reportValidation.ok) {
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Direct audit report rejected (${reportValidation.problems.join("; ")})`,
+          }],
+          structuredContent: {
+            sessionId,
+            inspectionReadyForReview: false,
+            reviewApproved: false,
+            auditComplete: false,
+            auditLifecycleState: "report_contract_invalid",
+            blockingReasons: ["report_contract_invalid"],
+          },
+          isError: true,
+        };
+      }
       const latestSubmission = config.workSessions.getLatestSubmission(sessionId);
       const priorReportSha = (() => {
         try {
@@ -968,6 +1017,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
             coverage: evaluation.coverage,
             evidenceReferences: evaluation.evidenceReferences,
             blockers: evaluation.coverage.blockedComponents,
+            findings: reportValidation.findings,
           }),
           files: 0,
           additions: 0,

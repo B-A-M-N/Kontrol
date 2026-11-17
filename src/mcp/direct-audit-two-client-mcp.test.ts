@@ -113,8 +113,7 @@ try {
 
     // A foreign conversation cannot adopt the audit.
     const foreignReattach = await foreign.client.callTool({ name: "reattach_direct_audit", arguments: { sessionId } });
-    assert.equal(foreignReattach.isError, true, "a foreign principal can never reattach the audit");
-    assert.equal(
+    assert.equal(foreignReattach.isError, true, "a foreign principal can never reattach the audit");    assert.equal(
       workspaces.getCurrentWorkSessionId(workspaceId, "transport-foreign"),
       undefined,
       "a rejected reattach leaves no active-session binding",
@@ -127,6 +126,18 @@ try {
       workspaces.getCurrentWorkSessionId(workspaceId, "transport-auditor-reconnect"),
       undefined,
       "a new transport starts unbound",
+    );
+
+    // P1: finalization requires the structured findings array — the report
+    // substance is a server-validated contract, not a model claim.
+    const withoutFindings = await auditor.client.callTool({
+      name: "complete_direct_audit",
+      arguments: { sessionId, reportSummary: "Audit complete." },
+    });
+    assert.equal(withoutFindings.isError, true, "a finalization without the findings array is refused");
+    assert.match(
+      (withoutFindings.content as Array<{ text?: string }>).map((item) => item.text ?? "").join("\n"),
+      /findings/,
     );
     const reattached = await auditorReconnect.client.callTool({ name: "reattach_direct_audit", arguments: { sessionId } });
     assert.equal(reattached.isError, undefined, "a fresh transport for the same principal reattaches");
