@@ -527,7 +527,10 @@ __workspaceAppTest.activateWorkspace("workspace-dom");
 await settle();
 __workspaceAppTest.renderWorkSessionView(session);
 const sessionButtons = [...document.querySelectorAll<HTMLButtonElement>(".session-switcher-item")];
-assert.equal(sessionButtons.length, 3, "multiple recovered sessions render a switcher and historical-review disclosure");
+// 3 previous items (history disclosure + two recovered sessions) plus the
+// always-reachable "Pending approvals" entry.
+assert.equal(sessionButtons.length, 4, "multiple recovered sessions render a switcher, the pending-approvals entry, and the historical-review disclosure");
+assert.ok(sessionButtons.some((button) => button.textContent?.includes("Workspace approvals")), "the pending-approvals entry is always reachable");
 sessionButtons.find((button) => button.textContent?.includes("Second session"))?.click();
 __workspaceAppTest.renderNow();
 assert.ok(document.querySelector(".session-switcher-item.selected")?.textContent?.includes("Second session"), "session switcher selects another work session");

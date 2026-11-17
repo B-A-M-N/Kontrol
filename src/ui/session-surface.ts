@@ -406,7 +406,7 @@ export function renderSessionSwitcher(container: HTMLElement): void {
       const approvalButton = element("button", {
         className: `session-switcher-item${host.getSelectedWorkSessionId() === approvalCenter?.workSessionId ? " selected" : ""}`,
         type: "button",
-        text: pendingCount > 0 ? `Pending approvals · ${pendingCount}` : "Pending approvals",
+        text: pendingCount > 0 ? `Workspace approvals · ${pendingCount}` : "Workspace approvals",
         ariaPressed: String(host.getSelectedWorkSessionId() === approvalCenter?.workSessionId),
       });
       approvalButton.dataset.focusKey = "session:pending-approvals";
