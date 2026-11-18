@@ -633,33 +633,75 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   // P0 #2: Snapshot store telemetry for /diagnostics. This bug reached 40 GB
   // because there was no signal that the store was expanding; surface counts,
   // bytes and GC progress so a runaway store is visible.
-  const snapshotStoreDiagnostics = async (): Promise<Record<string, unknown>> => {
+  // The accounting projection is a full manifest/blob directory walk, so it is
+  // cached and refreshed single-flight in the background: a diagnostics call
+  // must never hold the HTTP response for a full store scan (that hung the
+  // beta soak's SSE probe and every external qualification probe for the
+  // scan's entire duration). Callers get the last computed projection
+  // immediately and a bounded first-computation wait.
+  const SNAPSHOT_ACCOUNTING_TTL_MS = 60_000;
+  const SNAPSHOT_ACCOUNTING_FIRST_COMPUTATION_WAIT_MS = 5_000;
+  let snapshotAccountingCache: { value: Record<string, unknown>; computedAt: number } | undefined;
+  let snapshotAccountingRefresh: Promise<void> | undefined;
+  const computeSnapshotAccounting = async (): Promise<void> => {
     try {
       const store = reviewCheckpoints.getSnapshotStore();
       const accounting = await store.storageAccounting(collectFsSnapshotDbRoots);
       const runtimeStats = store.getStoreStatsForMetrics();
       const reachableBlobs = accounting.blobs.counts.live;
       const reachableBytes = accounting.blobs.bytes.live;
-      return {
-        accounting,
-        blobs: accounting.blobs.total,
-        blobBytes: accounting.blobs.totalBytes,
-        manifests: accounting.manifests.total,
-        retainedManifests: accounting.manifests.retainedLive + accounting.manifests.retainedTerminal,
-        reachableBlobs,
-        reachableBytes,
-        orphanEstimate: Math.max(0, accounting.blobs.total - reachableBlobs),
-        orphanBytesEstimate: Math.max(0, accounting.blobs.totalBytes - reachableBytes),
-        stagingBytes: accounting.staging.bytes,
-        activeCaptures: runtimeStats.activeCaptures,
-        lastGcStartedAt: runtimeStats.lastGcStartedAt,
-        lastGcCompletedAt: runtimeStats.lastGcCompletedAt,
-        lastGcReclaimedBlobs: runtimeStats.lastGcReclaimedBlobs,
-        lastGcReclaimedBytes: runtimeStats.lastGcReclaimedBytes,
+      snapshotAccountingCache = {
+        computedAt: Date.now(),
+        value: {
+          accounting,
+          blobs: accounting.blobs.total,
+          blobBytes: accounting.blobs.totalBytes,
+          manifests: accounting.manifests.total,
+          retainedManifests: accounting.manifests.retainedLive + accounting.manifests.retainedTerminal,
+          reachableBlobs,
+          reachableBytes,
+          orphanEstimate: Math.max(0, accounting.blobs.total - reachableBlobs),
+          orphanBytesEstimate: Math.max(0, accounting.blobs.totalBytes - reachableBytes),
+          stagingBytes: accounting.staging.bytes,
+          activeCaptures: runtimeStats.activeCaptures,
+          lastGcStartedAt: runtimeStats.lastGcStartedAt,
+          lastGcCompletedAt: runtimeStats.lastGcCompletedAt,
+          lastGcReclaimedBlobs: runtimeStats.lastGcReclaimedBlobs,
+          lastGcReclaimedBytes: runtimeStats.lastGcReclaimedBytes,
+        },
       };
     } catch (error) {
-      return { error: error instanceof Error ? error.message : String(error) };
+      snapshotAccountingCache = {
+        computedAt: Date.now(),
+        value: { error: error instanceof Error ? error.message : String(error) },
+      };
     }
+  };
+  const snapshotStoreDiagnostics = async (): Promise<Record<string, unknown>> => {
+    const cached = snapshotAccountingCache;
+    if (cached && Date.now() - cached.computedAt < SNAPSHOT_ACCOUNTING_TTL_MS) {
+      return { ...cached.value, accountingAgeMs: Date.now() - cached.computedAt };
+    }
+    if (!snapshotAccountingRefresh) {
+      snapshotAccountingRefresh = computeSnapshotAccounting().finally(() => {
+        snapshotAccountingRefresh = undefined;
+      });
+    }
+    const refresh = snapshotAccountingRefresh;
+    if (refresh) {
+      // Only the first computation waits, and only briefly; a scan that
+      // outlives the wait answers from the cache on a later call.
+      await Promise.race([
+        refresh.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, SNAPSHOT_ACCOUNTING_FIRST_COMPUTATION_WAIT_MS);
+          timer.unref?.();
+        }),
+      ]);
+    }
+    const value = snapshotAccountingCache;
+    if (value) return { ...value.value, accountingAgeMs: Date.now() - value.computedAt };
+    return { available: false, computing: true };
   };
   const supervisorWake = (workSessionId: string): void => {
     supervisorRuntime?.wake(workSessionId);
