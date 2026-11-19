@@ -16,7 +16,7 @@ import {
   getStructuredContent,
 } from "./server-tool-call.js";
 import { approvalCenterId } from "./approval-center.js";
-import { bumpApprovalGeneration, ensureWorkSessionView, mergePendingApproval, recordApprovalOutcome, workSessionViews } from "./session-views.js";
+import { bumpApprovalGeneration, ensureWorkSessionView, mergePendingApproval, newApprovalUiGeneration, recordApprovalOutcome, workSessionViews } from "./session-views.js";
 import type {
   ApprovalOutcome,
   MissionPacketView,
@@ -284,6 +284,7 @@ function openApprovalCenterForWorkspace(workspaceId: string, approvals: Array<Re
       createdAt: typeof approval.createdAt === "string" ? approval.createdAt : undefined,
       expiresAt: typeof approval.expiresAt === "string" ? approval.expiresAt : undefined,
       options: parsePolicyApprovalOptions(approval.options),
+      presentation: parseApprovalPresentation(approval.presentation),
     }, workspaceId);
   }
   center.pendingApprovalCount = center.policyApprovals.size;
@@ -514,6 +515,87 @@ export function renderFeedbackSubmitted(view: WorkSessionViewState): HTMLElement
   return element("div", { className: "feedback-submitted", text: view.feedbackMessage ?? "Feedback submitted. The waiting agent has been notified." });
 }
 
+async function reportApprovalPresentation(
+  view: WorkSessionViewState,
+  approval: PolicyApprovalView,
+): Promise<boolean> {
+  if (!host.getApp() || !host.uiMutationsAllowed()) return false;
+  // Verify the approval is still in the active view and the generation matches.
+  const currentView = workSessionViews.get(view.workSessionId);
+  const currentApproval = currentView?.policyApprovals.get(approval.approvalId);
+  if (!currentApproval || currentApproval.presentationUiGeneration !== approval.presentationUiGeneration) {
+    return false; // Approval no longer in active surface or generation changed
+  }
+  const presentation = approval.presentation;
+  if (!presentation?.deliveryCorrelationId || !presentation.reviewerContextId) return false;
+  if (!["delivery_pending", "presented", "acknowledged"].includes(presentation.state)) return false;
+  const uiGeneration = approval.presentationUiGeneration ?? newApprovalUiGeneration(approval.approvalId);
+  approval.presentationUiGeneration = uiGeneration;
+  if (approval.presentationReportedGeneration === uiGeneration && approval.presentationRuntimeCorrelationId) return true;
+  try {
+    const result = await callServerToolChecked({
+      name: "report_approval_presentation",
+      arguments: {
+        approvalId: approval.approvalId,
+        workspaceId: approval.workspaceId ?? view.workspaceSessionId,
+        reviewerContextId: presentation.reviewerContextId,
+        uiGeneration,
+        deliveryCorrelationId: presentation.deliveryCorrelationId,
+      },
+    });
+    const projected = getStructuredContent<{ presentation?: PolicyApprovalView["presentation"] }>(result)?.presentation;
+    if (!projected) return false;
+    approval.presentation = projected;
+    approval.presentationReportedGeneration = uiGeneration;
+    approval.presentationRuntimeCorrelationId = projected.presentationCorrelationId;
+    approval.presentationError = undefined;
+    host.scheduleRender();
+    return true;
+  } catch (error) {
+    approval.presentationError = `Approval presentation could not be recorded: ${error instanceof Error ? error.message : String(error)}`;
+    host.scheduleRender();
+    return false;
+  }
+}
+
+async function acknowledgeApprovalPresentation(
+  view: WorkSessionViewState,
+  approval: PolicyApprovalView,
+): Promise<boolean> {
+  if (!approval.presentation) return true;
+  const uiGeneration = approval.presentationUiGeneration ?? newApprovalUiGeneration(approval.approvalId);
+  approval.presentationUiGeneration = uiGeneration;
+  if (approval.presentationAcknowledgedGeneration === uiGeneration) return true;
+  if (!await reportApprovalPresentation(view, approval)) return false;
+  const presentation = approval.presentation;
+  const presentationCorrelationId = approval.presentationRuntimeCorrelationId;
+  if (!presentation?.deliveryCorrelationId || !presentation.reviewerContextId || !presentationCorrelationId) return false;
+  try {
+    const result = await callServerToolChecked({
+      name: "acknowledge_approval_presentation",
+      arguments: {
+        approvalId: approval.approvalId,
+        workspaceId: approval.workspaceId ?? view.workspaceSessionId,
+        reviewerContextId: presentation.reviewerContextId,
+        uiGeneration,
+        deliveryCorrelationId: presentation.deliveryCorrelationId,
+        presentationCorrelationId,
+      },
+    });
+    const projected = getStructuredContent<{ presentation?: PolicyApprovalView["presentation"] }>(result)?.presentation;
+    if (!projected) return false;
+    approval.presentation = projected;
+    approval.presentationAcknowledgedGeneration = uiGeneration;
+    approval.presentationError = undefined;
+    host.scheduleRender();
+    return true;
+  } catch (error) {
+    approval.presentationError = `Approval presentation could not be acknowledged: ${error instanceof Error ? error.message : String(error)}`;
+    host.scheduleRender();
+    return false;
+  }
+}
+
 export function renderPolicyApproval(view: WorkSessionViewState, approval: PolicyApprovalView): HTMLElement {
   const item = element("div", { className: "approval-card" });
   const title = element("div", { className: "approval-title", text: approval.title ?? approval.tool });
@@ -538,15 +620,29 @@ export function renderPolicyApproval(view: WorkSessionViewState, approval: Polic
   const expiry = Number.isFinite(expiresMs)
     ? expired ? " · expired" : ` · expires ${new Date(expiresMs).toLocaleString()}`
     : "";
+  const presentationState = approval.presentation?.state;
+  const presentationLabel = presentationState ? ` · presentation ${presentationState}` : "";
   const metadata = element("div", {
     className: "approval-meta",
-    text: `${source} · workspace ${workspace ?? "unknown"} · ${approval.tool}${approval.risk ? ` · risk ${approval.risk}` : ""}${age}${expiry}${lifecycle} · approval ${approval.approvalId}`,
+    text: `${source} · workspace ${workspace ?? "unknown"} · ${approval.tool}${approval.risk ? ` · risk ${approval.risk}` : ""}${age}${expiry}${lifecycle}${presentationLabel} · approval ${approval.approvalId}`,
   });
   const detail = element("div", {
     className: "approval-detail",
     text: approval.description ?? approval.command ?? approval.path ?? approval.matchedPattern ?? approval.approvalKey ?? approval.approvalId,
   });
   const buttons = element("div", { className: "feedback-buttons" });
+  // Report presentation after the component has mounted and generation/workspace identity is verified.
+  // Use a microtask to ensure the DOM is attached before reporting.
+  if (presentationState && ["delivery_pending", "presented", "acknowledged"].includes(presentationState)) {
+    queueMicrotask(() => {
+      // Verify the approval is still in the active view and the workspace matches.
+      const currentView = workSessionViews.get(view.workSessionId);
+      const currentApproval = currentView?.policyApprovals.get(approval.approvalId);
+      if (currentApproval && currentApproval.presentationUiGeneration === approval.presentationUiGeneration) {
+        void reportApprovalPresentation(view, currentApproval);
+      }
+    });
+  }
   if (expired || reattachExpired) {
     item.append(title, metadata, detail, element("div", {
       className: "feedback-error",
@@ -617,11 +713,14 @@ export function renderPolicyApproval(view: WorkSessionViewState, approval: Polic
     const cls = option.effect === "deny" ? "reject" : option.effect === "changes_requested" ? "changes" : "approve";
     const confirmationKey = `${approval.approvalId}:${option.id}`;
     const needsConfirmation = option.scope === "workspace" && !host.workspaceApprovalConfirmations.has(confirmationKey);
+    const presentationBlocksDecision = presentationState === "pending"
+      || presentationState === "expired"
+      || presentationState === "presentation_unavailable";
     const btn = element("button", {
       className: `feedback-btn ${cls}${option.scope === "workspace" ? " broad-scope" : ""}`,
       type: "button",
       text: needsConfirmation ? `Confirm ${option.label}` : option.label,
-      disabled: !host.uiMutationsAllowed() || approval.uiState === "submitting" || approval.uiState === "outcome_unknown" || !truncationAcknowledged,
+      disabled: !host.uiMutationsAllowed() || approval.uiState === "submitting" || approval.uiState === "outcome_unknown" || !truncationAcknowledged || presentationBlocksDecision,
     });
     btn.dataset.focusKey = `approval:${approval.approvalId}:${option.id}`;
     const scopeDescription = option.scope === "workspace"
@@ -662,6 +761,7 @@ export function renderPolicyApproval(view: WorkSessionViewState, approval: Polic
     refresh.addEventListener("click", () => { void reconcilePolicyApproval(view, approval.approvalId); });
     item.append(element("div", { className: "feedback-error", text: "Approval outcome is unknown after a connection interruption. Refresh the authoritative pending state before trying again." }), refresh);
   }
+  if (approval.presentationError) item.append(element("div", { className: "feedback-error", text: approval.presentationError }));
   if (approval.error) item.append(element("div", { className: "feedback-error", text: approval.error }));
   return item;
 }
@@ -811,6 +911,7 @@ export async function submitPolicyApproval(
   // Duplicate clicks while a decision is in flight must not mint a second
   // attempt: the in-flight request keeps its idempotency key.
   if (approval.uiState === "submitting") return;
+  if (approval.presentation && !(await acknowledgeApprovalPresentation(view, approval))) return;
   // One idempotency key per {approvalId, decision} pair: reuse the stored
   // key only when retrying the identical decision whose outcome is still
   // unknown. A changed decision mints a distinct key — the server rejects
@@ -923,6 +1024,27 @@ export async function reconcilePolicyApproval(view: WorkSessionViewState, approv
     if (current) current.error = `Approval status refresh failed: ${error instanceof Error ? error.message : String(error)}`;
   }
   host.render();
+}
+
+export function parseApprovalPresentation(value: unknown): PolicyApprovalView["presentation"] {
+  if (!value || typeof value !== "object") return undefined;
+  const obj = value as Record<string, unknown>;
+  const states = ["pending", "delivery_pending", "presented", "acknowledged", "decision_committed", "expired", "presentation_unavailable"];
+  if (typeof obj.state !== "string" || !states.includes(obj.state)) return undefined;
+  return {
+    state: obj.state as NonNullable<PolicyApprovalView["presentation"]>["state"],
+    reviewerContextId: typeof obj.reviewerContextId === "string" ? obj.reviewerContextId : undefined,
+    deliveryCorrelationId: typeof obj.deliveryCorrelationId === "string" ? obj.deliveryCorrelationId : undefined,
+    deliveryRequestedAt: typeof obj.deliveryRequestedAt === "string" ? obj.deliveryRequestedAt : undefined,
+    presentedAt: typeof obj.presentedAt === "string" ? obj.presentedAt : undefined,
+    presentationCorrelationId: typeof obj.presentationCorrelationId === "string" ? obj.presentationCorrelationId : undefined,
+    uiGeneration: typeof obj.uiGeneration === "string" ? obj.uiGeneration : undefined,
+    acknowledgedAt: typeof obj.acknowledgedAt === "string" ? obj.acknowledgedAt : undefined,
+    decisionCommittedAt: typeof obj.decisionCommittedAt === "string" ? obj.decisionCommittedAt : undefined,
+    expiredAt: typeof obj.expiredAt === "string" ? obj.expiredAt : undefined,
+    unavailableReason: typeof obj.unavailableReason === "string" ? obj.unavailableReason : undefined,
+    updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : undefined,
+  };
 }
 
 export function parsePolicyApprovalOptions(value: unknown): PolicyApprovalView["options"] {

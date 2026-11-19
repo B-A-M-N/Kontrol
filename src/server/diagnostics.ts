@@ -24,6 +24,7 @@ import { resolveReleaseBuildMeta } from "../build-identity.js";
 import { resolveGenerationAuthority } from "../deployment-authority.js";
 import { readMcpToolSurface } from "../mcp/tool-names.js";
 import { readIngressManagementProjection } from "../ingress/ingress-tools.js";
+import type { ApprovalPresentationDiagnostics } from "../approval-presentation.js";
 
 export interface DiagnosticsDeps {
   readonly config: ServerConfig;
@@ -75,6 +76,7 @@ export interface DiagnosticsDeps {
    */
   buildMetaModuleDir?: string;
   listPendingApprovals(): Array<{ kind: string; origin?: string; approvalId: string; reattachDeadline?: string }>;
+  approvalPresentationDiagnostics(): ApprovalPresentationDiagnostics;
   sqlite(): { prepare?: (sql: string) => { get?: () => unknown } } | undefined;
 }
 
@@ -217,6 +219,7 @@ export async function handleDiagnostics(deps: DiagnosticsDeps, req: Request, res
       activeSseStreams: sse.active,
       activeSseStreamsByClient: sse.byClient,
       policyWaiters: deps.policyWaiters.diagnostics(deps.listPendingApprovals),
+      approvalPresentation: deps.approvalPresentationDiagnostics(),
       admission: {
         execution: executionAdmission,
         waiter: waiterAdmission,

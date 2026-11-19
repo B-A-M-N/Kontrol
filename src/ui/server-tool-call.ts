@@ -29,6 +29,8 @@ interface ServerToolCallOptions { retry?: ServerToolRetryMode }
 const SAFE_RETRY_TOOLS = new Set([
   "get_workspace_session_surface",
   "list_pending_approvals",
+  "report_approval_presentation",
+  "acknowledge_approval_presentation",
   "get_work_session_snapshot",
   "get_review_submission",
   "inspect_supervised_work",

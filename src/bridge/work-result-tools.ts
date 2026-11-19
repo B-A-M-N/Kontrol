@@ -909,9 +909,10 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       // retry resolves to the same identity and changed content cannot alias.
       const reportSha256 = createHash("sha256").update("utf8:" + reportSummary).digest("hex");
       const prospectiveReportId = `audit_report:${sessionId}:${reportSha256}`;
+      const observedToolEvents = config.workSessions.getAllToolEvents(sessionId);
       const evaluation = evaluateWorkSessionAuditCompletion({
         session,
-        observedToolEvents: config.workSessions.getAllToolEvents(sessionId),
+        observedToolEvents,
         completionReportId: prospectiveReportId,
         allowPendingSessionApproval: true,
       });
@@ -921,7 +922,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       // independent verification evidence.
       const requiredAreas = evaluation.coverage.requiredComponents;
       const blockedAreas = evaluation.coverage.blockedComponents.map((component) => component.component);
-      const reportValidation = validateAuditReport({ findings, requiredAreas, blockedAreas });
+      const reportValidation = validateAuditReport({ findings, requiredAreas, blockedAreas, observedToolEvents, completionReportId: prospectiveReportId });
       if (!reportValidation.ok) {
         return {
           content: [{
@@ -1065,6 +1066,134 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           auditLifecycleState: evaluation.auditLifecycleState,
           blockingReasons: [],
           submissionId,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "get_direct_audit_contract",
+    {
+      title: "Get direct audit contract",
+      description: "Read the durable direct-audit contract for a work session: original task text, required/inspected/unresolved areas, structured findings from the latest submission, and report state. Assembled from work_sessions.task_contract_json / audit_coverage_json and the latest submission summaryJson.findings. Read-only; safe to call after reconnect or compaction.",
+      inputSchema: {
+        sessionId: z.string().describe("Work session ID."),
+      },
+      outputSchema: {
+        sessionId: z.string(),
+        task: z.object({
+          kind: z.string(),
+          originalTask: z.string(),
+          requiredComponents: z.array(z.string()),
+          requireCompleteReport: z.boolean(),
+        }).optional(),
+        coverage: z.object({
+          requiredComponents: z.array(z.string()),
+          inspectedComponents: z.array(z.string()),
+          inProgressComponents: z.array(z.string()).optional(),
+          blockedComponents: z.array(z.object({
+            component: z.string(),
+            reason: z.string(),
+            evidenceReference: z.string().optional(),
+          })),
+        }).optional(),
+        findings: z.array(z.object({
+          id: z.string(),
+          area: z.string(),
+          description: z.string(),
+          severity: z.string(),
+          disposition: z.string(),
+          evidenceReceiptIds: z.array(z.string()).optional(),
+          verificationReceiptId: z.string().optional(),
+          regressionTests: z.array(z.string()).optional(),
+          status: z.string(),
+        })).optional(),
+        report: z.object({
+          state: z.string(),
+          reportSha256: z.string().optional(),
+          submittedAt: z.string().optional(),
+          reviewEpoch: z.number().optional(),
+        }).optional(),
+        auditLifecycleState: z.string(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: true },
+    },
+    async ({ sessionId }) => {
+      const session = config.workSessions.get(sessionId);
+      if (!session) return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
+      const access = requireWorkSessionRead(config, sessionId);
+      if (access) return access;
+
+      const taskContract = session.taskContract;
+      const auditCoverage = session.auditCoverage;
+      const submissions = config.workSessions.getSubmissions(sessionId);
+      const latestSubmission = submissions[submissions.length - 1];
+      const summaryJson = latestSubmission ? parseJsonSafe(latestSubmission.summaryJson) : {};
+
+      // Get the audit lifecycle state from the completion evaluation
+      const observedToolEvents = config.workSessions.getAllToolEvents(sessionId);
+      const evaluation = evaluateWorkSessionAuditCompletion({
+        session,
+        observedToolEvents,
+      });
+
+      const findings = Array.isArray(summaryJson.findings) ? summaryJson.findings : undefined;
+
+      // Extract coverage information from auditCoverage array
+      const requiredComponents = auditCoverage?.map((r) => r.area) ?? [];
+      const inspectedComponents = auditCoverage?.filter((r) => r.status === "inspected").map((r) => r.area) ?? [];
+      const inProgressComponents = auditCoverage?.filter((r) => r.status === "in_progress").map((r) => r.area) ?? [];
+      const blockedComponents = auditCoverage?.filter((r) => r.status === "blocked").map((r) => ({
+        component: r.area,
+        reason: r.blockerReason ?? "",
+        evidenceReference: r.evidenceReferences[0],
+      })) ?? [];
+
+      return {
+        content: [{
+          type: "text" as const,
+          text: [
+            `Direct audit contract for ${sessionId}: lifecycle=${evaluation.auditLifecycleState ?? "unknown"}.`,
+            taskContract ? `Task: ${taskContract.originalTask ?? "(no task text)"} (kind=${taskContract.taskKind}, required=${taskContract.requiredComponents?.length ?? 0}).` : "No task contract recorded.",
+            `Coverage: required=${requiredComponents.length} inspected=${inspectedComponents.length} inProgress=${inProgressComponents.length} blocked=${blockedComponents.length}.`,
+            findings ? `Findings: ${findings.length} finding(s).` : "No findings recorded.",
+            latestSubmission ? `Latest submission #${latestSubmission.submissionNumber} (${latestSubmission.status}) reportSha256=${summaryJson.reportSha256 ?? "unknown"}.` : "No submission recorded.",
+          ].join("\n"),
+        }],
+        structuredContent: {
+          sessionId,
+          task: taskContract ? {
+            kind: taskContract.taskKind,
+            originalTask: taskContract.originalTask,
+            requiredComponents: taskContract.requiredComponents,
+            requireCompleteReport: taskContract.requireCompleteReport,
+          } : undefined,
+          coverage: {
+            requiredComponents,
+            inspectedComponents,
+            inProgressComponents,
+            blockedComponents,
+          },
+          findings: findings ? findings.map((f: any) => ({
+            id: f.id,
+            area: f.area,
+            description: f.description,
+            severity: f.severity,
+            disposition: f.disposition,
+            evidenceReceiptIds: f.evidenceReceiptIds,
+            verificationReceiptId: f.verificationReceiptId,
+            regressionTests: f.regressionTests,
+            status: f.status,
+          })) : undefined,
+          report: latestSubmission ? {
+            state: latestSubmission.status,
+            reportSha256: summaryJson.reportSha256,
+            submittedAt: latestSubmission.createdAt,
+            reviewEpoch: latestSubmission.reviewEpoch,
+          } : undefined,
+          auditLifecycleState: evaluation.auditLifecycleState ?? "unknown",
         },
       };
     },

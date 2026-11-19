@@ -37,6 +37,12 @@ export function approvalGenerationOf(workspaceSessionId: string | undefined): nu
   return approvalGenerations.get(workspaceSessionId) ?? 0;
 }
 
+export function newApprovalUiGeneration(approvalId: string): string {
+  const random = globalThis.crypto?.randomUUID?.()
+    ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  return `approval-ui:${approvalId}:${random}`;
+}
+
 export function recordApprovalOutcome(view: WorkSessionViewState, entry: ApprovalOutcomeRecord): void {
   const history = view.recentApprovalOutcomes ?? (view.recentApprovalOutcomes = []);
   const at = history.findIndex((existing) => existing.approvalId === entry.approvalId);
@@ -117,6 +123,21 @@ export function mergePendingApproval(view: WorkSessionViewState, approval: Pendi
   const inFlight = existing?.uiState === "submitting" || existing?.uiState === "outcome_unknown"
     ? { uiState: existing.uiState, error: existing.error, clientMutationId: existing.clientMutationId, clientMutationDecision: existing.clientMutationDecision }
     : {};
+  const presentationRuntime = existing
+    ? {
+      presentationUiGeneration: existing.presentationUiGeneration ?? newApprovalUiGeneration(approval.approvalId),
+      presentationReportedGeneration: existing.presentationReportedGeneration,
+      presentationRuntimeCorrelationId: existing.presentationRuntimeCorrelationId,
+      presentationAcknowledgedGeneration: existing.presentationAcknowledgedGeneration,
+      presentationError: existing.presentationError,
+    }
+    : {
+      presentationUiGeneration: newApprovalUiGeneration(approval.approvalId),
+      presentationReportedGeneration: undefined,
+      presentationRuntimeCorrelationId: undefined,
+      presentationAcknowledgedGeneration: undefined,
+      presentationError: undefined,
+    };
   view.policyApprovals.set(approval.approvalId, {
     approvalId: approval.approvalId,
     workspaceId: approval.workspaceId ?? approval.workspaceSessionId ?? fallbackWorkspaceId,
@@ -140,6 +161,8 @@ export function mergePendingApproval(view: WorkSessionViewState, approval: Pendi
     requestedAt: approval.requestedAt,
     createdAt: approval.createdAt,
     expiresAt: approval.expiresAt,
+    presentation: approval.presentation,
+    ...presentationRuntime,
     ...inFlight,
   });
   if (isNewApproval) {

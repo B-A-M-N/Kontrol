@@ -54,6 +54,21 @@ export interface ApprovalOutcomeRecord {
   detail: string;
 }
 
+export interface ApprovalPresentationView {
+  state: "pending" | "delivery_pending" | "presented" | "acknowledged" | "decision_committed" | "expired" | "presentation_unavailable";
+  reviewerContextId?: string;
+  deliveryCorrelationId?: string;
+  deliveryRequestedAt?: string;
+  presentedAt?: string;
+  presentationCorrelationId?: string;
+  uiGeneration?: string;
+  acknowledgedAt?: string;
+  decisionCommittedAt?: string;
+  expiredAt?: string;
+  unavailableReason?: string;
+  updatedAt?: string;
+}
+
 export interface PolicyApprovalView {
   approvalId: string;
   workspaceId?: string;
@@ -86,6 +101,12 @@ export interface PolicyApprovalView {
     scope?: "once" | "work_session" | "workspace";
   }>;
   uiState?: "idle" | "submitting" | "resolved" | "error" | "outcome_unknown";
+  presentation?: ApprovalPresentationView;
+  presentationUiGeneration?: string;
+  presentationReportedGeneration?: string;
+  presentationRuntimeCorrelationId?: string;
+  presentationAcknowledgedGeneration?: string;
+  presentationError?: string;
   error?: string;
   /** Distinct UI condition when authoritative options could not be retrieved. */
   approvalRecoveryUnavailable?: boolean;
@@ -129,6 +150,7 @@ export interface PendingApprovalRecord {
   requestedAt?: string;
   createdAt?: string;
   expiresAt?: string;
+  presentation?: ApprovalPresentationView;
 }
 
 export interface PolicyGrantView {

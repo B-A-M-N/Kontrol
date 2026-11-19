@@ -164,6 +164,7 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 121, name: "work-session-task-contract-and-report-delivery" },
       { version: 122, name: "work-session-audit-coverage" },
       { version: 123, name: "acp-report-delivery-ranges-and-ack" },
+      { version: 124, name: "durable-approval-presentation-lifecycle" },
     ]);
   } finally {
     database.close();

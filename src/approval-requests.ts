@@ -4,6 +4,15 @@ import { shellTelemetrySync } from "./redaction.js";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
 import { approvalRequests, type ApprovalRequestRow } from "./db/schema.js";
 import { DEFAULT_DIRECT_APPROVAL_REATTACH_GRACE_MS } from "./policy-approval-defaults.js";
+import {
+  createApprovalPresentationStore,
+  type ApprovalAcknowledgementAttemptInput,
+  type ApprovalPresentation,
+  type ApprovalPresentationAttemptInput,
+  type ApprovalPresentationDiagnostics,
+  type ApprovalPresentationFailureReason,
+  type ApprovalPresentationResult,
+} from "./approval-presentation.js";
 
 export type ApprovalKind = "tool" | "filesystem" | "command" | "work_review" | "agent_permission" | "user_input";
 export type ApprovalStatus = "pending" | "approved" | "denied" | "expired" | "cancelled";
@@ -112,6 +121,11 @@ export interface ApprovalRequestManager {
   /** Consume a direct one-shot approval bound to its exact owner, workspace,
    * principal, and canonical full-operation hash. */
   consumeApprovedDirectOperation(input: { principalId: string; workspaceSessionId: string; ownerContextId: string; operationHash: string }): boolean;
+  getPresentation(id: string): ApprovalPresentation | undefined;
+  reportPresentation(input: ApprovalPresentationAttemptInput): ApprovalPresentationResult;
+  acknowledgePresentation(input: ApprovalAcknowledgementAttemptInput): ApprovalPresentationResult;
+  recordPresentationAttempt(approvalId: string, reason: ApprovalPresentationFailureReason): void;
+  presentationDiagnostics(): ApprovalPresentationDiagnostics;
   close(): void;
 }
 
@@ -131,6 +145,7 @@ export function createApprovalRequestManager(
   const DIRECT_REATTACH_GRACE_MS = options.directReattachGraceMs ?? DEFAULT_DIRECT_APPROVAL_REATTACH_GRACE_MS;
   const database =
     typeof stateDirOrHandle === "string" ? openDatabase(stateDirOrHandle) : stateDirOrHandle;
+  const presentations = createApprovalPresentationStore(database);
 
   function create(input: CreateApprovalRequestInput): ApprovalRequest {
     const now = new Date().toISOString();
@@ -219,6 +234,7 @@ export function createApprovalRequestManager(
         resolutionJson: null,
         consumedAt: null,
       }).run();
+      presentations.markDeliveryPending(request.approvalId, request.workspaceSessionId);
     }).immediate();
 
     return request;
@@ -361,6 +377,8 @@ export function createApprovalRequestManager(
       .where(and(eq(approvalRequests.id, id), eq(approvalRequests.status, "pending")))
       .run();
     if (updated.changes === 0) return get(id);
+    if (input.status === "expired") presentations.expire(id);
+    else presentations.commitDecision(id);
     return get(id);
   }
 
@@ -385,7 +403,10 @@ export function createApprovalRequestManager(
         .set({ status: "expired", resolvedAt: now, resolutionJson: JSON.stringify({ reason: "approval timed out" }) })
         .where(and(eq(approvalRequests.id, candidate.id), eq(approvalRequests.status, "pending")))
         .run();
-      if (updated.changes > 0) expiredIds.push(candidate.id);
+      if (updated.changes > 0) {
+        expiredIds.push(candidate.id);
+        presentations.expire(candidate.id);
+      }
     }
     if (expiredIds.length === 0) return [];
     return database.db
@@ -499,7 +520,25 @@ export function createApprovalRequestManager(
     return false;
   }
 
-  return { create, get, listPending, listPendingPage, expirePending, resolve, detachLiveWaiter, reattachLiveWaiter, touchDirectApproval, consumeApprovedOperation, consumeApprovedDirectOperation, close: () => { /* P1 #11: DB owned by server */ } };
+  return {
+    create,
+    get,
+    listPending,
+    listPendingPage,
+    expirePending,
+    resolve,
+    detachLiveWaiter,
+    reattachLiveWaiter,
+    touchDirectApproval,
+    consumeApprovedOperation,
+    consumeApprovedDirectOperation,
+    getPresentation: presentations.get,
+    reportPresentation: presentations.reportPresented,
+    acknowledgePresentation: presentations.acknowledge,
+    recordPresentationAttempt: presentations.recordAcknowledgementAttempt,
+    presentationDiagnostics: presentations.diagnostics,
+    close: () => { /* P1 #11: DB owned by server */ },
+  };
 }
 
 function defaultOptions(): ApprovalOption[] {

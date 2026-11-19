@@ -11,14 +11,18 @@ const base = {
   file: "src/auth/index.ts",
   observedBehavior: "approval check is skipped for the reconnect path",
   violatedInvariant: "an approval-gated operation must stay gated after reconnect",
-  evidenceReceiptIds: ["wste_1"],
+  evidenceReceiptIds: ["src/auth/wste_1"],
   requiredCorrection: "re-check the approval on every reconnect",
   regressionTests: ["test/approval-reconnect.test.ts"],
   disposition: "DEFERRED" as const,
 };
 
 {
-  const ok = validateAuditReport({ findings: [base], requiredAreas: ["src/auth/"] });
+  const ok = validateAuditReport({ 
+    findings: [base], 
+    requiredAreas: ["src/auth/"],
+    observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }],
+  });
   assert.equal(ok.ok, true, `a complete finding validates: ${ok.problems.join("; ")}`);
   assert.equal(ok.findings.length, 1);
 }
@@ -46,6 +50,7 @@ const base = {
   const fixedWithoutVerification = validateAuditReport({
     findings: [{ ...base, disposition: "FIXED" }],
     requiredAreas: ["src/auth/"],
+    observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }],
   });
   assert.equal(fixedWithoutVerification.ok, false, "a FIXED claim without verification evidence is refused");
   assert.match(fixedWithoutVerification.problems.join(" "), /FIXED without independent verification/);
@@ -53,14 +58,19 @@ const base = {
 
 {
   const fixedWithVerification = validateAuditReport({
-    findings: [{ ...base, disposition: "FIXED", verificationReceiptId: "wste_verify_1" }],
+    findings: [{ ...base, disposition: "FIXED", verificationReceiptId: "src/auth/wste_verify_1" }],
     requiredAreas: ["src/auth/"],
+    observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }, { tool: "read", path: "src/auth/wste_verify_1", success: true }],
   });
   assert.equal(fixedWithVerification.ok, true, "a FIXED claim with verification evidence validates");
 }
 
 {
-  const wrongArea = validateAuditReport({ findings: [base], requiredAreas: ["src/billing/"] });
+  const wrongArea = validateAuditReport({ 
+    findings: [base], 
+    requiredAreas: ["src/billing/"],
+    observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }],
+  });
   assert.equal(wrongArea.ok, false, "a finding outside the required areas is refused");
   assert.match(wrongArea.problems.join(" "), /not a required area/);
 }
@@ -70,12 +80,17 @@ const base = {
     findings: [{ ...base, area: "src/legacy/" }],
     requiredAreas: ["src/auth/"],
     blockedAreas: ["src/legacy/"],
+    observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }],
   });
   assert.equal(blockedArea.ok, true, "a finding in an explicitly blocked area is accepted");
 }
 
 {
-  const duplicate = validateAuditReport({ findings: [base, { ...base }], requiredAreas: ["src/auth/"] });
+  const duplicate = validateAuditReport({ 
+    findings: [base, { ...base }], 
+    requiredAreas: ["src/auth/"],
+    observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }],
+  });
   assert.equal(duplicate.ok, false, "duplicate finding ids are refused");
   assert.match(duplicate.problems.join(" "), /repeats the id/);
 }

@@ -673,6 +673,33 @@ export const approvalRequests = sqliteTable("approval_requests", {
 export type ApprovalRequestRow = typeof approvalRequests.$inferSelect;
 export type NewApprovalRequestRow = typeof approvalRequests.$inferInsert;
 
+export const approvalPresentations = sqliteTable("approval_presentations", {
+  approvalId: text("approval_id").primaryKey().references(() => approvalRequests.id, { onDelete: "cascade" }),
+  state: text("state").notNull().default("pending"),
+  deliveryCorrelationId: text("delivery_correlation_id"),
+  deliveryRequestedAt: text("delivery_requested_at"),
+  presentedAt: text("presented_at"),
+  presentationCorrelationId: text("presentation_correlation_id"),
+  uiGeneration: text("ui_generation"),
+  reviewerContextId: text("reviewer_context_id"),
+  acknowledgedAt: text("acknowledged_at"),
+  decisionCommittedAt: text("decision_committed_at"),
+  expiredAt: text("expired_at"),
+  unavailableReason: text("unavailable_reason"),
+  missingAttempts: integer("missing_attempts").notNull().default(0),
+  staleAttempts: integer("stale_attempts").notNull().default(0),
+  unauthorizedAttempts: integer("unauthorized_attempts").notNull().default(0),
+  unpresentedAttempts: integer("unpresented_attempts").notNull().default(0),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  index("approval_presentations_state_idx").on(table.state, table.updatedAt),
+  index("approval_presentations_reviewer_idx").on(table.reviewerContextId, table.state),
+]);
+
+export type ApprovalPresentationRow = typeof approvalPresentations.$inferSelect;
+export type NewApprovalPresentationRow = typeof approvalPresentations.$inferInsert;
+
 // v13: dispatch outbox for durable auto-resume
 export const dispatchOutbox = sqliteTable("dispatch_outbox", {
   id: text("id").primaryKey(),

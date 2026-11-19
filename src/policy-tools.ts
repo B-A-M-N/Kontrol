@@ -7,6 +7,7 @@ import type { PolicyEngine } from "./policy.js";
 import type { ApprovalScope } from "./policy.js";
 import type { PrincipalRole } from "./policy-enforcement.js";
 import type { ApprovalRequestManager, ApprovalRequest } from "./approval-requests.js";
+import type { ApprovalPresentationState } from "./approval-presentation.js";
 import type { WorkSessionManager } from "./work-sessions.js";
 import {
   workspaceAppCallableToolMeta,
@@ -94,6 +95,47 @@ function isGlobalRecoveryAuthority(config: PolicyToolConfig, authority: Reviewer
 function reviewerOwnerContextId(config: PolicyToolConfig): string | undefined {
   const authority = resolvePolicyReviewerAuthority(config);
   return authority.kind === "none" ? undefined : authority.ownerContextId;
+}
+
+/**
+ * Durable reviewer identity used to bind approval presentation and
+ * acknowledgement. This is always derived from server-validated authority;
+ * the client may echo it back but can never choose it.
+ */
+function reviewerPresentationContextId(
+  config: PolicyToolConfig,
+  authority: ReviewerAuthority,
+): string | undefined {
+  const explicit = config.connectionContext?.reviewerContextId?.trim();
+  if (explicit) return explicit;
+  if (authority.kind === "stateless_scoped") return authority.reviewContextId;
+  if (authority.kind === "global_recovery") return `global-recovery:${authority.principalId}`;
+  if (authority.kind === "stateful") {
+    return authority.ownerContextId ?? `stateful-reviewer:${authority.mcpSessionId}`;
+  }
+  return undefined;
+}
+
+function approvalPresentationProjection(config: PolicyToolConfig, approvalId: string) {
+  const authority = resolvePolicyReviewerAuthority(config);
+  const reviewerContextId = authority.kind === "none"
+    ? undefined
+    : reviewerPresentationContextId(config, authority);
+  const presentation = config.approvalRequests?.getPresentation(approvalId);
+  return {
+    state: (presentation?.state ?? "pending") as ApprovalPresentationState,
+    ...(reviewerContextId ? { reviewerContextId } : {}),
+    ...(presentation?.deliveryCorrelationId ? { deliveryCorrelationId: presentation.deliveryCorrelationId } : {}),
+    ...(presentation?.deliveryRequestedAt ? { deliveryRequestedAt: presentation.deliveryRequestedAt } : {}),
+    ...(presentation?.presentedAt ? { presentedAt: presentation.presentedAt } : {}),
+    ...(presentation?.presentationCorrelationId ? { presentationCorrelationId: presentation.presentationCorrelationId } : {}),
+    ...(presentation?.uiGeneration ? { uiGeneration: presentation.uiGeneration } : {}),
+    ...(presentation?.acknowledgedAt ? { acknowledgedAt: presentation.acknowledgedAt } : {}),
+    ...(presentation?.decisionCommittedAt ? { decisionCommittedAt: presentation.decisionCommittedAt } : {}),
+    ...(presentation?.expiredAt ? { expiredAt: presentation.expiredAt } : {}),
+    ...(presentation?.unavailableReason ? { unavailableReason: presentation.unavailableReason } : {}),
+    ...(presentation?.updatedAt ? { updatedAt: presentation.updatedAt } : {}),
+  };
 }
 
 function approvalOwnedByAnotherContext(
@@ -218,6 +260,21 @@ export const approvalStatusSchema = z.object({
   origin: z.enum(["direct_mcp", "work_session"]).optional(),
 });
 
+const approvalPresentationSchema = z.object({
+  state: z.enum(["pending", "delivery_pending", "presented", "acknowledged", "decision_committed", "expired", "presentation_unavailable"]),
+  reviewerContextId: z.string().optional(),
+  deliveryCorrelationId: z.string().optional(),
+  deliveryRequestedAt: z.string().optional(),
+  presentedAt: z.string().optional(),
+  presentationCorrelationId: z.string().optional(),
+  uiGeneration: z.string().optional(),
+  acknowledgedAt: z.string().optional(),
+  decisionCommittedAt: z.string().optional(),
+  expiredAt: z.string().optional(),
+  unavailableReason: z.string().optional(),
+  updatedAt: z.string().optional(),
+});
+
 /** Canonical approval-card contract shared by list/open tools and the UI. */
 export const approvalCardSchema = z.object({
   id: z.string(),
@@ -248,6 +305,7 @@ export const approvalCardSchema = z.object({
   createdAt: z.string(),
   expiresAt: z.string().optional(),
   options: z.array(approvalOptionSchema),
+  presentation: approvalPresentationSchema.optional(),
 });
 
 function policyApprovalToCard(a: ReturnType<PolicyEngine["getPendingApprovals"]>[number]) {
@@ -334,10 +392,14 @@ function listAllApprovals(config: PolicyToolConfig, workspaceId?: string) {
       .filter((request) => request.kind !== "tool")
       .map(genericApprovalToCard) ?? []),
   ];
-  return owner ? all.filter((approval) => {
+  const scoped = owner ? all.filter((approval) => {
     const candidate = approval as { ownerContextId?: string };
     return candidate.ownerContextId === owner;
   }) : all;
+  return scoped.map((approval) => ({
+    ...approval,
+    presentation: approvalPresentationProjection(config, approval.approvalId),
+  }));
 }
 
 /**
@@ -574,6 +636,200 @@ export function registerPolicyTools(
         structuredContent: {
           approvals: pending,
           count: pending.length,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "report_approval_presentation",
+    {
+      title: "Report approval presentation",
+      description: "Record that the reviewer UI rendered an exact pending approval card. Reviewer-only; binds the durable approval, workspace, reviewer context, UI generation, and delivery correlation.",
+      inputSchema: {
+        approvalId: z.string().min(1).describe("Exact approval request ID from the approval card."),
+        workspaceId: z.string().min(1).describe("Exact workspace session ID from the approval card."),
+        reviewerContextId: z.string().min(1).max(300).describe("Server-issued reviewer context identity from the approval card."),
+        uiGeneration: z.string().min(1).max(300).describe("Opaque UI generation that rendered this card."),
+        deliveryCorrelationId: z.string().min(1).max(300).describe("Durable delivery correlation from the approval card."),
+      },
+      outputSchema: {
+        status: z.enum(["presented", "rejected"]),
+        approvalId: z.string(),
+        reason: z.enum(["missing", "stale", "unauthorized", "unpresented"]).optional(),
+        presentation: approvalPresentationSchema.optional(),
+      },
+      _meta: workspaceAppModelAndAppMeta(),
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ approvalId, workspaceId, reviewerContextId, uiGeneration, deliveryCorrelationId }) => {
+      if (!isReviewer(config.principalRole)) {
+        return {
+          content: [{ type: "text" as const, text: "Forbidden: report_approval_presentation requires reviewer authority." }],
+          isError: true,
+        };
+      }
+      const authority = resolvePolicyReviewerAuthority(config);
+      if (authority.kind === "none") return authorityErrorResponse(authority);
+      if (!config.approvalRequests) {
+        return {
+          content: [{ type: "text" as const, text: "Approval presentation storage is unavailable." }],
+          isError: true,
+        };
+      }
+      const expectedReviewerContextId = reviewerPresentationContextId(config, authority);
+      if (!expectedReviewerContextId || reviewerContextId !== expectedReviewerContextId) {
+        return {
+          content: [{ type: "text" as const, text: "Forbidden: approval presentation belongs to another reviewer context." }],
+          structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
+          isError: true,
+        };
+      }
+      const pending = config.policyEngine.getPendingApprovals().find((candidate) => candidate.id === approvalId);
+      const durable = config.approvalRequests.get(approvalId);
+      const approvalOwnerContextId = pending?.ownerContextId ?? durable?.ownerContextId;
+      if (approvalOwnedByAnotherContext(config, authority, approvalOwnerContextId)) {
+        return {
+          content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }],
+          structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
+          isError: true,
+        };
+      }
+      const result = config.approvalRequests.reportPresentation({
+        approvalId,
+        workspaceSessionId: workspaceId,
+        reviewerContextId,
+        uiGeneration,
+        deliveryCorrelationId,
+      });
+      if (!result.ok) {
+        return {
+          content: [{ type: "text" as const, text: result.message }],
+          structuredContent: {
+            status: "rejected" as const,
+            approvalId,
+            reason: result.reason,
+            ...(result.presentation ? { presentation: approvalPresentationProjection(config, approvalId) } : {}),
+          },
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: `Approval ${approvalId} presentation recorded.` }],
+        structuredContent: {
+          status: "presented" as const,
+          approvalId,
+          presentation: approvalPresentationProjection(config, approvalId),
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "acknowledge_approval_presentation",
+    {
+      title: "Acknowledge approval presentation",
+      description: "Acknowledge that the reviewer recognized an exact rendered approval card. Reviewer-only; requires a prior presentation report and matches its UI generation and durable correlations.",
+      inputSchema: {
+        approvalId: z.string().min(1).describe("Exact approval request ID from the approval card."),
+        workspaceId: z.string().min(1).describe("Exact workspace session ID from the approval card."),
+        reviewerContextId: z.string().min(1).max(300).describe("Server-issued reviewer context identity from the approval card."),
+        uiGeneration: z.string().min(1).max(300).describe("Opaque UI generation that rendered this card."),
+        deliveryCorrelationId: z.string().min(1).max(300).describe("Durable delivery correlation from the approval card."),
+        presentationCorrelationId: z.string().min(1).max(300).describe("Durable presentation correlation returned by report_approval_presentation."),
+      },
+      outputSchema: {
+        status: z.enum(["acknowledged", "rejected"]),
+        approvalId: z.string(),
+        reason: z.enum(["missing", "stale", "unauthorized", "unpresented"]).optional(),
+        presentation: approvalPresentationSchema.optional(),
+      },
+      _meta: workspaceAppModelAndAppMeta(),
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    async ({ approvalId, workspaceId, reviewerContextId, uiGeneration, deliveryCorrelationId, presentationCorrelationId }) => {
+      if (!isReviewer(config.principalRole)) {
+        return {
+          content: [{ type: "text" as const, text: "Forbidden: acknowledge_approval_presentation requires reviewer authority." }],
+          isError: true,
+        };
+      }
+      const authority = resolvePolicyReviewerAuthority(config);
+      if (authority.kind === "none") return authorityErrorResponse(authority);
+      if (!config.approvalRequests) {
+        return {
+          content: [{ type: "text" as const, text: "Approval presentation storage is unavailable." }],
+          isError: true,
+        };
+      }
+      const pending = config.policyEngine.getPendingApprovals().find((candidate) => candidate.id === approvalId);
+      const durable = config.approvalRequests.get(approvalId);
+      const knownApproval = pending ?? durable;
+      if (!knownApproval) {
+        const result = config.approvalRequests.acknowledgePresentation({
+          approvalId,
+          workspaceSessionId: workspaceId,
+          reviewerContextId,
+          uiGeneration,
+          deliveryCorrelationId,
+          presentationCorrelationId,
+        });
+        return {
+          content: [{ type: "text" as const, text: result.ok ? "Approval acknowledged." : result.message }],
+          structuredContent: {
+            status: result.ok ? "acknowledged" as const : "rejected" as const,
+            approvalId,
+            ...(!result.ok ? { reason: result.reason } : {}),
+          },
+          isError: !result.ok,
+        };
+      }
+      const expectedReviewerContextId = reviewerPresentationContextId(config, authority);
+      if (!expectedReviewerContextId || reviewerContextId !== expectedReviewerContextId) {
+        config.approvalRequests.recordPresentationAttempt(approvalId, "unauthorized");
+        return {
+          content: [{ type: "text" as const, text: "Forbidden: approval presentation belongs to another reviewer context." }],
+          structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
+          isError: true,
+        };
+      }
+      const approvalOwnerContextId = pending?.ownerContextId ?? durable?.ownerContextId;
+      if (approvalOwnedByAnotherContext(config, authority, approvalOwnerContextId)) {
+        config.approvalRequests.recordPresentationAttempt(approvalId, "unauthorized");
+        return {
+          content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }],
+          structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
+          isError: true,
+        };
+      }
+      const result = config.approvalRequests.acknowledgePresentation({
+        approvalId,
+        workspaceSessionId: workspaceId,
+        reviewerContextId,
+        uiGeneration,
+        deliveryCorrelationId,
+        presentationCorrelationId,
+      });
+      if (!result.ok) {
+        return {
+          content: [{ type: "text" as const, text: result.message }],
+          structuredContent: {
+            status: "rejected" as const,
+            approvalId,
+            reason: result.reason,
+            ...(result.presentation ? { presentation: approvalPresentationProjection(config, approvalId) } : {}),
+          },
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: "text" as const, text: `Approval ${approvalId} presentation acknowledged.` }],
+        structuredContent: {
+          status: "acknowledged" as const,
+          approvalId,
+          presentation: approvalPresentationProjection(config, approvalId),
         },
       };
     },

@@ -163,6 +163,7 @@ try {
         "ack_agent_reply", "provide_review_feedback", "submit_for_review",
         "check_review_status", "list_pending_reviews",
         "open_approval_center", "list_pending_approvals", "get_approval_status",
+        "report_approval_presentation", "acknowledge_approval_presentation",
         "provide_policy_approval", "list_policy_grants",
       ];
       const orderedNames = listed.tools.map((tool: { name: string }) => tool.name);

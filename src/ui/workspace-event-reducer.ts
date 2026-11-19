@@ -6,7 +6,7 @@
  * outcome-unknown memory are reached through an explicit host binding.
  */
 import { approvalCenterId } from "./approval-center.js";
-import { bumpApprovalGeneration, noteSubmission, workSessionViews } from "./session-views.js";
+import { bumpApprovalGeneration, newApprovalUiGeneration, noteSubmission, workSessionViews } from "./session-views.js";
 import { parsePolicyApprovalOptions } from "./review-feedback.js";
 import type { App } from "@modelcontextprotocol/ext-apps";
 import type { CallToolResult } from "@modelcontextprotocol/server";
@@ -233,6 +233,8 @@ export function reduceWorkSessionEvent(sessionId: string, event: AgentActivityEv
         requestedAt: typeof event.payload?.requestedAt === "string" ? event.payload.requestedAt : event.createdAt,
         expiresAt: typeof event.payload?.expiresAt === "string" ? event.payload.expiresAt : undefined,
         options: parsePolicyApprovalOptions(event.payload?.options),
+        presentation: { state: "pending" },
+        presentationUiGeneration: newApprovalUiGeneration(approvalId),
       });
       // A newly requested approval is newer than any listing already in
       // flight; fence that listing from erasing it (spec item 2).

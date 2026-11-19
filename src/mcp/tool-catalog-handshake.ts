@@ -115,6 +115,8 @@ export const REQUIRED_REVIEWER_WORKFLOW_ACTIONS = Object.freeze([
   "provide_review_feedback",
   "open_approval_center",
   "list_pending_approvals",
+  "report_approval_presentation",
+  "acknowledge_approval_presentation",
   "provide_policy_approval",
   "begin_supervised_work",
   "update_audit_coverage",

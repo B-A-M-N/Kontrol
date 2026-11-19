@@ -146,6 +146,7 @@ const migrations: Migration[] = [
   { version: 121, name: "work-session-task-contract-and-report-delivery", up: migrateWorkSessionTaskContractAndReportDelivery },
   { version: 122, name: "work-session-audit-coverage", up: migrateWorkSessionAuditCoverage },
   { version: 123, name: "acp-report-delivery-ranges-and-ack", up: migrateAcpReportDeliveryRangesAndAck },
+  { version: 124, name: "durable-approval-presentation-lifecycle", up: migrateApprovalPresentationLifecycle },
 ];
 
 function migrateWorkspaceGoals(sqlite: Database.Database): void {
@@ -2705,4 +2706,33 @@ function migrateWorkSessionAuditCoverage(sqlite: Database.Database): void {
 function migrateAcpReportDeliveryRangesAndAck(sqlite: Database.Database): void {
   addColumnIfMissing(sqlite, "acp_runs", "report_delivered_ranges_json", "text");
   addColumnIfMissing(sqlite, "acp_runs", "report_acknowledged_sha256", "text");
+}
+
+function migrateApprovalPresentationLifecycle(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists approval_presentations (
+      approval_id text primary key not null references approval_requests(id) on delete cascade,
+      state text not null default 'pending',
+      delivery_correlation_id text,
+      delivery_requested_at text,
+      presented_at text,
+      presentation_correlation_id text,
+      ui_generation text,
+      reviewer_context_id text,
+      acknowledged_at text,
+      decision_committed_at text,
+      expired_at text,
+      unavailable_reason text,
+      missing_attempts integer not null default 0,
+      stale_attempts integer not null default 0,
+      unauthorized_attempts integer not null default 0,
+      unpresented_attempts integer not null default 0,
+      created_at text not null,
+      updated_at text not null
+    );
+    create index if not exists approval_presentations_state_idx
+      on approval_presentations(state, updated_at);
+    create index if not exists approval_presentations_reviewer_idx
+      on approval_presentations(reviewer_context_id, state);
+  `);
 }

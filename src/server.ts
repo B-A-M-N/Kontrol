@@ -964,6 +964,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     countPendingReviews: () => workSessions.countPendingReviews(),
     countAliveAgents: () => agentRegistry?.listAlive?.()?.length ?? 0,
     listPendingApprovals: () => approvalRequests.listPending(),
+    approvalPresentationDiagnostics: () => approvalRequests.presentationDiagnostics(),
     sqlite: () => (db as unknown as { sqlite?: { prepare?: (sql: string) => { get?: () => unknown } } }).sqlite,
   };
 

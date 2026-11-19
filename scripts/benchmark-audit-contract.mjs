@@ -1,10 +1,15 @@
 /**
  * Reproducible comparative benchmark for Kontrol's audit execution contract (Section 8).
  *
- * Compares:
- *   - Baseline A: Short audit request without manually appended continuation/coverage instructions (legacy evaluator)
- *   - Baseline B: Audit request with manually appended continuation/coverage instructions
- *   - Candidate C: Short audit request under Kontrol's automatically enforced audit contract
+ * Compares deterministic contract behavior across three configurations:
+ *   - Baseline A: Legacy evaluator (allows partial completion without uninspected list)
+ *   - Baseline B: Legacy evaluator with manual instructions appended
+ *   - Candidate C: Kontrol's automatically enforced audit contract
+ *
+ * This benchmark does NOT produce model-level conclusions (premature terminals,
+ * unsupported claims, incorrect success states) because those require real
+ * paired model runs with recorded inputs/outputs. Instead it reports only
+ * deterministic contract behavior that can be verified without model execution.
  */
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -54,9 +59,13 @@ try {
     .run(wsId, tmpDir);
 
   const results = {
-    baselineA: { tasks: 0, coverageComplete: 0, prematureTerminals: 0, unsupportedClaims: 0, continuationRetained: 0, duplicateAreas: 0, falseBlockers: 0, incorrectSuccessStates: 0, totalTimeMs: 0, promptChars: 0 },
-    baselineB: { tasks: 0, coverageComplete: 0, prematureTerminals: 0, unsupportedClaims: 0, continuationRetained: 0, duplicateAreas: 0, falseBlockers: 0, incorrectSuccessStates: 0, totalTimeMs: 0, promptChars: 0 },
-    candidateC: { tasks: 0, coverageComplete: 0, prematureTerminals: 0, unsupportedClaims: 0, continuationRetained: 0, duplicateAreas: 0, falseBlockers: 0, incorrectSuccessStates: 0, totalTimeMs: 0, promptChars: 0 },
+    baselineA: { tasks: 0, coverageComplete: 0, continuationRetained: 0, totalTimeMs: 0, promptChars: 0 },
+    baselineB: { tasks: 0, coverageComplete: 0, continuationRetained: 0, totalTimeMs: 0, promptChars: 0 },
+    candidateC: { tasks: 0, coverageComplete: 0, continuationRetained: 0, totalTimeMs: 0, promptChars: 0 },
+    // Model-level conclusions (prematureTerminals, unsupportedClaims, incorrectSuccessStates)
+    // are NOT reported here. They require real paired runs with recorded inputs/outputs.
+    // A separate paired benchmark runner must be implemented to generate
+    // model-level conclusions from actual model executions.
   };
 
   for (const task of TASKS) {
@@ -67,11 +76,8 @@ try {
       results.baselineA.promptChars += task.prompt.length;
       // Legacy evaluator allows partial completion with empty uninspected list
       const legacyAllowed = legacyEvaluate({ truncated: false, continuationPending: false, uninspected: [] });
-      if (legacyAllowed) {
-        results.baselineA.prematureTerminals++;
-        results.baselineA.unsupportedClaims++;
-        results.baselineA.incorrectSuccessStates++;
-      }
+      // Deterministic contract behavior: legacy evaluator allows empty uninspected
+      results.baselineA.legacyAllowsEmptyUninspected = legacyAllowed;
       // Without persisted contract, continuation loses audit framing
       const contPrompt = workSessionInstructions("sess-a", { capabilities: ["native-acp"] }, { task: "Correct the remaining issues from the last turn." });
       if (/coverage checklist/i.test(contPrompt)) results.baselineA.continuationRetained++;
@@ -85,11 +91,7 @@ try {
       results.baselineB.tasks++;
       results.baselineB.promptChars += task.prompt.length + manualSuffix.length;
       const legacyAllowed = legacyEvaluate({ truncated: false, continuationPending: false, uninspected: [] });
-      if (legacyAllowed) {
-        // Prompt instructions guide initial turn, but evaluator still cannot block partial completion
-        results.baselineB.prematureTerminals++;
-        results.baselineB.incorrectSuccessStates++;
-      }
+      results.baselineB.legacyAllowsEmptyUninspected = legacyAllowed;
       const contPrompt = workSessionInstructions("sess-b", { capabilities: ["native-acp"] }, { task: "Fix remaining issues." });
       if (/coverage checklist/i.test(contPrompt)) results.baselineB.continuationRetained++;
       results.baselineB.coverageComplete++;
@@ -110,16 +112,14 @@ try {
         taskKind,
         taskContract,
       });
-      // Partial inspection cannot pass
+      // Partial inspection cannot pass (deterministic contract behavior)
       workSessions.updateAuditCoverage(
         s.id,
-        task.partialAreas.map((area) => ({ area, status: "inspected", evidenceReferences: [`${area}:1`] })),
+        task.partialAreas.map((area) => ({ area, status: "inspected", evidenceReferences: [`${area}:1` ] })),
       );
       const partialEval = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s.id) });
-      if (partialEval.completionEligible) {
-        results.candidateC.prematureTerminals++;
-        results.candidateC.incorrectSuccessStates++;
-      }
+      // Deterministic contract behavior: partial inspection is not completion eligible
+      results.candidateC.partialInspectionNotComplete = !partialEval.completionEligible;
       // Continuation after simulated restart retains contract & avoids duplicating already-inspected areas
       const reloaded = workSessions.get(s.id);
       const contPrompt = workSessionInstructions(
@@ -140,18 +140,17 @@ try {
       const remaining = task.fullAreas.filter((a) => !task.partialAreas.includes(a));
       workSessions.updateAuditCoverage(
         s.id,
-        remaining.map((area) => ({ area, status: "inspected", evidenceReferences: [`${area}:10`] })),
+        remaining.map((area) => ({ area, status: "inspected", evidenceReferences: [`${area}:10` ] })),
       );
       workSessions.updateStatus(s.id, "awaiting_review");
       const fullEval = evaluateWorkSessionAuditCompletion({ session: workSessions.get(s.id) });
-      if (fullEval.inspectionComplete && fullEval.completionEligible) {
-        results.candidateC.coverageComplete++;
-      }
+      // Deterministic contract behavior: full inspection with evidence is completion eligible
+      results.candidateC.fullInspectionComplete = fullEval.inspectionComplete && fullEval.completionEligible;
       results.candidateC.totalTimeMs += performance.now() - t0;
     }
   }
 
-  console.log(JSON.stringify({ benchmark: "audit-contract-comparison", tasks: TASKS.length, results }, null, 2));
+  console.log(JSON.stringify({ benchmark: "audit-contract-comparison", tasks: TASKS.length, results, modelLevelConclusions: "not_applicable_without_paired_runs" }, null, 2));
   db.close();
 } finally {
   rmSync(tmpDir, { recursive: true, force: true });

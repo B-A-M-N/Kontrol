@@ -12,6 +12,7 @@ import {
   approvalGenerationOf,
   ensureWorkSessionView,
   mergePendingApproval,
+  newApprovalUiGeneration,
   noteSubmission,
   workSessionViews,
 } from "./session-views.js";
@@ -657,6 +658,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
         requestedAt?: string;
         createdAt?: string;
         expiresAt?: string;
+        presentation?: PolicyApprovalView["presentation"];
       }>;
       agentMessages?: Array<{ messageId: string; kind: string; author?: string; title?: string; body?: string; status?: string; runId?: string; createdAt?: string; replyId?: string; replyStatus?: string; replyBody?: string; replyDeliveryAttemptNumber?: number; replyDestinationAgentId?: string; replyDestinationAgentName?: string }>;
     }>(snapResult);
@@ -703,6 +705,8 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
         requestedAt: approval.requestedAt,
         createdAt: approval.createdAt,
         expiresAt: approval.expiresAt,
+        presentation: approval.presentation,
+        presentationUiGeneration: newApprovalUiGeneration(approval.approvalId),
         workSessionId: view.workSessionId,
       });
     }
