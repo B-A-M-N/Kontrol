@@ -7,6 +7,7 @@
 // is exercised by opening a fresh transport on each iteration.
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -38,6 +39,7 @@ const reportPath = resolve(String(option("--report", `${root}/beta-soak.json`)))
 const conversationId = String(option("--conversation", `beta-soak-${process.pid}`));
 const workspacePath = option("--workspace-path");
 const readPath = String(option("--read-path", "AGENTS.md"));
+let sseProbeWorkspace;
 const diagnosticsSecret = option("--diagnostics-secret", process.env.KONTROL_DIAGNOSTICS_SECRET);
 const tunnelUrl = String(option("--tunnel-url", process.env.KONTROL_BETA_TUNNEL_URL ?? "http://127.0.0.1:8080")).replace(/\/$/, "");
 const expectedBuildId = option("--build-id", process.env.KONTROL_BETA_BUILD_ID);
@@ -428,7 +430,29 @@ async function checkTunnel() {
 // separately from the local HTTP hop.
 async function checkSseStreaming() {
   const probePath = join(root, "scripts", "probe-mcp-tunnel.mjs");
-  const workspace = workspacePath ?? root;
+  // The SSE probe measures transport and heartbeat behavior, and its 45-second
+  // POST watcher must stay quiet for the full wait to accumulate heartbeat
+  // comments. Running it against the HOT continuity workspace makes the
+  // watcher wake on this soak's own open/read events (open_workspace and read
+  // every interval), so the POST stream ends with zero heartbeats and the
+  // probe fails on self-generated traffic. Use a dedicated quiet scratch
+  // workspace instead; the continuity exercise keeps exercising the hot one.
+  if (!sseProbeWorkspace) {
+    // Inside an allowed root (the workspace path or the checkout) so the
+    // server can open it, and inside the gitignored .tmp-* convention so the
+    // clean-checkout gate never sees it. The scratch carries the minimal
+    // layout the probe's eight bounded inspections sweep (package.json with a
+    // "kontrol" mention, AGENTS.md, src/*.ts, scripts/).
+    sseProbeWorkspace = join(workspacePath ?? root, ".tmp-soak-sse-probe");
+    rmSync(sseProbeWorkspace, { recursive: true, force: true });
+    mkdirSync(join(sseProbeWorkspace, "src"), { recursive: true });
+    mkdirSync(join(sseProbeWorkspace, "scripts"), { recursive: true });
+    writeFileSync(join(sseProbeWorkspace, "AGENTS.md"), "sse probe scratch workspace: kontrol heartbeat verification scratch\n");
+    writeFileSync(join(sseProbeWorkspace, "package.json"), "{\"name\": \"kontrol-soak-sse-probe-scratch\", \"private\": true, \"scripts\": {\"noop\": \"true\"}}\n");
+    writeFileSync(join(sseProbeWorkspace, "src", "scratch.ts"), "export const kontrolScratch = 1;\n");
+    writeFileSync(join(sseProbeWorkspace, "scripts", ".keep"), "");
+  }
+  const workspace = sseProbeWorkspace;
   const heartbeatInterval = Number(process.env.KONTROL_MCP_SSE_HEARTBEAT_MS ?? "15000");
   const args = [
     probePath,
@@ -437,7 +461,7 @@ async function checkSseStreaming() {
     "--dual",
     "--cycles", "1",
     "--tool-name", "read",
-    "--read-path", readPath,
+    "--read-path", "AGENTS.md",
     "--watcher-timeout-ms", "18000",
     "--heartbeat-interval-ms", String(heartbeatInterval),
     "--heartbeat-count", "2",
