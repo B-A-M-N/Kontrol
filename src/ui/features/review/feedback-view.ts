@@ -119,13 +119,26 @@ export function renderFeedbackFormForSubmission(view: WorkSessionViewState, subm
   }
 
   const buttonRow = element("div", { className: "feedback-buttons" });
+  const authorityFor = (verdict: string) => verdict === "approve"
+    ? view.reviewerActions?.approve
+    : verdict === "changes_requested" ? view.reviewerActions?.requestChanges : view.reviewerActions?.reject;
+  const baseDisabled = (verdict: string): boolean => {
+    const action = authorityFor(verdict);
+    return action?.enabled !== true
+      || isSubmitting
+      || outcomeUnknown
+      || view.reviewerActionsStale === true
+      || !host.uiMutationsAllowed();
+  };
   const makeButton = (verdict: string, text: string, cls: string): HTMLButtonElement => {
     const btn = element("button", { className: `feedback-btn ${cls}`, type: "button", text });
-    if (isSubmitting || outcomeUnknown || !host.uiMutationsAllowed()) btn.disabled = true;
+    const action = authorityFor(verdict);
+    btn.disabled = baseDisabled(verdict);
+    if (action?.reason && !action.enabled) btn.title = action.reason;
     if (verdict === "approve" && (hasIncompleteCoverage || hasUnknownCoverage)) {
       btn.disabled = true;
       acceptCoverage.addEventListener("change", () => {
-        btn.disabled = !acceptCoverage.checked || isSubmitting || outcomeUnknown || !host.uiMutationsAllowed();
+        btn.disabled = !acceptCoverage.checked || baseDisabled("approve");
       });
     }
     btn.addEventListener("click", () => {
@@ -139,6 +152,13 @@ export function renderFeedbackFormForSubmission(view: WorkSessionViewState, subm
     makeButton("changes_requested", "Request Changes", "changes"),
     makeButton("reject", "Reject", "reject"),
   );
+
+  const decisionReasons = [...new Set([view.reviewerActions?.approve, view.reviewerActions?.requestChanges, view.reviewerActions?.reject]
+    .filter((action) => action && !action.enabled && action.reason)
+    .map((action) => action!.reason!))];
+  if (decisionReasons.length) {
+    container.append(element("div", { className: "feedback-authority-note muted", text: decisionReasons.join(" ") }));
+  }
 
   container.append(label, textarea, buttonRow);
   return container;

@@ -7,6 +7,7 @@ import { createEventStore } from "./event-log.js";
 import { createApprovalRequestManager } from "./approval-requests.js";
 import { createPolicyEngine, type ToolApprovalRequest } from "./policy.js";
 import { createSqliteGrantStore } from "./policy-grants.js";
+import { createWorkSessionManager } from "./work-sessions.js";
 import { SqliteWorkspaceStore } from "./workspace-store.js";
 import { registerPolicyTools } from "./policy-tools.js";
 import { brandWorkspaceId } from "./branded.js";
@@ -402,6 +403,111 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   assert.equal(readDecision.structuredContent.decision, "approval_required");
   assert.equal(readDecision.structuredContent.matchedRule.source, "default");
   assert.equal(readDecision.structuredContent.matchedRule.approvalKey, "default:read");
+}
+
+// ── Effective-policy work-session scoping ──────────────────────────────────
+// describe_effective_policy must bind a work_session grant to the exact work
+// session, validate that the session belongs to the supplied workspace, and
+// still let a workspace grant cover a request that names a session.
+{
+  const effectiveGrantStore = createSqliteGrantStore(database);
+  const effectiveEngine = createPolicyEngine(
+    { defaultMode: "ask", toolRules: { bash: "ask" }, pathRules: [] },
+    effectiveGrantStore,
+    approvalRequests,
+  );
+  const effectiveSessions = createWorkSessionManager(database);
+  const sessionOne = effectiveSessions.create({ workspaceSessionId: workspaceOne.id, submittedBy: "reviewer" });
+  const sessionTwo = effectiveSessions.create({ workspaceSessionId: workspaceOne.id, submittedBy: "reviewer" });
+  const foreignSession = effectiveSessions.create({ workspaceSessionId: workspaceTwo.id, submittedBy: "reviewer" });
+
+  const grant = (id: string, scope: "workspace" | "work_session", scopeId: string) =>
+    effectiveGrantStore.insert({
+      id,
+      principalId: "test-reviewer",
+      scope,
+      scopeId,
+      approvalKey: "tool:bash",
+      createdAt: new Date().toISOString(),
+      reviewerId: "test-reviewer",
+    });
+  const describe = (args: Record<string, unknown>) =>
+    server.handlers.get("describe_effective_policy")!(args) as Promise<{
+      isError?: boolean;
+      content?: Array<{ text: string }>;
+      structuredContent: Record<string, any>;
+    }>;
+  const effectiveServer = fakeServer();
+  registerPolicyTools(effectiveServer as any, {
+    requireApprovalPresentation: false,
+    eventStore,
+    policyEngine: effectiveEngine,
+    approvalRequests,
+    workSessions: effectiveSessions,
+    principalRole: "reviewer",
+    principalId: "test-reviewer",
+    connectionContext: {
+      authenticatedPrincipalId: "test-reviewer",
+      trustedOwnerContextId: OWNER,
+      conversationId: "conv-a",
+      mcpSessionId: "sess-effective",
+    } as any,
+  });
+  const describeEffective = (args: Record<string, unknown>) =>
+    effectiveServer.handlers.get("describe_effective_policy")!(args) as Promise<{
+      isError?: boolean;
+      content?: Array<{ text: string }>;
+      structuredContent: Record<string, any>;
+    }>;
+
+  const noGrant = await describeEffective({ workspaceId: workspaceOne.id, tool: "bash" });
+  assert.equal(noGrant.structuredContent.decision, "approval_required");
+  assert.equal(noGrant.structuredContent.grant, null);
+
+  // Isolate the work-session grant BEFORE a workspace grant exists, so the
+  // covering-grant lookup cannot pick the broader one first.
+  grant("grant-session-one", "work_session", sessionOne.id);
+  const sessionMatch = await describeEffective({
+    workspaceId: workspaceOne.id, workSessionId: sessionOne.id, tool: "bash",
+  });
+  assert.equal(sessionMatch.structuredContent.decision, "allowed");
+  assert.equal(sessionMatch.structuredContent.grant?.scope, "work_session");
+  assert.equal(sessionMatch.structuredContent.grant?.scopeId, sessionOne.id);
+
+  // A session grant for a DIFFERENT session must not authorize this one.
+  const otherSession = await describeEffective({
+    workspaceId: workspaceOne.id, workSessionId: sessionTwo.id, tool: "bash",
+  });
+  assert.equal(otherSession.structuredContent.decision, "approval_required");
+  assert.equal(otherSession.structuredContent.grant, null);
+
+  grant("grant-workspace-one", "workspace", workspaceOne.id);
+  const workspaceMatch = await describeEffective({ workspaceId: workspaceOne.id, tool: "bash" });
+  assert.equal(workspaceMatch.structuredContent.decision, "allowed");
+  assert.equal(workspaceMatch.structuredContent.grant?.scope, "workspace");
+
+  // A workspace grant still applies when a valid workSessionId is supplied.
+  const workspaceStillApplies = await describeEffective({
+    workspaceId: workspaceOne.id, workSessionId: sessionTwo.id, tool: "bash",
+  });
+  assert.equal(workspaceStillApplies.structuredContent.grant?.id, "grant-workspace-one");
+
+  const foreign = await describeEffective({
+    workspaceId: workspaceOne.id, workSessionId: foreignSession.id, tool: "bash",
+  });
+  assert.equal(foreign.isError, true, "a work session from another workspace must be refused");
+  assert.match(foreign.content?.[0]?.text ?? "", /does not belong to workspace/);
+
+  const missing = await describeEffective({
+    workspaceId: workspaceOne.id, workSessionId: "ws-session-missing", tool: "bash",
+  });
+  assert.equal(missing.isError, true, "a nonexistent work session must be refused");
+  assert.match(missing.content?.[0]?.text ?? "", /not found/);
+
+  // The inspector in the parent block has no workSessions binding; even a
+  // valid session id is ignored there rather than partially validated.
+  const inspector = await describe({ workspaceId: workspaceOne.id, workSessionId: sessionOne.id, tool: "bash" });
+  assert.equal(inspector.structuredContent.workSessionId, sessionOne.id);
 }
 
 approvalRequests.close();

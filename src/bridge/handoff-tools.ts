@@ -96,6 +96,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
         skillVersion: z.string().optional().describe("Governing skill version."),
         skillConfigSha256: z.string().optional().describe("Lowercase hex SHA-256 of the governing skill configuration."),
         expectedRevision: z.number().int().min(1).optional(),
+        clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: {
         routeId: z.string(),
@@ -887,7 +888,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
     {
       title: "Pause review loop",
       description: "Pause autonomous review routing for a work session. New automation stops; already-committed feedback and pending submissions are preserved.",
-      inputSchema: { workSessionId: z.string(), expectedRevision: z.number().int().min(1).optional() },
+      inputSchema: { workSessionId: z.string(), expectedRevision: z.number().int().min(1).optional(), clientMutationId: z.string().min(1).max(200).optional() },
       outputSchema: { routeId: z.string(), status: z.string(), revision: z.number(), routeEpoch: z.number() },
       _meta: {},
       annotations: { readOnlyHint: false },
@@ -902,7 +903,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
     {
       title: "Resume review loop",
       description: "Resume a paused review route, rebuilding the next action from durable state. Does not replay a stale request.",
-      inputSchema: { workSessionId: z.string(), expectedRevision: z.number().int().min(1).optional() },
+      inputSchema: { workSessionId: z.string(), expectedRevision: z.number().int().min(1).optional(), clientMutationId: z.string().min(1).max(200).optional() },
       outputSchema: { routeId: z.string(), status: z.string(), revision: z.number(), routeEpoch: z.number() },
       _meta: {},
       annotations: { readOnlyHint: false },

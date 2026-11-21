@@ -498,6 +498,7 @@ setLifecycleHost({
     callServerToolChecked,
     render: () => render(),
     setErrorMessage: (v) => { errorMessage = v; },
+    requestReviewerActionsRefresh: () => { queueSessionRehydration(); },
   });
 
   setMissionHost({

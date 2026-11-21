@@ -7,16 +7,63 @@
  */
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
+import type { WorkSession, WorkSessionSubmission } from "../work-sessions/types.js";
 import { cancelRemoteRun, selectHealthyAgent } from "../acp-gateway.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
 import { registerMutationAppTool } from "./app-tool.js";
-import { assertWorkerSessionBinding, forbidden, isReviewer, liveConnectionIdentity, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, reviewerAuthorityDenial, workspaceAppModelAndAppMeta } from "./shared.js";
+import { assertWorkerSessionBinding, forbidden, isReviewer, liveConnectionIdentity, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, reviewClaimContextId, reviewerAuthorityDenial, workspaceAppModelAndAppMeta } from "./shared.js";
 import { resolveReviewerAuthority, reviewerAuthorityErrorText } from "../mcp/reviewer-authority.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { createWorkSessionHandoffService } from "../work-session-handoff/service.js";
 import { createHash, randomUUID } from "node:crypto";
 import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
+
+export type ReviewerDecisionAction = "approve" | "requestChanges" | "reject";
+
+/** Canonical backend predicate: a reviewer may decide only while the session
+ * awaits review AND the latest submission is still pending. The submission
+ * domain type is `pending | reviewed` — never invent parallel string
+ * vocabularies such as `pending_review` or `submitted`. */
+export function hasPendingReviewSubmission(session: WorkSession): boolean {
+  return session.status === "awaiting_review" && session.latestSubmission?.status === "pending";
+}
+
+export interface ReviewerDecisionAvailabilityInput {
+  session: WorkSession;
+  submission?: WorkSessionSubmission;
+  /** Governing review route, when one exists for the session. */
+  route?: { status: string; mode: "isolated_review" | "pinned_conversation" };
+  /** Handoff claimed for this exact submission, when a route governs it. */
+  handoff?: { status: string; claimedByOwnerContextId?: string };
+  /** Reviewer's durable owner context for the claim comparison. */
+  reviewerOwnerContextId?: string;
+}
+
+/**
+ * Pure projection of the authority that `provide_review_feedback` enforces.
+ * The mutation remains authoritative; this only explains current availability
+ * so the UI never advertises an action the server would immediately refuse.
+ */
+export function evaluateReviewerDecisionAvailability(
+  input: ReviewerDecisionAvailabilityInput,
+): { enabled: boolean; reason?: string } {
+  if (!hasPendingReviewSubmission(input.session)) {
+    return { enabled: false, reason: "No pending submission awaiting review." };
+  }
+  if (input.route?.status === "active") {
+    const expected = input.reviewerOwnerContextId;
+    if (!expected) return { enabled: false, reason: "Review routing requires a scoped reviewer context." };
+    if (!input.handoff) return { enabled: false, reason: "Review handoff is not available for this submission." };
+    if (input.handoff.status !== "claimed") {
+      return { enabled: false, reason: `Review handoff is ${input.handoff.status}; it must be claimed by this reviewer.` };
+    }
+    if (input.handoff.claimedByOwnerContextId !== expected) {
+      return { enabled: false, reason: "Review handoff is claimed by a different reviewer context." };
+    }
+  }
+  return { enabled: true };
+}
 
 export function registerSessionTools(server: McpServer, config: BridgeConfig): void {
   registerMutationAppTool(
@@ -319,13 +366,23 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           blockingReasons: z.array(z.string()),
         }).optional(),
         reviewerActions: z.object({
-          approve: z.object({ enabled: z.boolean() }),
-          requestChanges: z.object({ enabled: z.boolean() }),
-          reject: z.object({ enabled: z.boolean() }),
+          approve: z.object({ enabled: z.boolean(), reason: z.string().optional() }),
+          requestChanges: z.object({ enabled: z.boolean(), reason: z.string().optional() }),
+          reject: z.object({ enabled: z.boolean(), reason: z.string().optional() }),
           cancel: z.object({ enabled: z.boolean(), confirmationRequired: z.boolean() }),
           handoff: z.object({ enabled: z.boolean(), reason: z.string().optional() }),
+          configureReviewRoute: z.object({ enabled: z.boolean() }).optional(),
           pauseReviewRoute: z.object({ enabled: z.boolean(), expectedRevision: z.number().optional() }).optional(),
           resumeReviewRoute: z.object({ enabled: z.boolean(), expectedRevision: z.number().optional() }).optional(),
+        }).optional(),
+        handoffTransfer: z.object({
+          transferId: z.string(),
+          fromAgent: z.string().optional(),
+          toAgent: z.string(),
+          toAgentId: z.string().optional(),
+          state: z.enum(["requested", "quiescing_source", "destination_ready", "committed", "retry_safe", "reconciliation_required", "blocked"]),
+          detail: z.string().optional(),
+          updatedAt: z.string(),
         }).optional(),
       },
       _meta: {},
@@ -588,21 +645,54 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
             const isTerminal = ["approved", "rejected", "cancelled", "failed", "failed_protocol"].includes(session.status);
             const isCancelling = session.status === "cancelling";
             const isAwaitingReview = session.status === "awaiting_review";
-            const hasActiveSubmission = !!session.latestSubmission && ["pending_review", "submitted"].includes(session.latestSubmission.status);
             const reviewRoute = config.reviewRoutes?.getRouteBySession(sessionId);
+            const expectedReviewerContext = reviewRoute ? reviewClaimContextId(config, reviewRoute.mode) : undefined;
+            const decision = evaluateReviewerDecisionAvailability({
+              session,
+              submission: latestSubmission,
+              route: reviewRoute ? { status: reviewRoute.status, mode: reviewRoute.mode } : undefined,
+              handoff: latestSubmission && reviewRoute
+                ? config.reviewRoutes?.getHandoffBySubmission(sessionId, latestSubmission.id, latestSubmission.reviewEpoch)
+                : undefined,
+              reviewerOwnerContextId: expectedReviewerContext,
+            });
             return {
-              approve: { enabled: isAwaitingReview && hasActiveSubmission },
-              requestChanges: { enabled: isAwaitingReview && hasActiveSubmission },
-              reject: { enabled: isAwaitingReview && hasActiveSubmission },
+              ...(Object.fromEntries((["approve", "requestChanges", "reject"] as const).map((action) => [
+                action,
+                { enabled: decision.enabled, ...(decision.reason ? { reason: decision.reason } : {}) },
+              ])) as Record<"approve" | "requestChanges" | "reject", { enabled: boolean; reason?: string }>),
               cancel: { enabled: !isTerminal && !isCancelling, confirmationRequired: true },
               handoff: {
                 enabled: !isTerminal && !isCancelling && !isAwaitingReview,
                 ...(isAwaitingReview ? { reason: "Submission awaiting review" } : {}),
               },
-              ...(reviewRoute ? {
+              configureReviewRoute: { enabled: !isTerminal && !isCancelling },
+              ...(reviewRoute && !isTerminal && !isCancelling ? {
                 pauseReviewRoute: { enabled: reviewRoute.status === "active", expectedRevision: reviewRoute.revision },
                 resumeReviewRoute: { enabled: reviewRoute.status === "paused", expectedRevision: reviewRoute.revision },
               } : {}),
+            };
+          })(),
+          handoffTransfer: (() => {
+            const request = config.eventStore.getLatestEventForSession(sessionId, "session.handoff");
+            if (!request) return undefined;
+            const p = request.payload as Record<string, unknown>;
+            const transferId = typeof p.transferId === "string" ? p.transferId : undefined;
+            if (!transferId) return undefined;
+            const stateEvent = config.eventStore.getLatestEventForSession(sessionId, "session.handoff.state", { field: "transferId", value: transferId });
+            const sp = stateEvent?.payload as Record<string, unknown> | undefined;
+            const states = ["requested", "quiescing_source", "destination_ready", "committed", "retry_safe", "reconciliation_required", "blocked"];
+            const state = sp && typeof sp.state === "string" && states.includes(sp.state) ? sp.state : "requested";
+            const toAgent = typeof p.toAgent === "string" ? p.toAgent : "";
+            if (!toAgent) return undefined;
+            return {
+              transferId,
+              ...(typeof p.fromAgent === "string" ? { fromAgent: p.fromAgent } : {}),
+              toAgent,
+              ...(typeof p.toAgentId === "string" ? { toAgentId: p.toAgentId } : {}),
+              state: state as "requested" | "quiescing_source" | "destination_ready" | "committed" | "retry_safe" | "reconciliation_required" | "blocked",
+              ...(sp && typeof sp.detail === "string" ? { detail: sp.detail } : {}),
+              updatedAt: stateEvent?.createdAt ?? request.createdAt,
             };
           })(),
         },
@@ -848,7 +938,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
     "handoff_work_session",
     {
       title: "Hand off work session to another agent",
-      description: "Reassign an in-flight work session to a different registered coding agent for the next bounded continuation. The session, workspace, mission, submissions, and review history are preserved; the WebUI remains the reviewer and completion authority. A currently parked worker is not force-killed unless you also cancel it.",
+      description: "Request reassignment of an in-flight work session to a different registered coding agent for the NEXT bounded continuation. The currently running worker is not force-interrupted; the destination transition occurs when the next continuation is dispatched. The session, workspace, mission, submissions, and review history are preserved. Only one unresolved handoff may exist at a time.",
       inputSchema: {
         sessionId: z.string().describe("Work session ID to hand off."),
         toAgent: z.string().describe("Name of the target registered agent (role=agent)."),
@@ -872,7 +962,10 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         // key can never replay another's transfer.
         idempotencyKey: clientMutationId ? `mcp:${livePrincipalId(config) ?? config.principalId ?? "anon"}:${clientMutationId}` : undefined,
       });
-      if (!result.ok) return { content: [{ type: "text" as const, text: result.message }], isError: true };
+      if (!result.ok) {
+        const prefix = result.code === "handoff_in_progress" ? "[handoff_in_progress] " : "";
+        return { content: [{ type: "text" as const, text: `${prefix}${result.message}` }], isError: true };
+      }
       if (result.status === "unchanged") {
         return {
           content: [{ type: "text" as const, text: `Session already assigned to ${toAgent}.` }],

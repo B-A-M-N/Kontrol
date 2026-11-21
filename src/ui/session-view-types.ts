@@ -42,6 +42,7 @@ export type ApprovalOutcome =
   // "executed" yet.
   | "executed"
   | "authorization_consumed"
+  | "changes_requested"
   | "denied"
   | "expired"
   | "cancelled"
@@ -234,14 +235,34 @@ export interface AuditCompletenessView {
   blockingReasons: string[];
 }
 
+export interface ReviewerActionView {
+  enabled: boolean;
+  /** Why the action is unavailable, from the server's authoritative evaluator. */
+  reason?: string;
+}
+
 export interface ReviewerActionsView {
-  approve: { enabled: boolean };
-  requestChanges: { enabled: boolean };
-  reject: { enabled: boolean };
+  approve: ReviewerActionView;
+  requestChanges: ReviewerActionView;
+  reject: ReviewerActionView;
   cancel: { enabled: boolean; confirmationRequired: boolean };
-  handoff: { enabled: boolean; reason?: string };
+  handoff: ReviewerActionView;
+  configureReviewRoute?: { enabled: boolean };
   pauseReviewRoute?: { enabled: boolean; expectedRevision?: number };
   resumeReviewRoute?: { enabled: boolean; expectedRevision?: number };
+}
+
+/** Durable view of the latest work-session transfer request and its
+ * authoritative state progression. Built from session.handoff plus the
+ * matching session.handoff.state event. */
+export interface HandoffTransferView {
+  transferId: string;
+  fromAgent?: string;
+  toAgent: string;
+  toAgentId?: string;
+  state: "requested" | "quiescing_source" | "destination_ready" | "committed" | "retry_safe" | "reconciliation_required" | "blocked";
+  detail?: string;
+  updatedAt: string;
 }
 
 export interface WorkSessionViewState {
@@ -337,6 +358,11 @@ export interface WorkSessionViewState {
   missionLoading?: boolean;
   missionError?: string;
   reviewerActions?: ReviewerActionsView;
+  /** Set by lifecycle-affecting events; a bounded authoritative snapshot
+   * refresh must rehydrate reviewerActions before controls are trusted. */
+  reviewerActionsStale?: boolean;
+  /** Durable handoff transfer projection; independent of transient toasts. */
+  handoffTransfer?: HandoffTransferView;
 }
 
 export interface WorkspaceSurfaceSession {

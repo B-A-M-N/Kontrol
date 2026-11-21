@@ -51,7 +51,7 @@ export function reviewCardFromSubmission(submission: ReviewSubmissionView, sessi
 
 export async function submitFeedbackForSession(sessionId: string, card: ToolResultCard, verdict: string, comments?: string): Promise<void> {
   const host = getFeedbackHost();
-  if (!sessionId || !host.getApp()) return;
+  if (!sessionId || !host.getApp() || !host.uiMutationsAllowed()) return;
   if (verdict === "changes_requested" && !comments?.trim()) {
     legacyFeedbackState.set(legacyReviewKey(card), { submitted: false, submitting: false, error: "Request Changes requires concrete instructions for the agent." });
     host.scheduleRender();
@@ -167,6 +167,11 @@ export async function submitFeedbackForSubmission(
     }
     view.feedbackStateBySubmission.set(submissionId, "submitted");
     view.feedbackMessage = "Feedback submitted. The waiting agent has been notified.";
+    // The verdict changes review authority. Never keep the pre-verdict action
+    // projection alive; rehydrate it from the server.
+    view.reviewerActions = undefined;
+    view.reviewerActionsStale = true;
+    await host.hydrateWorkSessionSnapshot(view);
   } catch (err) {
     view.feedbackStateBySubmission.set(submissionId, err instanceof AmbiguousMutationError ? "outcome_unknown" : "error");
     view.feedbackErrorBySubmission.set(

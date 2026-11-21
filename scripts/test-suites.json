@@ -581,6 +581,18 @@
       "retryPolicy": "none"
     },
     {
+      "id": "session-controls.dom",
+      "suite": "ui",
+      "command": [
+        "node",
+        "node_modules/tsx/dist/cli.mjs",
+        "src/ui/session-controls.dom.test.ts"
+      ],
+      "timeoutMs": 300000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
       "id": "connection-lifecycle.bootstrap",
       "suite": "ui",
       "command": [

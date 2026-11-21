@@ -89,6 +89,28 @@ export function createWorkSessionHandoffService(deps: WorkSessionHandoffDeps): W
         return { ok: true, sessionId, fromAgent, toAgent, toAgentId: selection.agent.id, status: "unchanged" };
       }
 
+      // Fence unresolved operator decisions BEFORE creating a new transfer.
+      // Continuation machinery converges on the latest durable handoff, but
+      // silently replacing an in-flight transfer is not a clean human-control
+      // contract: the reviewer may still be acting on the prior destination.
+      // A no-op "unchanged" request above creates no transfer and is allowed.
+      const latestRequest = deps.eventStore.getLatestEventForSession(sessionId, "session.handoff");
+      const latestState = deps.eventStore.getLatestEventForSession(sessionId, "session.handoff.state");
+      const requestTransferId = (latestRequest?.payload as Record<string, unknown> | undefined)?.transferId;
+      const stateTransferId = (latestState?.payload as Record<string, unknown> | undefined)?.transferId;
+      const UNRESOLVED_TRANSFER_STATES = new Set(["requested", "quiescing_source", "destination_ready", "reconciliation_required"]);
+      const effectiveState = latestRequest
+        ? (stateTransferId === requestTransferId
+          ? (latestState?.payload as Record<string, unknown> | undefined)?.state
+          : "requested")
+        : undefined;
+      if (typeof effectiveState === "string" && UNRESOLVED_TRANSFER_STATES.has(effectiveState)) {
+        return fail(
+          "handoff_in_progress",
+          `A handoff is already in progress (state: ${effectiveState}). Wait for it to settle before requesting another.`,
+        );
+      }
+
       const transferId = randomUUID();
       const { packet, sha256 } = buildContextTransferPacket({
         transferId, sessionId, sessionTitle: session.title, run,

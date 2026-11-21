@@ -19,6 +19,18 @@ import type {
 } from "./session-view-types.js";
 import { deliverPendingReviewMessages } from "./review-thread-delivery.js";
 import { createMcpAppsReviewHostAdapter } from "../review-thread/host-adapter.js";
+import { clearCancelSessionState } from "./features/session-controls/cancel-controller.js";
+import { clearHandoffSessionState } from "./features/session-controls/handoff-controller.js";
+
+/** Lifecycle events invalidate the server-authored action projection. Mark it
+ * stale and ask for a bounded authoritative refresh; never re-implement the
+ * server rules inside the reducer. Heartbeats and output deltas never call this. */
+function markReviewerActionsStale(view: WorkSessionViewState): void {
+  view.reviewerActionsStale = true;
+  host.requestReviewerActionsRefresh?.(view);
+}
+
+const HANDOFF_STATES = new Set(["requested", "quiescing_source", "destination_ready", "committed", "retry_safe", "reconciliation_required", "blocked"]);
 
 export interface ReducerHost {
   getApp(): App | null;
@@ -26,6 +38,9 @@ export interface ReducerHost {
   callServerToolChecked(request: { name: string; arguments: Record<string, unknown> }): Promise<CallToolResult>;
   getActiveWorkspaceId(): string | null;
   messageMutationOutcomeUnknown: Set<string>;
+  /** Ask the coordinator to rehydrate an authoritative snapshot after a
+   * lifecycle event invalidated the cached action projection. */
+  requestReviewerActionsRefresh?(view: WorkSessionViewState): void;
   render(): void;
   setErrorMessage(v: string | null): void;
 }
@@ -92,6 +107,18 @@ export function reduceWorkSessionEvent(sessionId: string, event: AgentActivityEv
     return;
   }
   view.updatedAt = event.createdAt;
+  // Lifecycle-affecting events invalidate the projection; heartbeat/output
+  // traffic never does. The authoritative snapshot is refreshed once (bounded)
+  // by the coordinator, not recomputed from duplicated rules here.
+  if (event.type === "review.submitted"
+    || event.type === "review.feedback.provided"
+    || event.type.startsWith("continuation.")
+    || event.type === "agent.run.cancellation_requested"
+    || event.type === "agent.run.cancelled"
+    || event.type.startsWith("session.handoff")
+    || event.type.startsWith("review.route.")) {
+    markReviewerActionsStale(view);
+  }
   const terminalOutcome = workSessionTerminalOutcome(event.type, "webui_approval_required");
 
   // Coalesce adjacent transcript fragments so a fast agent does not turn each
@@ -214,6 +241,9 @@ export function reduceWorkSessionEvent(sessionId: string, event: AgentActivityEv
     view.status = "awaiting_resume";
   } else if (event.type === "agent.run.cancellation_requested") {
     view.status = "cancelling";
+  } else if (event.type === "agent.run.cancelled") {
+    clearCancelSessionState(sessionId);
+    view.status = terminalOutcome?.status ?? "cancelled";
   } else if (terminalOutcome) {
     view.status = terminalOutcome.status;
   } else if (event.type === "policy.approval_requested" || event.type === "approval.requested") {
@@ -330,11 +360,47 @@ export function reduceWorkSessionEvent(sessionId: string, event: AgentActivityEv
       view.unresolvedMessageCount = [...view.openMessages.values()].filter((entry) => entry.status === "open").length;
     }
     if (event.type === "agent.message.reply_accepted") view.notice = { tone: "info", message: "Reply queued for delivery; worker acknowledgement is pending." };
-  } else if (event.type === "session.handoff") {
-    // Run identity and durable state are unchanged; only the agent handling the
-    // next resume differs, so we just surface a notice.
-    const toAgent = String(event.payload?.toAgent ?? "");
-    view.notice = { tone: "info", message: `Session handed off to ${toAgent || "another agent"}.` };
+  } else if (event.type === "session.handoff" || event.type === "session.handoff.state") {
+    // Only the agent handling the NEXT continuation changes; the run identity
+    // and all durable history are preserved. Surface the real transfer state,
+    // not a premature "handed off" claim.
+    const p = event.payload ?? {};
+    const toAgent = String(p.toAgent ?? view.handoffTransfer?.toAgent ?? "");
+    const transferId = typeof p.transferId === "string" ? p.transferId : view.handoffTransfer?.transferId;
+    const rawState = typeof p.state === "string"
+      ? p.state
+      : event.type === "session.handoff" ? "requested" : undefined;
+    const state = rawState && HANDOFF_STATES.has(rawState) ? rawState : undefined;
+    if (transferId && toAgent && state) {
+      view.handoffTransfer = {
+        transferId,
+        ...(typeof p.fromAgent === "string" ? { fromAgent: p.fromAgent }
+          : view.handoffTransfer?.fromAgent ? { fromAgent: view.handoffTransfer.fromAgent } : {}),
+        toAgent,
+        ...(typeof p.toAgentId === "string" ? { toAgentId: p.toAgentId } : {}),
+        state: state as NonNullable<WorkSessionViewState["handoffTransfer"]>["state"],
+        ...(typeof p.detail === "string" ? { detail: p.detail } : {}),
+        updatedAt: event.createdAt,
+      };
+    }
+    if (state === "committed" || state === "retry_safe" || state === "blocked") clearHandoffSessionState(sessionId);
+    const label: Record<string, string> = {
+      requested: "Requested",
+      quiescing_source: "Waiting for source worker to quiesce",
+      destination_ready: "Destination accepted transfer",
+      committed: "Complete",
+      retry_safe: "Safe to retry",
+      reconciliation_required: "Reconciliation required",
+      blocked: "Blocked",
+    };
+    const detail = typeof p.detail === "string" && p.detail ? ` — ${p.detail}` : "";
+    view.notice = {
+      tone: state === "blocked" || state === "reconciliation_required" ? "warning" : "info",
+      message: state === "requested"
+        ? `Handoff to ${toAgent || "another agent"} requested.`
+        : `Handoff to ${toAgent || "another agent"} — ${label[state ?? "requested"] ?? state}${detail}.`,
+    };
+    host.render();
   }
 }
 

@@ -30,7 +30,7 @@ export function describeDecisionOutcome(
   const title = decided.title ?? decided.tool;
   const effect = decided.options?.find((option) => option.id === decision)?.effect;
   if (effect === "changes_requested") {
-    return { approvalId, title, outcome: "denied", detail: `Changes requested — the operation was not approved; revise and retry (${title ?? approvalId}).` };
+    return { approvalId, title, outcome: "changes_requested", detail: `Changes requested — the operation was not approved; revise and retry (${title ?? approvalId}).` };
   }
   if (effect === "deny") {
     return { approvalId, title, outcome: "denied", detail: `Denied — the operation will not run (${title ?? approvalId}).` };

@@ -419,6 +419,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
       }>;
       agentMessages?: Array<{ messageId: string; kind: string; author?: string; title?: string; body?: string; status?: string; runId?: string; createdAt?: string; replyId?: string; replyStatus?: string; replyBody?: string; replyDeliveryAttemptNumber?: number; replyDestinationAgentId?: string; replyDestinationAgentName?: string }>;
       reviewerActions?: WorkSessionViewState["reviewerActions"];
+      handoffTransfer?: WorkSessionViewState["handoffTransfer"];
     }>(snapResult);
     if (!snap) return;
 
@@ -431,6 +432,8 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
       view.reviewLoop = snap.reviewLoop;
       view.auditCompleteness = snap.auditCompleteness;
       view.reviewerActions = snap.reviewerActions;
+      view.reviewerActionsStale = false;
+      view.handoffTransfer = snap.handoffTransfer;
       if (snap.recentActivity) {
         view.activity = snap.recentActivity.slice(-200);
       }
