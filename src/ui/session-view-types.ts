@@ -234,6 +234,16 @@ export interface AuditCompletenessView {
   blockingReasons: string[];
 }
 
+export interface ReviewerActionsView {
+  approve: { enabled: boolean };
+  requestChanges: { enabled: boolean };
+  reject: { enabled: boolean };
+  cancel: { enabled: boolean; confirmationRequired: boolean };
+  handoff: { enabled: boolean; reason?: string };
+  pauseReviewRoute?: { enabled: boolean; expectedRevision?: number };
+  resumeReviewRoute?: { enabled: boolean; expectedRevision?: number };
+}
+
 export interface WorkSessionViewState {
   workspaceSessionId: string;
   workSessionId: string;
@@ -265,6 +275,8 @@ export interface WorkSessionViewState {
     roundNumber?: number;
     handoffId?: string;
     handoffStatus?: string;
+    routeEpoch?: number;
+    revision?: number;
     deliveryTransport?: string;
     browserProfileId?: string;
     conversation?: {
@@ -324,6 +336,7 @@ export interface WorkSessionViewState {
   mission?: MissionPacketView;
   missionLoading?: boolean;
   missionError?: string;
+  reviewerActions?: ReviewerActionsView;
 }
 
 export interface WorkspaceSurfaceSession {
@@ -376,6 +389,7 @@ export interface WorkSessionDom {
   reviewPayload: HTMLElement;
   reviewFeedback: HTMLElement;
   reviewFeedbackKey?: string;
+  sessionControls: HTMLElement;
 }
 
 export interface LegacyReviewDom {

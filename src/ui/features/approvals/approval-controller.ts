@@ -29,7 +29,10 @@ export function describeDecisionOutcome(
   const approvalId = decided.approvalId;
   const title = decided.title ?? decided.tool;
   const effect = decided.options?.find((option) => option.id === decision)?.effect;
-  if (effect === "deny" || effect === "changes_requested") {
+  if (effect === "changes_requested") {
+    return { approvalId, title, outcome: "denied", detail: `Changes requested — the operation was not approved; revise and retry (${title ?? approvalId}).` };
+  }
+  if (effect === "deny") {
     return { approvalId, title, outcome: "denied", detail: `Denied — the operation will not run (${title ?? approvalId}).` };
   }
   if (decided.origin === "work_session") {

@@ -554,12 +554,14 @@ export function registerPolicyTools(
       description: "Explain, for one operation, whether policy allows it, denies it, or requires a human approval — including the matched rule, the covering grant and its scope/expiry, and whether a usable approval interface exists. Read-only: it never approves, denies, or mutates anything.",
       inputSchema: {
         workspaceId: z.string().min(1),
+        workSessionId: z.string().optional().describe("Work session ID, when checking session-scoped grants."),
         tool: z.string().min(1),
         command: z.string().optional(),
         path: z.string().optional(),
       },
       outputSchema: {
         tool: z.string(),
+        workSessionId: z.string().optional(),
         decision: z.enum(["allowed", "approval_required", "denied"]),
         matchedRule: z.object({
           source: z.string(),
@@ -581,9 +583,18 @@ export function registerPolicyTools(
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
-    async ({ workspaceId, tool, command, path }) => {
+    async ({ workspaceId, workSessionId, tool, command, path }) => {
       const authority = resolvePolicyReviewerAuthority(config);
       if (authority.kind === "none") return authorityErrorResponse(authority);
+      if (workSessionId && config.workSessions) {
+        const targetSession = config.workSessions.get(workSessionId);
+        if (!targetSession) {
+          return { content: [{ type: "text" as const, text: `Work session ${workSessionId} not found.` }], isError: true };
+        }
+        if (targetSession.workspaceSessionId !== workspaceId) {
+          return { content: [{ type: "text" as const, text: `Work session ${workSessionId} does not belong to workspace ${workspaceId}.` }], isError: true };
+        }
+      }
       const decision = config.policyEngine.evaluate(tool, path, workspaceId);
       const principalId = config.principalId ?? "client";
       const now = Date.now();
@@ -592,7 +603,7 @@ export function registerPolicyTools(
         if (grant.revokedAt) return false;
         if (grant.expiresAt && Date.parse(grant.expiresAt) <= now) return false;
         if (grant.scope === "workspace") return grant.scopeId === workspaceId;
-        if (grant.scope === "work_session") return grant.scopeId === workspaceId;
+        if (grant.scope === "work_session") return grant.scopeId === workSessionId;
         return false;
       });
       const approvalInterfaceAvailable = true;
@@ -620,6 +631,7 @@ export function registerPolicyTools(
         }],
         structuredContent: {
           tool,
+          ...(workSessionId ? { workSessionId } : {}),
           decision: effectiveDecision,
           matchedRule: {
             source: decision.source,

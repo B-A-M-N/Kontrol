@@ -128,6 +128,7 @@ export async function submitFeedbackForSubmission(
 ): Promise<void> {
   const host = getFeedbackHost();
   if (!host.getApp()) return;
+  if (!host.uiMutationsAllowed()) return;
   const submissionId = submission.submissionId;
   if (verdict === "changes_requested" && !comments?.trim()) {
     view.feedbackStateBySubmission.set(submissionId, "error");

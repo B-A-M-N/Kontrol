@@ -270,6 +270,8 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           roundNumber: z.number().optional(),
           handoffId: z.string().optional(),
           handoffStatus: z.string().optional(),
+          routeEpoch: z.number().optional(),
+          revision: z.number().optional(),
           deliveryTransport: z.string().optional(),
           browserProfileId: z.string().optional(),
           conversation: z.object({
@@ -315,6 +317,15 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           missingComponents: z.array(z.string()),
           evidenceReferences: z.array(z.string()),
           blockingReasons: z.array(z.string()),
+        }).optional(),
+        reviewerActions: z.object({
+          approve: z.object({ enabled: z.boolean() }),
+          requestChanges: z.object({ enabled: z.boolean() }),
+          reject: z.object({ enabled: z.boolean() }),
+          cancel: z.object({ enabled: z.boolean(), confirmationRequired: z.boolean() }),
+          handoff: z.object({ enabled: z.boolean(), reason: z.string().optional() }),
+          pauseReviewRoute: z.object({ enabled: z.boolean(), expectedRevision: z.number().optional() }).optional(),
+          resumeReviewRoute: z.object({ enabled: z.boolean(), expectedRevision: z.number().optional() }).optional(),
         }).optional(),
       },
       _meta: {},
@@ -494,6 +505,8 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
                       roundNumber: handoff?.roundNumber,
                       handoffId: handoff?.id,
                       handoffStatus: handoff?.status,
+                      routeEpoch: route.routeEpoch,
+                      revision: route.revision,
                       deliveryTransport: route.deliveryTransport,
                       browserProfileId: route.browserProfileId,
                       conversation: thread ? {
@@ -571,6 +584,27 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
                 };
               })()
             : undefined,
+          reviewerActions: (() => {
+            const isTerminal = ["approved", "rejected", "cancelled", "failed", "failed_protocol"].includes(session.status);
+            const isCancelling = session.status === "cancelling";
+            const isAwaitingReview = session.status === "awaiting_review";
+            const hasActiveSubmission = !!session.latestSubmission && ["pending_review", "submitted"].includes(session.latestSubmission.status);
+            const reviewRoute = config.reviewRoutes?.getRouteBySession(sessionId);
+            return {
+              approve: { enabled: isAwaitingReview && hasActiveSubmission },
+              requestChanges: { enabled: isAwaitingReview && hasActiveSubmission },
+              reject: { enabled: isAwaitingReview && hasActiveSubmission },
+              cancel: { enabled: !isTerminal && !isCancelling, confirmationRequired: true },
+              handoff: {
+                enabled: !isTerminal && !isCancelling && !isAwaitingReview,
+                ...(isAwaitingReview ? { reason: "Submission awaiting review" } : {}),
+              },
+              ...(reviewRoute ? {
+                pauseReviewRoute: { enabled: reviewRoute.status === "active", expectedRevision: reviewRoute.revision },
+                resumeReviewRoute: { enabled: reviewRoute.status === "paused", expectedRevision: reviewRoute.revision },
+              } : {}),
+            };
+          })(),
         },
         };
       };

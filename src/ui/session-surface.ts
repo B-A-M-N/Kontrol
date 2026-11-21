@@ -57,6 +57,7 @@ import {
   loadHistoricalPendingReviews,
   queueSessionRehydration,
 } from "./session-hydration.js";
+import { renderSessionControls } from "./features/session-controls/session-controls-view.js";
 import type { ApprovalAttentionState } from "./approval-attention.js";
 import type {
   LegacyReviewDom,
@@ -272,6 +273,7 @@ export function renderWorkSessionView(view: WorkSessionViewState): void {
   }
 
   renderOpenMessages(dom.messages, view);
+  renderSessionControls(dom.sessionControls, view);
   renderActivityIncrementally(dom, view);
   dom.approvals.replaceChildren();
   const outcomes = view.recentApprovalOutcomes ?? [];
@@ -358,8 +360,9 @@ export function createWorkSessionDom(workSessionId: string): WorkSessionDom {
   const reviewTitle = element("div", { className: "agent-activity-header" });
   const reviewPayload = element("div", { className: "review-payload" });
   const reviewFeedback = element("div", { className: "review-feedback" });
+  const sessionControls = element("div", { className: "session-controls", hidden: true });
   review.append(reviewTitle, reviewPayload, reviewFeedback);
-  section.append(header, meta, notice, mission, messages, activityHeader, activity, approvals, review);
+  section.append(header, meta, notice, mission, messages, activityHeader, activity, approvals, review, sessionControls);
   main.append(sessionSwitcher, section);
   return {
     workSessionId,
@@ -379,6 +382,7 @@ export function createWorkSessionDom(workSessionId: string): WorkSessionDom {
     reviewTitle,
     reviewPayload,
     reviewFeedback,
+    sessionControls,
   };
 }
 
@@ -968,6 +972,7 @@ export function renderAgentSubmitBar(): HTMLElement {
             workspaceSessionId,
             agentName: requestedAgent,
             dispatchIntent: "required_delegate",
+            completionPolicy: "webui_approval_required",
             clientMutationId,
           },
         });

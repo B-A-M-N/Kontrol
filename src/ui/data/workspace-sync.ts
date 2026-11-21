@@ -418,6 +418,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
         presentation?: PolicyApprovalView["presentation"];
       }>;
       agentMessages?: Array<{ messageId: string; kind: string; author?: string; title?: string; body?: string; status?: string; runId?: string; createdAt?: string; replyId?: string; replyStatus?: string; replyBody?: string; replyDeliveryAttemptNumber?: number; replyDestinationAgentId?: string; replyDestinationAgentName?: string }>;
+      reviewerActions?: WorkSessionViewState["reviewerActions"];
     }>(snapResult);
     if (!snap) return;
 
@@ -429,6 +430,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
       view.agentPtys = snap.agentPtys ?? [];
       view.reviewLoop = snap.reviewLoop;
       view.auditCompleteness = snap.auditCompleteness;
+      view.reviewerActions = snap.reviewerActions;
       if (snap.recentActivity) {
         view.activity = snap.recentActivity.slice(-200);
       }
