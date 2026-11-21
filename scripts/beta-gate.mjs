@@ -476,8 +476,11 @@ receipt.finishedAt = new Date().toISOString();
 // assembled evidence. Any non-passing executor outcome (failed, timed_out,
 // interrupted, infra_error, cleanup_failed, skipped) blocks qualification;
 // only an explicit "warning" (dirty checkout with --allow-dirty) is tolerated.
+const currentRunPhases = receipt.reconciledPriorRun
+  ? receipt.phases.slice(receipt.reconciledPriorRun.carriedPhases)
+  : receipt.phases;
 const verdict = evaluateGateVerdict({
-  phases: receipt.phases,
+  phases: currentRunPhases,
   codeOnly,
   cleanPass,
   candidateIdentityPass,
