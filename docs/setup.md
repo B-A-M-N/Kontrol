@@ -38,7 +38,7 @@ The first setup question is how MCP clients will reach this server:
   for a reviewer assertion secret (32+ characters, `openssl rand -base64 32`)
   stored in `auth.json`; the managed tunnel forwards it as
   `X-Kontrol-Tunnel-Reviewer` so review/approval tools have reviewer
-  authority. Start the tunnel with `scripts/kontrol-tunnel.sh run` — see
+  authority. Start the tunnel with `kontrol tunnel run` — see
   [Configuration](configuration.md#tunnel-mode-openai-secure-mcp-tunnel).
 
 The chosen mode is written to `config.json` as `authMode`; the environment

@@ -9,6 +9,12 @@
 export const PEER_CAPABILITIES = [
   "workspace:inspect",
   "workspace:propose_patch",
+  /**
+   * workspace:run_bounded is reserved for a future dedicated bounded peer runner.
+   * It is accepted in config to avoid a parse error on existing installations,
+   * but grants zero tools — see peer/tool-profile.ts.
+   * @deprecated deadvertised; do not document or recommend to operators.
+   */
   "workspace:run_bounded",
   "job:claim",
   "job:complete",

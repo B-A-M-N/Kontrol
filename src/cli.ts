@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, realpathSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { stdin as input, stderr as errorOutput, stdout as output } from "node:process";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,9 +24,12 @@ import {
   ensureKontrolDefaultSkills,
   generateOwnerToken,
   loadKontrolFiles,
+  repairKontrolPermissions,
+  updateKontrolFilesAtomically,
   writeKontrolAuth,
   writeKontrolConfig,
   type KontrolAuthConfig,
+  type KontrolServiceComponent,
   type KontrolUserConfig,
 } from "./user-config.js";
 import { expandHomePath } from "./roots.js";
@@ -46,7 +49,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { completePtyReviewMutationId, getOrCreatePtyReviewMutationId, readPtyMessagePost, readPtyMessageReply, readPtyReviewFeedback, readPtyReviewMutationId, readPtyReviewMutationIntent, readPtyReviewSubmission } from "./pty-review-cli.js";
 
-type Command = "serve" | "up" | "init" | "doctor" | "config" | "service" | "snapshots" | "review-loop" | "review" | "message" | "agent" | "ingress" | "webui" | "help" | "version";
+type Command = "serve" | "up" | "init" | "doctor" | "config" | "service" | "snapshots" | "review-loop" | "review" | "message" | "agent" | "ingress" | "webui" | "tunnel" | "auth" | "help" | "version";
 const require = createRequire(import.meta.url);
 const SUPPORTED_NODE_RANGE = ">=22.19 <23 || >=24 <25 || >=26 <27";
 
@@ -129,6 +132,14 @@ async function main(argv: string[]): Promise<void> {
       await runWebUiCommand(args);
       return;
     }
+    case "tunnel": {
+      const { runTunnelCommand } = await import("./cli/tunnel.js");
+      await runTunnelCommand(args);
+      return;
+    }
+    case "auth":
+      await runAuthCommand(args);
+      return;
     case "help":
       printHelp();
       return;
@@ -147,9 +158,26 @@ function normalizeCommand(command: string | undefined): Command {
   if (command === "agent") return "agent";
   if (command === "ingress") return "ingress";
   if (command === "webui") return "webui";
+  if (command === "tunnel") return "tunnel";
+  if (command === "auth") return "auth";
   if (command === "help" || command === "--help" || command === "-h") return "help";
   if (command === "version" || command === "--version" || command === "-v") return "version";
   throw new Error(`Unknown command: ${command}`);
+}
+
+async function runAuthCommand(args: string[]): Promise<void> {
+  const sub = args[0];
+  if (sub === "repair-permissions") {
+    const result = repairKontrolPermissions();
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(`Repaired Kontrol permissions: configDir=${result.configDirRepaired ? "mode 0700" : "unchanged"}, authFile=${result.authFileRepaired ? "mode 0600" : "missing/unchanged"}`);
+    }
+    return;
+  }
+  console.error(`Unknown auth subcommand "${sub}". Usage: kontrol auth repair-permissions [--json]`);
+  process.exitCode = 2;
 }
 
 type PtyWorkerCredential = { mcpUrl: string; token: string; workSessionId: string };
@@ -926,37 +954,66 @@ async function runInit({ force }: { force: boolean }): Promise<void> {
       }
     }
 
-    const config: KontrolUserConfig = {
-      host: files.config.host ?? "127.0.0.1",
-      port,
-      allowedRoots,
-      authMode,
-      publicBaseUrl,
-    };
-    const auth: KontrolAuthConfig = {
-      ownerToken: files.auth.ownerToken ?? generateOwnerToken(),
-      ...(tunnelReviewerSecret ? { tunnelReviewerSecret } : {}),
-    };
+    const updatedFiles = updateKontrolFilesAtomically({
+      // kontrol-env-exception: env passed to updateKontrolFilesAtomically for config path resolution only, not a child spawn
+      env: process.env,
+      mutateConfig: (existing) => {
+        const next: KontrolUserConfig = {
+          ...existing,
+          host: existing.host ?? "127.0.0.1",
+          port,
+          allowedRoots,
+          authMode,
+          publicBaseUrl,
+        };
+        if (authMode === "tunnel") {
+          const components = next.serviceComponents ?? [];
+          if (!components.some((c) => c.name === "main-tunnel")) {
+            const mainTunnelComponent: KontrolServiceComponent = {
+              name: "main-tunnel",
+              kind: "tunnel",
+              authority: "human",
+              command: ["node", "@ARTIFACT/cli.js", "tunnel", "run", "--authority", "human"],
+              required: true,
+            };
+            next.serviceComponents = [...components, mainTunnelComponent];
+          }
+        }
+        return next;
+      },
+      mutateAuth: (existing) => ({
+        ...existing,
+        ownerToken: existing.ownerToken ?? generateOwnerToken(),
+        ...(tunnelReviewerSecret ? { tunnelReviewerSecret } : {}),
+      }),
+      validate: (proposed) => {
+        const tempTestDir = mkdtempSync(join(proposed.dir, ".validate-init-"));
+        try {
+          writeFileSync(join(tempTestDir, "config.json"), JSON.stringify(proposed.config, null, 2) + "\n", { mode: 0o600 });
+          writeFileSync(join(tempTestDir, "auth.json"), JSON.stringify(proposed.auth, null, 2) + "\n", { mode: 0o600 });
+          // kontrol-env-exception: in-process loadConfig() parameter, not a child
+          // process spawn — no environment is inherited by any subprocess here.
+          loadConfig({
+            ...process.env,
+            KONTROL_CONFIG_DIR: tempTestDir,
+            KONTROL_AUTH_MODE: undefined,
+            KONTROL_TUNNEL_REVIEWER_SECRET: undefined,
+            KONTROL_ACP_REVIEWER_SECRET: undefined,
+          });
+        } catch (error) {
+          throw new Error(
+            `The generated configuration failed validation: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        } finally {
+          rmSync(tempTestDir, { recursive: true, force: true });
+        }
+      },
+    });
 
-    // Validate the RESULTING configuration before finishing: the written
-    // files must load into a ServerConfig without the failure modes init
-    // would otherwise leave for first startup (loopback violation in tunnel
-    // mode, short secrets, bad URLs).
-    const configPath = writeKontrolConfig(config);
-    const authPath = writeKontrolAuth(auth);
-    try {
-      // kontrol-env-exception: in-process loadConfig() parameter, not a child
-      // process spawn — no environment is inherited by any subprocess here.
-      loadConfig({ ...process.env, KONTROL_AUTH_MODE: undefined, KONTROL_TUNNEL_REVIEWER_SECRET: undefined, KONTROL_ACP_REVIEWER_SECRET: undefined });
-    } catch (error) {
-      // Roll the just-written files back so a failed validation does not
-      // leave a broken config behind.
-      rmSync(configPath, { force: true });
-      rmSync(authPath, { force: true });
-      throw new Error(
-        `The generated configuration failed validation: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
+    const config = updatedFiles.config;
+    const auth = updatedFiles.auth;
+    const configPath = updatedFiles.configPath;
+    const authPath = updatedFiles.authPath;
 
     prompts.note(
       [
@@ -976,7 +1033,7 @@ async function runInit({ force }: { force: boolean }): Promise<void> {
       ...(publicBaseUrl ? [`Public MCP URL: ${publicBaseUrl}/mcp`] : []),
       ...(authMode === "tunnel"
         ? ["Tunnel: register with No Authentication, target the local MCP URL above.",
-           "Start the tunnel with scripts/kontrol-tunnel.sh run (see docs/configuration.md)."]
+           "Start the tunnel with 'kontrol tunnel run' (see docs/configuration.md)."]
         : []),
     ];
     prompts.note(lines.join("\n"), "Kontrol configured");
@@ -1029,7 +1086,7 @@ async function runDoctor(options: { strict?: boolean } = {}): Promise<void> {
       doctorResult(
         "Auth permissions",
         (mode & 0o077) === 0 ? "PASS" : "WARN",
-        `mode=${mode.toString(8)}${(mode & 0o077) === 0 ? "" : "; auth.json is readable by group/others — rewrite it with `kontrol init --force`"}`,
+        `mode=${mode.toString(8)}${(mode & 0o077) === 0 ? "" : `; auth.json is readable by group/others — repair it with \`chmod 0600 ${files.authPath}\` or \`kontrol auth repair-permissions\``}`,
       );
     } catch (error) {
       doctorResult("Auth permissions", "UNAVAILABLE", error instanceof Error ? error.message : String(error));
@@ -1040,7 +1097,7 @@ async function runDoctor(options: { strict?: boolean } = {}): Promise<void> {
     doctorResult(
       "Legacy allowed roots",
       "FAIL",
-      "config.json has no explicit allowedRoots; the old implicit current-directory fallback is disabled. Run `kontrol init --force` or add allowedRoots explicitly.",
+      "config.json has no explicit allowedRoots; the old implicit current-directory fallback is disabled. Run `kontrol init` or add allowedRoots explicitly.",
     );
   }
   doctorResult(
@@ -1289,6 +1346,53 @@ async function runDoctor(options: { strict?: boolean } = {}): Promise<void> {
     } else {
       const publicProbe = await probeMcpInitialize(`${new URL("/mcp", config.publicBaseUrl).toString()}`);
       doctorResult("External MCP initialize", publicProbe.status === 200 ? "PASS" : publicProbe.status === 0 ? "UNAVAILABLE" : "WARN", publicProbe.text);
+    }
+    if (config.supervisorDecisionMode === "webui_guarded") {
+      const chromePath = config.reviewBrowserChromePath || "/opt/google/chrome/chrome";
+      const chromeExists = existsSync(chromePath);
+      doctorResult("WebUI Chrome binary", chromeExists ? "PASS" : "FAIL", chromeExists ? chromePath : `missing Chrome at ${chromePath}`);
+
+      const profileId = config.webuiBrowserProfileId ?? "default-reviewer";
+      doctorResult("WebUI reviewer profile", profileId ? "PASS" : "FAIL", `profile=${profileId}`);
+
+      const webuiSecret = files.auth.webuiReviewerSecret?.trim();
+      const secretValid = Boolean(webuiSecret && webuiSecret.length >= 32 && webuiSecret !== files.auth.tunnelReviewerSecret);
+      doctorResult(
+        "WebUI reviewer secret",
+        secretValid ? "PASS" : "FAIL",
+        secretValid
+          ? "webuiReviewerSecret present (>=32 chars, distinct)"
+          : webuiSecret
+            ? "webuiReviewerSecret invalid (<32 chars or reused with tunnel secret)"
+            : "webuiReviewerSecret missing in auth.json (run 'kontrol webui setup')",
+      );
+
+      const tunnelComponent = (files.config.serviceComponents ?? []).find((c) => c.name === "webui-tunnel");
+      const tunnelValid = Boolean(tunnelComponent && tunnelComponent.kind === "tunnel" && tunnelComponent.authority === "webui");
+      doctorResult(
+        "WebUI tunnel component",
+        tunnelValid ? "PASS" : "FAIL",
+        tunnelValid
+          ? `configured (${tunnelComponent?.name}, required=${tunnelComponent?.required})`
+          : "missing 'webui-tunnel' serviceComponent (run 'kontrol webui setup')",
+      );
+
+      const webuiProbe = async (url: string): Promise<{ status: number; text: string }> => {
+        try {
+          const headers: Record<string, string> = {};
+          if (webuiSecret) headers["x-kontrol-webui-reviewer-token"] = webuiSecret;
+          const response = await fetch(url, { headers, signal: AbortSignal.timeout(1_500) });
+          return { status: response.status, text: `${response.status} ${response.statusText}` };
+        } catch (error) {
+          return { status: 0, text: `unreachable (${error instanceof Error ? error.message : String(error)})` };
+        }
+      };
+      const webuiReady = await webuiProbe(`http://${localHost}:${config.port}/internal/webui-readyz`);
+      doctorResult(
+        "WebUI /internal/webui-readyz",
+        webuiReady.status === 200 ? "PASS" : webuiReady.status === 0 ? "UNAVAILABLE" : "FAIL",
+        webuiReady.text,
+      );
     }
   } catch (error) {
     doctorResult("Config", "FAIL", error instanceof Error ? error.message : String(error));

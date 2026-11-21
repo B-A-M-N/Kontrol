@@ -155,8 +155,8 @@ try {
     chmodSync(setupRes.authPath, 0o600);
 
     // #28: kontrol webui enable refuses without --force-offline and requires authority='webui'
-    assert.throws(() => runWebUiEnable({ KONTROL_CONFIG_DIR: cfgDir }), /force-offline/i);
-    const enabled = runWebUiEnable({ KONTROL_CONFIG_DIR: cfgDir }, { forceOffline: true });
+    await assert.rejects(async () => await runWebUiEnable({ KONTROL_CONFIG_DIR: cfgDir }), /force-offline/i);
+    const enabled = await runWebUiEnable({ KONTROL_CONFIG_DIR: cfgDir }, { forceOffline: true });
     assert.equal(enabled.requiredTunnelComponent, "webui-tunnel");
   }
 

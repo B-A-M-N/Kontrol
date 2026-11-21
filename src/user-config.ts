@@ -50,6 +50,8 @@ export interface KontrolUserConfig {
   webuiBrowserProfileId?: string;
   /** Default supervisor decision mode ("deterministic" | "webui_guarded"). */
   supervisorDecisionMode?: "deterministic" | "webui_guarded";
+  /** True when webui_guarded was qualified via live online verification (P0 #1). */
+  webuiGuardedQualified?: boolean;
   /** P1.9: auxiliary production components installed as their own systemd
    * user units beside kontrol-core.service (plus kontrol.target). Empty or
    * omitted keeps the documented core-only production scope. */
@@ -63,7 +65,7 @@ export interface KontrolAuthConfig {
    * or KONTROL_ACP_REVIEWER_SECRET in the environment take precedence. */
   tunnelReviewerSecret?: string;
   /** Narrow automated WebUI reviewer secret (0600 auth.json), injected ONLY by
-   * `kontrol-tunnel.sh --authority webui` as X-Kontrol-WebUI-Reviewer-Token.
+   * `kontrol tunnel run --authority webui` as X-Kontrol-WebUI-Reviewer-Token.
    * Must be >=32 chars and distinct from tunnelReviewerSecret. */
   webuiReviewerSecret?: string;
 }
@@ -214,4 +216,199 @@ function writeJsonFile(filePath: string, value: unknown, mode: number): void {
 function ensureConfigDirectory(directory: string): void {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   chmodSync(directory, 0o700);
+}
+
+export interface KontrolMutationOptions {
+  mutateConfig?: (current: KontrolUserConfig) => KontrolUserConfig;
+  mutateAuth?: (current: KontrolAuthConfig) => KontrolAuthConfig;
+  validate?: (files: KontrolFiles) => void;
+  env?: NodeJS.ProcessEnv;
+}
+
+function sleepMsSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* spin */ }
+  }
+}
+
+function writeJsonFileDirect(filePath: string, value: unknown, mode: number): void {
+  const contents = JSON.stringify(value, null, 2) + "\n";
+  const descriptor = openSync(filePath, "wx", mode);
+  try {
+    writeFileSync(descriptor, contents, { encoding: "utf8" });
+    fsyncSync(descriptor);
+  } finally {
+    closeSync(descriptor);
+  }
+  chmodSync(filePath, mode);
+}
+
+/**
+ * P0 #3 & #4: Atomic, non-destructive config/auth mutation transaction.
+ *
+ * Enforces:
+ *   1. Exclusive lock acquisition on ~/.kontrol/.config-mutation.lock
+ *   2. Deep preservation of unowned config and auth properties
+ *   3. Pre-flight validation before touching any live destination files
+ *   4. fsync-backed staging to temporary files with mode 0600
+ *   5. Atomic renames with full rollback to prior bytes on failure
+ *   6. Never deletes existing valid config or auth on error
+ */
+export function updateKontrolFilesAtomically(
+  options: KontrolMutationOptions,
+): KontrolFiles {
+  const env = options.env ?? process.env;
+  const dir = kontrolConfigDir(env);
+  ensureConfigDirectory(dir);
+  const configPath = join(dir, "config.json");
+  const authPath = join(dir, "auth.json");
+
+  const lockPath = join(dir, ".config-mutation.lock");
+  let lockFd: number | undefined;
+  const deadline = Date.now() + 3000;
+  while (lockFd === undefined) {
+    try {
+      lockFd = openSync(lockPath, "wx", 0o600);
+      writeFileSync(lockFd, `${process.pid}\n${Date.now()}\n`, { encoding: "utf8" });
+      fsyncSync(lockFd);
+    } catch (err: any) {
+      if (err?.code === "EEXIST") {
+        try {
+          const content = readFileSync(lockPath, "utf8").trim().split("\n");
+          const lockPid = parseInt(content[0] || "", 10);
+          if (lockPid && lockPid !== process.pid) {
+            let running = false;
+            try {
+              process.kill(lockPid, 0);
+              running = true;
+            } catch {
+              running = false;
+            }
+            if (!running) {
+              rmSync(lockPath, { force: true });
+              continue;
+            }
+          }
+        } catch {
+          // ignore read error
+        }
+        if (Date.now() >= deadline) {
+          throw new Error(`Failed to acquire config mutation lock at ${lockPath}: lock is held by another process.`);
+        }
+        sleepMsSync(50);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const stagedFiles: string[] = [];
+  try {
+    const configExists = existsSync(configPath);
+    const authExists = existsSync(authPath);
+    if (authExists) {
+      assertPrivateAuthFile(authPath);
+    }
+
+    const origConfigRaw = configExists ? readFileSync(configPath, "utf8") : undefined;
+    const origAuthRaw = authExists ? readFileSync(authPath, "utf8") : undefined;
+
+    const currentConfig: KontrolUserConfig = configExists ? JSON.parse(origConfigRaw!) : {};
+    const currentAuth: KontrolAuthConfig = authExists ? JSON.parse(origAuthRaw!) : {};
+
+    const nextConfig = options.mutateConfig
+      ? options.mutateConfig({ ...currentConfig })
+      : currentConfig;
+    const nextAuth = options.mutateAuth
+      ? options.mutateAuth({ ...currentAuth })
+      : currentAuth;
+
+    const proposedFiles: KontrolFiles = {
+      dir,
+      configPath,
+      authPath,
+      configExists: true,
+      authExists: true,
+      config: nextConfig,
+      auth: nextAuth,
+    };
+
+    if (options.validate) {
+      options.validate(proposedFiles);
+    }
+
+    const tmpSuffix = `${process.pid}-${randomBytes(6).toString("hex")}`;
+    const tmpConfigPath = join(dir, `.config.json.tmp-${tmpSuffix}`);
+    const tmpAuthPath = join(dir, `.auth.json.tmp-${tmpSuffix}`);
+
+    let configStaged = false;
+    if (options.mutateConfig || !configExists) {
+      writeJsonFileDirect(tmpConfigPath, nextConfig, 0o600);
+      stagedFiles.push(tmpConfigPath);
+      configStaged = true;
+    }
+
+    let authStaged = false;
+    if (options.mutateAuth || !authExists) {
+      writeJsonFileDirect(tmpAuthPath, nextAuth, 0o600);
+      stagedFiles.push(tmpAuthPath);
+      authStaged = true;
+    }
+
+    try {
+      if (authStaged) {
+        renameSync(tmpAuthPath, authPath);
+        chmodSync(authPath, 0o600);
+      }
+      if (configStaged) {
+        renameSync(tmpConfigPath, configPath);
+        chmodSync(configPath, 0o600);
+      }
+    } catch (renameErr) {
+      if (origAuthRaw !== undefined) {
+        writeFileSync(authPath, origAuthRaw, { mode: 0o600 });
+      } else if (authStaged && existsSync(authPath)) {
+        rmSync(authPath, { force: true });
+      }
+      if (origConfigRaw !== undefined) {
+        writeFileSync(configPath, origConfigRaw, { mode: 0o600 });
+      } else if (configStaged && existsSync(configPath)) {
+        rmSync(configPath, { force: true });
+      }
+      throw renameErr;
+    }
+
+    return loadKontrolFiles(env);
+  } finally {
+    for (const f of stagedFiles) {
+      try { rmSync(f, { force: true }); } catch { /* ignore */ }
+    }
+    if (lockFd !== undefined) {
+      try { closeSync(lockFd); } catch { /* ignore */ }
+      try { rmSync(lockPath, { force: true }); } catch { /* ignore */ }
+    }
+  }
+}
+
+/** Repair permissions on ~/.kontrol (0700) and ~/.kontrol/auth.json (0600). */
+export function repairKontrolPermissions(env: NodeJS.ProcessEnv = process.env): { configDirRepaired: boolean; authFileRepaired: boolean } {
+  const dir = kontrolConfigDir(env);
+  let configDirRepaired = false;
+  let authFileRepaired = false;
+  if (existsSync(dir)) {
+    chmodSync(dir, 0o700);
+    configDirRepaired = true;
+  }
+  const authPath = kontrolAuthPath(env);
+  if (existsSync(authPath)) {
+    const stat = lstatSync(authPath);
+    if (stat.isFile() && !stat.isSymbolicLink()) {
+      chmodSync(authPath, 0o600);
+      authFileRepaired = true;
+    }
+  }
+  return { configDirRepaired, authFileRepaired };
 }

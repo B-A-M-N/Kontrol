@@ -14,7 +14,7 @@
  * `cloudProjectionSha256` separately identifies what the cloud model could see.
  */
 import { createHash } from "node:crypto";
-import { redactString } from "../redaction.js";
+import { redactString, redactStringWithMeta } from "../redaction.js";
 
 /* ------------------------------------------------------------------ */
 /* Canonical protected-path classifier                                 */
@@ -92,6 +92,21 @@ const PEM_BLOCK = /-----BEGIN [A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE|ENCRYPTED)[A-
 
 export function redactCloudText(text: string): string {
   return redactString(text.replace(PEM_BLOCK, "[REDACTED PEM BLOCK]"));
+}
+
+export interface CloudRedactionMeta {
+  redactionCount: number;
+  redactionClasses: string[];
+}
+
+/** Like redactCloudText but also returns redaction metadata. */
+export function redactCloudTextWithMeta(text: string): { text: string } & CloudRedactionMeta {
+  const pemStripped = text.replace(PEM_BLOCK, "[REDACTED PEM BLOCK]");
+  const pemRedacted = pemStripped !== text;
+  const { text: result, redactionCount: baseCount, redactionClasses: baseClasses } = redactStringWithMeta(pemStripped);
+  const redactionCount = baseCount + (pemRedacted ? 1 : 0);
+  const redactionClasses = pemRedacted ? [...new Set(["pem_block", ...baseClasses])] : baseClasses;
+  return { text: result, redactionCount, redactionClasses };
 }
 
 /** Recursively redact every string inside a JSON-like value. */
@@ -216,6 +231,8 @@ export function splitUnifiedDiff(diff: string): Array<{ header: string; text: st
 export interface DiffProjection {
   patch: string;
   omittedProtectedCount: number;
+  /** Number of textual redaction substitutions applied within the kept diff content. */
+  redactionCount: number;
 }
 
 /** Drop protected-file blocks from a unified diff; unparsable headers fail closed. */
@@ -230,8 +247,9 @@ export function projectDiffForCloud(diff: string, extraProtectedPaths?: readonly
     }
     kept.push(block.text);
   }
-  const patch = redactCloudText(kept.join("\n"));
-  return { patch: omitted > 0 ? `${patch}${patch.endsWith("\n") || patch === "" ? "" : "\n"}[${omitted} protected file change(s) omitted by Kontrol cloud projection]\n` : patch, omittedProtectedCount: omitted };
+  const { text: patch, redactionCount } = redactCloudTextWithMeta(kept.join("\n"));
+  const patchWithNote = omitted > 0 ? `${patch}${patch.endsWith("\n") || patch === "" ? "" : "\n"}[${omitted} protected file change(s) omitted by Kontrol cloud projection]\n` : patch;
+  return { patch: patchWithNote, omittedProtectedCount: omitted, redactionCount };
 }
 
 /** Format-aware `git status --short/--porcelain` filtering (two-column + rename/copy). */
@@ -239,8 +257,16 @@ export function projectGitStatusForCloud(output: string, extraProtectedPaths?: r
   let omitted = 0;
   const kept: string[] = [];
   for (const line of output.split("\n")) {
+    // Always keep blank lines (trailing newline artifacts).
+    if (line === "") { kept.push(line); continue; }
+    // Branch header lines from `git status --short -b` start with `## `.
+    if (line.startsWith("## ")) { kept.push(line); continue; }
     const m = line.match(/^([ MADRCTU?!]{2}) (.+)$/);
-    if (!m) { kept.push(line); continue; }
+    if (!m) {
+      // Unrecognized non-empty line: skip it rather than passing it through
+      // — unknown format could carry path information we cannot classify.
+      continue;
+    }
     const body = m[2]!;
     const arrow = body.indexOf(" -> ");
     const candidates = arrow >= 0 ? [body.slice(0, arrow), body.slice(arrow + 4)] : [body];
@@ -287,8 +313,13 @@ export function createWebUiSafeSubmissionProjection(input: {
     files.push(sanitizeCloudReviewPayload(typeof file === "string" ? { path: file } : (file as Record<string, unknown>)));
   }
   const omittedProtectedCount = Math.max(diffProjection.omittedProtectedCount, omittedFiles);
-  const message = input.message ? redactCloudText(input.message) : null;
-  const inspectionLimitations = omittedProtectedCount > 0 ? ["protected_paths_omitted"] : [];
+  const messageMeta = input.message ? redactCloudTextWithMeta(input.message) : null;
+  const message = messageMeta ? messageMeta.text : null;
+  const inspectionLimitations: string[] = [];
+  if (omittedProtectedCount > 0) inspectionLimitations.push("protected_paths_omitted");
+  // If any textual redaction fired (credential values stripped from non-protected files), flag it.
+  const anyTextRedaction = (messageMeta?.redactionCount ?? 0) > 0 || diffProjection.redactionCount > 0;
+  if (anyTextRedaction) inspectionLimitations.push("secret_values_redacted");
   const cloudProjectionSha256 = createHash("sha256")
     .update(JSON.stringify({ patch: diffProjection.patch, files, message, inspectionLimitations }))
     .digest("hex");
@@ -297,7 +328,7 @@ export function createWebUiSafeSubmissionProjection(input: {
     files,
     message,
     omittedProtectedCount,
-    inspectionComplete: omittedProtectedCount === 0,
+    inspectionComplete: omittedProtectedCount === 0 && !anyTextRedaction,
     inspectionLimitations,
     cloudProjectionSha256,
   };

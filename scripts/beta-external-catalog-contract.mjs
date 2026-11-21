@@ -301,6 +301,11 @@ export function validateBetaExternalCatalogReceipt(receipt, { candidateBuildId, 
   // registered tool registry to Kontrol. A descriptor list submitted by a
   // reviewer remains operator_reported regardless of its content hash.
   const hostRegistrationVerified = false;
+  const hostQualification = {
+    assurance: "unsupported_by_host",
+    hostRegistrationVerified: false,
+    reason: "host_registry_not_observable",
+  };
   const externalHostStreaming = receipt?.externalHostStreaming;
   const externalHostStreamingStartedAtMs = Date.parse(externalHostStreaming?.startedAt ?? "");
   const externalHostStreamingFinishedAtMs = Date.parse(externalHostStreaming?.finishedAt ?? "");
@@ -496,6 +501,17 @@ export function validateBetaExternalCatalogReceipt(receipt, { candidateBuildId, 
         && receipt.externalCatalogObservationRecord.sessionIdSha256 === receipt?.hostCapture?.sessionIdSha256)),
   );
   const workspaceAppCheck = validateWorkspaceAppEvidence(receipt);
+  const serverCorrelatedSecureTunnel = Boolean(
+    transportMode === "secure_mcp_tunnel"
+    && receipt?.transport?.tunnelId
+    && receipt?.transport?.tunnelId === soak?.transport?.tunnelId
+    && externalHostStreamingEvidenceValid === true
+    && hostFacingTransportObservationValid === true,
+  );
+  const transportQualification = transportMode === "secure_mcp_tunnel"
+    ? (serverCorrelatedSecureTunnel ? "server_correlated_secure_tunnel" : "unverified")
+    : (externalTransportEvidenceValid ? "verified" : "unverified");
+  const transportQualified = transportQualification === "verified" || transportQualification === "server_correlated_secure_tunnel";
   const valid = Boolean(
     receipt?.kind === "kontrol-external-catalog-probe"
     && receipt?.status === "passed"
@@ -506,8 +522,7 @@ export function validateBetaExternalCatalogReceipt(receipt, { candidateBuildId, 
     && sameCatalogInputSchemas
     && externalHostObservationValid
     && serverCatalogVerified
-    && hostRegistrationVerified
-    && externalTransportEvidenceValid
+    && transportQualified
     && receipt?.hostCatalogEvidenceSource === "operator_supplied"
     && receipt?.hostCatalogMachineVerified === false
     && hostCaptureIsOperatorSupplied
@@ -528,6 +543,11 @@ export function validateBetaExternalCatalogReceipt(receipt, { candidateBuildId, 
   );
   return {
     valid,
+    hostCertifiedValid: Boolean(valid && hostRegistrationVerified),
+    serverCorrelatedSecureTunnel,
+    transportQualification,
+    transportQualified,
+    hostQualification,
     buildIdentityMatches,
     sameCatalogTools,
     sameCatalogInputSchemas,

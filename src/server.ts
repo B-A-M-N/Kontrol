@@ -1057,6 +1057,71 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     handleActivityData(activityDeps, req, res);
   });
 
+  // Server-owned authenticated WebUI readiness projection (P0 #1)
+  app.get("/internal/webui-readyz", async (req, res) => {
+    const ip = requestIp(req, config.logging.trustProxy) || "";
+    const isLoopback = !ip || ip.startsWith("127.") || ip.startsWith("::1") || ip === "::ffff:127.0.0.1";
+    if (!isLoopback) {
+      return res.status(403).json({ ok: false, error: "Forbidden: loopback-only" });
+    }
+
+    const webuiToken = req.header("x-kontrol-webui-reviewer-token")?.trim();
+    const authHeader = req.header("authorization")?.trim();
+    const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : undefined;
+    const diagHeader = req.header("x-kontrol-diagnostics")?.trim();
+
+    const isWebuiAuth = Boolean(config.webuiReviewerSecret && webuiToken && constantTimeStringEqual(webuiToken, config.webuiReviewerSecret));
+    const isOwnerAuth = Boolean(config.oauth.ownerToken && bearerToken && constantTimeStringEqual(bearerToken, config.oauth.ownerToken));
+    const isDiagAuth = Boolean(config.diagnosticsSecret && diagHeader && constantTimeStringEqual(diagHeader, config.diagnosticsSecret));
+
+    if (!isWebuiAuth && !isOwnerAuth && !isDiagAuth) {
+      return res.status(403).json({
+        ok: false,
+        error: "Forbidden: valid WebUI reviewer, owner, or diagnostics credential required",
+      });
+    }
+
+    const resolved = webuiProjectService.resolveBrowserProfile(undefined, { requireAuthenticated: false });
+    const toolSurfaceAssurance = checkWebUiToolSurfaceAssurance();
+    const activeBindings = webuiProjectService.listActiveBindings();
+    const hasUncertainBindings = activeBindings.some((b) => b.status === "uncertain" || b.status === "verification_pending");
+    const hasAmbiguousProfile = !resolved.ok && resolved.code === "webui_profile_ambiguous";
+    const aliveAgents = agentRegistry ? agentRegistry.listAlive() : [];
+    const atLeastOneDispatchableWorker = aliveAgents.some((a) => a.role === "agent" && a.alive);
+
+    const signals = {
+      browserControllerAvailable: Boolean(reviewBrowserController),
+      configuredProfileExists: resolved.ok,
+      profileAuthenticated: resolved.ok && resolved.authState === "authenticated",
+      projectAdapterAvailable: webuiProjectService.hasBrowserAdapter,
+      webuiReviewerTokenAccepted: Boolean(config.webuiReviewerSecret && config.webuiReviewerSecret.length >= 32),
+      toolCatalogAccepted: toolSurfaceAssurance === "qualified",
+      atLeastOneDispatchableWorker,
+      reviewSubsystemHealthy: Boolean(reviewWorkflow && workSessions && eventStore),
+      noUnresolvedProjectBindingAmbiguity: !hasAmbiguousProfile && !hasUncertainBindings,
+    };
+
+    const failures: string[] = [];
+    if (!signals.browserControllerAvailable) failures.push("Browser controller is unavailable (reviewBrowserController uninitialized)");
+    if (!signals.configuredProfileExists) failures.push("Configured WebUI browser profile does not exist");
+    if (!signals.profileAuthenticated) failures.push("Configured WebUI browser profile is not authenticated");
+    if (!signals.projectAdapterAvailable) failures.push("ChatGPT project driver adapter is unavailable");
+    if (!signals.webuiReviewerTokenAccepted) failures.push("WebUI reviewer secret is not configured or shorter than 32 characters");
+    if (!signals.toolCatalogAccepted) failures.push(`WebUI tool catalog handshake is not accepted (assurance: ${toolSurfaceAssurance})`);
+    if (!signals.atLeastOneDispatchableWorker) failures.push("No alive worker agent registered with role='agent'");
+    if (!signals.reviewSubsystemHealthy) failures.push("Review subsystem is not healthy");
+    if (!signals.noUnresolvedProjectBindingAmbiguity) failures.push("Unresolved WebUI Project binding ambiguity detected");
+
+    const ready = failures.length === 0;
+    res.setHeader("Cache-Control", "no-store");
+    res.status(ready ? 200 : 503).json({
+      ok: ready,
+      ready,
+      signals,
+      failures,
+    });
+  });
+
   if (config.acpEnabled) {
     app.use("/acp", createAcpServer(
       workspaces,

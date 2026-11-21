@@ -73,10 +73,19 @@ const sub = createWebUiSafeSubmissionProjection({
   diff, files: [{ path: ".env" }, { path: "src/app.ts" }, { path: "new.txt", previousPath: "server.pem" }], message: "update token=hunter2hunter2",
 });
 assert.equal(sub.inspectionComplete, false);
-assert.deepEqual(sub.inspectionLimitations, ["protected_paths_omitted"]);
+assert.deepEqual(sub.inspectionLimitations, ["protected_paths_omitted", "secret_values_redacted"]);
 assert.deepEqual(sub.files.map((f) => f.path), ["src/app.ts"]);
 assert.ok(!(sub.message ?? "").includes("hunter2hunter2"));
 assert.match(sub.cloudProjectionSha256, /^[a-f0-9]{64}$/);
+
+// Secret redaction alone marks inspection incomplete
+const secretOnly = createWebUiSafeSubmissionProjection({
+  diff: "diff --git a/src/a.ts b/src/a.ts\n+const key = 'sk-12345678901234567890';",
+  files: [{ path: "src/a.ts" }],
+});
+assert.equal(secretOnly.inspectionComplete, false);
+assert.deepEqual(secretOnly.inspectionLimitations, ["secret_values_redacted"]);
+
 const clean = createWebUiSafeSubmissionProjection({ diff: "diff --git a/src/a.ts b/src/a.ts\n+x", files: [{ path: "src/a.ts" }] });
 assert.equal(clean.inspectionComplete, true);
 assert.deepEqual(clean.inspectionLimitations, []);

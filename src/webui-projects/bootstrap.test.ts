@@ -415,11 +415,11 @@ try {
   assert.match(renderedUnit, /UnsetEnvironment=.*KONTROL_TUNNEL_REVIEWER_SECRET/);
 
   // Enable webui_guarded explicitly (refuses offline enable without --force-offline)
-  assert.throws(
-    () => runWebUiEnable({ KONTROL_CONFIG_DIR: setupCfgDir }),
+  await assert.rejects(
+    async () => await runWebUiEnable({ KONTROL_CONFIG_DIR: setupCfgDir }),
     /force-offline|online/i,
   );
-  const enabledRes = runWebUiEnable({ KONTROL_CONFIG_DIR: setupCfgDir }, { forceOffline: true });
+  const enabledRes = await runWebUiEnable({ KONTROL_CONFIG_DIR: setupCfgDir }, { forceOffline: true });
   assert.equal(enabledRes.supervisorDecisionMode, "webui_guarded");
   const enabledFiles = loadKontrolFiles({ KONTROL_CONFIG_DIR: setupCfgDir });
   assert.equal(

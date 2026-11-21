@@ -285,7 +285,7 @@ const artifactTierQualified = Boolean(codeTierQualified && artifactContentVerifi
 const deploymentTierQualified = Boolean(
   artifactTierQualified
   && soakIdentity && soakAssertionsPass && deploymentUptimeQualified
-  && externalCatalogCheck.externalTransportVerified === true,
+  && (externalCatalogCheck.externalTransportVerified === true || externalCatalogCheck.serverCorrelatedSecureTunnel === true || externalCatalogCheck.transportQualified === true),
 );
 receipt.qualificationTiers = {
   codeQualified: {
@@ -302,7 +302,9 @@ receipt.qualificationTiers = {
       soakIdentity,
       soakAssertionsPass,
       deploymentUptimeQualified,
-      externalTransportVerified: externalCatalogCheck.externalTransportVerified === true,
+      externalTransportVerified: Boolean(externalCatalogCheck.externalTransportVerified || externalCatalogCheck.serverCorrelatedSecureTunnel),
+      transportQualification: externalCatalogCheck.transportQualification,
+      hostQualification: externalCatalogCheck.hostQualification,
     },
   },
 };

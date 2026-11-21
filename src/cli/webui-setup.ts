@@ -18,6 +18,7 @@ import { spawn } from "node:child_process";
 import {
   generateWebUiReviewerSecret,
   loadKontrolFiles,
+  updateKontrolFilesAtomically,
   writeKontrolAuth,
   writeKontrolConfig,
   type KontrolServiceComponent,
@@ -117,7 +118,11 @@ export interface WebUiSetupResult {
   browserProfileId: string;
   supervisorDecisionMode: "deterministic" | "webui_guarded";
   secretGenerated: boolean;
+  configChanged: boolean;
+  authChanged: boolean;
+  serviceDefinitionChanged: boolean;
   restartRequired: boolean;
+  serviceReinstallRequired: boolean;
   tunnelComponentName: string;
   tunnelProfile: string;
   tunnelId?: string;
@@ -140,7 +145,6 @@ export function runWebUiSetup(
   }
   const tunnelProfile = (getFlag("--tunnel-profile") ?? env.KONTROL_WEBUI_TUNNEL_PROFILE ?? "kontrol_supervisor_mcp").trim();
   const tunnelId = (getFlag("--tunnel-id") ?? env.KONTROL_WEBUI_TUNNEL_ID)?.trim() || undefined;
-  const enableNow = args.includes("--enable");
   const rotateSecret = args.includes("--rotate-secret");
 
   // Validate existing auth/config confidentiality before making any edits.
@@ -154,10 +158,6 @@ export function runWebUiSetup(
     } while (webuiSecret === files.auth.tunnelReviewerSecret);
     secretGenerated = true;
   }
-
-  const nextDecisionMode: "deterministic" | "webui_guarded" = enableNow
-    ? "webui_guarded"
-    : (files.config.supervisorDecisionMode ?? "deterministic");
 
   const tunnelCommand = [
     "node",
@@ -175,45 +175,61 @@ export function runWebUiSetup(
     kind: "tunnel",
     authority: "webui",
     command: tunnelCommand,
-    required: enableNow,
-  };
-  const existingComponents = (files.config.serviceComponents ?? []).filter((c) => c.name !== "webui-tunnel");
-  const nextConfig = {
-    ...files.config,
-    webuiBrowserProfileId: profileId,
-    supervisorDecisionMode: nextDecisionMode,
-    serviceComponents: [...existingComponents, webuiTunnelComponent],
+    required: false,
   };
 
-  // All preconditions validated: commit auth.json (0600) then config.json atomically.
-  const authPath = writeKontrolAuth({
-    ...files.auth,
-    webuiReviewerSecret: webuiSecret,
-  }, env);
-  const configPath = writeKontrolConfig(nextConfig, env);
+  const updatedFiles = updateKontrolFilesAtomically({
+    env,
+    mutateConfig: (cfg) => {
+      const existingComponents = (cfg.serviceComponents ?? []).filter((c) => c.name !== "webui-tunnel");
+      return {
+        ...cfg,
+        webuiBrowserProfileId: profileId,
+        supervisorDecisionMode: cfg.supervisorDecisionMode ?? "deterministic",
+        serviceComponents: [...existingComponents, webuiTunnelComponent],
+      };
+    },
+    mutateAuth: (auth) => ({
+      ...auth,
+      webuiReviewerSecret: webuiSecret,
+    }),
+  });
+
+  const authChanged = secretGenerated;
+  const configChanged = JSON.stringify(files.config) !== JSON.stringify(updatedFiles.config);
+  const serviceDefinitionChanged = JSON.stringify(files.config.serviceComponents) !== JSON.stringify(updatedFiles.config.serviceComponents);
+  const restartRequired = authChanged || configChanged;
+  const serviceReinstallRequired = serviceDefinitionChanged;
 
   return {
-    configPath,
-    authPath,
+    configPath: updatedFiles.configPath,
+    authPath: updatedFiles.authPath,
     browserProfileId: profileId,
-    supervisorDecisionMode: nextDecisionMode,
+    supervisorDecisionMode: updatedFiles.config.supervisorDecisionMode ?? "deterministic",
     secretGenerated,
-    restartRequired: secretGenerated,
+    configChanged,
+    authChanged,
+    serviceDefinitionChanged,
+    restartRequired,
+    serviceReinstallRequired,
     tunnelComponentName: webuiTunnelComponent.name,
     tunnelProfile,
     ...(tunnelId ? { tunnelId } : {}),
   };
 }
 
-export function runWebUiEnable(
+export async function runWebUiEnable(
   env: NodeJS.ProcessEnv = process.env,
-  options?: { forceOffline?: boolean; onlineVerified?: boolean },
-): { configPath: string; supervisorDecisionMode: "webui_guarded"; requiredTunnelComponent: string } {
-  if (options?.onlineVerified !== true && options?.forceOffline !== true) {
-    throw new Error(
-      "Cannot enable webui_guarded without online qualification preflight; pass --force-offline to explicitly acknowledge skipping online preflight.",
-    );
-  }
+  options?: { forceOffline?: boolean },
+): Promise<{
+  configPath: string;
+  supervisorDecisionMode: "webui_guarded";
+  requiredTunnelComponent: string;
+  qualified: boolean;
+  warning?: string;
+  signals?: Record<string, boolean>;
+  failures?: string[];
+}> {
   const files = loadKontrolFiles(env);
   if (!files.auth.webuiReviewerSecret || files.auth.webuiReviewerSecret.length < 32) {
     throw new Error("Cannot enable webui_guarded before running 'kontrol webui setup' (missing valid webuiReviewerSecret in auth.json).");
@@ -228,18 +244,134 @@ export function runWebUiEnable(
       "Cannot enable webui_guarded: missing required 'webui-tunnel' component with kind='tunnel' and authority='webui'. Run 'kontrol webui setup' first.",
     );
   }
-  const updatedComponents = components.map((c) =>
-    c.name === "webui-tunnel" ? { ...c, required: true } : c,
-  );
-  const configPath = writeKontrolConfig({
-    ...files.config,
-    supervisorDecisionMode: "webui_guarded",
-    serviceComponents: updatedComponents,
-  }, env);
+
+  let qualified = false;
+  let signals: Record<string, boolean> | undefined;
+  let failures: string[] | undefined;
+
+  if (options?.forceOffline) {
+    qualified = false;
+  } else {
+    const host = files.config.host ?? "127.0.0.1";
+    const port = files.config.port ?? 7676;
+    const localHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+    const readyzUrl = `http://${localHost}:${port}/internal/webui-readyz`;
+    let response: Response;
+    try {
+      response = await fetch(readyzUrl, {
+        headers: {
+          "x-kontrol-webui-reviewer-token": files.auth.webuiReviewerSecret,
+        },
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch (err) {
+      throw new Error(
+        `Cannot enable webui_guarded: Kontrol server is not running or unreachable at ${readyzUrl} (${err instanceof Error ? err.message : String(err)}).\nStart the Kontrol server first to verify live readiness, or pass --force-offline to explicitly bypass online qualification.`,
+      );
+    }
+
+    let body: any;
+    try {
+      body = await response.json();
+    } catch {
+      throw new Error(
+        `Cannot enable webui_guarded: invalid response from ${readyzUrl} (HTTP ${response.status}). Start the Kontrol server first to verify online readiness, or pass --force-offline to explicitly bypass.`,
+      );
+    }
+
+    signals = body.signals;
+    failures = body.failures;
+    if (response.status !== 200 || body.ok !== true || body.ready !== true) {
+      const reasons = Array.isArray(failures) && failures.length > 0
+        ? failures.map((f: string) => `  - ${f}`).join("\n")
+        : `  - HTTP ${response.status}: ${JSON.stringify(body)}`;
+      throw new Error(
+        `Cannot enable webui_guarded: WebUI readiness verification failed:\n${reasons}\nPass --force-offline to explicitly bypass online qualification.`,
+      );
+    }
+    qualified = true;
+  }
+
+  const updatedFiles = updateKontrolFilesAtomically({
+    env,
+    mutateConfig: (cfg) => {
+      const currentComponents = cfg.serviceComponents ?? [];
+      const updatedComponents = currentComponents.map((c) =>
+        c.name === "webui-tunnel" ? { ...c, required: true } : c,
+      );
+      return {
+        ...cfg,
+        supervisorDecisionMode: "webui_guarded",
+        webuiGuardedQualified: qualified,
+        serviceComponents: updatedComponents,
+      };
+    },
+  });
+
   return {
-    configPath,
+    configPath: updatedFiles.configPath,
     supervisorDecisionMode: "webui_guarded",
     requiredTunnelComponent: webuiTunnel.name,
+    qualified,
+    ...(signals ? { signals } : {}),
+    ...(failures ? { failures } : {}),
+    ...(!qualified ? { warning: "Enabled in unqualified offline mode; run 'kontrol webui enable' while Kontrol is serving to verify online qualification." } : {}),
+  };
+}
+
+export async function runWebUiStatus(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{
+  decisionMode: "deterministic" | "webui_guarded";
+  qualified: boolean;
+  browserProfileId: string;
+  secretConfigured: boolean;
+  tunnelComponentConfigured: boolean;
+  tunnelComponentRequired: boolean;
+  serverOnline: boolean;
+  readyz?: { ready: boolean; signals?: Record<string, boolean>; failures?: string[] };
+}> {
+  const files = loadKontrolFiles(env);
+  const decisionMode = files.config.supervisorDecisionMode ?? "deterministic";
+  const qualified = files.config.webuiGuardedQualified === true;
+  const browserProfileId = files.config.webuiBrowserProfileId ?? "none";
+  const secretConfigured = Boolean(files.auth.webuiReviewerSecret && files.auth.webuiReviewerSecret.length >= 32);
+  const webuiTunnel = (files.config.serviceComponents ?? []).find((c) => c.name === "webui-tunnel");
+
+  const host = files.config.host ?? "127.0.0.1";
+  const port = files.config.port ?? 7676;
+  const localHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  const readyzUrl = `http://${localHost}:${port}/internal/webui-readyz`;
+
+  let serverOnline = false;
+  let readyz: { ready: boolean; signals?: Record<string, boolean>; failures?: string[] } | undefined;
+  if (secretConfigured) {
+    try {
+      const res = await fetch(readyzUrl, {
+        headers: { "x-kontrol-webui-reviewer-token": files.auth.webuiReviewerSecret! },
+        signal: AbortSignal.timeout(1500),
+      });
+      serverOnline = true;
+      const json = await res.json() as any;
+      readyz = {
+        ready: json.ready === true,
+        signals: json.signals,
+        failures: json.failures,
+      };
+    } catch {
+      serverOnline = false;
+    }
+  }
+
+  return {
+    decisionMode,
+    qualified,
+    browserProfileId,
+    secretConfigured,
+    tunnelComponentConfigured: Boolean(webuiTunnel),
+    tunnelComponentRequired: Boolean(webuiTunnel?.required),
+    serverOnline,
+    ...(readyz ? { readyz } : {}),
   };
 }
 
@@ -250,18 +382,41 @@ export async function runWebUiCommand(args: string[]): Promise<void> {
     process.exitCode = exitCode;
     return;
   }
+  if (sub === "status") {
+    const status = await runWebUiStatus(process.env);
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(status, null, 2));
+    } else {
+      console.log("WebUI Supervision Status:");
+      console.log(`  Decision mode:     ${status.decisionMode} (qualified=${status.qualified})`);
+      console.log(`  Browser profile:   ${status.browserProfileId}`);
+      console.log(`  Secret configured: ${status.secretConfigured}`);
+      console.log(`  Tunnel component:  configured=${status.tunnelComponentConfigured} required=${status.tunnelComponentRequired}`);
+      console.log(`  Server online:     ${status.serverOnline}`);
+      if (status.readyz) {
+        console.log(`  Readiness probe:   ${status.readyz.ready ? "READY" : "NOT READY"}`);
+        if (status.readyz.failures && status.readyz.failures.length > 0) {
+          console.log(`  Failures:\n${status.readyz.failures.map((f) => `    - ${f}`).join("\n")}`);
+        }
+      }
+    }
+    return;
+  }
   if (sub === "enable") {
     const forceOffline = args.includes("--force-offline");
-    const res = runWebUiEnable(process.env, { forceOffline });
+    const res = await runWebUiEnable(process.env, { forceOffline });
     if (args.includes("--json")) {
       console.log(JSON.stringify(res, null, 2));
       return;
     }
-    console.log(`Enabled WebUI-guarded supervision in ${res.configPath} (webui-tunnel marked required=true). Restart Kontrol service to apply.`);
+    console.log(`Enabled WebUI-guarded supervision in ${res.configPath} (webui-tunnel marked required=true, qualified=${res.qualified}). Restart Kontrol service to apply.`);
+    if (res.warning) {
+      console.warn(`WARNING: ${res.warning}`);
+    }
     return;
   }
   if (sub !== "setup") {
-    console.error(`Unknown webui subcommand "${sub}". Usage: kontrol webui setup [--profile <id>] [--tunnel-profile <name>] [--tunnel-id <id>] [--rotate-secret] [--enable] [--json] | kontrol webui enable [--force-offline] [--json] | kontrol webui tunnel-run <tunnel-client-args...>`);
+    console.error(`Unknown webui subcommand "${sub}". Usage: kontrol webui setup [--profile <id>] [--tunnel-profile <name>] [--tunnel-id <id>] [--rotate-secret] [--json] | kontrol webui enable [--force-offline] [--json] | kontrol webui status [--json] | kontrol webui tunnel-run <tunnel-client-args...>`);
     process.exitCode = 2;
     return;
   }

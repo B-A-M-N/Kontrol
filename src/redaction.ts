@@ -19,10 +19,18 @@ const SENSITIVE_KEY_PATTERN =
   /(?:^|[_\-.])(?:token|secret|password|credential|private[_\-.]?key|api[_\-.]?key|authorization|cookie|session)(?:$|[_\-.])|(^|[_\-.])(kontrol|acp|oauth|reviewer|tunnel)(?:$|[_\-.])/i;
 
 /** Value patterns redacted even without a sensitive key (Bearer headers, etc). */
-const VALUE_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
-  { pattern: /Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, replacement: "Bearer [REDACTED]" },
-  { pattern: /Basic\s+[A-Za-z0-9+/=]+/gi, replacement: "Basic [REDACTED]" },
-  { pattern: /(?:authorization|cookie|set-cookie)\s*:\s*\S+/gi, replacement: "[REDACTED]" },
+const VALUE_PATTERNS: Array<{ pattern: RegExp; replacement: string; cls: string }> = [
+  { pattern: /Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, replacement: "Bearer [REDACTED]", cls: "bearer_token" },
+  { pattern: /Basic\s+[A-Za-z0-9+/=]+/gi, replacement: "Basic [REDACTED]", cls: "basic_auth" },
+  { pattern: /(?:authorization|cookie|set-cookie)\s*:\s*\S+/gi, replacement: "[REDACTED]", cls: "http_header" },
+  // AWS access key IDs (20-char alphanumeric, well-known prefix)
+  { pattern: /\bAKIA[0-9A-Z]{16}\b/g, replacement: "[REDACTED AWS KEY]", cls: "aws_key" },
+  // Google / Firebase API keys
+  { pattern: /\bAIza[0-9A-Za-z\-_]{35}\b/g, replacement: "[REDACTED GCP KEY]", cls: "gcp_api_key" },
+  // Slack tokens
+  { pattern: /\bxox[baprs]-[0-9a-zA-Z\-]{10,}\b/g, replacement: "[REDACTED SLACK TOKEN]", cls: "slack_token" },
+  // Hugging Face tokens
+  { pattern: /\bhf_[a-zA-Z0-9]{34,}\b/g, replacement: "[REDACTED HF TOKEN]", cls: "huggingface_token" },
 ];
 
 const REDACTED = "[REDACTED]";
@@ -77,6 +85,53 @@ export function redactString(text: string): string {
   result = result.replace(/(--?(?:api[-_]?key|access[-_]?token|token|secret|password|authorization)\s+)("[^"]*"|'[^']*'|[^\s&"'`]+)/gi, (_match, prefix: string) => `${prefix}${REDACTED}`);
   result = result.replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b/g, REDACTED);
   return result;
+}
+
+export interface RedactionMeta {
+  /** Number of patterns that matched and caused substitutions. */
+  redactionCount: number;
+  /** Distinct pattern classes that fired. */
+  redactionClasses: string[];
+}
+
+/** Like redactString but also returns metadata on what was redacted. */
+export function redactStringWithMeta(text: string): { text: string } & RedactionMeta {
+  let result = text;
+  let redactionCount = 0;
+  const redactionClassSet = new Set<string>();
+
+  for (const { pattern, replacement, cls } of VALUE_PATTERNS) {
+    const replaced = result.replace(pattern, replacement);
+    if (replaced !== result) {
+      redactionCount += 1;
+      redactionClassSet.add(cls);
+      result = replaced;
+    }
+  }
+
+  // key=value forms
+  const after1 = result.replace(
+    /([A-Za-z0-9_\-]*(?:token|secret|password|credential|private[_\-]?key|api[_\-]?key)[a-z0-9_\-]*)\s*[=:]\s*("[^"]*"|'[^']*'|[^\s&"'`]+)/gi,
+    (_match, key: string) => `${key}=${REDACTED}`,
+  );
+  if (after1 !== result) { redactionCount += 1; redactionClassSet.add("key_value"); result = after1; }
+
+  // Control-plane namespaces
+  const after2 = result.replace(
+    /\b(KONTROL_[A-Z0-9_]*|ACP_[A-Z0-9_]*|OAUTH_[A-Z0-9_]*)\s*[=:]\s*("[^"]*"|'[^']*'|[^\s&"'`]+)/g,
+    (_match, key: string) => `${key}=${REDACTED}`,
+  );
+  if (after2 !== result) { redactionCount += 1; redactionClassSet.add("control_plane_env"); result = after2; }
+
+  // CLI arg credentials
+  const after3 = result.replace(/(--?(?:api[-_]?key|access[-_]?token|token|secret|password|authorization)\s+)("[^"]*"|'[^']*'|[^\s&"'`]+)/gi, (_match, prefix: string) => `${prefix}${REDACTED}`);
+  if (after3 !== result) { redactionCount += 1; redactionClassSet.add("cli_arg"); result = after3; }
+
+  // Well-known provider tokens
+  const after4 = result.replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})\b/g, REDACTED);
+  if (after4 !== result) { redactionCount += 1; redactionClassSet.add("provider_token"); result = after4; }
+
+  return { text: result, redactionCount, redactionClasses: [...redactionClassSet] };
 }
 
 /** Redact, then bound to a preview length. */
