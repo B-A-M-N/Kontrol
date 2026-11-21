@@ -14,6 +14,7 @@ import { assertWorkerSessionBinding, forbidden, isReviewer, liveConnectionIdenti
 import { resolveReviewerAuthority, reviewerAuthorityErrorText } from "../mcp/reviewer-authority.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
+import { createWorkSessionHandoffService } from "../work-session-handoff/service.js";
 import { createHash, randomUUID } from "node:crypto";
 import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
 
@@ -825,140 +826,28 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, toAgent, reason }) => {
+    async ({ sessionId, toAgent, reason, clientMutationId }) => {
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "handoff_work_session");
       }
       const access = requireWorkSessionMutation(config, sessionId);
       if (access) return access;
-      const session = config.workSessions.get(sessionId);
-      if (!session) return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
-      if (session.status === "cancelling") {
-        return { content: [{ type: "text" as const, text: "Session is cancelling; wait for worker shutdown before handing it off." }], isError: true };
-      }
-      if (TERMINAL_STATUSES.has(session.status)) {
-        return { content: [{ type: "text" as const, text: `Session is ${session.status}; cannot hand off a terminal session.` }], isError: true };
-      }
-
-      // The target must be a real, registered agent — otherwise the next resume
-      // would fail with "no healthy agent" and strand the session.
-      const selection = await selectHealthyAgent(config.agentRegistry.listAlive(), {
-        name: toAgent,
-        role: "agent",
-        adapterSecret: config.adapterSecret,
+      const result = await createWorkSessionHandoffService(config).requestHandoff({
+        sessionId, toAgent, reason,
+        // Scope the logical key to the authenticated caller so one principal's
+        // key can never replay another's transfer.
+        idempotencyKey: clientMutationId ? `mcp:${livePrincipalId(config) ?? config.principalId ?? "anon"}:${clientMutationId}` : undefined,
       });
-      if (!selection.agent) {
-        return { content: [{ type: "text" as const, text: `No healthy agent named ${toAgent} (role=agent) is registered.` }], isError: true };
-      }
-
-      const run = config.agentRegistry.getRunByWorkSessionId(sessionId);
-      if (!run) {
-        return { content: [{ type: "text" as const, text: "No correlated run to reassign for this session." }], isError: true };
-      }
-      const latestAttempt = config.agentRegistry.getLatestDispatchAttemptForRun(run.runId);
-      const currentAgentId = latestAttempt?.agentId ?? run.agentId;
-      const fromAgent = (currentAgentId ? config.agentRegistry.get(currentAgentId)?.name : undefined) ?? run.agentName;
-      // Agent names are routing labels, not execution identities. A restarted
-      // or re-registered adapter can reuse a name with a new durable ID; that
-      // is a new destination and must be eligible for an explicit handoff.
-      if (currentAgentId ? currentAgentId === selection.agent.id : fromAgent === toAgent) {
+      if (!result.ok) return { content: [{ type: "text" as const, text: result.message }], isError: true };
+      if (result.status === "unchanged") {
         return {
           content: [{ type: "text" as const, text: `Session already assigned to ${toAgent}.` }],
-          structuredContent: { sessionId, fromAgent, toAgent, status: "unchanged" },
+          structuredContent: { sessionId, fromAgent: result.fromAgent, toAgent, status: "unchanged" },
         };
       }
-
-      const latestSubmission = config.workSessions.getLatestSubmission(sessionId);
-      const latestFeedback = config.workSessions.getLatestFeedback(sessionId);
-      const mission = config.missionLedger?.getPacket(sessionId);
-      const criteriaById = new Map((mission?.criterionStates ?? []).map((state) => [state.criterionId, state]));
-      const unresolvedRequirements = (mission?.criteria ?? [])
-        .filter((criterion) => (criteriaById.get(criterion.id)?.status ?? "pending") !== "verified")
-        .map((criterion) => ({
-          id: criterion.id,
-          description: criterion.description,
-          status: criteriaById.get(criterion.id)?.status ?? "pending",
-          priority: criterion.priority,
-        }));
-      const transferId = randomUUID();
-      const contextTransferPacket = {
-        version: 1,
-        transferId,
-        workSessionId: sessionId,
-        task: run.inputTask ?? run.inputPreview ?? session.title ?? "Continue the existing work session.",
-        taskSha256: run.inputTaskSha256,
-        taskComplete: run.inputTask !== undefined,
-        priorWork: {
-          latestRunId: run.runId,
-          latestRunOutput: run.outputPreview,
-          latestRunOutputTruncated: (run.outputPreview?.length ?? 0) >= 2000,
-          latestSubmission: latestSubmission ? {
-            submissionId: latestSubmission.id,
-            message: latestSubmission.message,
-            reviewEpoch: latestSubmission.reviewEpoch,
-            files: latestSubmission.files,
-            diffSha256: latestSubmission.diffSha256,
-          } : undefined,
-        },
-        checkpoint: latestSubmission ? {
-          submissionId: latestSubmission.id,
-          snapshotKind: latestSubmission.snapshotKind,
-          snapshotRef: latestSubmission.snapshotRef,
-          reviewEpoch: latestSubmission.reviewEpoch,
-        } : undefined,
-        latestReviewerFeedback: latestFeedback ? {
-          feedbackId: latestFeedback.id,
-          submissionId: latestFeedback.submissionId,
-          verdict: latestFeedback.verdict,
-          comments: latestFeedback.comments,
-          requiredActions: latestFeedback.requiredActionsJson ? JSON.parse(latestFeedback.requiredActionsJson) : undefined,
-          allowedNextActions: latestFeedback.allowedNextActionsJson ? JSON.parse(latestFeedback.allowedNextActionsJson) : undefined,
-          reviewerId: latestFeedback.reviewerId,
-          createdAt: latestFeedback.createdAt,
-        } : undefined,
-        unresolvedRequirements,
-        reason,
-        createdAt: new Date().toISOString(),
-      };
-      const packetJson = JSON.stringify(contextTransferPacket);
-      const contextTransferSha256 = createHash("sha256").update(packetJson).digest("hex");
-      config.eventStore.appendEvent({
-        type: "session.handoff",
-        sessionId,
-        payload: {
-          transferId,
-          runId: run.runId,
-          fromAgent,
-          // A handoff records the current executor as its source. The logical
-          // run's agentId remains the immutable origin and can differ after a
-          // prior committed transfer.
-          fromAgentId: currentAgentId,
-          toAgent,
-          toAgentId: selection.agent.id,
-          reason,
-          state: "requested",
-          contextTransferPacket,
-          contextTransferSha256,
-        },
-      });
-      config.eventStore.appendEvent({
-        type: "session.handoff.state",
-        sessionId,
-        payload: {
-          transferId,
-          runId: run.runId,
-          fromAgent,
-          toAgent,
-          state: "requested",
-        },
-      });
-      // The durable event is the routing authority. Do not rewrite the logical
-      // run: its agent identity records the origin and historical attempts.
-      config.missionLedger?.setWorkOrderPreferredAgent(sessionId, toAgent);
-
       return {
-        content: [{ type: "text" as const, text: `Handoff ${transferId} requested for session ${sessionId}, from ${fromAgent} to ${toAgent}. The transfer is not complete until the source is quiesced and the destination accepts its first attempt.` }],
-        structuredContent: { sessionId, fromAgent, toAgent, status: "requested", transferId },
+        content: [{ type: "text" as const, text: `Handoff ${result.transferId} requested for session ${sessionId}, from ${result.fromAgent} to ${result.toAgent}. The transfer is not complete until the source is quiesced and the destination accepts its first attempt.` }],
+        structuredContent: { sessionId, fromAgent: result.fromAgent, toAgent: result.toAgent, status: "requested", transferId: result.transferId },
       };
     },
   );

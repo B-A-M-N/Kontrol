@@ -86,6 +86,7 @@ try {
   events.appendEvent({ type: "review.submitted", sessionId: "work_supervisor", payload: { submissionId: "sub_1" } });
   await runtime.drainOnce();
   await runtime.drainOnce();
+  await runtime.drainOnce();
   runtime.stop();
   const advanced = runs.getByWorkSession("work_supervisor");
   assert.equal(verified, 1);
@@ -124,6 +125,7 @@ try {
       events.appendEvent({ type: "review.submitted", sessionId: "work_osc", payload: { submissionId: `sub_osc_${i}` } });
       await oscRuntime.drainOnce();
       await oscRuntime.drainOnce();
+      await oscRuntime.drainOnce();
     }
     oscRuntime.stop();
     const oscState = runs.getByWorkSession("work_osc");
@@ -151,6 +153,7 @@ try {
   });
   approvalRuntime.start();
   events.appendEvent({ type: "review.submitted", sessionId: "work_approval", payload: { submissionId: "sub_2" } });
+  await approvalRuntime.drainOnce();
   await approvalRuntime.drainOnce();
   await approvalRuntime.drainOnce();
   approvalRuntime.stop();
@@ -210,7 +213,7 @@ try {
   assert.equal(activePool.has("pool_a"), true, "a hung verifier must not be cancelled by unrelated work");
   releaseA();
   releaseC();
-  await waitFor(() => activePool.size === 0);
+  await waitFor(() => activePool.size === 0 && poolSessions.every((id) => runs.getByWorkSession(id)?.status === "awaiting_human"));
   poolRuntime.stop();
   assert.equal(maxObserved, 2, "supervisor pool should honor its configured bound");
   assert.deepEqual(poolSessions.map((id) => runs.getByWorkSession(id)?.status), ["awaiting_human", "awaiting_human", "awaiting_human"]);
@@ -293,9 +296,40 @@ try {
   });
   submissionRecoveryRuntime.start();
   await submissionRecoveryRuntime.drainOnce();
+  await submissionRecoveryRuntime.drainOnce();
   submissionRecoveryRuntime.stop();
   assert.equal(recoveredVerifications, 1, "startup recovery verifies a submission already persisted while awaiting submission");
   assert.equal(runs.getByWorkSession("work_submission_recovery")?.status, "awaiting_human");
+
+  // Phase 2: restart during evaluation_pending recreates ONLY
+  // supervisor.evaluation.requested and must NOT rerun verification.
+  {
+    db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, status, completion_policy, review_epoch, submitted_by, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("work_eval_restart", "ws_supervisor", "awaiting_review", "webui_approval_required", 0, "test", createdAt, createdAt);
+    db.sqlite.prepare("insert into mission_contracts (id, work_session_id, workspace_session_id, objective, desired_outcome, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?)")
+      .run("mission_eval_restart", "work_eval_restart", "ws_supervisor", "test", "test", createdAt, createdAt);
+    const evalRun = runs.create({ missionId: "mission_eval_restart", workSessionId: "work_eval_restart", workspaceSessionId: "ws_supervisor", autonomyMode: "verify_only", decisionMode: "webui_guarded" });
+    assert.equal(evalRun.decisionMode, "webui_guarded", "decisionMode is persisted on supervisor_runs");
+    assert.ok(runs.transition({ id: evalRun.id, expectedStatus: "created", expectedRevision: evalRun.revision, nextStatus: "evaluation_pending" }));
+    let evalRestartVerifies = 0;
+    let evalRestartEvaluates = 0;
+    const evalRestartRuntime = createSupervisorRuntime({
+      outbox, events, runs,
+      onVerify: async () => { evalRestartVerifies += 1; },
+      onEvaluate: async () => { evalRestartEvaluates += 1; return { decision: "awaiting_human", reasons: ["resumed evaluation"] }; },
+      onCorrect: async () => {},
+      onApprove: async () => {},
+      currentSubmission: (workSessionId) => workSessionId === "work_eval_restart" ? ({ id: "sub_eval_restart", snapshotCommit: "snap_eval_restart" }) : undefined,
+      currentSessionStatus: () => "awaiting_review",
+      currentApproval: () => ({ allowed: false, reasons: [] }),
+    });
+    evalRestartRuntime.start();
+    await evalRestartRuntime.drainOnce();
+    evalRestartRuntime.stop();
+    assert.equal(evalRestartVerifies, 0, "restart during evaluation_pending must NOT rerun verification");
+    assert.equal(evalRestartEvaluates, 1, "restart during evaluation_pending runs evaluation once");
+    assert.equal(runs.getByWorkSession("work_eval_restart")?.status, "awaiting_human");
+  }
 
   assert.deepEqual(parseVerificationCommand("npm test"), { executable: "npm", args: ["test"] });
   assert.throws(() => parseVerificationCommand("npm test; rm -rf /"), /not permitted/);

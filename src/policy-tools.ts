@@ -37,6 +37,8 @@ interface PolicyToolConfig {
   connectionContext?: import("./mcp/connection-context.js").ConnectionContext;
   mutationReceipts?: MutationReceiptStore;
   globalRecoveryAllowed?: boolean;
+  /** Enforce the durable presentation gate on human decisions. Defaults to true; false is for isolated unit harnesses only. */
+  requireApprovalPresentation?: boolean;
 }
 
 function isReviewer(role?: PrincipalRole): boolean {
@@ -113,6 +115,46 @@ function reviewerPresentationContextId(
   if (authority.kind === "stateful") {
     return authority.ownerContextId ?? `stateful-reviewer:${authority.mcpSessionId}`;
   }
+  return undefined;
+}
+
+/**
+ * Server-side presentation gate for human approval decisions. A decision is
+ * accepted only when the durable presentation row proves this exact card was
+ * rendered to and acknowledged by this reviewer context: same approval,
+ * workspace, reviewer context, delivery correlation, presentation correlation
+ * and UI generation, and not expired. The UI's disabled button is never the
+ * authorization boundary.
+ */
+function presentationGateDenial(
+  config: PolicyToolConfig,
+  authority: ReviewerAuthority,
+  approvalId: string,
+  approvalWorkspaceId: string,
+  presented: { workspaceId?: string; uiGeneration?: string; deliveryCorrelationId?: string; presentationCorrelationId?: string },
+) {
+  if (config.requireApprovalPresentation === false || !config.approvalRequests) return undefined;
+  const deny = (text: string, reason: "missing" | "stale" | "unauthorized" | "unpresented") => {
+    config.approvalRequests?.recordPresentationAttempt(approvalId, reason);
+    return {
+      content: [{ type: "text" as const, text: `Decision rejected: ${text}` }],
+      structuredContent: { status: "rejected" as const, approvalId, reason },
+      isError: true as const,
+    };
+  };
+  const presentation = config.approvalRequests.getPresentation(approvalId);
+  if (!presentation) return deny("the approval has no durable presentation record.", "missing");
+  if (presentation.state === "expired") return deny("the approval presentation expired.", "stale");
+  if (presentation.state === "presentation_unavailable") return deny("the approval could not be presented to a reviewer.", "unpresented");
+  if (presentation.state !== "acknowledged") return deny(`the approval card has not been presented and acknowledged (state ${presentation.state}).`, "unpresented");
+  const expectedReviewerContextId = reviewerPresentationContextId(config, authority);
+  if (!expectedReviewerContextId || presentation.reviewerContextId !== expectedReviewerContextId) {
+    return deny("the approval was presented to another reviewer context.", "unauthorized");
+  }
+  if (!presented.workspaceId || presented.workspaceId !== approvalWorkspaceId) return deny("the decision does not bind the approval's workspace.", "unauthorized");
+  if (!presented.uiGeneration || presented.uiGeneration !== presentation.uiGeneration) return deny("the decision does not bind the acknowledged UI generation.", "stale");
+  if (!presented.deliveryCorrelationId || presented.deliveryCorrelationId !== presentation.deliveryCorrelationId) return deny("the decision does not bind the current delivery correlation.", "stale");
+  if (!presented.presentationCorrelationId || presented.presentationCorrelationId !== presentation.presentationCorrelationId) return deny("the decision does not bind the current presentation correlation.", "stale");
   return undefined;
 }
 
@@ -929,6 +971,10 @@ export function registerPolicyTools(
         decision: z.string().describe("Approval decision or generic approval option ID."),
         scope: z.enum(["once", "work_session", "workspace"]).optional().describe("How long the approval should apply. Defaults to once."),
         reason: z.string().optional().describe("Optional reason for the decision."),
+        workspaceId: z.string().min(1).optional().describe("Exact workspace session ID of the acknowledged approval card. Required for presentation-tracked approvals."),
+        uiGeneration: z.string().min(1).max(300).optional().describe("UI generation that rendered and acknowledged the card. Required for presentation-tracked approvals."),
+        deliveryCorrelationId: z.string().min(1).max(300).optional().describe("Durable delivery correlation from the approval card. Required for presentation-tracked approvals."),
+        presentationCorrelationId: z.string().min(1).max(300).optional().describe("Durable presentation correlation returned by report_approval_presentation. Required for presentation-tracked approvals."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: { status: z.string(), approvalId: z.string() },
@@ -936,12 +982,19 @@ export function registerPolicyTools(
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     config,
-    async ({ approvalId, decision, scope, reason }) => {
+    async ({ approvalId, decision, scope, reason, workspaceId: presentedWorkspaceId, uiGeneration, deliveryCorrelationId, presentationCorrelationId }) => {
       // SERVER-SIDE ROLE CHECK: reviewer-only tool. The worker (coding agent)
-      // must not be able to self-approve its own blocked tool calls.
+      // must not be able to self-approve its own blocked tool calls, and
+      // automated WebUI reviewer connections cannot grant policy approvals (P1-8).
       if (!isReviewer(config.principalRole)) {
         return {
           content: [{ type: "text" as const, text: "Forbidden: provide_policy_approval requires reviewer authority." }],
+          isError: true,
+        };
+      }
+      if (config.connectionContext?.webuiAutomation === true || config.connectionContext?.authSource === "webui_reviewer_token") {
+        return {
+          content: [{ type: "text" as const, text: "Forbidden: automated WebUI reviewer cannot issue policy approvals." }],
           isError: true,
         };
       }
@@ -958,6 +1011,8 @@ export function registerPolicyTools(
           if (approvalOwnedByAnotherContext(config, authority, generic.ownerContextId)) {
             return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true };
           }
+          const gateDenied = presentationGateDenial(config, authority, approvalId, generic.workspaceSessionId, { workspaceId: presentedWorkspaceId, uiGeneration, deliveryCorrelationId, presentationCorrelationId });
+          if (gateDenied) return gateDenied;
           const option = generic.options.find((candidate) => candidate.id === decision);
           if (!option) {
             return {
@@ -1020,6 +1075,8 @@ export function registerPolicyTools(
       if (approvalOwnedByAnotherContext(config, authority, match.ownerContextId)) {
         return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true };
       }
+      const policyGateDenied = presentationGateDenial(config, authority, approvalId, match.workspaceId, { workspaceId: presentedWorkspaceId, uiGeneration, deliveryCorrelationId, presentationCorrelationId });
+      if (policyGateDenied) return policyGateDenied;
       if (decision !== "approve" && decision !== "approve_session" && decision !== "approve_workspace" && decision !== "deny") {
         return {
           content: [{ type: "text" as const, text: `Decision "${decision}" is not valid for policy approval ${approvalId}.` }],

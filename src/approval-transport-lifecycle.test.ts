@@ -26,16 +26,20 @@ import { ReviewerContextStore } from "./mcp/context-authority.js";
 import { fingerprintToolCatalog, TOOL_CATALOG_ACK_CAPABILITY, TOOL_CATALOG_ACK_METHOD } from "./mcp/tool-catalog-handshake.js";
 
 const workspaceRoot = mkdtempSync(join(tmpdir(), "kontrol-approval-transport-workspace-"));
+const workspaceRoot2 = mkdtempSync(join(tmpdir(), "kontrol-approval-transport-workspace2-"));
 const stateDir = mkdtempSync(join(tmpdir(), "kontrol-approval-transport-state-"));
 const configDir = mkdtempSync(join(tmpdir(), "kontrol-approval-transport-config-"));
 const worktreeRoot = mkdtempSync(join(tmpdir(), "kontrol-approval-transport-worktrees-"));
 mkdirSync(workspaceRoot, { recursive: true });
+mkdirSync(workspaceRoot2, { recursive: true });
 writeFileSync(join(workspaceRoot, "README.md"), "approval transport test\n");
+writeFileSync(join(workspaceRoot2, "README.md"), "workspace 2\n");
 const reviewerSecret = "approval-transport-tunnel-reviewer-secret-32ch";
 writeFileSync(join(configDir, "tunnel-reviewer.secret"), reviewerSecret, { mode: 0o600 });
 const config = loadConfig({
+  KONTROL_APPROVAL_PRESENTATION_ENFORCEMENT: "off", // gate covered by policy-approval-presentation.test.ts
   KONTROL_CONFIG_DIR: configDir,
-  KONTROL_ALLOWED_ROOTS: workspaceRoot,
+  KONTROL_ALLOWED_ROOTS: `${workspaceRoot},${workspaceRoot2}`,
   KONTROL_STATE_DIR: stateDir,
   KONTROL_WORKTREE_ROOT: worktreeRoot,
   KONTROL_AUTH_MODE: "tunnel",
@@ -101,7 +105,7 @@ const modernEnvelope = {
 
 const parityDb = openDatabase(stateDir);
 const parityCtxStore = new ReviewerContextStore(parityDb);
-const parityCap = parityCtxStore.issueContext({ principalId: "tunnel-reviewer", scopeKind: "scoped" });
+const parityCap = parityCtxStore.issueContext({ principalId: "tunnel-reviewer", scopeKind: "global_recovery" });
 
 async function modernRpc(method: string, params: Record<string, unknown>, secret: SecretKind = "valid") {
   const response = await fetch(url, {
@@ -164,6 +168,8 @@ async function ackLegacyCredential(secret: SecretKind): Promise<string> {
   assert.equal(init.response.status, 200, `legacy initialize is credential-agnostic (${secret})`);
   const sid = init.sessionId;
   assert.ok(sid, `${secret} session is issued`);
+  const legacyServerVersion = init.payload?.result?.serverInfo?.version;
+  assert.equal(typeof legacyServerVersion, "string", `${secret} legacy initialize reports server version`);
   await (await fetch(url, {
     method: "POST",
     headers: {
@@ -187,10 +193,9 @@ async function ackLegacyCredential(secret: SecretKind): Promise<string> {
     },
     body: JSON.stringify({ jsonrpc: "2.0", method: TOOL_CATALOG_ACK_METHOD, params: {
       contractVersion: 1,
-      serverVersion: listed.payload?.result?._meta?.["io.modelcontextprotocol/serverInfo"]?.version,
+      serverVersion: legacyServerVersion,
       hostCatalogSha256: fp.sha256,
       hostToolCount: fp.toolCount,
-      _meta: modernEnvelope,
     } }),
   });
   assert.ok([200, 202].includes(ack.status), `${secret} legacy ack accepted, got ${ack.status}`);
@@ -221,32 +226,35 @@ async function openWorkspaceModern(): Promise<string> {
   return workspaceId;
 }
 
-async function triggerApproval(sessionId: string, workspaceId: string): Promise<string> {
+async function triggerApproval(sessionId: string, workspaceId: string): Promise<{ approvalId: string; command: string }> {
+  const command = `printf approval-transport-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const blocked = await legacyRpc("tools/call", {
     name: "bash",
-    arguments: { workspaceId, command: `printf approval-transport-${Date.now()}` },
+    arguments: { workspaceId, command },
   }, sessionId, "valid");
   assert.equal(blocked.response.status, 200);
   const approvalId = blocked.payload?.result?.structuredContent?.approvalId;
   assert.equal(typeof approvalId, "string");
-  return approvalId;
+  return { approvalId, command };
 }
 
-async function listApprovalsLegacy(reviewerSessionId: string, workspaceId: string): Promise<any[]> {
+async function listApprovalsLegacy(reviewerSessionId: string, workspaceId?: string): Promise<any[]> {
   const listing = await legacyRpc("tools/call", {
     name: "list_pending_approvals",
-    arguments: { workspaceId },
+    arguments: workspaceId ? { workspaceId } : {},
   }, reviewerSessionId, "valid");
   assert.equal(listing.response.status, 200);
+  assert.equal(listing.payload?.error, undefined, `legacy list_pending_approvals protocol error: ${JSON.stringify(listing.payload?.error)}`);
   return listing.payload?.result?.structuredContent?.approvals ?? [];
 }
 
-async function listApprovalsModern(workspaceId: string): Promise<any[]> {
+async function listApprovalsModern(workspaceId?: string): Promise<any[]> {
   const listing = await modernRpc("tools/call", {
     name: "list_pending_approvals",
-    arguments: { workspaceId },
+    arguments: workspaceId ? { workspaceId } : {},
   });
   assert.equal(listing.response.status, 200);
+  assert.equal(listing.payload?.error, undefined, `modern list_pending_approvals protocol error: ${JSON.stringify(listing.payload?.error)}`);
   return listing.payload?.result?.structuredContent?.approvals ?? [];
 }
 
@@ -274,7 +282,7 @@ async function retryOperation(sessionId: string, workspaceId: string, command: s
   const result = await legacyRpc("tools/call", {
     name: "bash",
     arguments: { workspaceId, command, approvalResumeId: approvalId },
-  }, sessionId);
+  }, sessionId, "valid");
   return result;
 }
 
@@ -298,7 +306,11 @@ try {
   // Worker session (for triggering approvals) - create with reviewer auth like parity test
   const workerInit = await legacyRpc("initialize", {
     protocolVersion: "2025-06-18",
-    capabilities: {},
+    capabilities: {
+      extensions: {
+        [TOOL_CATALOG_ACK_CAPABILITY]: { contractVersion: 1 },
+      },
+    },
     clientInfo: { name: "approval-transport-worker", version: "1.0.0" },
   }, undefined, "valid");
   assert.equal(workerInit.response.status, 200);
@@ -346,7 +358,7 @@ try {
   // ── Scenario 1: approve-once + exact retry → executes exactly once ─────
   {
     console.log("\n=== Scenario 1: approve-once + exact retry ===");
-    const approvalId = await triggerApproval(workerSid, workspaceId);
+    const { approvalId, command } = await triggerApproval(workerSid, workspaceId);
 
     // Wait for approval to appear on both transports
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -364,14 +376,17 @@ try {
     assertHostPresentationUnverified({ result: { structuredContent: { presentation: { state: "decision_committed" } } } }, "legacy approve");
 
     // Exact retry with approvalResumeId executes exactly once
-    const retry1 = await retryOperation(workerSid, workspaceId, `printf approve-once-${Date.now()}`, approvalId);
+    const retry1 = await retryOperation(workerSid, workspaceId, command, approvalId);
     assert.equal(retry1.response.status, 200);
     assert.notEqual(retry1.payload?.result?.isError, true, "retry executes the operation");
+    assert.notEqual(retry1.payload?.result?.structuredContent?.status, "approval_required", "approved retry must execute, not re-block");
 
-    // Second retry should fail (one-shot approval consumed)
-    const retry2 = await retryOperation(workerSid, workspaceId, `printf approve-once-${Date.now()}`, approvalId);
+    // Second retry should NOT execute (one-shot approval consumed)
+    const retry2 = await retryOperation(workerSid, workspaceId, command, approvalId);
     assert.equal(retry2.response.status, 200);
-    assert.equal(retry2.payload?.result?.isError, true, "second retry is denied (one-shot consumed)");
+    const retry2Blocked = retry2.payload?.result?.isError === true
+      || retry2.payload?.result?.structuredContent?.status === "approval_required";
+    assert.equal(retry2Blocked, true, "second retry is denied/re-gated (one-shot consumed)");
 
     console.log("Scenario 1 passed: approve-once executes exactly once");
   }
@@ -379,17 +394,19 @@ try {
   // ── Scenario 2: denial → no execution ────────────────────────────────
   {
     console.log("\n=== Scenario 2: denial ===");
-    const approvalId = await triggerApproval(workerSid, workspaceId);
+    const { approvalId, command } = await triggerApproval(workerSid, workspaceId);
     await new Promise((resolve) => setTimeout(resolve, 100));
 
     // Deny on modern transport
     await approveModern(approvalId, "deny");
     assertHostPresentationUnverified({ result: { structuredContent: { presentation: { state: "decision_committed" } } } }, "modern deny");
 
-    // Retry should fail (denied)
-    const retry = await retryOperation(workerSid, workspaceId, `printf denied-${Date.now()}`, approvalId);
+    // Retry should NOT execute (denied / re-gated)
+    const retry = await retryOperation(workerSid, workspaceId, command, approvalId);
     assert.equal(retry.response.status, 200);
-    assert.equal(retry.payload?.result?.isError, true, "retry after denial is denied");
+    const retryDenied = retry.payload?.result?.isError === true
+      || retry.payload?.result?.structuredContent?.status === "approval_required";
+    assert.equal(retryDenied, true, "retry after denial is denied/re-gated");
     assert.match(
       (retry.payload?.result?.content?.[0]?.text ?? "").toString(),
       /denied|approval required/i,
@@ -402,7 +419,7 @@ try {
   // ── Scenario 3: reviewer reconnect across transport ───────────────────
   {
     console.log("\n=== Scenario 3: reviewer reconnect ===");
-    const approvalId = await triggerApproval(workerSid, workspaceId);
+    const { approvalId, command } = await triggerApproval(workerSid, workspaceId);
     await new Promise((resolve) => setTimeout(resolve, 100));
 
     // List on legacy
@@ -425,9 +442,10 @@ try {
     assertHostPresentationUnverified({ result: { structuredContent: { presentation: { state: "decision_committed" } } } }, "modern approve after reconnect");
 
     // Retry works
-    const retry = await retryOperation(workerSid, workspaceId, `printf reconnect-${Date.now()}`, approvalId);
+    const retry = await retryOperation(workerSid, workspaceId, command, approvalId);
     assert.equal(retry.response.status, 200);
     assert.notEqual(retry.payload?.result?.isError, true, "retry after cross-transport approve works");
+    assert.notEqual(retry.payload?.result?.structuredContent?.status, "approval_required", "approved cross-transport retry executes");
 
     console.log("Scenario 3 passed: reviewer reconnect preserves durable state");
   }
@@ -435,26 +453,22 @@ try {
   // ── Scenario 4: workspace switch with pending approvals ────────────────
   {
     console.log("\n=== Scenario 4: workspace switch ===");
-    const approvalId1 = await triggerApproval(workerSid, workspaceId);
+    const { approvalId: approvalId1 } = await triggerApproval(workerSid, workspaceId);
 
-    // Create second workspace
-    const workspaceRoot2 = mkdtempSync(join(tmpdir(), "kontrol-approval-transport-workspace2-"));
-    mkdirSync(workspaceRoot2, { recursive: true });
-    writeFileSync(join(workspaceRoot2, "README.md"), "workspace 2\n");
-
+    // Open second allowed workspace
     const opened2 = await legacyRpc("tools/call", {
       name: "open_workspace",
       arguments: { path: workspaceRoot2, mode: "checkout" },
-    }, workerSid);
+    }, workerSid, "valid");
     assert.equal(opened2.response.status, 200);
     const workspaceId2 = opened2.payload?.result?.structuredContent?.workspaceId ?? opened2.payload?.result?.workspaceId;
     assert.equal(typeof workspaceId2, "string");
 
-    const approvalId2 = await triggerApproval(workerSid, workspaceId2);
+    const { approvalId: approvalId2 } = await triggerApproval(workerSid, workspaceId2);
 
     // List without filter shows both workspaces
-    const allLegacy = await listApprovalsLegacy(legacyReviewerSid, workspaceId);
-    const allModern = await listApprovalsModern(workspaceId);
+    const allLegacy = await listApprovalsLegacy(legacyReviewerSid);
+    const allModern = await listApprovalsModern();
     assert.ok(allLegacy.some((c: any) => c.approvalId === approvalId1), "workspace 1 approval visible");
     assert.ok(allLegacy.some((c: any) => c.approvalId === approvalId2), "workspace 2 approval visible");
     assert.ok(allModern.some((c: any) => c.approvalId === approvalId1), "modern: workspace 1 approval visible");
@@ -484,6 +498,7 @@ try {
   for (const socket of openSockets) socket.destroy();
   await new Promise((resolve) => setTimeout(resolve, 50));
   rmSync(workspaceRoot, { recursive: true, force: true });
+  rmSync(workspaceRoot2, { recursive: true, force: true });
   rmSync(stateDir, { recursive: true, force: true });
   rmSync(configDir, { recursive: true, force: true });
   rmSync(worktreeRoot, { recursive: true, force: true });

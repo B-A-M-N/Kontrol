@@ -30,6 +30,7 @@ writeFileSync(join(workspaceRoot, "README.md"), "parity test\n");
 const reviewerSecret = "parity-test-tunnel-reviewer-secret-32ch";
 writeFileSync(join(configDir, "tunnel-reviewer.secret"), reviewerSecret, { mode: 0o600 });
 const config = loadConfig({
+  KONTROL_APPROVAL_PRESENTATION_ENFORCEMENT: "off", // gate covered by policy-approval-presentation.test.ts
   KONTROL_CONFIG_DIR: configDir,
   KONTROL_ALLOWED_ROOTS: workspaceRoot,
   KONTROL_STATE_DIR: stateDir,

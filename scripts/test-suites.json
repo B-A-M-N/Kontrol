@@ -545,6 +545,18 @@
       "retryPolicy": "none"
     },
     {
+      "id": "webui-project-panel.dom",
+      "suite": "ui",
+      "command": [
+        "node",
+        "node_modules/tsx/dist/cli.mjs",
+        "src/ui/webui-project-panel.dom.test.ts"
+      ],
+      "timeoutMs": 300000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
       "id": "workspace-app.dom",
       "suite": "ui",
       "command": [

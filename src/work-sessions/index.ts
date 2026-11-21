@@ -44,6 +44,7 @@ export interface WorkSessionManager {
     submittedBy: string;
     title?: string;
     completionPolicy?: CompletionPolicy;
+    workflowMode?: "direct" | "kontrol_enforced";
     ownerContextId?: string;
     principalId?: string;
     taskKind?: WorkSessionTaskKind;

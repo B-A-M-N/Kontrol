@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { expandHomePath, isPathInsideRoot } from "./roots.js";
@@ -60,6 +61,14 @@ export interface ServerConfig {
   acpAgentSecret?: string;
   /** Shared secret used by the reviewer (WebUI) for ACP calls. */
   acpReviewerSecret?: string;
+  /** Narrowly scoped secret for automated WebUI/ChatGPT reviewer connections (no globalRecoveryCapability). */
+  webuiReviewerSecret?: string;
+  /** Default browser profile ID for automated WebUI supervision (KONTROL_WEBUI_BROWSER_PROFILE_ID). */
+  webuiBrowserProfileId?: string;
+  /** Additional operator-configured cloud-protected path globs (KONTROL_WEBUI_EXTRA_PROTECTED_PATHS). */
+  webuiExtraProtectedPaths?: string[];
+  /** Deployment profile parsed once at the config boundary. */
+  deploymentProfile: "workspace_only" | "acp_enabled" | "webui_supervised";
   /** Optional explicit Chromium executable for private reviewer browser profiles. */
   reviewBrowserChromePath?: string;
   /**
@@ -74,7 +83,19 @@ export interface ServerConfig {
   /** P1 #50: Secret required for /diagnostics access (even on loopback). */
   diagnosticsSecret?: string;
   /** P1 #22: centralized supervisor/verifier runtime configuration. */
+  /**
+   * Server-side approval presentation gate. When true (default) a human
+   * policy-approval decision is accepted only for a card the reviewer context
+   * presented and acknowledged. Disabling is a break-glass/test-harness setting.
+   */
+  approvalPresentationEnforcement: boolean;
   supervisorMaxInflight: number;
+  /** Default supervisor decision mode for newly created missions (persisted on each run). */
+  supervisorDecisionMode: "deterministic" | "webui_guarded";
+  /** Maximum byte budget for canonical supervisor evaluation packets before fail-closed truncation. */
+  supervisorModelMaxInputBytes: number;
+  /** Durable watchdog ceiling (ms) for an unresolved WebUI supervisor decision turn. */
+  supervisorWebUiTimeoutMs: number;
   verifyMaxInflight: number;
   verifySandbox: boolean;
   /** P0.3: explicit MCP memory budget override in bytes (optional). */
@@ -814,6 +835,50 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     acpAgentSecret: env.KONTROL_ACP_AGENT_SECRET,
     /** Shared secret used by the reviewer (WebUI) for ACP calls. */
     acpReviewerSecret: env.KONTROL_ACP_REVIEWER_SECRET,
+    webuiReviewerSecret: (() => {
+      const raw = env.KONTROL_WEBUI_REVIEWER_SECRET ?? files.auth.webuiReviewerSecret;
+      if (raw === undefined || raw === "") return undefined;
+      if (/[\x00-\x1f\x7f\s]/.test(raw)) {
+        throw new Error("KONTROL_WEBUI_REVIEWER_SECRET must not contain whitespace or control characters.");
+      }
+      if (raw.length < 32) {
+        throw new Error("KONTROL_WEBUI_REVIEWER_SECRET must be at least 32 characters.");
+      }
+      const secretBuf = Buffer.from(raw, "utf8");
+      const equalsSecret = (other: string | undefined): boolean => {
+        if (!other) return false;
+        const otherBuf = Buffer.from(other, "utf8");
+        return otherBuf.length === secretBuf.length && timingSafeEqual(secretBuf, otherBuf);
+      };
+      if (equalsSecret(env.KONTROL_ACP_REVIEWER_SECRET)) {
+        throw new Error("KONTROL_WEBUI_REVIEWER_SECRET must be distinct from KONTROL_ACP_REVIEWER_SECRET.");
+      }
+      if (equalsSecret(tunnelReviewerSecret)) {
+        throw new Error("KONTROL_WEBUI_REVIEWER_SECRET must be distinct from KONTROL_TUNNEL_REVIEWER_SECRET.");
+      }
+      if (equalsSecret(env.KONTROL_ACP_AGENT_SECRET)) {
+        throw new Error("KONTROL_WEBUI_REVIEWER_SECRET must be distinct from KONTROL_ACP_AGENT_SECRET.");
+      }
+      if (equalsSecret(env.KONTROL_ACP_SHARED_SECRET)) {
+        throw new Error("KONTROL_WEBUI_REVIEWER_SECRET must be distinct from KONTROL_ACP_SHARED_SECRET.");
+      }
+      return raw;
+    })(),
+    webuiBrowserProfileId: env.KONTROL_WEBUI_BROWSER_PROFILE_ID?.trim() || files.config.webuiBrowserProfileId?.trim() || undefined,
+    webuiExtraProtectedPaths: env.KONTROL_WEBUI_EXTRA_PROTECTED_PATHS
+      ? env.KONTROL_WEBUI_EXTRA_PROTECTED_PATHS.split(",").map((s) => s.trim()).filter(Boolean)
+      : undefined,
+    deploymentProfile: (() => {
+      const raw = (env.KONTROL_DEPLOYMENT_PROFILE ?? "").trim().toLowerCase();
+      if (!raw) {
+        const decisionRaw = (env.KONTROL_SUPERVISOR_DECISION_MODE ?? files.config.supervisorDecisionMode ?? "deterministic").trim().toLowerCase();
+        if (decisionRaw === "webui_guarded" || decisionRaw === "cloud_guarded") return "webui_supervised";
+        const agents = parseAcpKnownAgents(env.KONTROL_ACP_AGENTS ?? files.config.acpKnownAgents);
+        return agents.length > 0 ? "acp_enabled" : "workspace_only";
+      }
+      if (raw === "workspace_only" || raw === "acp_enabled" || raw === "webui_supervised") return raw;
+      throw new Error(`Invalid KONTROL_DEPLOYMENT_PROFILE "${env.KONTROL_DEPLOYMENT_PROFILE}": expected "workspace_only", "acp_enabled", or "webui_supervised".`);
+    })(),
     reviewBrowserChromePath: env.KONTROL_REVIEW_BROWSER_CHROME_PATH?.trim() || undefined,
     // P0 #9: outbound adapter credential; falls back to the legacy shared
     // secret only for backward compatibility.
@@ -822,7 +887,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     policy,
     // P1 #50: Diagnostics secret — required for /diagnostics when set
     diagnosticsSecret: env.KONTROL_DIAGNOSTICS_SECRET,
+    approvalPresentationEnforcement: !["off", "0", "false", "disabled"].includes((env.KONTROL_APPROVAL_PRESENTATION_ENFORCEMENT ?? "").trim().toLowerCase()),
     supervisorMaxInflight: parsePositiveInteger(env.KONTROL_SUPERVISOR_MAX_INFLIGHT, 4, "KONTROL_SUPERVISOR_MAX_INFLIGHT"),
+    supervisorDecisionMode: (() => {
+      const raw = (env.KONTROL_SUPERVISOR_DECISION_MODE ?? files.config.supervisorDecisionMode ?? "deterministic").trim().toLowerCase();
+      if (raw === "deterministic") return "deterministic";
+      if (raw === "webui_guarded" || raw === "cloud_guarded") return "webui_guarded";
+      throw new Error(`Invalid KONTROL_SUPERVISOR_DECISION_MODE "${env.KONTROL_SUPERVISOR_DECISION_MODE}": expected "deterministic" or "webui_guarded".`);
+    })(),
+    supervisorModelMaxInputBytes: parsePositiveInteger(env.KONTROL_SUPERVISOR_MODEL_MAX_INPUT_BYTES, 120_000, "KONTROL_SUPERVISOR_MODEL_MAX_INPUT_BYTES"),
+    supervisorWebUiTimeoutMs: parsePositiveInteger(env.KONTROL_SUPERVISOR_WEBUI_TIMEOUT_MS, 10 * 60_000, "KONTROL_SUPERVISOR_WEBUI_TIMEOUT_MS"),
     verifyMaxInflight: parsePositiveInteger(env.KONTROL_VERIFY_MAX_INFLIGHT, 3, "KONTROL_VERIFY_MAX_INFLIGHT"),
     verifySandbox: env.KONTROL_VERIFY_SANDBOX === "1" || env.KONTROL_VERIFY_SANDBOX === "true",
     // P0.3: deployment-identity-adjacent numeric knobs parsed once here.

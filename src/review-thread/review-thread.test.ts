@@ -85,42 +85,54 @@ try {
   assert.equal(activeThread.hostBindingVerified, false);
   assert.throws(() => threads.activate({ activationSecret: activation.activationSecret, principalId: "reviewer", contextId: "fresh-review-context" }), /invalid|expired|consumed/i);
 
-  // A worker clarification wakes the route-bound WebUI conversation as an
+  // A worker clarification wakes a pinned-conversation WebUI thread as an
   // advisory message, and only the durable agent reply settles that browser turn.
+  db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values (?, 'ws-thread', 'owner', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run("session-thread-pinned");
+  const pinnedRoute = routes.configure({
+    workSessionId: "session-thread-pinned", ownerPrincipalId: "owner", ownerContextId: "owner-context",
+    enabled: true, mode: "pinned_conversation", maxReviewRounds: 3,
+    deliveryTransport: "native_cdp", browserProfileId: "profile-thread",
+  });
+  const pinnedActivation = threads.createActivation({ routeId: pinnedRoute.id, ownerPrincipalId: "owner", reviewerPrincipalId: "reviewer" });
+  const pinnedThread = threads.activate({
+    activationSecret: pinnedActivation.activationSecret, principalId: "reviewer", contextId: "owner-context",
+    hostKind: "chatgpt", hostConversationId: "operator-supplied-chat-id",
+  });
   db.db.update(reviewThreadsTable).set({
     browserProfileId: "profile-thread", browserGeneration: 7, browserTargetId: "tab-thread",
     browserCdpSessionId: "cdp-thread", conversationUrl: "https://chatgpt.com/c/conversation_thread1",
     conversationKey: "conversation_thread1", conversationFingerprint: "f".repeat(64),
     conversationBindingRevision: 1, conversationBindingStatus: "bound", conversationBindingAssurance: "browser_observed",
-  }).where(eq(reviewThreadsTable.id, activeThread.id)).run();
+  }).where(eq(reviewThreadsTable.id, pinnedThread.id)).run();
   const agentMessages = createAgentMessageManager(db);
-  const question = agentMessages.post({ workSessionId: "session-thread", kind: "clarification_request", title: "Choose target", body: "Should the change target staging or production?" });
+  const question = agentMessages.post({ workSessionId: "session-thread-pinned", kind: "clarification_request", title: "Choose target", body: "Should the change target staging or production?" });
   const queuedQuestion = threads.queueAgentMessage({
-    threadId: activeThread.id, agentMessageId: question.id, kind: "clarification_request", title: question.title, body: question.body,
+    threadId: pinnedThread.id, agentMessageId: question.id, kind: "clarification_request", title: question.title, body: question.body,
   })!;
   assert.equal(queuedQuestion.kind, "agent_message");
-  assert.equal(threads.queueAgentMessage({ threadId: activeThread.id, agentMessageId: question.id, kind: "clarification_request" })?.id, queuedQuestion.id,
+  assert.equal(threads.queueAgentMessage({ threadId: pinnedThread.id, agentMessageId: question.id, kind: "clarification_request" })?.id, queuedQuestion.id,
     "repeated wake creation reuses the same immutable browser message");
   const browserJobs = createReviewerJobStore(db);
   const consultation = browserJobs.claim({ messageId: queuedQuestion.id, profileId: "profile-thread", browserGeneration: 7 });
   assert.ok(consultation);
+  assert.equal(consultation.conversationPolicy.kind, "pinned");
   assert.match(consultation.prompt, /kontrol\.webui-agent-message\.v1/);
   assert.match(consultation.prompt, new RegExp(question.id));
   browserJobs.transition({ attemptId: consultation.attemptId, leaseToken: consultation.leaseToken, profileId: "profile-thread", browserGeneration: 7, nextStatus: "browser_ready" });
   browserJobs.transition({ attemptId: consultation.attemptId, leaseToken: consultation.leaseToken, profileId: "profile-thread", browserGeneration: 7, nextStatus: "dispatching" });
   browserJobs.transition({ attemptId: consultation.attemptId, leaseToken: consultation.leaseToken, profileId: "profile-thread", browserGeneration: 7, nextStatus: "prompt_accepted" });
-  const acceptedReply = agentMessages.acceptReply({ messageId: question.id, workSessionId: "session-thread", body: "Use staging.", reviewerPrincipalId: "reviewer" });
+  const acceptedReply = agentMessages.acceptReply({ messageId: question.id, workSessionId: "session-thread-pinned", body: "Use staging.", reviewerPrincipalId: "reviewer" });
   assert.equal(acceptedReply.created, true);
-  browserJobs.settleForAgentMessage({ agentMessageId: question.id, routeEpoch: route.routeEpoch });
-  assert.equal(browserJobs.getActiveForThread(activeThread.id), undefined, "accepted reviewer reply settles the browser wake without a verdict");
-  assert.equal(threads.listMessages(activeThread.id).find((message) => message.id === queuedQuestion.id)?.status, "settled");
+  browserJobs.settleForAgentMessage({ agentMessageId: question.id, routeEpoch: pinnedRoute.routeEpoch });
+  assert.equal(browserJobs.getActiveForThread(pinnedThread.id), undefined, "accepted reviewer reply settles the browser wake without a verdict");
+  assert.equal(threads.listMessages(pinnedThread.id).find((message) => message.id === queuedQuestion.id)?.status, "settled");
 
-  const preDispatchQuestion = agentMessages.post({ workSessionId: "session-thread", kind: "clarification_request", title: "Pre-dispatch recovery", body: "Recover safely." });
-  const preDispatchMessage = threads.queueAgentMessage({ threadId: activeThread.id, agentMessageId: preDispatchQuestion.id, kind: "clarification_request", title: preDispatchQuestion.title, body: preDispatchQuestion.body })!;
+  const preDispatchQuestion = agentMessages.post({ workSessionId: "session-thread-pinned", kind: "clarification_request", title: "Pre-dispatch recovery", body: "Recover safely." });
+  const preDispatchMessage = threads.queueAgentMessage({ threadId: pinnedThread.id, agentMessageId: preDispatchQuestion.id, kind: "clarification_request", title: preDispatchQuestion.title, body: preDispatchQuestion.body })!;
   const preDispatchClaim = browserJobs.claim({ messageId: preDispatchMessage.id, profileId: "profile-thread", browserGeneration: 7 })!;
   assert.equal(preDispatchClaim.bindingRevision, 1, "the durable browser claim captures the selected conversation-binding revision");
-  db.db.update(reviewThreadsTable).set({ conversationBindingRevision: 2, revision: activeThread.revision + 1 })
-    .where(eq(reviewThreadsTable.id, activeThread.id)).run();
+  db.db.update(reviewThreadsTable).set({ conversationBindingRevision: 2, revision: pinnedThread.revision + 1 })
+    .where(eq(reviewThreadsTable.id, pinnedThread.id)).run();
   assert.throws(() => browserJobs.transition({
     attemptId: preDispatchClaim.attemptId, leaseToken: preDispatchClaim.leaseToken,
     profileId: "profile-thread", browserGeneration: 7, nextStatus: "browser_ready",
@@ -128,13 +140,13 @@ try {
   db.sqlite.prepare("update review_browser_turns set lease_expires_at = ? where id = ?").run("2000-01-01T00:00:00.000Z", preDispatchClaim.attemptId);
   const safeRecovery = browserJobs.reconcileExpiredAttempts({ now: new Date().toISOString(), limit: 100 });
   assert.equal(safeRecovery.reconciled, 1, "an expired attempt before dispatch is safely requeued");
-  assert.equal(threads.listMessages(activeThread.id).find((message) => message.id === preDispatchMessage.id)?.status, "queued");
+  assert.equal(threads.listMessages(pinnedThread.id).find((message) => message.id === preDispatchMessage.id)?.status, "queued");
   const observedClaim = browserJobs.claim({ messageId: preDispatchMessage.id, profileId: "profile-thread", browserGeneration: 7 })!;
   assert.equal(observedClaim.bindingRevision, 2, "a fresh attempt binds to the new durable conversation revision");
   for (const nextStatus of ["browser_ready", "dispatching", "prompt_accepted", "model_generating"] as const) {
     browserJobs.transition({ attemptId: observedClaim.attemptId, leaseToken: observedClaim.leaseToken, profileId: "profile-thread", browserGeneration: 7, nextStatus });
   }
-  const generatingAttempt = browserJobs.getActiveForThread(activeThread.id)!;
+  const generatingAttempt = browserJobs.getActiveForThread(pinnedThread.id)!;
   assert.ok(generatingAttempt.generationStartedAt, "observed generation start is durably timestamped");
   assert.equal(generatingAttempt.generationStartedObservationId, `${observedClaim.attemptId}:chatgpt-dom:start`);
   // Partial-response observations are idempotent, monotonic, lease-fenced evidence.
@@ -153,7 +165,7 @@ try {
   const grownPartial = browserJobs.recordPartialObservation({ ...partialInput, textPrefix: "partial analysis in progress, continued", textSha256: createHash("sha256").update("partial analysis in progress, continued").digest("hex") });
   assert.equal(grownPartial.changed, true);
   assert.equal(grownPartial.seq, 2, "grown text advances the monotonic sequence");
-  assert.ok(browserJobs.getActiveForThread(activeThread.id)?.lastProgressAt, "progress observations refresh the attempt liveness timestamp");
+  assert.ok(browserJobs.getActiveForThread(pinnedThread.id)?.lastProgressAt, "progress observations refresh the attempt liveness timestamp");
   assert.throws(() => browserJobs.recordPartialObservation({ ...partialInput, leaseToken: "lease-forged" }), /lease|fenced/i,
     "a forged lease cannot plant partial observations");
   assert.throws(() => browserJobs.recordPartialObservation({ ...partialInput, textPrefix: "x".repeat(4001), textSha256: createHash("sha256").update("x".repeat(4001)).digest("hex") }), /bound/i,
@@ -165,33 +177,33 @@ try {
   const finishedRecovery = browserJobs.reconcileExpiredAttempts({ now: new Date().toISOString(), limit: 100 });
   assert.equal(finishedRecovery.reconciled, 1,
     "a restart after the durable generation-finished observation advances without another browser send");
-  const finishedAttempt = browserJobs.getActiveForThread(activeThread.id)!;
+  const finishedAttempt = browserJobs.getActiveForThread(pinnedThread.id)!;
   assert.equal(finishedAttempt.status, "awaiting_feedback");
   assert.ok(finishedAttempt.generationFinishedAt, "observed generation finish is durably timestamped");
   assert.equal(finishedAttempt.generationFinishedObservationId, `${observedClaim.attemptId}:chatgpt-dom:finish`);
-  agentMessages.acceptReply({ messageId: preDispatchQuestion.id, workSessionId: "session-thread", body: "Proceed.", reviewerPrincipalId: "reviewer" });
-  browserJobs.settleForAgentMessage({ agentMessageId: preDispatchQuestion.id, routeEpoch: route.routeEpoch });
+  agentMessages.acceptReply({ messageId: preDispatchQuestion.id, workSessionId: "session-thread-pinned", body: "Proceed.", reviewerPrincipalId: "reviewer" });
+  browserJobs.settleForAgentMessage({ agentMessageId: preDispatchQuestion.id, routeEpoch: pinnedRoute.routeEpoch });
 
-  const postBoundaryQuestion = agentMessages.post({ workSessionId: "session-thread", kind: "clarification_request", title: "Post-boundary recovery", body: "Do not resend." });
-  const postBoundaryMessage = threads.queueAgentMessage({ threadId: activeThread.id, agentMessageId: postBoundaryQuestion.id, kind: "clarification_request", title: postBoundaryQuestion.title, body: postBoundaryQuestion.body })!;
+  const postBoundaryQuestion = agentMessages.post({ workSessionId: "session-thread-pinned", kind: "clarification_request", title: "Post-boundary recovery", body: "Do not resend." });
+  const postBoundaryMessage = threads.queueAgentMessage({ threadId: pinnedThread.id, agentMessageId: postBoundaryQuestion.id, kind: "clarification_request", title: postBoundaryQuestion.title, body: postBoundaryQuestion.body })!;
   const postBoundaryClaim = browserJobs.claim({ messageId: postBoundaryMessage.id, profileId: "profile-thread", browserGeneration: 7 })!;
   browserJobs.transition({ attemptId: postBoundaryClaim.attemptId, leaseToken: postBoundaryClaim.leaseToken, profileId: "profile-thread", browserGeneration: 7, nextStatus: "browser_ready" });
   browserJobs.transition({ attemptId: postBoundaryClaim.attemptId, leaseToken: postBoundaryClaim.leaseToken, profileId: "profile-thread", browserGeneration: 7, nextStatus: "dispatching" });
   db.sqlite.prepare("update review_browser_turns set lease_expires_at = ? where id = ?").run("2000-01-01T00:00:00.000Z", postBoundaryClaim.attemptId);
   const uncertainRecovery = browserJobs.reconcileExpiredAttempts({ now: new Date().toISOString(), limit: 100 });
   assert.equal(uncertainRecovery.uncertain, 1, "an expired attempt after the dispatch boundary remains explicitly uncertain");
-  assert.equal(browserJobs.getActiveForThread(activeThread.id)?.status, "uncertain", "uncertain delivery retains the thread fence");
+  assert.equal(browserJobs.getActiveForThread(pinnedThread.id)?.status, "uncertain", "uncertain delivery retains the thread fence");
   assert.equal(browserJobs.claim({ messageId: postBoundaryMessage.id, profileId: "profile-thread", browserGeneration: 7 }), undefined,
     "an uncertain attempt cannot be cleared by claiming the same message again");
   db.sqlite.prepare("update review_browser_turns set binding_revision = null where id = ?").run(postBoundaryClaim.attemptId);
   const resolution = browserJobs.resolveUncertainAttemptForRetry({
-    attemptId: postBoundaryClaim.attemptId, reviewThreadId: activeThread.id, routeEpoch: route.routeEpoch,
+    attemptId: postBoundaryClaim.attemptId, reviewThreadId: pinnedThread.id, routeEpoch: pinnedRoute.routeEpoch,
     reviewerPrincipalId: "reviewer", confirmPromptAbsent: true,
     inspectionEvidence: "I inspected the bound conversation and confirmed the exact prompt is absent.",
   });
-  assert.equal(threads.listMessages(activeThread.id).find((message) => message.id === postBoundaryMessage.id)?.status, "queued",
+  assert.equal(threads.listMessages(pinnedThread.id).find((message) => message.id === postBoundaryMessage.id)?.status, "queued",
     "authenticated exact-conversation inspection can recover a legacy uncertain row without a stored binding revision");
-  assert.equal(browserJobs.getActiveForThread(activeThread.id), undefined, "operator resolution releases the thread fence transactionally");
+  assert.equal(browserJobs.getActiveForThread(pinnedThread.id), undefined, "operator resolution releases the thread fence transactionally");
   assert.match(resolution.resolutionSha256, /^[a-f0-9]{64}$/);
   const resolutionReceipt = db.sqlite.prepare("select reviewer_principal_id, resolution, evidence_sha256 from review_browser_turn_resolutions where attempt_id = ?")
     .get(postBoundaryClaim.attemptId) as { reviewer_principal_id: string; resolution: string; evidence_sha256: string };
@@ -203,16 +215,16 @@ try {
 
   // A genuinely terminal reviewer failure is an explicit reviewer decision
   // with structured outcome evidence, never an automatic timeout.
-  const terminalQuestion = agentMessages.post({ workSessionId: "session-thread", kind: "clarification_request", title: "Terminal recovery", body: "Declare unrecoverable." });
-  const terminalMessage = threads.queueAgentMessage({ threadId: activeThread.id, agentMessageId: terminalQuestion.id, kind: "clarification_request", title: terminalQuestion.title, body: terminalQuestion.body })!;
+  const terminalQuestion = agentMessages.post({ workSessionId: "session-thread-pinned", kind: "clarification_request", title: "Terminal recovery", body: "Declare unrecoverable." });
+  const terminalMessage = threads.queueAgentMessage({ threadId: pinnedThread.id, agentMessageId: terminalQuestion.id, kind: "clarification_request", title: terminalQuestion.title, body: terminalQuestion.body })!;
   // The replacement attempt above still owns the thread fence; expire it so
   // the terminal scenario starts from a clean, requeued message.
-  const replacementAttempt = browserJobs.getActiveForThread(activeThread.id)!;
+  const replacementAttempt = browserJobs.getActiveForThread(pinnedThread.id)!;
   db.sqlite.prepare("update review_browser_turns set lease_expires_at = ? where id = ?").run("2000-01-01T00:00:00.000Z", replacementAttempt.id);
   browserJobs.reconcileExpiredAttempts({ now: new Date().toISOString(), limit: 100 });
   const terminalClaim = browserJobs.claim({ messageId: terminalMessage.id, profileId: "profile-thread", browserGeneration: 7 })!;
   const terminalInput = {
-    attemptId: terminalClaim.attemptId, reviewThreadId: activeThread.id, routeEpoch: route.routeEpoch,
+    attemptId: terminalClaim.attemptId, reviewThreadId: pinnedThread.id, routeEpoch: pinnedRoute.routeEpoch,
     reviewerPrincipalId: "reviewer", classification: "reviewer_unrecoverable" as const, reasonCode: "authentication_unrecoverable",
     inspectionEvidence: "I inspected the exact bound conversation; reviewer authentication is lost and no safe recovery remains.",
   };
@@ -235,10 +247,10 @@ try {
   assert.equal(terminalOutcome.classification, "reviewer_unrecoverable");
   assert.match(terminalOutcome.evidenceSha256, /^[a-f0-9]{64}$/, "the terminal outcome commits to hashed inspection evidence");
   assert.equal(terminalOutcome.partialSeq, 1, "the terminal outcome binds the latest preserved partial evidence");
-  assert.equal(terminalOutcome.partialComplete, false, "preserved partial text is never presented as a complete verdict");
+  assert.equal(terminalOutcome.partialComplete, false, "preserved partial text is never presented as complete");
   assert.ok(terminalOutcome.lastProgressAt, "the terminal outcome carries the last observed progress timestamp");
-  assert.equal(browserJobs.getActiveForThread(activeThread.id), undefined, "a terminal attempt releases the thread fence");
-  assert.equal(threads.listMessages(activeThread.id).find((message) => message.id === terminalMessage.id)?.status, "failed",
+  assert.equal(browserJobs.getActiveForThread(pinnedThread.id), undefined, "a terminal attempt releases the thread fence");
+  assert.equal(threads.listMessages(pinnedThread.id).find((message) => message.id === terminalMessage.id)?.status, "failed",
     "the terminal outcome marks the reviewer message failed so workers never wait on it again");
   const terminalReceipt = db.sqlite.prepare("select reviewer_principal_id, resolution, evidence_sha256 from review_browser_turn_resolutions where attempt_id = ?")
     .get(terminalClaim.attemptId) as { reviewer_principal_id: string; resolution: string; evidence_sha256: string };
@@ -248,12 +260,12 @@ try {
   assert.throws(() => browserJobs.recordTerminalOutcome(terminalInput), /terminal|failed|reconciled|unavailable/i,
     "a terminal attempt cannot be declared terminal twice");
   assert.throws(() => browserJobs.resolveUncertainAttemptForRetry({
-    attemptId: terminalClaim.attemptId, reviewThreadId: activeThread.id, routeEpoch: route.routeEpoch,
+    attemptId: terminalClaim.attemptId, reviewThreadId: pinnedThread.id, routeEpoch: pinnedRoute.routeEpoch,
     reviewerPrincipalId: "reviewer", confirmPromptAbsent: true,
     inspectionEvidence: "A recovery receipt must never resurrect a terminal attempt.",
   }), /unavailable|reconciled|terminal|failed/i,
     "the recovery path cannot resurrect a terminal attempt");
-  const terminalRecord = browserJobs.getTerminalOutcome({ reviewThreadId: activeThread.id })!;
+  const terminalRecord = browserJobs.getTerminalOutcome({ reviewThreadId: pinnedThread.id })!;
   assert.equal(terminalRecord.attemptId, terminalClaim.attemptId);
   assert.equal(terminalRecord.classification, "reviewer_unrecoverable");
   assert.equal(terminalRecord.reasonCode, "authentication_unrecoverable", "the worker-visible outcome carries the verified reason");
@@ -402,7 +414,7 @@ try {
     const restartJobs = createReviewerJobStore(terminalRestartDb);
     const restartRoute = restartRoutes.configure({
       workSessionId: "session-restart", ownerPrincipalId: "owner", ownerContextId: "owner-context",
-      enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+      enabled: true, mode: "pinned_conversation", maxReviewRounds: 2,
       deliveryTransport: "native_cdp", browserProfileId: "profile-restart",
     });
     const restartHandoff = restartRoutes.createHandoff({

@@ -38,6 +38,7 @@ import { registerBridgeToolsFront } from "./bridge/register.js";
     "post_reviewer_message", "post_agent_message", "resolve_agent_message",
     "ack_agent_reply", "provide_review_feedback", "submit_for_review",
     "check_review_status", "list_pending_reviews",
+    "get_supervisor_decision_input", "submit_supervisor_decision",
   ];
   for (const critical of CRITICAL) {
     const at = registered.indexOf(critical);
@@ -162,6 +163,7 @@ try {
         "post_reviewer_message", "post_agent_message", "resolve_agent_message",
         "ack_agent_reply", "provide_review_feedback", "submit_for_review",
         "check_review_status", "list_pending_reviews",
+        "get_supervisor_decision_input", "submit_supervisor_decision",
         "open_approval_center", "list_pending_approvals", "get_approval_status",
         "report_approval_presentation", "acknowledge_approval_presentation",
         "provide_policy_approval", "list_policy_grants",
@@ -672,5 +674,60 @@ async function createMcpServerForGitFixture(): Promise<void> {
     await server.close();
     await checkpoints.drain();
     rmSync(gitHarnessRoot, { recursive: true, force: true });
+  }
+}
+
+// Item #9: Real WebUI-automation profile contract (<=55 tools, narrow set only,
+// hidden tools rejected even on direct stale-name invocation).
+{
+  const webuiRoot = mkdtempSync(join(tmpdir(), "kontrol-webui-surface-contract-"));
+  const wsDir = join(webuiRoot, "workspace");
+  mkdirSync(wsDir, { recursive: true });
+  const webuiCfg = loadConfig({
+    KONTROL_CONFIG_DIR: join(webuiRoot, "cfg"),
+    KONTROL_ALLOWED_ROOTS: wsDir,
+    KONTROL_STATE_DIR: join(webuiRoot, "state"),
+    KONTROL_AUTH_MODE: "tunnel",
+    KONTROL_TUNNEL_REVIEWER_SECRET: "r".repeat(40),
+    KONTROL_WEBUI_REVIEWER_SECRET: "w".repeat(40),
+    KONTROL_ACP_ENABLED: "true",
+    KONTROL_WIDGETS: "full",
+    KONTROL_GOALS: "1",
+    KONTROL_LOG_LEVEL: "error",
+  });
+  const workspaces = new WorkspaceRegistry(webuiCfg);
+  const checkpoints = createReviewCheckpointManager({ snapshotStoreRoot: join(webuiRoot, "snaps") });
+  const processSessions = new ProcessSessionManager({ childEnvironmentAllowlist: [] });
+  const server = createMcpServer(
+    webuiCfg, workspaces, checkpoints, processSessions,
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    {
+      authenticatedRole: "reviewer",
+      authenticatedPrincipalId: "webui-reviewer",
+      authSource: "webui_reviewer_token",
+      webuiAutomation: true,
+      mcpSessionId: "webui-contract-session",
+    },
+  );
+  const client = new Client({ name: "webui-surface-contract", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  try {
+    const listed = await client.listTools();
+    const names = listed.tools.map((t) => t.name);
+    assert.ok(names.length <= 55, `WebUI automation catalog (${names.length}) must be <= 55`);
+    for (const required of ["read", "grep", "glob", "ls", "git_status", "git_log", "git_diff", "git_show"]) {
+      assert.ok(names.includes(required), `WebUI automation catalog must include ${required}`);
+    }
+    for (const forbidden of ["open_workspace", "write", "edit", "bash", "exec_command"]) {
+      assert.ok(!names.includes(forbidden), `WebUI automation catalog must omit ${forbidden}`);
+      const res = await client.callTool({ name: forbidden, arguments: {} });
+      assert.equal(res.isError, true, `stale direct call to hidden tool ${forbidden} must be rejected`);
+    }
+  } finally {
+    await client.close();
+    await server.close();
+    await checkpoints.drain();
+    rmSync(webuiRoot, { recursive: true, force: true });
   }
 }

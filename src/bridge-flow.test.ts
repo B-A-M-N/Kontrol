@@ -434,6 +434,8 @@ try {
   const clientServer = fakeServer();
   registerBridgeTools(clientServer as any, { ...config, principalRole: "client" });
   registerPolicyTools(reviewerServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine,
     approvalRequests,
@@ -478,6 +480,8 @@ try {
   });
   const workspaceGrantServer = fakeServer();
   registerPolicyTools(workspaceGrantServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine: createPolicyEngine({ defaultMode: "allow", toolRules: {}, pathRules: [] }, workspaceGrantStore),
     approvalRequests,
@@ -506,6 +510,8 @@ try {
     "workspace projection excludes grants whose sessions belong to other workspaces");
   const ownerGrantServer = fakeServer();
   registerPolicyTools(ownerGrantServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine: createPolicyEngine({ defaultMode: "allow", toolRules: {}, pathRules: [] }, workspaceGrantStore),
     approvalRequests,
@@ -611,7 +617,9 @@ try {
     }
 
     const clientPolicyServer = fakeServer();
-    registerPolicyTools(clientPolicyServer as any, { eventStore, policyEngine, approvalRequests, principalRole: "client" });
+    registerPolicyTools(clientPolicyServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false, eventStore, policyEngine, approvalRequests, principalRole: "client" });
     const clientPolicy = (name: string, args: any) => clientPolicyServer.handlers.get(name)!(args);
     const approvalList = await clientPolicy("list_pending_approvals", {});
     assert.ok(approvalList.isError, "ordinary client cannot enumerate pending approvals");

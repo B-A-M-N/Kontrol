@@ -202,7 +202,7 @@ function runTunnelArgs(envOverrides) {
   const dir = mkdtempSync(join(tmpdir(), "kontrol-tunnel-authfile-"));
   const envFile = join(dir, "empty.env");
   writeFileSync(envFile, "");
-  writeFileSync(join(dir, "auth.json"), JSON.stringify({ tunnelReviewerSecret: "auth-file-secret" }));
+  writeFileSync(join(dir, "auth.json"), JSON.stringify({ tunnelReviewerSecret: "auth-file-secret" }), { mode: 0o600 });
   let result;
   try {
     result = runTunnelArgs({ KONTROL_POLICY_MODE: "ask", KONTROL_CONFIG_DIR: dir });

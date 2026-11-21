@@ -6,12 +6,13 @@
  */
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
+import { assertWebUiAutomationMutationAllowed } from "./app-tool.js";
 import { registerSessionTools } from "./session-tools.js";
 import { registerReviewTools } from "./review-tools.js";
 import { registerEventTools } from "./event-tools.js";
 import { registerContinuationTools } from "./continuation-tools.js";
 import { registerMissionTools } from "./mission-tools.js";
-import { registerSupervisorTools } from "./supervisor-tools.js";
+import { registerSupervisorAdminTools, registerWebUiSupervisorTools } from "./supervisor-tools.js";
 import { registerDelegationTools } from "./delegation-tools.js";
 import { registerMessageTools } from "./message-tools.js";
 import { registerScheduleTools } from "./schedule-tools.js";
@@ -19,6 +20,7 @@ import { registerReplyTools } from "./reply-tools.js";
 import { registerHandoffTools } from "./handoff-tools.js";
 import { registerAgentTools } from "./agent-tools.js";
 import { registerWorkResultTools } from "./work-result-tools.js";
+import { registerWebUiProjectTools } from "./webui-project-tools.js";
 
 /**
  * Front slice: the ChatGPT-facing workflow (sessions, dispatch, messaging,
@@ -29,27 +31,58 @@ import { registerWorkResultTools } from "./work-result-tools.js";
  * and every critical workflow tool within the first 55. Guarded by
  * mcp-tool-surface-contract.test.ts (critical tools within 55).
  */
+/**
+ * P0: Central default-deny wrapper for every non-read-only bridge tool
+ * (including raw `registerAppTool` registrations with `readOnlyHint: false`).
+ * Automated WebUI reviewers may invoke ONLY the narrow settlement allowlist.
+ */
+function withWebUiAutomationGuard(server: McpServer, config: BridgeConfig): McpServer {
+  return new Proxy(server, {
+    get(target, prop, receiver) {
+      if (prop === "registerTool") {
+        return (name: string, toolConfig: { annotations?: { readOnlyHint?: boolean } } | undefined, handler: (...args: unknown[]) => unknown) => {
+          const isReadOnly = toolConfig?.annotations?.readOnlyHint === true;
+          const wrappedHandler = isReadOnly
+            ? handler
+            : async (...args: unknown[]) => {
+                const denied = assertWebUiAutomationMutationAllowed(config, name);
+                if (denied) return denied;
+                return handler(...args);
+              };
+          return (target.registerTool as (...args: unknown[]) => unknown).call(target, name, toolConfig, wrappedHandler);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 export function registerBridgeToolsFront(server: McpServer, config: BridgeConfig): void {
-  registerSessionTools(server, config);
-  registerDelegationTools(server, config);
-  registerMessageTools(server, config);
-  registerReplyTools(server, config);
-  registerAgentTools(server, config);
-  registerWorkResultTools(server, config);
-  registerEventTools(server, config);
-  registerReviewTools(server, config);
+  const guarded = withWebUiAutomationGuard(server, config);
+  registerSessionTools(guarded, config);
+  registerDelegationTools(guarded, config);
+  registerMessageTools(guarded, config);
+  registerReplyTools(guarded, config);
+  registerAgentTools(guarded, config);
+  registerWorkResultTools(guarded, config);
+  registerEventTools(guarded, config);
+  registerReviewTools(guarded, config);
+  registerWebUiSupervisorTools(guarded, config);
 }
 
 /**
- * Back slice: continuation, missions, supervisor, scheduling, and handoff.
+ * Back slice: continuation, missions, supervisor administration, scheduling, and handoff.
  * Not on the ChatGPT dispatch path; registers after the workspace tools.
  */
 export function registerBridgeToolsBack(server: McpServer, config: BridgeConfig): void {
-  registerContinuationTools(server, config);
-  registerMissionTools(server, config);
-  registerSupervisorTools(server, config);
-  registerScheduleTools(server, config);
-  registerHandoffTools(server, config);
+  const guarded = withWebUiAutomationGuard(server, config);
+  registerContinuationTools(guarded, config);
+  registerMissionTools(guarded, config);
+  registerSupervisorAdminTools(guarded, config);
+  registerScheduleTools(guarded, config);
+  registerHandoffTools(guarded, config);
+  registerWebUiProjectTools(guarded, config);
 }
 
 export function registerBridgeTools(server: McpServer, config: BridgeConfig): void {

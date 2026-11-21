@@ -120,7 +120,32 @@ export function renderMissionPanel(view: WorkSessionViewState): HTMLElement {
   panel.append(element("div", { className: "approval-detail", text: packet.mission?.objective ?? "Mission contract" }));
   if (packet.supervisor) {
     const run = packet.supervisor;
-    panel.append(element("div", { className: "approval-detail", text: `Supervisor: ${humanizeStatus(run.status)} · cycle ${run.cycleNumber}/${run.maxCycles} · ${humanizeStatus(run.autonomyMode)} · ${humanizeStatus(run.approvalMode)}${run.repeatedFailureCount ? ` · repeated failure ${run.repeatedFailureCount}` : ""}` }));
+    panel.append(element("div", { className: "approval-detail", text: `Supervisor: ${humanizeStatus(run.status)} · cycle ${run.cycleNumber}/${run.maxCycles} · ${humanizeStatus(run.autonomyMode)} · ${humanizeStatus(run.approvalMode)}${run.decisionMode ? ` · ${humanizeStatus(run.decisionMode)}` : ""}${run.repeatedFailureCount ? ` · repeated failure ${run.repeatedFailureCount}` : ""}` }));
+    if (packet.modelDecision) {
+      const md = packet.modelDecision;
+      const budgetNote = md.inputTruncated || !md.inspectionComplete ? " · input truncated (auto-approve blocked)" : "";
+      const deliveryNote = md.inputDelivered !== undefined
+        ? ` · input ${md.inputDelivered ? "delivered" : "pending"}`
+        : "";
+      const attemptNote = md.inputDeliveryAttemptId ? ` · delivery ${md.inputDeliveryAttemptId.slice(0, 12)}` : "";
+      const routingNote = md.routingAction ? ` · routing ${humanizeStatus(md.routingAction)}${md.selectedAgentId ? ` → ${md.selectedAgentId}` : ""}` : "";
+      const stateLabel = md.dispatchState === "dispatched" && run.status === "evaluation_pending"
+        ? "Waiting for WebUI settlement"
+        : humanizeStatus(md.dispatchState);
+      panel.append(element("div", {
+        className: "approval-detail",
+        text: `WebUI supervisor decision: ${stateLabel}${md.decision ? ` → ${humanizeStatus(md.decision)}` : ""} · attempts ${md.attemptCount}${deliveryNote}${attemptNote}${budgetNote}${routingNote} · id ${md.decisionId}`,
+      }));
+      if (md.summary) {
+        panel.append(element("div", { className: "approval-detail", text: `Decision summary: ${md.summary}` }));
+      }
+      if (md.completedAt) {
+        panel.append(element("div", { className: "approval-detail", text: `Settled: ${new Date(md.completedAt).toLocaleString()}` }));
+      }
+      if (md.lastErrorCategory) {
+        panel.append(element("div", { className: "feedback-error", text: `WebUI decision error: ${humanizeStatus(md.lastErrorCategory)}` }));
+      }
+    }
     let progress: { blockingFindingCount?: number; failedCriterionCount?: number; passedCriterionCount?: number; failingVerificationCount?: number; unresolvedRequiredActions?: number } | undefined;
     if (run.progressJson) {
       try { progress = JSON.parse(run.progressJson) as typeof progress; } catch { /* tolerate an older/corrupt projection */ }

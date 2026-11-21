@@ -148,30 +148,39 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
   const ptyCredential = ptyReviewCredential(req, deps);
   if (workerClaims?.agentPtyReview && !ptyCredential) workerClaims = undefined;
   if (ptyCredential) workerClaims = ptyCredential.claims;
-  const verifiedReviewer = constantTimeStringEqual(req.header("x-kontrol-reviewer-token"), config.acpReviewerSecret);
-  const verifiedTunnelReviewer = config.authMode === "tunnel"
+  // P0: Accept the narrow automated WebUI reviewer secret ONLY via its dedicated
+  // header (never silently via the generic X-Kontrol-Reviewer-Token header).
+  const verifiedWebUiReviewer = Boolean(config.webuiReviewerSecret)
+    && constantTimeStringEqual(req.header("x-kontrol-webui-reviewer-token"), config.webuiReviewerSecret);
+  const verifiedReviewer = !verifiedWebUiReviewer
+    && constantTimeStringEqual(req.header("x-kontrol-reviewer-token"), config.acpReviewerSecret);
+  const verifiedTunnelReviewer = !verifiedWebUiReviewer
+    && config.authMode === "tunnel"
     && constantTimeStringEqual(req.header("x-kontrol-tunnel-reviewer"), config.tunnelReviewerSecret);
   const oauthScopes = Array.isArray(req.auth?.scopes) ? req.auth.scopes : [];
-  const verifiedOAuthReviewer = deps.oauthEnabled() && oauthScopes.some((scope) =>
+  const verifiedOAuthReviewer = !verifiedWebUiReviewer && deps.oauthEnabled() && oauthScopes.some((scope) =>
     scope === "kontrol" || scope === "kontrol:review" || scope === "kontrol:approve"
       || scope === "kontrol:mission" || scope === "kontrol:dispatch",
   );
   const authenticatedPrincipalId = workerClaims
     ? `worker-work-session:${workerClaims.workSessionId}`
-    : req.auth?.clientId
-      ? `oauth-client:${req.auth.clientId}`
-      : verifiedReviewer
-        ? "reviewer-token"
-        : verifiedTunnelReviewer
-          ? "tunnel-reviewer"
-          : undefined;
+    : verifiedWebUiReviewer
+      ? "webui-reviewer"
+      : req.auth?.clientId
+        ? `oauth-client:${req.auth.clientId}`
+        : verifiedReviewer
+          ? "reviewer-token"
+          : verifiedTunnelReviewer
+            ? "tunnel-reviewer"
+            : undefined;
   const presentedReviewerContext = req.header("x-kontrol-reviewer-context")?.trim();
   let trustedOwnerContextId: string | undefined;
   let reviewerContextId: string | undefined;
   let reviewerContextScope: ConnectionContext["reviewerContextScope"];
   let reviewerContextGeneration: number | undefined;
   let reviewerContextDenialReason: ConnectionContext["reviewerContextDenialReason"];
-  let globalRecoveryCapability = Boolean(verifiedReviewer || verifiedTunnelReviewer);
+  // Automated WebUI reviewer NEVER receives globalRecoveryCapability.
+  let globalRecoveryCapability = !verifiedWebUiReviewer && Boolean(verifiedReviewer || verifiedTunnelReviewer);
 
   if (presentedReviewerContext) {
     // A presented capability token overrides implicit token-level global recovery;
@@ -207,20 +216,23 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
   const context: ConnectionContext = {
     authenticatedRole: workerClaims
       ? "worker"
-      : verifiedReviewer || verifiedTunnelReviewer || verifiedOAuthReviewer
+      : verifiedWebUiReviewer || verifiedReviewer || verifiedTunnelReviewer || verifiedOAuthReviewer
         ? "reviewer"
         : "client",
     listenerKind: deps.publicListener?.() ? "owner_public" : "owner",
     authSource: workerClaims
       ? "worker_token"
-      : verifiedReviewer
-        ? "reviewer_token"
-        : verifiedTunnelReviewer
-          ? "tunnel_reviewer"
-          : deps.oauthEnabled()
-            ? "oauth"
-            : "anonymous",
+      : verifiedWebUiReviewer
+        ? "webui_reviewer_token"
+        : verifiedReviewer
+          ? "reviewer_token"
+          : verifiedTunnelReviewer
+            ? "tunnel_reviewer"
+            : deps.oauthEnabled()
+              ? "oauth"
+              : "anonymous",
     authenticatedPrincipalId,
+    ...(verifiedWebUiReviewer ? { webuiAutomation: true } : {}),
     ...(trustedOwnerContextId ? { trustedOwnerContextId } : {}),
     ...(reviewerContextId ? { reviewerContextId } : {}),
     ...(reviewerContextScope ? { reviewerContextScope } : {}),

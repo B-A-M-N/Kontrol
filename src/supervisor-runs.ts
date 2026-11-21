@@ -6,6 +6,12 @@ import { supervisorProgressSnapshots, supervisorRuns } from "./db/schema.js";
 export type SupervisorStatus = "created" | "planning" | "dispatch_pending" | "worker_active" | "awaiting_submission" | "verification_pending" | "verifying" | "evaluation_pending" | "correction_pending" | "approval_pending" | "awaiting_human" | "paused" | "completed" | "failed" | "cancelled";
 export type AutonomyMode = "manual" | "verify_only" | "correction_auto" | "full";
 export type ApprovalMode = "human_required" | "policy_auto" | "fully_automatic";
+export type SupervisorDecisionMode = "deterministic" | "webui_guarded";
+
+/** Historical `cloud_guarded` rows project cleanly to `webui_guarded`. */
+export function normalizeSupervisorDecisionMode(raw?: string | null): SupervisorDecisionMode {
+  return raw === "webui_guarded" || raw === "cloud_guarded" ? "webui_guarded" : "deterministic";
+}
 const TERMINAL = new Set<SupervisorStatus>(["completed", "failed", "cancelled"]);
 
 export interface SupervisorProgressSnapshot {
@@ -43,7 +49,7 @@ export interface SupervisorProgressPolicy {
 }
 
 export interface SupervisorRuns {
-  create(input: { missionId: string; workSessionId: string; workspaceSessionId: string; maxCycles?: number; maxWallTimeMs?: number; autonomyMode?: AutonomyMode; approvalMode?: ApprovalMode; progressPolicy?: SupervisorProgressPolicy }): ReturnType<typeof row>;
+  create(input: { missionId: string; workSessionId: string; workspaceSessionId: string; maxCycles?: number; maxWallTimeMs?: number; autonomyMode?: AutonomyMode; approvalMode?: ApprovalMode; decisionMode?: SupervisorDecisionMode; progressPolicy?: SupervisorProgressPolicy }): ReturnType<typeof row>;
   getByWorkSession(workSessionId: string): ReturnType<typeof row> | undefined;
   transition(input: { id: string; expectedStatus: SupervisorStatus; expectedRevision: number; nextStatus: SupervisorStatus; cycleNumber?: number; lastProcessedEventSeq?: number; lastSubmissionId?: string; lastSnapshotCommit?: string; nextActionAt?: string | null; lastError?: string; stallReason?: string | null; lease?: { ownerInstanceId: string; leaseNonce: string } }): ReturnType<typeof row> | undefined;
   claim(id: string, instanceId: string, leaseMs: number): ReturnType<typeof row> | undefined;
@@ -79,7 +85,7 @@ export function createSupervisorRuns(stateDirOrHandle: string | DatabaseHandle):
       const emergencyCycleCeiling = clamp(policy.emergencyCycleCeiling ?? input.maxCycles ?? 25, 1, 1_000);
       const maxStagnantCycles = clamp(policy.maxConsecutiveStagnantCycles ?? 2, 1, 100);
       const repeatedFailureFingerprintLimit = clamp(policy.repeatedFailureFingerprintLimit ?? 3, 1, 100);
-      database.db.insert(supervisorRuns).values({ id, missionId: input.missionId, workSessionId: input.workSessionId, workspaceSessionId: input.workspaceSessionId, maxCycles: emergencyCycleCeiling, maxStagnantCycles, repeatedFailureFingerprintLimit, deadlineAt: new Date(Date.now() + maxWallTimeMs).toISOString(), autonomyMode: input.autonomyMode ?? "manual", approvalMode: input.approvalMode ?? "human_required", createdAt: time, updatedAt: time }).run();
+      database.db.insert(supervisorRuns).values({ id, missionId: input.missionId, workSessionId: input.workSessionId, workspaceSessionId: input.workspaceSessionId, maxCycles: emergencyCycleCeiling, maxStagnantCycles, repeatedFailureFingerprintLimit, deadlineAt: new Date(Date.now() + maxWallTimeMs).toISOString(), autonomyMode: input.autonomyMode ?? "manual", approvalMode: input.approvalMode ?? "human_required", decisionMode: normalizeSupervisorDecisionMode(input.decisionMode), createdAt: time, updatedAt: time }).run();
       return getByWorkSession(input.workSessionId)!;
     }, getByWorkSession,
     transition(input) {
@@ -219,7 +225,7 @@ export function createSupervisorRuns(stateDirOrHandle: string | DatabaseHandle):
     close() {},
   };
 }
-function row(value: typeof supervisorRuns.$inferSelect) { return { ...value, status: value.status as SupervisorStatus, resumeStatus: value.resumeStatus as SupervisorStatus | null, autonomyMode: value.autonomyMode as AutonomyMode, approvalMode: value.approvalMode as ApprovalMode }; }
+function row(value: typeof supervisorRuns.$inferSelect) { return { ...value, status: value.status as SupervisorStatus, resumeStatus: value.resumeStatus as SupervisorStatus | null, autonomyMode: value.autonomyMode as AutonomyMode, approvalMode: value.approvalMode as ApprovalMode, decisionMode: normalizeSupervisorDecisionMode(value.decisionMode) }; }
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.trunc(value)));

@@ -184,7 +184,26 @@ export interface AgentMessageView {
 }
 
 export interface MissionPacketView {
-  supervisor?: { id: string; status: string; resumeStatus?: string | null; revision: number; cycleNumber: number; maxCycles: number; autonomyMode: string; approvalMode: string; repeatedFailureCount?: number; repeatedFailureFingerprintLimit?: number; stagnantCycleCount?: number; progressJson?: string | null; stallReason?: string | null; updatedAt?: string; deadlineAt?: string; lastError?: string };
+  supervisor?: { id: string; status: string; resumeStatus?: string | null; revision: number; cycleNumber: number; maxCycles: number; autonomyMode: string; approvalMode: string; decisionMode?: "deterministic" | "webui_guarded" | "cloud_guarded"; repeatedFailureCount?: number; repeatedFailureFingerprintLimit?: number; stagnantCycleCount?: number; progressJson?: string | null; stallReason?: string | null; updatedAt?: string; deadlineAt?: string; lastError?: string };
+  modelDecision?: {
+    decisionId: string;
+    provider: string;
+    model: string;
+    dispatchState: string;
+    decision?: string;
+    summary?: string;
+    completedAt?: string;
+    updatedAt: string;
+    attemptCount: number;
+    lastErrorCategory?: string;
+    inspectionComplete: boolean;
+    inputTruncated: boolean;
+    inputDelivered?: boolean;
+    inputDeliveredAt?: string;
+    inputDeliveryAttemptId?: string;
+    routingAction?: string;
+    selectedAgentId?: string;
+  };
   mission?: { id: string; objective: string; desiredOutcome?: string; correctionRounds?: number; maxCorrectionRounds?: number };
   criteria: Array<{ id: string; description: string; priority: string; status: string; verificationType?: string; verificationCommand?: string; runtimeProbe?: { url: string; method?: string; expectedStatus?: number; bodyIncludes?: string }; dependsOnCriterionIds?: string[] }>;
   criterionStates?: Array<{ criterionId: string; status: string; staleReason?: string; dependenciesSatisfied: boolean }>;

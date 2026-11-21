@@ -21,6 +21,40 @@ export const TUNNEL_REVIEWER_HEADER_ARGS = [
   `${TUNNEL_REVIEWER_HEADER_NAME}: env:${TUNNEL_REVIEWER_SECRET_ENV}`,
 ] as const;
 
+/** Item #4: Narrow WebUI automation tunnel header & least-privilege env scrub list. */
+export const WEBUI_REVIEWER_HEADER_NAME = "X-Kontrol-WebUI-Reviewer-Token";
+export const WEBUI_REVIEWER_SECRET_ENV = "KONTROL_WEBUI_REVIEWER_SECRET";
+export const WEBUI_REVIEWER_HEADER_ARGS = [
+  "--mcp.extra-headers",
+  `${WEBUI_REVIEWER_HEADER_NAME}: env:${WEBUI_REVIEWER_SECRET_ENV}`,
+] as const;
+export const WEBUI_TUNNEL_UNSET_ENV = [
+  "KONTROL_TUNNEL_REVIEWER_SECRET",
+  "KONTROL_ACP_REVIEWER_SECRET",
+  "KONTROL_ACP_AGENT_SECRET",
+  "KONTROL_ACP_SHARED_SECRET",
+  "KONTROL_ACP_ADAPTER_SECRET",
+  "KONTROL_OAUTH_OWNER_TOKEN",
+  "KONTROL_DIAGNOSTICS_SECRET",
+] as const;
+
+const WEBUI_REVIEWER_HEADER_PATTERN = /^X-Kontrol-WebUI-Reviewer-Token:\s*env:KONTROL_WEBUI_REVIEWER_SECRET\s*$/i;
+
+export function withWebUiTunnelAuth(command: string[]): string[] {
+  for (let i = 0; i < command.length; i += 1) {
+    if (command[i] !== "--mcp.extra-headers") continue;
+    const value = command[i + 1] ?? "";
+    if (value.toLowerCase().includes(TUNNEL_REVIEWER_HEADER_NAME.toLowerCase())) {
+      throw new Error("WebUI automation tunnel component must NEVER carry the broad human X-Kontrol-Tunnel-Reviewer header.");
+    }
+    if (WEBUI_REVIEWER_HEADER_PATTERN.test(value)) return [...command];
+    if (value.toLowerCase().includes(WEBUI_REVIEWER_HEADER_NAME.toLowerCase())) {
+      throw new Error(`WebUI tunnel component has malformed header ${JSON.stringify(value)}; expected "${WEBUI_REVIEWER_HEADER_NAME}: env:${WEBUI_REVIEWER_SECRET_ENV}".`);
+    }
+  }
+  return [...command, ...WEBUI_REVIEWER_HEADER_ARGS];
+}
+
 export type TunnelReviewerCredentialSource = "env-tunnel" | "env-acp" | "auth-file";
 
 /**
@@ -143,7 +177,9 @@ export function materializeTunnelReviewerSecret(
   env: NodeJS.ProcessEnv = process.env,
   environmentFile?: string,
 ): "present" | "materialized" | "skipped" {
-  if (!components.some((component) => component.kind === "tunnel")) return "skipped";
+  // Only human reviewer tunnels use KONTROL_TUNNEL_REVIEWER_SECRET; WebUI-only
+  // deployments (authority === "webui") must NEVER materialize the broad human secret.
+  if (!components.some((component) => component.kind === "tunnel" && component.authority !== "webui")) return "skipped";
   const files = loadKontrolFiles(env);
   if ((env.KONTROL_AUTH_MODE ?? files.config.authMode) !== "tunnel") return "skipped";
   const credential = resolveTunnelReviewerCredential(env);
@@ -152,7 +188,7 @@ export function materializeTunnelReviewerSecret(
 }
 
 export function requireTunnelReviewerWiring(components: KontrolServiceComponent[], env: NodeJS.ProcessEnv = process.env): void {
-  if (!components.some((component) => component.kind === "tunnel")) return;
+  if (!components.some((component) => component.kind === "tunnel" && component.authority !== "webui")) return;
   const files = loadKontrolFiles(env);
   const authMode = env.KONTROL_AUTH_MODE ?? files.config.authMode;
   if (authMode !== "tunnel") return;

@@ -27,6 +27,7 @@ import type { McpQualificationEvidenceJournal } from "../server/mcp-qualificatio
 import { checkoutLeaseMetadata, compactMissionPacket, workSessionInstructions } from "./shared.js";
 import type { LiveWaiterRegistry } from "./shared.js";
 import { createHash } from "node:crypto";
+import { createPacketBuilder } from "../supervisor/packet.js";
 import { z } from "zod/v4";
 
 export interface BridgeConfig {
@@ -43,6 +44,9 @@ export interface BridgeConfig {
   dispatchOutbox?: DispatchOutbox;
   missionLedger?: MissionLedger;
   supervisorRuns?: SupervisorRuns;
+  modelDecisions?: import("../supervisor-model/decision-store.js").SupervisorModelDecisionStore;
+  webuiProjectService?: import("../webui-projects/service.js").WebUiProjectService;
+  webuiReviewBootstrap?: import("../webui-projects/types.js").WebUiReviewBootstrap;
   onSupervisorResume?: (workSessionId: string) => void;
   /** Durable agent→WebUI messages/artifacts (clarifications, blockers, findings). */
   agentMessages?: AgentMessageManager;
@@ -194,6 +198,12 @@ export const supervisedMissionOptionsSchema = z.object({
   outcomeEvidence: z.enum(["implementation_verified", "integration_verified", "outcome_verified", "operationally_stable"]).optional().describe("Minimum independent evidence strength required for mission completion. Defaults to implementation_verified for lightweight missions; outcome_verified requires an explicit outcome oracle beyond internal checks."),
   autonomyMode: z.enum(["manual", "verify_only", "correction_auto", "full"]).optional(),
   approvalMode: z.enum(["human_required", "policy_auto", "fully_automatic"]).optional(),
+  decisionMode: z.enum(["deterministic", "webui_guarded", "cloud_guarded"]).optional().transform((value) =>
+    value === "cloud_guarded" ? "webui_guarded" as const : value,
+  ),
+  webuiConversationMode: z.enum(["isolated_review", "pinned_conversation"]).default("isolated_review"),
+  pinnedTargetId: z.string().min(1).optional().describe("Required when webuiConversationMode is pinned_conversation: exact browser targetId of the verified Project conversation to bind before worker dispatch."),
+  workflowMode: z.enum(["direct", "kontrol_enforced"]).optional(),
 }).superRefine((data, ctx) => {
   // P1-02: A mission that requires integration evidence but declares no final
   // verification command cannot reach its own success predicate. Reject this
@@ -350,77 +360,45 @@ export async function waitForSupervisorCheckpoint(config: BridgeConfig, workSess
 }
 
 export async function supervisorPacket(config: BridgeConfig, workSessionId: string, detail: "summary" | "current" | "full" = "summary") {
-  const session = config.workSessions.get(workSessionId);
-  const submissions = config.workSessions.getSubmissions(workSessionId);
-  const latestSubmission = submissions[submissions.length - 1];
-  const toolActivity = detail === "full"
-    ? config.workSessions.getToolEvents(workSessionId, 100)
-    : detail === "current"
-      ? config.workSessions.getToolEvents(workSessionId, 20)
-      : [];
-  const missionPacket = config.missionLedger?.getPacket(workSessionId);
-  let cumulativeDiff: unknown = latestSubmission
-    ? { deferred: detail !== "full", knownSnapshotKind: latestSubmission.snapshotKind, knownSnapshotRef: latestSubmission.snapshotRef, knownSnapshotCommit: latestSubmission.snapshotCommit, knownDiffSha256: latestSubmission.diffSha256 }
-    : undefined;
-  try {
-    if (session && detail === "full") {
-      const workspace = config.workspaces.getWorkspace(session.workspaceSessionId);
-      const mission = config.missionLedger?.getMissionByWorkSession(workSessionId);
-      const cumulative = mission?.baselineRef && typeof config.reviewCheckpoints.reviewChangesAgainstSnapshot === "function"
-        ? await config.reviewCheckpoints.reviewChangesAgainstSnapshot({
-            workspaceId: session.workspaceSessionId,
-            root: workspace.root,
-            baseline: { kind: mission.baselineKind ?? "git", ref: mission.baselineRef, createdAt: mission.createdAt },
-          })
-        : await config.reviewCheckpoints.reviewChanges({
-            workspaceId: session.workspaceSessionId,
-            root: workspace.root,
-            since: "workspace_open",
-            markReviewed: false,
-          });
-      cumulativeDiff = {
-        summary: cumulative.summary,
-        files: cumulative.files,
-        diffSha256: createHash("sha256").update(cumulative.patch).digest("hex"),
-        snapshotKind: cumulative.snapshotKind,
-        snapshotRef: cumulative.snapshotRef,
-        snapshotCommit: cumulative.snapshotCommit,
-      };
-    }
-  } catch (error) {
-    cumulativeDiff = { error: error instanceof Error ? error.message : String(error) };
-  }
+  return createPacketBuilder(config).build(workSessionId, detail);
+}
+
+/**
+ * P0-1: Derived strictly from server-authenticated connection state, never from
+ * conversation IDs, clientInfo, browser DOM, or model name.
+ */
+export function isAutomatedWebUiReviewer(config: Pick<BridgeConfig, "connectionContext">): boolean {
+  return config.connectionContext?.webuiAutomation === true
+    || config.connectionContext?.authSource === "webui_reviewer_token";
+}
+
+/**
+ * Rejects automated WebUI reviewer connections on tools outside their narrow
+ * settlement aperture (admin, dispatch, mission-control, scheduling, policy approval).
+ */
+export function requireNonAutomatedReviewer(
+  config: Pick<BridgeConfig, "connectionContext">,
+  toolName: string,
+) {
+  if (!isAutomatedWebUiReviewer(config)) return undefined;
   return {
-    session,
-    supervisor: config.supervisorRuns?.getByWorkSession(workSessionId),
-    mission: missionPacket
-      ? detail === "full" ? missionPacket : compactMissionPacket(missionPacket)
-      : undefined,
-    submission: latestSubmission
-      ? {
-          id: latestSubmission.id,
-          number: latestSubmission.submissionNumber,
-          snapshotKind: latestSubmission.snapshotKind,
-          snapshotRef: latestSubmission.snapshotRef,
-          snapshotCommit: latestSubmission.snapshotCommit,
-          diffSha256: latestSubmission.diffSha256,
-          reviewEpoch: latestSubmission.reviewEpoch,
-          message: latestSubmission.message,
-        }
-      : undefined,
-    incrementalDiff: latestSubmission
-      ? {
-          diffSha256: latestSubmission.diffSha256,
-          summary: latestSubmission.summaryJson ? JSON.parse(latestSubmission.summaryJson) : undefined,
-        }
-      : undefined,
-    cumulativeDiff,
-    toolActivitySummary: toolActivity.map((e) => ({
-      tool: e.tool,
-      path: e.path,
-      success: e.success,
-      outputSummary: e.outputSummary,
-      createdAt: e.createdAt,
-    })),
+    content: [{
+      type: "text" as const,
+      text: `Forbidden: automated WebUI reviewer is not authorized to invoke "${toolName}". Use the narrow settlement tool for this delivery.`,
+    }],
+    isError: true,
   };
+}
+
+/**
+ * Resolves the authoritative actor kind for supervisor-phase mutation checks (P0-2).
+ */
+export function resolveSupervisorActorKind(
+  config: Pick<BridgeConfig, "connectionContext" | "principalRole">,
+): import("../supervisor/action-authority.js").SupervisorActorKind {
+  const role = config.connectionContext?.authenticatedRole ?? config.principalRole;
+  if (role === "worker") return "worker";
+  if (isAutomatedWebUiReviewer(config)) return "webui_automation";
+  if (role === "reviewer") return "authenticated_human_reviewer";
+  return "owner";
 }

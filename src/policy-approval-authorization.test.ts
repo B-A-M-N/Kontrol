@@ -53,6 +53,8 @@ const PRINCIPAL = "principal-a";
 
 const server = fakeServer();
 registerPolicyTools(server as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
   eventStore,
   policyEngine,
   approvalRequests,
@@ -96,6 +98,8 @@ function pendingPolicyApproval(id: string, workspaceId: string, options?: ToolAp
   const legacyEngine = createPolicyEngine({ defaultMode: "ask", toolRules: { bash: "ask" }, pathRules: [] }, grantStore);
   const legacyServer = fakeServer();
   registerPolicyTools(legacyServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine: legacyEngine,
     workSessions,

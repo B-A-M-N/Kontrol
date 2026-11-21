@@ -135,6 +135,14 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
   // operator escape hatch KONTROL_ALLOW_UNTRACKED_MUTATION (default off) —
   // automatic fallback is never acceptable for a review-safe boundary.
   async function prepareForMutation(workspaceId: string): Promise<void> {
+    if (connectionContext?.webuiAutomation === true || connectionContext?.authSource === "webui_reviewer_token") {
+      throw new WorkspaceMutationAuthorityError(
+        workspaceId,
+        "workspace_binding_denied",
+        "Forbidden: automated WebUI reviewer/supervisor cannot mutate workspace files or run modifying shell commands. Submit a structured correction plan through Kontrol instead.",
+        false,
+      );
+    }
     const bindingError = assertWorkerWorkspaceBinding(connectionContext, workSessions, workspaceId);
     if (bindingError) {
       throw new WorkspaceMutationAuthorityError(

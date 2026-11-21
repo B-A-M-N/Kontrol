@@ -38,6 +38,8 @@ const approvalRequests = createApprovalRequestManager(database);
 function reviewerServer(conversationId: string, role: "reviewer" | "worker" | "client" = "reviewer") {
   const server = fakeServer();
   registerPolicyTools(server as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine,
     approvalRequests,

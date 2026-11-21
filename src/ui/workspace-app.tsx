@@ -89,6 +89,11 @@ import { formatElapsed, humanizeStatus } from "./ui-format.js";
 import { approvalCenterId, isApprovalCenterId } from "./approval-center.js";
 import { renderIngressManagementPanel } from "./ingress-management.js";
 import { renderPeerStatusPanel, type PeerStatusProjection } from "./peer-status-panel.js";
+import {
+  diagnosticsFromWebUiProjectSummary,
+  renderWebUiProjectPanelElement,
+  type WebUiProjectAction,
+} from "./features/review/webui-project-view.js";
 import { relativeSessionAge, sessionCategory } from "./session-view-helpers.js";
 import {
   currentPayloadContainerElement,
@@ -1015,6 +1020,70 @@ function renderNowInternal(): void {
         render();
       },
     }, errorMessage);
+    appRoot.replaceChildren(panel);
+    mountApprovalNotificationToShell();
+    return;
+  }
+  const WEBUI_PROJECT_TOOLS = new Set([
+    "list_webui_project_bindings",
+    "ensure_webui_project_binding",
+    "attach_existing_webui_project",
+    "sync_webui_project_context",
+    "refresh_webui_project_binding",
+    "reconcile_webui_project_binding",
+    "detach_webui_project_binding",
+  ]);
+  if (WEBUI_PROJECT_TOOLS.has(card.tool)) {
+    const summaryObj = (card.summary ?? {}) as Record<string, unknown>;
+    const diagnostics = diagnosticsFromWebUiProjectSummary(summaryObj);
+    const runWebUiAction = async (action: WebUiProjectAction) => {
+      try {
+        const bindingId = diagnostics.binding?.id;
+        const workspaceProjectId = diagnostics.localProjectId;
+        let toolName = "list_webui_project_bindings";
+        let args: Record<string, unknown> = {};
+        if (action === "create_project") {
+          toolName = "ensure_webui_project_binding";
+          args = { workspaceProjectId, browserProfileId: diagnostics.browserProfileId, allowCreate: true };
+        } else if (action === "attach_existing") {
+          toolName = "attach_existing_webui_project";
+          args = { workspaceProjectId, browserProfileId: diagnostics.browserProfileId };
+        } else if (action === "sync_managed_context") {
+          toolName = "sync_webui_project_context";
+          args = { bindingId };
+        } else if (action === "refresh_reverify") {
+          toolName = "refresh_webui_project_binding";
+          args = { bindingId };
+        } else if (action === "reconcile_uncertain") {
+          toolName = "reconcile_webui_project_binding";
+          args = { bindingId };
+        } else if (action === "detach_rebind") {
+          toolName = "detach_webui_project_binding";
+          args = { bindingId };
+        }
+        const actionResult = await callServerToolChecked(
+          { name: toolName, arguments: args },
+          { retry: action === "refresh_reverify" ? "safe" : "reconcile" },
+        );
+        if (actionResult.isError) {
+          throw new Error(actionResult.content?.map((item) => item.type === "text" ? item.text : "").join("\n") || `Action ${action} failed.`);
+        }
+        // Rehydrate authoritative binding list after any operator action.
+        const refreshed = await callServerToolChecked(
+          { name: "list_webui_project_bindings", arguments: workspaceProjectId ? { workspaceProjectId } : {} },
+          { retry: "safe" },
+        );
+        const projection = (refreshed.structuredContent ?? actionResult.structuredContent) as Record<string, unknown> | undefined;
+        if (projection) {
+          lastToolCard = { ...lastToolCard!, summary: projection };
+        }
+        errorMessage = null;
+      } catch (error) {
+        errorMessage = error instanceof Error ? error.message : String(error);
+      }
+      render();
+    };
+    const panel = renderWebUiProjectPanelElement(diagnostics, { onAction: (action) => { void runWebUiAction(action); } }, errorMessage);
     appRoot.replaceChildren(panel);
     mountApprovalNotificationToShell();
     return;

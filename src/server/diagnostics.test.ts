@@ -107,6 +107,7 @@ function makeDeps(overrides: Partial<DiagnosticsDeps> = {}): DiagnosticsDeps {
     countPendingReviews: () => 0,
     countAliveAgents: () => 0,
     listPendingApprovals: () => [],
+    approvalPresentationDiagnostics: () => ({}),
     sqlite: () => undefined,
     ...overrides,
   } as unknown as DiagnosticsDeps;
@@ -155,7 +156,7 @@ try {
 
   // Route: packaged artifact serves buildMeta identity through /diagnostics.
   const { status, body } = await getDiagnostics(makeDeps({ buildMetaModuleDir: moduleDir }));
-  assert.equal(status, 200);
+  assert.equal(status, 200, `expected 200, got ${status}: ${JSON.stringify(body)}`);
   assert.equal(body.ok, true);
   assert.equal(body.buildMeta?.buildId, "pkg-build-1");
   assert.equal(body.buildMeta?.gitSha, "0123456789abcdef0123456789abcdef01234567");

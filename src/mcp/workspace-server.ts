@@ -22,6 +22,7 @@ import type { PolicyEngine } from "../policy.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
 import type { createReviewCheckpointManager } from "../review-checkpoints.js";
 import type { createWorkSessionManager } from "../work-sessions.js";
+import { createSupervisorModelDecisionStore } from "../supervisor-model/decision-store.js";
 import type { ProcessSessionManager } from "../process-sessions.js";
 import type { WorkSessionManager } from "../work-sessions.js";
 import type { AgentRegistryManager } from "../acp-registry.js";
@@ -91,6 +92,28 @@ const PTY_RELAY_TOOL_NAMES = new Set([
   "await_review_feedback",
   "post_agent_message",
   "await_agent_reply",
+]);
+/**
+ * P0.13 / P0.19: Narrow capability profile for automated WebUI semantic
+ * reviewers/supervisors (`authSource === "webui_reviewer_token"`, `webuiAutomation === true`).
+ * Keeps the entire host-visible catalog tiny (13 tools << 55) while omitting all
+ * workspace lifecycle, mutation, shell, policy-approval, project-admin, browser-admin,
+ * scheduling, and agent-dispatch tools.
+ */
+export const WEBUI_AUTOMATION_TOOL_NAMES = new Set([
+  "read",
+  "grep",
+  "glob",
+  "ls",
+  "git_status",
+  "git_log",
+  "git_diff",
+  "git_show",
+  "get_review_submission",
+  "get_supervisor_decision_input",
+  "resolve_agent_message",
+  "provide_review_feedback",
+  "submit_supervisor_decision",
 ]);
 const toolSchemaCacheByConfig = new WeakMap<ServerConfig, Map<string, unknown>>();
 
@@ -172,6 +195,8 @@ export function createMcpServer(
   reviewThreads?: import("../review-thread/thread-store.js").ReviewThreadStore,
   reviewBrowserJobs?: import("../review-thread/reviewer-job-store.js").ReviewerJobStore,
   goalStore?: GoalStore,
+  webuiProjectService?: import("../webui-projects/service.js").WebUiProjectService,
+  webuiReviewBootstrap?: import("../webui-projects/types.js").WebUiReviewBootstrap,
 ): McpServer {
   // note: parameters remain in declared order; scheduledJobs precedes reviewRoutes.
   const serverConstructionStartedAt = performance.now();
@@ -190,6 +215,7 @@ export function createMcpServer(
       allowedTools: Array.isArray(row.policySnapshotJson.allowedTools) ? row.policySnapshotJson.allowedTools.filter((item): item is string => typeof item === "string") : undefined,
     };
   };
+  const isWebUiAutomation = Boolean(connectionContext?.webuiAutomation);
   const server = new McpServer(
     {
       name: "kontrol",
@@ -201,7 +227,7 @@ export function createMcpServer(
         "Secure local coding workspace for MCP clients. Provides workspace-scoped file, search, edit, write, and shell tools.",
     },
     {
-      instructions: cachedServerInstructions(config),
+      instructions: cachedServerInstructions(config, { webuiAutomation: isWebUiAutomation }),
     },
   );
   let toolSchemaCache = toolSchemaCacheByConfig.get(config);
@@ -239,22 +265,25 @@ export function createMcpServer(
     Boolean(reviewBrowserController),
     Boolean(reviewThreads),
     Boolean(reviewBrowserJobs),
+    Boolean(webuiProjectService),
+    Boolean(webuiReviewBootstrap),
+    isWebUiAutomation ? "webui-automation:v1" : "default",
   ]);
-  // Peer-restricted servers (authenticatedRole === "peer") expose only the
-  // owner-granted capability profile: unauthorized tools are hidden from
-  // tools/list AND rejected at execution if invoked by name despite a stale
-  // catalog. Owner-authorized servers keep the full catalog.
+  // Peer-restricted, PTY-relay, and automated WebUI reviewer servers expose only
+  // their narrow capability profile: unauthorized tools are hidden from tools/list
+  // AND rejected at execution if invoked by name despite a stale catalog.
   const peerTools = connectionContext?.authenticatedRole === "peer"
     ? peerAllowedToolNames(connectionContext.peerCapabilities ?? [])
     : undefined;
   const isPtyReviewCredential = Boolean(connectionContext?.agentPtyReviewBinding);
   const canSeeTool = (name: string) =>
     (!peerTools || peerTools.has(name))
-    && (!isPtyReviewCredential || PTY_RELAY_TOOL_NAMES.has(name));
+    && (!isPtyReviewCredential || PTY_RELAY_TOOL_NAMES.has(name))
+    && (!isWebUiAutomation || WEBUI_AUTOMATION_TOOL_NAMES.has(name));
   const registerTool = server.registerTool.bind(server);
   server.registerTool = ((name: string, definition: any, callback: any) => {
     const key = `${toolRegistrationProfile}:${name}`;
-    const guardedCallback = peerTools || isPtyReviewCredential
+    const guardedCallback = peerTools || isPtyReviewCredential || isWebUiAutomation
       ? async (args: unknown, extra: unknown) => {
           if (!canSeeTool(name)) {
             return {
@@ -284,15 +313,17 @@ export function createMcpServer(
     server,
     toolListDescriptorCacheKey(
       toolRegistrationProfile,
-      isPtyReviewCredential
-        ? `pty-review:${connectionContext?.agentPtyReviewBinding?.bindingId}:${connectionContext?.agentPtyReviewBinding?.processGeneration}`
-        : peerTools ? `peer:${peerToolProfileKey(connectionContext?.peerCapabilities)}` : "owner",
+      isWebUiAutomation
+        ? "webui-automation:v1"
+        : isPtyReviewCredential
+          ? `pty-review:${connectionContext?.agentPtyReviewBinding?.bindingId}:${connectionContext?.agentPtyReviewBinding?.processGeneration}`
+          : peerTools ? `peer:${peerToolProfileKey(connectionContext?.peerCapabilities)}` : "owner",
     ),
     toolListDescriptorCache,
     ListToolsRequestSchema,
     TOOL_LIST_DESCRIPTOR_CACHE_MAX_ENTRIES,
   );
-  const visibilityFilterInstallation = peerTools || isPtyReviewCredential
+  const visibilityFilterInstallation = peerTools || isPtyReviewCredential || isWebUiAutomation
     ? installToolListFilter(server, ListToolsRequestSchema, canSeeTool)
     : undefined;
   server.server.registerCapabilities({
@@ -347,6 +378,9 @@ export function createMcpServer(
       reviewWorkflow,
       missionLedger,
       supervisorRuns,
+      modelDecisions: db ? createSupervisorModelDecisionStore(db) : undefined,
+      webuiProjectService,
+      webuiReviewBootstrap,
       onSupervisorResume,
       onScheduledJobCreated,
       agentMessages,
@@ -403,12 +437,14 @@ export function createMcpServer(
       connectionContext,
       ownerContextId: mcpOwnerContextId(connectionContext ?? {}),
       mutationReceipts,
+      requireApprovalPresentation: config.approvalPresentationEnforcement,
     });
   }
 
   const workspaceToolNames = registerWorkspaceTools(server, {
     config,
     workspaces,
+    db,
     reviewCheckpoints,
     policyEngine,
     policyEnforcer,

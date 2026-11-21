@@ -6,7 +6,6 @@
  * verbatim from src/server.ts (P1.2); the createServer closures become an
  * explicit dependency object.
  */
-import { createHash } from "node:crypto";
 import {
   createContinuationDispatcher,
   type BridgeConfig,
@@ -22,16 +21,13 @@ import { cancelRemoteRun, lookupPeerDispatch } from "../acp-gateway.js";
 import { hasConfirmedWorkerAttemptExit } from "../acp-registry.js";
 import { verifyMissionSubmission } from "../mission-verifier.js";
 import { missionVerificationOptionsFromConfig } from "../bridge/verification-options.js";
-import { evaluateSupervisorMission } from "../supervisor-evaluator.js";
+import { submissionSnapshotFields } from "../supervisor/decision-engine.js";
+import { createWebUiSupervisorCoordinator } from "../supervisor/webui-coordinator.js";
+import { createCorrectionService } from "../supervisor/correction-service.js";
+import { createApprovalService } from "../supervisor/approval-service.js";
+import { createWorkSessionHandoffService } from "../work-session-handoff/service.js";
+import { createSupervisorModelDecisionStore } from "../supervisor-model/decision-store.js";
 import type { ServerConfig } from "../config.js";
-import { normalizeWorkspaceSnapshotIdentity } from "../review-checkpoints.js";
-
-function submissionSnapshotFields(submission?: { snapshotKind?: "git" | "filesystem"; snapshotRef?: string; snapshotCommit?: string }) {
-  const identity = submission ? normalizeWorkspaceSnapshotIdentity(submission) : undefined;
-  return identity
-    ? { snapshotKind: identity.kind, snapshotRef: identity.ref, snapshotCommit: identity.ref }
-    : {};
-}
 
 type SupervisorRuntime = ReturnType<typeof createSupervisorRuntime>;
 type DispatchOutbox = NonNullable<BridgeConfig["dispatchOutbox"]>;
@@ -103,6 +99,36 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
   dispatcher.start();
   const replyDispatcher = createReplyDispatcher(bridgeBase);
   replyDispatcher.start();
+  const modelDecisions = database ? createSupervisorModelDecisionStore(database) : bridge.modelDecisions;
+  const handoffService = createWorkSessionHandoffService({
+    workSessions,
+    agentRegistry,
+    eventStore,
+    missionLedger,
+    adapterSecret: config.acpAdapterSecret,
+  });
+  const decisionEngine = createWebUiSupervisorCoordinator({
+    missionLedger,
+    workSessions,
+    supervisorRuns,
+    agentRegistry,
+    decisionStore: modelDecisions,
+    reviewRoutes: bridge.reviewRoutes,
+    reviewThreads: bridge.reviewThreads,
+    reviewBrowserJobs: bridge.reviewBrowserJobs,
+    dispatchOutbox,
+    maxInputBytes: config.supervisorModelMaxInputBytes,
+    webUiTimeoutMs: config.supervisorWebUiTimeoutMs,
+  });
+  const correctionService = createCorrectionService({
+    missionLedger,
+    workSessions,
+    reviewWorkflow,
+    eventStore,
+    reviewRoutes: bridge.reviewRoutes,
+    handoffService,
+  });
+  const approvalService = createApprovalService({ missionLedger, workSessions, reviewWorkflow });
   supervisorRuntime = createSupervisorRuntime({
     outbox: dispatchOutbox,
     events: eventStore,
@@ -123,15 +149,31 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
         reviewEpoch: submission?.reviewEpoch,
       });
     },
-    onEvaluate: async (workSessionId) => {
-      const run = supervisorRuns.getByWorkSession(workSessionId);
-      const latest = workSessions.get(workSessionId)?.latestSubmission;
-      return evaluateSupervisorMission(missionLedger, workSessionId, {
-        submissionId: latest?.id,
-        ...submissionSnapshotFields(latest),
-        cycleNumber: run?.cycleNumber ?? 0,
-        emergencyCycleCeiling: run?.maxCycles,
+    onEvaluate: (workSessionId) => decisionEngine.evaluate(workSessionId),
+    onEvaluationWatchdogTimeout: ({ decisionId, reason }) => {
+      modelDecisions?.recordFailed(decisionId, {
+        category: "timeout_before_response",
+        error: reason,
       });
+      const abandoned = bridge.reviewBrowserJobs?.abandonSupervisorDecision({
+        decisionId,
+        reasonCode: "webui_evaluation_timeout",
+        reason,
+      });
+      if (abandoned?.freshTargets.length && bridge.reviewBrowserController) {
+        for (const target of abandoned.freshTargets) {
+          void bridge.reviewBrowserController.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
+        }
+      }
+    },
+    hasCompletedEvaluationDecision: (workSessionId, supervisorRevision) => {
+      const latest = modelDecisions?.getLatestForWorkSession(workSessionId);
+      return Boolean(
+        latest
+        && latest.supervisorRevision === supervisorRevision
+        && latest.dispatchState === "completed"
+        && latest.normalizedDecision,
+      );
     },
     onTiming: (sample) => {
       recordPhaseTiming(`supervisor.${sample.stage}.event_to_claim`, sample.eventToClaimMs);
@@ -139,75 +181,12 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
       if (sample.verificationMs !== undefined) recordPhaseTiming("supervisor.verification.duration", sample.verificationMs);
       if (sample.evaluationMs !== undefined) recordPhaseTiming("supervisor.evaluation.duration", sample.evaluationMs);
     },
-    getProgressSnapshot: (workSessionId, evaluation) => {
-      const session = workSessions.get(workSessionId);
-      const latest = session?.latestSubmission;
-      const packet = missionLedger.getPacket(workSessionId, latest?.id ? { submissionId: latest.id, ...submissionSnapshotFields(latest), reviewEpoch: latest.reviewEpoch } : undefined);
-      const currentEvidence = packet.evidence.filter((entry) => !latest?.id || entry.submissionId === latest.id);
-      const failedEvidence = currentEvidence.filter((entry) => entry.status === "failed");
-      const effectiveStatus = new Map(packet.criterionStates.map((criterion) => [criterion.criterionId, criterion.status]));
-      const failureSet = failedEvidence.map((entry) => {
-        const details = typeof entry.details === "object" && entry.details ? entry.details as Record<string, unknown> : {};
-        return { command: entry.command, failureSetSha256: details.failureSetSha256, outputSha256: details.outputSha256, status: entry.status };
-      });
-      const summary = latest?.summaryJson ? (() => { try { return JSON.parse(latest.summaryJson) as { files?: number }; } catch { return {}; } })() : {};
-      return {
-        blockingFindingCount: packet.findings.filter((finding) => finding.scope !== "out_of_scope" && ["blocker", "high"].includes(finding.severity) && !["verified_resolved", "waived"].includes(finding.status)).length,
-        failedCriterionCount: packet.criteria.filter((criterion) => criterion.priority === "required" && effectiveStatus.get(criterion.id) === "failed").length,
-        passedCriterionCount: packet.criterionStates.filter((criterion) => criterion.status === "verified").length,
-        failingVerificationCount: failedEvidence.length,
-        verificationFailureFingerprint: failureSet.length ? createHash("sha256").update(JSON.stringify(failureSet)).digest("hex") : evaluation.failureSetSha256,
-        changedRelevantFiles: typeof summary.files === "number" ? summary.files : 0,
-        unresolvedRequiredActions: packet.workOrders[0]?.requiredActions.length ?? 0,
-        submissionId: latest?.id ?? "",
-        reviewEpoch: latest?.reviewEpoch ?? 0,
-      };
-    },
-    onCorrect: async (workSessionId, reasons) => {
-      const mission = missionLedger.getMissionByWorkSession(workSessionId);
-      const session = workSessions.get(workSessionId);
-      const latest = session?.latestSubmission;
-      if (!mission || !latest?.id || !session) throw new Error("Cannot create a correction without a current mission submission.");
-      // L02/L03: the configured review-round maximum is a hard ceiling on
-      // automatic correction-driven submissions. When the route budget is
-      // exhausted (or the route is paused/disabled), the supervisor must not
-      // dispatch another correction; the run escalates to human intervention
-      // instead of silently exceeding the user's chosen limit.
-      if (bridge.reviewRoutes) {
-        const route = bridge.reviewRoutes.getRouteBySession(workSessionId);
-        if (route && (route.status !== "active" || route.completedReviewRounds >= route.maxReviewRounds)) {
-          const reason = route.status !== "active"
-            ? `Review loop is ${route.status}; automatic corrections are stopped.`
-            : `Review round budget exhausted (${route.completedReviewRounds}/${route.maxReviewRounds}); automatic corrections are stopped.`;
-          eventStore.appendEvent({ type: "review.loop.correction_blocked", sessionId: workSessionId, payload: { routeId: route.id, status: route.status, completedReviewRounds: route.completedReviewRounds, maxReviewRounds: route.maxReviewRounds } });
-          throw new Error(`Automatic correction blocked: ${reason}`);
-        }
-      }
-      const packet = missionLedger.getPacket(workSessionId);
-      const effectiveStatus = new Map(packet.criterionStates.map((criterion) => [criterion.criterionId, criterion.status]));
-      const failedCriteria = packet.criteria.filter((criterion) => criterion.priority === "required" && effectiveStatus.get(criterion.id) !== "verified");
-      const openFindings = packet.findings.filter((finding) => finding.scope !== "out_of_scope" && ["blocker", "high"].includes(finding.severity) && !["verified_resolved", "waived"].includes(finding.status));
-      const workOrder = missionLedger.createWorkOrder(mission.id, workSessionId, {
-        objectiveForThisTurn: "Resolve the current failed mission verification and resubmit the exact workspace snapshot for review.",
-        acceptanceCriterionIds: failedCriteria.map((criterion) => criterion.id),
-        requiredFindingIds: openFindings.map((finding) => finding.id),
-        requiredActions: reasons,
-        prohibitedActions: mission.userLockedFields.map((field) => `Do not alter user-locked mission field: ${field}`),
-        requiredVerification: failedCriteria.map((criterion) => criterion.verificationCommand).filter(Boolean),
-        expectedDeliverables: ["A corrected submission with verification-ready workspace state."],
-      });
-      await reviewWorkflow.provideFeedback({
-        sessionId: workSessionId,
-        submissionId: latest.id,
-        diffSha256: latest.diffSha256,
-        reviewEpoch: latest.reviewEpoch,
-        verdict: "changes_requested",
-        comments: `Automatic verification requires correction:\n${reasons.join("\n")}`,
-        requiredActions: workOrder.requiredActions,
-        invocationOrigin: "internal_supervisor",
-        reviewerId: "supervisor-runtime",
-      });
-    },
+    getProgressSnapshot: (workSessionId, evaluation) => decisionEngine.getProgressSnapshot(workSessionId, evaluation),
+    onCorrect: (workSessionId, reasons, semanticPlan) => correctionService.applyCorrection({
+      workSessionId,
+      reasons,
+      semanticPlan: semanticPlan as import("../supervisor/types.js").SupervisorSemanticPlan | undefined,
+    }),
     currentSubmission: (workSessionId) => {
       const session = workSessions.get(workSessionId);
       if (session?.status !== "awaiting_review") return undefined;
@@ -219,24 +198,7 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
       const latest = workSessions.get(workSessionId)?.latestSubmission;
       return missionLedger.canApprove(workSessionId, latest?.id ? { submissionId: latest.id, ...submissionSnapshotFields(latest), reviewEpoch: latest.reviewEpoch } : {});
     },
-    onApprove: async (workSessionId) => {
-      const session = workSessions.get(workSessionId);
-      const latest = session?.latestSubmission;
-      if (!session || !latest?.id) throw new Error("Cannot automatically approve without a current submission.");
-      const approval = missionLedger.canApprove(workSessionId, { submissionId: latest.id, ...submissionSnapshotFields(latest), reviewEpoch: latest.reviewEpoch });
-      if (!approval.allowed) throw new Error(`Automatic approval blocked: ${approval.reasons.join("; ")}`);
-      await reviewWorkflow.provideFeedback({
-        sessionId: workSessionId,
-        submissionId: latest.id,
-        diffSha256: latest.diffSha256,
-        reviewEpoch: latest.reviewEpoch,
-        verdict: "approve",
-        comments: "Automatically approved after current trusted mission verification.",
-        invocationOrigin: "internal_supervisor",
-        reviewerId: "supervisor-runtime",
-        completionReportSha256: missionLedger.getCompletionReportHash(workSessionId, { submissionId: latest.id, ...submissionSnapshotFields(latest), reviewEpoch: latest.reviewEpoch }),
-      });
-    },
+    onApprove: (workSessionId) => approvalService.approveIfAuthorized(workSessionId),
   });
   supervisorRuntime.start();
 

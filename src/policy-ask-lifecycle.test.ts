@@ -31,6 +31,7 @@ writeFileSync(join(root, "marker.txt"), "ask-mode-marker\n");
 
 const reviewerToken = "ask-mode-reviewer-token-that-is-long-enough";
 const config = loadConfig({
+  KONTROL_APPROVAL_PRESENTATION_ENFORCEMENT: "off", // gate covered by policy-approval-presentation.test.ts
   KONTROL_CONFIG_DIR: configDir,
   KONTROL_ALLOWED_ROOTS: rootParent,
   KONTROL_STATE_DIR: stateDir,

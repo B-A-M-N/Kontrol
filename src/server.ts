@@ -77,10 +77,15 @@ import { createScheduledJobStore } from "./scheduling/scheduled-job-store.js";
 import { createReviewRouteStore } from "./review-handoff/route-store.js";
 import { createReviewThreadStore } from "./review-thread/thread-store.js";
 import { createReviewerJobStore } from "./review-thread/reviewer-job-store.js";
-import { createReviewerBrowserController } from "./review-browser/browser-controller.js";
+import { createReviewerBrowserController, createWebUiProjectBrowserAdapter } from "./review-browser/browser-controller.js";
+import { createWebUiProjectBindingStore } from "./webui-projects/store.js";
+import { createWebUiProjectService } from "./webui-projects/service.js";
+import { createWebUiReviewBootstrap } from "./webui-projects/bootstrap.js";
 import { createReviewerTurnDispatcher } from "./review-browser/turn-dispatcher.js";
 import { probeAgent, setDefaultAcpTimeout } from "./acp-gateway.js";
 import { createSupervisorRuns } from "./supervisor-runs.js";
+import { createSupervisorModelDecisionStore } from "./supervisor-model/decision-store.js";
+import { readMcpServerVersion } from "./mcp/tool-logging.js";
 import { shutdownMissionVerifiers } from "./mission-verifier.js";
 import { createReviewWorkflowService, type ReviewWorkflowService } from "./review-workflow.js";
 import { databasePath, openDatabase, type DatabaseHandle } from "./db/client.js";
@@ -445,6 +450,17 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
           .map(([name]) => name),
       };
     }),
+    inspectWebUiTransportReadiness: () => {
+      const resolved = webuiProjectService.resolveBrowserProfile(undefined, { requireAuthenticated: false });
+      return {
+        browserControllerAvailable: Boolean(reviewBrowserController),
+        projectAdapterAvailable: webuiProjectService.hasBrowserAdapter,
+        defaultBrowserProfileConfigured: Boolean(config.webuiBrowserProfileId),
+        defaultBrowserProfileExists: resolved.ok,
+        defaultBrowserProfileAuthState: resolved.ok ? resolved.authState : undefined,
+        toolSurfaceAssurance: checkWebUiToolSurfaceAssurance(),
+      };
+    },
   };
   let revokeWorkSessionGrants: ((workSessionId: string) => void) | undefined;
   const workSessions = createWorkSessionManager(db, {
@@ -488,6 +504,9 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       const event = eventStore.appendEvent({ type, sessionId, payload }, { publish: false });
       eventStore.publishEvents([event]);
     },
+    onSupervisorAttemptClaimed: (decisionId) => {
+      createSupervisorModelDecisionStore(db).recordAttemptStart(decisionId);
+    },
   });
   const reviewBrowserController = createReviewerBrowserController({
     database: db,
@@ -495,7 +514,45 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     dispatchOutbox,
     chromePath: config.reviewBrowserChromePath,
   });
-  const reviewerTurnDispatcher = createReviewerTurnDispatcher({ outbox: dispatchOutbox, jobs: reviewBrowserJobs, browser: reviewBrowserController });
+  const webuiProjectStore = createWebUiProjectBindingStore(db);
+  // Item #7: Transition any expired provisioning leases left behind by a prior crash to `uncertain`.
+  webuiProjectStore.reconcileExpiredProvisioning();
+  const webuiProjectBrowserAdapter = createWebUiProjectBrowserAdapter(reviewBrowserController);
+  const webuiProjectService = createWebUiProjectService({
+    database: db,
+    store: webuiProjectStore,
+    defaultBrowserProfileId: config.webuiBrowserProfileId,
+    browserAdapter: webuiProjectBrowserAdapter,
+  });
+  const webuiReviewBootstrap = createWebUiReviewBootstrap({
+    database: db,
+    webuiProjectService,
+    reviewRoutes,
+    reviewThreads,
+    reviewBrowserController,
+  });
+  const checkWebUiToolSurfaceAssurance = (): "qualified" | "incompatible" | "unknown" => {
+    const webuiSessions = [...mcpSessions.values()].filter(
+      (s) => s.authSource === "webui_reviewer_token" && s.authenticatedPrincipalId === "webui-reviewer",
+    );
+    if (webuiSessions.length === 0) return "unknown";
+    const currentVersion = readMcpServerVersion();
+    const currentSessions = webuiSessions.filter((s) => !s.toolSurfaceVersion || s.toolSurfaceVersion === currentVersion);
+    const handshakes = currentSessions
+      .map((s) => s.toolCatalogHandshake)
+      .filter((h): h is NonNullable<typeof h> => Boolean(h));
+    if (handshakes.length === 0) return "unknown";
+    if (handshakes.some((h) => h.status === "accepted")) return "qualified";
+    if (handshakes.some((h) => h.status === "rejected")) return "incompatible";
+    return "unknown";
+  };
+  const reviewerTurnDispatcher = createReviewerTurnDispatcher({
+    outbox: dispatchOutbox,
+    jobs: reviewBrowserJobs,
+    browser: reviewBrowserController,
+    checkToolSurfaceAssurance: checkWebUiToolSurfaceAssurance,
+    requireQualifiedToolSurface: config.deploymentProfile === "webui_supervised",
+  });
   reviewerTurnDispatcher.start();
   const supervisorRuns = createSupervisorRuns(db);
   const approvalRequests = createApprovalRequestManager(db, {
@@ -558,9 +615,15 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     workspaces,
     reviewCheckpoints,
     missionLedger,
+    supervisorRuns,
     dispatchOutbox,
     reviewRoutes,
     reviewBrowserJobs,
+    onBrowserTargetsSettled: async (targets) => {
+      for (const target of targets) {
+        await reviewBrowserController.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
+      }
+    },
     interruptWorkSessionForCorrection: (workSessionId) => processSessions.interruptWorkSessionForCorrection(workSessionId),
   });
   // Shared live-waiter registry: the singleton dispatcher and every MCP client
@@ -798,6 +861,10 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       }
     },
     recordMcpConnectionEvent,
+    onWebUiToolSurfaceQualified: () => {
+      dispatchOutbox.resumeSuspendedByReason("reviewer.browser_turn.ready", "webui_tool_surface_unavailable");
+      void reviewerTurnDispatcher.drainOnce();
+    },
     trackSocketAbort,
     bearerAuth: () => bearerAuth,
     resourceServerUrl: () => resourceServerUrl,
@@ -847,6 +914,8 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       reviewThreads,
       reviewBrowserJobs,
       goalStore,
+      webuiProjectService,
+      webuiReviewBootstrap,
     ),
     mutationReceipts,
     workspaces,

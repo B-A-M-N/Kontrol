@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
-import { reviewBrowserTurns, reviewHandoffs, reviewRoutes, reviewThreads, reviewThreadMessages, type ReviewHandoffRow, type ReviewRouteRow } from "../db/schema.js";
+import { reviewBrowserTurns, reviewHandoffs, reviewRoutes, reviewThreads, reviewThreadMessages, reviewerContexts, type ReviewHandoffRow, type ReviewRouteRow } from "../db/schema.js";
+import { validateRouteProjectBinding } from "../webui-projects/validation.js";
 
 export type ReviewRouteMode = "pinned_conversation" | "isolated_review";
+export type ReviewRoutePurpose = "review_loop" | "supervisor_transport";
 export type ReviewRouteStatus = "active" | "paused" | "disabled" | "closed";
 export type ReviewDeliveryTransport = "mcp_app" | "native_cdp" | "manual";
 export type ReviewHandoffStatus =
@@ -24,13 +26,18 @@ export interface ReviewRoute {
   ownerContextId: string;
   installationId?: string;
   mode: ReviewRouteMode;
+  purpose: ReviewRoutePurpose;
   deliveryPolicy: "explicit_user_action" | "inbox_only";
   deliveryTransport: ReviewDeliveryTransport;
   browserProfileId?: string;
+  webuiProjectBindingId?: string;
+  webuiProjectBindingRevision?: number;
   pinnedConversationId?: string;
   skillId?: string;
   skillVersion?: string;
   skillConfigSha256?: string;
+  /** Item #12: Explicitly marks skill provenance as reviewer-asserted (not catalog-verified). */
+  skillProvenanceAssurance?: "reviewer_asserted_unverified";
   maxReviewRounds: number;
   completedReviewRounds: number;
   admittedReviewRounds: number;
@@ -70,14 +77,19 @@ export interface ConfigureReviewLoopInput {
   ownerContextId: string;
   enabled: boolean;
   mode: ReviewRouteMode;
+  purpose?: ReviewRoutePurpose;
   maxReviewRounds: number;
   pinnedConversationId?: string;
   expectedRevision?: number;
   deliveryTransport?: ReviewDeliveryTransport;
   browserProfileId?: string;
+  webuiProjectBindingId?: string;
+  webuiProjectBindingRevision?: number;
   skillId?: string;
   skillVersion?: string;
   skillConfigSha256?: string;
+  /** Item #12: Explicitly marks skill provenance as reviewer-asserted (not catalog-verified). */
+  skillProvenanceAssurance?: "reviewer_asserted_unverified";
 }
 
 export interface ReviewRouteStore {
@@ -104,6 +116,18 @@ export interface ReviewRouteStore {
     ownerContextId: string;
     reviewThreadId?: string;
     destinationConversationId?: string;
+    claimLeaseMs?: number;
+  }): ReviewHandoff;
+  /**
+   * Establish or recover an attempt-scoped handoff claim on behalf of an
+   * already-authorized native_cdp browser turn (ownerContextId = `webui-turn:<attemptId>`).
+   */
+  claimForBrowserTurn(input: {
+    handoffId: string;
+    reviewThreadId: string;
+    attemptId: string;
+    reviewerPrincipalId: string;
+    routeEpoch: number;
     claimLeaseMs?: number;
   }): ReviewHandoff;
   /**
@@ -145,13 +169,17 @@ function rowToRoute(row: ReviewRouteRow): ReviewRoute {
     ownerContextId: row.ownerContextId,
     installationId: row.installationId ?? undefined,
     mode: row.mode as ReviewRouteMode,
+    purpose: ((row.purpose as ReviewRoutePurpose | undefined) ?? "review_loop"),
     deliveryPolicy: row.deliveryPolicy as "explicit_user_action" | "inbox_only",
     deliveryTransport: row.deliveryTransport as ReviewDeliveryTransport,
     browserProfileId: row.browserProfileId ?? undefined,
+    webuiProjectBindingId: row.webuiProjectBindingId ?? undefined,
+    webuiProjectBindingRevision: row.webuiProjectBindingRevision ?? undefined,
     pinnedConversationId: row.pinnedConversationId ?? undefined,
     skillId: row.skillId ?? undefined,
     skillVersion: row.skillVersion ?? undefined,
     skillConfigSha256: row.skillConfigSha256 ?? undefined,
+    ...(row.skillId ? { skillProvenanceAssurance: "reviewer_asserted_unverified" as const } : {}),
     maxReviewRounds: row.maxReviewRounds,
     completedReviewRounds: row.completedReviewRounds,
     admittedReviewRounds: row.admittedReviewRounds,
@@ -201,6 +229,15 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
       .where(and(eq(reviewThreads.routeId, routeId), eq(reviewThreads.routeEpoch, routeEpoch), sql`${reviewThreads.status} != 'closed'`)).run();
     database.sqlite.prepare("update review_thread_activations set revoked_at = ? where route_id = ? and route_epoch = ? and consumed_at is null and revoked_at is null")
       .run(now, routeId, routeEpoch);
+    // P0.27: Revoke any review-thread-scoped ReviewerContextStore capabilities issued for this closed route epoch.
+    database.sqlite.prepare(`
+      update reviewer_contexts
+      set revoked_at = ?
+      where scope_kind = 'review_thread'
+        and route_epoch = ?
+        and scope_ref in (select id from review_threads where route_id = ? and route_epoch = ?)
+        and revoked_at is null
+    `).run(now, routeEpoch, routeId, routeEpoch);
     database.db.update(reviewHandoffs).set({
       status: "superseded",
       claimedByPrincipalId: null,
@@ -304,6 +341,23 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
       const requestedTransport = input.deliveryTransport ?? "mcp_app";
       const requestedProfileId = requestedTransport === "native_cdp" ? input.browserProfileId : undefined;
       if (requestedTransport === "native_cdp" && !requestedProfileId) throw new Error("Native CDP review delivery requires an explicitly selected browser profile.");
+      // P0.26 / Item #10: Project-bound routes require an explicit webuiProjectBindingRevision.
+      if (input.webuiProjectBindingId) {
+        if (input.webuiProjectBindingRevision === undefined) {
+          throw new Error("Project-bound review routes require an explicit webuiProjectBindingRevision.");
+        }
+        const checked = validateRouteProjectBinding({
+          database,
+          bindingId: input.webuiProjectBindingId,
+          expectedBindingRevision: input.webuiProjectBindingRevision,
+          expectedBrowserProfileId: requestedProfileId,
+          workSessionId: input.workSessionId,
+          requireVerifiedIsolation: true,
+        });
+        if (!checked.ok) {
+          throw new Error(`Invalid WebUI Project binding for review route (${checked.code}): ${checked.message}`);
+        }
+      }
       const now = new Date().toISOString();
       const configured = database.sqlite.transaction((): ReviewRoute => {
         const existing = getRouteBySession(input.workSessionId);
@@ -316,9 +370,12 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
             ownerContextId: input.ownerContextId,
             installationId: options.installationId ?? null,
             mode: input.mode,
+            purpose: input.purpose ?? "review_loop",
             deliveryPolicy: "explicit_user_action",
             deliveryTransport: requestedTransport,
             browserProfileId: requestedProfileId ?? null,
+            webuiProjectBindingId: input.webuiProjectBindingId ?? null,
+            webuiProjectBindingRevision: input.webuiProjectBindingRevision ?? null,
             pinnedConversationId: input.pinnedConversationId ?? null,
             skillId: skillId ?? null,
             skillVersion: skillVersion ?? null,
@@ -359,7 +416,28 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         const changedProvenance = (skillId ?? null) !== (existing.skillId ?? null)
           || (skillVersion ?? null) !== (existing.skillVersion ?? null)
           || (skillConfigSha256 ?? null) !== (existing.skillConfigSha256 ?? null);
-        const changesGeneration = changedMode || changedTransport || changedBudget || changedProvenance
+        const nextProjectBindingId = input.webuiProjectBindingId !== undefined
+          ? (input.webuiProjectBindingId || undefined)
+          : existing.webuiProjectBindingId;
+        const nextProjectBindingRevision = input.webuiProjectBindingRevision !== undefined
+          ? input.webuiProjectBindingRevision
+          : (nextProjectBindingId === existing.webuiProjectBindingId ? existing.webuiProjectBindingRevision : undefined);
+        const changedProjectBinding = (nextProjectBindingId ?? null) !== (existing.webuiProjectBindingId ?? null)
+          || (nextProjectBindingRevision ?? null) !== (existing.webuiProjectBindingRevision ?? null);
+        if (changedProjectBinding) {
+          // P0: Do not change WebUI Project binding while an irreversible browser turn is in flight.
+          const activeThread = database.db.select({ id: reviewThreads.id }).from(reviewThreads)
+            .where(and(eq(reviewThreads.routeId, existing.id), eq(reviewThreads.routeEpoch, existing.routeEpoch))).get();
+          if (activeThread) {
+            const inFlight = database.sqlite.prepare(`select id, state from review_browser_turns
+              where review_thread_id = ? and state in ('dispatching', 'prompt_accepted', 'model_generating', 'generation_finished', 'awaiting_feedback', 'uncertain')
+              limit 1`).get(activeThread.id) as { id: string; state: string } | undefined;
+            if (inFlight) {
+              throw new Error(`Cannot change WebUI Project binding while browser turn ${inFlight.id} is in irreversible state "${inFlight.state}"; settle or reconcile first.`);
+            }
+          }
+        }
+        const changesGeneration = changedMode || changedTransport || changedBudget || changedProvenance || changedProjectBinding
           || (input.enabled && existing.status === "disabled")
           || (!input.enabled && existing.status !== "disabled");
         if (changesGeneration) supersedeRouteEpoch(existing.id, existing.routeEpoch, now);
@@ -367,6 +445,8 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
           mode: input.mode,
           deliveryTransport: nextTransport,
           browserProfileId: nextProfileId ?? null,
+          webuiProjectBindingId: nextProjectBindingId ?? null,
+          webuiProjectBindingRevision: nextProjectBindingRevision ?? null,
           pinnedConversationId: input.pinnedConversationId ?? null,
           skillId: skillId ?? null,
           skillVersion: skillVersion ?? null,
@@ -427,6 +507,9 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         const route = getRouteBySession(input.workSessionId);
         if (!route || route.status === "closed" || route.status === "disabled") throw new Error("Review route is not active.");
         if (route.status !== "active") throw new Error(`Review route is ${route.status}.`);
+        if (route.purpose !== "review_loop") {
+          throw new Error(`Review route ${route.id} has purpose "${route.purpose}"; review handoffs require purpose="review_loop".`);
+        }
         const existing = getHandoffBySubmission(input.workSessionId, input.submissionId, input.reviewEpoch);
         if (existing) {
           if (existing.snapshotKind !== input.snapshotKind || existing.snapshotRef !== input.snapshotRef || existing.diffSha256 !== input.diffSha256) {
@@ -562,6 +645,53 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
           .where(and(eq(reviewThreadMessages.handoffId, input.handoffId), eq(reviewThreadMessages.threadId, thread.id))).run();
         const row = database.db.select().from(reviewHandoffs).where(eq(reviewHandoffs.id, input.handoffId)).get();
         if (!row) throw new Error("Review handoff disappeared after claim.");
+        return rowToHandoff(row);
+      })();
+    },
+
+    claimForBrowserTurn(input) {
+      const ownerContextId = `webui-turn:${input.attemptId}`;
+      return database.sqlite.transaction(() => {
+        const handoff = getHandoffById(input.handoffId);
+        if (!handoff) throw new Error(`Unknown review handoff: ${input.handoffId}`);
+        const route = getRouteBySession(handoff.workSessionId);
+        if (!route || route.status !== "active" || route.routeEpoch !== input.routeEpoch || route.deliveryTransport !== "native_cdp") {
+          throw new Error("Native CDP review route is not active for this browser turn.");
+        }
+        if (handoff.routeEpoch !== input.routeEpoch) {
+          throw new Error("Review handoff route epoch does not match browser turn.");
+        }
+        const nowDate = new Date();
+        const now = nowDate.toISOString();
+        const leaseMs = Math.max(1_000, Math.min(input.claimLeaseMs ?? 15 * 60_000, 60 * 60_000));
+        const claimExpiresAt = new Date(nowDate.getTime() + leaseMs).toISOString();
+        if (handoff.status === "claimed") {
+          if (handoff.claimedByOwnerContextId === ownerContextId && handoff.claimedByPrincipalId === input.reviewerPrincipalId) {
+            return handoff;
+          }
+          const expired = Boolean(handoff.claimExpiresAt) && Date.parse(handoff.claimExpiresAt!) <= nowDate.getTime();
+          if (!expired) {
+            throw new Error("Review handoff already has a live reviewer claim.");
+          }
+        } else if (!["ready", "awaiting_attachment"].includes(handoff.status)) {
+          throw new Error(`Review handoff is in non-claimable state "${handoff.status}".`);
+        }
+        const updated = database.db.update(reviewHandoffs).set({
+          status: "claimed",
+          claimedByPrincipalId: input.reviewerPrincipalId,
+          claimedByOwnerContextId: ownerContextId,
+          claimedAt: now,
+          claimExpiresAt,
+          revision: handoff.revision + 1,
+        }).where(and(
+          eq(reviewHandoffs.id, handoff.id),
+          eq(reviewHandoffs.revision, handoff.revision),
+        )).run();
+        if (updated.changes !== 1) throw new Error("Review handoff claim conflict for browser turn.");
+        database.db.update(reviewThreadMessages).set({ status: "reviewer_claimed", revision: sql`${reviewThreadMessages.revision} + 1`, updatedAt: now })
+          .where(and(eq(reviewThreadMessages.handoffId, input.handoffId), eq(reviewThreadMessages.threadId, input.reviewThreadId))).run();
+        const row = database.db.select().from(reviewHandoffs).where(eq(reviewHandoffs.id, input.handoffId)).get();
+        if (!row) throw new Error("Review handoff disappeared after browser-turn claim.");
         return rowToHandoff(row);
       })();
     },

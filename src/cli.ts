@@ -46,7 +46,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { completePtyReviewMutationId, getOrCreatePtyReviewMutationId, readPtyMessagePost, readPtyMessageReply, readPtyReviewFeedback, readPtyReviewMutationId, readPtyReviewMutationIntent, readPtyReviewSubmission } from "./pty-review-cli.js";
 
-type Command = "serve" | "up" | "init" | "doctor" | "config" | "service" | "snapshots" | "review-loop" | "review" | "message" | "agent" | "ingress" | "help" | "version";
+type Command = "serve" | "up" | "init" | "doctor" | "config" | "service" | "snapshots" | "review-loop" | "review" | "message" | "agent" | "ingress" | "webui" | "help" | "version";
 const require = createRequire(import.meta.url);
 const SUPPORTED_NODE_RANGE = ">=22.19 <23 || >=24 <25 || >=26 <27";
 
@@ -124,6 +124,11 @@ async function main(argv: string[]): Promise<void> {
     case "ingress":
       await runIngressCommand(args);
       return;
+    case "webui": {
+      const { runWebUiCommand } = await import("./cli/webui-setup.js");
+      await runWebUiCommand(args);
+      return;
+    }
     case "help":
       printHelp();
       return;
@@ -141,6 +146,7 @@ function normalizeCommand(command: string | undefined): Command {
   if (command === "message") return "message";
   if (command === "agent") return "agent";
   if (command === "ingress") return "ingress";
+  if (command === "webui") return "webui";
   if (command === "help" || command === "--help" || command === "-h") return "help";
   if (command === "version" || command === "--version" || command === "-v") return "version";
   throw new Error(`Unknown command: ${command}`);

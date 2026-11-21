@@ -48,6 +48,7 @@ const approvalGates = new Map<string, ApprovalGate>();
 const parkedWatchers = new Set<string>();
 const toolCalls: FakeToolCall[] = [];
 const provideCalls: FakeToolCall[] = [];
+const acknowledgeCalls: FakeToolCall[] = [];
 
 function ok(structuredContent: Record<string, unknown>) {
   return { isError: false, content: [], structuredContent };
@@ -83,6 +84,15 @@ function approvalRecord(approvalId: string, workspaceId: string, options?: Array
       { id: "approve_workspace", label: "Approve Workspace", effect: "approve", scope: "workspace" },
       { id: "deny", label: "Deny", effect: "deny" },
     ],
+    // Authoritative listings carry the server-issued presentation delivery; the
+    // UI must report and acknowledge it before a decision is accepted.
+    presentation: {
+      state: "delivery_pending",
+      reviewerContextId: "stateful-reviewer:test",
+      deliveryCorrelationId: `apd_${approvalId}`,
+      deliveryRequestedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    },
   };
 }
 
@@ -181,6 +191,35 @@ const fakeApp = {
       provideCalls.push({ name, arguments: args });
       return ok({ status: "recorded", approvalId: String(args.approvalId ?? "") });
     }
+    if (name === "report_approval_presentation") {
+      return ok({
+        status: "presented",
+        approvalId: String(args.approvalId ?? ""),
+        presentation: {
+          state: "presented",
+          reviewerContextId: String(args.reviewerContextId ?? ""),
+          deliveryCorrelationId: String(args.deliveryCorrelationId ?? ""),
+          presentationCorrelationId: `presentation-${String(args.deliveryCorrelationId ?? "")}`,
+          uiGeneration: String(args.uiGeneration ?? ""),
+          presentedAt: new Date().toISOString(),
+        },
+      });
+    }
+    if (name === "acknowledge_approval_presentation") {
+      acknowledgeCalls.push({ name, arguments: args });
+      return ok({
+        status: "acknowledged",
+        approvalId: String(args.approvalId ?? ""),
+        presentation: {
+          state: "acknowledged",
+          reviewerContextId: String(args.reviewerContextId ?? ""),
+          deliveryCorrelationId: String(args.deliveryCorrelationId ?? ""),
+          presentationCorrelationId: String(args.presentationCorrelationId ?? ""),
+          uiGeneration: String(args.uiGeneration ?? ""),
+          acknowledgedAt: new Date().toISOString(),
+        },
+      });
+    }
     if (name === "get_work_session_snapshot") {
       return ok({ sessionId: String(args.sessionId ?? ""), workspaceSessionId: "", status: "in_progress", lastSeq: 0, recentActivity: [], hasMission: false, agentMessages: [] });
     }
@@ -205,6 +244,7 @@ async function freshApp(tag: string): Promise<any> {
   // over from another scenario.
   toolCalls.length = 0;
   provideCalls.length = 0;
+  acknowledgeCalls.length = 0;
   approvalGates.clear();
   const mod = await import(`./workspace-app.js?approval-acceptance=${tag}`);
   const harness = (mod as { __workspaceAppTest: any }).__workspaceAppTest;
@@ -318,6 +358,21 @@ function approvalEvent(seq: number, approvalId: string, workspaceId: string) {
   );
   app.selectWorkSession(centerId("ws-overlap"));
   await settle();
+  // An event-delivered approval has no presentation delivery yet, so its
+  // decision stays blocked. The server's authoritative listing supplies the
+  // delivery correlation; only then can the UI report and acknowledge it.
+  secondListing.resolveWith({
+    approvals: [approvalRecord("approval-overlap-old", "ws-overlap"), approvalRecord("approval-overlap-b", "ws-overlap")],
+  });
+  await settle();
+  await settle();
+  // A new listing is now in flight and must not resurrect the decision below.
+  const thirdListing = hangApprovalListing("ws-overlap");
+  fakeApp.emit("toolresult", approvalRequiredToolResult("ws-overlap", "approval-overlap-old"));
+  await waitForAssertion(
+    () => toolCalls.filter((call) => call.name === "list_pending_approvals" && call.arguments?.workspaceId === "ws-overlap").length >= 4,
+    "the third listing request starts",
+  );
   const approveButtons = [...document.querySelectorAll<HTMLButtonElement>(".approval-card .feedback-btn")];
   assert.ok(approveButtons.length >= 2, "precondition: the newer approvals render actionable options");
   // Decide the specific newer approval through its own card's control.
@@ -329,6 +384,8 @@ function approvalEvent(seq: number, approvalId: string, workspaceId: string) {
   approveB.click();
   await settle();
   assert.equal(provideCalls.length, 1, "the reviewer's decision is submitted exactly once");
+  assert.equal(acknowledgeCalls.length, 1, "the presentation is acknowledged before the decision");
+  assert.equal(acknowledgeCalls[0].arguments?.approvalId, "approval-overlap-b", "the acknowledgement binds the decided approval");
   assert.equal(provideCalls[0].arguments?.approvalId, "approval-overlap-b", "the decision binds the decided approval");
   assert.equal(provideCalls[0].arguments?.decision, "approve");
   assert.equal(
@@ -336,7 +393,7 @@ function approvalEvent(seq: number, approvalId: string, workspaceId: string) {
     false,
     "precondition: the resolved approval is gone locally",
   );
-  secondListing.resolveWith({
+  thirdListing.resolveWith({
     approvals: [approvalRecord("approval-overlap-old", "ws-overlap"), approvalRecord("approval-overlap-b", "ws-overlap")],
   });
   await settle();

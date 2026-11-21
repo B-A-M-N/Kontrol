@@ -306,6 +306,7 @@ writeFileSync(
   JSON.stringify({
     ownerToken: "persisted-owner-token-long-enough",
   }),
+  { mode: 0o600 },
 );
 
 const fileConfig = loadConfig({ KONTROL_CONFIG_DIR: configDir });
@@ -336,7 +337,7 @@ for (const roots of [undefined, "", "   "]) {
 }
 const persistedEmptyRootsDir = mkdtempSync(join(tmpdir(), "kontrol-persisted-empty-roots-"));
 writeFileSync(join(persistedEmptyRootsDir, "config.json"), JSON.stringify({ allowedRoots: [] }));
-writeFileSync(join(persistedEmptyRootsDir, "auth.json"), JSON.stringify({ ownerToken: "persisted-roots-owner-token-long-enough" }));
+writeFileSync(join(persistedEmptyRootsDir, "auth.json"), JSON.stringify({ ownerToken: "persisted-roots-owner-token-long-enough" }), { mode: 0o600 });
 assert.throws(
   () => loadConfig({ KONTROL_CONFIG_DIR: persistedEmptyRootsDir }),
   /KONTROL_ALLOWED_ROOTS must contain at least one explicit directory/,

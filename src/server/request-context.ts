@@ -77,6 +77,7 @@ export interface McpHttpDeps {
   readonly recordUnknownSessionRequest?: (sessionId: string) => void;
   readonly recordFreshInitialization?: (reconnected: boolean, durationMs?: number) => void;
   readonly recordMcpConnectionEvent?: (event: { kind: string; sessionId?: string; requestId?: string; operationId?: string; requestKind?: string; toolName?: string; failureClass?: string; durationMs?: number }) => void;
+  readonly onWebUiToolSurfaceQualified?: () => void;
   readonly workspaceAppResourceMetrics: { currentHashed: number; previousHashed: number; staleHashMisses: number; openAiCompatibility: number; legacyKontrol: number; devDesktopMigration: number };
   trackSocketAbort(socket: Socket, controller: AbortController): () => void;
   bearerAuth(): ((req: Request, res: Response, next: (error?: unknown) => void) => void) | undefined;

@@ -321,6 +321,7 @@ export const workSessions = sqliteTable("work_sessions", {
   runtimeState: text("runtime_state").notNull().default("pending"),
   runtimeClassifiedAt: text("runtime_classified_at"),
   completionPolicy: text("completion_policy").notNull().default("agent_completion"),
+  workflowMode: text("workflow_mode").notNull().default("direct"),
   reviewEpoch: integer("review_epoch").notNull().default(0),
   submittedBy: text("submitted_by").notNull(),
   /** Trusted conversation/transport owner that created this durable session. */
@@ -781,6 +782,7 @@ export const supervisorRuns = sqliteTable("supervisor_runs", {
   failureFingerprintSetJson: text("failure_fingerprint_set_json").notNull().default("{}"),
   deadlineAt: text("deadline_at"),
   autonomyMode: text("autonomy_mode").notNull().default("manual"), approvalMode: text("approval_mode").notNull().default("human_required"),
+  decisionMode: text("decision_mode").notNull().default("deterministic"),
   createdAt: text("created_at").notNull(), updatedAt: text("updated_at").notNull(),
 }, (table) => [
   uniqueIndex("supervisor_runs_mission_unique").on(table.missionId),
@@ -800,6 +802,63 @@ export const supervisorProgressSnapshots = sqliteTable("supervisor_progress_snap
   createdAt: text("created_at").notNull(),
 }, (table) => [index("supervisor_progress_run_idx").on(table.supervisorRunId, table.cycleNumber)]);
 export type SupervisorProgressSnapshotRow = typeof supervisorProgressSnapshots.$inferSelect;
+
+export const supervisorModelDecisions = sqliteTable("supervisor_model_decisions", {
+  id: text("id").primaryKey(),
+  supervisorRunId: text("supervisor_run_id").notNull().references(() => supervisorRuns.id, { onDelete: "cascade" }),
+  workSessionId: text("work_session_id").notNull().references(() => workSessions.id, { onDelete: "cascade" }),
+  missionId: text("mission_id").notNull().references(() => missionContracts.id, { onDelete: "cascade" }),
+  supervisorRevision: integer("supervisor_revision").notNull(),
+  cycleNumber: integer("cycle_number").notNull(),
+  submissionId: text("submission_id").notNull(),
+  reviewEpoch: integer("review_epoch").notNull(),
+  snapshotKind: text("snapshot_kind"),
+  snapshotRef: text("snapshot_ref"),
+  diffSha256: text("diff_sha256"),
+  decisionMode: text("decision_mode").notNull(),
+  provider: text("provider").notNull(),
+  endpointIdentity: text("endpoint_identity").notNull(),
+  model: text("model").notNull(),
+  promptSchemaVersion: text("prompt_schema_version").notNull(),
+  inputSha256: text("input_sha256").notNull(),
+  logicalRequestKey: text("logical_request_key").notNull(),
+  inspectionComplete: integer("inspection_complete").notNull().default(1),
+  inputTruncated: integer("input_truncated").notNull().default(0),
+  inputDeliveredAt: text("input_delivered_at"),
+  inputDeliveredSha256: text("input_delivered_sha256"),
+  inputDeliveryAttemptId: text("input_delivery_attempt_id"),
+  dispatchState: text("dispatch_state").notNull().default("pending"),
+  attemptCount: integer("attempt_count").notNull().default(0),
+  providerResponseId: text("provider_response_id"),
+  responseSha256: text("response_sha256"),
+  normalizedDecisionJson: text("normalized_decision_json"),
+  lastErrorCategory: text("last_error_category"),
+  lastError: text("last_error"),
+  createdAt: text("created_at").notNull(),
+  startedAt: text("started_at"),
+  sentAt: text("sent_at"),
+  completedAt: text("completed_at"),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  uniqueIndex("supervisor_model_decisions_logical_key_unique").on(table.logicalRequestKey),
+  index("supervisor_model_decisions_run_idx").on(table.supervisorRunId, table.createdAt),
+  index("supervisor_model_decisions_session_idx").on(table.workSessionId, table.createdAt),
+]);
+export type SupervisorModelDecisionRow = typeof supervisorModelDecisions.$inferSelect;
+
+/**
+ * Immutable persisted canonical supervisor decision input packet (P0).
+ * Keyed by decisionId so get_supervisor_decision_input serves the exact bytes
+ * hashed at creation time rather than rebuilding from mutable live projections.
+ */
+export const supervisorDecisionInputs = sqliteTable("supervisor_decision_inputs", {
+  decisionId: text("decision_id").primaryKey().references(() => supervisorModelDecisions.id, { onDelete: "cascade" }),
+  canonicalInputJson: text("canonical_input_json").notNull(),
+  canonicalInputBytes: integer("canonical_input_bytes").notNull(),
+  inputSha256: text("input_sha256").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+export type SupervisorDecisionInputRow = typeof supervisorDecisionInputs.$inferSelect;
 
 export const missionCompletionReports = sqliteTable("mission_completion_reports", {
   id: text("id").primaryKey(),
@@ -1035,9 +1094,12 @@ export const reviewRoutes = sqliteTable("review_routes", {
   ownerContextId: text("owner_context_id").notNull(),
   installationId: text("installation_id"),
   mode: text("mode").notNull().default("isolated_review"),
+  purpose: text("purpose").notNull().default("review_loop"),
   deliveryPolicy: text("delivery_policy").notNull().default("explicit_user_action"),
   deliveryTransport: text("delivery_transport").notNull().default("mcp_app"),
   browserProfileId: text("browser_profile_id"),
+  webuiProjectBindingId: text("webui_project_binding_id"),
+  webuiProjectBindingRevision: integer("webui_project_binding_revision"),
   pinnedConversationId: text("pinned_conversation_id"),
   skillId: text("skill_id"),
   skillVersion: text("skill_version"),
@@ -1171,7 +1233,18 @@ export const reviewBrowserTurns = sqliteTable("review_browser_turns", {
   reviewThreadId: text("review_thread_id").notNull(),
   routeEpoch: integer("route_epoch").notNull(),
   profileId: text("profile_id").notNull(),
-  conversationFingerprint: text("conversation_fingerprint").notNull(),
+  webuiProjectBindingId: text("webui_project_binding_id"),
+  webuiProjectBindingRevision: integer("webui_project_binding_revision"),
+  projectContextRevision: integer("project_context_revision"),
+  projectContextSha256: text("project_context_sha256"),
+  projectPolicyReceiptSha256: text("project_policy_receipt_sha256"),
+  projectPolicyVerifiedAt: text("project_policy_verified_at"),
+  conversationPolicy: text("conversation_policy").notNull().default("pinned"),
+  conversationFingerprint: text("conversation_fingerprint"),
+  attemptConversationUrl: text("attempt_conversation_url"),
+  attemptConversationKey: text("attempt_conversation_key"),
+  attemptTargetId: text("attempt_target_id"),
+  observedModelLabel: text("observed_model_label"),
   bindingRevision: integer("binding_revision"),
   attemptNumber: integer("attempt_number").notNull(),
   browserGeneration: integer("browser_generation"),
@@ -1230,6 +1303,9 @@ export const reviewBrowserProfiles = sqliteTable("review_browser_profiles", {
   mode: text("mode").notNull().default("headed"),
   status: text("status").notNull().default("stopped"),
   authState: text("auth_state").notNull().default("unknown"),
+  authRevision: integer("auth_revision").notNull().default(1),
+  accountIdentitySha256: text("account_identity_sha256"),
+  accountIdentityAssurance: text("account_identity_assurance").notNull().default("unverified"),
   generation: integer("generation").notNull().default(0),
   browserReadyAt: text("browser_ready_at"),
   lastVerifiedAt: text("last_verified_at"),
@@ -1245,6 +1321,51 @@ export const reviewBrowserProfiles = sqliteTable("review_browser_profiles", {
 }, (table) => [
   index("review_browser_profiles_owner_idx").on(table.ownerPrincipalId, table.status),
 ]);
+
+/**
+ * Durable 1:1/profile binding between a local Kontrol workspace_projects row
+ * and a remote WebUI Project (e.g. ChatGPT Project with Project-only memory).
+ */
+export const webuiProjectBindings = sqliteTable("webui_project_bindings", {
+  id: text("id").primaryKey(),
+  workspaceProjectId: text("workspace_project_id").notNull().references(() => workspaceProjects.id, { onDelete: "cascade" }),
+  browserProfileId: text("browser_profile_id").notNull().references(() => reviewBrowserProfiles.id, { onDelete: "cascade" }),
+  provider: text("provider").notNull().default("chatgpt"),
+  webuiProjectKey: text("webui_project_key"),
+  webuiProjectUrl: text("webui_project_url"),
+  webuiProjectTitle: text("webui_project_title"),
+  projectFingerprint: text("project_fingerprint"),
+  localProjectIncarnationSha256: text("local_project_incarnation_sha256"),
+  contextPolicyVersion: integer("context_policy_version").notNull().default(1),
+  contextPolicySha256: text("context_policy_sha256").notNull(),
+  memoryMode: text("memory_mode").notNull().default("unknown"),
+  memoryModeVerifiedAt: text("memory_mode_verified_at"),
+  contextIsolationAssurance: text("context_isolation_assurance").notNull().default("unverified"),
+  sharingStatus: text("sharing_status").notNull().default("unknown"),
+  verifiedAuthRevision: integer("verified_auth_revision"),
+  verifiedAccountIdentitySha256: text("verified_account_identity_sha256"),
+  accountIdentityAssurance: text("account_identity_assurance").notNull().default("unverified"),
+  provisioningNonce: text("provisioning_nonce"),
+  provisioningHolderId: text("provisioning_holder_id"),
+  provisioningLeaseExpiresAt: text("provisioning_lease_expires_at"),
+  suggestedTitle: text("suggested_title"),
+  lastError: text("last_error"),
+  provisioningStartedAt: text("provisioning_started_at"),
+  status: text("status").notNull().default("unbound"),
+  revision: integer("revision").notNull().default(1),
+  verifiedAt: text("verified_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  uniqueIndex("webui_project_bindings_local_profile_provider_unique")
+    .on(table.workspaceProjectId, table.browserProfileId, table.provider)
+    .where(sql`${table.status} not in ('detached', 'superseded')`),
+  uniqueIndex("webui_project_bindings_profile_provider_key_unique")
+    .on(table.browserProfileId, table.provider, table.webuiProjectKey)
+    .where(sql`${table.webuiProjectKey} is not null and ${table.status} not in ('detached', 'superseded')`),
+  index("webui_project_bindings_status_updated_idx").on(table.status, table.updatedAt),
+]);
+export type WebUiProjectBindingRow = typeof webuiProjectBindings.$inferSelect;
 
 /** Peer-pull jobs are durable local control-plane records, separate from ACP scheduled dispatch. */
 export const peerJobs = sqliteTable("peer_jobs", {

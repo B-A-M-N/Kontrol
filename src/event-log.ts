@@ -82,7 +82,7 @@ export interface EventStore {
  getLatestEventForSession(
    sessionId: string,
    type: string,
-   payloadMatch?: { field: "transferId" | "runId"; value: string },
+   payloadMatch?: { field: "transferId" | "runId" | "idempotencyKey"; value: string },
  ): EventStoreEvent | undefined;
 
  /** Exact adapter event lookup for idempotent retry handling. */
@@ -807,7 +807,7 @@ export function createEventStore(
   function getLatestEventForSession(
     sessionId: string,
     type: string,
-    payloadMatch?: { field: "transferId" | "runId"; value: string },
+    payloadMatch?: { field: "transferId" | "runId" | "idempotencyKey"; value: string },
   ): EventStoreEvent | undefined {
     const row = database.sqlite.prepare(`
       select id, seq, type, session_id, workspace_session_id, payload, created_at

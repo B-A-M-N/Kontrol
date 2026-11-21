@@ -57,6 +57,7 @@ export function canonicalIntentFingerprint(input: {
     supervisorInstructions?: string;
     autonomyMode?: AutonomyMode;
     approvalMode?: ApprovalMode;
+    decisionMode?: import("../supervisor-runs.js").SupervisorDecisionMode;
     maxWallTimeMinutes?: number;
     workOrder?: unknown;
   };
@@ -67,6 +68,7 @@ export function canonicalIntentFingerprint(input: {
       input.mission.objective, input.mission.desiredOutcome,
       input.mission.acceptanceCriteria, input.mission.supervisorInstructions,
       input.mission.autonomyMode, input.mission.approvalMode,
+      input.mission.decisionMode ?? null,
       input.mission.maxWallTimeMinutes ?? null,
       input.mission.workOrder ?? null,
       input.missionBaseline ? [input.missionBaseline.baselineKind, input.missionBaseline.baselineRef, input.missionBaseline.baselineCommit] : null,
@@ -110,6 +112,8 @@ export interface DurableDispatchInput {
     outcomeExpectedBehavior?: string;
     autonomyMode?: AutonomyMode;
     approvalMode?: ApprovalMode;
+    decisionMode?: import("../supervisor-runs.js").SupervisorDecisionMode;
+    workflowMode?: "direct" | "kontrol_enforced";
     maxWallTimeMinutes?: number;
     workOrder?: WorkOrderInput;
   } | undefined;
@@ -262,6 +266,7 @@ export async function dispatchToRegisteredAgent(
       submittedBy: input.submittedBy ?? "webui",
       title: task.slice(0, 80),
       completionPolicy: input.mission ? "webui_approval_required" : input.completionPolicy ?? "webui_approval_required",
+      workflowMode: input.mission ? "kontrol_enforced" : undefined,
       ownerContextId: liveOwnerContextId(config) ?? config.principalId,
       principalId: livePrincipalId(config),
       taskKind,
@@ -454,6 +459,7 @@ export async function dispatchToRegisteredAgent(
         workspaceSessionId,
         autonomyMode: input.mission.autonomyMode,
         approvalMode: input.mission.approvalMode,
+        decisionMode: input.mission.decisionMode ?? config.serverConfig?.supervisorDecisionMode,
         maxWallTimeMs: input.mission.maxWallTimeMinutes ? input.mission.maxWallTimeMinutes * 60_000 : undefined,
       });
       config.missionLedger.createWorkOrder(mission.id, wsId, input.mission.workOrder ?? { objectiveForThisTurn: task });

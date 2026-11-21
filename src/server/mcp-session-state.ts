@@ -36,7 +36,7 @@ export interface McpSessionState {
   authenticatedRole: "worker" | "reviewer" | "client" | "peer";
   /** Stable authenticated principal used to namespace durable owner identity. */
   authenticatedPrincipalId?: string;
-  authSource: "oauth" | "reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
+  authSource: "oauth" | "reviewer_token" | "webui_reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
   /**
    * Listener that created this session; sessions never migrate between
    * listeners. REQUIRED (P2-1): the fence in mcp-http.ts compares

@@ -133,6 +133,25 @@ export const REQUIRED_WORKER_WORKFLOW_ACTIONS = Object.freeze([
   "update_audit_coverage",
 ]);
 
+/**
+ * Per-protocol required WebUI tool surfaces (P0-14 / P0-15).
+ * Admin controls (pause/resume/redrive/configure_review_loop) are intentionally
+ * excluded from automated model turn requirements.
+ */
+export const WEBUI_PROTOCOL_TOOL_REQUIREMENTS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  "kontrol.webui-supervisor-decision.v1": Object.freeze([
+    "get_supervisor_decision_input",
+    "submit_supervisor_decision",
+  ]),
+  "kontrol.webui-agent-message.v1": Object.freeze([
+    "resolve_agent_message",
+  ]),
+  "kontrol.review-browser-prompt.v1": Object.freeze([
+    "get_review_submission",
+    "provide_review_feedback",
+  ]),
+});
+
 export interface CatalogActionManifestComparison {
   serverCatalogSha256?: string;
   serverToolCount: number;

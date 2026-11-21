@@ -147,6 +147,12 @@ const migrations: Migration[] = [
   { version: 122, name: "work-session-audit-coverage", up: migrateWorkSessionAuditCoverage },
   { version: 123, name: "acp-report-delivery-ranges-and-ack", up: migrateAcpReportDeliveryRangesAndAck },
   { version: 124, name: "durable-approval-presentation-lifecycle", up: migrateApprovalPresentationLifecycle },
+  { version: 125, name: "cloud-supervisor-decision-mode-and-decisions", up: migrateCloudSupervisorDecisions },
+  { version: 126, name: "webui-guarded-supervisor-and-fresh-browser-turns", up: migrateWebUiGuardedSupervisorAndFreshTurns },
+  { version: 127, name: "supervisor-decision-input-delivery-receipts", up: migrateSupervisorDecisionInputDeliveryReceipts },
+  { version: 128, name: "webui-project-bindings-and-immutable-inputs", up: migrateWebUiProjectBindingsAndImmutableInputs },
+  { version: 129, name: "webui-project-binding-revision-and-tombstones", up: migrateWebUiProjectBindingRevisionAndTombstones },
+  { version: 130, name: "webui-project-turn-policy-and-route-purpose", up: migrateWebUiProjectTurnPolicyAndRoutePurpose },
 ];
 
 function migrateWorkspaceGoals(sqlite: Database.Database): void {
@@ -2634,7 +2640,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "mission_outcome_observations" | "agent_message_replies",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies",
   column: string,
   definition: string,
 ): void {
@@ -2735,4 +2741,219 @@ function migrateApprovalPresentationLifecycle(sqlite: Database.Database): void {
     create index if not exists approval_presentations_reviewer_idx
       on approval_presentations(reviewer_context_id, state);
   `);
+}
+
+function migrateCloudSupervisorDecisions(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "supervisor_runs", "decision_mode", "text not null default 'deterministic'");
+  sqlite.exec(`
+    create table if not exists supervisor_model_decisions (
+      id text primary key not null,
+      supervisor_run_id text not null references supervisor_runs(id) on delete cascade,
+      work_session_id text not null references work_sessions(id) on delete cascade,
+      mission_id text not null references mission_contracts(id) on delete cascade,
+      supervisor_revision integer not null,
+      cycle_number integer not null,
+      submission_id text not null,
+      review_epoch integer not null,
+      snapshot_kind text,
+      snapshot_ref text,
+      diff_sha256 text,
+      decision_mode text not null,
+      provider text not null,
+      endpoint_identity text not null,
+      model text not null,
+      prompt_schema_version text not null,
+      input_sha256 text not null,
+      logical_request_key text not null,
+      inspection_complete integer not null default 1,
+      input_truncated integer not null default 0,
+      dispatch_state text not null default 'pending',
+      attempt_count integer not null default 0,
+      provider_response_id text,
+      response_sha256 text,
+      normalized_decision_json text,
+      last_error_category text,
+      last_error text,
+      created_at text not null,
+      started_at text,
+      sent_at text,
+      completed_at text,
+      updated_at text not null
+    );
+    create unique index if not exists supervisor_model_decisions_logical_key_unique
+      on supervisor_model_decisions(logical_request_key);
+    create index if not exists supervisor_model_decisions_run_idx
+      on supervisor_model_decisions(supervisor_run_id, created_at);
+    create index if not exists supervisor_model_decisions_session_idx
+      on supervisor_model_decisions(work_session_id, created_at);
+  `);
+}
+
+function migrateWebUiGuardedSupervisorAndFreshTurns(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "work_sessions", "workflow_mode", "text not null default 'direct'");
+  // Rebuild review_browser_turns so conversation_fingerprint is nullable for
+  // fresh-context attempts (which do not have a conversation until ChatGPT
+  // creates /c/<id>) and add attempt-scoped conversation identity columns.
+  const cols = sqlite.prepare("pragma table_info(review_browser_turns)").all() as Array<{ name: string; notnull: number }>;
+  const hasConversationPolicy = cols.some((c) => c.name === "conversation_policy");
+  const fpNotNull = cols.find((c) => c.name === "conversation_fingerprint")?.notnull === 1;
+  if (!hasConversationPolicy || fpNotNull) {
+    sqlite.pragma("foreign_keys = off");
+    try {
+      sqlite.exec(`
+        create table review_browser_turns_v126 (
+          id text primary key not null,
+          review_message_id text not null references review_thread_messages(id) on delete cascade,
+          review_thread_id text not null,
+          route_epoch integer not null,
+          profile_id text not null,
+          conversation_policy text not null default 'pinned',
+          conversation_fingerprint text,
+          attempt_conversation_url text,
+          attempt_conversation_key text,
+          attempt_target_id text,
+          observed_model_label text,
+          binding_revision integer,
+          attempt_number integer not null,
+          browser_generation integer,
+          lease_owner text,
+          lease_token_sha256 text,
+          lease_expires_at text,
+          state text not null,
+          prompt_sha256 text not null,
+          baseline_user_message_count integer,
+          baseline_assistant_message_count integer,
+          submitted_at text,
+          generation_started_at text,
+          generation_started_observation_id text,
+          generation_finished_at text,
+          generation_finished_observation_id text,
+          feedback_committed_at text,
+          error_code text,
+          last_progress_at text,
+          created_at text not null
+        );
+        insert into review_browser_turns_v126 (
+          id, review_message_id, review_thread_id, route_epoch, profile_id,
+          conversation_policy, conversation_fingerprint, binding_revision,
+          attempt_number, browser_generation, lease_owner, lease_token_sha256,
+          lease_expires_at, state, prompt_sha256, baseline_user_message_count,
+          baseline_assistant_message_count, submitted_at, generation_started_at,
+          generation_started_observation_id, generation_finished_at,
+          generation_finished_observation_id, feedback_committed_at, error_code,
+          last_progress_at, created_at
+        )
+        select
+          id, review_message_id, review_thread_id, route_epoch, profile_id,
+          'pinned', conversation_fingerprint, binding_revision,
+          attempt_number, browser_generation, lease_owner, lease_token_sha256,
+          lease_expires_at, state, prompt_sha256, baseline_user_message_count,
+          baseline_assistant_message_count, submitted_at, generation_started_at,
+          generation_started_observation_id, generation_finished_at,
+          generation_finished_observation_id, feedback_committed_at, error_code,
+          last_progress_at, created_at
+        from review_browser_turns;
+        drop table review_browser_turns;
+        alter table review_browser_turns_v126 rename to review_browser_turns;
+        create unique index if not exists review_browser_turns_message_number_unique
+          on review_browser_turns(review_message_id, attempt_number);
+        create index if not exists review_browser_turns_state_lease_idx
+          on review_browser_turns(state, lease_expires_at);
+        create unique index if not exists review_browser_turns_message_active_unique
+          on review_browser_turns(review_message_id)
+          where state in ('leased', 'browser_ready', 'dispatching', 'prompt_accepted', 'model_generating', 'generation_finished', 'awaiting_feedback', 'uncertain');
+        create unique index if not exists review_browser_turns_thread_active_unique
+          on review_browser_turns(review_thread_id)
+          where state in ('leased', 'browser_ready', 'dispatching', 'prompt_accepted', 'model_generating', 'generation_finished', 'awaiting_feedback', 'uncertain');
+      `);
+    } finally {
+      sqlite.pragma("foreign_keys = on");
+    }
+  }
+}
+
+function migrateSupervisorDecisionInputDeliveryReceipts(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "supervisor_model_decisions", "input_delivered_at", "text");
+  addColumnIfMissing(sqlite, "supervisor_model_decisions", "input_delivered_sha256", "text");
+  addColumnIfMissing(sqlite, "supervisor_model_decisions", "input_delivery_attempt_id", "text");
+}
+
+function migrateWebUiProjectBindingsAndImmutableInputs(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "review_browser_profiles", "auth_revision", "integer not null default 1");
+  addColumnIfMissing(sqlite, "review_routes", "webui_project_binding_id", "text");
+  addColumnIfMissing(sqlite, "review_routes", "webui_project_binding_revision", "integer");
+  addColumnIfMissing(sqlite, "review_browser_turns", "webui_project_binding_id", "text");
+  addColumnIfMissing(sqlite, "review_browser_turns", "project_context_revision", "integer");
+  addColumnIfMissing(sqlite, "review_browser_turns", "project_context_sha256", "text");
+  sqlite.exec(`
+    create table if not exists supervisor_decision_inputs (
+      decision_id text primary key not null references supervisor_model_decisions(id) on delete cascade,
+      canonical_input_json text not null,
+      canonical_input_bytes integer not null,
+      input_sha256 text not null,
+      created_at text not null
+    );
+
+    create table if not exists webui_project_bindings (
+      id text primary key not null,
+      workspace_project_id text not null references workspace_projects(id) on delete cascade,
+      browser_profile_id text not null references review_browser_profiles(id) on delete cascade,
+      provider text not null default 'chatgpt',
+      webui_project_key text,
+      webui_project_url text,
+      webui_project_title text,
+      project_fingerprint text,
+      local_project_incarnation_sha256 text,
+      context_policy_version integer not null default 1,
+      context_policy_sha256 text not null,
+      memory_mode text not null default 'unknown',
+      memory_mode_verified_at text,
+      context_isolation_assurance text not null default 'unverified',
+      sharing_status text not null default 'unknown',
+      verified_auth_revision integer,
+      provisioning_nonce text,
+      suggested_title text,
+      last_error text,
+      provisioning_started_at text,
+      status text not null default 'unbound',
+      revision integer not null default 1,
+      verified_at text,
+      created_at text not null,
+      updated_at text not null
+    );
+
+    create unique index if not exists webui_project_bindings_local_profile_provider_unique
+      on webui_project_bindings(workspace_project_id, browser_profile_id, provider);
+    create unique index if not exists webui_project_bindings_profile_provider_key_unique
+      on webui_project_bindings(browser_profile_id, provider, webui_project_key)
+      where webui_project_key is not null;
+    create index if not exists webui_project_bindings_status_updated_idx
+      on webui_project_bindings(status, updated_at);
+  `);
+}
+
+function migrateWebUiProjectBindingRevisionAndTombstones(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "review_browser_turns", "webui_project_binding_revision", "integer");
+  sqlite.exec(`
+    drop index if exists webui_project_bindings_local_profile_provider_unique;
+    drop index if exists webui_project_bindings_profile_provider_key_unique;
+    create unique index if not exists webui_project_bindings_local_profile_provider_unique
+      on webui_project_bindings(workspace_project_id, browser_profile_id, provider)
+      where status not in ('detached', 'superseded');
+    create unique index if not exists webui_project_bindings_profile_provider_key_unique
+      on webui_project_bindings(browser_profile_id, provider, webui_project_key)
+      where webui_project_key is not null and status not in ('detached', 'superseded');
+  `);
+}
+
+function migrateWebUiProjectTurnPolicyAndRoutePurpose(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "review_routes", "purpose", "text not null default 'review_loop'");
+  addColumnIfMissing(sqlite, "review_browser_turns", "project_policy_receipt_sha256", "text");
+  addColumnIfMissing(sqlite, "review_browser_turns", "project_policy_verified_at", "text");
+  addColumnIfMissing(sqlite, "review_browser_profiles", "account_identity_sha256", "text");
+  addColumnIfMissing(sqlite, "review_browser_profiles", "account_identity_assurance", "text not null default 'unverified'");
+  addColumnIfMissing(sqlite, "webui_project_bindings", "verified_account_identity_sha256", "text");
+  addColumnIfMissing(sqlite, "webui_project_bindings", "account_identity_assurance", "text not null default 'unverified'");
+  addColumnIfMissing(sqlite, "webui_project_bindings", "provisioning_holder_id", "text");
+  addColumnIfMissing(sqlite, "webui_project_bindings", "provisioning_lease_expires_at", "text");
 }

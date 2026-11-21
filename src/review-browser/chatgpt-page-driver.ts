@@ -2,15 +2,18 @@ import { createHash } from "node:crypto";
 import type { CdpClient } from "./cdp-client.js";
 import { CdpCommandError } from "./cdp-client.js";
 import type { BoundReviewerTarget } from "./target-binding.js";
-import { canonicalReviewerConversation } from "./target-binding.js";
+import { canonicalReviewerConversation, reviewerConversationFingerprint } from "./target-binding.js";
 
 export type BrowserReadiness =
   | { status: "ready"; conversationUrl: string; conversationKey: string }
   | { status: "generation_active"; conversationUrl: string; conversationKey: string }
   | { status: "login_required" | "verification_required" | "identity_provider_rejected" | "identity_provider_unsupported_browser" | "session_expired" | "authentication_handoff_failed" | "connector_authorization_required" | "composer_unavailable" | "wrong_conversation" | "navigation_unconfirmed" | "browser_transport_failed" | "browser_disconnected"; detail?: string };
+export type FreshHomeReadiness =
+  | { status: "ready"; homeUrl: string }
+  | { status: "login_required" | "verification_required" | "identity_provider_rejected" | "identity_provider_unsupported_browser" | "session_expired" | "authentication_handoff_failed" | "connector_authorization_required" | "composer_unavailable" | "wrong_conversation" | "navigation_unconfirmed" | "browser_transport_failed" | "browser_disconnected"; detail?: string };
 export type AuthenticationFailure = "login_required" | "identity_provider_unsupported_browser" | "verification_required" | "session_expired" | "authentication_handoff_failed";
 export interface TurnBaseline { conversationKey: string; userMessageCount: number; assistantMessageCount: number; capturedAt: string }
-export type PromptSubmission = { status: "accepted"; submittedAt: string; conversationKey: string }
+export type PromptSubmission = { status: "accepted"; submittedAt: string; conversationKey: string; conversationUrl?: string; conversationFingerprint?: string }
   | { status: "rejected"; reason: string }
   | { status: "uncertain"; reason: string };
 export type GenerationState = "not_started" | "generating" | "finished" | "blocked" | "unknown";
@@ -47,17 +50,127 @@ const inspectPage = `(() => {
   if (['session expired','your session has expired'].some(x=>body.includes(x))) return {status:'session_expired'};
   if (['verify you are human','security check','complete the captcha','unusual activity'].some(x=>body.includes(x)) || document.querySelector('iframe[src*="captcha"],iframe[title*="challenge" i]')) return {status:'verification_required'};
   if (!url.startsWith('${ORIGIN}/')) return {status:'wrong_conversation'};
-  const match=path.match(/^\\/c\\/([A-Za-z0-9_-]{8,160})\\/?$/);
-  if (!match) return {status:'login_required'};
-  const conversation={url:'https://chatgpt.com/c/'+match[1],key:match[1]};
+  const projMatch=path.match(/^\\/g\\/(g-p-[A-Za-z0-9_-]{4,160})\\/c\\/([A-Za-z0-9_-]{8,160})\\/?$/);
+  const convMatch=projMatch ? null : path.match(/^\\/c\\/([A-Za-z0-9_-]{8,160})\\/?$/);
+  if (!projMatch && !convMatch) return {status:'login_required'};
+  const conversation = projMatch
+    ? {url:'https://chatgpt.com/g/'+projMatch[1]+'/c/'+projMatch[2], key:projMatch[2], projectKey:projMatch[1]}
+    : {url:'https://chatgpt.com/c/'+convMatch[1], key:convMatch[1]};
   if (select(${JSON.stringify(STOPS)}).length) return {status:'generation_active',...conversation};
   const composers=select(${JSON.stringify(COMPOSERS)});
   if (composers.length!==1 || composers[0].matches(':disabled') || composers[0].getAttribute('aria-disabled')==='true') return {status:'composer_unavailable'};
   return {status:'ready',...conversation};
 })()`;
 
+const inspectFreshHomePage = `(() => {
+  const url = location.href, parsed = new URL(url), path = parsed.pathname;
+  if (parsed.hostname.toLowerCase() === 'accounts.google.com') return {status:'identity_provider_rejected'};
+  if (!/(^|\\.)chatgpt\\.com$/i.test(parsed.hostname)) return {status:'wrong_conversation'};
+  const body = (document.body?.innerText || '').toLowerCase();
+  const visible = e => { const r=e.getBoundingClientRect(), s=getComputedStyle(e); return r.width>0 && r.height>0 && s.display!=='none' && s.visibility!=='hidden'; };
+  const select = selectors => { const set=new Set(); for (const s of selectors) for (const e of document.querySelectorAll(s)) if (visible(e)) set.add(e); return [...set]; };
+  if (/^\\/auth\\/(login|signin)|^\\/login/.test(path)) return {status:'login_required'};
+  if (['insecure browser','unsupported browser','browser may not be secure'].some(x=>body.includes(x))) return {status:'identity_provider_unsupported_browser'};
+  if (['session expired','your session has expired'].some(x=>body.includes(x))) return {status:'session_expired'};
+  if (['verify you are human','security check','complete the captcha','unusual activity'].some(x=>body.includes(x)) || document.querySelector('iframe[src*="captcha"],iframe[title*="challenge" i]')) return {status:'verification_required'};
+  if (['authorize connector','connect to','grant access to'].some(x=>body.includes(x)) && body.includes('kontrol')) return {status:'connector_authorization_required'};
+  if (!url.startsWith('${ORIGIN}/')) return {status:'wrong_conversation'};
+  const composers=select(${JSON.stringify(COMPOSERS)});
+  if (composers.length!==1 || composers[0].matches(':disabled') || composers[0].getAttribute('aria-disabled')==='true') return {status:'composer_unavailable'};
+  return {status:'ready', homeUrl: url};
+})()`;
+
 export class ChatGptPageDriver {
   constructor(private readonly cdp: CdpClient, private readonly target: BoundReviewerTarget) {}
+
+  async inspectFreshHome(): Promise<FreshHomeReadiness> {
+    try {
+      const value = await this.evaluate<{ status: string; homeUrl?: string }>(inspectFreshHomePage);
+      if (value.status !== "ready") {
+        return { status: value.status as Exclude<FreshHomeReadiness, { status: "ready" }>["status"] };
+      }
+      const observedUrl = value.homeUrl ?? `${ORIGIN}/`;
+      // Item #2 (TOCTOU fix): Verify exact expected fresh surface right now.
+      if (this.target.projectKey) {
+        const { ChatGptProjectIdentityParserV1 } = await import("./chatgpt-identity.js");
+        const parsed = ChatGptProjectIdentityParserV1.parseProject(observedUrl);
+        if (!parsed || parsed.projectKey !== this.target.projectKey || parsed.conversationKey) {
+          return { status: "wrong_conversation" };
+        }
+      } else {
+        try {
+          const u = new URL(observedUrl);
+          if (u.pathname !== "/" && u.pathname !== "") {
+            return { status: "wrong_conversation" };
+          }
+        } catch {
+          return { status: "wrong_conversation" };
+        }
+      }
+      return { status: "ready", homeUrl: observedUrl };
+    } catch { return { status: "browser_transport_failed" }; }
+  }
+
+  /**
+   * Submit one prompt into a fresh ChatGPT tab (starting at https://chatgpt.com/)
+   * and wait for ChatGPT to create its canonical /c/<conversation> URL.
+   */
+  async submitFreshPrompt(input: { prompt: string; attemptId: string; conversationTimeoutMs?: number }): Promise<PromptSubmission> {
+    if (!input.prompt.trim() || Buffer.byteLength(input.prompt, "utf8") > 48_000) return { status: "rejected", reason: "prompt_size_invalid" };
+    const ready = await this.inspectFreshHome();
+    if (ready.status !== "ready") return { status: "rejected", reason: ready.status };
+    const preparation = await this.evaluate<{ ok: boolean; reason?: string }>(`(() => {
+      const selectors=${JSON.stringify(COMPOSERS)}, found=new Set();
+      for(const s of selectors)for(const e of document.querySelectorAll(s)){const r=e.getBoundingClientRect(),c=getComputedStyle(e);if(r.width>0&&r.height>0&&c.display!=='none'&&c.visibility!=='hidden')found.add(e)}
+      if(found.size!==1)return{ok:false,reason:'composer_not_unique'};
+      const e=[...found][0], text=('value'in e?e.value:e.innerText||'').trim();
+      if(e.matches(':disabled')||e.getAttribute('aria-disabled')==='true')return{ok:false,reason:'composer_disabled'};
+      if(text)return{ok:false,reason:'composer_not_empty'};e.focus();return{ok:true};
+    }))()`);
+    if (!preparation.ok) return { status: "rejected", reason: preparation.reason ?? "composer_unavailable" };
+    try { await this.cdp.send("Input.insertText", { text: input.prompt }, this.target.sessionId); }
+    catch (error) { return { status: error instanceof CdpCommandError && error.effectUncertain ? "uncertain" : "rejected", reason: "text_insertion_failed" }; }
+    // TOCTOU fix: Re-verify exact expected Project root / fresh home AFTER text insertion
+    // and BEFORE resolving Send button coordinates so a mid-insertion navigation cannot leak
+    // the prompt into global ChatGPT, another Project, or an existing /c/<id> conversation.
+    const preSendCheck = await this.inspectFreshHome();
+    if (preSendCheck.status !== "ready") return { status: "rejected", reason: preSendCheck.status };
+    const send = await this.evaluate<{ ok: boolean; x?: number; y?: number }>(`(() => {
+      const selectors=${JSON.stringify(SENDS)},found=new Set();for(const s of selectors)for(const e of document.querySelectorAll(s)){const r=e.getBoundingClientRect(),c=getComputedStyle(e);if(r.width>0&&r.height>0&&c.display!=='none'&&c.visibility!=='hidden')found.add(e)}
+      if(found.size!==1)return{ok:false};const e=[...found][0];if(e.matches(':disabled')||e.getAttribute('aria-disabled')==='true')return{ok:false};const r=e.getBoundingClientRect();return{ok:true,x:r.left+r.width/2,y:r.top+r.height/2};
+    })()`);
+    if (!send.ok || !Number.isFinite(send.x) || !Number.isFinite(send.y)) return { status: "rejected", reason: "send_control_ambiguous" };
+    try {
+      await this.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: send.x, y: send.y, button: "left", clickCount: 1 }, this.target.sessionId);
+      await this.cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: send.x, y: send.y, button: "left", clickCount: 1 }, this.target.sessionId);
+    } catch {
+      return { status: "uncertain", reason: "send_click_uncertain" };
+    }
+    const deadline = Date.now() + (input.conversationTimeoutMs ?? 15_000);
+    while (Date.now() < deadline) {
+      try {
+        const href = await this.evaluate<string>("location.href");
+        try {
+          const canonical = canonicalReviewerConversation(href);
+          if (this.target.projectKey && canonical.projectKey !== this.target.projectKey) {
+            return { status: "uncertain", reason: "project_conversation_mismatch" };
+          }
+          const conversationFingerprint = reviewerConversationFingerprint(canonical.key, canonical.projectKey);
+          return {
+            status: "accepted",
+            submittedAt: new Date().toISOString(),
+            conversationUrl: canonical.url,
+            conversationKey: canonical.key,
+            conversationFingerprint,
+          };
+        } catch { /* still transitioning from https://chatgpt.com/ or /g/<proj>/project to /c/<id> */ }
+      } catch {
+        return { status: "uncertain", reason: "browser_transport_failed" };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    return { status: "uncertain", reason: "fresh_conversation_url_unconfirmed" };
+  }
 
   async inspect(expectedKey = this.target.conversationKey): Promise<BrowserReadiness> {
     try {
@@ -65,11 +178,13 @@ export class ChatGptPageDriver {
       if (value.status === "generation_active") {
         const canonical = canonicalReviewerConversation(value.url ?? "");
         if (canonical.key !== value.key || canonical.key !== expectedKey || canonical.key !== this.target.conversationKey) return { status: "wrong_conversation" };
+        if (this.target.projectKey && canonical.projectKey !== this.target.projectKey) return { status: "wrong_conversation" };
         return { status: "generation_active", conversationUrl: canonical.url, conversationKey: canonical.key };
       }
       if (value.status !== "ready") return { status: value.status as Exclude<BrowserReadiness, { status: "ready" } | { status: "generation_active" }>["status"] };
       const canonical = canonicalReviewerConversation(value.url ?? "");
       if (canonical.key !== expectedKey || canonical.key !== this.target.conversationKey) return { status: "wrong_conversation" };
+      if (this.target.projectKey && canonical.projectKey !== this.target.projectKey) return { status: "wrong_conversation" };
       return { status: "ready", conversationUrl: canonical.url, conversationKey: canonical.key };
     } catch { return { status: "browser_transport_failed" }; }
   }
@@ -112,6 +227,11 @@ export class ChatGptPageDriver {
       if(found.size!==1)return false;const e=[...found][0];return ('value'in e?e.value:e.innerText||'')===${JSON.stringify(input.prompt)};
     })()`);
     if (!verified) return { status: "rejected", reason: "prompt_text_verification_failed" };
+    // Re-verify the exact pinned conversation (and Project membership when bound)
+    // AFTER text verification and BEFORE resolving Send button coordinates.
+    const preSendCheck = await this.inspect(input.expectedConversationKey);
+    if (preSendCheck.status !== "ready") return { status: "rejected", reason: preSendCheck.status };
+    if (preSendCheck.conversationKey !== input.expectedConversationKey) return { status: "rejected", reason: "wrong_conversation" };
     const send = await this.evaluate<{ ok: boolean; x?: number; y?: number }>(`(() => {
       const selectors=${JSON.stringify(SENDS)},found=new Set();for(const s of selectors)for(const e of document.querySelectorAll(s)){const r=e.getBoundingClientRect(),c=getComputedStyle(e);if(r.width>0&&r.height>0&&c.display!=='none'&&c.visibility!=='hidden')found.add(e)}
       if(found.size!==1)return{ok:false};const e=[...found][0];if(e.matches(':disabled')||e.getAttribute('aria-disabled')==='true')return{ok:false};const r=e.getBoundingClientRect();return{ok:true,x:r.left+r.width/2,y:r.top+r.height/2};

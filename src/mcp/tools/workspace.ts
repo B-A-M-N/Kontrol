@@ -82,6 +82,7 @@ import {
 export interface WorkspaceToolsDeps {
   readonly config: ServerConfig;
   readonly workspaces: WorkspaceRegistry;
+  readonly db?: import("../../db/client.js").DatabaseHandle;
   readonly reviewCheckpoints: ReturnType<typeof createReviewCheckpointManager>;
   readonly policyEngine?: PolicyEngine;
   readonly policyEnforcer?: PolicyEnforcer;
@@ -196,6 +197,7 @@ export function registerWorkspaceTools(
   for (const name of registerInspectionTools(server, {
     config,
     workspaces,
+    db: deps.db,
     policyEngine,
     policyEnforcer,
     connectionContext,
@@ -231,6 +233,7 @@ export function registerWorkspaceTools(
   for (const name of registerGitTools(server, {
     config,
     workspaces,
+    db: deps.db,
     policyEngine,
     policyEnforcer,
     connectionContext,

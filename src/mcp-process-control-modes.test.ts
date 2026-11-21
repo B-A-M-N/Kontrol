@@ -17,6 +17,7 @@ const stateDir = mkdtempSync(join(tmpdir(), "kontrol-process-control-modes-state
 const worktreeRoot = mkdtempSync(join(tmpdir(), "kontrol-process-control-modes-worktrees-"));
 const reviewerToken = "process-control-modes-reviewer-token-long-enough";
 const config = loadConfig({
+  KONTROL_APPROVAL_PRESENTATION_ENFORCEMENT: "off", // gate covered by policy-approval-presentation.test.ts
   KONTROL_CONFIG_DIR: mkdtempSync(join(tmpdir(), "kontrol-process-control-modes-config-")),
   KONTROL_ALLOWED_ROOTS: root,
   KONTROL_STATE_DIR: stateDir,

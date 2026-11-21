@@ -1,18 +1,349 @@
 /**
- * Supervisor run pause/resume/redrive tools
- *
- * Extracted verbatim from the original acp-bridge.ts god module (P0 refactor):
- * this capability module owns one semantic slice of the reviewer/worker
- * control-plane API and receives the same typed BridgeConfig context.
+ * Supervisor tools split into:
+ *   - Front slice (`registerWebUiSupervisorTools`): minimal model-facing surface
+ *     inside the ChatGPT ~55-tool window (`get_supervisor_decision_input`,
+ *     `submit_supervisor_decision`).
+ *   - Back slice (`registerSupervisorAdminTools`): operator/human controls
+ *     (`pause_supervisor_run`, `resume_supervisor_run`, `redrive_supervisor_run`).
  */
 import type { McpServer } from "@modelcontextprotocol/server";
-import type { BridgeConfig } from "./context.js";
-import { registerMutationAppTool } from "./app-tool.js";
-import { supervisorPacket } from "./context.js";
-import { forbidden, isReviewer, requireWorkSessionMutation, workspaceAppModelAndAppMeta } from "./shared.js";
+import { createHash } from "node:crypto";
 import { z } from "zod/v4";
+import type { BridgeConfig } from "./context.js";
+import {
+  requireNonAutomatedReviewer,
+  resolveSupervisorActorKind,
+  supervisorPacket,
+} from "./context.js";
+import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
+import { registerMutationAppTool } from "./app-tool.js";
+import { forbidden, isReviewer, requireWorkSessionMutation, workspaceAppModelAndAppMeta } from "./shared.js";
+import { parseCloudSupervisorDecision } from "../supervisor-model/schema.js";
+import { CLOUD_SUPERVISOR_SYSTEM_INSTRUCTIONS } from "../supervisor-model/packet.js";
+import { authorizeWebUiTurn } from "../review-browser/turn-authority.js";
+import { evaluateSupervisorMutationAuthority } from "../supervisor/action-authority.js";
+import { normalizeWorkspaceSnapshotIdentity } from "../review-checkpoints.js";
 
-export function registerSupervisorTools(server: McpServer, config: BridgeConfig): void {
+/**
+ * Minimal model-facing WebUI supervisor surface registered in the FRONT slice
+ * (within the ChatGPT ~55-tool window).
+ */
+export function registerWebUiSupervisorTools(server: McpServer, config: BridgeConfig): void {
+  registerAppTool(
+    server,
+    "get_supervisor_decision_input",
+    {
+      title: "Get canonical supervisor decision input",
+      description: "Retrieve the exact canonical, bounded evaluation payload for one pending WebUI supervisor decision turn. Requires exact decisionId and deliveryId. Persists an input-delivery receipt required before approval_pending can be settled.",
+      inputSchema: {
+        decisionId: z.string().min(1),
+        deliveryId: z.string().min(1),
+      },
+      outputSchema: {
+        decisionId: z.string(),
+        deliveryId: z.string(),
+        workSessionId: z.string(),
+        inputSha256: z.string(),
+        supervisorRevision: z.number(),
+        submissionId: z.string(),
+        reviewEpoch: z.number(),
+        inspectionComplete: z.boolean(),
+        inputTruncated: z.boolean(),
+        systemInstructions: z.string(),
+        canonicalPayload: z.unknown(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: true },
+    },
+    async ({ decisionId, deliveryId }) => {
+      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "get_supervisor_decision_input");
+      if (!config.modelDecisions || !config.missionLedger || !config.supervisorRuns) {
+        return { content: [{ type: "text" as const, text: "Supervisor decision subsystems are unavailable." }], isError: true };
+      }
+      const existing = config.modelDecisions.getById(decisionId);
+      if (!existing) {
+        return { content: [{ type: "text" as const, text: `Supervisor decision ${decisionId} was not found.` }], isError: true };
+      }
+      if (!config.db) {
+        return { content: [{ type: "text" as const, text: "Database handle is required for WebUI turn authority." }], isError: true };
+      }
+      const turn = authorizeWebUiTurn({
+        database: config.db,
+        attemptId: deliveryId,
+        authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+        expectedProtocol: "kontrol.webui-supervisor-decision.v1",
+        workSessionId: existing.workSessionId,
+        resourceId: existing.id,
+      });
+      if (!turn.ok) {
+        return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true };
+      }
+
+      // P0: Load the EXACT immutable persisted canonical input (never rebuild
+      // from mutable agent-registry or mission projections).
+      const persistedInput = config.modelDecisions.getPersistedInput(existing.id);
+      if (!persistedInput) {
+        return {
+          content: [{ type: "text" as const, text: `Persisted canonical supervisor input for decision ${decisionId} is unavailable.` }],
+          isError: true,
+        };
+      }
+      const verifiedSha256 = createHash("sha256").update(persistedInput.canonicalInputJson).digest("hex");
+      const currentRun = config.supervisorRuns.getByWorkSession(existing.workSessionId);
+      const currentSubmission = config.workSessions.get(existing.workSessionId)?.latestSubmission;
+      const currentSnapshot = currentSubmission ? normalizeWorkspaceSnapshotIdentity(currentSubmission) : undefined;
+      if (
+        verifiedSha256 !== existing.inputSha256
+        || persistedInput.inputSha256 !== existing.inputSha256
+        || !currentRun
+        || currentRun.revision !== existing.supervisorRevision
+        || !currentSubmission
+        || currentSubmission.id !== existing.submissionId
+        || currentSubmission.reviewEpoch !== existing.reviewEpoch
+        || (existing.snapshotKind && currentSnapshot?.kind !== existing.snapshotKind)
+        || (existing.snapshotRef && currentSnapshot?.ref !== existing.snapshotRef)
+      ) {
+        return {
+          content: [{ type: "text" as const, text: `Supervisor decision ${decisionId} input is stale or failed integrity verification.` }],
+          isError: true,
+        };
+      }
+
+      // Persist durable input-delivery receipt bound to this exact attempt and SHA.
+      config.modelDecisions.recordInputDelivery(existing.id, {
+        inputSha256: existing.inputSha256,
+        attemptId: turn.attemptId,
+      });
+
+      let canonicalPayload: unknown;
+      try {
+        canonicalPayload = JSON.parse(persistedInput.canonicalInputJson);
+      } catch {
+        canonicalPayload = persistedInput.canonicalInputJson;
+      }
+
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Canonical supervisor input delivered for decision ${existing.id} (inputSha256=${existing.inputSha256}, inspectionComplete=${existing.inspectionComplete}, inputTruncated=${existing.inputTruncated}).`,
+        }],
+        structuredContent: {
+          decisionId: existing.id,
+          deliveryId: turn.attemptId,
+          workSessionId: existing.workSessionId,
+          inputSha256: existing.inputSha256,
+          supervisorRevision: existing.supervisorRevision,
+          submissionId: existing.submissionId,
+          reviewEpoch: existing.reviewEpoch,
+          inspectionComplete: existing.inspectionComplete,
+          inputTruncated: existing.inputTruncated,
+          systemInstructions: CLOUD_SUPERVISOR_SYSTEM_INSTRUCTIONS,
+          canonicalPayload,
+        },
+      };
+    },
+  );
+
+  registerMutationAppTool(
+    server,
+    "submit_supervisor_decision",
+    {
+      title: "Submit structured supervisor decision",
+      description: "Settle one pending WebUI-guarded supervisor evaluation decision with a strict structured verdict. Reviewer-only; binds exact decisionId, deliveryId, inputSha256, supervisorRevision, submissionId, and reviewEpoch. Prose never approves or settles a decision; Kontrol reconciles this candidate against deterministic evidence.",
+      inputSchema: {
+        decisionId: z.string().min(1),
+        deliveryId: z.string().min(1),
+        inputSha256: z.string().min(1),
+        supervisorRevision: z.number().int().positive(),
+        submissionId: z.string().min(1),
+        reviewEpoch: z.number().int().nonnegative(),
+        decision: z.enum(["approval_pending", "correction_pending", "awaiting_human"]),
+        summary: z.string().trim().min(1).max(4_000),
+        reasons: z.array(z.string().trim().min(1).max(2_000)).max(30).default([]),
+        findings: z.array(z.unknown()).max(50).default([]),
+        workOrder: z.unknown().optional(),
+        routing: z.unknown().optional(),
+        requestedVerification: z.array(z.string().trim().min(1).max(500)).max(20).optional(),
+        uncertainty: z.array(z.unknown()).max(30).default([]),
+        clientMutationId: z.string().min(1).max(200).optional(),
+      },
+      outputSchema: {
+        status: z.enum(["committed", "duplicate"]),
+        decisionId: z.string(),
+        workSessionId: z.string(),
+        decision: z.string(),
+      },
+      _meta: workspaceAppModelAndAppMeta(),
+      annotations: { readOnlyHint: false },
+    },
+    config,
+    async (input) => {
+      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "submit_supervisor_decision");
+      if (!config.modelDecisions) {
+        return { content: [{ type: "text" as const, text: "Supervisor decision store is unavailable." }], isError: true };
+      }
+      const existing = config.modelDecisions.getById(input.decisionId);
+      if (!existing) {
+        return { content: [{ type: "text" as const, text: `Supervisor decision ${input.decisionId} was not found.` }], isError: true };
+      }
+      if (!config.db) {
+        return { content: [{ type: "text" as const, text: "Database handle is required for WebUI turn authority." }], isError: true };
+      }
+
+      // P0-2 (fresh context authority): authorize the exact durable browser turn.
+      const turn = authorizeWebUiTurn({
+        database: config.db,
+        attemptId: input.deliveryId,
+        authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+        expectedProtocol: "kontrol.webui-supervisor-decision.v1",
+        workSessionId: existing.workSessionId,
+        resourceId: existing.id,
+        allowAlreadySettled: existing.dispatchState === "completed",
+      });
+      if (!turn.ok) {
+        return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true };
+      }
+
+      // Exact state binding: reject stale tabs, wrong submissions, or superseded decisions.
+      if (existing.dispatchState === "superseded") {
+        return { content: [{ type: "text" as const, text: `Supervisor decision ${input.decisionId} is already superseded.` }], isError: true };
+      }
+      if (
+        existing.inputSha256 !== input.inputSha256
+        || existing.supervisorRevision !== input.supervisorRevision
+        || existing.submissionId !== input.submissionId
+        || existing.reviewEpoch !== input.reviewEpoch
+      ) {
+        return { content: [{ type: "text" as const, text: `Supervisor decision ${input.decisionId} binding mismatch (inputSha256, revision, submissionId, or reviewEpoch does not match).` }], isError: true };
+      }
+
+      const parsed = parseCloudSupervisorDecision({
+        decision: input.decision,
+        summary: input.summary,
+        reasons: input.reasons ?? [],
+        findings: input.findings ?? [],
+        ...(input.workOrder !== undefined ? { workOrder: input.workOrder } : {}),
+        ...(input.routing !== undefined ? { routing: input.routing } : {}),
+        ...(input.requestedVerification !== undefined ? { requestedVerification: input.requestedVerification } : {}),
+        uncertainty: input.uncertainty ?? [],
+      });
+      if (!parsed.ok) {
+        return { content: [{ type: "text" as const, text: parsed.message }], isError: true };
+      }
+
+      const responseSha256 = createHash("sha256").update(JSON.stringify(parsed.decision)).digest("hex");
+
+      // Idempotent replay of an already-committed decision succeeds even after
+      // the supervisor has already advanced to the next revision.
+      if (existing.dispatchState === "completed") {
+        if (existing.responseSha256 === responseSha256) {
+          return {
+            content: [{ type: "text" as const, text: `Supervisor decision ${existing.id} was already committed (idempotent replay).` }],
+            structuredContent: { status: "duplicate" as const, decisionId: existing.id, workSessionId: existing.workSessionId, decision: parsed.decision.decision },
+          };
+        }
+        return { content: [{ type: "text" as const, text: `Supervisor decision ${existing.id} was already committed with different content.` }], isError: true };
+      }
+
+      // P0-2 (supervisor-phase guard): verify semantic_decision is legal right now.
+      const currentRun = config.supervisorRuns?.getByWorkSession(existing.workSessionId);
+      const currentSession = config.workSessions.get(existing.workSessionId);
+      const phaseDecision = evaluateSupervisorMutationAuthority({
+        run: currentRun,
+        session: currentSession,
+        actorKind: resolveSupervisorActorKind(config),
+        mutation: "semantic_decision",
+      });
+      if (!phaseDecision.allowed) {
+        return { content: [{ type: "text" as const, text: `Forbidden (${phaseDecision.code}): ${phaseDecision.reason}` }], isError: true };
+      }
+
+      // P0-4: Automatic approval recommendation requires durable canonical input
+      // delivery for this exact delivery attempt and inputSha256.
+      if (parsed.decision.decision === "approval_pending") {
+        if (
+          existing.inputDeliveredSha256 !== existing.inputSha256
+          || existing.inputDeliveryAttemptId !== turn.attemptId
+        ) {
+          return {
+            content: [{
+              type: "text" as const,
+              text: `Approval rejected (fail-closed): exact canonical input was not durably delivered for delivery ${turn.attemptId}. Call get_supervisor_decision_input first.`,
+            }],
+            isError: true,
+          };
+        }
+      }
+
+      const currentSubmission = currentSession?.latestSubmission;
+      if (
+        !currentRun
+        || currentRun.revision !== existing.supervisorRevision
+        || !currentSubmission
+        || currentSubmission.id !== existing.submissionId
+        || currentSubmission.reviewEpoch !== existing.reviewEpoch
+      ) {
+        config.modelDecisions.markSuperseded(existing.id, "Rejected stale submit_supervisor_decision after supervisor revision or submission advanced.");
+        return { content: [{ type: "text" as const, text: `Supervisor decision ${input.decisionId} is stale: mission state has already advanced.` }], isError: true };
+      }
+
+      // P0-3: Atomic compare-and-swap decision commit.
+      const commitResult = config.modelDecisions.commitDecision({
+        id: existing.id,
+        expectedStates: ["pending", "dispatched"],
+        providerResponseId: turn.attemptId,
+        responseSha256,
+        normalizedDecision: parsed.decision,
+      });
+      if (commitResult.status === "already_committed") {
+        return {
+          content: [{ type: "text" as const, text: `Supervisor decision ${existing.id} was already committed (idempotent replay).` }],
+          structuredContent: { status: "duplicate" as const, decisionId: existing.id, workSessionId: existing.workSessionId, decision: parsed.decision.decision },
+        };
+      }
+      if (commitResult.status === "conflict") {
+        return { content: [{ type: "text" as const, text: `Conflict: supervisor decision ${existing.id} was already committed with different content.` }], isError: true };
+      }
+      if (commitResult.status !== "committed") {
+        return { content: [{ type: "text" as const, text: `Supervisor decision ${existing.id} could not be committed (state: ${commitResult.status}).` }], isError: true };
+      }
+
+      // Settle any active WebUI browser turn for this decision and close its
+      // fresh tab ONLY now that authoritative durable settlement is committed.
+      const freshTargets = config.reviewBrowserJobs?.settleForSupervisorDecision({ decisionId: existing.id }) ?? [];
+      for (const target of freshTargets) {
+        await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
+      }
+
+      config.eventStore.appendEvent({
+        type: "supervisor.webui_decision.committed",
+        sessionId: existing.workSessionId,
+        payload: {
+          decisionId: existing.id,
+          deliveryId: turn.attemptId,
+          supervisorRunId: existing.supervisorRunId,
+          supervisorRevision: existing.supervisorRevision,
+          submissionId: existing.submissionId,
+          reviewEpoch: existing.reviewEpoch,
+          decision: parsed.decision.decision,
+        },
+      });
+      // P0-11: Wake the supervisor directly in addition to the durable event log.
+      config.onSupervisorResume?.(existing.workSessionId);
+
+      return {
+        content: [{ type: "text" as const, text: `Supervisor decision ${existing.id} committed (${parsed.decision.decision}); supervisor notified for deterministic reconciliation.` }],
+        structuredContent: { status: "committed" as const, decisionId: existing.id, workSessionId: existing.workSessionId, decision: parsed.decision.decision },
+      };
+    },
+  );
+}
+
+/**
+ * Operator/human supervisor administration tools registered in the BACK slice.
+ * Automated WebUI reviewers are explicitly forbidden from invoking these.
+ */
+export function registerSupervisorAdminTools(server: McpServer, config: BridgeConfig): void {
   registerMutationAppTool(
     server,
     "pause_supervisor_run",
@@ -27,6 +358,8 @@ export function registerSupervisorTools(server: McpServer, config: BridgeConfig)
     config,
     async ({ workSessionId, expectedRevision }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "pause_supervisor_run");
+      const autoDenied = requireNonAutomatedReviewer(config, "pause_supervisor_run");
+      if (autoDenied) return autoDenied;
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
       const current = config.supervisorRuns?.getByWorkSession(workSessionId);
@@ -51,16 +384,14 @@ export function registerSupervisorTools(server: McpServer, config: BridgeConfig)
     config,
     async ({ workSessionId, expectedRevision }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "resume_supervisor_run");
+      const autoDenied = requireNonAutomatedReviewer(config, "resume_supervisor_run");
+      if (autoDenied) return autoDenied;
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
       const current = config.supervisorRuns?.getByWorkSession(workSessionId);
       const resumed = current && config.supervisorRuns?.resume(current.id, expectedRevision);
       if (!resumed) return { content: [{ type: "text" as const, text: "Supervisor run was not paused or changed concurrently." }], isError: true };
       config.eventStore.appendEvent({ type: "supervisor.run.resumed", sessionId: workSessionId, payload: { supervisorRunId: resumed.id, revision: resumed.revision, status: resumed.status } });
-      // The runtime reconstructs the exact durable next action for every
-      // non-paused state (verification, correction, or automatic approval).
-      // Restricting this wake-up to verification stranded paused correction
-      // and approval runs until a later unrelated event arrived.
       config.onSupervisorResume?.(workSessionId);
       return { content: [{ type: "text" as const, text: "Supervisor resumed." }], structuredContent: { packet: await supervisorPacket(config, workSessionId) } };
     },
@@ -80,6 +411,8 @@ export function registerSupervisorTools(server: McpServer, config: BridgeConfig)
     config,
     async ({ workSessionId, expectedRevision }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "redrive_supervisor_run");
+      const autoDenied = requireNonAutomatedReviewer(config, "redrive_supervisor_run");
+      if (autoDenied) return autoDenied;
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
       const outbox = config.dispatchOutbox;
@@ -99,4 +432,10 @@ export function registerSupervisorTools(server: McpServer, config: BridgeConfig)
       return { content: [{ type: "text" as const, text: `Redrove ${redriven} supervisor action(s).` }], structuredContent: { redriven, packet: await supervisorPacket(config, workSessionId) } };
     },
   );
+}
+
+/** Combined registrar retained for standalone tests. */
+export function registerSupervisorTools(server: McpServer, config: BridgeConfig): void {
+  registerWebUiSupervisorTools(server, config);
+  registerSupervisorAdminTools(server, config);
 }

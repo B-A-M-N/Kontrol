@@ -561,6 +561,8 @@ import {
   materializeTunnelReviewerSecret,
   requireTunnelReviewerWiring,
   withTunnelReviewerAuth,
+  withWebUiTunnelAuth,
+  WEBUI_TUNNEL_UNSET_ENV,
 } from "./service-tunnel-reviewer.js";
 function validateServiceComponents(components: unknown): KontrolServiceComponent[] {
   if (components === undefined) return [];
@@ -588,9 +590,13 @@ function validateServiceComponents(components: unknown): KontrolServiceComponent
     if (entry.required !== undefined && typeof entry.required !== "boolean") {
       throw new Error(`serviceComponents[${name}].required must be a boolean.`);
     }
+    if (entry.authority !== undefined && entry.authority !== "human" && entry.authority !== "webui") {
+      throw new Error(`serviceComponents[${name}].authority must be "human" or "webui".`);
+    }
     return {
       name: name!,
       kind: entry.kind,
+      ...(entry.authority !== undefined ? { authority: entry.authority } : {}),
       command: entry.command,
       ...(entry.port !== undefined ? { port: entry.port } : {}),
       ...(entry.required !== undefined ? { required: entry.required } : {}),
@@ -615,12 +621,18 @@ export function renderServiceComponentUnit(component: KontrolServiceComponent, o
   environmentFile: string;
   workingDirectory: string;
 }): string {
-  const command = component.kind === "tunnel" ? withTunnelReviewerAuth(component.command) : component.command;
+  const isWebUiTunnel = component.kind === "tunnel" && component.authority === "webui";
+  const command = component.kind === "tunnel"
+    ? (isWebUiTunnel ? withWebUiTunnelAuth(component.command) : withTunnelReviewerAuth(component.command))
+    : component.command;
   return renderComponentServiceUnit({
     serviceName: componentServiceName(component.name),
     kind: component.kind,
+    authority: component.authority,
     description: component.kind === "tunnel"
-      ? `Kontrol Secure MCP Tunnel (${component.name})`
+      ? (isWebUiTunnel
+        ? `Kontrol Supervisor Narrow WebUI Tunnel (${component.name})`
+        : `Kontrol Secure MCP Tunnel (${component.name})`)
       : `Kontrol ACP adapter (${component.name})`,
     command,
     artifactPath: options.artifactPath,
@@ -635,6 +647,7 @@ export function renderComponentServiceUnit(options: {
   description: string;
   command: string[];
   kind: "adapter" | "tunnel";
+  authority?: "human" | "webui";
   artifactPath: string;
   buildId: string;
   environmentFile: string;
@@ -675,6 +688,9 @@ export function renderComponentServiceUnit(options: {
     // ExecStart arguments are not path directives and stay quoted.
     `WorkingDirectory=${options.workingDirectory}`,
     `EnvironmentFile=${options.environmentFile}`,
+    ...(options.kind === "tunnel" && options.authority === "webui"
+      ? [`UnsetEnvironment=${WEBUI_TUNNEL_UNSET_ENV.join(" ")}`]
+      : []),
     `Environment=${systemdQuote(`KONTROL_LAUNCHER=systemd`)}`,
     `Environment=${systemdQuote(`KONTROL_EXPECTED_BUILD_ID=${options.buildId}`)}`,
     ...startupGate,

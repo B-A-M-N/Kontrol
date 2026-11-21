@@ -323,7 +323,9 @@ try {
     // registerHandoffTools is already mounted by registerBridgeTools
     // (see src/bridge/register.ts); mounting it a second time would throw
     // "Tool X is already registered".
-    registerPolicyTools(server, { eventStore, policyEngine, approvalRequests, principalRole: "reviewer" as const });
+    registerPolicyTools(server, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false, eventStore, policyEngine, approvalRequests, principalRole: "reviewer" as const });
     const client = new Client({ name: `reviewer-client-${conversationId}`, version: "1.0.0" });
     const [ct, st] = InMemoryTransport.createLinkedPair();
     const connected = Promise.all([server.connect(st), client.connect(ct)]);

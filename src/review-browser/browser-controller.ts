@@ -1,12 +1,17 @@
+import { createHash } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
-import { reviewBrowserProfiles, reviewRoutes, reviewThreads, reviewBrowserTurns, reviewThreadMessages } from "../db/schema.js";
+import { reviewRoutes, reviewThreads, reviewBrowserTurns, reviewThreadMessages, webuiProjectBindings } from "../db/schema.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import { inspectChromeProfileOwner, inspectOwnedProcess, launchManualAuthenticationChrome, launchOrReconnectChrome, type ManualChromeAuthentication, type OwnedChrome } from "./chrome-process.js";
 import { BrowserReadinessError, ChatGptPageDriver } from "./chatgpt-page-driver.js";
+import { createChatGptProjectDriver } from "./chatgpt-project-driver.js";
 import type { BrowserReadiness } from "./chatgpt-page-driver.js";
 import { createReviewerBrowserProfileStore, type ReviewerBrowserMode, type ReviewerBrowserProfile, type ReviewerBrowserProfileStore } from "./profile-store.js";
 import { bindReviewerTarget, canonicalReviewerConversation, restoreReviewerTarget, reviewerConversationFingerprint, ReviewerTargetError, type BoundReviewerTarget, type ReviewerTabBinding } from "./target-binding.js";
+import type { ObservedWebUiProject, ObservedWebUiProjectPolicy, WebUiProjectBrowserAdapter } from "../webui-projects/service.js";
+import { extractManagedProjectContextBlock } from "../webui-projects/context-policy.js";
+import type { WebUiProjectBinding } from "../webui-projects/types.js";
 
 const LIVE_DISPATCH_STATES = ["leased", "browser_ready", "dispatching", "model_generating"];
 const AUTH_BLOCKED_STATUSES = new Set(["login_required", "verification_required", "identity_provider_rejected", "identity_provider_unsupported_browser", "session_expired", "authentication_handoff_failed", "connector_authorization_required"]);
@@ -28,6 +33,8 @@ export interface ReviewerBrowserController {
   profiles: ReviewerBrowserProfileStore;
   createProfile(input: { profileId: string; ownerPrincipalId: string; mode?: ReviewerBrowserMode }): ReviewerBrowserProfile;
   startProfile(profileId: string, mode?: ReviewerBrowserMode): Promise<ReviewerBrowserProfile>;
+  /** P0.23: Ensure a live browser process exists for profileId, restarting/attaching if DB says ready but process is absent. */
+  ensureProfileReady(profileId: string): Promise<ReviewerBrowserProfile>;
   stopProfile(profileId: string): Promise<ReviewerBrowserProfile>;
   switchMode(profileId: string, mode: ReviewerBrowserMode): Promise<ReviewerBrowserProfile>;
   openLoginPage(profileId: string): Promise<{ targetId: string; sessionId: string }>;
@@ -36,6 +43,30 @@ export interface ReviewerBrowserController {
   bindConversation(input: { profileId: string; reviewThreadId: string; targetId: string; principalId: string }): Promise<ReviewerTabBinding>;
   requireBindingRecovery(reviewThreadId: string, reason: string): void;
   restoreThread(reviewThreadId: string): Promise<{ target: BoundReviewerTarget; driver: ChatGptPageDriver; readiness?: BrowserReadiness }>;
+  /** Provision a fresh ChatGPT tab owned by one browser-turn attempt (not the durable thread). */
+  createFreshTurnTarget(input: {
+    profileId: string;
+    attemptId: string;
+    principalId?: string;
+    projectBinding?: {
+      id: string;
+      webuiProjectKey?: string;
+      webuiProjectUrl?: string;
+      projectFingerprint?: string;
+      contextPolicyVersion: number;
+      contextPolicySha256: string;
+    };
+  }): Promise<{ target: BoundReviewerTarget; driver: ChatGptPageDriver }>;
+  /** Close a fresh tab ONLY after authoritative durable settlement (never on uncertain/blocked outcomes). */
+  closeFreshTurnTarget(profileId: string, targetId: string): Promise<boolean>;
+  /** P0.2: High-level ChatGPT Project operations executed through profile ownership & runProfileFlight. */
+  inspectWebUiProject(input: { profileId: string; targetId?: string }): Promise<ObservedWebUiProject>;
+  createWebUiProject(input: { profileId: string; suggestedTitle: string; memoryMode: "project_only"; managedInstructions: string }): Promise<ObservedWebUiProject>;
+  verifyWebUiProject(input: { profileId: string; binding: WebUiProjectBinding }): Promise<ObservedWebUiProject>;
+  /** Live exact-turn Project-policy verification (key, private sharing, isolation, account identity, AND managed instructions SHA) on a temporary target that is closed before conversation creation/restoration. */
+  verifyWebUiProjectPolicy?(input: { profileId: string; binding: WebUiProjectBinding }): Promise<ObservedWebUiProjectPolicy>;
+  readWebUiProjectInstructions(input: { profileId: string; binding: WebUiProjectBinding }): Promise<string | undefined>;
+  writeWebUiProjectInstructions(input: { profileId: string; binding: WebUiProjectBinding; instructions: string }): Promise<void>;
   inspectHealth(profileId: string): Promise<{
     browserProcess: "running" | "manual_authentication" | "ownership_unknown" | "not_attached" | "stopped";
     cdpConnection: "connected" | "disconnected" | "disabled" | "not_attached";
@@ -361,6 +392,7 @@ export function createReviewerBrowserController(input: {
       let authenticated = false;
       let blocked = false;
       let unsupportedBrowser = false;
+      let observedAccountSha: string | undefined;
       for (const target of candidates) {
         let sessionId: string | undefined;
         try {
@@ -368,8 +400,8 @@ export function createReviewerBrowserController(input: {
           sessionId = attached.sessionId;
           if (!sessionId) continue;
           await chrome.cdp.send("Runtime.enable", {}, sessionId);
-          const observed = await chrome.cdp.send<{ result?: { value?: { url?: string; authenticated: boolean; loginRequired: boolean; verificationRequired: boolean; unsupportedBrowser: boolean } } }>("Runtime.evaluate", {
-            expression: `(() => { const u=new URL(location.href); if(!/(^|\\.)chatgpt\\.com$/i.test(u.hostname)) return {url:u.href,authenticated:false,loginRequired:false,verificationRequired:false,unsupportedBrowser:false}; const body=(document.body?.innerText||'').toLowerCase(); const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}; const composer=[...document.querySelectorAll('#prompt-textarea,[data-testid="prompt-textarea"],[contenteditable="true"][role="textbox"]')].some(visible); return {url:u.href,loginRequired:/^\\/(auth\\/(login|signin)|login)/.test(u.pathname),verificationRequired:['verify you are human','security check','complete the captcha'].some(x=>body.includes(x)),unsupportedBrowser:['insecure browser','unsupported browser','browser may not be secure'].some(x=>body.includes(x)),authenticated:composer}; })()`,
+          const observed = await chrome.cdp.send<{ result?: { value?: { url?: string; authenticated: boolean; loginRequired: boolean; verificationRequired: boolean; unsupportedBrowser: boolean; safeAccountId?: string } } }>("Runtime.evaluate", {
+            expression: `(() => { const u=new URL(location.href); if(!/(^|\\.)chatgpt\\.com$/i.test(u.hostname)) return {url:u.href,authenticated:false,loginRequired:false,verificationRequired:false,unsupportedBrowser:false}; const body=(document.body?.innerText||'').toLowerCase(); const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}; const composer=[...document.querySelectorAll('#prompt-textarea,[data-testid="prompt-textarea"],[contenteditable="true"][role="textbox"]')].some(visible); const acctEl=document.querySelector('[data-testid="profile-button"][data-account-id],[data-testid="account-switcher"][data-account-id]'); const rawAcct=(acctEl?.getAttribute('data-account-id')||'').trim(); const safeAccountId=rawAcct&&!rawAcct.includes('@')?rawAcct.slice(0,128):''; return {url:u.href,loginRequired:/^\\/(auth\\/(login|signin)|login)/.test(u.pathname),verificationRequired:['verify you are human','security check','complete the captcha'].some(x=>body.includes(x)),unsupportedBrowser:['insecure browser','unsupported browser','browser may not be secure'].some(x=>body.includes(x)),authenticated:composer,safeAccountId}; })()`,
             returnByValue: true,
           }, sessionId);
           const value = observed.result?.value;
@@ -382,13 +414,30 @@ export function createReviewerBrowserController(input: {
           }
           if (value?.verificationRequired) blocked = true;
           if (value?.unsupportedBrowser) { blocked = true; unsupportedBrowser = true; }
-          if (value?.authenticated && !value.loginRequired && !value.verificationRequired && !value.unsupportedBrowser) authenticated = true;
+          if (value?.authenticated && !value.loginRequired && !value.verificationRequired && !value.unsupportedBrowser) {
+            authenticated = true;
+            if (value.safeAccountId) {
+              observedAccountSha = createHash("sha256").update(`chatgpt-account-v1:${value.safeAccountId}`).digest("hex");
+            }
+          }
         } catch { /* classify from another visible ChatGPT tab if one exists */ }
         finally { if (sessionId) await chrome.cdp.send("Target.detachFromTarget", { sessionId }).catch(() => undefined); }
       }
       const targets = candidates.map(({ targetId, url, title }) => ({ targetId, url: url.slice(0, 500), title: (title ?? "").slice(0, 160) }));
       if (authenticated) {
-        profiles.transition({ profileId, expectedGeneration: profile.generation, status: "ready", authState: "authenticated", verified: true, clearManualAuthOwner: true });
+        // P1.3: Atomically increment auth_revision and commit authenticated state under one generation CAS.
+        const authed = profiles.completeAuthentication({ profileId, expectedGeneration: profile.generation });
+        if (observedAccountSha) {
+          try {
+            profiles.recordAccountIdentity({
+              profileId,
+              expectedGeneration: authed.generation,
+              expectedAuthRevision: authed.authRevision,
+              accountIdentitySha256: observedAccountSha,
+              assurance: "verified",
+            });
+          } catch { /* best-effort under CAS */ }
+        }
         input.dispatchOutbox?.resumeSuspended(REVIEW_TURN_EVENT, "profileId", profileId, AUTH_SUSPENSION_PREFIX);
         return { status: "authenticated", targets };
       }
@@ -417,9 +466,27 @@ export function createReviewerBrowserController(input: {
     const thread = input.database.db.select().from(reviewThreads).where(eq(reviewThreads.id, bindingInput.reviewThreadId)).get();
     if (!thread) throw new Error("Reviewer thread does not exist.");
     const route = input.database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, thread.routeId)).get();
+    // P0.21: Separate operator browser-attachment authority from automated turn-settlement principal.
+    // The profile owner who owns/manages the route may bind a pinned conversation for an automated
+    // `webui-reviewer` thread without rewriting `thread.reviewerPrincipalId`.
+    const actorAuthorizedForThread = thread.reviewerPrincipalId === bindingInput.principalId
+      || (thread.reviewerPrincipalId === "webui-reviewer" && route?.ownerPrincipalId === bindingInput.principalId);
     if (!route || route.status !== "active" || route.routeEpoch !== thread.routeEpoch || route.deliveryTransport !== "native_cdp"
-      || route.browserProfileId !== profile.id || thread.status !== "active" || thread.reviewerPrincipalId !== bindingInput.principalId) {
+      || route.browserProfileId !== profile.id || thread.status !== "active" || !actorAuthorizedForThread) {
       throw new Error("Reviewer thread, route, profile, or authenticated principal is not eligible for browser binding.");
+    }
+    if (route.mode !== "pinned_conversation") {
+      throw new Error("Persistent conversation binding is only valid for pinned_conversation routes.");
+    }
+    // P0.22: If route is Project-bound, resolve expectedProjectKey and verify pinned conversation belongs to it.
+    let expectedProjectKey: string | undefined;
+    if (route.webuiProjectBindingId) {
+      const projBinding = input.database.db.select().from(webuiProjectBindings)
+        .where(eq(webuiProjectBindings.id, route.webuiProjectBindingId)).get();
+      if (!projBinding || projBinding.status !== "active" || !projBinding.webuiProjectKey) {
+        throw new Error("Bound WebUI Project is not active; cannot bind pinned conversation.");
+      }
+      expectedProjectKey = projBinding.webuiProjectKey;
     }
     const chrome = processes.get(profile.id);
     if (!chrome) throw new Error("Reviewer browser profile is not running.");
@@ -434,6 +501,7 @@ export function createReviewerBrowserController(input: {
         reviewThreadId: thread.id,
         browserGeneration: profile.generation,
         targetId: bindingInput.targetId,
+        expectedProjectKey,
         bindingRevision: revision,
       });
     } catch (error) {
@@ -480,7 +548,7 @@ export function createReviewerBrowserController(input: {
         browserCdpSessionId: result.target.sessionId,
         conversationUrl: result.binding.conversationUrl,
         conversationKey: result.binding.conversationKey,
-        conversationFingerprint: reviewerConversationFingerprint(result.binding.conversationKey!),
+        conversationFingerprint: reviewerConversationFingerprint(result.binding.conversationKey!, result.binding.projectKey),
         conversationBindingRevision: revision,
         conversationBindingStatus: "bound",
         conversationBindingAssurance: "browser_observed",
@@ -532,20 +600,38 @@ export function createReviewerBrowserController(input: {
       || route.browserProfileId !== thread.browserProfileId) throw new Error("Review route changed; browser conversation is fenced.");
     let profile = profiles.get(thread.browserProfileId);
     if (!profile) throw new Error("Bound reviewer browser profile is unavailable.");
+    // P0.22: Verify pinned conversation belongs to the route's bound WebUI Project.
+    let expectedProjectKey: string | undefined;
+    if (route.webuiProjectBindingId) {
+      const projBinding = input.database.db.select().from(webuiProjectBindings)
+        .where(eq(webuiProjectBindings.id, route.webuiProjectBindingId)).get();
+      if (!projBinding || projBinding.status !== "active" || !projBinding.webuiProjectKey) {
+        throw new ReviewerTargetError("project_conversation_mismatch", "Bound WebUI Project is not active; refusing to restore pinned conversation.");
+      }
+      expectedProjectKey = projBinding.webuiProjectKey;
+    }
     if (!processes.has(profile.id)) profile = await startProfile(profile.id);
     const chrome = processes.get(profile.id)!;
-    const key = canonicalReviewerConversation(thread.conversationUrl).key;
-    if (key !== thread.conversationKey || reviewerConversationFingerprint(key) !== thread.conversationFingerprint) throw new Error("Saved reviewer conversation identity does not match its canonical URL and fingerprint.");
+    const parsedConv = canonicalReviewerConversation(thread.conversationUrl);
+    const key = parsedConv.key;
+    if (expectedProjectKey && parsedConv.projectKey !== expectedProjectKey) {
+      throw new ReviewerTargetError("project_conversation_mismatch", `Saved pinned conversation belongs to project "${parsedConv.projectKey ?? "none"}", not "${expectedProjectKey}".`);
+    }
+    if (key !== thread.conversationKey || reviewerConversationFingerprint(key, parsedConv.projectKey) !== thread.conversationFingerprint) {
+      throw new Error("Saved reviewer conversation identity does not match its canonical URL and fingerprint.");
+    }
     let target: BoundReviewerTarget;
     try {
       target = await restoreReviewerTarget({
         cdp: chrome.cdp,
         browserGeneration: profile.generation,
+        expectedProjectKey,
         binding: {
           profileId: profile.id,
           reviewThreadId: thread.id,
           conversationUrl: thread.conversationUrl,
           conversationKey: thread.conversationKey,
+          ...(parsedConv.projectKey ? { projectKey: parsedConv.projectKey } : {}),
           browserGeneration: thread.browserGeneration ?? 0,
           targetId: thread.browserTargetId ?? undefined,
           cdpSessionId: thread.browserCdpSessionId ?? undefined,
@@ -633,6 +719,124 @@ export function createReviewerBrowserController(input: {
     }
   }
 
+  async function createFreshTurnTarget(options: {
+    profileId: string;
+    attemptId: string;
+    principalId?: string;
+    projectBinding?: {
+      id: string;
+      webuiProjectKey?: string;
+      webuiProjectUrl?: string;
+      projectFingerprint?: string;
+      contextPolicyVersion: number;
+      contextPolicySha256: string;
+    };
+  }): Promise<{ target: BoundReviewerTarget; driver: ChatGptPageDriver }> {
+    let profile = profiles.get(options.profileId);
+    if (!profile) throw new Error("Reviewer browser profile is not registered.");
+    // P0.9: NEVER fall back to global ChatGPT when a route carries a WebUI Project binding.
+    let initialUrl = "https://chatgpt.com/";
+    if (options.projectBinding) {
+      if (!options.projectBinding.webuiProjectKey?.trim() || !options.projectBinding.webuiProjectUrl?.trim()) {
+        throw new Error("webui_project_binding_incomplete: Route is bound to a WebUI Project without a verified project key and URL; refusing global ChatGPT fallback.");
+      }
+      initialUrl = options.projectBinding.webuiProjectUrl;
+    }
+    if (!processes.has(profile.id)) profile = await startProfile(profile.id);
+    const chrome = processes.get(profile.id)!;
+    const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", { url: initialUrl });
+    const targetId = typeof created.targetId === "string" ? created.targetId : "";
+    if (!targetId) throw new BrowserReadinessError("browser_transport_failed");
+    const attached = await chrome.cdp.send<{ sessionId?: string }>("Target.attachToTarget", { targetId, flatten: true });
+    const sessionId = typeof attached.sessionId === "string" ? attached.sessionId : "";
+    if (!sessionId) {
+      await chrome.cdp.send("Target.closeTarget", { targetId }).catch(() => undefined);
+      throw new BrowserReadinessError("browser_transport_failed");
+    }
+    let committed = false;
+    try {
+      await chrome.cdp.send("Page.enable", {}, sessionId);
+      await chrome.cdp.send("Runtime.enable", {}, sessionId);
+      if (options.projectBinding) {
+        const projectDriver = createChatGptProjectDriver(chrome.cdp, sessionId);
+        const observed = await projectDriver.openProjectComposer({
+          id: options.projectBinding.id,
+          workspaceProjectId: "",
+          browserProfileId: profile.id,
+          provider: "chatgpt",
+          webuiProjectKey: options.projectBinding.webuiProjectKey,
+          webuiProjectUrl: options.projectBinding.webuiProjectUrl,
+          contextPolicyVersion: options.projectBinding.contextPolicyVersion,
+          contextPolicySha256: options.projectBinding.contextPolicySha256,
+          memoryMode: "unknown",
+          contextIsolationAssurance: "unverified",
+          sharingStatus: "unknown",
+          status: "active",
+          revision: 1,
+          createdAt: "",
+          updatedAt: "",
+        });
+        if (observed.status === "authentication_required") {
+          throw new BrowserReadinessError("login_required");
+        }
+        if (observed.status !== "verified_project" || observed.projectKey !== options.projectBinding.webuiProjectKey) {
+          throw new ReviewerTargetError("project_conversation_mismatch", `Fresh target failed WebUI Project verification (${observed.status}).`);
+        }
+        if (observed.composerReady === false) {
+          throw new BrowserReadinessError("composer_unavailable");
+        }
+      }
+      const target: BoundReviewerTarget = {
+        targetId,
+        sessionId,
+        conversationUrl: initialUrl,
+        conversationKey: "",
+        ...(options.projectBinding?.webuiProjectKey ? { projectKey: options.projectBinding.webuiProjectKey } : {}),
+        browserGeneration: profile.generation,
+      };
+      const driver = new ChatGptPageDriver(chrome.cdp, target);
+      const deadline = Date.now() + 10_000;
+      let readiness = await driver.inspectFreshHome();
+      while (readiness.status === "composer_unavailable" && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 150));
+        readiness = await driver.inspectFreshHome();
+      }
+      if (readiness.status === "ready") {
+        profile = profiles.transition({
+          profileId: profile.id, expectedGeneration: profile.generation,
+          status: "ready", authState: "authenticated", verified: true,
+        });
+        input.dispatchOutbox?.resumeSuspended(REVIEW_TURN_EVENT, "profileId", profile.id, AUTH_SUSPENSION_PREFIX);
+        committed = true;
+        return { target: { ...target, browserGeneration: profile.generation }, driver };
+      }
+      if (AUTH_BLOCKED_STATUSES.has(readiness.status)) {
+        profiles.transition({
+          profileId: profile.id, expectedGeneration: profile.generation,
+          status: readiness.status === "login_required" ? "login_required" : "blocked",
+          authState: readiness.status === "login_required" ? "manual_auth_required" : "auth_blocked",
+        });
+      }
+      throw new BrowserReadinessError(readiness.status);
+    } finally {
+      if (!committed) {
+        await chrome.cdp.send("Target.detachFromTarget", { sessionId }).catch(() => undefined);
+        await chrome.cdp.send("Target.closeTarget", { targetId }).catch(() => undefined);
+      }
+    }
+  }
+
+  async function closeFreshTurnTarget(profileId: string, targetId: string): Promise<boolean> {
+    const chrome = processes.get(profileId);
+    if (!chrome || !targetId) return false;
+    try {
+      await chrome.cdp.send("Target.closeTarget", { targetId });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function inspectHealth(profileId: string) {
     const profile = profiles.get(profileId);
     if (!profile) throw new Error("Reviewer browser profile is not registered.");
@@ -680,10 +884,133 @@ export function createReviewerBrowserController(input: {
     };
   }
 
+  async function ensureProfileReady(profileId: string): Promise<ReviewerBrowserProfile> {
+    const current = profiles.get(profileId);
+    if (!current) throw new Error("Reviewer browser profile is not registered.");
+    if (processes.has(profileId) && current.generation > 0 && current.status !== "stopped" && current.status !== "recovering" && current.status !== "blocked") {
+      return current;
+    }
+    if (["manual_auth_in_progress", "handoff_pending"].includes(current.authState)) {
+      throw new Error(`Reviewer browser profile "${profileId}" is in ${current.authState}; complete manual authentication first.`);
+    }
+    return startProfile(profileId, current.mode);
+  }
+
+  async function withProjectTarget<T>(
+    profileId: string,
+    targetId: string | undefined,
+    initialUrl: string,
+    operation: (driver: ReturnType<typeof createChatGptProjectDriver>) => Promise<T>,
+  ): Promise<T> {
+    const profile = await ensureProfileReady(profileId);
+    const chrome = processes.get(profile.id);
+    if (!chrome) throw new BrowserReadinessError("browser_transport_failed");
+
+    let resolvedTargetId = targetId?.trim();
+    let createdTemporary = false;
+    if (!resolvedTargetId) {
+      const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", { url: initialUrl });
+      resolvedTargetId = typeof created.targetId === "string" ? created.targetId : "";
+      if (!resolvedTargetId) throw new BrowserReadinessError("browser_transport_failed");
+      createdTemporary = true;
+    }
+    const attached = await chrome.cdp.send<{ sessionId?: string }>("Target.attachToTarget", { targetId: resolvedTargetId, flatten: true });
+    const sessionId = typeof attached.sessionId === "string" ? attached.sessionId : "";
+    if (!sessionId) {
+      if (createdTemporary) await chrome.cdp.send("Target.closeTarget", { targetId: resolvedTargetId }).catch(() => undefined);
+      throw new BrowserReadinessError("browser_transport_failed");
+    }
+    try {
+      await chrome.cdp.send("Page.enable", {}, sessionId);
+      await chrome.cdp.send("Runtime.enable", {}, sessionId);
+      const driver = createChatGptProjectDriver(chrome.cdp, sessionId);
+      return await operation(driver);
+    } finally {
+      await chrome.cdp.send("Target.detachFromTarget", { sessionId }).catch(() => undefined);
+      if (createdTemporary) {
+        await chrome.cdp.send("Target.closeTarget", { targetId: resolvedTargetId }).catch(() => undefined);
+      }
+    }
+  }
+
+  function inspectWebUiProject(opts: { profileId: string; targetId?: string }): Promise<ObservedWebUiProject> {
+    return runProfileFlight(opts.profileId, `project:inspect:${opts.targetId ?? "current"}`, () =>
+      withProjectTarget(opts.profileId, opts.targetId, "https://chatgpt.com/", (driver) => driver.inspectCurrentProject()),
+    );
+  }
+
+  function createWebUiProject(opts: {
+    profileId: string;
+    suggestedTitle: string;
+    memoryMode: "project_only";
+    managedInstructions: string;
+  }): Promise<ObservedWebUiProject> {
+    return runProfileFlight(opts.profileId, `project:create`, () =>
+      withProjectTarget(opts.profileId, undefined, "https://chatgpt.com/", (driver) => driver.createProject({
+        suggestedTitle: opts.suggestedTitle,
+        memoryMode: opts.memoryMode,
+        managedInstructions: opts.managedInstructions,
+      })),
+    );
+  }
+
+  function verifyWebUiProject(opts: { profileId: string; binding: WebUiProjectBinding }): Promise<ObservedWebUiProject> {
+    return runProfileFlight(opts.profileId, `project:verify:${opts.binding.id}`, () =>
+      withProjectTarget(opts.profileId, undefined, opts.binding.webuiProjectUrl || "https://chatgpt.com/", (driver) => driver.verifyProject(opts.binding)),
+    );
+  }
+
+  function verifyWebUiProjectPolicy(opts: { profileId: string; binding: WebUiProjectBinding }): Promise<ObservedWebUiProjectPolicy> {
+    return runProfileFlight(opts.profileId, `project:verify-policy:${opts.binding.id}`, () =>
+      withProjectTarget(opts.profileId, undefined, opts.binding.webuiProjectUrl || "https://chatgpt.com/", async (driver) => {
+        const observed = await driver.verifyProject(opts.binding);
+        if (observed.status !== "verified_project") {
+          return observed;
+        }
+        const liveProfile = profiles.get(opts.profileId);
+        if (liveProfile && observed.accountIdentityAssurance === "verified" && observed.accountIdentitySha256) {
+          try {
+            profiles.recordAccountIdentity({
+              profileId: opts.profileId,
+              expectedGeneration: liveProfile.generation,
+              expectedAuthRevision: liveProfile.authRevision,
+              accountIdentitySha256: observed.accountIdentitySha256,
+              assurance: "verified",
+            });
+          } catch { /* concurrent generation/authRevision update */ }
+        }
+        const instructionsText = await driver.readProjectInstructions(opts.binding);
+        if (typeof instructionsText !== "string") {
+          return { ...observed, instructionsReadable: false };
+        }
+        const extracted = extractManagedProjectContextBlock(instructionsText);
+        return {
+          ...observed,
+          instructionsReadable: true,
+          instructionsText,
+          managedContextSha256: extracted.found && !extracted.ambiguous ? extracted.sha256 : undefined,
+        };
+      }),
+    );
+  }
+
+  function readWebUiProjectInstructions(opts: { profileId: string; binding: WebUiProjectBinding }): Promise<string | undefined> {
+    return runProfileFlight(opts.profileId, `project:read-instructions:${opts.binding.id}`, () =>
+      withProjectTarget(opts.profileId, undefined, opts.binding.webuiProjectUrl || "https://chatgpt.com/", (driver) => driver.readProjectInstructions(opts.binding)),
+    );
+  }
+
+  function writeWebUiProjectInstructions(opts: { profileId: string; binding: WebUiProjectBinding; instructions: string }): Promise<void> {
+    return runProfileFlight(opts.profileId, `project:write-instructions:${opts.binding.id}`, () =>
+      withProjectTarget(opts.profileId, undefined, opts.binding.webuiProjectUrl || "https://chatgpt.com/", (driver) => driver.writeProjectInstructions(opts.binding, opts.instructions)),
+    );
+  }
+
   return {
     profiles,
     createProfile: ({ profileId, ownerPrincipalId, mode }) => profiles.create({ id: profileId, ownerPrincipalId, mode }),
     startProfile,
+    ensureProfileReady,
     stopProfile,
     switchMode,
     openLoginPage,
@@ -692,6 +1019,14 @@ export function createReviewerBrowserController(input: {
     bindConversation,
     requireBindingRecovery,
     restoreThread,
+    createFreshTurnTarget,
+    closeFreshTurnTarget,
+    inspectWebUiProject,
+    createWebUiProject,
+    verifyWebUiProject,
+    verifyWebUiProjectPolicy,
+    readWebUiProjectInstructions,
+    writeWebUiProjectInstructions,
     inspectHealth,
     async close() {
       for (const [profileId, manual] of manualProcesses) {
@@ -707,5 +1042,24 @@ export function createReviewerBrowserController(input: {
       }
       bindings.clear();
     },
+  };
+}
+
+/**
+ * P0.2: Production WebUiProjectBrowserAdapter backed by ReviewerBrowserController
+ * (never exposes raw CDP outside the browser subsystem).
+ */
+export function createWebUiProjectBrowserAdapter(
+  controller: ReviewerBrowserController,
+): WebUiProjectBrowserAdapter {
+  return {
+    inspectTargetProject: (input) => controller.inspectWebUiProject(input),
+    createProject: (input) => controller.createWebUiProject(input),
+    verifyProject: (input) => controller.verifyWebUiProject(input),
+    verifyProjectPolicy: controller.verifyWebUiProjectPolicy
+      ? (input) => controller.verifyWebUiProjectPolicy!(input)
+      : undefined,
+    readProjectInstructions: (input) => controller.readWebUiProjectInstructions(input),
+    writeProjectInstructions: (input) => controller.writeWebUiProjectInstructions(input),
   };
 }

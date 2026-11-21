@@ -7,6 +7,8 @@
  */
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
+import { isAutomatedWebUiReviewer } from "./context.js";
+import { authorizeWebUiTurn } from "../review-browser/turn-authority.js";
 import { AGENT_MESSAGE_KINDS } from "../agent-messages.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { forbidden, isReviewer, requireWorkerDeliveryBinding, requireWorkSessionMutation, requireWorkSessionRead, workspaceAppModelAndAppMeta } from "./shared.js";
@@ -63,15 +65,18 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
           data: { ...data, expectsReply: expectsReply === true, resumeOnReply: resumeOnReply === true },
         });
         let browserWakeQueued = false;
-        if (kind === "clarification_request" || kind === "blocker") {
+        // Trigger a WebUI browser turn for messages requiring action (clarification,
+        // blocker, or explicit expectsReply=true). Plain notes/artifacts do not burn a tab.
+        const requiresWebUiAction = kind === "clarification_request" || kind === "blocker" || expectsReply === true;
+        if (requiresWebUiAction) {
           const route = config.reviewRoutes?.getRouteBySession(sessionId);
-          const thread = route && route.mode === "isolated_review" && route.deliveryTransport === "native_cdp"
+          const thread = route && route.deliveryTransport === "native_cdp"
             ? config.reviewThreads?.getForRoute(route.id, route.routeEpoch)
             : undefined;
           if (thread) {
             const queued = config.reviewThreads?.queueAgentMessage({
               threadId: thread.id, agentMessageId: message.id,
-              kind: kind as "clarification_request" | "blocker", title, body,
+              kind: (kind === "clarification_request" || kind === "blocker" ? kind : "note"), title, body,
             });
             if (queued && route?.browserProfileId) {
               config.dispatchOutbox?.enqueue({
@@ -240,6 +245,7 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
       inputSchema: {
         sessionId: z.string().describe("Work session ID."),
         messageId: z.string().describe("The agent message to resolve."),
+        deliveryId: z.string().min(1).optional().describe("Exact WebUI browser deliveryId when settling from an automated fresh/pinned WebUI turn."),
         reply: z.string().optional().describe("Answer / resolution text sent back to the worker."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
@@ -248,12 +254,30 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, messageId, reply }) => {
+    async ({ sessionId, messageId, deliveryId, reply }) => {
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "resolve_agent_message");
       }
-      const access = requireWorkSessionMutation(config, sessionId);
-      if (access) return access;
+      if (deliveryId || isAutomatedWebUiReviewer(config)) {
+        if (!deliveryId || !config.db) {
+          return { content: [{ type: "text" as const, text: "Forbidden: automated WebUI message settlement requires an exact deliveryId." }], isError: true };
+        }
+        const turn = authorizeWebUiTurn({
+          database: config.db,
+          attemptId: deliveryId,
+          authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+          expectedProtocol: "kontrol.webui-agent-message.v1",
+          workSessionId: sessionId,
+          resourceId: messageId,
+          allowAlreadySettled: true,
+        });
+        if (!turn.ok) {
+          return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true };
+        }
+      } else {
+        const access = requireWorkSessionMutation(config, sessionId);
+        if (access) return access;
+      }
       if (!config.agentMessages) {
         return { content: [{ type: "text" as const, text: "Agent-message store unavailable." }], isError: true };
       }
@@ -324,7 +348,10 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
       if ("accepted" in committed && committed.accepted) {
         const route = config.reviewRoutes?.getRouteBySession(sessionId);
         if (route?.deliveryTransport === "native_cdp") {
-          config.reviewBrowserJobs?.settleForAgentMessage({ agentMessageId: messageId, routeEpoch: route.routeEpoch });
+          const freshTargets = config.reviewBrowserJobs?.settleForAgentMessage({ agentMessageId: messageId, routeEpoch: route.routeEpoch }) ?? [];
+          for (const target of freshTargets) {
+            await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
+          }
         }
         return {
           content: [{ type: "text" as const, text: `Reply ${committed.accepted.id} saved; awaiting agent acknowledgement.` }],

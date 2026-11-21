@@ -26,6 +26,7 @@ export type WorkSessionStatus =
 
 export type SubmissionVerdict = "approve" | "changes_requested" | "reject";
 export type CompletionPolicy = "agent_completion" | "webui_approval_required";
+export type WorkflowMode = "direct" | "kontrol_enforced";
 export type WorkSessionTaskKind = "audit" | "implementation" | "general";
 
 export type AuditAreaStatus = "uninspected" | "in_progress" | "inspected" | "blocked";
@@ -52,6 +53,7 @@ export interface WorkSession {
   workspaceSessionId: string;
   status: WorkSessionStatus;
   completionPolicy: CompletionPolicy;
+  workflowMode: WorkflowMode;
   reviewEpoch: number;
   submittedBy: string;
   ownerContextId?: string;

@@ -165,6 +165,12 @@ export function registerLifecycleTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async ({ path, mode, baseRef }) => {
+      if (connectionContext?.webuiAutomation === true || connectionContext?.authSource === "webui_reviewer_token") {
+        return {
+          content: [textBlock("Forbidden: automated WebUI turns are bound to the workspace identified by the current delivery. Selecting another workspace via open_workspace is not permitted.")],
+          isError: true,
+        };
+      }
       const startedAt = performance.now();
       let openedWorkspace;
       if (connectionContext?.authenticatedRole === "worker") {

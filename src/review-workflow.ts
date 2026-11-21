@@ -15,6 +15,8 @@ import type { CheckpointCoverage } from "./checkpoint-coverage.js";
 import { reviewCoverageApprovalBlock } from "./review-coverage-policy.js";
 import { withFileMutationLock, workspaceMutationLockKey } from "./mutation-version.js";
 import type { MissionLedger } from "./mission-ledger.js";
+import type { SupervisorRuns } from "./supervisor-runs.js";
+import { evaluateSupervisorMutationAuthority, type SupervisorActorKind } from "./supervisor/action-authority.js";
 import type { DispatchOutbox } from "./dispatch-outbox.js";
 import { reviewThreads, reviewThreadMessages } from "./db/schema.js";
 import { createReviewPacket } from "./review-thread/review-packet.js";
@@ -109,6 +111,8 @@ export interface ProvideFeedbackInput {
   reviewerOwnerContextId?: string;
   /** Authenticated principal from the active reviewer transport. */
   reviewerPrincipalId?: string;
+  /** Authoritative actor classification for supervisor-phase mutation enforcement (P0-2). */
+  actorKind?: SupervisorActorKind;
   completionReportSha256?: string;
   /**
    * P1 (audit): explicit reviewer acknowledgment that a submission whose
@@ -184,6 +188,8 @@ export interface ReviewWorkflowDeps {
   reviewCheckpoints?: ReviewCheckpointManager;
   /** Optional mission ledger. When present for a session, approval is gated by it. */
   missionLedger?: MissionLedger;
+  /** Optional supervisor runs store for authoritative supervisor-phase mutation checks (P0-2/P0-16). */
+  supervisorRuns?: SupervisorRuns;
   /** Optional durable dispatch outbox for continuation redrive. */
   dispatchOutbox?: DispatchOutbox;
   reviewRoutes?: import("./review-handoff/route-store.js").ReviewRouteStore;
@@ -191,6 +197,8 @@ export interface ReviewWorkflowDeps {
    * becomes dispatchable. The callback must reject if shutdown is unconfirmed. */
   interruptWorkSessionForCorrection?: (workSessionId: string) => Promise<void>;
   reviewBrowserJobs?: import("./review-thread/reviewer-job-store.js").ReviewerJobStore;
+  /** Post-commit best-effort cleanup for settled fresh browser tabs (P1-1). */
+  onBrowserTargetsSettled?: (targets: Array<{ profileId: string; targetId: string }>) => Promise<void>;
 }
 
 /**
@@ -242,7 +250,11 @@ const SUBMITTABLE_STATUSES = new Set([
 export function createReviewWorkflowService(
   deps: ReviewWorkflowDeps,
 ): ReviewWorkflowService {
-  const { workSessions, eventStore, continuationManager, agentRegistry, db, workspaces, reviewCheckpoints, missionLedger, dispatchOutbox, reviewBrowserJobs } = deps;
+  const {
+    workSessions, eventStore, continuationManager, agentRegistry, db,
+    workspaces, reviewCheckpoints, missionLedger, supervisorRuns, dispatchOutbox,
+    reviewBrowserJobs, onBrowserTargetsSettled,
+  } = deps;
   const reviewRoutes = deps.reviewRoutes;
 
   interface ApprovalLeaseView {
@@ -385,7 +397,10 @@ export function createReviewWorkflowService(
       // This outer transaction establishes the deferred read frame. The nested
       // immediate submission transaction is where concurrent submissions race.
       const admissionRoute = reviewRoutes?.getRouteBySession(input.workSessionId);
-      if (admissionRoute && admissionRoute.status !== "disabled" && admissionRoute.admittedReviewRounds >= admissionRoute.maxReviewRounds) {
+      // Item #6: supervisor_transport routes carry semantic supervision & clarifications;
+      // they NEVER enforce review-loop maxReviewRounds or manufacture ordinary review handoffs.
+      const isReviewLoopRoute = Boolean(admissionRoute && admissionRoute.purpose !== "supervisor_transport");
+      if (isReviewLoopRoute && admissionRoute && admissionRoute.status !== "disabled" && admissionRoute.admittedReviewRounds >= admissionRoute.maxReviewRounds) {
         throw new WorkflowError(
           `Review round limit reached (${admissionRoute.admittedReviewRounds}/${admissionRoute.maxReviewRounds}); extend the budget explicitly to submit again.`,
           "review_round_limit",
@@ -395,7 +410,7 @@ export function createReviewWorkflowService(
       // A paused automated route must not silently admit an automatic-looking
       // submission without a recoverable handoff. This blocks before mutation;
       // the operator can resume the route and resubmit.
-      if (admissionRoute?.status === "paused") {
+      if (isReviewLoopRoute && admissionRoute?.status === "paused") {
         throw new WorkflowError(
           `Review loop is paused for session ${input.workSessionId}; resume the loop or disable it before submitting.`,
           "conflict",
@@ -437,7 +452,7 @@ export function createReviewWorkflowService(
       let handoff: import("./review-handoff/route-store.js").ReviewHandoff | undefined;
       if (reviewRoutes) {
         const route = reviewRoutes.getRouteBySession(input.workSessionId);
-        if (route?.status === "active") {
+        if (route?.status === "active" && route.purpose !== "supervisor_transport") {
           handoff = reviewRoutes.createHandoff({
             routeId: route.id,
             workSessionId: input.workSessionId,
@@ -475,13 +490,22 @@ export function createReviewWorkflowService(
           const currentRoute = reviewRoutes.getRouteBySession(input.workSessionId);
           const message = db.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.handoffId, handoff.id)).get();
           const thread = message && db.db.select().from(reviewThreads).where(eq(reviewThreads.id, message.threadId)).get();
+          const readyForDispatch = currentRoute?.mode === "isolated_review"
+            || (currentRoute?.mode === "pinned_conversation" && thread?.conversationBindingStatus === "bound");
           if (currentRoute?.deliveryTransport === "native_cdp" && thread?.status === "active"
-            && thread.conversationBindingStatus === "bound" && message?.status === "queued") {
+            && readyForDispatch && message?.status === "queued") {
             dispatchOutbox?.enqueue({
               eventType: "reviewer.browser_turn.ready",
               aggregateId: message.id,
               aggregateRevision: message.revision,
-              payload: { messageId: message.id, threadId: thread.id, profileId: currentRoute.browserProfileId, routeEpoch: currentRoute.routeEpoch, revision: message.revision },
+              payload: {
+                messageId: message.id,
+                threadId: thread.id,
+                profileId: currentRoute.browserProfileId,
+                routeEpoch: currentRoute.routeEpoch,
+                revision: message.revision,
+                conversationPolicy: currentRoute.mode === "pinned_conversation" ? "pinned" : "fresh",
+              },
             });
           }
         }
@@ -569,6 +593,27 @@ export function createReviewWorkflowService(
     const session = workSessions.get(input.sessionId);
     if (!session) {
       throw new WorkflowError(`Session not found: ${input.sessionId}`, "not_found", 404);
+    }
+    // P0-2 / P0-16: Enforce authoritative supervisor-phase mutation guard before
+    // any feedback/verdict mutation (blocks out-of-phase or webui_guarded bypasses).
+    if (supervisorRuns && input.invocationOrigin !== "internal_supervisor") {
+      const activeRun = supervisorRuns.getByWorkSession(input.sessionId);
+      const mutation = input.verdict === "approve"
+        ? "approve"
+        : input.verdict === "reject"
+          ? "reject"
+          : "request_correction";
+      const actorKind: SupervisorActorKind = input.actorKind
+        ?? (input.reviewerPrincipalId === "webui-reviewer" ? "webui_automation" : "authenticated_human_reviewer");
+      const phaseDecision = evaluateSupervisorMutationAuthority({
+        run: activeRun,
+        session,
+        actorKind,
+        mutation,
+      });
+      if (!phaseDecision.allowed) {
+        throw new WorkflowError(`Forbidden (${phaseDecision.code}): ${phaseDecision.reason}`, "conflict", 409);
+      }
     }
     if (TERMINAL_STATUSES.has(session.status)) {
       throw new WorkflowError(
@@ -928,6 +973,7 @@ export function createReviewWorkflowService(
       // feedback entry point reaches this authority, so the route projection
       // cannot lag behind actual review state.
       let committedHandoff: import("./review-handoff/route-store.js").ReviewHandoff | undefined;
+      let settledFreshTargets: Array<{ profileId: string; targetId: string }> = [];
       if (reviewRoutes && input.invocationOrigin !== "internal_supervisor") {
         const currentRoute = reviewRoutes.getRouteBySession(input.sessionId);
         if (currentRoute) {
@@ -949,7 +995,7 @@ export function createReviewWorkflowService(
             nextStatus: "feedback_committed",
             completed: true,
           });
-          reviewBrowserJobs?.settleForFeedback({ handoffId: currentHandoff.id, routeEpoch: currentHandoff.routeEpoch });
+          settledFreshTargets = reviewBrowserJobs?.settleForFeedback({ handoffId: currentHandoff.id, routeEpoch: currentHandoff.routeEpoch }) ?? [];
         }
       }
       const feedback = workSessions.submitFeedback({
@@ -1053,9 +1099,15 @@ export function createReviewWorkflowService(
         continuationId,
         createdContinuation,
         committedHandoff,
+        settledFreshTargets,
       };
     })();
     eventStore.publishEvents(publishQueue);
+    // P1-1: Close fresh review tabs ONLY after durable feedback commit;
+    // browser cleanup failure must never roll back a valid review verdict.
+    if (result.settledFreshTargets.length > 0 && onBrowserTargetsSettled) {
+      await onBrowserTargetsSettled(result.settledFreshTargets).catch(() => undefined);
+    }
 
     return {
       status: nextStatus,

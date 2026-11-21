@@ -44,6 +44,8 @@ const PRINCIPAL = "principal-a";
 function reviewerServer() {
   const server = fakeServer();
   registerPolicyTools(server as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine,
     approvalRequests,
@@ -204,6 +206,8 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
 {
   const workerServer = fakeServer();
   registerPolicyTools(workerServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine,
     approvalRequests,
@@ -231,6 +235,8 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   const ownerContext = "v2:principal:principal-a|ctx:rc-grant-a";
   const ownerServer = fakeServer();
   registerPolicyTools(ownerServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine: grantedEngine,
     approvalRequests,
@@ -276,6 +282,8 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   });
   const otherPrincipalServer = fakeServer();
   registerPolicyTools(otherPrincipalServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine: grantedEngine,
     approvalRequests,
@@ -299,6 +307,8 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
 {
   const statelessNoContext = fakeServer();
   registerPolicyTools(statelessNoContext as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine,
     approvalRequests,
@@ -312,6 +322,8 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   const statelessOwner = "v2:principal:test-reviewer|ctx:rc-stateless";
   const stateless = fakeServer();
   registerPolicyTools(stateless as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine,
     approvalRequests,
@@ -338,6 +350,8 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
 
   const anonymous = fakeServer();
   registerPolicyTools(anonymous as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine,
     approvalRequests,
@@ -356,6 +370,8 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
 {
   const inspectorServer = fakeServer();
   registerPolicyTools(inspectorServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     eventStore,
     policyEngine,
     approvalRequests,

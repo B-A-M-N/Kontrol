@@ -15,7 +15,10 @@ export interface ReviewerBrowserProfile {
   mode: ReviewerBrowserMode;
   status: ReviewerBrowserProfileStatus;
   authState: ReviewerBrowserAuthState;
+  authRevision: number;
   generation: number;
+  accountIdentitySha256?: string;
+  accountIdentityAssurance: "verified" | "unverified";
   browserReadyAt?: string;
   lastVerifiedAt?: string;
   manualAuthPid?: number;
@@ -49,7 +52,10 @@ function fromRow(row: typeof reviewBrowserProfiles.$inferSelect): ReviewerBrowse
     mode: row.mode as ReviewerBrowserMode,
     status: row.status as ReviewerBrowserProfileStatus,
     authState: row.authState as ReviewerBrowserAuthState,
+    authRevision: row.authRevision,
     generation: row.generation,
+    accountIdentitySha256: row.accountIdentitySha256 ?? undefined,
+    accountIdentityAssurance: row.accountIdentityAssurance === "verified" ? "verified" : "unverified",
     browserReadyAt: row.browserReadyAt ?? undefined,
     lastVerifiedAt: row.lastVerifiedAt ?? undefined,
     manualAuthPid: row.manualAuthPid ?? undefined,
@@ -73,6 +79,16 @@ export interface ReviewerBrowserProfileStore {
     manualAuthOwner?: { pid: number; generation: number; processStartIdentity?: string; bootIdentity?: string };
     clearManualAuthOwner?: boolean;
     browserLaunch?: { product: string; remoteDebuggingEnabled: boolean; diagnostic?: string };
+  }): ReviewerBrowserProfile;
+  /** P1.3: Atomically increment authRevision and commit authenticated state under one generation CAS. */
+  completeAuthentication(input: { profileId: string; expectedGeneration: number }): ReviewerBrowserProfile;
+  /** Persist verified opaque account identity under generation + authRevision CAS. */
+  recordAccountIdentity(input: {
+    profileId: string;
+    expectedGeneration: number;
+    expectedAuthRevision: number;
+    accountIdentitySha256?: string;
+    assurance: "verified" | "unverified";
   }): ReviewerBrowserProfile;
 }
 
@@ -153,6 +169,57 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
         updatedAt: now,
       }).where(and(eq(reviewBrowserProfiles.id, current.id), eq(reviewBrowserProfiles.generation, current.generation))).run();
       if (updated.changes !== 1) throw new Error("Reviewer browser profile transition lost its compare-and-swap.");
+      return fromRow(database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, current.id)).get()!);
+    },
+    completeAuthentication(input) {
+      const current = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, input.profileId)).get();
+      if (!current || current.generation !== input.expectedGeneration) {
+        throw new Error("Reviewer browser profile generation changed concurrently during authentication completion.");
+      }
+      const now = new Date().toISOString();
+      const updated = database.db.update(reviewBrowserProfiles).set({
+        authRevision: current.authRevision + 1,
+        status: "ready",
+        authState: "authenticated",
+        accountIdentitySha256: null,
+        accountIdentityAssurance: "unverified",
+        lastVerifiedAt: now,
+        manualAuthPid: null,
+        manualAuthProcessStartIdentity: null,
+        manualAuthBootIdentity: null,
+        manualAuthGeneration: null,
+        updatedAt: now,
+      }).where(and(
+        eq(reviewBrowserProfiles.id, current.id),
+        eq(reviewBrowserProfiles.generation, current.generation),
+      )).run();
+      if (updated.changes !== 1) {
+        throw new Error("Reviewer browser profile completeAuthentication lost its compare-and-swap.");
+      }
+      return fromRow(database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, current.id)).get()!);
+    },
+    recordAccountIdentity(input) {
+      const current = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, input.profileId)).get();
+      if (!current || current.generation !== input.expectedGeneration || current.authRevision !== input.expectedAuthRevision) {
+        throw new Error("Reviewer browser profile generation or authRevision changed concurrently during account identity recording.");
+      }
+      const now = new Date().toISOString();
+      const sha = input.assurance === "verified" && input.accountIdentitySha256?.trim()
+        ? input.accountIdentitySha256.trim()
+        : null;
+      const assurance = sha ? "verified" : "unverified";
+      const updated = database.db.update(reviewBrowserProfiles).set({
+        accountIdentitySha256: sha,
+        accountIdentityAssurance: assurance,
+        updatedAt: now,
+      }).where(and(
+        eq(reviewBrowserProfiles.id, current.id),
+        eq(reviewBrowserProfiles.generation, current.generation),
+        eq(reviewBrowserProfiles.authRevision, current.authRevision),
+      )).run();
+      if (updated.changes !== 1) {
+        throw new Error("Reviewer browser profile recordAccountIdentity lost its compare-and-swap.");
+      }
       return fromRow(database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, current.id)).get()!);
     },
   };

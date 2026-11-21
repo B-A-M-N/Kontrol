@@ -566,6 +566,35 @@ export function createMissionLedger(stateDirOrHandle: string | DatabaseHandle): 
   function createWorkOrder(missionId: string, workSessionId: string, input: WorkOrderInput) {
     const mission = database.db.select().from(missionContracts).where(eq(missionContracts.id, missionId)).get();
     if (!mission) throw new Error(`Mission not found: ${missionId}`);
+    // P0-7: Validate every referenced criterion and finding ID belongs to this mission.
+    const criterionIds = input.acceptanceCriterionIds ?? [];
+    if (criterionIds.length > 0) {
+      const knownCriteria = new Set(
+        database.db.select({ id: missionAcceptanceCriteria.id })
+          .from(missionAcceptanceCriteria)
+          .where(eq(missionAcceptanceCriteria.missionId, missionId))
+          .all()
+          .map((row) => row.id),
+      );
+      const unknownCriteria = criterionIds.filter((cid) => !knownCriteria.has(cid));
+      if (unknownCriteria.length > 0) {
+        throw new Error(`Work order references unknown acceptance criterion ID(s) for mission ${missionId}: ${unknownCriteria.join(", ")}`);
+      }
+    }
+    const findingIds = input.requiredFindingIds ?? [];
+    if (findingIds.length > 0) {
+      const knownFindings = new Set(
+        database.db.select({ id: missionReviewFindings.id })
+          .from(missionReviewFindings)
+          .where(eq(missionReviewFindings.missionId, missionId))
+          .all()
+          .map((row) => row.id),
+      );
+      const unknownFindings = findingIds.filter((fid) => !knownFindings.has(fid));
+      if (unknownFindings.length > 0) {
+        throw new Error(`Work order references unknown finding ID(s) for mission ${missionId}: ${unknownFindings.join(", ")}`);
+      }
+    }
     const id = `wo_${randomUUID()}`;
     database.db.update(missionWorkOrders)
       .set({ status: "superseded" })

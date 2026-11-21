@@ -18,7 +18,8 @@ import {
   editFileTool,
   writeFileTool,
 } from "../../pi-tools.js";
-import { inspectionMetadata, instructionContent, peerInspectionDenied, registerInspectionTools } from "./inspection.js";
+import { inspectionMetadata, instructionContent, peerInspectionDenied, registerInspectionTools, webuiInspectionDenied } from "./inspection.js";
+import { sanitizeWebUiGitDiffOutput, sanitizeWebUiTextOutput, webUiSensitivePathDenied } from "../../review-browser/webui-cloud-egress.js";
 import { registerMutationTools } from "./mutation.js";
 import { DEFAULT_MAX_RUNTIME_MS, type ProcessSessionManager } from "../../process-sessions.js";
 import { applyPatch, parsePatch } from "../../apply-patch.js";
@@ -80,6 +81,7 @@ import {
 export interface GitToolsDeps {
   readonly config: ServerConfig;
   readonly workspaces: WorkspaceRegistry;
+  readonly db?: import("../../db/client.js").DatabaseHandle;
   readonly policyEngine?: PolicyEngine;
   readonly policyEnforcer?: PolicyEnforcer;
   readonly connectionContext?: ConnectionContext;
@@ -98,7 +100,7 @@ export function registerGitTools(
   server: McpServer,
   deps: GitToolsDeps,
 ): string[] {
-  const { config, workspaces, policyEngine, policyEnforcer, connectionContext, workSessions, trackToolEvent } = deps;
+  const { config, workspaces, db, policyEngine, policyEnforcer, connectionContext, workSessions, trackToolEvent } = deps;
   const names: string[] = [];
   const registeredTool = (name: string): string => {
     names.push(name);
@@ -117,6 +119,7 @@ export function registerGitTools(
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier returned by open_workspace."),
         path: z.string().optional().describe("Optional path relative to the workspace root."),
+        deliveryId: z.string().optional().describe("Exact WebUI browser deliveryId; mandatory for automated WebUI reviewers."),
         ...inputSchema,
         approvalResumeId: approvalResumeIdSchema,
       },
@@ -126,8 +129,10 @@ export function registerGitTools(
       }),
       _meta: {},
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    }, async ({ workspaceId, path: requestedPath, ...input }) => {
+    }, async ({ workspaceId, path: requestedPath, deliveryId, ...input }) => {
       const startedAt = performance.now();
+      const webuiDenied = webuiInspectionDenied(connectionContext, db, workspaceId, deliveryId as string | undefined);
+      if (webuiDenied) return webuiDenied;
       const bindingErr = assertWorkerWorkspaceBinding(connectionContext, workSessions, workspaceId);
       if (bindingErr) return bindingErr;
       const workspace = workspaces.getWorkspace(workspaceId);
@@ -136,6 +141,8 @@ export function registerGitTools(
       {
         const peerDenied = peerInspectionDenied(connectionContext, config, workspace, absolutePath);
         if (peerDenied) return peerDenied;
+        const egressDenied = webUiSensitivePathDenied(connectionContext, config, absolutePath);
+        if (egressDenied) return egressDenied;
       }
       if (policyEnforcer && policyEngine) {
         const approved = await enforceToolPolicy(
@@ -162,10 +169,17 @@ export function registerGitTools(
       const newlyApplicable = requestedPath
         ? await workspaces.loadApplicableInstructions(workspace, requestedPath, connectionContext?.mcpSessionId)
         : [];
-      const output = await run(workspace.root, pathArgs.length ? pathArgs[pathArgs.length - 1] : undefined, input as Record<string, unknown>);
+      const rawOutput = await run(workspace.root, pathArgs.length ? pathArgs[pathArgs.length - 1] : undefined, input as Record<string, unknown>);
+      const output = (name === toolNames.gitDiff || name === toolNames.gitShow)
+        ? sanitizeWebUiGitDiffOutput(connectionContext, rawOutput, config.webuiExtraProtectedPaths)
+        : sanitizeWebUiTextOutput(connectionContext, rawOutput, {
+          gitStatus: name === toolNames.gitStatus,
+          filterSensitivePathLines: name === toolNames.gitLog && false,
+          extraProtectedPaths: config.webuiExtraProtectedPaths,
+        });
       workspaces.acknowledgeApplicableInstructions(workspace, newlyApplicable, connectionContext?.mcpSessionId);
       const responseContent = newlyApplicable.length > 0
-        ? [...instructionContent(newlyApplicable, workspace.root), textBlock(output)]
+        ? [...instructionContent(newlyApplicable, workspace.root, { untrustedAdvisoryOnly: Boolean(connectionContext?.webuiAutomation) }), textBlock(output)]
         : [textBlock(output)];
       const inspection = inspectionMetadata(responseContent, undefined);
       const content = inspection.content;
@@ -216,7 +230,11 @@ export function registerGitTools(
     const revision = String(input.revision ?? "HEAD");
     const args = ["show", "--no-ext-diff", "--no-textconv"];
     if (path) args.push(`${revision}:${path}`);
-    else args.push("--format=fuller", "--no-patch", "--stat", revision);
+    else if (connectionContext?.webuiAutomation) {
+      // Cloud egress guard: never emit --stat file listings for automated WebUI
+      // connections, as --stat can reveal protected paths (.env, secrets/server.pem).
+      args.push("--format=fuller", "--no-patch", revision);
+    } else args.push("--format=fuller", "--no-patch", "--stat", revision);
     const result = await git(root, args, { maxOutputBytes: 45_000, timeoutMs: 15_000 });
     return boundedGitText(result, path ? "" : "(empty object)");
   });

@@ -13,7 +13,7 @@ export type ReadinessCheck = {
   ok: boolean;
   detail?: string;
   agents?: unknown[];
-  profile?: "workspace_only" | "acp_enabled";
+  profile?: "workspace_only" | "acp_enabled" | "webui_supervised";
   signals?: {
     coreReady: boolean;
     tunnelReady: boolean;
@@ -21,8 +21,21 @@ export type ReadinessCheck = {
     requiredAdaptersRunning: boolean;
     agentsRegistered: boolean;
     agentsDispatchable: boolean;
+    supervisorDecisionMode?: "deterministic" | "webui_guarded";
+    webuiReviewerCredentialConfigured?: boolean;
+    webuiBrowserControllerAvailable?: boolean;
+    defaultBrowserProfileConfigured?: boolean;
+    defaultBrowserProfileExists?: boolean;
+    defaultBrowserProfileAuthState?: string;
+    webuiProjectAdapterAvailable?: boolean;
+    webuiToolSurfaceAssurance?: "qualified" | "incompatible" | "unknown";
+    webuiToolSurfaceQualified?: boolean;
+    webuiSupervisorTransportReady?: boolean;
+    browserAutomationConfigured?: boolean;
+    webuiSupervisorReady?: boolean;
     hostActionsAvailable: boolean;
     approvalUIOperational: boolean;
+    workerDispatchReady?: boolean;
     reviewRoundTripQualified: boolean;
   };
 };
@@ -45,6 +58,14 @@ export interface ReadinessDeps {
   buildId(): string | undefined;
   listAgents(): Array<{ name: string; url?: string; role?: string; alive?: boolean }>;
   probeAgentDispatchability(url: string): Promise<AgentDispatchabilityEvidence>;
+  inspectWebUiTransportReadiness?: () => {
+    browserControllerAvailable: boolean;
+    projectAdapterAvailable: boolean;
+    defaultBrowserProfileConfigured: boolean;
+    defaultBrowserProfileExists: boolean;
+    defaultBrowserProfileAuthState?: string;
+    toolSurfaceAssurance: "qualified" | "incompatible" | "unknown";
+  };
 }
 
 /** Cache protocol probes briefly and coalesce concurrent readiness requests. */
@@ -186,12 +207,14 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
       alive: Boolean(found?.alive),
     };
   }));
-  const deploymentProfile: "workspace_only" | "acp_enabled" =
-    configuredAgents.length > 0 || process.env.KONTROL_DEPLOYMENT_PROFILE === "acp_enabled"
-      ? "acp_enabled"
-      : "workspace_only";
+  const deploymentProfile: "workspace_only" | "acp_enabled" | "webui_supervised" =
+    config.deploymentProfile === "webui_supervised"
+      ? "webui_supervised"
+      : configuredAgents.length > 0 || config.deploymentProfile === "acp_enabled"
+        ? "acp_enabled"
+        : "workspace_only";
   const allAgentsHealthy = agentResults.every((agent) => agent.healthy);
-  const agentsOk = deploymentProfile === "acp_enabled"
+  const agentsOk = (deploymentProfile === "acp_enabled" || deploymentProfile === "webui_supervised")
     ? configuredAgents.length > 0 && allAgentsHealthy
     : allAgentsHealthy;
   const anyRegistered = registeredAgents.some((agent) => agent.role === "agent" && agent.alive);
@@ -202,14 +225,44 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
   const requiredAdaptersRunning = acpConfigured ? allAgentsHealthy : false;
   const agentsRegistered = acpConfigured ? agentResults.every((a) => a.registered) : anyRegistered;
   const agentsDispatchable = acpConfigured ? allAgentsHealthy : anyDispatchable;
+  const webuiReviewerCredentialConfigured = Boolean(config.webuiReviewerSecret);
+  const browserAutomationConfigured = Boolean(config.webuiBrowserProfileId || config.reviewBrowserChromePath);
+  const webuiTransport = deps.inspectWebUiTransportReadiness?.() ?? {
+    browserControllerAvailable: false,
+    projectAdapterAvailable: false,
+    defaultBrowserProfileConfigured: Boolean(config.webuiBrowserProfileId),
+    defaultBrowserProfileExists: false,
+    defaultBrowserProfileAuthState: undefined,
+    toolSurfaceAssurance: "unknown" as const,
+  };
+  const webuiToolSurfaceQualified = webuiTransport.toolSurfaceAssurance === "qualified";
+  const webuiSupervisorTransportReady = Boolean(
+    webuiReviewerCredentialConfigured
+    && webuiTransport.browserControllerAvailable
+    && webuiTransport.projectAdapterAvailable
+    && webuiTransport.defaultBrowserProfileExists
+    && webuiTransport.defaultBrowserProfileAuthState === "authenticated"
+    && webuiToolSurfaceQualified,
+  );
+  const webuiSupervisorReady = Boolean(
+    coreReady
+    && acpConfigured
+    && agentsDispatchable
+    && (checks.reviewSubsystem?.ok ?? false)
+    && webuiSupervisorTransportReady,
+  );
 
   checks.agents = {
-    ok: agentsOk,
+    ok: deploymentProfile === "webui_supervised"
+      ? Boolean(agentsOk && (checks.reviewSubsystem?.ok ?? false) && webuiSupervisorTransportReady)
+      : agentsOk,
     profile: deploymentProfile,
     detail: configuredAgents.length > 0
-      ? "required agents checked"
-      : deploymentProfile === "acp_enabled"
-        ? "ACP unavailable: acp_enabled profile has no workers configured"
+      ? (deploymentProfile === "webui_supervised" && !webuiSupervisorTransportReady
+        ? "WebUI supervised transport not ready (requires authenticated browser profile, project adapter, and webui reviewer credential)"
+        : "required agents checked")
+      : (deploymentProfile === "acp_enabled" || deploymentProfile === "webui_supervised")
+        ? `ACP unavailable: ${deploymentProfile} profile has no workers configured`
         : "ACP unavailable: no workers configured",
     agents: agentResults,
     signals: {
@@ -219,8 +272,21 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
       requiredAdaptersRunning,
       agentsRegistered,
       agentsDispatchable,
+      supervisorDecisionMode: config.supervisorDecisionMode,
+      webuiReviewerCredentialConfigured,
+      webuiBrowserControllerAvailable: webuiTransport.browserControllerAvailable,
+      defaultBrowserProfileConfigured: webuiTransport.defaultBrowserProfileConfigured,
+      defaultBrowserProfileExists: webuiTransport.defaultBrowserProfileExists,
+      defaultBrowserProfileAuthState: webuiTransport.defaultBrowserProfileAuthState,
+      webuiProjectAdapterAvailable: webuiTransport.projectAdapterAvailable,
+      webuiToolSurfaceAssurance: webuiTransport.toolSurfaceAssurance,
+      webuiToolSurfaceQualified,
+      webuiSupervisorTransportReady,
+      browserAutomationConfigured,
+      webuiSupervisorReady,
       hostActionsAvailable: checks.mcpHandler?.ok ?? false,
       approvalUIOperational: checks.reviewSubsystem?.ok ?? false,
+      workerDispatchReady: Boolean(coreReady && acpConfigured && agentsDispatchable),
       reviewRoundTripQualified: Boolean(coreReady && acpConfigured && agentsDispatchable),
     },
   };

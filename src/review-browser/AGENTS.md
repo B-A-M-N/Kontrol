@@ -12,7 +12,8 @@ Review workflow stores own submissions, reviewer claims, and verdict authority. 
 
 - Browser profile selection is explicit. Never fall back to another profile or conversation.
 - Conversation URLs are validated and fingerprinted; browser tab IDs are ephemeral.
-- Conversation creation is disabled unless an operator explicitly enables it.
+- Fresh project-bound target creation requires an active `isolated_review` route, positive WebUI Project identity verification, and pre-send persistence of the target ID on the durable browser-turn attempt. Pinned conversations are explicit (`pinned_conversation` only) and must prove project membership.
+- Project-only context policy is preferred for managed WebUI Projects; prior project chats are advisory context only, never workflow authority.
 - Browser generation and prompt acceptance are transport evidence only. Only authenticated MCP review tools commit feedback.
 - Authentication and verification screens stop work for human action. Do not bypass them.
 - Manual authentication uses the same private persistent profile in official Chrome without CDP; controlled review starts only after that process exits and Kontrol verifies the ChatGPT session after relaunch.

@@ -25,7 +25,7 @@ The review workflow and handoff stores own submission and feedback authority. Th
 
 ## Work Guidance
 
-Keep thread activation and reviewer claims fail-closed across route-epoch changes, pause/resume, release, and reviewer rebinding. Host message delivery is transport into the active WebUI context, not a reviewer UI surface. Do not add a background ChatGPT conversation-creation assumption.
+Keep thread activation and reviewer claims fail-closed across route-epoch changes, pause/resume, release, and reviewer rebinding. Host message delivery is transport into the active WebUI context, not a reviewer UI surface. Browser-backed native-CDP routes may create a fresh WebUI conversation only when an active durable route explicitly selects `isolated_review`, an exact browser profile and WebUI Project binding are verified, and a durable browser-turn attempt owns the creation. Pinned conversations remain explicit and must never be inferred from historical thread binding.
 
 ## Verification
 

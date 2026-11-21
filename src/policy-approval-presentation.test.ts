@@ -9,6 +9,7 @@ import { createPolicyEngine, type ToolApprovalRequest } from "./policy.js";
 import { SqliteWorkspaceStore } from "./workspace-store.js";
 import { registerPolicyTools } from "./policy-tools.js";
 import { brandWorkspaceId } from "./branded.js";
+import { createMutationReceiptStore } from "./mutation-receipts.js";
 
 function fakeServer(): {
   registerTool: (name: string, config: unknown, handler: (input: any) => any) => undefined;
@@ -36,6 +37,7 @@ const policyEngine = createPolicyEngine(
   approvalRequests,
 );
 
+const mutationReceipts = createMutationReceiptStore(database);
 const OWNER = "v2:principal:reviewer-a|ctx:presentation-a";
 const OTHER_OWNER = "v2:principal:reviewer-b|ctx:presentation-b";
 
@@ -45,6 +47,7 @@ function reviewerServer(ownerContextId: string, mcpSessionId: string) {
     eventStore,
     policyEngine,
     approvalRequests,
+    mutationReceipts,
     principalRole: "reviewer",
     principalId: ownerContextId.includes("reviewer-a") ? "reviewer-a" : "reviewer-b",
     connectionContext: {
@@ -169,11 +172,70 @@ assert.equal(diagnostics.acknowledgementAttempts.stale, 1);
 assert.equal(diagnostics.acknowledgementAttempts.unauthorized, 1);
 assert.equal(diagnostics.acknowledgementAttempts.unpresented, 1);
 
-const decided = await server.handlers.get("provide_policy_approval")!({
-  approvalId,
-  decision: "approve",
-});
+// ── Server-side presentation gate: the decision is authorized only for the exact
+// acknowledged card; no UI affordance is part of the authorization boundary. ──
+const decide = (target: any, input: Record<string, unknown>) => target.handlers.get("provide_policy_approval")!(input) as Promise<any>;
+const exact = {
+  workspaceId: workspace.id,
+  uiGeneration: "ui-generation-1",
+  deliveryCorrelationId: card.presentation.deliveryCorrelationId,
+  presentationCorrelationId,
+};
+const rejected = (result: any, pattern: RegExp, label: string) => {
+  assert.equal(result.isError, true, `${label}: must be rejected (${JSON.stringify(result)})`);
+  assert.match(JSON.stringify(result.content ?? ""), pattern, label);
+};
+
+// Unpresented: listed (delivery_pending) but never reported by a UI.
+const unpresentedId = "approval-presentation-unpresented";
+addApproval(unpresentedId);
+const unpresentedCard = (await list()).find((candidate) => candidate.approvalId === unpresentedId)!;
+rejected(await decide(server, { approvalId: unpresentedId, decision: "approve" }), /not been presented and acknowledged/, "unpresented decision");
+rejected(await decide(server, { approvalId: unpresentedId, decision: "approve", ...exact, deliveryCorrelationId: unpresentedCard.presentation.deliveryCorrelationId }), /not been presented and acknowledged/, "unpresented decision with borrowed identities");
+assert.equal(approvalRequests.getPresentation(unpresentedId)?.state, "delivery_pending", "a rejected decision never advances presentation state");
+assert.ok(policyEngine.getPendingApprovals().some((a) => a.id === unpresentedId), "the rejected decision left the approval pending");
+
+// Presented but unacknowledged.
+const presentedOnlyId = "approval-presentation-presented-only";
+addApproval(presentedOnlyId);
+const presentedOnlyCard = (await list()).find((candidate) => candidate.approvalId === presentedOnlyId)!;
+const presentedOnly = await report(server, { ...base, approvalId: presentedOnlyId, deliveryCorrelationId: presentedOnlyCard.presentation.deliveryCorrelationId });
+rejected(await decide(server, {
+  approvalId: presentedOnlyId, decision: "approve", workspaceId: workspace.id, uiGeneration: "ui-generation-1",
+  deliveryCorrelationId: presentedOnlyCard.presentation.deliveryCorrelationId,
+  presentationCorrelationId: presentedOnly.structuredContent.presentation.presentationCorrelationId,
+}), /not been presented and acknowledged \(state presented\)/, "presented but unacknowledged decision");
+
+// The exact acknowledged card, with each bound identity wrong in turn.
+rejected(await decide(server, { approvalId, decision: "approve" }), /does not bind the approval's workspace/, "decision with no presentation identities");
+rejected(await decide(server, { approvalId, decision: "approve", ...exact, uiGeneration: "ui-generation-stale" }), /UI generation/, "stale UI generation");
+rejected(await decide(server, { approvalId, decision: "approve", ...exact, workspaceId: "ws-other" }), /workspace/, "wrong workspace");
+rejected(await decide(server, { approvalId, decision: "approve", ...exact, presentationCorrelationId: "apr_forged" }), /presentation correlation/, "wrong presentation correlation");
+rejected(await decide(server, { approvalId, decision: "approve", ...exact, deliveryCorrelationId: "apd_forged" }), /delivery correlation/, "wrong delivery correlation");
+rejected(await decide(otherServer, { approvalId, decision: "approve", ...exact }), /./, "wrong reviewer context");
+assert.ok(policyEngine.getPendingApprovals().some((a) => a.id === approvalId), "every rejected decision left the approval pending");
+assert.equal(approvalRequests.getPresentation(approvalId)?.state, "acknowledged", "rejected decisions never change presentation state");
+
+// Expired presentation: an acknowledged card whose approval then expired.
+const expiredId = "approval-presentation-expired";
+addApproval(expiredId);
+const expiredCard = (await list()).find((candidate) => candidate.approvalId === expiredId)!;
+const expiredPresented = await report(server, { ...base, approvalId: expiredId, deliveryCorrelationId: expiredCard.presentation.deliveryCorrelationId });
+const expiredCorrelation = expiredPresented.structuredContent.presentation.presentationCorrelationId;
+await acknowledge(server, { ...base, approvalId: expiredId, deliveryCorrelationId: expiredCard.presentation.deliveryCorrelationId, presentationCorrelationId: expiredCorrelation });
+approvalRequests.resolve(expiredId, { status: "expired", reason: "approval timed out" });
+assert.equal(approvalRequests.getPresentation(expiredId)?.state, "expired");
+rejected(await decide(server, {
+  approvalId: expiredId, decision: "approve", workspaceId: workspace.id, uiGeneration: "ui-generation-1",
+  deliveryCorrelationId: expiredCard.presentation.deliveryCorrelationId, presentationCorrelationId: expiredCorrelation,
+}), /expired/, "expired presentation");
+
+// The acknowledged exact card is accepted, and its retry is idempotent.
+const decided = await decide(server, { approvalId, decision: "approve", ...exact, clientMutationId: "decision-1" });
 assert.notEqual(decided.isError, true, JSON.stringify(decided));
 assert.equal(approvalRequests.getPresentation(approvalId)?.state, "decision_committed");
+const retried = await decide(server, { approvalId, decision: "approve", ...exact, clientMutationId: "decision-1" });
+assert.notEqual(retried.isError, true, "a duplicate decision with the same mutation ID replays the committed result");
+assert.deepEqual(retried.structuredContent, decided.structuredContent);
 
 console.log("policy-approval-presentation.test.ts: all assertions passed");

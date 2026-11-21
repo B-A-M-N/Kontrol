@@ -107,7 +107,7 @@ assert.equal(
   const envFile = join(dir, "empty.env");
   writeFileSync(envFile, "");
   mkdirSync(join(dir, "auth"));
-  writeFileSync(join(dir, "auth", "auth.json"), JSON.stringify({ tunnelReviewerSecret: "test-secret" }));
+  writeFileSync(join(dir, "auth", "auth.json"), JSON.stringify({ tunnelReviewerSecret: "test-secret" }), { mode: 0o600 });
   // Point at the checkout's stale dist (schema 53) while expecting a newer build.
   let failed = false;
   try {

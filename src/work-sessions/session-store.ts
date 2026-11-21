@@ -109,6 +109,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
       workspaceSessionId: row.workspaceSessionId,
       status,
       completionPolicy: (row.completionPolicy as CompletionPolicy | undefined) ?? "agent_completion",
+      workflowMode: row.workflowMode === "kontrol_enforced" ? "kontrol_enforced" : "direct",
       reviewEpoch: row.reviewEpoch ?? 0,
       submittedBy: row.submittedBy,
       ownerContextId: row.ownerContextId ?? undefined,
@@ -133,7 +134,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
     /** Hydrate a raw row into the enriched WorkSession projection. */
     enrichSession,
 
-    create(input: { workspaceSessionId: string; submittedBy: string; title?: string; completionPolicy?: CompletionPolicy; ownerContextId?: string; principalId?: string; taskKind?: WorkSessionTaskKind; taskContract?: WorkSessionTaskContract }): WorkSession {
+    create(input: { workspaceSessionId: string; submittedBy: string; title?: string; completionPolicy?: CompletionPolicy; workflowMode?: "direct" | "kontrol_enforced"; ownerContextId?: string; principalId?: string; taskKind?: WorkSessionTaskKind; taskContract?: WorkSessionTaskContract }): WorkSession {
       const now = new Date().toISOString();
       return db.sqlite.transaction(() => {
         const workspace = db.sqlite.prepare("select status from workspace_sessions where id = ?")
@@ -158,7 +159,8 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           projectId,
           workspaceSessionId: input.workspaceSessionId,
           status: "in_progress",
-          completionPolicy: input.completionPolicy ?? "agent_completion",
+          completionPolicy: input.workflowMode === "kontrol_enforced" ? "webui_approval_required" : (input.completionPolicy ?? "agent_completion"),
+          workflowMode: input.workflowMode ?? "direct",
           reviewEpoch: 0,
           submittedBy: input.submittedBy,
           ownerContextId: input.ownerContextId,
@@ -185,6 +187,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
             runtimeState: session.runtimeState,
             runtimeClassifiedAt: now,
             completionPolicy: session.completionPolicy,
+            workflowMode: session.workflowMode,
             reviewEpoch: session.reviewEpoch,
             submittedBy: session.submittedBy,
             ownerContextId: session.ownerContextId ?? null,

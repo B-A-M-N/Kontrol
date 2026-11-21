@@ -165,6 +165,12 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 122, name: "work-session-audit-coverage" },
       { version: 123, name: "acp-report-delivery-ranges-and-ack" },
       { version: 124, name: "durable-approval-presentation-lifecycle" },
+      { version: 125, name: "cloud-supervisor-decision-mode-and-decisions" },
+      { version: 126, name: "webui-guarded-supervisor-and-fresh-browser-turns" },
+      { version: 127, name: "supervisor-decision-input-delivery-receipts" },
+      { version: 128, name: "webui-project-bindings-and-immutable-inputs" },
+      { version: 129, name: "webui-project-binding-revision-and-tombstones" },
+      { version: 130, name: "webui-project-turn-policy-and-route-purpose" },
     ]);
   } finally {
     database.close();

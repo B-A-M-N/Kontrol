@@ -1208,6 +1208,13 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               observedAt: handshake.acceptedAt,
             });
             state.toolCatalogHandshake = { ...handshake, evidenceId: evidence.recordId };
+            if (
+              handshake.status === "accepted"
+              && state.authSource === "webui_reviewer_token"
+              && state.authenticatedPrincipalId === "webui-reviewer"
+            ) {
+              deps.onWebUiToolSurfaceQualified?.();
+            }
             logEvent(config.logging, handshake.status === "accepted" ? "info" : "warn", "mcp_tool_catalog_handshake", {
               sessionIdPrefix: sessionIdPrefix(catalogSessionId),
               status: handshake.status,

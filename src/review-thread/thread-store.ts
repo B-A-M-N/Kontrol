@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import { reviewRoutes, reviewThreads, reviewThreadActivations, reviewThreadMessages, reviewHandoffs } from "../db/schema.js";
+import { ReviewerContextStore } from "../mcp/context-authority.js";
 
 export interface ReviewThread {
   id: string;
@@ -78,10 +79,19 @@ export interface ReviewThreadStore {
    * distinct context, so a recovery grant cannot fabricate a first binding.
    */
   activate(input: { activationSecret: string; principalId: string; contextId: string; hostKind?: string; hostConversationId?: string; reattachOnly?: boolean }): ReviewThread;
+  /** Internal server-only automated transport binding for native_cdp routes (P0.27). */
+  ensureAutomatedTransportBinding(input: {
+    routeId: string;
+    routeEpoch?: number;
+    reviewerPrincipalId: "webui-reviewer";
+    browserProfileId: string;
+    installationId?: string;
+  }): ReviewThread;
   setRouteStatus(routeId: string, routeEpoch: number, status: "active" | "paused" | "disabled" | "closed"): void;
   closeForSession(workSessionId: string): void;
   listMessages(threadId: string): Array<typeof reviewThreadMessages.$inferSelect>;
-  queueAgentMessage(input: { threadId: string; agentMessageId: string; kind: "clarification_request" | "blocker"; title?: string; body?: string }): typeof reviewThreadMessages.$inferSelect | undefined;
+  queueAgentMessage(input: { threadId: string; agentMessageId: string; kind: "clarification_request" | "blocker" | "note"; title?: string; body?: string }): typeof reviewThreadMessages.$inferSelect | undefined;
+  queueSupervisorDecision(input: { threadId: string; decisionId: string; payload: Record<string, unknown> }): typeof reviewThreadMessages.$inferSelect | undefined;
 }
 
 export function createReviewThreadStore(database: DatabaseHandle, options: { installationId?: string } = {}): ReviewThreadStore {
@@ -134,10 +144,13 @@ export function createReviewThreadStore(database: DatabaseHandle, options: { ins
     },
     queueAgentMessage(input) {
       const thread = database.db.select().from(reviewThreads).where(eq(reviewThreads.id, input.threadId)).get();
-      if (!thread || thread.status !== "active" || thread.conversationBindingStatus !== "bound") return undefined;
+      if (!thread || thread.status !== "active") return undefined;
       const route = database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, thread.routeId)).get();
       if (!route || route.status !== "active" || route.routeEpoch !== thread.routeEpoch
         || route.deliveryTransport !== "native_cdp" || route.browserProfileId !== thread.browserProfileId) return undefined;
+      // Pinned loops require an exact pre-bound conversation; isolated_review
+      // gets its own fresh conversation tab at dispatch time.
+      if (route.mode === "pinned_conversation" && thread.conversationBindingStatus !== "bound") return undefined;
       const existing = database.db.select().from(reviewThreadMessages).where(and(
         eq(reviewThreadMessages.threadId, thread.id), eq(reviewThreadMessages.submissionId, input.agentMessageId), eq(reviewThreadMessages.reviewEpoch, 0),
       )).get();
@@ -157,6 +170,30 @@ export function createReviewThreadStore(database: DatabaseHandle, options: { ins
         id, threadId: thread.id, routeEpoch: thread.routeEpoch, workSessionId: thread.workSessionId,
         handoffId: input.agentMessageId, submissionId: input.agentMessageId, reviewEpoch: 0,
         roundNumber: 0, kind: "agent_message",
+        payloadJson,
+        payloadSha256: createHash("sha256").update(payloadJson).digest("hex"),
+        status: "queued", revision: 1, createdAt: now, updatedAt: now,
+      }).run();
+      return database.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.id, id)).get();
+    },
+    queueSupervisorDecision(input) {
+      const thread = database.db.select().from(reviewThreads).where(eq(reviewThreads.id, input.threadId)).get();
+      if (!thread || thread.status !== "active") return undefined;
+      const route = database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, thread.routeId)).get();
+      if (!route || route.status !== "active" || route.routeEpoch !== thread.routeEpoch
+        || route.deliveryTransport !== "native_cdp" || route.browserProfileId !== thread.browserProfileId) return undefined;
+      if (route.mode === "pinned_conversation" && thread.conversationBindingStatus !== "bound") return undefined;
+      const existing = database.db.select().from(reviewThreadMessages).where(and(
+        eq(reviewThreadMessages.threadId, thread.id), eq(reviewThreadMessages.submissionId, input.decisionId), eq(reviewThreadMessages.reviewEpoch, 0),
+      )).get();
+      if (existing) return existing;
+      const now = new Date().toISOString();
+      const id = `rmsg_${randomUUID()}`;
+      const payloadJson = JSON.stringify({ version: 1, ...input.payload });
+      database.db.insert(reviewThreadMessages).values({
+        id, threadId: thread.id, routeEpoch: thread.routeEpoch, workSessionId: thread.workSessionId,
+        handoffId: input.decisionId, submissionId: input.decisionId, reviewEpoch: 0,
+        roundNumber: 0, kind: "supervisor_decision",
         payloadJson,
         payloadSha256: createHash("sha256").update(payloadJson).digest("hex"),
         status: "queued", revision: 1, createdAt: now, updatedAt: now,
@@ -267,6 +304,73 @@ export function createReviewThreadStore(database: DatabaseHandle, options: { ins
         database.db.update(reviewThreadMessages).set({ status: "queued", revision: sql`${reviewThreadMessages.revision} + 1`, updatedAt: now })
           .where(and(eq(reviewThreadMessages.threadId, thread.id), eq(reviewThreadMessages.status, "awaiting_activation"))).run();
         return getById(thread.id)!;
+      })();
+    },
+    ensureAutomatedTransportBinding(input) {
+      // P0.27: Enforce exact automated reviewer principal.
+      if (input.reviewerPrincipalId !== "webui-reviewer") {
+        throw new Error(`Automated transport binding requires reviewerPrincipalId === "webui-reviewer" (got "${input.reviewerPrincipalId}").`);
+      }
+      const now = new Date().toISOString();
+      const contextStore = new ReviewerContextStore(database);
+      return database.sqlite.transaction(() => {
+        const route = database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, input.routeId)).get();
+        const expectedEpoch = input.routeEpoch ?? route?.routeEpoch;
+        if (!route || route.status !== "active" || route.routeEpoch !== expectedEpoch || route.deliveryTransport !== "native_cdp") {
+          throw new Error("Automated transport binding requires an active native_cdp review route for the exact epoch.");
+        }
+        if (input.browserProfileId !== route.browserProfileId) {
+          throw new Error(`Automated transport binding browserProfileId "${input.browserProfileId}" does not match route browserProfileId "${route.browserProfileId ?? "none"}".`);
+        }
+        let current = getForRoute(route.id, route.routeEpoch);
+        if (!current) {
+          const id = `rthread_${randomUUID()}`;
+          database.db.insert(reviewThreads).values({
+            id, routeId: route.id, routeEpoch: route.routeEpoch, workSessionId: route.workSessionId,
+            ownerPrincipalId: route.ownerPrincipalId, installationId: input.installationId ?? options.installationId ?? route.installationId ?? null,
+            hostKind: "chatgpt_browser", status: "pending_activation",
+            maxRounds: route.maxReviewRounds, revision: 1, createdAt: now,
+          }).run();
+          current = getForRoute(route.id, route.routeEpoch)!;
+        }
+        if (current.status === "closed") {
+          throw new Error(`Review thread ${current.id} is closed and cannot accept automated transport binding.`);
+        }
+        if (
+          current.status === "active"
+          && current.reviewerPrincipalId === "webui-reviewer"
+          && current.browserProfileId === input.browserProfileId
+          && Boolean(current.reviewerContextId)
+        ) {
+          return current;
+        }
+        // P0.27: Revoke any prior review_thread-scoped capabilities for this thread before issuing a replacement.
+        database.sqlite.prepare(`
+          update reviewer_contexts
+          set revoked_at = ?
+          where scope_kind = 'review_thread'
+            and scope_ref = ?
+            and revoked_at is null
+        `).run(now, current.id);
+        // Issue a real server-backed ReviewerContextStore record for this route generation.
+        const issued = contextStore.issueContext({
+          principalId: "webui-reviewer",
+          scopeKind: "review_thread",
+          scopeRef: current.id,
+          routeEpoch: route.routeEpoch,
+        });
+        database.db.update(reviewThreads).set({
+          reviewerPrincipalId: "webui-reviewer",
+          reviewerContextId: issued.record.ownerContextId,
+          hostKind: "chatgpt_browser",
+          browserProfileId: input.browserProfileId,
+          status: "active",
+          activatedAt: current.activatedAt ?? now,
+          revision: current.revision + 1,
+        }).where(and(eq(reviewThreads.id, current.id), eq(reviewThreads.revision, current.revision))).run();
+        database.db.update(reviewThreadMessages).set({ status: "queued", revision: sql`${reviewThreadMessages.revision} + 1`, updatedAt: now })
+          .where(and(eq(reviewThreadMessages.threadId, current.id), eq(reviewThreadMessages.status, "awaiting_activation"))).run();
+        return getById(current.id)!;
       })();
     },
     setRouteStatus(routeId, routeEpoch, status) {

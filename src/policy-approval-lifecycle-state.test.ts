@@ -24,6 +24,7 @@ writeFileSync(join(root, "marker.txt"), "approval-state-marker\n");
 
 const reviewerToken = "approval-state-reviewer-token-that-is-long-enough";
 const config = loadConfig({
+  KONTROL_APPROVAL_PRESENTATION_ENFORCEMENT: "off", // gate covered by policy-approval-presentation.test.ts
   KONTROL_CONFIG_DIR: configDir,
   KONTROL_ALLOWED_ROOTS: root,
   KONTROL_STATE_DIR: stateDir,

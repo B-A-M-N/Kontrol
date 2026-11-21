@@ -7,6 +7,8 @@
  */
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
+import { isAutomatedWebUiReviewer, resolveSupervisorActorKind } from "./context.js";
+import { authorizeWebUiTurn } from "../review-browser/turn-authority.js";
 import type { Continuation } from "../continuation.js";
 import type { EventPredicate, EventStoreEvent } from "../event-log.js";
 import type { ReviewSubmissionDTO } from "../review-submission.js";
@@ -15,6 +17,7 @@ import { registerMutationAppTool } from "./app-tool.js";
 import { assertWorkerSessionBinding, defaultLiveWaiters, forbidden, isReviewer, isWorkerOrClient, liveOwnerContextId, livePrincipalId, reviewClaimContextId, reviewOwnerContextId, parsePatchFiles, requireWorkSessionMutation, requireWorkSessionRead, workspaceAppModelAndAppMeta } from "./shared.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
+import { createWebUiSafeSubmissionProjection } from "../review-browser/webui-cloud-projection.js";
 
 function hasClaimedReviewSubmissionAccess(config: BridgeConfig, sessionId: string, submissionId: string): boolean {
   if (!isReviewer(config.principalRole)) return false;
@@ -256,6 +259,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       inputSchema: {
         sessionId: z.string().describe("Work session ID."),
         submissionId: z.string().optional().describe("Specific submission ID; defaults to the latest."),
+        deliveryId: z.string().optional().describe("Exact WebUI browser deliveryId; mandatory for automated WebUI reviewers."),
       },
       outputSchema: {
         submissionId: z.string(),
@@ -270,12 +274,15 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         additions: z.number(),
         removals: z.number(),
         message: z.string().optional(),
+        inspectionComplete: z.boolean().optional(),
+        inspectionLimitations: z.array(z.string()).optional(),
+        cloudProjectionSha256: z.string().optional(),
         coverage: z.object({ status: z.enum(["complete", "incomplete", "unknown"]), backend: z.enum(["git", "filesystem", "unknown"]), uncoveredPaths: z.array(z.string()), reasons: z.array(z.string()), assessedAt: z.string(), errorCode: z.string().optional() }).optional(),
       },
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: true },
     },
-    async ({ sessionId, submissionId }) => {
+    async ({ sessionId, submissionId, deliveryId }) => {
       const startedAt = performance.now();
       try {
       const session = config.workSessions.get(sessionId);
@@ -285,9 +292,43 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       const submission = submissionId
         ? config.workSessions.getSubmissions(sessionId).find((s) => s.id === submissionId)
         : config.workSessions.getLatestSubmission(sessionId);
-      const access = requireWorkSessionRead(config, sessionId);
-      const reviewerScopedRead = Boolean(access && submission && hasClaimedReviewSubmissionAccess(config, sessionId, submission.id));
-      if (access && !reviewerScopedRead) return access;
+
+      // P0.18: For automated WebUI reviewers, authorize strictly via deliveryId ->
+      // review_handoff protocol -> exact handoff -> exact submission -> exact work session.
+      let reviewerScopedRead = false;
+      if (config.connectionContext?.webuiAutomation) {
+        if (!config.db || !deliveryId?.trim()) {
+          return {
+            content: [{ type: "text" as const, text: "Automated WebUI reviewers must pass an exact deliveryId to get_review_submission." }],
+            isError: true,
+          };
+        }
+        const { validateDurableTurnEnvelope } = await import("../review-browser/turn-authority.js");
+        const checked = validateDurableTurnEnvelope({
+          database: config.db,
+          deliveryId,
+          authenticatedPrincipalId: config.connectionContext.authenticatedPrincipalId ?? config.principalId,
+          allowAlreadySettled: false,
+        });
+        if (!checked.ok) {
+          return { content: [{ type: "text" as const, text: `WebUI delivery authorization failed (${checked.code}): ${checked.message}` }], isError: true };
+        }
+        if (checked.envelope.messageKind !== "review_handoff") {
+          return { content: [{ type: "text" as const, text: `Delivery ${deliveryId} is not a review_handoff turn (kind=${checked.envelope.messageKind}).` }], isError: true };
+        }
+        if (checked.envelope.workSessionId !== sessionId) {
+          return { content: [{ type: "text" as const, text: `Delivery ${deliveryId} belongs to work session ${checked.envelope.workSessionId}, not ${sessionId}.` }], isError: true };
+        }
+        const handoff = config.reviewRoutes?.getHandoffById(checked.envelope.resourceId);
+        if (!handoff || !submission || handoff.submissionId !== submission.id) {
+          return { content: [{ type: "text" as const, text: `Delivery ${deliveryId} is not bound to submission ${submission?.id ?? submissionId ?? "(none)"}.` }], isError: true };
+        }
+        reviewerScopedRead = true;
+      } else {
+        const access = requireWorkSessionRead(config, sessionId);
+        reviewerScopedRead = Boolean(access && submission && hasClaimedReviewSubmissionAccess(config, sessionId, submission.id));
+        if (access && !reviewerScopedRead) return access;
+      }
       if (!submission) {
         return {
           content: [{ type: "text" as const, text: `Submission ${submissionId} was not found for session ${sessionId}.` }],
@@ -308,8 +349,13 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       }
 
       const summary = submission.summaryJson ? (JSON.parse(submission.summaryJson) as Record<string, unknown>) : {};
-      const patch = submission.diff ?? "";
-      const files = submission.files ?? parsePatchFiles(patch);
+      // P0 #1: automated WebUI reviewers only ever receive the structural cloud
+      // projection (protected files omitted, remaining text redacted).
+      const cloudProjection = config.connectionContext?.webuiAutomation
+        ? createWebUiSafeSubmissionProjection({ diff: submission.diff, files: submission.files ?? parsePatchFiles(submission.diff ?? ""), message: submission.message })
+        : undefined;
+      const patch = cloudProjection ? cloudProjection.patch : (submission.diff ?? "");
+      const files = cloudProjection ? (cloudProjection.files as any) : (submission.files ?? parsePatchFiles(patch));
       const dto: ReviewSubmissionDTO = {
         submissionId: submission.id,
         sessionId,
@@ -324,7 +370,12 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         fileCount: files.length,
         additions: Number(summary.additions ?? 0),
         removals: Number(summary.removals ?? 0),
-        message: submission.message,
+        message: cloudProjection ? (cloudProjection.message ?? undefined) : submission.message,
+        ...(cloudProjection ? {
+          inspectionComplete: cloudProjection.inspectionComplete,
+          inspectionLimitations: cloudProjection.inspectionLimitations,
+          cloudProjectionSha256: cloudProjection.cloudProjectionSha256,
+        } : {}),
         coverage: submission.coverage?.status !== "complete"
           ? { status: submission.coverage!.status, backend: submission.coverage!.backend, uncoveredPaths: submission.coverage!.uncoveredPaths, reasons: submission.coverage!.reasons, assessedAt: submission.coverage!.assessedAt, errorCode: submission.coverage!.errorCode }
           : undefined,
@@ -378,6 +429,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         requiredActions: z.array(z.string()).optional().describe("Specific actions the agent must take before resubmitting."),
         allowedNextActions: z.array(z.string()).optional().describe("Actions the agent is permitted to take next (e.g. edit_files, run_commands, resubmit)."),
         reviewerId: z.string().optional().describe("Identifier of the reviewer."),
+        deliveryId: z.string().min(1).optional().describe("Exact WebUI browser deliveryId when settling a native_cdp isolated/pinned review turn."),
         acceptIncompleteCoverage: z.boolean().optional().describe("Explicit reviewer acknowledgment that mutations the review checkpoint cannot represent (paths inside excluded/ignored trees, listed in the submission's coverage warning) were reviewed out-of-band. Required to approve a submission flagged with incomplete checkpoint coverage."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
@@ -386,15 +438,24 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, verdict, comments, requiredActions, allowedNextActions, reviewerId, submissionId, diffSha256, reviewEpoch, acceptIncompleteCoverage }) => {
+    async ({ sessionId, verdict, comments, requiredActions, allowedNextActions, reviewerId, deliveryId, submissionId, diffSha256, reviewEpoch, acceptIncompleteCoverage }) => {
       // ROLE CHECK: provide_review_feedback is reviewer-only (or an ordinary
       // client). A worker (coding agent) must never be able to review/approve
       // its own submitted work.
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "provide_review_feedback");
       }
-      const access = requireWorkSessionMutation(config, sessionId);
-      if (access) return access;
+      const isAutomated = isAutomatedWebUiReviewer(config);
+      if (isAutomated && !deliveryId) {
+        return {
+          content: [{ type: "text" as const, text: "Forbidden: automated WebUI reviewer feedback requires an exact deliveryId." }],
+          isError: true,
+        };
+      }
+      if (!deliveryId) {
+        const access = requireWorkSessionMutation(config, sessionId);
+        if (access) return access;
+      }
       if (verdict === "changes_requested" && !comments?.trim()) {
         return {
           content: [{ type: "text" as const, text: "Request Changes requires nonempty instructions for the agent." }],
@@ -421,6 +482,19 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         targetSubmissionId = currentPending.id;
       }
 
+      // P0 #1: an automated cloud reviewer saw only a projection. If protected
+      // files were withheld it may request changes or escalate, but never approve.
+      if (isAutomated && verdict === "approve") {
+        const reviewed = config.workSessions.getSubmissions(sessionId).find((s) => s.id === targetSubmissionId);
+        const projection = createWebUiSafeSubmissionProjection({ diff: reviewed?.diff, files: reviewed?.files, message: reviewed?.message });
+        if (!projection.inspectionComplete) {
+          return {
+            content: [{ type: "text" as const, text: "Automated approval refused: protected paths were omitted from the cloud-visible projection (inspectionComplete=false). Request changes or escalate to a human reviewer." }],
+            isError: true,
+          };
+        }
+      }
+
       try {
         // Snapshot drift validation is performed centrally inside
         // reviewWorkflow.provideFeedback() (scoped to approval), so BOTH the
@@ -428,29 +502,65 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         // Review routing invariant: a governed handoff must be bound to this
         // exact reviewer context and submission before ordinary feedback can
         // reach the authoritative workflow.
-        if (config.reviewRoutes) {
-          const route = config.reviewRoutes.getRouteBySession(sessionId);
-          if (route?.status === "active") {
-            const reviewerContextId = reviewClaimContextId(config, route.mode);
-            const submission = config.workSessions.getSubmissions(sessionId)
-              .find((candidate: { id?: string }) => candidate.id === targetSubmissionId);
-            const handoff = submission && config.reviewRoutes.getHandoffBySubmission(sessionId, submission.id, submission.reviewEpoch);
-            if (!reviewerContextId || !handoff || handoff.status !== "claimed" || handoff.claimedByOwnerContextId !== reviewerContextId) {
-              return {
-                content: [{ type: "text" as const, text: "Review routing conflict: this reviewer context has not claimed the current handoff." }],
-                isError: true,
-              };
+        let reviewerOwnerContextId: string | undefined;
+        let reviewerPrincipalId = config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
+        if (deliveryId) {
+          if (!config.db || !config.reviewRoutes) {
+            return { content: [{ type: "text" as const, text: "Native CDP review turn authority is unavailable." }], isError: true };
+          }
+          const submission = config.workSessions.getSubmissions(sessionId)
+            .find((candidate: { id?: string }) => candidate.id === targetSubmissionId);
+          const handoff = submission && config.reviewRoutes.getHandoffBySubmission(sessionId, submission.id, submission.reviewEpoch);
+          if (!handoff) {
+            return { content: [{ type: "text" as const, text: "Review handoff not found for target submission." }], isError: true };
+          }
+          const turn = authorizeWebUiTurn({
+            database: config.db,
+            attemptId: deliveryId,
+            authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+            expectedProtocol: "kontrol.review-browser-prompt.v1",
+            workSessionId: sessionId,
+            resourceId: handoff.id,
+          });
+          if (!turn.ok) {
+            return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true };
+          }
+          const claimed = config.reviewRoutes.claimForBrowserTurn({
+            handoffId: handoff.id,
+            reviewThreadId: turn.reviewThreadId,
+            attemptId: turn.attemptId,
+            reviewerPrincipalId: turn.reviewerPrincipalId,
+            routeEpoch: turn.routeEpoch,
+          });
+          reviewerOwnerContextId = claimed.claimedByOwnerContextId ?? `webui-turn:${turn.attemptId}`;
+          reviewerPrincipalId = claimed.claimedByPrincipalId ?? turn.reviewerPrincipalId;
+        } else {
+          if (config.reviewRoutes) {
+            const route = config.reviewRoutes.getRouteBySession(sessionId);
+            if (route?.status === "active") {
+              const reviewerContextId = reviewClaimContextId(config, route.mode);
+              const submission = config.workSessions.getSubmissions(sessionId)
+                .find((candidate: { id?: string }) => candidate.id === targetSubmissionId);
+              const handoff = submission && config.reviewRoutes.getHandoffBySubmission(sessionId, submission.id, submission.reviewEpoch);
+              if (!reviewerContextId || !handoff || handoff.status !== "claimed" || handoff.claimedByOwnerContextId !== reviewerContextId) {
+                return {
+                  content: [{ type: "text" as const, text: "Review routing conflict: this reviewer context has not claimed the current handoff." }],
+                  isError: true,
+                };
+              }
             }
           }
+          reviewerOwnerContextId = config.reviewRoutes?.getRouteBySession(sessionId)
+            ? reviewClaimContextId(config, config.reviewRoutes.getRouteBySession(sessionId)!.mode)
+            : reviewOwnerContextId(config);
         }
         const result = await config.reviewWorkflow.provideFeedback({
           sessionId,
           submissionId: targetSubmissionId,
-          reviewerOwnerContextId: config.reviewRoutes?.getRouteBySession(sessionId)
-            ? reviewClaimContextId(config, config.reviewRoutes.getRouteBySession(sessionId)!.mode)
-            : reviewOwnerContextId(config),
-          reviewerPrincipalId: config.principalId ?? `role:${config.principalRole ?? "reviewer"}`,
+          reviewerOwnerContextId,
+          reviewerPrincipalId,
           invocationOrigin: "authenticated_reviewer",
+          actorKind: resolveSupervisorActorKind(config),
           diffSha256,
           reviewEpoch,
           verdict,

@@ -128,6 +128,8 @@ function fakeServer() {
 
   const serverA = fakeServer();
   registerPolicyTools(serverA as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     db,
     eventStore,
     policyEngine,
@@ -145,6 +147,8 @@ function fakeServer() {
 
   const serverB = fakeServer();
   registerPolicyTools(serverB as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     db,
     eventStore,
     policyEngine,
@@ -198,6 +202,8 @@ function fakeServer() {
   // Worker cannot revoke grants
   const workerServer = fakeServer();
   registerPolicyTools(workerServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     db,
     eventStore,
     policyEngine,
@@ -212,6 +218,8 @@ function fakeServer() {
   // Missing owner identity cannot list or revoke
   const noCtxServer = fakeServer();
   registerPolicyTools(noCtxServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     db,
     eventStore,
     policyEngine,
@@ -228,6 +236,8 @@ function fakeServer() {
   const globalCap = ctxStore.issueContext({ principalId: "recovery-admin", scopeKind: "global_recovery" });
   const globalServer = fakeServer();
   registerPolicyTools(globalServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     db,
     eventStore,
     policyEngine,
@@ -265,6 +275,8 @@ function fakeServer() {
   const legacyEngine = createPolicyEngine({ defaultMode: "ask", toolRules: { bash: "ask" }, pathRules: [] }, grantStore);
   const legacyServer = fakeServer();
   registerPolicyTools(legacyServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     db,
     eventStore,
     policyEngine: legacyEngine,
@@ -304,6 +316,8 @@ function fakeServer() {
   };
   const atomicServer = fakeServer();
   registerPolicyTools(atomicServer as any, {
+    // Presentation gating has its own suite (policy-approval-presentation.test.ts).
+    requireApprovalPresentation: false,
     db,
     eventStore: failingEventStore as any,
     policyEngine,
@@ -361,6 +375,7 @@ function fakeServer() {
 
   const reviewerSecret = "trusted-iso-reviewer-secret";
   const config = loadConfig({
+  KONTROL_APPROVAL_PRESENTATION_ENFORCEMENT: "off", // gate covered by policy-approval-presentation.test.ts
     KONTROL_CONFIG_DIR: mkdtempSync(join(tmpdir(), "kontrol-modern-mcp-iso-cfg-")),
     KONTROL_ALLOWED_ROOTS: root,
     KONTROL_STATE_DIR: stateDir,

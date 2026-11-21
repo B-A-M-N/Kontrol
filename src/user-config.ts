@@ -4,6 +4,7 @@ import {
   closeSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -23,6 +24,8 @@ import { expandHomePath } from "./roots.js";
 export interface KontrolServiceComponent {
   name: string;
   kind: "adapter" | "tunnel";
+  /** For tunnel components: "human" (default, X-Kontrol-Tunnel-Reviewer) or "webui" (narrow X-Kontrol-WebUI-Reviewer-Token). */
+  authority?: "human" | "webui";
   command: string[];
   port?: number;
   required?: boolean;
@@ -43,6 +46,10 @@ export interface KontrolUserConfig {
   goalsEnabled?: boolean;
   agentDir?: string;
   acpKnownAgents?: Array<{ name: string; url: string; description?: string }>;
+  /** Default reviewer Chrome profile ID for WebUI-guarded supervision (P0). */
+  webuiBrowserProfileId?: string;
+  /** Default supervisor decision mode ("deterministic" | "webui_guarded"). */
+  supervisorDecisionMode?: "deterministic" | "webui_guarded";
   /** P1.9: auxiliary production components installed as their own systemd
    * user units beside kontrol-core.service (plus kontrol.target). Empty or
    * omitted keeps the documented core-only production scope. */
@@ -55,6 +62,10 @@ export interface KontrolAuthConfig {
    * managed tunnel as X-Kontrol-Tunnel-Reviewer. KONTROL_TUNNEL_REVIEWER_SECRET
    * or KONTROL_ACP_REVIEWER_SECRET in the environment take precedence. */
   tunnelReviewerSecret?: string;
+  /** Narrow automated WebUI reviewer secret (0600 auth.json), injected ONLY by
+   * `kontrol-tunnel.sh --authority webui` as X-Kontrol-WebUI-Reviewer-Token.
+   * Must be >=32 chars and distinct from tunnelReviewerSecret. */
+  webuiReviewerSecret?: string;
 }
 
 export interface KontrolFiles {
@@ -92,12 +103,33 @@ export function kontrolBundledSkillsDir(): string {
     : join(moduleDirectory, "..", "skills");
 }
 
+/**
+ * Item #8: Enforce auth.json confidentiality on READ (not only on write).
+ * Must be a regular file (never a symlink), owned by current UID where
+ * supported, with no group/other permission bits (mode 0600 or 0400).
+ */
+export function assertPrivateAuthFile(filePath: string): void {
+  const stat = lstatSync(filePath);
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error(`Refusing to read ${filePath}: auth file must be a regular file, not a symlink.`);
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    throw new Error(`Refusing to read ${filePath}: auth file is not owned by the current user.`);
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    throw new Error(`Refusing to read ${filePath}: auth file permissions (${(stat.mode & 0o777).toString(8)}) are too permissive; chmod 0600 required.`);
+  }
+}
+
 export function loadKontrolFiles(env: NodeJS.ProcessEnv = process.env): KontrolFiles {
   const dir = kontrolConfigDir(env);
   const configPath = join(dir, "config.json");
   const authPath = join(dir, "auth.json");
   const configExists = existsSync(configPath);
   const authExists = existsSync(authPath);
+  if (authExists) {
+    assertPrivateAuthFile(authPath);
+  }
 
   return {
     dir,
@@ -131,6 +163,10 @@ export function writeKontrolAuth(
 }
 
 export function generateOwnerToken(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+export function generateWebUiReviewerSecret(): string {
   return randomBytes(32).toString("base64url");
 }
 

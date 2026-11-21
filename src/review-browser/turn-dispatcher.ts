@@ -4,6 +4,7 @@ import type { ReviewerJobStore, ReviewerJobClaim } from "../review-thread/review
 import { BrowserReadinessError } from "./chatgpt-page-driver.js";
 import type { ChatGptPageDriver, PartialResponseObservation, TurnBaseline } from "./chatgpt-page-driver.js";
 import { ReviewerTargetError } from "./target-binding.js";
+import { computeProjectPolicyReceipt } from "../webui-projects/validation.js";
 
 const EVENT = "reviewer.browser_turn.ready";
 const LEASE_MS = 30 * 60_000;
@@ -89,10 +90,37 @@ export function createReviewerTurnDispatcher(input: {
   observeIntervalMs?: number;
   /** Per-phase ceiling for generation supervision (default 30min). */
   generationDeadlineMs?: number;
+  /**
+   * Dispatch prerequisite: verify that an authenticated WebUI MCP connection
+   * has acknowledged the required tool catalog for this protocol before
+   * sending the wake prompt. Returning false blocks dispatch with
+   * `webui_tool_surface_unavailable` instead of hoping the model improvises.
+   */
+  hasRequiredToolSurface?: (protocol: string, workSessionId: string) => boolean;
+  /**
+   * Three-state tool-catalog assurance (P0-15):
+   * - `qualified`: recent authenticated reviewer session acknowledged current catalog -> dispatch
+   * - `incompatible`: explicit mismatch / missing required tools -> suspend `webui_tool_surface_unavailable`
+   * - `unknown`: insufficient evidence yet -> allow wake (settlement still requires exact MCP tool)
+   */
+  checkToolSurfaceAssurance?: (protocol: string, workSessionId: string) => "qualified" | "incompatible" | "unknown";
+  /**
+   * When true (e.g. `deploymentProfile === "webui_supervised"`), BOTH `"unknown"`
+   * and `"incompatible"` tool-surface states suspend dispatch until a live
+   * `webui_reviewer_token` session completes a current catalog handshake.
+   */
+  requireQualifiedToolSurface?: boolean;
+  /**
+   * Optional per-profile concurrency cap. Fresh-context turns always serialize
+   * per profile (at most 1 concurrent fresh-tab turn per profile); set to `1`
+   * to also serialize pinned conversations across the same profile.
+   */
+  maxConcurrentPerProfile?: number;
 }): ReviewerTurnDispatcher {
   const workerId = `reviewer-browser-${process.pid}`;
   let stopped = true;
   let running: Promise<void> | undefined;
+  let rerunRequested = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribe: (() => void) | undefined;
   let stopPromise: Promise<void> | undefined;
@@ -122,17 +150,27 @@ export function createReviewerTurnDispatcher(input: {
   }
   const activeTurns = new Map<string, { claim: ReviewerJobClaim; profileId: string; generation: number; crossedDispatchBoundary: boolean; shutdownPersisted: boolean; eventClaim: OutboxClaim }>();
   const conversationTails = new Map<string, Promise<void>>();
+  /** Deliberate per-profile concurrency cap (1 concurrent WebUI turn per profile). */
+  const profileTails = new Map<string, Promise<void>>();
 
-  async function lockConversation(conversationKey: string): Promise<() => void> {
-    const previous = conversationTails.get(conversationKey);
+  async function lockKey(map: Map<string, Promise<void>>, key: string): Promise<() => void> {
+    const previous = map.get(key);
     let release!: () => void;
     const tail = new Promise<void>((resolve) => { release = resolve; });
-    conversationTails.set(conversationKey, tail);
+    map.set(key, tail);
     await previous;
     return () => {
       release();
-      if (conversationTails.get(conversationKey) === tail) conversationTails.delete(conversationKey);
+      if (map.get(key) === tail) map.delete(key);
     };
+  }
+
+  async function lockConversation(conversationKey: string): Promise<() => void> {
+    return lockKey(conversationTails, conversationKey);
+  }
+
+  async function lockProfile(profileId: string): Promise<() => void> {
+    return lockKey(profileTails, profileId);
   }
 
   async function handle(event: DispatchOutboxEvent): Promise<void> {
@@ -144,6 +182,103 @@ export function createReviewerTurnDispatcher(input: {
     let crossedDispatchBoundary = false;
     let leaseHeartbeat: ReturnType<typeof setInterval> | undefined;
     let releaseConversation: (() => void) | undefined;
+    let releaseProfile: (() => void) | undefined;
+    let freshTarget: { profileId: string; targetId: string } | undefined;
+    const isToolSurfaceIncompatible = (protocol: string, workSessionId: string): boolean => {
+      if (input.checkToolSurfaceAssurance) {
+        const assurance = input.checkToolSurfaceAssurance(protocol, workSessionId);
+        return input.requireQualifiedToolSurface
+          ? assurance !== "qualified"
+          : assurance === "incompatible";
+      }
+      if (input.hasRequiredToolSurface) {
+        return !input.hasRequiredToolSurface(protocol, workSessionId);
+      }
+      return false;
+    };
+    const verifyAndStampProjectPolicy = async (
+      claim: ReviewerJobClaim,
+      browserGen: number,
+      conversationPolicy: "fresh" | "pinned",
+    ): Promise<{ ok: true } | { ok: false; errorCode: string }> => {
+      const binding = claim.webuiProjectBinding;
+      if (!binding) return { ok: true };
+      if (!binding.webuiProjectKey || !binding.webuiProjectUrl) {
+        return { ok: false, errorCode: "webui_project_binding_incomplete" };
+      }
+      let verifiedAccountSha = binding.verifiedAccountIdentitySha256;
+      if (typeof input.browser.verifyWebUiProjectPolicy === "function") {
+        const live = await input.browser.verifyWebUiProjectPolicy({
+          profileId: profileId!,
+          binding: {
+            id: binding.id,
+            workspaceProjectId: binding.workspaceProjectId ?? "",
+            browserProfileId: profileId!,
+            provider: "chatgpt",
+            webuiProjectKey: binding.webuiProjectKey,
+            webuiProjectUrl: binding.webuiProjectUrl,
+            projectFingerprint: binding.projectFingerprint,
+            contextPolicyVersion: binding.contextPolicyVersion,
+            contextPolicySha256: binding.contextPolicySha256,
+            memoryMode: "project_only",
+            contextIsolationAssurance: "verified",
+            sharingStatus: "private",
+            verifiedAuthRevision: binding.verifiedAuthRevision,
+            verifiedAccountIdentitySha256: binding.verifiedAccountIdentitySha256,
+            accountIdentityAssurance: binding.accountIdentityAssurance,
+            status: "active",
+            revision: binding.revision ?? 1,
+            createdAt: "",
+            updatedAt: "",
+          },
+        });
+        if (live.status === "authentication_required") {
+          return { ok: false, errorCode: "login_required" };
+        }
+        if (live.status !== "verified_project" || live.projectKey !== binding.webuiProjectKey) {
+          return { ok: false, errorCode: "webui_project_verification_failed" };
+        }
+        if (live.sharingStatus !== "private") {
+          return { ok: false, errorCode: live.sharingStatus === "shared" ? "shared_project_not_allowed" : "sharing_status_unverified" };
+        }
+        if (live.memoryMode !== "project_only" && live.memoryMode !== "memory_disabled") {
+          return { ok: false, errorCode: "webui_project_memory_not_isolated" };
+        }
+        if (live.accountIdentityAssurance !== "verified" || !live.accountIdentitySha256) {
+          return { ok: false, errorCode: "webui_account_identity_unverified" };
+        }
+        if (binding.verifiedAccountIdentitySha256 && live.accountIdentitySha256 !== binding.verifiedAccountIdentitySha256) {
+          return { ok: false, errorCode: "webui_project_account_mismatch" };
+        }
+        if (!live.instructionsReadable) {
+          return { ok: false, errorCode: "webui_project_context_unverifiable" };
+        }
+        if (live.managedContextSha256 !== binding.contextPolicySha256) {
+          return { ok: false, errorCode: "webui_project_context_stale" };
+        }
+        verifiedAccountSha = live.accountIdentitySha256;
+      }
+      const receiptSha256 = computeProjectPolicyReceipt({
+        projectKey: binding.webuiProjectKey,
+        bindingId: binding.id,
+        bindingRevision: binding.revision ?? 1,
+        contextPolicyVersion: binding.contextPolicyVersion,
+        contextPolicySha256: binding.contextPolicySha256,
+        profileId: profileId!,
+        browserGeneration: browserGen,
+        profileAuthRevision: binding.verifiedAuthRevision ?? profile?.authRevision ?? 0,
+        accountIdentitySha256: verifiedAccountSha,
+        conversationPolicy,
+      });
+      input.jobs.recordProjectPolicyReceipt?.({
+        attemptId: claim.attemptId,
+        leaseToken: claim.leaseToken,
+        profileId: profileId!,
+        browserGeneration: browserGen,
+        receiptSha256,
+      });
+      return { ok: true };
+    };
     if (!profileId) {
       input.outbox.markFailed(eventClaim, "review_browser_profile_missing", LEASE_MS);
       return;
@@ -158,23 +293,135 @@ export function createReviewerTurnDispatcher(input: {
       return;
     }
     try {
-      if (!profile.generation || profile.status === "stopped" || profile.status === "recovering" || profile.status === "blocked") {
-        profile = await input.browser.startProfile(profileId, profile.mode);
-      }
       const threadId = typeof event.payload.threadId === "string" ? event.payload.threadId : "";
-      const restored = await input.browser.restoreThread(threadId);
-      if (restored.readiness?.status === "generation_active") {
-        input.outbox.release(eventClaim, 5_000, "bound_conversation_generation_active");
-        return;
+      const peekedPolicy = event.payload.conversationPolicy === "fresh"
+        ? "fresh"
+        : (input.jobs.peekConversationPolicy?.(messageId) ?? "pinned");
+      let isFresh = peekedPolicy === "fresh";
+      // Bound fresh-context concurrency to 1 active WebUI turn per profile (or
+      // all turns per profile when explicitly configured with maxConcurrentPerProfile=1).
+      if (isFresh || input.maxConcurrentPerProfile === 1) {
+        releaseProfile = await lockProfile(profileId);
       }
       if (stopped) {
         input.outbox.markFailed(eventClaim, "shutdown_before_dispatch", LEASE_MS);
         return;
       }
-      turnClaim = input.jobs.claim({ messageId, profileId, browserGeneration: profile.generation, leaseMs: LEASE_MS });
-      if (!turnClaim) {
-        markCompleted(eventClaim, event.id);
+      // P0.23: Ensure a live browser process exists BEFORE claiming any turn so an
+      // unclean restart (where DB says status=ready but in-memory process map is empty)
+      // refreshes to the new authoritative generation before claim/transition.
+      if (typeof input.browser.ensureProfileReady === "function") {
+        profile = await input.browser.ensureProfileReady(profileId);
+      } else if (!profile.generation || profile.status === "stopped" || profile.status === "recovering" || profile.status === "blocked") {
+        profile = await input.browser.startProfile(profileId, profile.mode);
+      }
+      let driver: ChatGptPageDriver;
+      let targetId: string | undefined;
+      if (!isFresh) {
+        // Pinned conversation: restore and verify exact target BEFORE claiming
+        // an attempt so ambiguous/unauthenticated targets suspend cleanly.
+        const restored = await input.browser.restoreThread(threadId);
+        if (restored.readiness?.status === "generation_active") {
+          input.outbox.release(eventClaim, 5_000, "bound_conversation_generation_active");
+          return;
+        }
+        if (stopped) {
+          input.outbox.markFailed(eventClaim, "shutdown_before_dispatch", LEASE_MS);
+          return;
+        }
+        const authoritativeGeneration = restored.target.browserGeneration || profile.generation;
+        if (authoritativeGeneration !== profile.generation) {
+          profile = { ...profile, generation: authoritativeGeneration };
+        }
+        turnClaim = input.jobs.claim({ messageId, profileId, browserGeneration: profile.generation, leaseMs: LEASE_MS });
+        if (!turnClaim) {
+          markCompleted(eventClaim, event.id);
+          return;
+        }
+        if (isToolSurfaceIncompatible(turnClaim.protocol, turnClaim.workSessionId)) {
+          input.jobs.transition({
+            attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId,
+            browserGeneration: profile.generation, nextStatus: "blocked_browser",
+            errorCode: "webui_tool_surface_unavailable",
+          });
+          input.outbox.markSuspended(eventClaim, "webui_tool_surface_unavailable");
+          return;
+        }
+        driver = restored.driver;
+        targetId = restored.target.targetId;
+      } else {
+        // Fresh context: claim first (no pre-bound conversation required), check
+        // required WebUI MCP tool catalog, then provision a fresh ChatGPT tab.
+        turnClaim = input.jobs.claim({ messageId, profileId, browserGeneration: profile.generation, leaseMs: LEASE_MS });
+        if (!turnClaim) {
+          markCompleted(eventClaim, event.id);
+          return;
+        }
+        if (isToolSurfaceIncompatible(turnClaim.protocol, turnClaim.workSessionId)) {
+          input.jobs.transition({
+            attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId,
+            browserGeneration: profile.generation, nextStatus: "blocked_browser",
+            errorCode: "webui_tool_surface_unavailable",
+          });
+          input.outbox.markSuspended(eventClaim, "webui_tool_surface_unavailable");
+          return;
+        }
+        // Live exact-turn Project-policy verification on a temporary target BEFORE
+        // creating the fresh conversation target.
+        const policyCheck = await verifyAndStampProjectPolicy(turnClaim, profile.generation, "fresh");
+        if (!policyCheck.ok) {
+          const authBlocked = AUTH_FAILURES.has(policyCheck.errorCode);
+          if (authBlocked) recordAuthenticationBlock(profileId, policyCheck.errorCode);
+          input.jobs.transition({
+            attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId,
+            browserGeneration: profile.generation,
+            nextStatus: authBlocked ? "blocked_auth" : "blocked_browser",
+            errorCode: policyCheck.errorCode,
+          });
+          if (authBlocked) input.outbox.markSuspended(eventClaim, `review_browser_auth_suspended:${policyCheck.errorCode}`);
+          else input.outbox.markFailed(eventClaim, policyCheck.errorCode, LEASE_MS);
+          return;
+        }
+        const fresh = await input.browser.createFreshTurnTarget({
+          profileId,
+          attemptId: turnClaim.attemptId,
+          projectBinding: turnClaim.webuiProjectBinding,
+        });
+        driver = fresh.driver;
+        targetId = fresh.target.targetId;
+        freshTarget = { profileId, targetId };
+        // P0: Persist durable fresh targetId BEFORE browser_ready / dispatching
+        // so crash/uncertainty after send always retains a durable handle to the preserved tab.
+        input.jobs.bindFreshAttemptTarget?.({
+          attemptId: turnClaim.attemptId,
+          leaseToken: turnClaim.leaseToken,
+          profileId,
+          browserGeneration: profile.generation,
+          targetId,
+        });
+      }
+      if (stopped) {
+        input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: "blocked_browser", errorCode: "shutdown_before_dispatch" });
+        input.outbox.markFailed(eventClaim, "shutdown_before_dispatch", LEASE_MS);
         return;
+      }
+      // For pinned Project-bound turns, run live exact-turn Project-policy verification
+      // and stamp the receipt before browser_ready -> dispatching.
+      if (!isFresh && turnClaim.webuiProjectBinding) {
+        const policyCheck = await verifyAndStampProjectPolicy(turnClaim, profile.generation, "pinned");
+        if (!policyCheck.ok) {
+          const authBlocked = AUTH_FAILURES.has(policyCheck.errorCode);
+          if (authBlocked) recordAuthenticationBlock(profileId, policyCheck.errorCode);
+          input.jobs.transition({
+            attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId,
+            browserGeneration: profile.generation,
+            nextStatus: authBlocked ? "blocked_auth" : "blocked_browser",
+            errorCode: policyCheck.errorCode,
+          });
+          if (authBlocked) input.outbox.markSuspended(eventClaim, `review_browser_auth_suspended:${policyCheck.errorCode}`);
+          else input.outbox.markFailed(eventClaim, policyCheck.errorCode, LEASE_MS);
+          return;
+        }
       }
       input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: "browser_ready" });
       turnState = { claim: turnClaim, profileId, generation: profile.generation, crossedDispatchBoundary: false, shutdownPersisted: false, eventClaim };
@@ -183,9 +430,13 @@ export function createReviewerTurnDispatcher(input: {
         try { input.jobs.renewLease({ attemptId: turnClaim!.attemptId, leaseToken: turnClaim!.leaseToken, profileId: profileId!, browserGeneration: profile!.generation, leaseMs: LEASE_MS }); }
         catch { /* a stale generation cannot renew; the durable attempt remains fenced */ }
       }, RENEW_INTERVAL_MS);
-      releaseConversation = await lockConversation(turnClaim.conversationKey);
+      if (!isFresh && turnClaim.conversationKey) {
+        releaseConversation = await lockConversation(turnClaim.conversationKey);
+      }
       if (stopped || turnState.shutdownPersisted) return;
-      const baseline = await restored.driver.captureBaseline();
+      const baseline: TurnBaseline = isFresh
+        ? { conversationKey: "", userMessageCount: 0, assistantMessageCount: 0, capturedAt: new Date().toISOString() }
+        : await driver.captureBaseline();
       if (stopped) {
         input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: "blocked_browser", errorCode: "shutdown_before_dispatch" });
         input.outbox.markFailed(eventClaim, "shutdown_before_dispatch", LEASE_MS);
@@ -195,13 +446,29 @@ export function createReviewerTurnDispatcher(input: {
       input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: "dispatching" });
       crossedDispatchBoundary = true;
       turnState!.crossedDispatchBoundary = true;
-      const result = await restored.driver.submitPrompt({ prompt: turnClaim.prompt, attemptId: turnClaim.attemptId, expectedConversationKey: turnClaim.conversationKey, baseline });
+      const result = isFresh
+        ? await driver.submitFreshPrompt({ prompt: turnClaim.prompt, attemptId: turnClaim.attemptId })
+        : await driver.submitPrompt({ prompt: turnClaim.prompt, attemptId: turnClaim.attemptId, expectedConversationKey: turnClaim.conversationKey!, baseline });
       if (turnState!.shutdownPersisted) return;
       if (result.status === "accepted") {
+        if (isFresh && result.conversationUrl && result.conversationKey && result.conversationFingerprint) {
+          // Bind the fresh conversation to the ATTEMPT, never the durable reviewer thread.
+          input.jobs.bindFreshAttemptConversation({
+            attemptId: turnClaim.attemptId,
+            leaseToken: turnClaim.leaseToken,
+            profileId,
+            browserGeneration: profile.generation,
+            conversationUrl: result.conversationUrl,
+            conversationKey: result.conversationKey,
+            conversationFingerprint: result.conversationFingerprint,
+            targetId,
+          });
+          baseline.conversationKey = result.conversationKey;
+        }
         input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: "prompt_accepted" });
         markCompleted(eventClaim, event.id, turnClaim.attemptId);
         const supervision = {
-          driver: restored.driver, jobs: input.jobs, profileId, browserGeneration: profile.generation,
+          driver, jobs: input.jobs, profileId, browserGeneration: profile.generation,
           claim: turnClaim, baseline,
           deadlineMs: input.generationDeadlineMs ?? 30 * 60_000,
           intervalMs: input.observeIntervalMs ?? 30_000,
@@ -259,6 +526,9 @@ export function createReviewerTurnDispatcher(input: {
         if (latest?.status === "claimed") {
           if (crossedDispatchBoundary) markCompleted(eventClaim, event.id, turnClaim.attemptId);
           else if (authBlocked) input.outbox.markSuspended(eventClaim, `review_browser_auth_suspended:${readiness}`);
+          else if (error instanceof ReviewerTargetError && BINDING_RECOVERY_FAILURES.has(error.code)) {
+            input.outbox.markSuspended(eventClaim, `reviewer.browser_binding_suspended:${error.code}`);
+          }
           else if (retryableBrowserFailure) input.outbox.release(eventClaim, 5_000, readiness!);
           else input.outbox.markFailed(eventClaim, "browser_not_ready_before_dispatch", LEASE_MS);
         }
@@ -280,13 +550,28 @@ export function createReviewerTurnDispatcher(input: {
     } finally {
       if (leaseHeartbeat) clearInterval(leaseHeartbeat);
       if (turnClaim) activeTurns.delete(turnClaim.attemptId);
+      // P1-2: Definitely-unsent fresh targets are cleaned up immediately;
+      // once crossedDispatchBoundary is true, preserve the tab for settlement or reconciliation.
+      if (freshTarget && !crossedDispatchBoundary) {
+        await input.browser.closeFreshTurnTarget?.(freshTarget.profileId, freshTarget.targetId).catch(() => undefined);
+      }
       releaseConversation?.();
+      releaseProfile?.();
     }
   }
 
   async function drainOnce(): Promise<void> {
     if (stopped) return;
-    if (running) return running;
+    if (running) {
+      rerunRequested = true;
+      await running;
+      if (!stopped && rerunRequested) {
+        rerunRequested = false;
+        return drainOnce();
+      }
+      return;
+    }
+    rerunRequested = false;
     running = (async () => {
       input.outbox.reapExpiredClaims(LEASE_MS);
       let recovery: ReturnType<ReviewerJobStore["reconcileExpiredAttempts"]>;

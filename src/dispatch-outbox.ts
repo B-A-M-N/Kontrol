@@ -72,6 +72,7 @@ export interface DispatchOutbox {
 
   /** Resume durable events matching a payload identity and optional suspension reason prefix. */
   resumeSuspended(eventType: string, payloadKey: string, payloadValue: string, reasonPrefix?: string): number;
+  resumeSuspendedByReason(eventType: string, reasonPrefix: string): number;
 
   get(id: string): DispatchOutboxEvent | undefined;
   listByAggregate(aggregateId: string): DispatchOutboxEvent[];
@@ -351,6 +352,30 @@ export function createDispatchOutbox(
     return resumed;
   }
 
+  function resumeSuspendedByReason(eventType: string, reasonPrefix: string): number {
+    if (reasonPrefix.length === 0 || reasonPrefix.length > 160 || /[\r\n\0]/.test(reasonPrefix)) {
+      throw new Error("Outbox resume reason prefix is invalid.");
+    }
+    const candidates = database.sqlite.prepare(`select id from dispatch_outbox
+      where event_type = ? and status = 'suspended' and substr(last_error, 1, ?) = ?`).all(
+      eventType,
+      reasonPrefix.length,
+      reasonPrefix,
+    ) as Array<{ id: string }>;
+    let resumed = 0;
+    const now = new Date().toISOString();
+    for (const candidate of candidates) {
+      const result = database.sqlite.prepare(`update dispatch_outbox
+        set status = 'pending', available_at = ?, last_error = null
+        where id = ? and status = 'suspended'`).run(now, candidate.id);
+      if (result.changes !== 1) continue;
+      const row = database.db.select().from(dispatchOutbox).where(eq(dispatchOutbox.id, candidate.id)).get();
+      if (row) queueMicrotask(() => notify(rowToEvent(row)));
+      resumed += 1;
+    }
+    return resumed;
+  }
+
   function listPending(limit = 50, eventTypes?: string[]): DispatchOutboxEvent[] {
     return database.db
       .select()
@@ -433,6 +458,7 @@ export function createDispatchOutbox(
     markFailed,
     markSuspended,
     resumeSuspended,
+    resumeSuspendedByReason,
     get,
     listByAggregate,
     listPending,

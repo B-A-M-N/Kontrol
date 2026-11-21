@@ -11,7 +11,16 @@ export interface SupervisorRuntime {
   wake(workSessionId: string): void;
 }
 
-export type Evaluation = { decision: SupervisorDecision; reasons: string[]; failureSetSha256?: string; failureCount?: number };
+export type Evaluation = {
+  decision: SupervisorDecision;
+  reasons: string[];
+  failureSetSha256?: string;
+  failureCount?: number;
+  semanticPlan?: Record<string, unknown>;
+  /** True when evaluation is durably waiting for an external WebUI decision tool call. */
+  pendingSettlement?: boolean;
+  pendingDecisionId?: string;
+};
 const TERMINAL_OR_PAUSED = new Set(["completed", "failed", "cancelled", "awaiting_human", "paused"]);
 /** C04: how many times an unresolved fingerprint may recur before escalation. */
 const OSCILLATION_RECURRENCE_LIMIT = 2;
@@ -21,7 +30,7 @@ export interface SupervisorTimingSample {
   eventType: string;
   eventCreatedAt: string;
   claimedAt: string;
-  stage: "correction" | "approval" | "verification";
+  stage: "correction" | "approval" | "verification" | "evaluation";
   eventToClaimMs: number;
   verificationMs?: number;
   evaluationMs?: number;
@@ -49,12 +58,16 @@ export function createSupervisorRuntime(input: {
   maxInflight?: number;
   onVerify: (workSessionId: string, deadlineAt?: string | null, submission?: { id: string; snapshotCommit?: string; reviewEpoch?: number }) => Promise<void>;
   onEvaluate: (workSessionId: string) => Promise<Evaluation>;
-  onCorrect: (workSessionId: string, reasons: string[]) => Promise<void>;
+  onCorrect: (workSessionId: string, reasons: string[], semanticPlan?: Record<string, unknown>) => Promise<void>;
   onApprove: (workSessionId: string) => Promise<void>;
   currentSubmission: (workSessionId: string) => { id: string; snapshotCommit?: string; reviewEpoch?: number } | undefined;
   currentSessionStatus: (workSessionId: string) => string | undefined;
   currentApproval: (workSessionId: string) => { allowed: boolean; reasons: string[] };
   getProgressSnapshot?: (workSessionId: string, evaluation: Evaluation) => SupervisorProgressSnapshot | undefined;
+  /** Invoked when a durable WebUI evaluation watchdog expires before settlement. */
+  onEvaluationWatchdogTimeout?: (input: { workSessionId: string; decisionId: string; reason: string }) => void;
+  /** Used during startup/wake recovery when a decision committed before event publication. */
+  hasCompletedEvaluationDecision?: (workSessionId: string, supervisorRevision: number) => boolean;
   onTiming?: (sample: SupervisorTimingSample) => void;
 }): SupervisorRuntime {
   const instanceId = `supervisor-${randomUUID()}`;
@@ -154,10 +167,41 @@ export function createSupervisorRuntime(input: {
     }
   }
 
-  function enqueueAction(eventType: "supervisor.correction.requested" | "supervisor.approval.requested", runId: string, revision: number, workSessionId: string, reasons: string[] = []): void {
+  function enqueueEvaluation(
+    runId: string,
+    revision: number,
+    workSessionId: string,
+    eventType: "supervisor.evaluation.requested" | "supervisor.evaluation.reconcile" = "supervisor.evaluation.requested",
+  ): void {
     if (!input.outbox.hasActive(eventType, runId)) {
       const run = input.runs.getByWorkSession(workSessionId);
-      input.outbox.enqueue({ eventType, aggregateId: runId, aggregateRevision: revision, availableAt: run?.nextActionAt ?? undefined, payload: { workSessionId, reasons } });
+      input.outbox.enqueue({
+        eventType,
+        aggregateId: runId,
+        aggregateRevision: revision,
+        availableAt: run?.nextActionAt ?? undefined,
+        payload: { workSessionId },
+      });
+    }
+  }
+
+  function enqueueAction(
+    eventType: "supervisor.correction.requested" | "supervisor.approval.requested",
+    runId: string,
+    revision: number,
+    workSessionId: string,
+    reasons: string[] = [],
+    semanticPlan?: Record<string, unknown>,
+  ): void {
+    if (!input.outbox.hasActive(eventType, runId)) {
+      const run = input.runs.getByWorkSession(workSessionId);
+      input.outbox.enqueue({
+        eventType,
+        aggregateId: runId,
+        aggregateRevision: revision,
+        availableAt: run?.nextActionAt ?? undefined,
+        payload: { workSessionId, reasons, ...(semanticPlan ? { semanticPlan } : {}) },
+      });
     }
   }
 
@@ -170,6 +214,14 @@ export function createSupervisorRuntime(input: {
     if (!run || TERMINAL_OR_PAUSED.has(run.status)) return;
     if (run.status === "verification_pending" || ((run.status === "worker_active" || run.status === "awaiting_submission") && input.currentSubmission(run.workSessionId))) {
       enqueueVerification(run.workSessionId);
+      return;
+    }
+    if (run.status === "evaluation_pending") {
+      if (input.hasCompletedEvaluationDecision?.(run.workSessionId, run.revision)) {
+        enqueueEvaluation(run.id, run.revision, run.workSessionId, "supervisor.evaluation.reconcile");
+      } else {
+        enqueueEvaluation(run.id, run.revision, run.workSessionId);
+      }
       return;
     }
     if (run.status === "correction_pending" && ["correction_auto", "full"].includes(run.autonomyMode)) {
@@ -239,7 +291,17 @@ export function createSupervisorRuntime(input: {
     const claim = claimOf(event);
     const workSessionId = typeof event.payload.workSessionId === "string" ? event.payload.workSessionId : "";
     const current = input.runs.getByWorkSession(workSessionId);
-    const expectedStatus = event.eventType === "supervisor.verification.requested" ? "verification_pending" : event.eventType === "supervisor.correction.requested" ? "correction_pending" : "approval_pending";
+    const expectedStatus = event.eventType === "supervisor.verification.requested"
+      ? "verification_pending"
+      : (
+          event.eventType === "supervisor.evaluation.requested"
+          || event.eventType === "supervisor.evaluation.reconcile"
+          || event.eventType === "supervisor.evaluation.watchdog"
+        )
+        ? "evaluation_pending"
+        : event.eventType === "supervisor.correction.requested"
+          ? "correction_pending"
+          : "approval_pending";
     if (!current || current.id !== event.aggregateId || current.status !== expectedStatus) {
       input.outbox.markCompleted(claim);
       return;
@@ -267,14 +329,23 @@ export function createSupervisorRuntime(input: {
       eventType: event.eventType,
       eventCreatedAt: event.createdAt,
       claimedAt: new Date().toISOString(),
-      stage: event.eventType === "supervisor.correction.requested" ? "correction" : event.eventType === "supervisor.approval.requested" ? "approval" : "verification",
+      stage: event.eventType === "supervisor.correction.requested"
+        ? "correction"
+        : event.eventType === "supervisor.approval.requested"
+          ? "approval"
+          : (event.eventType === "supervisor.evaluation.requested" || event.eventType === "supervisor.evaluation.reconcile")
+            ? "evaluation"
+            : "verification",
       eventToClaimMs: Math.max(0, Date.now() - Date.parse(event.createdAt)),
     };
     try {
       startLeaseHeartbeat(workSessionId, claimed.id, leaseNonce);
       if (event.eventType === "supervisor.correction.requested") {
         const reasons = Array.isArray(event.payload.reasons) ? event.payload.reasons.filter((value): value is string => typeof value === "string") : [];
-        await input.onCorrect(workSessionId, reasons);
+        const semanticPlan = event.payload.semanticPlan && typeof event.payload.semanticPlan === "object"
+          ? event.payload.semanticPlan as Record<string, unknown>
+          : undefined;
+        await input.onCorrect(workSessionId, reasons, semanticPlan);
         const resumed = input.runs.transition({ id: claimed.id, expectedStatus: "correction_pending", expectedRevision: claimed.revision, nextStatus: "worker_active", cycleNumber: claimed.cycleNumber + 1, nextActionAt: null, stallReason: null, lease });
         if (!resumed) throw new Error("Supervisor state changed before correction dispatch.");
         input.outbox.markCompleted(claim);
@@ -287,19 +358,58 @@ export function createSupervisorRuntime(input: {
         input.outbox.markCompleted(claim);
         return;
       }
-      const verifying = input.runs.transition({ id: claimed.id, expectedStatus: "verification_pending", expectedRevision: claimed.revision, nextStatus: "verifying", lease });
-      if (!verifying) {
-        input.outbox.release(claim, 250, "Supervisor state changed before verification.");
+      if (event.eventType === "supervisor.verification.requested") {
+        const verifying = input.runs.transition({ id: claimed.id, expectedStatus: "verification_pending", expectedRevision: claimed.revision, nextStatus: "verifying", lease });
+        if (!verifying) {
+          input.outbox.release(claim, 250, "Supervisor state changed before verification.");
+          return;
+        }
+        const verificationStartedAt = performance.now();
+        await input.onVerify(workSessionId, verifying.deadlineAt, input.currentSubmission(workSessionId));
+        timing.verificationMs = Math.max(0, performance.now() - verificationStartedAt);
+        const evaluating = input.runs.transition({ id: verifying.id, expectedStatus: "verifying", expectedRevision: verifying.revision, nextStatus: "evaluation_pending", lease });
+        if (!evaluating) throw new Error("Supervisor state changed before evaluation.");
+        enqueueEvaluation(evaluating.id, evaluating.revision, workSessionId);
+        input.outbox.markCompleted(claim);
         return;
       }
-      const verificationStartedAt = performance.now();
-      await input.onVerify(workSessionId, verifying.deadlineAt, input.currentSubmission(workSessionId));
-      timing.verificationMs = Math.max(0, performance.now() - verificationStartedAt);
-      const evaluating = input.runs.transition({ id: verifying.id, expectedStatus: "verifying", expectedRevision: verifying.revision, nextStatus: "evaluation_pending", lease });
-      if (!evaluating) throw new Error("Supervisor state changed before evaluation.");
+      if (event.eventType === "supervisor.evaluation.watchdog") {
+        const expectedRevision = typeof event.payload.expectedRevision === "number" ? event.payload.expectedRevision : undefined;
+        const decisionId = typeof event.payload.decisionId === "string" ? event.payload.decisionId : "";
+        if (
+          (expectedRevision !== undefined && claimed.revision !== expectedRevision)
+          || input.hasCompletedEvaluationDecision?.(workSessionId, claimed.revision)
+        ) {
+          // Decision already settled or run already advanced: watchdog is a no-op.
+          input.outbox.markCompleted(claim);
+          return;
+        }
+        const reason = `WebUI supervisor decision ${decisionId || "(unknown)"} timed out without durable settlement.`;
+        if (decisionId) {
+          input.onEvaluationWatchdogTimeout?.({ workSessionId, decisionId, reason });
+        }
+        input.runs.transition({
+          id: claimed.id,
+          expectedStatus: "evaluation_pending",
+          expectedRevision: claimed.revision,
+          nextStatus: "awaiting_human",
+          lastError: reason,
+          stallReason: "webui_evaluation_timeout",
+          lease,
+        });
+        input.outbox.markCompleted(claim);
+        return;
+      }
       const evaluationStartedAt = performance.now();
       let evaluation = await input.onEvaluate(workSessionId);
       timing.evaluationMs = Math.max(0, performance.now() - evaluationStartedAt);
+      if (evaluation.pendingSettlement) {
+        // Non-blocking WebUI decision turn queued: leave the supervisor cleanly
+        // in evaluation_pending and release its lease until submit_supervisor_decision
+        // commits `supervisor.webui_decision.committed`.
+        input.outbox.markCompleted(claim);
+        return;
+      }
       const progress = input.getProgressSnapshot?.(workSessionId, evaluation);
       const progressRecord = progress ? input.runs.recordProgress(claimed.id, instanceId, progress, leaseNonce) : undefined;
       let oscillationStall = false;
@@ -321,9 +431,9 @@ export function createSupervisorRuntime(input: {
       } else if (evaluation.decision === "approval_pending") {
         input.runs.clearFailureFingerprint(claimed.id, instanceId, leaseNonce);
       }
-      const decided = input.runs.transition({ id: evaluating.id, expectedStatus: "evaluation_pending", expectedRevision: evaluating.revision, nextStatus: evaluation.decision, stallReason: evaluation.decision === "awaiting_human" ? (oscillationStall ? "oscillating_verification" : progressRecord?.stagnantCycleCount ? "no_new_evidence" : "repeated_verification") : null, lease });
+      const decided = input.runs.transition({ id: claimed.id, expectedStatus: "evaluation_pending", expectedRevision: claimed.revision, nextStatus: evaluation.decision, stallReason: evaluation.decision === "awaiting_human" ? (oscillationStall ? "oscillating_verification" : progressRecord?.stagnantCycleCount ? "no_new_evidence" : "repeated_verification") : null, lease });
       if (!decided) throw new Error("Supervisor state changed before decision.");
-      if (decided.status === "correction_pending" && ["correction_auto", "full"].includes(decided.autonomyMode)) enqueueAction("supervisor.correction.requested", decided.id, decided.revision, workSessionId, evaluation.reasons);
+      if (decided.status === "correction_pending" && ["correction_auto", "full"].includes(decided.autonomyMode)) enqueueAction("supervisor.correction.requested", decided.id, decided.revision, workSessionId, evaluation.reasons, evaluation.semanticPlan);
       if (decided.status === "approval_pending" && decided.approvalMode !== "human_required") enqueueAction("supervisor.approval.requested", decided.id, decided.revision, workSessionId);
       input.outbox.markCompleted(claim);
     } catch (error) {
@@ -360,7 +470,19 @@ export function createSupervisorRuntime(input: {
       const activeRunIds = [...inflightByWorkSession.keys()]
         .map((workSessionId) => input.runs.getByWorkSession(workSessionId)?.id)
         .filter((id): id is string => Boolean(id));
-      const event = input.outbox.claimNext(instanceId, leaseMs, ["supervisor.verification.requested", "supervisor.correction.requested", "supervisor.approval.requested"], activeRunIds);
+      const event = input.outbox.claimNext(
+        instanceId,
+        leaseMs,
+        [
+          "supervisor.verification.requested",
+          "supervisor.evaluation.requested",
+          "supervisor.evaluation.reconcile",
+          "supervisor.evaluation.watchdog",
+          "supervisor.correction.requested",
+          "supervisor.approval.requested",
+        ],
+        activeRunIds,
+      );
       if (!event) break;
       const workSessionId = typeof event.payload.workSessionId === "string" ? event.payload.workSessionId : "";
       if (!workSessionId) {
@@ -392,6 +514,13 @@ export function createSupervisorRuntime(input: {
       input.runs.releaseExpiredClaims();
       unsubscribe = input.events.subscribeAll((event) => {
         if (event.type === "review.submitted") enqueueVerification(event.sessionId, event.seq);
+        if (event.type === "supervisor.webui_decision.committed") {
+          const waitingRun = input.runs.getByWorkSession(event.sessionId);
+          if (waitingRun && waitingRun.status === "evaluation_pending") {
+            enqueueEvaluation(waitingRun.id, waitingRun.revision, waitingRun.workSessionId, "supervisor.evaluation.reconcile");
+            void drainOnce();
+          }
+        }
         if (event.type === "agent.run.failed_protocol") {
           requireHumanWithStall(event.sessionId, "Worker protocol failure requires intervention.", "protocol_failure", event.seq);
         } else if (["agent.run.failed", "agent.run.cancelled", "worker.attempt.exited"].includes(event.type)) {
