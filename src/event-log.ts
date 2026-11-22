@@ -448,12 +448,23 @@ export function createEventStore(
         const channels = [...new Set(fragments
           .map((fragment) => typeof fragment.channel === "string" ? fragment.channel : undefined)
           .filter((channel): channel is string => Boolean(channel)))];
-        const payload = {
+        const lastAgentId = [...fragments].reverse().find((f) => typeof f.agentId === "string" && f.agentId.length > 0)?.agentId as string | undefined;
+        const lastAgentName = [...fragments].reverse().find((f) => typeof f.agentName === "string" && f.agentName.length > 0)?.agentName as string | undefined;
+        const lastRunId = [...fragments].reverse().find((f) => typeof f.runId === "string" && f.runId.length > 0)?.runId as string | undefined;
+        const sessionUpdates = fragments
+          .filter((f) => f.channel === "session/update" && (f.raw !== undefined || f.update !== undefined))
+          .map((f) => (f.raw !== undefined ? f.raw : { update: f.update }));
+        const payload: Record<string, unknown> = {
           text: fragments.map((fragment) => typeof fragment.text === "string" ? fragment.text : "").join(""),
           channel: channels[0] ?? (first.type === "agent.run.thought_delta" ? "thought" : "message"),
           channels,
           coalesced: true,
           count: fragments.length,
+          ...(lastAgentId ? { agentId: lastAgentId } : {}),
+          ...(lastAgentName ? { agentName: lastAgentName } : {}),
+          ...(lastRunId ? { runId: lastRunId } : {}),
+          ...(sessionUpdates.length === 1 ? { raw: sessionUpdates[0] } : {}),
+          ...(sessionUpdates.length > 0 ? { updates: sessionUpdates } : {}),
         };
         const shouldPublish = group.some((row) => row.publish !== 0);
         const transaction = database.sqlite.transaction(() => {
@@ -523,6 +534,12 @@ export function createEventStore(
     const channels = [...new Set(buffer.items
       .map((item) => typeof item.channel === "string" ? item.channel : undefined)
       .filter((channel): channel is string => Boolean(channel)))];
+    const lastAgentId = [...buffer.items].reverse().find((f) => typeof f.agentId === "string" && f.agentId.length > 0)?.agentId as string | undefined;
+    const lastAgentName = [...buffer.items].reverse().find((f) => typeof f.agentName === "string" && f.agentName.length > 0)?.agentName as string | undefined;
+    const lastRunId = [...buffer.items].reverse().find((f) => typeof f.runId === "string" && f.runId.length > 0)?.runId as string | undefined;
+    const sessionUpdates = buffer.items
+      .filter((f) => f.channel === "session/update" && (f.raw !== undefined || f.update !== undefined))
+      .map((f) => (f.raw !== undefined ? f.raw : { update: f.update }));
     insertEvent({
       id: buffer.eventIds.size === 1 ? [...buffer.eventIds][0] : undefined,
       type: buffer.type,
@@ -534,6 +551,11 @@ export function createEventStore(
         channels,
         coalesced: true,
         count: buffer.items.length,
+        ...(lastAgentId ? { agentId: lastAgentId } : {}),
+        ...(lastAgentName ? { agentName: lastAgentName } : {}),
+        ...(lastRunId ? { runId: lastRunId } : {}),
+        ...(sessionUpdates.length === 1 ? { raw: sessionUpdates[0] } : {}),
+        ...(sessionUpdates.length > 0 ? { updates: sessionUpdates } : {}),
       },
     });
   }

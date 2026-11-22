@@ -8,6 +8,7 @@ import { RuntimeQualificationReceiptStore } from "./runtime-receipts.js";
 import {
   deriveAgentSubjectFingerprint,
   deriveApprovalSubjectFingerprint,
+  deriveNativeSurfaceSubjectFingerprint,
   deriveWebUiSubjectFingerprint,
   readCurrentWebUiSubjectMaterial,
 } from "./runtime-qualification.js";
@@ -25,8 +26,11 @@ try {
     toolSurfaceVersion: "surface-op-1",
   });
   assert.equal(initial.qualified, false);
-  assert.equal(initial.items.length, 7);
+  assert.equal(initial.items.length, 8);
   const byKind = Object.fromEntries(initial.items.map((i) => [i.kind, i]));
+  assert.equal(byKind.native_surface_round_trip?.required, true);
+  assert.equal(byKind.native_surface_round_trip?.state, "missing");
+  assert.equal(byKind.native_surface_round_trip?.availableToExecute, true);
   assert.equal(byKind.webui_round_trip?.required, true);
   assert.equal(byKind.webui_round_trip?.state, "missing");
   assert.equal(byKind.workspace_app_human_control?.required, true);
@@ -158,13 +162,39 @@ try {
       destinationSubmissionId: "sub-dst-2",
     },
   });
+  store.record({
+    kind: "native_surface_round_trip",
+    buildId: "build-op-1",
+    serverVersion: "1.0.4",
+    toolSurfaceVersion: "surface-op-1",
+    subjectFingerprint: deriveNativeSurfaceSubjectFingerprint({ buildId: "build-op-1", toolSurfaceVersion: "surface-op-1" }),
+    status: "passed",
+    evidence: {
+      capabilityNegotiated: true,
+      protocolVersion: 1,
+      adapterEventProjected: true,
+      agentId: "agent-1",
+      agentIdentityAuthoritative: true,
+      sanitizationVerified: true,
+      approvalLifecycle: {
+        approvalId: "apr-1",
+        sawPresented: true,
+        sawAcknowledged: true,
+        decisionCommitted: true,
+      },
+      hostReplyDelivered: true,
+      replyMessageId: "msg-1",
+      nonNativeClientIsolated: true,
+      cursorReplayRecovered: true,
+    },
+  });
 
   const qualifiedStatus = evaluateOperationalQualification({
     db,
     buildIdentity: "build-op-1",
     toolSurfaceVersion: "surface-op-1",
   });
-  assert.equal(qualifiedStatus.qualified, true, "all 5 required kinds qualified must report qualified=true");
+  assert.equal(qualifiedStatus.qualified, true, "all 6 required kinds qualified must report qualified=true");
   for (const item of qualifiedStatus.items.filter((i) => i.required)) {
     assert.equal(item.state, "qualified");
     assert.ok(item.receiptId);

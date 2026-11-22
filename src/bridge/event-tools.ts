@@ -87,7 +87,9 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
       }));
       const nativeSurfaceCap = negotiatedNativeSurfaceCapability(server, config);
       const nativeSurfaceActions = nativeSurfaceCap
-        ? projectKontrolEventsForCapability(mappedEvents, nativeSurfaceCap)
+        ? projectKontrolEventsForCapability(mappedEvents, nativeSurfaceCap, {
+            resolveApprovalPresentation: config.resolveApprovalPresentation,
+          })
         : undefined;
       return {
         content: [{ type: "text" as const, text: `${events.length} event(s) after seq ${afterSeq}; terminal=${terminal}.` }],
@@ -221,7 +223,9 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
       }));
       const nativeSurfaceCap = negotiatedNativeSurfaceCapability(server, config);
       const nativeSurfaceActions = nativeSurfaceCap
-        ? projectKontrolEventsForCapability(mappedEvents, nativeSurfaceCap)
+        ? projectKontrolEventsForCapability(mappedEvents, nativeSurfaceCap, {
+            resolveApprovalPresentation: config.resolveApprovalPresentation,
+          })
         : undefined;
       return {
         content: [{ type: "text" as const, text: `${events.length} workspace event(s) after seq ${afterSeq}.` }],

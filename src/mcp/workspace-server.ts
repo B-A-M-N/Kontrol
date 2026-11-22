@@ -47,11 +47,16 @@ import {
   type ToolCatalogFingerprint,
 } from "./tool-catalog-handshake.js";
 import {
-  NATIVE_SURFACE_ACTION_KINDS,
   NATIVE_SURFACE_CAPABILITY,
-  NATIVE_SURFACE_PROTOCOL_VERSION,
-} from "../native-surface/types.js";
-import { registerPolicyTools } from "../policy-tools.js";
+  parseNativeSurfaceCapability,
+  registerNativeSurfaceTools,
+  serverNativeSurfaceCapabilityAdvertisement,
+} from "../native-surface/index.js";
+import {
+  registerPolicyTools,
+  resolveApprovalPresentationForNativeSurface,
+  type PolicyToolConfig,
+} from "../policy-tools.js";
 import { registerPeerStatusTool } from "../peer/peer-tools.js";
 import { registerIngressManagementTool } from "../ingress/ingress-tools.js";
 import { registerBridgeToolsFront, registerBridgeToolsBack } from "../acp-bridge.js";
@@ -247,6 +252,10 @@ export function createMcpServer(
     toolSchemaCache = new Map();
     toolSchemaCacheByConfig.set(config, toolSchemaCache);
   }
+  const hasNativeSurface = Boolean(
+    connectionContext?.nativeSurfaceCapability
+    ?? parseNativeSurfaceCapability(connectionContext?.clientCapabilities),
+  );
   const toolRegistrationProfile = JSON.stringify([
     mcpToolSurface.version,
     config.toolMode,
@@ -280,6 +289,7 @@ export function createMcpServer(
     Boolean(webuiProjectService),
     Boolean(webuiReviewBootstrap),
     isWebUiAutomation ? "webui-automation:v1" : "default",
+    hasNativeSurface ? "native-surface:v1" : "no-native-surface",
   ]);
   // Peer-restricted, PTY-relay, and automated WebUI reviewer servers expose only
   // their narrow capability profile: unauthorized tools are hidden from tools/list
@@ -350,11 +360,7 @@ export function createMcpServer(
         fingerprint: "sha256-canonical-json-v1",
         required: config.mcpToolCatalogAckRequired === true,
       },
-      [NATIVE_SURFACE_CAPABILITY]: {
-        version: NATIVE_SURFACE_PROTOCOL_VERSION,
-        actions: [...NATIVE_SURFACE_ACTION_KINDS],
-        authority: "kontrol",
-      },
+      [NATIVE_SURFACE_CAPABILITY]: serverNativeSurfaceCapabilityAdvertisement(),
     },
   });
   onPhaseTiming?.("mcp.server_construction", performance.now() - serverConstructionStartedAt);
@@ -375,6 +381,22 @@ export function createMcpServer(
   // workflow tool. The back slice (continuation/mission/supervisor/schedule/
   // handoff) registers after the workspace tools below. Guarded by
   // mcp-tool-surface-contract.test.ts.
+  let policyToolConfig: PolicyToolConfig | undefined;
+  if (policyEngine && eventStore) {
+    policyToolConfig = {
+      db,
+      eventStore,
+      policyEngine,
+      approvalRequests,
+      workSessions,
+      principalRole: connectionContext?.authenticatedRole ?? "client",
+      principalId: mutationPrincipalId,
+      connectionContext,
+      ownerContextId: mcpOwnerContextId(connectionContext ?? {}),
+      mutationReceipts,
+      requireApprovalPresentation: config.approvalPresentationEnforcement,
+    };
+  }
   let bridgeConfig: Parameters<typeof registerBridgeToolsFront>[1] | undefined;
   if (workSessions && config.acpEnabled && eventStore && reviewWorkflow && liveWaiters) {
     bridgeConfig = {
@@ -406,6 +428,9 @@ export function createMcpServer(
       onScheduledJobCreated,
       agentMessages,
       approvalRequests,
+      resolveApprovalPresentation: policyToolConfig
+        ? (approvalId, workspaceId) => resolveApprovalPresentationForNativeSurface(policyToolConfig!, approvalId, workspaceId)
+        : undefined,
       knownAgents: config.acpKnownAgents,
       adapterSecret: config.acpAdapterSecret,
       // P1 #10: pass server config to bridge so search_skills has access to skill paths.
@@ -446,20 +471,8 @@ export function createMcpServer(
   // (open_approval_center, list_pending_approvals, get_approval_status,
   // provide_policy_approval, list_policy_grants) always stay inside the
   // capped ~55-tool host window.
-  if (policyEngine && eventStore) {
-    registerPolicyTools(server, {
-      db,
-      eventStore,
-      policyEngine,
-      approvalRequests,
-      workSessions,
-      principalRole: connectionContext?.authenticatedRole ?? "client",
-      principalId: mutationPrincipalId,
-      connectionContext,
-      ownerContextId: mcpOwnerContextId(connectionContext ?? {}),
-      mutationReceipts,
-      requireApprovalPresentation: config.approvalPresentationEnforcement,
-    });
+  if (policyToolConfig) {
+    registerPolicyTools(server, policyToolConfig);
   }
 
   const workspaceToolNames = registerWorkspaceTools(server, {
@@ -694,6 +707,10 @@ export function createMcpServer(
   registerIngressManagementTool(server, {
     config,
     principalRole: connectionContext?.authenticatedRole ?? "client",
+  });
+  registerNativeSurfaceTools(server, {
+    bridge: bridgeConfig,
+    policy: policyToolConfig,
   });
 
 

@@ -122,6 +122,7 @@ export interface ApprovalRequestManager {
    * principal, and canonical full-operation hash. */
   consumeApprovedDirectOperation(input: { principalId: string; workspaceSessionId: string; ownerContextId: string; operationHash: string }): boolean;
   getPresentation(id: string): ApprovalPresentation | undefined;
+  markDeliveryPending(id: string, workspaceSessionId?: string): ApprovalPresentation | undefined;
   reportPresentation(input: ApprovalPresentationAttemptInput): ApprovalPresentationResult;
   acknowledgePresentation(input: ApprovalAcknowledgementAttemptInput): ApprovalPresentationResult;
   recordPresentationAttempt(approvalId: string, reason: ApprovalPresentationFailureReason): void;
@@ -533,6 +534,7 @@ export function createApprovalRequestManager(
     consumeApprovedOperation,
     consumeApprovedDirectOperation,
     getPresentation: presentations.get,
+    markDeliveryPending: presentations.markDeliveryPending,
     reportPresentation: presentations.reportPresented,
     acknowledgePresentation: presentations.acknowledge,
     recordPresentationAttempt: presentations.recordAcknowledgementAttempt,

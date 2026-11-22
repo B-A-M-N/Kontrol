@@ -1,16 +1,24 @@
 /**
  * Pure TypeScript projector from Kontrol durable `event_log` rows into
- * `acp-native-surface` v2 `SurfaceAction` envelopes.
+ * exact `acp-native-surface` v2 `SurfaceAction` envelopes.
  *
- * Kontrol remains the sole transport, persistence, review, and approval
- * authority: no subprocesses, no separate JSONL journal, and every
- * `approval.open` action explicitly points back to Kontrol's
- * `provide_policy_approval` control plane.
+ * Safety & authority invariants:
+ * - Every display-bound string key and value is recursively stripped of
+ *   terminal control sequences (`sanitizeSurfaceText` / `sanitizeSurfaceValue`).
+ * - `approval.open` carries canonical Kontrol approval-presentation metadata
+ *   (`workspaceId`, `reviewerContextId`, `deliveryCorrelationId`,
+ *   `presentationRequired`) and routes decisions through the existing
+ *   `ApprovalPresentationStore` + policy approval authority.
+ * - `NativeSurfaceReducer` is strictly single-session (rejects foreign
+ *   `session_id`s); `NativeSurfaceStore` isolates concurrent workspace sessions.
  */
-import type {
-  NativeSurfaceAction,
-  NativeSurfaceActionKind,
-  NativeSurfaceCapability,
+import { sanitizeSurfaceText, sanitizeSurfaceValue } from "./sanitize.js";
+import {
+  NATIVE_SURFACE_DISPATCH_TOOL,
+  type ImplementedNativeSurfaceActionKind,
+  type NativeSurfaceAction,
+  type NativeSurfaceActionKind,
+  type NativeSurfaceCapability,
 } from "./types.js";
 
 export interface KontrolSurfaceSourceEvent {
@@ -23,9 +31,28 @@ export interface KontrolSurfaceSourceEvent {
   createdAt: string;
 }
 
+export interface ApprovalPresentationMetadata {
+  workspaceId: string;
+  reviewerContextId?: string;
+  deliveryCorrelationId?: string;
+  presentationCorrelationId?: string;
+  uiGeneration?: string;
+  state: string;
+  presentationRequired: boolean;
+}
+
 export interface ProjectSurfaceOptions {
   /** Fallback agent identifier when the event payload omits `agentId`/`agentName`. */
   defaultAgent?: string;
+  /**
+   * Optional server-side presentation resolver invoked when projecting
+   * `policy.approval_requested` / `approval.requested` events so `approval.open`
+   * carries the exact durable presentation correlation and reviewer context.
+   */
+  resolveApprovalPresentation?: (
+    approvalId: string,
+    workspaceId?: string,
+  ) => ApprovalPresentationMetadata | undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -58,34 +85,58 @@ function extractTextFromContent(content: unknown): string | undefined {
 
 function resolveAgent(event: KontrolSurfaceSourceEvent, options?: ProjectSurfaceOptions): string {
   const payload = event.payload;
-  return (
-    asString(payload.agentId)
-    ?? asString(payload.agentName)
+  const raw =
+    asString(payload.agentName)
+    ?? asString(payload.agentId)
     ?? asString(payload.agent)
     ?? options?.defaultAgent
-    ?? "kontrol"
-  );
+    ?? "kontrol";
+  const clean = sanitizeSurfaceText(raw).trim();
+  return clean.length > 0 ? clean : "kontrol";
+}
+
+function resolveSessionId(event: KontrolSurfaceSourceEvent): string {
+  const raw =
+    asString(event.sessionId)
+    ?? asString(event.payload.workSessionId)
+    ?? asString(event.workspaceSessionId)
+    ?? asString(event.payload.workspaceId)
+    ?? "workspace";
+  const clean = sanitizeSurfaceText(raw).trim();
+  return clean.length > 0 ? clean : "workspace";
+}
+
+function normalizeIsoTimestamp(raw: string): string {
+  const ms = Date.parse(raw);
+  if (Number.isFinite(ms)) {
+    return new Date(ms).toISOString();
+  }
+  return new Date(0).toISOString();
 }
 
 function makeAction(
   event: KontrolSurfaceSourceEvent,
   agent: string,
-  action: NativeSurfaceActionKind,
+  action: ImplementedNativeSurfaceActionKind,
   payload: Record<string, unknown>,
 ): NativeSurfaceAction {
-  const seq = Number.isInteger(event.seq) && event.seq >= 1 ? event.seq : 1;
+  const seq = Number.isInteger(event.seq) && event.seq >= 0 ? event.seq : 0;
+  const sessionId = resolveSessionId(event);
+  const rawPayload: Record<string, unknown> = {
+    ...payload,
+    eventId: event.id,
+    workSessionId: asString(event.payload.workSessionId) ?? sessionId,
+    ...(asString(event.payload.runId) ? { runId: event.payload.runId } : {}),
+    ...(asString(event.payload.agentId) ? { agentId: event.payload.agentId } : {}),
+    ...(asString(event.payload.agentName) ? { agentName: event.payload.agentName } : {}),
+  };
   return {
     action,
     agent,
-    session_id: event.sessionId || null,
-    payload: {
-      ...payload,
-      eventId: event.id,
-      workSessionId: asString(event.payload.workSessionId) ?? (event.sessionId || undefined),
-      ...(asString(event.payload.runId) ? { runId: event.payload.runId } : {}),
-    },
+    session_id: sessionId,
+    payload: sanitizeSurfaceValue(rawPayload),
     seq,
-    at: event.createdAt,
+    at: normalizeIsoTimestamp(event.createdAt),
   };
 }
 
@@ -142,10 +193,16 @@ function projectRawAcpSessionUpdate(
     ];
   }
 
-  if (kind === "config_option_update") {
+  if (kind === "config_option_update" || kind === "session_config_options_update") {
+    const configOptions = Array.isArray(update.configOptions)
+      ? update.configOptions
+      : Array.isArray(update.sessionConfigOptions)
+        ? update.sessionConfigOptions
+        : [];
     return [
       makeAction(event, agent, "status.update", {
-        config_options: Array.isArray(update.configOptions) ? update.configOptions : [],
+        updateKind: kind,
+        config_options: configOptions,
       }),
     ];
   }
@@ -177,6 +234,16 @@ function projectRawAcpSessionUpdate(
     ];
   }
 
+  if (kind === "user_notice" || kind === "session_notice") {
+    const notice = extractTextFromContent(update.content) ?? asString(update.message) ?? "";
+    return [
+      makeAction(event, agent, "status.update", {
+        noticeKind: kind,
+        notice,
+      }),
+    ];
+  }
+
   return [
     makeAction(event, agent, "diagnostic.append", {
       source: "acp.session_update",
@@ -201,7 +268,7 @@ function normalizeApprovalOptions(rawOptions: unknown): Array<Record<string, unk
 
 /**
  * Project one durable Kontrol `event_log` record into zero or more
- * `acp-native-surface` v2 `SurfaceAction` objects.
+ * exact `acp-native-surface` v2 `SurfaceAction` objects.
  */
 export function projectKontrolEventToNativeSurface(
   event: KontrolSurfaceSourceEvent,
@@ -215,8 +282,23 @@ export function projectKontrolEventToNativeSurface(
     return [];
   }
 
-  // Raw ACP `session/update` envelope forwarded through Kontrol's event log.
-  if (event.type === "agent.run.output_delta" && payload.channel === "session/update") {
+  // Raw ACP `session/update` envelope(s) forwarded through Kontrol's event log
+  // (including coalesced batches preserved in `payload.updates`).
+  if (
+    event.type === "agent.run.output_delta"
+    && (payload.channel === "session/update" || (Array.isArray(payload.channels) && payload.channels.includes("session/update")))
+  ) {
+    if (Array.isArray(payload.updates) && payload.updates.length > 0) {
+      const projected: NativeSurfaceAction[] = [];
+      for (const item of payload.updates) {
+        const rec = asRecord(item);
+        const update = asRecord(rec?.update) ?? rec;
+        if (update && asString(update.sessionUpdate)) {
+          projected.push(...projectRawAcpSessionUpdate(event, agent, update));
+        }
+      }
+      if (projected.length > 0) return projected;
+    }
     const raw = asRecord(payload.raw);
     const update = asRecord(raw?.update) ?? asRecord(payload.update);
     if (update && asString(update.sessionUpdate)) {
@@ -305,27 +387,62 @@ export function projectKontrolEventToNativeSurface(
       return [makeAction(event, agent, "plan.replace", { entries })];
     }
 
+    // Real Kontrol policy enforcer emits `policy.approval_requested`;
+    // ACP generic approvals emit `approval.requested`; dotted alias kept for compat.
+    case "policy.approval_requested":
     case "approval.requested":
     case "policy.approval.requested": {
       const approvalId = asString(payload.approvalId) ?? event.id;
+      const workspaceId =
+        asString(payload.workspaceId)
+        ?? asString(payload.workspaceSessionId)
+        ?? event.workspaceSessionId;
+      const presentation = options?.resolveApprovalPresentation?.(approvalId, workspaceId);
+      const effectiveWorkspaceId = presentation?.workspaceId ?? workspaceId;
+      const toolName = asString(payload.tool);
+      const title =
+        asString(payload.title)
+        ?? (toolName ? `Approve ${toolName}` : "Approval requested");
       return [
         makeAction(event, agent, "approval.open", {
           request_id: approvalId,
           approvalId,
-          kind: asString(payload.kind) ?? "agent_permission",
-          title: asString(payload.title) ?? asString(payload.tool) ?? "Approval requested",
+          kind: asString(payload.kind) ?? (event.type === "policy.approval_requested" ? "tool" : "agent_permission"),
+          title,
+          ...(effectiveWorkspaceId ? { workspaceId: effectiveWorkspaceId } : {}),
           ...(asString(payload.description) ? { description: payload.description } : {}),
           ...(asString(payload.risk) ? { risk: payload.risk } : {}),
-          ...(asString(payload.tool) ? { tool: payload.tool } : {}),
+          ...(toolName ? { tool: toolName } : {}),
           ...(asString(payload.command) ? { command: payload.command } : {}),
           ...(asString(payload.path) ? { path: payload.path } : {}),
+          ...(asString(payload.approvalKey) ? { approvalKey: payload.approvalKey } : {}),
+          ...(asString(payload.origin) ? { origin: payload.origin } : {}),
           options: normalizeApprovalOptions(payload.options),
+          ...(asString(payload.requestedAt) ? { requestedAt: payload.requestedAt } : {}),
           ...(asString(payload.expiresAt) ? { expiresAt: payload.expiresAt } : {}),
-          // Explicit Kontrol authority marker: TUI hosts must respond via
-          // Kontrol's `provide_policy_approval` tool, never direct ACP replies.
+          ...(presentation
+            ? {
+                presentation: {
+                  state: presentation.state,
+                  workspaceId: presentation.workspaceId,
+                  presentationRequired: presentation.presentationRequired,
+                  ...(presentation.reviewerContextId ? { reviewerContextId: presentation.reviewerContextId } : {}),
+                  ...(presentation.deliveryCorrelationId ? { deliveryCorrelationId: presentation.deliveryCorrelationId } : {}),
+                  ...(presentation.presentationCorrelationId ? { presentationCorrelationId: presentation.presentationCorrelationId } : {}),
+                  ...(presentation.uiGeneration ? { uiGeneration: presentation.uiGeneration } : {}),
+                },
+              }
+            : {}),
+          // Explicit Kontrol authority contract: native TUIs participate in
+          // ApprovalPresentationStore (present -> acknowledge -> decide) and
+          // never reply directly to an ACP subprocess.
           authority: {
             owner: "kontrol",
-            responseTool: "provide_policy_approval",
+            dispatchTool: NATIVE_SURFACE_DISPATCH_TOOL,
+            presentAction: "kontrol.approval.present",
+            acknowledgeAction: "kontrol.approval.acknowledge",
+            decideAction: "tui.select_permission",
+            presentationRequired: presentation?.presentationRequired ?? true,
             directAcpBypassForbidden: true,
           },
         }),
@@ -333,7 +450,8 @@ export function projectKontrolEventToNativeSurface(
     }
 
     case "approval.resolved":
-    case "policy.approval.provided": {
+    case "policy.approval.provided":
+    case "policy.approval_resolved": {
       const approvalId = asString(payload.approvalId) ?? event.id;
       return [
         makeAction(event, agent, "approval.close", {
@@ -341,6 +459,7 @@ export function projectKontrolEventToNativeSurface(
           approvalId,
           decision: asString(payload.decision) ?? asString(payload.status) ?? "resolved",
           ...(asString(payload.optionId) ? { option_id: payload.optionId } : {}),
+          ...(asString(payload.scope) ? { scope: payload.scope } : {}),
           ...(asString(payload.status) ? { status: payload.status } : {}),
           ...(asString(payload.reason) ? { reason: payload.reason } : {}),
           ...(asString(payload.reviewerId) ? { reviewerId: payload.reviewerId } : {}),
@@ -359,19 +478,82 @@ export function projectKontrolEventToNativeSurface(
         makeAction(event, agent, "status.update", {
           phase: "awaiting_review",
           ...(asString(payload.submissionId) ? { submissionId: payload.submissionId } : {}),
+          ...(asString(payload.diffSha256) ? { diffSha256: payload.diffSha256 } : {}),
           ...(typeof payload.reviewEpoch === "number" ? { reviewEpoch: payload.reviewEpoch } : {}),
         }),
       ];
 
-    case "review.feedback.provided":
+    // Real writer (`src/review-workflow.ts`) emits: feedbackId, submissionId,
+    // reviewedDiffHash, verdict, comments, requiredActions, allowedNextActions, reviewerId.
+    case "review.feedback.provided": {
+      const verdict = asString(payload.verdict) ?? asString(payload.decision) ?? "unknown";
+      const comments = asString(payload.comments) ?? asString(payload.feedback);
       return [
         makeAction(event, agent, "status.update", {
           phase: "review_feedback",
-          decision: asString(payload.decision) ?? "unknown",
+          verdict,
+          ...(comments ? { comments } : {}),
+          ...(asString(payload.feedbackId) ? { feedbackId: payload.feedbackId } : {}),
+          ...(asString(payload.submissionId) ? { submissionId: payload.submissionId } : {}),
+          ...(asString(payload.reviewedDiffHash) ? { reviewedDiffHash: payload.reviewedDiffHash } : {}),
           ...(typeof payload.reviewEpoch === "number" ? { reviewEpoch: payload.reviewEpoch } : {}),
-          ...(asString(payload.feedback) ? { feedback: payload.feedback } : {}),
+          ...(Array.isArray(payload.requiredActions) ? { requiredActions: payload.requiredActions } : {}),
+          ...(Array.isArray(payload.allowedNextActions) ? { allowedNextActions: payload.allowedNextActions } : {}),
+          ...(asString(payload.reviewerId) ? { reviewerId: payload.reviewerId } : {}),
         }),
       ];
+    }
+
+    case "agent.run.cancellation_requested":
+      return [
+        makeAction(event, agent, "status.update", {
+          phase: "cancelling",
+          terminal: false,
+          ...(asString(payload.cancellationRequestId) ? { cancellationRequestId: payload.cancellationRequestId } : {}),
+          ...(asString(payload.reason) ? { reason: payload.reason } : {}),
+        }),
+      ];
+
+    case "worker.attempt.failed":
+    case "worker.attempt.exited":
+      // Non-terminal when a durable review remains open: MUST NOT close the
+      // logical work session or mark terminal=true.
+      return [
+        makeAction(event, agent, "status.update", {
+          phase: "worker_attempt_detached",
+          eventType: event.type,
+          terminal: false,
+          resumable: payload.resumable !== false,
+          ...(typeof payload.attemptNumber === "number" ? { attemptNumber: payload.attemptNumber } : {}),
+          ...(asString(payload.reason) ? { reason: payload.reason } : {}),
+        }),
+      ];
+
+    case "agent.dispatch.uncertain":
+      return [
+        makeAction(event, agent, "status.update", {
+          phase: "dispatch_uncertain",
+          reconciliationRequired: true,
+          terminal: false,
+          ...(asString(payload.reason) ? { reason: payload.reason } : {}),
+          ...(asString(payload.dispatchIdempotencyKey) ? { dispatchIdempotencyKey: payload.dispatchIdempotencyKey } : {}),
+        }),
+      ];
+
+    case "agent.dispatch.failed": {
+      const reason = asString(payload.reason) ?? asString(payload.error) ?? "Agent dispatch failed";
+      return [
+        makeAction(event, agent, "error.append", {
+          code: "dispatch_failed",
+          message: reason,
+        }),
+        makeAction(event, agent, "status.update", {
+          phase: "dispatch_failed",
+          terminal: false,
+          reason,
+        }),
+      ];
+    }
 
     case "agent.run.approved":
       return [
@@ -415,6 +597,26 @@ export function projectKontrolEventToNativeSurface(
         }),
       ];
 
+    case "agent.run.failed_protocol": {
+      const message =
+        asString(payload.reason)
+        ?? asString(payload.error)
+        ?? asString(payload.message)
+        ?? "Worker protocol failure";
+      return [
+        makeAction(event, agent, "error.append", {
+          code: "failed_protocol",
+          message,
+        }),
+        makeAction(event, agent, "session.lifecycle", {
+          state: "failed_protocol",
+          terminal: true,
+          successful: false,
+          reason: message,
+        }),
+      ];
+    }
+
     case "agent.run.failed": {
       const evidence = asRecord(payload.workerFailureEvidence);
       const message =
@@ -423,12 +625,13 @@ export function projectKontrolEventToNativeSurface(
         ?? asString(payload.error)
         ?? asString(payload.message)
         ?? "Worker run failed";
+      const signal = asString(evidence?.signal);
       return [
         makeAction(event, agent, "error.append", {
           code: asString(evidence?.category) ?? "worker_failure",
           message,
           ...(typeof evidence?.exitCode === "number" ? { exitCode: evidence.exitCode } : {}),
-          ...(asString(evidence?.signal) ? { signal: asString(evidence?.signal) } : {}),
+          ...(signal ? { signal } : {}),
         }),
         makeAction(event, agent, "session.lifecycle", {
           state: "failed",
@@ -438,6 +641,23 @@ export function projectKontrolEventToNativeSurface(
         }),
       ];
     }
+
+    case "agent.run.transcript_checkpoint":
+      // Explicit telemetry-compaction marker so hosts never mistake a
+      // compacted event_log window for complete transcript replay.
+      return [
+        makeAction(event, agent, "status.update", {
+          phase: "transcript_compacted",
+          history_truncated: true,
+          transcript_compacted: true,
+          compacted: payload.compacted !== false,
+          ...(typeof payload.originalTelemetryCount === "number"
+            ? { originalTelemetryCount: payload.originalTelemetryCount }
+            : {}),
+          ...(asString(payload.cutoff) ? { cutoff: payload.cutoff } : {}),
+          ...(asString(payload.compactedAt) ? { compactedAt: payload.compactedAt } : {}),
+        }),
+      ];
 
     case "agent.message.posted": {
       const text = asString(payload.body) ?? asString(payload.message) ?? asString(payload.summary) ?? "";
@@ -451,17 +671,56 @@ export function projectKontrolEventToNativeSurface(
       ];
     }
 
-    case "agent.message.reply.posted":
-    case "agent.message.resolved": {
-      const text = asString(payload.reply) ?? asString(payload.body) ?? asString(payload.resolution) ?? "";
+    case "reviewer.message.posted": {
+      const text = asString(payload.body) ?? asString(payload.title);
+      if (text) {
+        return [
+          makeAction(event, agent, "chat.append", {
+            role: "user",
+            text,
+            ...(asString(payload.messageId) ? { messageId: payload.messageId } : {}),
+            ...(asString(payload.kind) ? { messageKind: payload.kind } : {}),
+          }),
+        ];
+      }
+      return [
+        makeAction(event, agent, "status.update", {
+          phase: "reviewer_message_posted",
+          ...(asString(payload.messageId) ? { messageId: payload.messageId } : {}),
+          ...(asString(payload.kind) ? { messageKind: payload.kind } : {}),
+        }),
+      ];
+    }
+
+    // Real writer (`src/bridge/message-tools.ts`) emits `agent.message.reply_accepted`
+    // with `replyBody`, `replyId`, `replyRevision`, `status`, `destinationAgentId`, `destinationAgentName`.
+    case "agent.message.reply_accepted": {
+      const text = asString(payload.replyBody) ?? asString(payload.reply) ?? asString(payload.body) ?? "";
       return [
         makeAction(event, agent, "chat.append", {
           role: "user",
           text,
           ...(asString(payload.messageId) ? { messageId: payload.messageId } : {}),
+          ...(asString(payload.replyId) ? { replyId: payload.replyId } : {}),
+          ...(typeof payload.replyRevision === "number" ? { replyRevision: payload.replyRevision } : {}),
+          ...(asString(payload.status) ? { deliveryStatus: payload.status } : {}),
+          ...(asString(payload.destinationAgentId) ? { destinationAgentId: payload.destinationAgentId } : {}),
+          ...(asString(payload.destinationAgentName) ? { destinationAgentName: payload.destinationAgentName } : {}),
+          ...(asString(payload.replyToKind) ? { replyToKind: payload.replyToKind } : {}),
         }),
       ];
     }
+
+    // Real writer emits `{ messageId, replyToKind }` without body text; do NOT
+    // manufacture a blank user chat message.
+    case "agent.message.resolved":
+      return [
+        makeAction(event, agent, "status.update", {
+          phase: "agent_message_resolved",
+          ...(asString(payload.messageId) ? { messageId: payload.messageId } : {}),
+          ...(asString(payload.replyToKind) ? { replyToKind: payload.replyToKind } : {}),
+        }),
+      ];
 
     default:
       return [
@@ -482,8 +741,8 @@ export function projectKontrolEventsForCapability(
   capability: NativeSurfaceCapability,
   options?: ProjectSurfaceOptions,
 ): NativeSurfaceAction[] {
-  if (capability.actions.length === 0 || events.length === 0) return [];
-  const allowed = new Set<NativeSurfaceActionKind>(capability.actions);
+  if (capability.surfaceActions.length === 0 || events.length === 0) return [];
+  const allowed = new Set<NativeSurfaceActionKind>(capability.surfaceActions);
   const projected: NativeSurfaceAction[] = [];
   for (const event of events) {
     for (const action of projectKontrolEventToNativeSurface(event, options)) {
@@ -497,8 +756,10 @@ export function projectKontrolEventsForCapability(
 
 export interface NativeSurfaceViewState {
   sessionId: string | null;
+  agent: string | null;
   lifecycleState: string;
   terminal: boolean;
+  historyTruncated: boolean;
   messages: Array<{ role: string; text: string; closed: boolean }>;
   tools: Record<string, Record<string, unknown>>;
   pendingApprovals: Record<string, Record<string, unknown>>;
@@ -510,28 +771,45 @@ export interface NativeSurfaceViewState {
 }
 
 /**
- * Deterministic in-memory reducer for replaying `NativeSurfaceAction[]`
- * directly from Kontrol's durable `event_log` cursor (no separate JSONL store).
+ * Strictly single-session deterministic reducer for replaying
+ * `NativeSurfaceAction[]` from Kontrol's durable `event_log` cursor.
+ *
+ * Throws if an action belonging to a different `session_id` is applied;
+ * use `NativeSurfaceStore` for multiplexed workspace-level streams.
  */
 export class NativeSurfaceReducer {
-  private state: NativeSurfaceViewState = {
-    sessionId: null,
-    lifecycleState: "idle",
-    terminal: false,
-    messages: [],
-    tools: {},
-    pendingApprovals: {},
-    plan: [],
-    status: {},
-    errors: [],
-    diagnosticsCount: 0,
-    lastSeq: 0,
-  };
+  private boundSessionId: string | null;
+  private state: NativeSurfaceViewState;
+
+  constructor(boundSessionId?: string) {
+    this.boundSessionId = boundSessionId ?? null;
+    this.state = {
+      sessionId: this.boundSessionId,
+      agent: null,
+      lifecycleState: "idle",
+      terminal: false,
+      historyTruncated: false,
+      messages: [],
+      tools: {},
+      pendingApprovals: {},
+      plan: [],
+      status: {},
+      errors: [],
+      diagnosticsCount: 0,
+      lastSeq: 0,
+    };
+  }
 
   apply(action: NativeSurfaceAction): void {
-    if (action.session_id) {
+    if (this.boundSessionId === null) {
+      this.boundSessionId = action.session_id;
       this.state.sessionId = action.session_id;
+    } else if (action.session_id !== this.boundSessionId) {
+      throw new Error(
+        `NativeSurfaceReducer is bound to session "${this.boundSessionId}" and rejected foreign session "${action.session_id}". Use NativeSurfaceStore for multi-session streams.`,
+      );
     }
+    this.state.agent = action.agent;
     if (action.seq > this.state.lastSeq) {
       this.state.lastSeq = action.seq;
     }
@@ -576,6 +854,9 @@ export class NativeSurfaceReducer {
         this.state.plan = Array.isArray(p.entries) ? [...p.entries] : [];
         break;
       case "status.update":
+        if (p.history_truncated === true || p.transcript_compacted === true) {
+          this.state.historyTruncated = true;
+        }
         this.state.status = { ...this.state.status, ...p };
         break;
       case "error.append":
@@ -599,5 +880,46 @@ export class NativeSurfaceReducer {
       status: { ...this.state.status },
       errors: this.state.errors.map((e) => ({ ...e })),
     };
+  }
+}
+
+/**
+ * Multi-session isolated view store for multiplexed `await_workspace_events`
+ * streams. Keeps one `NativeSurfaceReducer` per `session_id` so concurrent
+ * sessions never merge messages, overwrite matching `tool_call_id`s, or share
+ * approvals, plans, or terminal states.
+ */
+export class NativeSurfaceStore {
+  private readonly sessions = new Map<string, NativeSurfaceReducer>();
+
+  apply(action: NativeSurfaceAction): void {
+    let reducer = this.sessions.get(action.session_id);
+    if (!reducer) {
+      reducer = new NativeSurfaceReducer(action.session_id);
+      this.sessions.set(action.session_id, reducer);
+    }
+    reducer.apply(action);
+  }
+
+  applyMany(actions: readonly NativeSurfaceAction[]): void {
+    for (const action of actions) {
+      this.apply(action);
+    }
+  }
+
+  sessionIds(): string[] {
+    return [...this.sessions.keys()];
+  }
+
+  getSession(sessionId: string): NativeSurfaceViewState | undefined {
+    return this.sessions.get(sessionId)?.snapshot();
+  }
+
+  snapshot(): Record<string, NativeSurfaceViewState> {
+    const out: Record<string, NativeSurfaceViewState> = {};
+    for (const [sessionId, reducer] of this.sessions.entries()) {
+      out[sessionId] = reducer.snapshot();
+    }
+    return out;
   }
 }

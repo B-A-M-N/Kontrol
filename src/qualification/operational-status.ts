@@ -11,6 +11,7 @@ import {
   deriveAgentSubjectFingerprint,
   deriveApprovalSubjectFingerprint,
   deriveHandoffSubjectFingerprint,
+  deriveNativeSurfaceSubjectFingerprint,
   deriveWebUiSubjectFingerprint,
   readCurrentWebUiSubjectMaterial,
 } from "./runtime-qualification.js";
@@ -21,6 +22,7 @@ export const DEFAULT_REQUIRED_QUALIFICATION_KINDS: readonly QualificationKind[] 
   "reviewed_task_real_agent",
   "worker_cancellation",
   "worker_handoff",
+  "native_surface_round_trip",
 ] as const;
 
 export interface ConfiguredAgentContract {
@@ -236,6 +238,12 @@ export function evaluateOperationalQualification(
           browserAuthRevision: defaultWebuiSubject.browserAuthRevision,
         });
       }
+      if (kind === "native_surface_round_trip") {
+        return deriveNativeSurfaceSubjectFingerprint({
+          buildId,
+          toolSurfaceVersion,
+        });
+      }
       if (kind === "worker_handoff") {
         let srcRef = input.handoffFrom;
         let dstRef = input.handoffTo;
@@ -286,6 +294,7 @@ export function evaluateOperationalQualification(
 
     const isAvailableToExecute = (kind: QualificationKind): boolean => {
       if (kind === "workspace_app_human_control") return true;
+      if (kind === "native_surface_round_trip") return true;
       if (kind === "webui_round_trip") return Boolean(defaultWebuiSubject.browserProfileId);
       if (kind === "persistent_review_loop") return Boolean(defaultWebuiSubject.browserProfileId) && aliveWorkers.length > 0;
       if (kind === "reviewed_task_real_agent" || kind === "worker_cancellation") {

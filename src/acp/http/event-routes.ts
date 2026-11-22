@@ -118,6 +118,8 @@ const SERVER_OWNED_EVENT_PAYLOAD_FIELDS = new Set([
   "dispatchId",
   "workSessionId",
   "eventId",
+  "agentId",
+  "agentName",
   "workerFailureEvidence",
 ]);
 
@@ -175,6 +177,17 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
     // Run identity is immutable origin provenance; the dispatch attempt owns
     // the authenticated destination identity for a resumed execution.
     const eventAgentId = eventDispatchAttempt?.agentId ?? run.agentId;
+    const eventAgentName = eventAgentId
+      ? (agentRegistry.listAlive().find((agent) => agent.id === eventAgentId)?.name
+        ?? (() => {
+          try {
+            const row = ctx.database?.sqlite.prepare("select name from agent_registry where id = ? limit 1").get(eventAgentId) as { name?: string } | undefined;
+            return typeof row?.name === "string" && row.name.length > 0 ? row.name : undefined;
+          } catch {
+            return undefined;
+          }
+        })())
+      : undefined;
     if (body.dispatch_idempotency_key && (!eventDispatchAttempt
       || eventDispatchAttempt.runId !== run.runId
       || body.attempt_number !== eventDispatchAttempt.attemptNumber
@@ -412,7 +425,11 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
         id: body.event_id,
         type: "approval.requested",
         sessionId: eventSessionId,
-        payload: approvalToEventPayload(request),
+        payload: {
+          ...approvalToEventPayload(request),
+          ...(eventAgentId ? { agentId: eventAgentId } : {}),
+          ...(eventAgentName ? { agentName: eventAgentName } : {}),
+        },
       });
 
       if (!resolutionPromise) {
@@ -596,6 +613,8 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
         runId: run.runId,
         remoteRunId: body.remote_run_id ?? run.remoteRunId,
         attemptNumber: body.attempt_number ?? run.attemptNumber ?? 1,
+        ...(eventAgentId ? { agentId: eventAgentId } : {}),
+        ...(eventAgentName ? { agentName: eventAgentName } : {}),
         ...(eventDispatchAttempt?.dispatchIdempotencyKey
           ? { dispatchId: eventDispatchAttempt.dispatchIdempotencyKey }
           : {}),
@@ -679,6 +698,8 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
             runId: run.runId,
             remoteRunId: run.remoteRunId,
             attemptNumber: run.attemptNumber ?? 1,
+            ...(eventAgentId ? { agentId: eventAgentId } : {}),
+            ...(eventAgentName ? { agentName: eventAgentName } : {}),
             ...(eventDispatchAttempt?.dispatchIdempotencyKey ? { dispatchId: eventDispatchAttempt.dispatchIdempotencyKey } : {}),
             resumable: true,
             reason: errorMessage,
@@ -700,6 +721,8 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
             runId: run.runId,
             remoteRunId: run.remoteRunId,
             attemptNumber: run.attemptNumber ?? 1,
+            ...(eventAgentId ? { agentId: eventAgentId } : {}),
+            ...(eventAgentName ? { agentName: eventAgentName } : {}),
             ...(eventDispatchAttempt?.dispatchIdempotencyKey ? { dispatchId: eventDispatchAttempt.dispatchIdempotencyKey } : {}),
             reason: errorMessage,
             workerFailureEvidence: failureEvidence,

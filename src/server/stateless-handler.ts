@@ -38,7 +38,13 @@ import type { Request, Response } from "express";
 import { fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
 import type { McpHttpDeps } from "./request-context.js";
 import { authenticatedConnection, isLoopbackAddress, presentsPtyReviewScope, ptyReviewCredential } from "./session-authority.js";
-import { type CatalogRefreshPhase, modernCatalogAcknowledgementMap, modernCatalogMap, modernEventBus } from "./stream-lifecycle.js";
+import {
+  type CatalogRefreshPhase,
+  modernCatalogAcknowledgementMap,
+  modernCatalogMap,
+  modernEventBus,
+  modernNativeSurfaceCapabilityMap,
+} from "./stream-lifecycle.js";
 
 export async function handleModernMcpHttpRequest(
   deps: McpHttpDeps,
@@ -92,8 +98,45 @@ export async function handleModernMcpHttpRequest(
     : undefined;
   const catalogMap = modernCatalogMap(deps);
   const acknowledgementMap = modernCatalogAcknowledgementMap(deps);
+  const nativeSurfaceCapMap = modernNativeSurfaceCapabilityMap(deps);
+  // Instance-scoped identity for persisted `io.kontrol.nativeSurface`
+  // capability across stateless modern MCP requests. Requires an explicit
+  // per-client/context discriminator (`trustedOwnerContextId`,
+  // `reviewerContextId`, or `x-kontrol-client-instance`) so two distinct
+  // instances under the same authenticated principal never inherit each
+  // other's negotiated native-surface capability. Never keyed on
+  // `clientInfo.name` or conversation labels.
+  const nativeSurfaceIdentity = principalId && clientContextKey
+    ? JSON.stringify([
+        connectionContext.listenerKind,
+        principalId,
+        connectionContext.authenticatedRole,
+        clientContextKey,
+      ])
+    : undefined;
+  const requestBody = req.body as { method?: unknown; id?: unknown; params?: { name?: unknown } } | undefined;
+  const isDiscoveryOrInit =
+    requestBody?.method === "initialize" || requestBody?.method === "server/discover";
+  if (nativeSurfaceIdentity && (isDiscoveryOrInit || connectionContext.nativeSurfaceCapability)) {
+    if (connectionContext.nativeSurfaceCapability) {
+      if (!nativeSurfaceCapMap.has(nativeSurfaceIdentity) && nativeSurfaceCapMap.size >= 256) {
+        const oldest = nativeSurfaceCapMap.keys().next().value as string | undefined;
+        if (oldest !== undefined) nativeSurfaceCapMap.delete(oldest);
+      }
+      nativeSurfaceCapMap.delete(nativeSurfaceIdentity);
+      nativeSurfaceCapMap.set(nativeSurfaceIdentity, connectionContext.nativeSurfaceCapability);
+    } else if (isDiscoveryOrInit) {
+      nativeSurfaceCapMap.delete(nativeSurfaceIdentity);
+    }
+  }
+  const persistedNativeSurfaceCapability =
+    connectionContext.nativeSurfaceCapability
+    ?? (nativeSurfaceIdentity ? nativeSurfaceCapMap.get(nativeSurfaceIdentity) : undefined);
   const contextForModernRequest: ConnectionContext = {
     ...connectionContext,
+    ...(persistedNativeSurfaceCapability
+      ? { nativeSurfaceCapability: persistedNativeSurfaceCapability }
+      : {}),
     ...(clientInstance && principalId && !connectionContext.approvalCorrelationId
       ? { approvalCorrelationId: `client-instance:${principalId}:${clientInstance}` }
       : {}),
@@ -101,7 +144,6 @@ export async function handleModernMcpHttpRequest(
   };
 
   const requestId = res.locals.requestId as string | undefined;
-  const requestBody = req.body as { method?: unknown; id?: unknown; params?: { name?: unknown } } | undefined;
   if (
     deps.config.mcpToolCatalogAckRequired === true
     && requestBody?.method === "tools/call"

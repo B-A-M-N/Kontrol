@@ -59,6 +59,7 @@ import { readMcpToolSurface } from "../mcp/tool-names.js";
 import { fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
 
 import type { McpHttpDeps } from "./request-context.js";
+import type { NativeSurfaceCapability } from "../native-surface/types.js";
 
 /** SSE writer ownership, heartbeat, closure, and release. Moved verbatim from mcp-http.ts. */
 export type CatalogRefreshPhase = "initialized" | "get_stream" | "request_retry";
@@ -66,6 +67,7 @@ export type CatalogRefreshPhase = "initialized" | "get_stream" | "request_retry"
 const modernEventBuses = new WeakMap<McpHttpDeps, InMemoryServerEventBus>();
 const modernCatalogs = new WeakMap<McpHttpDeps, Map<string, { sha256: string; toolCount: number }>>();
 const modernCatalogAcknowledgements = new WeakMap<McpHttpDeps, Map<string, boolean>>();
+const modernNativeSurfaceCapabilities = new WeakMap<McpHttpDeps, Map<string, NativeSurfaceCapability>>();
 
 export function modernEventBus(deps: McpHttpDeps): InMemoryServerEventBus {
   let bus = modernEventBuses.get(deps);
@@ -96,6 +98,15 @@ export function modernCatalogAcknowledgementMap(deps: McpHttpDeps): Map<string, 
     modernCatalogAcknowledgements.set(deps, acknowledgements);
   }
   return acknowledgements;
+}
+
+export function modernNativeSurfaceCapabilityMap(deps: McpHttpDeps): Map<string, NativeSurfaceCapability> {
+  let capabilities = modernNativeSurfaceCapabilities.get(deps);
+  if (!capabilities) {
+    capabilities = new Map();
+    modernNativeSurfaceCapabilities.set(deps, capabilities);
+  }
+  return capabilities;
 }
 
 export function responseChunkBytes(chunk: unknown, encoding: unknown): number {

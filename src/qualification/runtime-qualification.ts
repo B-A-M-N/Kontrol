@@ -73,6 +73,25 @@ export function deriveApprovalSubjectFingerprint(input: {
   });
 }
 
+/** Native-surface qualification binds to the server build, MCP tool surface,
+ * and advertised protocol/schema versions so protocol or projector changes
+ * invalidate prior receipts. */
+export function deriveNativeSurfaceSubjectFingerprint(input: {
+  buildId: string;
+  toolSurfaceVersion: string;
+  protocolVersion?: number;
+  surfaceActionSchemaVersion?: number;
+  hostActionSchemaVersion?: number;
+}): string {
+  return subjectFingerprint("native_surface_round_trip", {
+    buildId: input.buildId,
+    toolSurfaceVersion: input.toolSurfaceVersion,
+    protocolVersion: input.protocolVersion ?? 1,
+    surfaceActionSchemaVersion: input.surfaceActionSchemaVersion ?? 2,
+    hostActionSchemaVersion: input.hostActionSchemaVersion ?? 3,
+  });
+}
+
 export function deriveAgentSubjectFingerprint(
   kind: "reviewed_task_real_agent" | "worker_cancellation" | "worker_handoff" | "agent_message_round_trip",
   input: {

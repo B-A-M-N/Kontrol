@@ -18,7 +18,7 @@ import { mutationPrincipalId, runWithMutationReceipt, type MutationReceiptStore 
 import { mcpOwnerContextId } from "./mcp/owner-context.js";
 import { resolveReviewerAuthority, reviewerAuthorityErrorText, type ReviewerAuthority, type ReviewerAuthorityReason } from "./mcp/reviewer-authority.js";
 
-interface PolicyToolConfig {
+export interface PolicyToolConfig {
   db?: DatabaseHandle;
   eventStore: EventStore;
   policyEngine: PolicyEngine;
@@ -445,6 +445,446 @@ function listAllApprovals(config: PolicyToolConfig, workspaceId?: string) {
 }
 
 /**
+ * Mark delivery pending (when not already tracked) and project canonical
+ * approval-presentation metadata for an outbound `approval.open` native-surface
+ * action. Derived strictly from server-validated reviewer authority and the
+ * shared `ApprovalPresentationStore`.
+ */
+export function resolveApprovalPresentationForNativeSurface(
+  config: PolicyToolConfig,
+  approvalId: string,
+  fallbackWorkspaceId?: string,
+): import("./native-surface/projector.js").ApprovalPresentationMetadata | undefined {
+  const authority = resolvePolicyReviewerAuthority(config);
+  if (authority.kind === "none") return undefined;
+  const pending = config.policyEngine.getPendingApprovals().find((candidate) => candidate.id === approvalId);
+  const durable = config.approvalRequests?.get(approvalId);
+  const workspaceId = pending?.workspaceId ?? durable?.workspaceSessionId ?? fallbackWorkspaceId;
+  if (!workspaceId) return undefined;
+  const approvalOwnerContextId = pending?.ownerContextId ?? durable?.ownerContextId;
+  if (approvalOwnedByAnotherContext(config, authority, approvalOwnerContextId)) {
+    return undefined;
+  }
+  const existing = config.approvalRequests?.getPresentation(approvalId);
+  const presentation = existing?.deliveryCorrelationId
+    ? existing
+    : (config.approvalRequests?.markDeliveryPending(approvalId, workspaceId) ?? existing);
+  const reviewerContextId = reviewerPresentationContextId(config, authority);
+  return {
+    workspaceId,
+    ...(reviewerContextId ? { reviewerContextId } : {}),
+    ...(presentation?.deliveryCorrelationId ? { deliveryCorrelationId: presentation.deliveryCorrelationId } : {}),
+    ...(presentation?.presentationCorrelationId ? { presentationCorrelationId: presentation.presentationCorrelationId } : {}),
+    ...(presentation?.uiGeneration ? { uiGeneration: presentation.uiGeneration } : {}),
+    state: presentation?.state ?? "pending",
+    presentationRequired: config.requireApprovalPresentation !== false,
+  };
+}
+
+/** Shared server-side authority for `report_approval_presentation` and `kontrol.approval.present`. */
+export function reportApprovalPresentationAuthority(
+  config: PolicyToolConfig,
+  input: {
+    approvalId: string;
+    workspaceId: string;
+    reviewerContextId: string;
+    uiGeneration: string;
+    deliveryCorrelationId: string;
+  },
+) {
+  const { approvalId, workspaceId, reviewerContextId, uiGeneration, deliveryCorrelationId } = input;
+  if (!isReviewer(config.principalRole)) {
+    return {
+      content: [{ type: "text" as const, text: "Forbidden: report_approval_presentation requires reviewer authority." }],
+      isError: true as const,
+    };
+  }
+  const authority = resolvePolicyReviewerAuthority(config);
+  if (authority.kind === "none") return authorityErrorResponse(authority);
+  if (!config.approvalRequests) {
+    return {
+      content: [{ type: "text" as const, text: "Approval presentation storage is unavailable." }],
+      isError: true as const,
+    };
+  }
+  const expectedReviewerContextId = reviewerPresentationContextId(config, authority);
+  if (!expectedReviewerContextId || reviewerContextId !== expectedReviewerContextId) {
+    return {
+      content: [{ type: "text" as const, text: "Forbidden: approval presentation belongs to another reviewer context." }],
+      structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
+      isError: true as const,
+    };
+  }
+  const pending = config.policyEngine.getPendingApprovals().find((candidate) => candidate.id === approvalId);
+  const durable = config.approvalRequests.get(approvalId);
+  const approvalOwnerContextId = pending?.ownerContextId ?? durable?.ownerContextId;
+  if (approvalOwnedByAnotherContext(config, authority, approvalOwnerContextId)) {
+    return {
+      content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }],
+      structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
+      isError: true as const,
+    };
+  }
+  const result = config.approvalRequests.reportPresentation({
+    approvalId,
+    workspaceSessionId: workspaceId,
+    reviewerContextId,
+    uiGeneration,
+    deliveryCorrelationId,
+  });
+  if (!result.ok) {
+    return {
+      content: [{ type: "text" as const, text: result.message }],
+      structuredContent: {
+        status: "rejected" as const,
+        approvalId,
+        reason: result.reason,
+        ...(result.presentation ? { presentation: approvalPresentationProjection(config, approvalId) } : {}),
+      },
+      isError: true as const,
+    };
+  }
+  return {
+    content: [{ type: "text" as const, text: `Approval ${approvalId} presentation recorded.` }],
+    structuredContent: {
+      status: "presented" as const,
+      approvalId,
+      presentation: approvalPresentationProjection(config, approvalId),
+    },
+  };
+}
+
+/** Shared server-side authority for `acknowledge_approval_presentation` and `kontrol.approval.acknowledge`. */
+export function acknowledgeApprovalPresentationAuthority(
+  config: PolicyToolConfig,
+  input: {
+    approvalId: string;
+    workspaceId: string;
+    reviewerContextId: string;
+    uiGeneration: string;
+    deliveryCorrelationId: string;
+    presentationCorrelationId: string;
+  },
+) {
+  const { approvalId, workspaceId, reviewerContextId, uiGeneration, deliveryCorrelationId, presentationCorrelationId } = input;
+  if (!isReviewer(config.principalRole)) {
+    return {
+      content: [{ type: "text" as const, text: "Forbidden: acknowledge_approval_presentation requires reviewer authority." }],
+      isError: true as const,
+    };
+  }
+  const authority = resolvePolicyReviewerAuthority(config);
+  if (authority.kind === "none") return authorityErrorResponse(authority);
+  if (!config.approvalRequests) {
+    return {
+      content: [{ type: "text" as const, text: "Approval presentation storage is unavailable." }],
+      isError: true as const,
+    };
+  }
+  const pending = config.policyEngine.getPendingApprovals().find((candidate) => candidate.id === approvalId);
+  const durable = config.approvalRequests.get(approvalId);
+  const knownApproval = pending ?? durable;
+  if (!knownApproval) {
+    const result = config.approvalRequests.acknowledgePresentation({
+      approvalId,
+      workspaceSessionId: workspaceId,
+      reviewerContextId,
+      uiGeneration,
+      deliveryCorrelationId,
+      presentationCorrelationId,
+    });
+    return {
+      content: [{ type: "text" as const, text: result.ok ? "Approval acknowledged." : result.message }],
+      structuredContent: {
+        status: result.ok ? "acknowledged" as const : "rejected" as const,
+        approvalId,
+        ...(!result.ok ? { reason: result.reason } : {}),
+      },
+      isError: !result.ok,
+    };
+  }
+  const expectedReviewerContextId = reviewerPresentationContextId(config, authority);
+  if (!expectedReviewerContextId || reviewerContextId !== expectedReviewerContextId) {
+    config.approvalRequests.recordPresentationAttempt(approvalId, "unauthorized");
+    return {
+      content: [{ type: "text" as const, text: "Forbidden: approval presentation belongs to another reviewer context." }],
+      structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
+      isError: true as const,
+    };
+  }
+  const approvalOwnerContextId = pending?.ownerContextId ?? durable?.ownerContextId;
+  if (approvalOwnedByAnotherContext(config, authority, approvalOwnerContextId)) {
+    config.approvalRequests.recordPresentationAttempt(approvalId, "unauthorized");
+    return {
+      content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }],
+      structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
+      isError: true as const,
+    };
+  }
+  const result = config.approvalRequests.acknowledgePresentation({
+    approvalId,
+    workspaceSessionId: workspaceId,
+    reviewerContextId,
+    uiGeneration,
+    deliveryCorrelationId,
+    presentationCorrelationId,
+  });
+  if (!result.ok) {
+    return {
+      content: [{ type: "text" as const, text: result.message }],
+      structuredContent: {
+        status: "rejected" as const,
+        approvalId,
+        reason: result.reason,
+        ...(result.presentation ? { presentation: approvalPresentationProjection(config, approvalId) } : {}),
+      },
+      isError: true as const,
+    };
+  }
+  return {
+    content: [{ type: "text" as const, text: `Approval ${approvalId} presentation acknowledged.` }],
+    structuredContent: {
+      status: "acknowledged" as const,
+      approvalId,
+      presentation: approvalPresentationProjection(config, approvalId),
+    },
+  };
+}
+
+/** Shared server-side authority for `provide_policy_approval` and native-surface approval decisions. */
+export function providePolicyApprovalAuthority(
+  config: PolicyToolConfig,
+  input: {
+    approvalId: string;
+    decision?: string;
+    optionIndex?: number;
+    scope?: ApprovalScope;
+    reason?: string;
+    workspaceId?: string;
+    uiGeneration?: string;
+    deliveryCorrelationId?: string;
+    presentationCorrelationId?: string;
+  },
+) {
+  const {
+    approvalId,
+    scope,
+    reason,
+    workspaceId: presentedWorkspaceId,
+    uiGeneration,
+    deliveryCorrelationId,
+    presentationCorrelationId,
+  } = input;
+  // SERVER-SIDE ROLE CHECK: reviewer-only tool. The worker (coding agent)
+  // must not be able to self-approve its own blocked tool calls, and
+  // automated WebUI reviewer connections cannot grant policy approvals (P1-8).
+  if (!isReviewer(config.principalRole)) {
+    return {
+      content: [{ type: "text" as const, text: "Forbidden: provide_policy_approval requires reviewer authority." }],
+      isError: true as const,
+    };
+  }
+  if (config.connectionContext?.webuiAutomation === true || config.connectionContext?.authSource === "webui_reviewer_token") {
+    return {
+      content: [{ type: "text" as const, text: "Forbidden: automated WebUI reviewer cannot issue policy approvals." }],
+      isError: true as const,
+    };
+  }
+  const authority = resolvePolicyReviewerAuthority(config);
+  if (authority.kind === "none") return authorityErrorResponse(authority);
+
+  const pending = config.policyEngine.getPendingApprovals();
+  const match = pending.find((a) => a.id === approvalId);
+
+  let decision = input.decision;
+  if (!decision && input.optionIndex !== undefined) {
+    const options = match?.options ?? config.approvalRequests?.get(approvalId)?.options ?? [];
+    const indexed = options[input.optionIndex - 1];
+    if (!indexed) {
+      return {
+        content: [{ type: "text" as const, text: `Option index ${input.optionIndex} is out of range for approval ${approvalId}.` }],
+        isError: true as const,
+      };
+    }
+    decision = indexed.id;
+  }
+  if (!decision) {
+    return {
+      content: [{ type: "text" as const, text: `Approval ${approvalId} requires a decision or optionIndex.` }],
+      isError: true as const,
+    };
+  }
+
+  if (!match) {
+    const generic = config.approvalRequests?.get(approvalId);
+    if (generic?.status === "pending") {
+      if (approvalOwnedByAnotherContext(config, authority, generic.ownerContextId)) {
+        return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true as const };
+      }
+      const gateDenied = presentationGateDenial(config, authority, approvalId, generic.workspaceSessionId, { workspaceId: presentedWorkspaceId, uiGeneration, deliveryCorrelationId, presentationCorrelationId });
+      if (gateDenied) return gateDenied;
+      const option = generic.options.find((candidate) => candidate.id === decision);
+      if (!option) {
+        return {
+          content: [{ type: "text" as const, text: `Decision "${decision}" is not one of the options for approval ${approvalId}.` }],
+          isError: true as const,
+        };
+      }
+      if (option && option.effect === "changes_requested") {
+        const resolved = config.approvalRequests?.resolve(approvalId, {
+          status: "denied",
+          optionId: decision,
+          effect: option.effect,
+          reviewerId: config.principalId ?? "reviewer",
+          reason: reason ?? "Changes requested",
+        });
+        config.eventStore.appendEvent({
+          type: "approval.resolved",
+          sessionId: generic.workSessionId ?? generic.workspaceSessionId,
+          payload: { approvalId, kind: generic.kind, decision: "changes_requested", optionId: decision, effect: option.effect, status: resolved?.status ?? "denied", reason, ownerContextId: reviewerOwnerContextId(config) },
+        });
+        return {
+          content: [{ type: "text" as const, text: `Decision recorded: ${decision} for approval ${approvalId}.` }],
+          structuredContent: { status: "recorded", approvalId },
+        };
+      }
+      const approve = option.effect === "approve";
+      const resolved = config.approvalRequests?.resolve(approvalId, {
+        status: approve ? "approved" : "denied",
+        optionId: decision,
+        effect: option.effect,
+        scope: approve ? genericApprovalScope(option) : undefined,
+        reviewerId: config.principalId ?? "reviewer",
+        reason,
+      });
+      config.eventStore.appendEvent({
+        type: "approval.resolved",
+        sessionId: generic.workSessionId ?? generic.workspaceSessionId,
+        payload: {
+          approvalId,
+          kind: generic.kind,
+          decision: approve ? "approve" : "deny",
+          optionId: decision,
+          effect: option?.effect,
+          scope: approve ? genericApprovalScope(option) : undefined,
+          reviewerId: config.principalId ?? "reviewer",
+          status: resolved?.status ?? (approve ? "approved" : "denied"),
+          reason,
+        },
+      });
+      return {
+        content: [{ type: "text" as const, text: `Decision recorded: ${decision} for approval ${approvalId}.` }],
+        structuredContent: { status: "recorded", approvalId },
+      };
+    }
+    return {
+      content: [{ type: "text" as const, text: `Approval "${approvalId}" not found.` }],
+      isError: true as const,
+    };
+  }
+  if (approvalOwnedByAnotherContext(config, authority, match.ownerContextId)) {
+    return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true as const };
+  }
+  const policyGateDenied = presentationGateDenial(config, authority, approvalId, match.workspaceId, { workspaceId: presentedWorkspaceId, uiGeneration, deliveryCorrelationId, presentationCorrelationId });
+  if (policyGateDenied) return policyGateDenied;
+  if (decision !== "approve" && decision !== "approve_session" && decision !== "approve_workspace" && decision !== "deny") {
+    return {
+      content: [{ type: "text" as const, text: `Decision "${decision}" is not valid for policy approval ${approvalId}.` }],
+      isError: true as const,
+    };
+  }
+  const authorizedOptions = match.options ?? [];
+  const authorizedOption = authorizedOptions.find((option) => option.id === decision);
+  if (authorizedOptions.length > 0) {
+    const expectedEffect = decision === "deny" ? "deny" : "approve";
+    const expectedScope = decision === "approve_session"
+      ? "work_session"
+      : decision === "approve_workspace"
+        ? "workspace"
+        : "once";
+    if (!authorizedOption
+      || (authorizedOption.effect ?? expectedEffect) !== expectedEffect
+      || (authorizedOption.scope ?? expectedScope) !== expectedScope) {
+      return {
+        content: [{ type: "text" as const, text: `Decision "${decision}" is not one of the server-authorized options for approval ${approvalId}.` }],
+        isError: true as const,
+      };
+    }
+  } else if (
+    decision === "approve_workspace"
+    || decision === "approve_session"
+  ) {
+    return {
+      content: [{ type: "text" as const, text: `Decision "${decision}" requires authoritative option metadata; legacy optionless approvals permit only one-shot "approve" or "deny".` }],
+      isError: true as const,
+    };
+  }
+  if ((decision === "approve_session" || scope === "work_session") && !match.workSessionId) {
+    return {
+      content: [{ type: "text" as const, text: "This approval has no work session; approve once or choose a workspace grant explicitly." }],
+      isError: true as const,
+    };
+  }
+  if (match.workSessionId && (decision === "approve_session" || scope === "work_session") && config.workSessions) {
+    const sessionWorkspace = config.workSessions.get(match.workSessionId)?.workspaceSessionId;
+    if (sessionWorkspace === undefined || sessionWorkspace !== match.workspaceId) {
+      return {
+        content: [{ type: "text" as const, text: "This approval's work session does not belong to its workspace; the work-session decision is not available." }],
+        isError: true as const,
+      };
+    }
+  }
+  const approvalScope: ApprovalScope = authorizedOption?.scope
+    ?? (decision === "approve_session"
+      ? "work_session"
+      : decision === "approve_workspace"
+        ? "workspace"
+        : "once");
+  if (approvalScope === "workspace" && /^(?:transport|ephemeral-workspace):/.test(match.principalId)) {
+    return {
+      content: [{ type: "text" as const, text: "A durable workspace grant requires a stable authenticated principal. This request is transport-scoped; approve it once or authenticate with a stable principal." }],
+      isError: true as const,
+    };
+  }
+  runAtomicPersistence(config, () => {
+    if (decision !== "deny" && match.approvalKey) {
+      config.policyEngine.recordApproval(
+        match.principalId,
+        match.approvalKey,
+        approvalScope,
+        { workspaceId: match.workspaceId, workSessionId: match.workSessionId },
+        "reviewer",
+      );
+    }
+    config.policyEngine.resolvePending(
+      approvalId,
+      decision === "deny" ? "denied" : "approved",
+      reason,
+      { scope: approvalScope, optionId: decision },
+    );
+    config.eventStore.appendEvent({
+      type: "policy.approval.provided",
+      sessionId: match.workSessionId ?? match.workspaceId,
+      payload: {
+        approvalId,
+        decision: decision === "deny" ? "deny" : "approve",
+        optionId: decision,
+        authorizedOptionScope: authorizedOption?.scope,
+        authorizedOptionEffect: authorizedOption?.effect,
+        scope: approvalScope,
+        reason,
+        ownerContextId: reviewerOwnerContextId(config),
+      },
+    });
+  });
+
+  return {
+    content: [{ type: "text" as const, text: `Decision recorded: ${decision} for approval ${approvalId}.` }],
+    structuredContent: { status: "recorded", approvalId },
+  };
+}
+
+/**
  * MCP tools for policy approval workflow.
  *
  * The WebUI (or any client) uses these to:
@@ -717,67 +1157,7 @@ export function registerPolicyTools(
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    async ({ approvalId, workspaceId, reviewerContextId, uiGeneration, deliveryCorrelationId }) => {
-      if (!isReviewer(config.principalRole)) {
-        return {
-          content: [{ type: "text" as const, text: "Forbidden: report_approval_presentation requires reviewer authority." }],
-          isError: true,
-        };
-      }
-      const authority = resolvePolicyReviewerAuthority(config);
-      if (authority.kind === "none") return authorityErrorResponse(authority);
-      if (!config.approvalRequests) {
-        return {
-          content: [{ type: "text" as const, text: "Approval presentation storage is unavailable." }],
-          isError: true,
-        };
-      }
-      const expectedReviewerContextId = reviewerPresentationContextId(config, authority);
-      if (!expectedReviewerContextId || reviewerContextId !== expectedReviewerContextId) {
-        return {
-          content: [{ type: "text" as const, text: "Forbidden: approval presentation belongs to another reviewer context." }],
-          structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
-          isError: true,
-        };
-      }
-      const pending = config.policyEngine.getPendingApprovals().find((candidate) => candidate.id === approvalId);
-      const durable = config.approvalRequests.get(approvalId);
-      const approvalOwnerContextId = pending?.ownerContextId ?? durable?.ownerContextId;
-      if (approvalOwnedByAnotherContext(config, authority, approvalOwnerContextId)) {
-        return {
-          content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }],
-          structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
-          isError: true,
-        };
-      }
-      const result = config.approvalRequests.reportPresentation({
-        approvalId,
-        workspaceSessionId: workspaceId,
-        reviewerContextId,
-        uiGeneration,
-        deliveryCorrelationId,
-      });
-      if (!result.ok) {
-        return {
-          content: [{ type: "text" as const, text: result.message }],
-          structuredContent: {
-            status: "rejected" as const,
-            approvalId,
-            reason: result.reason,
-            ...(result.presentation ? { presentation: approvalPresentationProjection(config, approvalId) } : {}),
-          },
-          isError: true,
-        };
-      }
-      return {
-        content: [{ type: "text" as const, text: `Approval ${approvalId} presentation recorded.` }],
-        structuredContent: {
-          status: "presented" as const,
-          approvalId,
-          presentation: approvalPresentationProjection(config, approvalId),
-        },
-      };
-    },
+    async (input) => reportApprovalPresentationAuthority(config, input),
   );
 
   registerAppTool(
@@ -803,90 +1183,7 @@ export function registerPolicyTools(
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    async ({ approvalId, workspaceId, reviewerContextId, uiGeneration, deliveryCorrelationId, presentationCorrelationId }) => {
-      if (!isReviewer(config.principalRole)) {
-        return {
-          content: [{ type: "text" as const, text: "Forbidden: acknowledge_approval_presentation requires reviewer authority." }],
-          isError: true,
-        };
-      }
-      const authority = resolvePolicyReviewerAuthority(config);
-      if (authority.kind === "none") return authorityErrorResponse(authority);
-      if (!config.approvalRequests) {
-        return {
-          content: [{ type: "text" as const, text: "Approval presentation storage is unavailable." }],
-          isError: true,
-        };
-      }
-      const pending = config.policyEngine.getPendingApprovals().find((candidate) => candidate.id === approvalId);
-      const durable = config.approvalRequests.get(approvalId);
-      const knownApproval = pending ?? durable;
-      if (!knownApproval) {
-        const result = config.approvalRequests.acknowledgePresentation({
-          approvalId,
-          workspaceSessionId: workspaceId,
-          reviewerContextId,
-          uiGeneration,
-          deliveryCorrelationId,
-          presentationCorrelationId,
-        });
-        return {
-          content: [{ type: "text" as const, text: result.ok ? "Approval acknowledged." : result.message }],
-          structuredContent: {
-            status: result.ok ? "acknowledged" as const : "rejected" as const,
-            approvalId,
-            ...(!result.ok ? { reason: result.reason } : {}),
-          },
-          isError: !result.ok,
-        };
-      }
-      const expectedReviewerContextId = reviewerPresentationContextId(config, authority);
-      if (!expectedReviewerContextId || reviewerContextId !== expectedReviewerContextId) {
-        config.approvalRequests.recordPresentationAttempt(approvalId, "unauthorized");
-        return {
-          content: [{ type: "text" as const, text: "Forbidden: approval presentation belongs to another reviewer context." }],
-          structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
-          isError: true,
-        };
-      }
-      const approvalOwnerContextId = pending?.ownerContextId ?? durable?.ownerContextId;
-      if (approvalOwnedByAnotherContext(config, authority, approvalOwnerContextId)) {
-        config.approvalRequests.recordPresentationAttempt(approvalId, "unauthorized");
-        return {
-          content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }],
-          structuredContent: { status: "rejected" as const, approvalId, reason: "unauthorized" as const },
-          isError: true,
-        };
-      }
-      const result = config.approvalRequests.acknowledgePresentation({
-        approvalId,
-        workspaceSessionId: workspaceId,
-        reviewerContextId,
-        uiGeneration,
-        deliveryCorrelationId,
-        presentationCorrelationId,
-      });
-      if (!result.ok) {
-        return {
-          content: [{ type: "text" as const, text: result.message }],
-          structuredContent: {
-            status: "rejected" as const,
-            approvalId,
-            reason: result.reason,
-            ...(result.presentation ? { presentation: approvalPresentationProjection(config, approvalId) } : {}),
-          },
-          isError: true,
-        };
-      }
-      return {
-        content: [{ type: "text" as const, text: `Approval ${approvalId} presentation acknowledged.` }],
-        structuredContent: {
-          status: "acknowledged" as const,
-          approvalId,
-          presentation: approvalPresentationProjection(config, approvalId),
-        },
-      };
-    },
+    async (input) => acknowledgeApprovalPresentationAuthority(config, input),
   );
 
   registerAppTool(
@@ -994,222 +1291,17 @@ export function registerPolicyTools(
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     config,
-    async ({ approvalId, decision, scope, reason, workspaceId: presentedWorkspaceId, uiGeneration, deliveryCorrelationId, presentationCorrelationId }) => {
-      // SERVER-SIDE ROLE CHECK: reviewer-only tool. The worker (coding agent)
-      // must not be able to self-approve its own blocked tool calls, and
-      // automated WebUI reviewer connections cannot grant policy approvals (P1-8).
-      if (!isReviewer(config.principalRole)) {
-        return {
-          content: [{ type: "text" as const, text: "Forbidden: provide_policy_approval requires reviewer authority." }],
-          isError: true,
-        };
-      }
-      if (config.connectionContext?.webuiAutomation === true || config.connectionContext?.authSource === "webui_reviewer_token") {
-        return {
-          content: [{ type: "text" as const, text: "Forbidden: automated WebUI reviewer cannot issue policy approvals." }],
-          isError: true,
-        };
-      }
-      const authority = resolvePolicyReviewerAuthority(config);
-      if (authority.kind === "none") return authorityErrorResponse(authority);
-
-      // Lookup the workspace session for this approval (so waiter resolves)
-      const pending = config.policyEngine.getPendingApprovals();
-      const match = pending.find((a) => a.id === approvalId);
-
-      if (!match) {
-        const generic = config.approvalRequests?.get(approvalId);
-        if (generic?.status === "pending") {
-          if (approvalOwnedByAnotherContext(config, authority, generic.ownerContextId)) {
-            return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true };
-          }
-          const gateDenied = presentationGateDenial(config, authority, approvalId, generic.workspaceSessionId, { workspaceId: presentedWorkspaceId, uiGeneration, deliveryCorrelationId, presentationCorrelationId });
-          if (gateDenied) return gateDenied;
-          const option = generic.options.find((candidate) => candidate.id === decision);
-          if (!option) {
-            return {
-              content: [{ type: "text" as const, text: `Decision "${decision}" is not one of the options for approval ${approvalId}.` }],
-              isError: true,
-            };
-          }
-          if (option && option.effect === "changes_requested") {
-            const resolved = config.approvalRequests?.resolve(approvalId, {
-              status: "denied",
-              optionId: decision,
-              effect: option.effect,
-              reviewerId: config.principalId ?? "reviewer",
-              reason: reason ?? "Changes requested",
-            });
-            config.eventStore.appendEvent({
-              type: "approval.resolved",
-              sessionId: generic.workSessionId ?? generic.workspaceSessionId,
-              payload: { approvalId, kind: generic.kind, decision: "changes_requested", optionId: decision, effect: option.effect, status: resolved?.status ?? "denied", reason, ownerContextId: reviewerOwnerContextId(config) },
-            });
-            return {
-              content: [{ type: "text" as const, text: `Decision recorded: ${decision} for approval ${approvalId}.` }],
-              structuredContent: { status: "recorded", approvalId },
-            };
-          }
-          const approve = option.effect === "approve";
-          const resolved = config.approvalRequests?.resolve(approvalId, {
-            status: approve ? "approved" : "denied",
-            optionId: decision,
-            effect: option.effect,
-            scope: approve ? genericApprovalScope(option) : undefined,
-            reviewerId: config.principalId ?? "reviewer",
-            reason,
-          });
-          config.eventStore.appendEvent({
-            type: "approval.resolved",
-            sessionId: generic.workSessionId ?? generic.workspaceSessionId,
-            payload: {
-              approvalId,
-              kind: generic.kind,
-              decision: approve ? "approve" : "deny",
-              optionId: decision,
-              effect: option?.effect,
-              scope: approve ? genericApprovalScope(option) : undefined,
-              reviewerId: config.principalId ?? "reviewer",
-              status: resolved?.status ?? (approve ? "approved" : "denied"),
-              reason,
-            },
-          });
-          return {
-            content: [{ type: "text" as const, text: `Decision recorded: ${decision} for approval ${approvalId}.` }],
-            structuredContent: { status: "recorded", approvalId },
-          };
-        }
-        return {
-          content: [{ type: "text" as const, text: `Approval "${approvalId}" not found.` }],
-          isError: true,
-        };
-      }
-      if (approvalOwnedByAnotherContext(config, authority, match.ownerContextId)) {
-        return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true };
-      }
-      const policyGateDenied = presentationGateDenial(config, authority, approvalId, match.workspaceId, { workspaceId: presentedWorkspaceId, uiGeneration, deliveryCorrelationId, presentationCorrelationId });
-      if (policyGateDenied) return policyGateDenied;
-      if (decision !== "approve" && decision !== "approve_session" && decision !== "approve_workspace" && decision !== "deny") {
-        return {
-          content: [{ type: "text" as const, text: `Decision "${decision}" is not valid for policy approval ${approvalId}.` }],
-          isError: true,
-        };
-      }
-      // Phase D: render/submit ONLY server-authorized decisions. The durable
-      // row carries the authoritative options the server created for this
-      // exact operation; a decision the server never offered (e.g. a
-      // workspace-wide grant for an operation authorized once) must be
-      // rejected here rather than broadening the grant through the client's
-      // chosen string. An option is authoritative as a whole: its id, its
-      // effect and its scope must all cohere with the requested decision, or
-      // the decision is rejected (spec item 4).
-      const authorizedOptions = match.options ?? [];
-      const authorizedOption = authorizedOptions.find((option) => option.id === decision);
-      if (authorizedOptions.length > 0) {
-        const expectedEffect = decision === "deny" ? "deny" : "approve";
-        const expectedScope = decision === "approve_session"
-          ? "work_session"
-          : decision === "approve_workspace"
-            ? "workspace"
-            : "once";
-        if (!authorizedOption
-          || (authorizedOption.effect ?? expectedEffect) !== expectedEffect
-          || (authorizedOption.scope ?? expectedScope) !== expectedScope) {
-          return {
-            content: [{ type: "text" as const, text: `Decision "${decision}" is not one of the server-authorized options for approval ${approvalId}.` }],
-            isError: true,
-          };
-        }
-      } else if (
-        decision === "approve_workspace"
-        || decision === "approve_session"
-      ) {
-        // Section 10: Legacy optionless approval records must never mint
-        // workspace-wide or work-session-wide grants. Only one-shot recovery
-        // ("approve" or "deny") is permitted until reconciled/replaced.
-        return {
-          content: [{ type: "text" as const, text: `Decision "${decision}" requires authoritative option metadata; legacy optionless approvals permit only one-shot "approve" or "deny".` }],
-          isError: true,
-        };
-      }
-      if ((decision === "approve_session" || scope === "work_session") && !match.workSessionId) {
-        return {
-          content: [{ type: "text" as const, text: "This approval has no work session; approve once or choose a workspace grant explicitly." }],
-          isError: true,
-        };
-      }
-      // Ordinary-session workspace ownership (spec item 5): a work-session
-      // decision may only stand when that session belongs to the approval's
-      // own workspace. A cross-workspace (or unresolvable) session fails
-      // closed instead of minting a grant scoped to another workspace.
-      if (match.workSessionId && (decision === "approve_session" || scope === "work_session") && config.workSessions) {
-        const sessionWorkspace = config.workSessions.get(match.workSessionId)?.workspaceSessionId;
-        if (sessionWorkspace === undefined || sessionWorkspace !== match.workspaceId) {
-          return {
-            content: [{ type: "text" as const, text: "This approval's work session does not belong to its workspace; the work-session decision is not available." }],
-            isError: true,
-          };
-        }
-      }
-
-      // Resolve the blocked tool call's waiter via event. Record scoped grants
-      // here too, so a durable approval remains useful if the original live
-      // waiter disappeared before the reviewer responded. The live enforcer
-      // repeats this operation idempotently when it resumes.
-      // Phase D: the granted breadth is the server-authorized option's own
-      // scope, never a client-supplied one — an option authorized once can
-      // never be widened into a workspace grant through the request, and a
-      // record without options fails closed at the breadth its decision id
-      // names (spec item 4).
-      const approvalScope: ApprovalScope = authorizedOption?.scope
-        ?? (decision === "approve_session"
-          ? "work_session"
-          : decision === "approve_workspace"
-            ? "workspace"
-            : "once");
-      if (approvalScope === "workspace" && /^(?:transport|ephemeral-workspace):/.test(match.principalId)) {
-        return {
-          content: [{ type: "text" as const, text: "A durable workspace grant requires a stable authenticated principal. This request is transport-scoped; approve it once or authenticate with a stable principal." }],
-          isError: true,
-        };
-      }
-      runAtomicPersistence(config, () => {
-        if (decision !== "deny" && match.approvalKey) {
-          config.policyEngine.recordApproval(
-            match.principalId,
-            match.approvalKey,
-            approvalScope,
-            { workspaceId: match.workspaceId, workSessionId: match.workSessionId },
-            "reviewer",
-          );
-        }
-        config.policyEngine.resolvePending(
-          approvalId,
-          decision === "deny" ? "denied" : "approved",
-          reason,
-          { scope: approvalScope, optionId: decision },
-        );
-        config.eventStore.appendEvent({
-          type: "policy.approval.provided",
-          sessionId: match.workSessionId ?? match.workspaceId,
-          payload: {
-            approvalId,
-            decision: decision === "deny" ? "deny" : "approve",
-            optionId: decision,
-            authorizedOptionScope: authorizedOption?.scope,
-            authorizedOptionEffect: authorizedOption?.effect,
-            scope: approvalScope,
-            reason,
-            ownerContextId: reviewerOwnerContextId(config),
-          },
-        });
-      });
-
-      return {
-        content: [{ type: "text" as const, text: `Decision recorded: ${decision} for approval ${approvalId}.` }],
-        structuredContent: { status: "recorded", approvalId },
-      };
-    },
+    async ({ approvalId, decision, scope, reason, workspaceId: presentedWorkspaceId, uiGeneration, deliveryCorrelationId, presentationCorrelationId }) =>
+      providePolicyApprovalAuthority(config, {
+        approvalId,
+        decision,
+        scope,
+        reason,
+        workspaceId: presentedWorkspaceId,
+        uiGeneration,
+        deliveryCorrelationId,
+        presentationCorrelationId,
+      }),
   );
 
   registerAppTool(

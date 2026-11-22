@@ -11,6 +11,7 @@ export const QUALIFICATION_KINDS = [
   "worker_cancellation",
   "worker_handoff",
   "agent_message_round_trip",
+  "native_surface_round_trip",
 ] as const;
 export type QualificationKind = (typeof QUALIFICATION_KINDS)[number];
 
@@ -232,6 +233,41 @@ export function validateQualificationReceiptEvidence(
     const workers = evidence.workerExecutionIdentities;
     if (!Array.isArray(workers) || workers.length === 0) {
       throw new Error("persistent_review_loop requires workerExecutionIdentities");
+    }
+  } else if (kind === "native_surface_round_trip") {
+    if (evidence.capabilityNegotiated !== true || evidence.protocolVersion !== 1) {
+      throw new Error("native_surface_round_trip requires capabilityNegotiated=true and protocolVersion=1");
+    }
+    if (evidence.adapterEventProjected !== true) {
+      throw new Error("native_surface_round_trip requires adapterEventProjected=true");
+    }
+    if (typeof evidence.agentId !== "string" || evidence.agentId.trim().length === 0 || evidence.agentIdentityAuthoritative !== true) {
+      throw new Error("native_surface_round_trip requires non-empty authoritative agentId and agentIdentityAuthoritative=true");
+    }
+    if (evidence.sanitizationVerified !== true) {
+      throw new Error("native_surface_round_trip requires sanitizationVerified=true");
+    }
+    const approval = evidence.approvalLifecycle as Record<string, unknown> | undefined;
+    if (
+      !approval
+      || typeof approval.approvalId !== "string"
+      || approval.approvalId.trim().length === 0
+      || approval.sawPresented !== true
+      || approval.sawAcknowledged !== true
+      || approval.decisionCommitted !== true
+    ) {
+      throw new Error(
+        "native_surface_round_trip requires approvalLifecycle with approvalId, sawPresented=true, sawAcknowledged=true, and decisionCommitted=true",
+      );
+    }
+    if (evidence.hostReplyDelivered !== true || typeof evidence.replyMessageId !== "string" || evidence.replyMessageId.trim().length === 0) {
+      throw new Error("native_surface_round_trip requires hostReplyDelivered=true and replyMessageId");
+    }
+    if (evidence.nonNativeClientIsolated !== true) {
+      throw new Error("native_surface_round_trip requires nonNativeClientIsolated=true");
+    }
+    if (evidence.cursorReplayRecovered !== true) {
+      throw new Error("native_surface_round_trip requires cursorReplayRecovered=true");
     }
   }
 }

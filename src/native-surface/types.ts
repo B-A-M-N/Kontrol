@@ -1,16 +1,23 @@
 /**
  * Transport-independent Native TUI Surface Protocol for Kontrol.
  *
- * Adopts the semantic SurfaceAction / HostAction contract from
- * `acp-native-surface` (v0.3.1, schema/surface-action.schema.json) while
- * preserving Kontrol as the sole authority for ACP transport, PTYs,
- * workspace leases, durable event logs, review barriers, and approvals.
+ * Adopts the exact `acp-native-surface` v2 `SurfaceAction` schema
+ * (`schema/surface-action.schema.json`) and v3 `HostAction` schema
+ * (`schema/host-action.schema.json`) plus explicitly namespaced Kontrol
+ * extensions (`kontrol.approval.present`, `kontrol.approval.acknowledge`,
+ * `kontrol.review.feedback`), while preserving Kontrol as the sole authority
+ * for ACP transport, PTYs, workspace leases, durable event logs, review
+ * barriers, and approvals.
  */
 import { z } from "zod/v4";
 
 export const NATIVE_SURFACE_CAPABILITY = "io.kontrol.nativeSurface" as const;
 export const NATIVE_SURFACE_PROTOCOL_VERSION = 1 as const;
+export const SURFACE_ACTION_SCHEMA_VERSION = 2 as const;
+export const HOST_ACTION_SCHEMA_VERSION = 3 as const;
+export const NATIVE_SURFACE_DISPATCH_TOOL = "dispatch_native_surface_host_action" as const;
 
+/** Full upstream `acp-native-surface` v2 `SurfaceAction` enum. */
 export const NATIVE_SURFACE_ACTION_KINDS = Object.freeze([
   "session.lifecycle",
   "chat.append",
@@ -28,26 +35,53 @@ export const NATIVE_SURFACE_ACTION_KINDS = Object.freeze([
 
 export type NativeSurfaceActionKind = (typeof NATIVE_SURFACE_ACTION_KINDS)[number];
 
-const NATIVE_SURFACE_ACTION_KIND_SET = new Set<string>(NATIVE_SURFACE_ACTION_KINDS);
-
-export const NATIVE_SURFACE_HOST_ACTION_KINDS = Object.freeze([
-  "tui.submit_prompt",
-  "tui.select_permission",
-  "tui.deny_permission",
-  "tui.cancel_turn",
-  "tui.change_mode",
-  "tui.change_config",
-  "tui.switch_session",
-  "tui.new_session",
-  "tui.load_session",
-  "tui.fork_session",
-  "tui.resume_session",
-  "tui.list_sessions",
-  "tui.close_session",
-  "tui.set_model",
+/**
+ * Subset of v2 `SurfaceAction` kinds genuinely emitted by Kontrol's projector.
+ * Capability negotiation advertises and intersects ONLY implemented actions
+ * (omitting unimplemented `client.request` / `client.request_resolved`).
+ */
+export const IMPLEMENTED_NATIVE_SURFACE_ACTION_KINDS = Object.freeze([
+  "session.lifecycle",
+  "chat.append",
+  "chat.close",
+  "tool.upsert",
+  "approval.open",
+  "approval.close",
+  "plan.replace",
+  "status.update",
+  "diagnostic.append",
+  "error.append",
 ] as const);
 
-export type NativeSurfaceHostActionKind = (typeof NATIVE_SURFACE_HOST_ACTION_KINDS)[number];
+export type ImplementedNativeSurfaceActionKind = (typeof IMPLEMENTED_NATIVE_SURFACE_ACTION_KINDS)[number];
+
+const IMPLEMENTED_SURFACE_ACTION_SET = new Set<string>(IMPLEMENTED_NATIVE_SURFACE_ACTION_KINDS);
+
+/**
+ * Inbound HostAction kinds genuinely implemented by Kontrol's
+ * `dispatch_native_surface_host_action` entrypoint.
+ *
+ * Notice what is intentionally omitted:
+ * - `cancel` / `tui.cancel_turn`: must NOT silently destroy a durable work session.
+ * - local-subprocess lifecycle actions (`new_session`, `fork_session`, `set_mode`, etc.).
+ */
+export const SUPPORTED_NATIVE_SURFACE_HOST_ACTION_KINDS = Object.freeze([
+  "prompt",
+  "tui.submit_prompt",
+  "respond",
+  "tui.select_permission",
+  "deny_permission",
+  "tui.deny_permission",
+  "cancel_permission",
+  "tui.cancel_permission",
+  "kontrol.approval.present",
+  "kontrol.approval.acknowledge",
+  "kontrol.review.feedback",
+] as const);
+
+export type SupportedNativeSurfaceHostActionKind = (typeof SUPPORTED_NATIVE_SURFACE_HOST_ACTION_KINDS)[number];
+
+const SUPPORTED_HOST_ACTION_SET = new Set<string>(SUPPORTED_NATIVE_SURFACE_HOST_ACTION_KINDS);
 
 /**
  * Validated client capability advertised via MCP `initialize`
@@ -57,42 +91,58 @@ export type NativeSurfaceHostActionKind = (typeof NATIVE_SURFACE_HOST_ACTION_KIN
  */
 export interface NativeSurfaceCapability {
   version: typeof NATIVE_SURFACE_PROTOCOL_VERSION;
-  actions: readonly NativeSurfaceActionKind[];
+  surfaceActionSchemaVersion: typeof SURFACE_ACTION_SCHEMA_VERSION;
+  hostActionSchemaVersion: typeof HOST_ACTION_SCHEMA_VERSION;
+  surfaceActions: readonly ImplementedNativeSurfaceActionKind[];
+  hostActions: readonly SupportedNativeSurfaceHostActionKind[];
+  /** Compatibility alias equal to `surfaceActions`. */
+  actions: readonly ImplementedNativeSurfaceActionKind[];
 }
 
 /**
- * Top-level fields strictly conform to `acp-native-surface`
- * `schema/surface-action.schema.json` (`additionalProperties: false`).
- * Kontrol-authoritative correlation IDs (`workSessionId`, `runId`,
- * `approvalId`, `authority`) travel inside `payload`.
+ * Server capability advertisement exposed in MCP `initialize`
+ * `capabilities.extensions["io.kontrol.nativeSurface"]`.
  */
-export interface NativeSurfaceAction {
-  action: NativeSurfaceActionKind;
-  agent: string;
-  session_id: string | null;
-  payload: Record<string, unknown>;
-  seq: number;
-  at: string;
+export function serverNativeSurfaceCapabilityAdvertisement(): {
+  [key: string]: string | number | boolean | string[];
+} {
+  return {
+    version: NATIVE_SURFACE_PROTOCOL_VERSION,
+    surfaceActionSchemaVersion: SURFACE_ACTION_SCHEMA_VERSION,
+    hostActionSchemaVersion: HOST_ACTION_SCHEMA_VERSION,
+    surfaceActions: [...IMPLEMENTED_NATIVE_SURFACE_ACTION_KINDS],
+    hostActions: [...SUPPORTED_NATIVE_SURFACE_HOST_ACTION_KINDS],
+    dispatchTool: NATIVE_SURFACE_DISPATCH_TOOL,
+    authority: "kontrol",
+  };
 }
 
-export interface NativeSurfaceHostAction {
-  action: NativeSurfaceHostActionKind;
-  session_id?: string | null;
-  payload: Record<string, unknown>;
-}
-
+/**
+ * Exact upstream `acp-native-surface` v2 `SurfaceAction` schema:
+ * - non-empty `agent`
+ * - non-empty `session_id`
+ * - `seq >= 0` integer
+ * - ISO-8601 date-time `at`
+ * - strict object (`additionalProperties: false`)
+ */
 export const nativeSurfaceActionSchema = z.object({
   action: z.enum(NATIVE_SURFACE_ACTION_KINDS),
-  agent: z.string(),
-  session_id: z.string().nullable(),
+  agent: z.string().min(1),
+  session_id: z.string().min(1),
   payload: z.record(z.string(), z.unknown()),
-  seq: z.number().int().min(1),
-  at: z.string(),
-});
+  seq: z.number().int().min(0),
+  at: z.iso.datetime({ offset: true }),
+}).strict();
+
+export type NativeSurfaceAction = z.infer<typeof nativeSurfaceActionSchema>;
 
 /**
  * Parse and validate an explicit `io.kontrol.nativeSurface` extension from
  * MCP client capabilities. Returns `undefined` when absent or unsupported.
+ *
+ * Accepts `surfaceActions` (preferred) or `actions` (compat alias), and
+ * optional `hostActions`, intersecting each strictly against Kontrol's
+ * genuinely implemented sets.
  */
 export function parseNativeSurfaceCapability(
   clientCapabilities?: { extensions?: Record<string, unknown> },
@@ -105,28 +155,66 @@ export function parseNativeSurfaceCapability(
   if (record.version !== NATIVE_SURFACE_PROTOCOL_VERSION) {
     return undefined;
   }
-  if (record.actions === undefined) {
-    return {
-      version: NATIVE_SURFACE_PROTOCOL_VERSION,
-      actions: NATIVE_SURFACE_ACTION_KINDS,
-    };
-  }
-  if (!Array.isArray(record.actions)) {
+  if (
+    record.surfaceActionSchemaVersion !== undefined
+    && record.surfaceActionSchemaVersion !== SURFACE_ACTION_SCHEMA_VERSION
+  ) {
     return undefined;
   }
-  const seen = new Set<NativeSurfaceActionKind>();
-  const actions: NativeSurfaceActionKind[] = [];
-  for (const item of record.actions) {
-    if (typeof item === "string" && NATIVE_SURFACE_ACTION_KIND_SET.has(item)) {
-      const kind = item as NativeSurfaceActionKind;
-      if (!seen.has(kind)) {
-        seen.add(kind);
-        actions.push(kind);
+  if (
+    record.hostActionSchemaVersion !== undefined
+    && record.hostActionSchemaVersion !== HOST_ACTION_SCHEMA_VERSION
+  ) {
+    return undefined;
+  }
+
+  const rawSurfaceActions = record.surfaceActions !== undefined ? record.surfaceActions : record.actions;
+  let surfaceActions: readonly ImplementedNativeSurfaceActionKind[];
+  if (rawSurfaceActions === undefined) {
+    surfaceActions = IMPLEMENTED_NATIVE_SURFACE_ACTION_KINDS;
+  } else if (Array.isArray(rawSurfaceActions)) {
+    const seen = new Set<ImplementedNativeSurfaceActionKind>();
+    const filtered: ImplementedNativeSurfaceActionKind[] = [];
+    for (const item of rawSurfaceActions) {
+      if (typeof item === "string" && IMPLEMENTED_SURFACE_ACTION_SET.has(item)) {
+        const kind = item as ImplementedNativeSurfaceActionKind;
+        if (!seen.has(kind)) {
+          seen.add(kind);
+          filtered.push(kind);
+        }
       }
     }
+    surfaceActions = Object.freeze(filtered);
+  } else {
+    return undefined;
   }
+
+  let hostActions: readonly SupportedNativeSurfaceHostActionKind[];
+  if (record.hostActions === undefined) {
+    hostActions = SUPPORTED_NATIVE_SURFACE_HOST_ACTION_KINDS;
+  } else if (Array.isArray(record.hostActions)) {
+    const seen = new Set<SupportedNativeSurfaceHostActionKind>();
+    const filtered: SupportedNativeSurfaceHostActionKind[] = [];
+    for (const item of record.hostActions) {
+      if (typeof item === "string" && SUPPORTED_HOST_ACTION_SET.has(item)) {
+        const kind = item as SupportedNativeSurfaceHostActionKind;
+        if (!seen.has(kind)) {
+          seen.add(kind);
+          filtered.push(kind);
+        }
+      }
+    }
+    hostActions = Object.freeze(filtered);
+  } else {
+    return undefined;
+  }
+
   return {
     version: NATIVE_SURFACE_PROTOCOL_VERSION,
-    actions: Object.freeze(actions),
+    surfaceActionSchemaVersion: SURFACE_ACTION_SCHEMA_VERSION,
+    hostActionSchemaVersion: HOST_ACTION_SCHEMA_VERSION,
+    surfaceActions,
+    hostActions,
+    actions: surfaceActions,
   };
 }

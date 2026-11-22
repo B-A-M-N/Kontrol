@@ -25,7 +25,11 @@ The review workflow and handoff stores own submission and feedback authority. Th
 
 ## Work Guidance
 
-Keep thread activation and reviewer claims fail-closed across route-epoch changes, pause/resume, release, and reviewer rebinding. Host message delivery is transport into the active WebUI context, not a reviewer UI surface. Browser-backed native-CDP routes may create a fresh WebUI conversation only when an active durable route explicitly selects `isolated_review`, an exact browser profile and WebUI Project binding are verified, and a durable browser-turn attempt owns the creation. Pinned conversations remain explicit and must never be inferred from historical thread binding.
+Keep thread activation and reviewer claims fail-closed across route-epoch changes, pause/resume, release, and reviewer rebinding. Host message delivery is transport into the active WebUI context, not a reviewer UI surface. Browser-backed native-CDP routes support three explicit conversation modes:
+- `isolated_review`: creates a fresh ephemeral Project conversation per review turn and closes the transient browser target after feedback settles.
+- `persistent_project_thread`: creates exactly one fresh conversation inside the verified bound WebUI Project on the first round of a work session, atomically promotes and persists its exact `conversationUrl`/`conversationKey`/`conversationFingerprint` onto the durable `review_threads` row via CAS, reuses that same conversation and tab across `changes_requested` rounds, and releases only the local browser target handle on terminal `approve`/`reject` without deleting the remote conversation.
+- `pinned_conversation`: reuses an explicitly human-selected pre-existing conversation; pinned conversations must never be inferred from historical thread binding.
+In both `isolated_review` and the initial creation turn of `persistent_project_thread`, fresh conversation creation requires an exact verified browser profile, an exact verified WebUI Project binding, and a durable browser-turn attempt owning the creation (serialized per browser profile).
 
 ## Verification
 

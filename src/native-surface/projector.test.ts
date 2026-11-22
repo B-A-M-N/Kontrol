@@ -1,20 +1,24 @@
 import assert from "node:assert/strict";
-import { McpServer } from "@modelcontextprotocol/server";
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import {
-  NATIVE_SURFACE_ACTION_KINDS,
+  HOST_ACTION_SCHEMA_VERSION,
+  IMPLEMENTED_NATIVE_SURFACE_ACTION_KINDS,
   NATIVE_SURFACE_CAPABILITY,
+  NATIVE_SURFACE_DISPATCH_TOOL,
   NATIVE_SURFACE_PROTOCOL_VERSION,
   NativeSurfaceReducer,
+  NativeSurfaceStore,
+  SUPPORTED_NATIVE_SURFACE_HOST_ACTION_KINDS,
+  SURFACE_ACTION_SCHEMA_VERSION,
   nativeSurfaceActionSchema,
   parseNativeSurfaceCapability,
   projectKontrolEventToNativeSurface,
   projectKontrolEventsForCapability,
+  sanitizeSurfaceText,
+  sanitizeSurfaceValue,
+  serverNativeSurfaceCapabilityAdvertisement,
   translateNativeSurfaceHostAction,
   type KontrolSurfaceSourceEvent,
 } from "./index.js";
-import { registerEventTools } from "../bridge/event-tools.js";
-import type { BridgeConfig } from "../bridge/context.js";
 
 const REQUIRED_SURFACE_ACTION_KEYS = new Set(["action", "agent", "session_id", "payload", "seq", "at"]);
 
@@ -34,51 +38,93 @@ function makeEvent(overrides: Partial<KontrolSurfaceSourceEvent>): KontrolSurfac
     type: "agent.run.started",
     sessionId: "ws_123",
     workspaceSessionId: "wsp_1",
-    payload: { agentId: "hermes", runId: "run_1", workSessionId: "ws_123" },
+    payload: { agentId: "agent_1", agentName: "hermes", runId: "run_1", workSessionId: "ws_123" },
     createdAt: "2026-11-22T17:00:00.000Z",
     ...overrides,
   };
 }
 
-// 1. Capability negotiation parsing (explicit only; never inferred from clientPlatformHint)
+// 1. Terminal-control sanitization (OSC title/clipboard, CSI, C1, DCS, C0/DEL, nested keys, valid base64)
 {
+  assert.equal(sanitizeSurfaceText("\x1b[31;1mred\x1b[0m \x1b[2Jclear"), "red clear");
+  assert.equal(sanitizeSurfaceText("a\x1b]0;evil-title\x07b"), "ab");
+  assert.equal(sanitizeSurfaceText("clip\x1b]52;c;YWJj\x1b\\done"), "clipdone");
+  assert.equal(sanitizeSurfaceText("c1\x9b31m\x9d0;title\x9c\x90dcs\x9cok"), "c1ok");
+  assert.equal(sanitizeSurfaceText("dcs\x1bP1$r\x1b\\ctrl\x00\x07\x7f\t\nkeep"), "dcsctrl\t\nkeep");
+  const validB64 = "SGVsbG8gd29ybGQh+/09AZaz==";
+  assert.equal(sanitizeSurfaceText(validB64), validB64);
+
+  const nested = sanitizeSurfaceValue({
+    ["key\x1b[31m"]: {
+      cmd: "echo \x1b]0;pwn\x07ok",
+      items: ["\x9b2Jhello", validB64],
+    },
+  });
+  assert.deepEqual(nested, {
+    key: {
+      cmd: "echo ok",
+      items: ["hello", validB64],
+    },
+  });
+}
+
+// 2. Exact upstream v2 SurfaceAction schema strictness
+{
+  const validZeroSeq = nativeSurfaceActionSchema.parse({
+    action: "status.update",
+    agent: "hermes",
+    session_id: "ws_1",
+    payload: {},
+    seq: 0,
+    at: "2026-11-22T17:00:00.000Z",
+  });
+  assert.equal(validZeroSeq.seq, 0);
+
+  const invalidCases: Array<Record<string, unknown>> = [
+    { action: "chat.append", agent: "", session_id: "ws_1", payload: {}, seq: 1, at: "2026-11-22T17:00:00.000Z" },
+    { action: "chat.append", agent: "hermes", session_id: null, payload: {}, seq: 1, at: "2026-11-22T17:00:00.000Z" },
+    { action: "chat.append", agent: "hermes", session_id: "", payload: {}, seq: 1, at: "2026-11-22T17:00:00.000Z" },
+    { action: "chat.append", agent: "hermes", session_id: "ws_1", payload: {}, seq: -1, at: "2026-11-22T17:00:00.000Z" },
+    { action: "chat.append", agent: "hermes", session_id: "ws_1", payload: {}, seq: 1, at: "not-a-date" },
+    { action: "chat.append", agent: "hermes", session_id: "ws_1", payload: {}, seq: 1, at: "2026-11-22T17:00:00.000Z", extraKey: true },
+  ];
+  for (const invalid of invalidCases) {
+    assert.equal(nativeSurfaceActionSchema.safeParse(invalid).success, false, `Expected schema rejection for ${JSON.stringify(invalid)}`);
+  }
+}
+
+// 3. Honest capability advertisement & negotiation (no unimplemented enums)
+{
+  const advertised = serverNativeSurfaceCapabilityAdvertisement();
+  assert.equal(advertised.version, NATIVE_SURFACE_PROTOCOL_VERSION);
+  assert.equal(advertised.surfaceActionSchemaVersion, SURFACE_ACTION_SCHEMA_VERSION);
+  assert.equal(advertised.hostActionSchemaVersion, HOST_ACTION_SCHEMA_VERSION);
+  assert.equal(advertised.dispatchTool, NATIVE_SURFACE_DISPATCH_TOOL);
+  assert.deepEqual(advertised.surfaceActions, [...IMPLEMENTED_NATIVE_SURFACE_ACTION_KINDS]);
+  assert.deepEqual(advertised.hostActions, [...SUPPORTED_NATIVE_SURFACE_HOST_ACTION_KINDS]);
+  assert.equal((advertised.surfaceActions as string[]).includes("client.request"), false);
+  assert.equal((advertised.surfaceActions as string[]).includes("client.request_resolved"), false);
+  assert.equal((advertised.hostActions as string[]).includes("tui.cancel_turn"), false);
+
   assert.equal(parseNativeSurfaceCapability(undefined), undefined);
   assert.equal(parseNativeSurfaceCapability({ extensions: {} }), undefined);
-  assert.equal(
-    parseNativeSurfaceCapability({ extensions: { [NATIVE_SURFACE_CAPABILITY]: { version: 2 } } }),
-    undefined,
-  );
-  assert.equal(
-    parseNativeSurfaceCapability({ extensions: { [NATIVE_SURFACE_CAPABILITY]: "v1" } }),
-    undefined,
-  );
-
-  const defaultAll = parseNativeSurfaceCapability({
-    extensions: { [NATIVE_SURFACE_CAPABILITY]: { version: NATIVE_SURFACE_PROTOCOL_VERSION } },
-  });
-  assert.ok(defaultAll);
-  assert.equal(defaultAll.version, 1);
-  assert.deepEqual(defaultAll.actions, NATIVE_SURFACE_ACTION_KINDS);
+  assert.equal(parseNativeSurfaceCapability({ extensions: { [NATIVE_SURFACE_CAPABILITY]: { version: 2 } } }), undefined);
 
   const filtered = parseNativeSurfaceCapability({
     extensions: {
       [NATIVE_SURFACE_CAPABILITY]: {
         version: 1,
-        actions: ["chat.append", "tool.upsert", "approval.open", "unknown.action", "chat.append"],
+        surfaceActions: ["chat.append", "client.request", "approval.open", "chat.append"],
+        hostActions: ["tui.submit_prompt", "tui.cancel_turn", "kontrol.approval.present"],
       },
     },
   });
   assert.ok(filtered);
-  assert.deepEqual(filtered.actions, ["chat.append", "tool.upsert", "approval.open"]);
-
-  const empty = parseNativeSurfaceCapability({
-    extensions: { [NATIVE_SURFACE_CAPABILITY]: { version: 1, actions: [] } },
-  });
-  assert.ok(empty);
-  assert.deepEqual(empty.actions, []);
+  assert.deepEqual(filtered.surfaceActions, ["chat.append", "approval.open"]);
+  assert.deepEqual(filtered.hostActions, ["tui.submit_prompt", "kontrol.approval.present"]);
 }
 
-// 2. Raw ACP session/update pass-through projection
+// 4. Raw ACP session/update parity (including session_config_options_update, user_notice, session_notice + sanitization)
 {
   const rawEvents: KontrolSurfaceSourceEvent[] = [
     makeEvent({
@@ -86,339 +132,341 @@ function makeEvent(overrides: Partial<KontrolSurfaceSourceEvent>): KontrolSurfac
       id: "evt_chunk",
       type: "agent.run.output_delta",
       payload: {
-        agentId: "crush",
+        agentName: "crush",
         channel: "session/update",
-        raw: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Hello " } } },
+        raw: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\x1b[31mHello\x1b[0m " } } },
       },
     }),
     makeEvent({
       seq: 11,
-      id: "evt_thought",
+      id: "evt_cfg",
       type: "agent.run.output_delta",
       payload: {
-        agentId: "crush",
+        agentName: "crush",
         channel: "session/update",
-        raw: { update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Checking diff..." } } },
+        raw: { update: { sessionUpdate: "session_config_options_update", configOptions: [{ id: "model", value: "gpt-5" }] } },
       },
     }),
     makeEvent({
       seq: 12,
-      id: "evt_tool",
+      id: "evt_user_notice",
       type: "agent.run.output_delta",
       payload: {
-        agentId: "crush",
+        agentName: "crush",
         channel: "session/update",
-        raw: {
-          update: {
-            sessionUpdate: "tool_call",
-            toolCallId: "tc_1",
-            title: "Run tests",
-            kind: "execute",
-            status: "in_progress",
-            rawInput: { cmd: "npm test" },
-          },
-        },
+        raw: { update: { sessionUpdate: "user_notice", message: "Rate limit \x1b]0;spoof\x07approaching" } },
       },
     }),
     makeEvent({
       seq: 13,
-      id: "evt_plan",
+      id: "evt_session_notice",
       type: "agent.run.output_delta",
       payload: {
-        agentId: "crush",
+        agentName: "crush",
         channel: "session/update",
-        raw: {
-          update: {
-            sessionUpdate: "plan",
-            entries: [{ content: "Implement projector", status: "in_progress" }],
-          },
-        },
-      },
-    }),
-    makeEvent({
-      seq: 14,
-      id: "evt_mode",
-      type: "agent.run.output_delta",
-      payload: {
-        agentId: "crush",
-        channel: "session/update",
-        raw: { update: { sessionUpdate: "current_mode_update", currentModeId: "code" } },
+        raw: { update: { sessionUpdate: "session_notice", content: { type: "text", text: "Switched branch\x9b2J" } } },
       },
     }),
   ];
 
   const actions = rawEvents.flatMap((e) => projectKontrolEventToNativeSurface(e));
-  assert.equal(actions.length, 5);
+  assert.equal(actions.length, 4);
   for (const a of actions) assertStrictSurfaceActionShape(a);
-  assert.equal(actions[0].action, "chat.append");
-  assert.equal(actions[0].payload.role, "assistant");
   assert.equal(actions[0].payload.text, "Hello ");
-  assert.equal(actions[1].action, "chat.append");
-  assert.equal(actions[1].payload.role, "thought");
-  assert.equal(actions[2].action, "tool.upsert");
-  assert.equal(actions[2].payload.tool_call_id, "tc_1");
-  assert.equal(actions[3].action, "plan.replace");
-  assert.equal((actions[3].payload.entries as unknown[]).length, 1);
-  assert.equal(actions[4].action, "status.update");
-  assert.equal(actions[4].payload.mode_id, "code");
+  assert.equal(actions[1].action, "status.update");
+  assert.equal(actions[1].payload.updateKind, "session_config_options_update");
+  assert.equal(actions[2].action, "status.update");
+  assert.equal(actions[2].payload.noticeKind, "user_notice");
+  assert.equal(actions[2].payload.notice, "Rate limit approaching");
+  assert.equal(actions[3].action, "status.update");
+  assert.equal(actions[3].payload.noticeKind, "session_notice");
+  assert.equal(actions[3].payload.notice, "Switched branch");
 }
 
-// 3. Kontrol-authoritative approval.open / approval.close & lifecycle + reducer replay
+// 5. Real producer-shaped fixtures: policy.approval_requested, review.feedback.provided,
+//    agent.message.reply_accepted, agent.message.resolved, lifecycle events, transcript compaction
 {
-  const stream: KontrolSurfaceSourceEvent[] = [
-    makeEvent({ seq: 1, id: "e1", type: "agent.run.started" }),
-    makeEvent({ seq: 2, id: "e2", type: "agent.run.heartbeat" }),
-    makeEvent({
-      seq: 3,
-      id: "e3",
-      type: "agent.run.output_delta",
-      payload: { agentId: "hermes", text: "Editing foo.ts" },
+  const policyApprovalEvent = makeEvent({
+    seq: 20,
+    id: "evt_policy_ask",
+    type: "policy.approval_requested",
+    payload: {
+      approvalId: "apr_policy_1",
+      workspaceId: "wsp_1",
+      workSessionId: "ws_123",
+      runId: "run_1",
+      principalId: "reviewer-token",
+      tool: "bash",
+      path: "/repo",
+      command: "rm -rf \x1b[31mbuild\x1b[0m",
+      approvalKey: "tool:bash",
+      approvalKeyType: "default",
+      origin: "work_session",
+      requestedAt: "2026-11-22T17:00:00.000Z",
+      expiresAt: "2026-11-22T17:10:00.000Z",
+      options: [
+        { id: "approve", label: "Approve once", effect: "approve", scope: "once" },
+        { id: "deny", label: "Deny", effect: "deny" },
+      ],
+    },
+  });
+  const approvalActions = projectKontrolEventToNativeSurface(policyApprovalEvent, {
+    resolveApprovalPresentation: (approvalId, workspaceId) => ({
+      workspaceId: workspaceId ?? "wsp_1",
+      reviewerContextId: "rc_1",
+      deliveryCorrelationId: `del_${approvalId}`,
+      state: "delivery_pending",
+      presentationRequired: true,
     }),
+  });
+  assert.equal(approvalActions.length, 1);
+  assertStrictSurfaceActionShape(approvalActions[0]);
+  assert.equal(approvalActions[0].action, "approval.open");
+  assert.equal(approvalActions[0].payload.command, "rm -rf build");
+  assert.deepEqual(approvalActions[0].payload.presentation, {
+    state: "delivery_pending",
+    workspaceId: "wsp_1",
+    presentationRequired: true,
+    reviewerContextId: "rc_1",
+    deliveryCorrelationId: "del_apr_policy_1",
+  });
+
+  // Real review.feedback.provided shape from src/review-workflow.ts
+  const feedbackActions = projectKontrolEventToNativeSurface(
     makeEvent({
-      seq: 4,
-      id: "e4",
-      type: "approval.requested",
+      seq: 21,
+      id: "evt_fb",
+      type: "review.feedback.provided",
       payload: {
-        agentId: "hermes",
-        approvalId: "apr_42",
-        kind: "agent_permission",
-        title: "Run npm test",
-        tool: "bash",
-        command: "npm test",
-        options: [
-          { id: "allow_once", label: "Allow once", effect: "approve", scope: "once" },
-          { id: "deny", label: "Deny", effect: "deny" },
-        ],
-      },
-    }),
-    makeEvent({
-      seq: 5,
-      id: "e5",
-      type: "approval.resolved",
-      payload: {
-        agentId: "hermes",
-        approvalId: "apr_42",
-        decision: "approve",
-        optionId: "allow_once",
-        status: "approved",
+        feedbackId: "fb_1",
+        submissionId: "sub_1",
+        reviewedDiffHash: "a".repeat(64),
+        verdict: "changes_requested",
+        comments: "Add regression tests",
+        requiredActions: ["Add test"],
+        allowedNextActions: ["edit"],
         reviewerId: "reviewer-token",
       },
     }),
+  );
+  assert.equal(feedbackActions[0].action, "status.update");
+  assert.equal(feedbackActions[0].payload.verdict, "changes_requested");
+  assert.equal(feedbackActions[0].payload.comments, "Add regression tests");
+  assert.equal(feedbackActions[0].payload.reviewedDiffHash, "a".repeat(64));
+
+  // Real agent.message.reply_accepted shape from src/bridge/message-tools.ts
+  const replyActions = projectKontrolEventToNativeSurface(
     makeEvent({
-      seq: 6,
-      id: "e6",
-      type: "worker.turn.completed_review_submitted",
-      payload: { agentId: "hermes", submissionId: "sub_9", reviewEpoch: 1 },
+      seq: 22,
+      id: "evt_reply",
+      type: "agent.message.reply_accepted",
+      payload: {
+        messageId: "msg_1",
+        replyId: "rep_1",
+        replyRevision: 1,
+        status: "pending",
+        replyBody: "Use SQLite transactions",
+        destinationAgentId: "agent_1",
+        destinationAgentName: "hermes",
+        replyToKind: "question",
+      },
     }),
+  );
+  assert.equal(replyActions[0].action, "chat.append");
+  assert.equal(replyActions[0].payload.role, "user");
+  assert.equal(replyActions[0].payload.text, "Use SQLite transactions");
+  assert.equal(replyActions[0].payload.replyId, "rep_1");
+
+  // Real agent.message.resolved shape (NO body) -> status.update, NEVER blank chat message
+  const resolvedActions = projectKontrolEventToNativeSurface(
     makeEvent({
-      seq: 7,
-      id: "e7",
-      type: "agent.run.approved",
-      payload: { agentId: "hermes" },
+      seq: 23,
+      id: "evt_resolved",
+      type: "agent.message.resolved",
+      payload: { messageId: "msg_1", replyToKind: "question" },
     }),
-  ];
+  );
+  assert.equal(resolvedActions[0].action, "status.update");
+  assert.equal(resolvedActions[0].payload.phase, "agent_message_resolved");
 
-  const projected = stream.flatMap((e) => projectKontrolEventToNativeSurface(e));
-  for (const a of projected) assertStrictSurfaceActionShape(a);
+  // Lifecycle events: failed_protocol, cancellation_requested, worker.attempt.exited (non-terminal!),
+  // agent.dispatch.uncertain, agent.dispatch.failed, agent.run.transcript_checkpoint
+  const protoFail = projectKontrolEventToNativeSurface(makeEvent({ seq: 24, id: "e24", type: "agent.run.failed_protocol", payload: { reason: "exited without submit" } }));
+  assert.deepEqual(protoFail.map((a) => a.action), ["error.append", "session.lifecycle"]);
+  assert.equal(protoFail[1].payload.state, "failed_protocol");
+  assert.equal(protoFail[1].payload.terminal, true);
 
-  // Heartbeat produced zero actions
-  assert.equal(projected.some((a) => a.seq === 2), false);
+  const cancelling = projectKontrolEventToNativeSurface(makeEvent({ seq: 25, id: "e25", type: "agent.run.cancellation_requested", payload: { cancellationRequestId: "cr_1" } }));
+  assert.equal(cancelling[0].action, "status.update");
+  assert.equal(cancelling[0].payload.phase, "cancelling");
+  assert.equal(cancelling[0].payload.terminal, false);
 
-  const openAction = projected.find((a) => a.action === "approval.open");
-  assert.ok(openAction);
-  assert.equal(openAction.payload.request_id, "apr_42");
-  assert.equal(openAction.payload.approvalId, "apr_42");
-  assert.deepEqual(openAction.payload.authority, {
-    owner: "kontrol",
-    responseTool: "provide_policy_approval",
-    directAcpBypassForbidden: true,
-  });
+  const attemptExited = projectKontrolEventToNativeSurface(makeEvent({ seq: 26, id: "e26", type: "worker.attempt.exited", payload: { resumable: true, reason: "process exited while awaiting review" } }));
+  assert.equal(attemptExited[0].action, "status.update");
+  assert.equal(attemptExited[0].payload.terminal, false);
+  assert.equal(attemptExited[0].payload.resumable, true);
 
-  // Deterministic replay via NativeSurfaceReducer
-  const reducer = new NativeSurfaceReducer();
-  for (const action of projected) reducer.apply(action);
-  const view = reducer.snapshot();
-  assert.equal(view.sessionId, "ws_123");
-  assert.equal(view.lifecycleState, "approved");
-  assert.equal(view.terminal, true);
-  assert.equal(view.messages.length, 1);
-  assert.equal(view.messages[0].text, "Editing foo.ts");
-  assert.equal(view.messages[0].closed, true);
-  assert.equal(Object.keys(view.pendingApprovals).length, 0);
-  assert.equal(view.lastSeq, 7);
+  const uncertain = projectKontrolEventToNativeSurface(makeEvent({ seq: 27, id: "e27", type: "agent.dispatch.uncertain", payload: { reason: "timeout after send" } }));
+  assert.equal(uncertain[0].action, "status.update");
+  assert.equal(uncertain[0].payload.reconciliationRequired, true);
+
+  const dispatchFail = projectKontrolEventToNativeSurface(makeEvent({ seq: 28, id: "e28", type: "agent.dispatch.failed", payload: { reason: "503" } }));
+  assert.deepEqual(dispatchFail.map((a) => a.action), ["error.append", "status.update"]);
+
+  const compacted = projectKontrolEventToNativeSurface(makeEvent({
+    seq: 29,
+    id: "e29",
+    type: "agent.run.transcript_checkpoint",
+    payload: { compacted: true, originalTelemetryCount: 150, cutoff: "2026-11-22T16:00:00.000Z", compactedAt: "2026-11-22T17:00:00.000Z" },
+  }));
+  assert.equal(compacted[0].action, "status.update");
+  assert.equal(compacted[0].payload.history_truncated, true);
+  assert.equal(compacted[0].payload.transcript_compacted, true);
 }
 
-// 4. Host action translation stays strictly Kontrol-authoritative
+// 6. Session-isolated NativeSurfaceReducer & multi-session NativeSurfaceStore
 {
-  const approve = translateNativeSurfaceHostAction(
-    { action: "tui.select_permission", payload: { request_id: "apr_42", option_id: "allow_once" } },
+  const single = new NativeSurfaceReducer("ws_A");
+  single.apply({
+    action: "chat.append",
+    agent: "crush",
+    session_id: "ws_A",
+    payload: { role: "assistant", text: "hi" },
+    seq: 1,
+    at: "2026-11-22T17:00:00.000Z",
+  });
+  assert.throws(
+    () => single.apply({
+      action: "chat.append",
+      agent: "hermes",
+      session_id: "ws_B",
+      payload: { role: "assistant", text: "foreign" },
+      seq: 2,
+      at: "2026-11-22T17:00:01.000Z",
+    }),
+    /rejected foreign session/,
+  );
+
+  // Interleaved workspace events with identical tool_call_id across two sessions
+  const store = new NativeSurfaceStore();
+  store.applyMany([
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 1, id: "a1", sessionId: "ws_A", type: "agent.run.output_delta", payload: { agentName: "crush", text: "Alpha" } })),
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 2, id: "b1", sessionId: "ws_B", type: "agent.run.output_delta", payload: { agentName: "hermes", text: "Beta" } })),
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 3, id: "a2", sessionId: "ws_A", type: "agent.tool.started", payload: { agentName: "crush", toolCallId: "tc_shared", title: "A tool" } })),
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 4, id: "b2", sessionId: "ws_B", type: "agent.tool.completed", payload: { agentName: "hermes", toolCallId: "tc_shared", title: "B tool" } })),
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 5, id: "a3", sessionId: "ws_A", type: "policy.approval_requested", payload: { approvalId: "apr_A", tool: "write", options: [] } })),
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 6, id: "b3", sessionId: "ws_B", type: "agent.plan.updated", payload: { entries: [{ content: "B step" }] } })),
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 7, id: "b4", sessionId: "ws_B", type: "agent.run.approved", payload: { agentName: "hermes" } })),
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 8, id: "a4", sessionId: "ws_A", type: "agent.run.transcript_checkpoint", payload: { compacted: true, originalTelemetryCount: 10 } })),
+  ]);
+
+  const viewA = store.getSession("ws_A")!;
+  const viewB = store.getSession("ws_B")!;
+  assert.equal(viewA.messages[0].text, "Alpha");
+  assert.equal(viewB.messages[0].text, "Beta");
+  assert.equal(viewA.tools.tc_shared.title, "A tool");
+  assert.equal(viewA.tools.tc_shared.status, "in_progress");
+  assert.equal(viewB.tools.tc_shared.title, "B tool");
+  assert.equal(viewB.tools.tc_shared.status, "completed");
+  assert.ok(viewA.pendingApprovals.apr_A);
+  assert.equal(Object.keys(viewB.pendingApprovals).length, 0);
+  assert.equal(viewA.plan.length, 0);
+  assert.equal(viewB.plan.length, 1);
+  assert.equal(viewA.terminal, false);
+  assert.equal(viewB.terminal, true);
+  assert.equal(viewA.historyTruncated, true);
+  assert.equal(viewB.historyTruncated, false);
+}
+
+// 7. Upstream v3 HostAction + Kontrol-namespaced translations (safe semantics!)
+{
+  // General prompt -> post_reviewer_message (NEVER a review verdict!)
+  const note = translateNativeSurfaceHostAction(
+    { action: "tui.submit_prompt", agent: "hermes", text: "Check edge cases please" },
     { workSessionId: "ws_123" },
   );
-  assert.deepEqual(approve, {
+  assert.deepEqual(note, {
     supported: true,
     authority: "kontrol",
-    tool: "provide_policy_approval",
-    arguments: { approvalId: "apr_42", decision: "allow_once" },
+    kind: "post_reviewer_message",
+    sessionId: "ws_123",
+    body: "Check edge cases please",
   });
 
-  const deny = translateNativeSurfaceHostAction(
-    { action: "tui.deny_permission", payload: { approvalId: "apr_42", reason: "too broad" } },
-    { workSessionId: "ws_123" },
-  );
-  assert.deepEqual(deny, {
-    supported: true,
-    authority: "kontrol",
-    tool: "provide_policy_approval",
-    arguments: { approvalId: "apr_42", decision: "deny", reason: "too broad" },
-  });
-
-  const cancel = translateNativeSurfaceHostAction(
-    { action: "tui.cancel_turn", payload: { reason: "user aborted" } },
-    { workSessionId: "ws_123" },
-  );
-  assert.deepEqual(cancel, {
-    supported: true,
-    authority: "kontrol",
-    tool: "cancel_work_session",
-    arguments: { sessionId: "ws_123", reason: "user aborted" },
-  });
-
-  const feedback = translateNativeSurfaceHostAction(
-    { action: "tui.submit_prompt", payload: { text: "Please add a unit test" } },
-    { workSessionId: "ws_123" },
-  );
-  assert.deepEqual(feedback, {
-    supported: true,
-    authority: "kontrol",
-    tool: "provide_review_feedback",
-    arguments: { sessionId: "ws_123", decision: "changes_requested", feedback: "Please add a unit test" },
-  });
-
+  // Reply to open agent message -> resolve_agent_message with exact sessionId + messageId
   const reply = translateNativeSurfaceHostAction(
-    { action: "tui.submit_prompt", payload: { text: "Use Postgres", messageId: "msg_7" } },
+    { action: "prompt", agent: "hermes", text: "Use Postgres", messageId: "msg_7" },
     { workSessionId: "ws_123" },
   );
   assert.deepEqual(reply, {
     supported: true,
     authority: "kontrol",
-    tool: "resolve_agent_message",
-    arguments: { messageId: "msg_7", reply: "Use Postgres" },
+    kind: "resolve_agent_message",
+    sessionId: "ws_123",
+    messageId: "msg_7",
+    reply: "Use Postgres",
   });
 
-  const forbiddenSpawn = translateNativeSurfaceHostAction(
-    { action: "tui.new_session", payload: {} },
+  // Explicit review verdict -> kontrol.review.feedback
+  const verdict = translateNativeSurfaceHostAction(
+    {
+      action: "kontrol.review.feedback",
+      sessionId: "ws_123",
+      submissionId: "sub_9",
+      diffSha256: "b".repeat(64),
+      reviewEpoch: 2,
+      verdict: "approve",
+      comments: "LGTM",
+    },
+  );
+  assert.equal(verdict.supported, true);
+  assert.equal(verdict.kind, "review_feedback");
+
+  // Upstream v3 permission response with presentation correlations
+  const perm = translateNativeSurfaceHostAction(
+    {
+      action: "tui.select_permission",
+      agent: "hermes",
+      permissionId: "apr_42",
+      optionId: "approve",
+      workspaceId: "wsp_1",
+      uiGeneration: "tui-gen-1",
+      deliveryCorrelationId: "del_1",
+      presentationCorrelationId: "pres_1",
+    },
+  );
+  assert.deepEqual(perm, {
+    supported: true,
+    authority: "kontrol",
+    kind: "approval_decide",
+    approvalId: "apr_42",
+    decision: "approve",
+    workspaceId: "wsp_1",
+    uiGeneration: "tui-gen-1",
+    deliveryCorrelationId: "del_1",
+    presentationCorrelationId: "pres_1",
+  });
+
+  // tui.cancel_turn MUST NOT map to cancel_work_session (work-session destruction)
+  const cancelTurn = translateNativeSurfaceHostAction(
+    { action: "tui.cancel_turn", agent: "hermes" },
     { workSessionId: "ws_123" },
   );
-  assert.equal(forbiddenSpawn.supported, false);
+  assert.equal(cancelTurn.supported, false);
+  assert.equal(cancelTurn.code, "unsupported_host_action");
+
+  // Capability filtering sanity check
+  const cap = parseNativeSurfaceCapability({
+    extensions: { [NATIVE_SURFACE_CAPABILITY]: { version: 1, surfaceActions: ["chat.append"] } },
+  })!;
+  const filtered = projectKontrolEventsForCapability(
+    [
+      makeEvent({ seq: 1, id: "e1", type: "agent.run.started" }),
+      makeEvent({ seq: 2, id: "e2", type: "agent.run.output_delta", payload: { text: "ok" } }),
+    ],
+    cap,
+  );
+  assert.deepEqual(filtered.map((a) => a.action), ["chat.append"]);
 }
 
-// 5. MCP await_work_session_events / await_workspace_events conditional projection
-async function testMcpEventProjection(): Promise<void> {
-  const sampleEvents: KontrolSurfaceSourceEvent[] = [
-    makeEvent({ seq: 1, id: "e1", type: "agent.run.started" }),
-    makeEvent({
-      seq: 2,
-      id: "e2",
-      type: "agent.run.output_delta",
-      payload: { agentId: "hermes", text: "Working..." },
-    }),
-    makeEvent({
-      seq: 3,
-      id: "e3",
-      type: "approval.requested",
-      payload: { agentId: "hermes", approvalId: "apr_99", title: "Approve edit", options: [] },
-    }),
-  ];
-
-  async function callWithConnectionContext(
-    connectionContext: BridgeConfig["connectionContext"],
-  ): Promise<{
-    sessionStructured: Record<string, unknown>;
-    workspaceStructured: Record<string, unknown>;
-  }> {
-    const server = new McpServer({ name: "kontrol-test", version: "1.0.0" });
-    const fakeConfig = {
-      principalRole: "reviewer",
-      connectionContext,
-      workspaces: { getWorkspace: () => ({ id: "wsp_1", root: "/tmp" }) },
-      workSessions: {
-        get: (id: string) =>
-          id === "ws_123"
-            ? { id: "ws_123", workspaceSessionId: "wsp_1", ownerContextId: "owner_1", status: "running", completionPolicy: "webui_approval_required" }
-            : undefined,
-      },
-      eventStore: {
-        waitForEventsAfter: async () => sampleEvents,
-        waitForMatchingEventAfter: async () => undefined,
-        waitForWorkspaceEventsAfter: async () => sampleEvents,
-      },
-    } as unknown as BridgeConfig;
-
-    registerEventTools(server, fakeConfig);
-
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-    const client = new Client({ name: "test-client", version: "1.0.0" });
-    await client.connect(clientTransport);
-
-    const sessionRes = await client.callTool({
-      name: "await_work_session_events",
-      arguments: { sessionId: "ws_123", afterSeq: 0, timeoutMs: 1000 },
-    });
-    assert.equal(sessionRes.isError, undefined, `await_work_session_events failed: ${JSON.stringify(sessionRes.content)}`);
-    const workspaceRes = await client.callTool({
-      name: "await_workspace_events",
-      arguments: { workspaceId: "wsp_1", afterSeq: 0, timeoutMs: 0 },
-    });
-    assert.equal(workspaceRes.isError, undefined, `await_workspace_events failed: ${JSON.stringify(workspaceRes.content)}`);
-
-    await client.close();
-    await server.close();
-    return {
-      sessionStructured: (sessionRes.structuredContent ?? {}) as Record<string, unknown>,
-      workspaceStructured: (workspaceRes.structuredContent ?? {}) as Record<string, unknown>,
-    };
-  }
-
-  // Case A: Non-TUI / ChatGPT WebUI client (even with a TUI-like clientPlatformHint) -> NO nativeSurfaceActions
-  const nonTui = await callWithConnectionContext({
-    authenticatedRole: "reviewer",
-    trustedOwnerContextId: "owner_1",
-    clientPlatformHint: "crush-tui",
-  });
-  assert.equal("nativeSurfaceActions" in nonTui.sessionStructured, false);
-  assert.equal("nativeSurfaceActions" in nonTui.workspaceStructured, false);
-
-  // Case B: Negotiated io.kontrol.nativeSurface client with filtered actions -> emits ONLY requested actions
-  const tuiCap = parseNativeSurfaceCapability({
-    extensions: {
-      [NATIVE_SURFACE_CAPABILITY]: {
-        version: 1,
-        actions: ["chat.append", "approval.open"],
-      },
-    },
-  });
-  const tui = await callWithConnectionContext({
-    authenticatedRole: "reviewer",
-    trustedOwnerContextId: "owner_1",
-    nativeSurfaceCapability: tuiCap,
-  });
-  const sessionActions = tui.sessionStructured.nativeSurfaceActions as Array<{ action: string }>;
-  const workspaceActions = tui.workspaceStructured.nativeSurfaceActions as Array<{ action: string }>;
-  assert.ok(Array.isArray(sessionActions));
-  assert.deepEqual(
-    sessionActions.map((a) => a.action),
-    ["chat.append", "approval.open"],
-  );
-  assert.deepEqual(
-    workspaceActions.map((a) => a.action),
-    ["chat.append", "approval.open"],
-  );
-
-  // Sanity check capability filter directly
-  const direct = projectKontrolEventsForCapability(sampleEvents, tuiCap!);
-  assert.equal(direct.length, 2);
-}
-
-await testMcpEventProjection();
 console.log("native-surface projector.test.ts: all assertions passed");

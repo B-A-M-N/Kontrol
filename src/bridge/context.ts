@@ -52,6 +52,11 @@ export interface BridgeConfig {
   agentMessages?: AgentMessageManager;
   /** Pending approval requests for tools/commands that require human approval. */
   approvalRequests?: ReturnType<typeof import("../approval-requests.js").createApprovalRequestManager>;
+  /** Canonical approval-presentation metadata resolver for native-surface `approval.open` projection. */
+  resolveApprovalPresentation?: (
+    approvalId: string,
+    workspaceId?: string,
+  ) => import("../native-surface/projector.js").ApprovalPresentationMetadata | undefined;
   knownAgents: Array<{ name: string; url: string; description?: string }>;
   /** P0 #9: outbound adapter credential. */
   adapterSecret?: string;
