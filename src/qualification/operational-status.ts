@@ -296,10 +296,13 @@ export function evaluateOperationalQualification(
 
     const isAvailableToExecute = (kind: QualificationKind): boolean => {
       if (kind === "workspace_app_human_control") return true;
-      if (kind === "native_surface_round_trip") return true;
       if (kind === "webui_round_trip") return Boolean(defaultWebuiSubject.browserProfileId);
       if (kind === "persistent_review_loop") return Boolean(defaultWebuiSubject.browserProfileId) && aliveWorkers.length > 0;
-      if (kind === "reviewed_task_real_agent" || kind === "worker_cancellation") {
+      if (
+        kind === "native_surface_round_trip"
+        || kind === "reviewed_task_real_agent"
+        || kind === "worker_cancellation"
+      ) {
         if (input.targetAgentName) {
           return aliveWorkers.some((a) => a.name === input.targetAgentName || a.id === input.targetAgentName);
         }
