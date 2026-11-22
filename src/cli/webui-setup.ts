@@ -17,6 +17,7 @@
 import { spawn } from "node:child_process";
 import { loadConfig } from "../config.js";
 import { openDatabase } from "../db/client.js";
+import { resolveActiveGeneration } from "../deployment/active-generation.js";
 import { RuntimeQualificationReceiptStore } from "../qualification/runtime-receipts.js";
 import {
   deriveWebUiSubjectFingerprint,
@@ -378,16 +379,26 @@ export async function runWebUiEnable(
 export async function runWebUiStatus(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{
+  activeBuildId?: string;
+  activeGenerationSource?: string;
   decisionMode: "deterministic" | "webui_guarded";
   qualified: boolean;
   browserProfileId: string;
   secretConfigured: boolean;
   tunnelComponentConfigured: boolean;
   tunnelComponentRequired: boolean;
+  serverReachable: boolean;
+  webuiProbeAuthorized: boolean;
+  webuiTransportReady: boolean;
+  /** Compatibility alias for `serverReachable`. */
   serverOnline: boolean;
-  readyz?: { ready: boolean; signals?: Record<string, boolean>; failures?: string[] };
+  readyz?: { ready: boolean; signals?: Record<string, boolean>; failures?: string[]; buildId?: string; webuiSubjectFingerprint?: string };
 }> {
   const files = loadKontrolFiles(env);
+  const cfgForState = (() => {
+    try { return loadConfig(env); } catch { return undefined; }
+  })();
+  const activeGen = resolveActiveGeneration({ stateDir: cfgForState?.stateDir, env });
   const decisionMode = files.config.supervisorDecisionMode ?? "deterministic";
   let qualified = false;
   const browserProfileId = files.config.webuiBrowserProfileId ?? "none";
@@ -397,9 +408,21 @@ export async function runWebUiStatus(
   const host = files.config.host ?? "127.0.0.1";
   const port = files.config.port ?? 7676;
   const localHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  const healthzUrl = `http://${localHost}:${port}/healthz`;
   const readyzUrl = `http://${localHost}:${port}/internal/webui-readyz`;
 
-  let serverOnline = false;
+  // 1. Probe non-secret /healthz first so server reachability is independent of
+  //    whether a local WebUI reviewer credential has been configured.
+  let serverReachable = false;
+  try {
+    const healthRes = await fetch(healthzUrl, { signal: AbortSignal.timeout(1500) });
+    serverReachable = healthRes.ok;
+  } catch {
+    serverReachable = false;
+  }
+
+  let webuiProbeAuthorized = false;
+  let webuiTransportReady = false;
   let readyz: { ready: boolean; signals?: Record<string, boolean>; failures?: string[]; buildId?: string; webuiSubjectFingerprint?: string } | undefined;
   if (secretConfigured) {
     try {
@@ -407,50 +430,61 @@ export async function runWebUiStatus(
         headers: { "x-kontrol-webui-reviewer-token": files.auth.webuiReviewerSecret! },
         signal: AbortSignal.timeout(1500),
       });
-      serverOnline = true;
-      const json = await res.json() as any;
-      readyz = {
-        ready: json.ready === true,
-        signals: json.signals,
-        failures: json.failures,
-        buildId: typeof json.buildId === "string" ? json.buildId : undefined,
-        webuiSubjectFingerprint: typeof json.webuiSubjectFingerprint === "string" ? json.webuiSubjectFingerprint : undefined,
-      };
-      // Recompute qualification live from the running server's current subject
-      // and receipt store rather than trusting a potentially stale config boolean.
-      if (typeof json.qualified === "boolean") {
-        qualified = json.qualified;
-      } else if (readyz.buildId && readyz.webuiSubjectFingerprint) {
-        try {
-          const cfg = loadConfig(env);
-          const db = openDatabase(cfg.stateDir);
+      serverReachable = true;
+      if (res.status !== 401 && res.status !== 403) {
+        webuiProbeAuthorized = true;
+        const json = await res.json() as any;
+        readyz = {
+          ready: json.ready === true,
+          signals: json.signals,
+          failures: json.failures,
+          buildId: typeof json.buildId === "string" ? json.buildId : undefined,
+          webuiSubjectFingerprint: typeof json.webuiSubjectFingerprint === "string" ? json.webuiSubjectFingerprint : undefined,
+        };
+        webuiTransportReady = readyz.ready === true;
+        // Recompute qualification live from the running server's current subject
+        // and receipt store rather than trusting a potentially stale config boolean.
+        if (typeof json.qualified === "boolean") {
+          qualified = json.qualified;
+        } else if (readyz.buildId && readyz.webuiSubjectFingerprint) {
           try {
-            qualified = Boolean(new RuntimeQualificationReceiptStore(db.db).current({
-              kind: "webui_round_trip",
-              buildId: readyz.buildId,
-              subjectFingerprint: readyz.webuiSubjectFingerprint,
-              toolSurfaceVersion: typeof json.toolSurfaceVersion === "string" ? json.toolSurfaceVersion : undefined,
-            }));
-          } finally {
-            db.close();
+            const cfg = loadConfig(env);
+            const db = openDatabase(cfg.stateDir);
+            try {
+              qualified = Boolean(new RuntimeQualificationReceiptStore(db.db).current({
+                kind: "webui_round_trip",
+                buildId: readyz.buildId,
+                subjectFingerprint: readyz.webuiSubjectFingerprint,
+                toolSurfaceVersion: typeof json.toolSurfaceVersion === "string" ? json.toolSurfaceVersion : undefined,
+              }));
+            } finally {
+              db.close();
+            }
+          } catch {
+            qualified = false;
           }
-        } catch {
-          qualified = false;
         }
       }
     } catch {
-      serverOnline = false;
+      // Leave serverReachable as observed from /healthz (or false if unreachable).
     }
   }
 
+  const activeBuildId = readyz?.buildId ?? activeGen?.buildId;
+
   return {
+    ...(activeBuildId ? { activeBuildId } : {}),
+    ...(activeGen?.source ? { activeGenerationSource: activeGen.source } : {}),
     decisionMode,
     qualified,
     browserProfileId,
     secretConfigured,
     tunnelComponentConfigured: Boolean(webuiTunnel),
     tunnelComponentRequired: Boolean(webuiTunnel?.required),
-    serverOnline,
+    serverReachable,
+    webuiProbeAuthorized,
+    webuiTransportReady,
+    serverOnline: serverReachable,
     ...(readyz ? { readyz } : {}),
   };
 }
@@ -649,13 +683,16 @@ export async function runWebUiCommand(args: string[]): Promise<void> {
       console.log(JSON.stringify(status, null, 2));
     } else {
       console.log("WebUI Supervision Status:");
-      console.log(`  Decision mode:     ${status.decisionMode} (qualified=${status.qualified})`);
-      console.log(`  Browser profile:   ${status.browserProfileId}`);
-      console.log(`  Secret configured: ${status.secretConfigured}`);
-      console.log(`  Tunnel component:  configured=${status.tunnelComponentConfigured} required=${status.tunnelComponentRequired}`);
-      console.log(`  Server online:     ${status.serverOnline}`);
+      console.log(`  Active build:              ${status.activeBuildId ?? "unknown"}${status.activeGenerationSource ? ` (${status.activeGenerationSource})` : ""}`);
+      console.log(`  Server:                    ${status.serverReachable ? "online" : "offline"}`);
+      console.log(`  WebUI reviewer credential: ${status.secretConfigured ? (status.webuiProbeAuthorized ? "configured (authorized)" : "configured (unauthorized)") : "not configured"}`);
+      console.log(`  Browser profile:           ${status.browserProfileId}`);
+      console.log(`  Decision mode:             ${status.decisionMode}`);
+      console.log(`  Tunnel component:          configured=${status.tunnelComponentConfigured} required=${status.tunnelComponentRequired}`);
+      console.log(`  WebUI supervision:         ${status.webuiTransportReady ? "ready" : "unavailable"}`);
+      console.log(`  Qualification:             ${status.qualified ? "qualified" : "missing"}`);
       if (status.readyz) {
-        console.log(`  Readiness probe:   ${status.readyz.ready ? "READY" : "NOT READY"}`);
+        console.log(`  Readiness probe:           ${status.readyz.ready ? "READY" : "NOT READY"}`);
         if (status.readyz.failures && status.readyz.failures.length > 0) {
           console.log(`  Failures:\n${status.readyz.failures.map((f) => `    - ${f}`).join("\n")}`);
         }

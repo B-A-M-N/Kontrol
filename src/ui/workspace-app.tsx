@@ -89,6 +89,8 @@ import { formatElapsed, humanizeStatus } from "./ui-format.js";
 import { approvalCenterId, isApprovalCenterId } from "./approval-center.js";
 import { renderIngressManagementPanel } from "./ingress-management.js";
 import { renderPeerStatusPanel, type PeerStatusProjection } from "./peer-status-panel.js";
+import { renderOperationalQualificationPanel } from "./qualification-panel.js";
+import { getOperationalQualificationStatus } from "./data/workspace-sync.js";
 import {
   diagnosticsFromWebUiProjectSummary,
   renderWebUiProjectPanelElement,
@@ -853,6 +855,13 @@ function renderNow(): void {
   const focus = captureFocusSnapshot();
   try {
     renderNowInternal();
+    const qualStatus = getOperationalQualificationStatus();
+    if (qualStatus && appRoot) {
+      const shell = appRoot.querySelector(".shell");
+      if (shell && !shell.querySelector(".operational-qualification-panel")) {
+        shell.append(renderOperationalQualificationPanel(qualStatus));
+      }
+    }
   } finally {
     restoreFocusSnapshot(focus);
     syncHeartbeatRefreshTimer();

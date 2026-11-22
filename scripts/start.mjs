@@ -22,6 +22,11 @@ import { execFileSync, spawn } from "node:child_process";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { pathToFileURL } from "node:url";
+import {
+  readBuildMeta,
+  resolveActiveGeneration,
+  validateArtifactDirectory,
+} from "./lib/active-generation.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 // KONTROL_BUILD_RESULT_PATH mirrors build-atomic.mjs, letting callers (and
@@ -44,23 +49,6 @@ function gitHead() {
 
 function execGit(args) {
   return execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-}
-
-function readBuildMeta(directory) {
-  try {
-    return JSON.parse(readFileSync(join(directory, "build-meta.json"), "utf8"));
-  } catch {
-    return undefined;
-  }
-}
-
-function validateArtifactDirectory(directory) {
-  if (!existsSync(join(directory, "cli.js"))) {
-    return `artifact at ${directory} has no cli.js`;
-  }
-  const meta = readBuildMeta(directory);
-  if (!meta) return `artifact at ${directory} has no build-meta.json`;
-  return undefined;
 }
 
 /**
@@ -86,6 +74,19 @@ export function resolveStartArtifact(options = {}) {
     const problem = validateArtifactDirectory(packaged);
     if (problem) return { refusal: true, reason: `installed package: ${problem}` };
     return { artifactPath: packaged, buildId: readBuildMeta(packaged)?.buildId };
+  }
+
+  // Optional active deployment authority lookup when an explicit stateDir is
+  // provided (shared with bin/kontrol.mjs and deployment reconciliation).
+  if (options.stateDir) {
+    const active = resolveActiveGeneration({
+      stateDir: options.stateDir,
+      env: options.env ?? process.env,
+      isProcessLive: options.isProcessLive,
+    });
+    if (active) {
+      return { artifactPath: active.artifactPath, buildId: active.buildId, source: active.source };
+    }
   }
 
   // Source checkout — the identity-sensitive path.

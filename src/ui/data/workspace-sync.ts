@@ -27,7 +27,18 @@ import {
   workspaceEventTargetSessionId,
 } from "../workspace-event-reducer.js";
 import { callServerToolChecked, getStructuredContent } from "../server-tool-call.js";
+import type { OperationalQualificationView } from "../qualification-panel.js";
 import { getHydrationHost } from "./hydration-host.js";
+
+let latestOperationalQualification: OperationalQualificationView | null = null;
+
+export function getOperationalQualificationStatus(): OperationalQualificationView | null {
+  return latestOperationalQualification;
+}
+
+export function setOperationalQualificationStatus(status: OperationalQualificationView | null): void {
+  latestOperationalQualification = status;
+}
 import {
   clearApprovalRecoveryUnavailable,
   markApprovalRecoveryUnavailable,
@@ -214,7 +225,14 @@ export async function rehydrateActiveSessions(): Promise<void> {
             ...(afterUpdatedAt && afterSessionId ? { afterUpdatedAt, afterSessionId } : {}),
           },
         });
-        const surfaceContent = getStructuredContent<{ lastSeq?: number; sessions: WorkspaceSurfaceSession[] }>(surfaceResult);
+        const surfaceContent = getStructuredContent<{
+          lastSeq?: number;
+          sessions: WorkspaceSurfaceSession[];
+          operationalQualification?: import("../qualification-panel.js").OperationalQualificationView;
+        }>(surfaceResult);
+        if (surfaceContent?.operationalQualification) {
+          latestOperationalQualification = surfaceContent.operationalQualification;
+        }
         if (snapshotWatermark === undefined) snapshotWatermark = surfaceContent?.lastSeq ?? 0;
         const pageSessions = surfaceContent?.sessions ?? [];
         for (const session of pageSessions) pagedSessions.set(session.sessionId, session);

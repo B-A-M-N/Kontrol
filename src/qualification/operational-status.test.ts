@@ -1,0 +1,185 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openDatabase } from "../db/client.js";
+import { evaluateOperationalQualification } from "./operational-status.js";
+import { RuntimeQualificationReceiptStore } from "./runtime-receipts.js";
+import {
+  deriveAgentSubjectFingerprint,
+  deriveApprovalSubjectFingerprint,
+  deriveWebUiSubjectFingerprint,
+  readCurrentWebUiSubjectMaterial,
+} from "./runtime-qualification.js";
+
+const dir = mkdtempSync(join(tmpdir(), "kontrol-op-status-"));
+const db = openDatabase(dir);
+const validHashA = "a".repeat(64);
+const validHashB = "b".repeat(64);
+
+try {
+  // 1. Fresh DB: zero receipts -> incomplete, 5 default kinds MISSING, agent_message_round_trip NOT REQUIRED (unavailable).
+  const initial = evaluateOperationalQualification({
+    db,
+    buildIdentity: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+  });
+  assert.equal(initial.qualified, false);
+  assert.equal(initial.items.length, 6);
+  const byKind = Object.fromEntries(initial.items.map((i) => [i.kind, i]));
+  assert.equal(byKind.webui_round_trip?.required, true);
+  assert.equal(byKind.webui_round_trip?.state, "missing");
+  assert.equal(byKind.workspace_app_human_control?.required, true);
+  assert.equal(byKind.workspace_app_human_control?.state, "missing");
+  assert.equal(byKind.reviewed_task_real_agent?.required, true);
+  assert.equal(byKind.reviewed_task_real_agent?.state, "missing");
+  assert.equal(byKind.reviewed_task_real_agent?.availableToExecute, false);
+  assert.equal(byKind.worker_cancellation?.required, true);
+  assert.equal(byKind.worker_cancellation?.state, "missing");
+  assert.equal(byKind.worker_handoff?.required, true);
+  assert.equal(byKind.worker_handoff?.state, "missing");
+  assert.equal(byKind.agent_message_round_trip?.required, false);
+  assert.equal(byKind.agent_message_round_trip?.state, "unavailable");
+
+  // 2. P0 regression: an OFFLINE agent configured/registered with native-reply-resume
+  //    MUST STILL require agent_message_round_trip — killing an agent must never weaken requirements!
+  const withConfiguredCapability = evaluateOperationalQualification({
+    db,
+    buildIdentity: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+    configuredAgents: [{ name: "hermes-agent", capabilities: ["native-reply-resume"] }],
+  });
+  const msgWithConfig = withConfiguredCapability.items.find((i) => i.kind === "agent_message_round_trip")!;
+  assert.equal(msgWithConfig.required, true, "configured native-reply-resume agent must require agent_message_round_trip even when offline");
+  assert.equal(msgWithConfig.state, "missing");
+  assert.equal(msgWithConfig.availableToExecute, false, "offline agent must be reported as unavailable to execute");
+
+  // Also test persisted offline row in agent_registry (stale heartbeat, not alive).
+  db.sqlite.prepare(`
+    insert into agent_registry (id, name, role, url, capabilities_json, last_heartbeat, created_at, ttl_seconds)
+    values (?, ?, 'agent', 'http://127.0.0.1:9999', ?, '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z', 60)
+  `).run("agent-offline-resume", "hermes-offline", JSON.stringify(["native-reply-resume"]));
+
+  const withOfflinePersisted = evaluateOperationalQualification({
+    db,
+    buildIdentity: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+  });
+  const msgWithOfflinePersisted = withOfflinePersisted.items.find((i) => i.kind === "agent_message_round_trip")!;
+  assert.equal(msgWithOfflinePersisted.required, true, "persisted offline native-reply-resume agent must keep requirement intact");
+  assert.equal(msgWithOfflinePersisted.state, "missing");
+  assert.equal(msgWithOfflinePersisted.availableToExecute, false);
+
+  // Clean up offline row for the next test
+  db.sqlite.prepare("delete from agent_registry where id = ?").run("agent-offline-resume");
+
+  // 3. Seed current strict operational receipts for all 5 default required kinds -> qualified: true.
+  const store = new RuntimeQualificationReceiptStore(db.db);
+  const webuiSubject = readCurrentWebUiSubjectMaterial(db.sqlite, {
+    buildId: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+  });
+  store.record({
+    kind: "webui_round_trip",
+    buildId: "build-op-1",
+    serverVersion: "1.0.4",
+    toolSurfaceVersion: "surface-op-1",
+    subjectFingerprint: deriveWebUiSubjectFingerprint(webuiSubject),
+    status: "passed",
+    evidence: {
+      authenticatedSettlement: true,
+      protocols: {
+        "kontrol.webui-agent-message.v1": { settled: true },
+        "kontrol.review-browser-prompt.v1": { settled: true },
+        "kontrol.webui-supervisor-decision.v1": { settled: true },
+      },
+    },
+  });
+  store.record({
+    kind: "workspace_app_human_control",
+    buildId: "build-op-1",
+    serverVersion: "1.0.4",
+    toolSurfaceVersion: "surface-op-1",
+    subjectFingerprint: deriveApprovalSubjectFingerprint({ buildId: "build-op-1", toolSurfaceVersion: "surface-op-1" }),
+    status: "passed",
+    evidence: {
+      webuiAutomation: false,
+      approveOnce: { operationConsequenceVerified: true, sawPresented: true, sawAcknowledged: true, decisionCommittedAt: "2026-11-22T10:00:00.000Z" },
+      deny: { operationConsequenceVerified: true, sawPresented: true, sawAcknowledged: true, decisionCommittedAt: "2026-11-22T10:01:00.000Z" },
+    },
+  });
+  store.record({
+    kind: "reviewed_task_real_agent",
+    buildId: "build-op-1",
+    serverVersion: "1.0.4",
+    toolSurfaceVersion: "surface-op-1",
+    subjectFingerprint: deriveAgentSubjectFingerprint("reviewed_task_real_agent", { buildId: "build-op-1" }),
+    status: "passed",
+    evidence: {
+      firstSubmissionId: "sub-1",
+      secondSubmissionId: "sub-2",
+      reviewVerdicts: ["changes_requested", "approve"],
+      executionIdentitySha256: validHashA,
+      identitySource: "dispatch_attempt",
+      executionIdentitySource: "peer_acceptance",
+      fixtureVerification: { passed: true },
+    },
+  });
+  store.record({
+    kind: "worker_cancellation",
+    buildId: "build-op-1",
+    serverVersion: "1.0.4",
+    toolSurfaceVersion: "surface-op-1",
+    subjectFingerprint: deriveAgentSubjectFingerprint("worker_cancellation", { buildId: "build-op-1" }),
+    status: "passed",
+    evidence: {
+      observedStates: ["in_progress", "cancelled"],
+      leaseReleased: true,
+      remoteTerminationConfirmed: true,
+      staleAttemptRejected: true,
+      executionIdentitySha256: validHashA,
+    },
+  });
+  store.record({
+    kind: "worker_handoff",
+    buildId: "build-op-1",
+    serverVersion: "1.0.4",
+    toolSurfaceVersion: "surface-op-1",
+    subjectFingerprint: deriveAgentSubjectFingerprint("worker_handoff", { buildId: "build-op-1" }),
+    status: "passed",
+    evidence: {
+      sourceAgentId: "agent-src",
+      destinationAgentId: "agent-dst",
+      sourceExecutionIdentitySha256: validHashA,
+      destinationExecutionIdentitySha256: validHashB,
+      committed: true,
+      contextPacketShaVerified: true,
+      staleSourceRejected: true,
+      destinationSubmissionId: "sub-dst-2",
+    },
+  });
+
+  const qualifiedStatus = evaluateOperationalQualification({
+    db,
+    buildIdentity: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+  });
+  assert.equal(qualifiedStatus.qualified, true, "all 5 required kinds qualified must report qualified=true");
+  for (const item of qualifiedStatus.items.filter((i) => i.required)) {
+    assert.equal(item.state, "qualified");
+    assert.ok(item.receiptId);
+  }
+
+  // 4. Different buildId turns prior receipts STALE.
+  const staleStatus = evaluateOperationalQualification({
+    db,
+    buildIdentity: "build-op-2",
+    toolSurfaceVersion: "surface-op-1",
+  });
+  assert.equal(staleStatus.qualified, false);
+  assert.equal(staleStatus.items.find((i) => i.kind === "webui_round_trip")?.state, "stale");
+} finally {
+  db.close();
+  rmSync(dir, { recursive: true, force: true });
+}
+console.log("operational-status.test.ts: all assertions passed");

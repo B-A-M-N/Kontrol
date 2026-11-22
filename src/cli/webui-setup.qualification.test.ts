@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, chmodSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runWebUiEnable } from "./webui-setup.js";
+import { runWebUiEnable, runWebUiStatus } from "./webui-setup.js";
 
 const dir = mkdtempSync(join(tmpdir(), "kontrol-webui-qualification-"));
 const originalFetch = globalThis.fetch;
@@ -39,6 +39,35 @@ try {
   const offline = await runWebUiEnable(env, { forceOffline: true });
   assert.equal(offline.qualified, false, "force-offline remains explicitly unqualified");
   assert.match(offline.warning ?? "", /unqualified offline mode/);
+
+  // P1 regression: webui status must separate serverReachable from webuiProbeAuthorized.
+  // When no webuiReviewerSecret is configured while /healthz is 200 OK, serverReachable
+  // (and serverOnline) MUST be true while webuiProbeAuthorized and webuiTransportReady are false.
+  const unconfiguredDir = mkdtempSync(join(tmpdir(), "kontrol-webui-status-unconf-"));
+  try {
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/healthz")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response("forbidden", { status: 403 });
+    };
+    const status = await runWebUiStatus({
+      ...process.env,
+      KONTROL_CONFIG_DIR: unconfiguredDir,
+      KONTROL_STATE_DIR: join(unconfiguredDir, "state"),
+      KONTROL_HOST: "127.0.0.1",
+      KONTROL_PORT: "7676",
+    });
+    assert.equal(status.serverReachable, true, "online server must report serverReachable=true even without WebUI credential");
+    assert.equal(status.serverOnline, true, "serverOnline compatibility alias must match serverReachable");
+    assert.equal(status.secretConfigured, false);
+    assert.equal(status.webuiProbeAuthorized, false);
+    assert.equal(status.webuiTransportReady, false);
+    assert.equal(status.qualified, false);
+  } finally {
+    rmSync(unconfiguredDir, { recursive: true, force: true });
+  }
 } finally {
   globalThis.fetch = originalFetch;
   rmSync(dir, { recursive: true, force: true });

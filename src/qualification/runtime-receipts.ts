@@ -172,12 +172,28 @@ export function validateQualificationReceiptEvidence(
     if (typeof evidence.messageId !== "string" || typeof evidence.replyId !== "string" || evidence.replyAcknowledged !== true) {
       throw new Error("agent_message_round_trip requires messageId, replyId, and replyAcknowledged=true");
     }
+    const committedRaw = typeof evidence.replyCommittedAt === "string"
+      ? evidence.replyCommittedAt
+      : typeof evidence.replyDeliveredAt === "string"
+        ? evidence.replyDeliveredAt
+        : undefined;
     const postedMs = typeof evidence.postedAt === "string" ? Date.parse(evidence.postedAt) : NaN;
-    const deliveredMs = typeof evidence.replyDeliveredAt === "string" ? Date.parse(evidence.replyDeliveredAt) : NaN;
+    const committedMs = typeof committedRaw === "string" ? Date.parse(committedRaw) : NaN;
     const ackedMs = typeof evidence.acknowledgedAt === "string" ? Date.parse(evidence.acknowledgedAt) : NaN;
-    if (!Number.isFinite(postedMs) || !Number.isFinite(deliveredMs) || !Number.isFinite(ackedMs)
-      || postedMs > deliveredMs || deliveredMs > ackedMs) {
-      throw new Error("agent_message_round_trip requires monotonic postedAt <= replyDeliveredAt <= acknowledgedAt timestamps");
+    if (!Number.isFinite(postedMs) || !Number.isFinite(committedMs) || !Number.isFinite(ackedMs)
+      || postedMs > committedMs || committedMs > ackedMs) {
+      throw new Error("agent_message_round_trip requires monotonic postedAt <= replyCommittedAt <= acknowledgedAt timestamps");
+    }
+    const ackRunId = typeof evidence.acknowledgedRunId === "string" ? evidence.acknowledgedRunId.trim() : "";
+    const ackAttempt = typeof evidence.acknowledgedAttempt === "number" ? evidence.acknowledgedAttempt : NaN;
+    if (!ackRunId || !Number.isInteger(ackAttempt) || ackAttempt < 1) {
+      throw new Error("agent_message_round_trip requires durable acknowledgedRunId and integer acknowledgedAttempt >= 1");
+    }
+    if (typeof evidence.deliveryRunId === "string" && evidence.deliveryRunId.trim().length > 0 && evidence.deliveryRunId.trim() !== ackRunId) {
+      throw new Error("agent_message_round_trip deliveryRunId must match acknowledgedRunId");
+    }
+    if (typeof evidence.deliveryAttemptNumber === "number" && evidence.deliveryAttemptNumber !== ackAttempt) {
+      throw new Error("agent_message_round_trip deliveryAttemptNumber must match acknowledgedAttempt");
     }
   } else if (kind === "webui_round_trip") {
     const protocols = evidence.protocols as Record<string, unknown> | undefined;

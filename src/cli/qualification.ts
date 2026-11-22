@@ -19,12 +19,19 @@ import {
   deriveHandoffSubjectFingerprint,
   deriveWebUiSubjectFingerprint,
 } from "../qualification/runtime-qualification.js";
+import {
+  evaluateOperationalQualification,
+  type OperationalQualificationStatus,
+} from "../qualification/operational-status.js";
+import { resolveActiveGeneration } from "../deployment/active-generation.js";
+import { readBuildIdentity } from "../runtime-identity.js";
 import { readMcpServerVersion } from "../mcp/tool-logging.js";
 import { readMcpToolSurface } from "../mcp/tool-names.js";
 
 function usage(): never {
   console.log(
-    "usage: kontrol qualify import <receipt.json>"
+    "usage: kontrol qualify status [--json]"
+    + " | kontrol qualify import <receipt.json>"
     + " | kontrol qualify list [kind]"
     + " | kontrol qualify reviewed-task [--workspace <path>]"
     + " | kontrol qualify human-controls [--workspace <path>]"
@@ -870,23 +877,69 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
       reply: "Use staging.",
       clientMutationId: `qualify-msg-reply-${Date.now()}`,
     });
-    const replyDeliveredAt = new Date().toISOString();
+    const replyId = typeof resolved.replyId === "string" ? resolved.replyId : "";
+    if (!replyId) throw new Error("resolve_agent_message did not return a durable replyId");
 
     const ackDeadline = Date.now() + 180_000;
     let acknowledged = false;
-    let acknowledgedAt: string | undefined;
     while (Date.now() < ackDeadline) {
       const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+      execution = (snap.execution as Record<string, unknown> | undefined) ?? execution;
       const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
       const target = msgs.find((m) => m.messageId === messageId);
       if (target?.replyStatus === "acknowledged") {
         acknowledged = true;
-        acknowledgedAt = new Date().toISOString();
         break;
       }
       await sleep(2_000);
     }
-    if (!acknowledged) throw new Error(`Worker did not acknowledge reply ${String(resolved.replyId ?? "")}`);
+    if (!acknowledged) throw new Error(`Worker did not acknowledge reply ${replyId}`);
+
+    // Read the exact durable reply & authoritative run/attempt rows from SQLite
+    // rather than fabricating local observer timestamps.
+    const dbReply = openDatabase(config.stateDir);
+    let replyRow: {
+      status?: string;
+      created_at?: string;
+      delivery_dispatch_idempotency_key?: string | null;
+      delivery_run_id?: string | null;
+      delivery_attempt_number?: number | null;
+      delivery_remote_run_id?: string | null;
+      acknowledged_at?: string | null;
+      acknowledged_run_id?: string | null;
+      acknowledged_attempt?: number | null;
+      acknowledged_actor_id?: string | null;
+    } | undefined;
+    let authoritativeRun: { run_id?: string; attempt_number?: number } | undefined;
+    try {
+      replyRow = dbReply.sqlite.prepare(`
+        select status, created_at,
+               delivery_dispatch_idempotency_key, delivery_run_id,
+               delivery_attempt_number, delivery_remote_run_id,
+               acknowledged_at, acknowledged_run_id, acknowledged_attempt, acknowledged_actor_id
+          from agent_message_replies
+         where id = ? and work_session_id = ?
+         limit 1
+      `).get(replyId, workSessionId) as typeof replyRow;
+      authoritativeRun = dbReply.sqlite.prepare(
+        "select run_id, attempt_number from acp_runs where work_session_id = ? order by created_at desc limit 1",
+      ).get(workSessionId) as typeof authoritativeRun;
+    } finally {
+      dbReply.close();
+    }
+
+    if (!replyRow || replyRow.status !== "acknowledged" || !replyRow.acknowledged_at) {
+      throw new Error(`Durable agent_message_replies row for ${replyId} is not acknowledged (status=${String(replyRow?.status ?? "missing")})`);
+    }
+    if (!replyRow.acknowledged_run_id || !Number.isInteger(replyRow.acknowledged_attempt)) {
+      throw new Error(`Durable reply ${replyId} is missing acknowledged_run_id or acknowledged_attempt`);
+    }
+    if (authoritativeRun?.run_id && replyRow.acknowledged_run_id !== authoritativeRun.run_id) {
+      throw new Error(`Reply ${replyId} acknowledged_run_id (${replyRow.acknowledged_run_id}) does not match authoritative run (${authoritativeRun.run_id})`);
+    }
+    if (Number.isInteger(authoritativeRun?.attempt_number) && replyRow.acknowledged_attempt !== authoritativeRun?.attempt_number) {
+      throw new Error(`Reply ${replyId} acknowledged_attempt (${replyRow.acknowledged_attempt}) does not match authoritative attempt (${authoritativeRun?.attempt_number})`);
+    }
 
     const subjectFp = deriveAgentSubjectFingerprint("agent_message_round_trip", {
       buildId: serverId.buildId,
@@ -917,11 +970,18 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
       evidence: {
         workSessionId,
         messageId,
-        replyId: resolved.replyId,
+        replyId,
         replyAcknowledged: true,
         postedAt,
-        replyDeliveredAt,
-        acknowledgedAt,
+        replyCommittedAt: replyRow.created_at,
+        ...(replyRow.delivery_dispatch_idempotency_key ? { deliveryDispatchIdempotencyKey: replyRow.delivery_dispatch_idempotency_key } : {}),
+        ...(replyRow.delivery_run_id ? { deliveryRunId: replyRow.delivery_run_id } : {}),
+        ...(typeof replyRow.delivery_attempt_number === "number" ? { deliveryAttemptNumber: replyRow.delivery_attempt_number } : {}),
+        ...(replyRow.delivery_remote_run_id ? { deliveryRemoteRunId: replyRow.delivery_remote_run_id } : {}),
+        acknowledgedAt: replyRow.acknowledged_at,
+        acknowledgedRunId: replyRow.acknowledged_run_id,
+        acknowledgedAttempt: replyRow.acknowledged_attempt,
+        ...(replyRow.acknowledged_actor_id ? { acknowledgedActorId: replyRow.acknowledged_actor_id } : {}),
         execution,
       },
     }, null, 2)}\n`, { mode: 0o600 });
@@ -949,8 +1009,87 @@ export function runQualifyReviewedTask(args: string[]): Record<string, unknown> 
   return importQualificationReceipt(receiptPath, { strict: true });
 }
 
+export async function runQualifyStatus(
+  args: string[] = [],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<OperationalQualificationStatus & {
+  serverReadiness: "READY" | "NOT_READY" | "UNREACHABLE";
+  activeGenerationSource?: string;
+}> {
+  const config = loadConfig(env);
+  const active = resolveActiveGeneration({ stateDir: config.stateDir, env });
+  const buildMeta = active ? readBuildIdentity(join(active.artifactPath, "build-meta.json")) : undefined;
+  const buildId = flagValue(args, "--build-id")
+    ?? env.KONTROL_EXPECTED_BUILD_ID
+    ?? active?.buildId
+    ?? buildMeta?.buildId
+    ?? "unknown";
+  const toolSurfaceVersion = flagValue(args, "--tool-surface")
+    ?? env.KONTROL_EXPECTED_TOOL_SURFACE_VERSION
+    ?? buildMeta?.toolSurfaceVersion
+    ?? readMcpToolSurface().version;
+
+  // Probe non-secret /readyz separately from qualification status so the
+  // operator sees readiness vs qualification clearly distinguished.
+  const localHost = config.host === "0.0.0.0" || config.host === "::" ? "127.0.0.1" : config.host;
+  let serverReadiness: "READY" | "NOT_READY" | "UNREACHABLE" = "UNREACHABLE";
+  try {
+    const res = await fetch(`http://${localHost}:${config.port}/readyz`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    const body = await res.json().catch(() => ({})) as { ready?: boolean; ok?: boolean };
+    serverReadiness = res.ok && (body.ready === true || body.ok === true) ? "READY" : "NOT_READY";
+  } catch {
+    serverReadiness = "UNREACHABLE";
+  }
+
+  const db = openDatabase(config.stateDir);
+  try {
+    const status = evaluateOperationalQualification({
+      db,
+      buildIdentity: { buildId, workspaceAppBuildId: buildMeta?.workspaceAppBuildId },
+      toolSurfaceVersion,
+      deploymentProfile: flagValue(args, "--profile") ?? env.KONTROL_DEPLOYMENT_PROFILE,
+      requireAgentMessageReceipt: env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
+      configuredProfileId: config.webuiBrowserProfileId,
+      workspaceSessionId: flagValue(args, "--workspace-session") ?? env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID,
+      targetAgentName: flagValue(args, "--agent") ?? env.KONTROL_QUALIFY_AGENT,
+      handoffFrom: flagValue(args, "--from") ?? env.KONTROL_QUALIFY_HANDOFF_FROM,
+      handoffTo: flagValue(args, "--to") ?? env.KONTROL_QUALIFY_HANDOFF_TO,
+    });
+    return {
+      ...status,
+      serverReadiness,
+      ...(active?.source ? { activeGenerationSource: active.source } : {}),
+    };
+  } finally {
+    db.close();
+  }
+}
+
 export async function runQualificationCommand(args: string[]): Promise<void> {
   const [sub, value] = args;
+  if (sub === "status") {
+    const status = await runQualifyStatus(args.slice(1), process.env);
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+    console.log(`active build:              ${status.buildId}${status.activeGenerationSource ? ` (${status.activeGenerationSource})` : ""}`);
+    console.log(`server readiness:          ${status.serverReadiness}`);
+    console.log(`operational qualification: ${status.qualified ? "QUALIFIED" : "INCOMPLETE"}`);
+    console.log("");
+    for (const item of status.items) {
+      const label = !item.required && item.state === "unavailable"
+        ? "NOT REQUIRED"
+        : item.state.toUpperCase();
+      const avail = item.required && item.state !== "qualified" && !item.availableToExecute
+        ? " (runtime target unavailable)"
+        : "";
+      console.log(`${item.kind.padEnd(28)} ${label}${avail}`);
+    }
+    return;
+  }
   if (sub === "import" && value) {
     console.log(JSON.stringify(importQualificationReceipt(value, { strict: !args.includes("--allow-legacy") }), null, 2));
     return;

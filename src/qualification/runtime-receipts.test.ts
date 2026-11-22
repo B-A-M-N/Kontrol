@@ -182,6 +182,74 @@ const expired = store.record({
 assert.equal(store.hasCurrent({ kind: "worker_cancellation", buildId, subjectFingerprint: subject }), false, "expired receipt is not current");
 assert.ok(expired.id);
 
+// 3b. P1 regression: agent_message_round_trip requires durable run/attempt correlation,
+// not just three local timestamps.
+assert.throws(
+  () => store.record({
+    kind: "agent_message_round_trip",
+    buildId,
+    serverVersion: "1.0.4",
+    toolSurfaceVersion: "surface-v1",
+    subjectFingerprint: subject,
+    status: "passed",
+    evidence: {
+      messageId: "msg-1",
+      replyId: "rep-1",
+      replyAcknowledged: true,
+      postedAt: "2026-11-22T10:00:00.000Z",
+      replyCommittedAt: "2026-11-22T10:00:01.000Z",
+      acknowledgedAt: "2026-11-22T10:00:02.000Z",
+    },
+  }),
+  /acknowledgedRunId/,
+  "agent_message_round_trip without durable run/attempt correlation must be rejected",
+);
+assert.throws(
+  () => store.record({
+    kind: "agent_message_round_trip",
+    buildId,
+    serverVersion: "1.0.4",
+    toolSurfaceVersion: "surface-v1",
+    subjectFingerprint: subject,
+    status: "passed",
+    evidence: {
+      messageId: "msg-1",
+      replyId: "rep-1",
+      replyAcknowledged: true,
+      postedAt: "2026-11-22T10:00:00.000Z",
+      replyCommittedAt: "2026-11-22T10:00:01.000Z",
+      acknowledgedAt: "2026-11-22T10:00:02.000Z",
+      deliveryRunId: "run-1",
+      acknowledgedRunId: "run-2",
+      acknowledgedAttempt: 1,
+    },
+  }),
+  /deliveryRunId must match acknowledgedRunId/,
+);
+const validMsgReceipt = store.record({
+  kind: "agent_message_round_trip",
+  buildId,
+  serverVersion: "1.0.4",
+  toolSurfaceVersion: "surface-v1",
+  subjectFingerprint: subject,
+  status: "passed",
+  evidence: {
+    messageId: "msg-1",
+    replyId: "rep-1",
+    replyAcknowledged: true,
+    postedAt: "2026-11-22T10:00:00.000Z",
+    replyCommittedAt: "2026-11-22T10:00:01.000Z",
+    deliveryDispatchIdempotencyKey: "disp-key-1",
+    deliveryRunId: "run-1",
+    deliveryAttemptNumber: 2,
+    acknowledgedAt: "2026-11-22T10:00:02.000Z",
+    acknowledgedRunId: "run-1",
+    acknowledgedAttempt: 2,
+  },
+});
+assert.equal(validMsgReceipt.status, "passed");
+assert.ok(store.hasCurrent({ kind: "agent_message_round_trip", buildId, subjectFingerprint: subject }));
+
 sqlite.close();
 
 // 4. Migration 134 -> 135 -> 136 regression: preexisting receipts MUST become

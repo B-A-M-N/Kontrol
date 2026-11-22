@@ -17,8 +17,13 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { createWorkSessionHandoffService } from "../work-session-handoff/service.js";
 import { createHash, randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
 import { resolveWorkerExecutionIdentity } from "../review-thread/worker-execution-identity.js";
+import { evaluateOperationalQualification } from "../qualification/operational-status.js";
+import { readBuildIdentity } from "../runtime-identity.js";
+import { readMcpToolSurface } from "../mcp/tool-names.js";
 
 export type ReviewerDecisionAction = "approve" | "requestChanges" | "reject";
 
@@ -882,6 +887,21 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
             createdAt: z.string(),
           })).optional(),
         })),
+        operationalQualification: z.object({
+          buildId: z.string(),
+          toolSurfaceVersion: z.string(),
+          deploymentProfile: z.string().optional(),
+          qualified: z.boolean(),
+          items: z.array(z.object({
+            kind: z.string(),
+            required: z.boolean(),
+            state: z.enum(["qualified", "missing", "stale", "unavailable"]),
+            availableToExecute: z.boolean(),
+            expectedSubjectFingerprint: z.string(),
+            receiptId: z.string().optional(),
+            reason: z.string().optional(),
+          })),
+        }).optional(),
       },
       _meta: {},
       annotations: { readOnlyHint: true },
@@ -904,17 +924,36 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         }
         const owner = authority.kind === "global_recovery" ? undefined : liveOwnerContextId(config);
         const principal = authority.kind === "global_recovery" ? undefined : livePrincipalId(config);
-        const readSurface = () => ({
-          lastSeq: config.workSessions.getWorkspaceEventCursor(workspaceId),
-          sessions: config.workSessions.getWorkspaceSessionSurface(
-            workspaceId,
-            limit,
-            filter,
-            afterUpdatedAt && afterSessionId ? { updatedAt: afterUpdatedAt, sessionId: afterSessionId } : undefined,
-            owner,
-            principal,
-          ),
-        });
+        const readSurface = () => {
+          const base = {
+            lastSeq: config.workSessions.getWorkspaceEventCursor(workspaceId),
+            sessions: config.workSessions.getWorkspaceSessionSurface(
+              workspaceId,
+              limit,
+              filter,
+              afterUpdatedAt && afterSessionId ? { updatedAt: afterUpdatedAt, sessionId: afterSessionId } : undefined,
+              owner,
+              principal,
+            ),
+          };
+          if (!config.db) return base;
+          try {
+            const buildMeta = readBuildIdentity(join(dirname(fileURLToPath(import.meta.url)), "..", "build-meta.json"));
+            const buildId = buildMeta.buildId ?? process.env.KONTROL_EXPECTED_BUILD_ID ?? "dev";
+            const operationalQualification = evaluateOperationalQualification({
+              db: config.db,
+              buildIdentity: { buildId, workspaceAppBuildId: buildMeta.workspaceAppBuildId },
+              toolSurfaceVersion: buildMeta.toolSurfaceVersion ?? readMcpToolSurface().version,
+              deploymentProfile: process.env.KONTROL_DEPLOYMENT_PROFILE || undefined,
+              requireAgentMessageReceipt: process.env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
+              configuredProfileId: config.serverConfig?.webuiBrowserProfileId,
+              workspaceSessionId: workspaceId,
+            });
+            return { ...base, operationalQualification };
+          } catch {
+            return base;
+          }
+        };
         const surface = config.db
           ? config.db.sqlite.transaction(readSurface)()
           : readSurface();

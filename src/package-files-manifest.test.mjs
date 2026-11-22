@@ -21,7 +21,7 @@ const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const declared = new Set(Array.isArray(pkg.files) ? pkg.files : []);
 
 const shippedScripts = [...declared].filter((entry) =>
-  entry.startsWith("scripts/") && entry.endsWith(".mjs") && !entry.includes("*"),
+  (entry.startsWith("scripts/") || entry.startsWith("bin/")) && entry.endsWith(".mjs") && !entry.includes("*"),
 );
 
 assert.ok(shippedScripts.length > 0, "the package declares shipped scripts");

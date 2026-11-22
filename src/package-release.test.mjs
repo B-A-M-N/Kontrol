@@ -46,7 +46,9 @@ try {
   const packedPackageJson = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8"));
   assert.equal(packedPackageJson.name, "@b-a-m-n/kontrol", "package name changed unexpectedly");
   assert.equal(packedPackageJson.main, "dist/server.js", "package main must point at built server output");
-  assert.equal(packedPackageJson.bin?.kontrol, "dist/cli.js", "kontrol bin must point at built CLI output");
+  assert.equal(packedPackageJson.bin?.kontrol, "bin/kontrol.mjs", "kontrol bin must point at stable CLI launcher");
+  assert.ok(existsSync(join(pkg, "bin/kontrol.mjs")), "packed package is missing bin/kontrol.mjs");
+  assert.ok(existsSync(join(pkg, "scripts/lib/active-generation.mjs")), "packed package is missing scripts/lib/active-generation.mjs");
   assert.ok(existsSync(join(pkg, "dist/server.js")), "packed package is missing dist/server.js");
   assert.ok(existsSync(join(pkg, "dist/cli.js")), "packed package is missing dist/cli.js");
   assert.ok(existsSync(join(pkg, "dist/acp-worker-token.mjs")), "packed package is missing dist/acp-worker-token.mjs");
@@ -122,12 +124,27 @@ try {
   }
   const installedPkg = join(installPrefix, "node_modules", "@b-a-m-n", "kontrol");
   const installedCli = join(installedPkg, "dist", "cli.js");
+  const installedBin = join(installedPkg, "bin", "kontrol.mjs");
   assert.ok(existsSync(installedCli), "clean install is missing dist/cli.js");
+  assert.ok(existsSync(installedBin), "clean install is missing bin/kontrol.mjs");
   const installedVersion = execFileSync("node", [installedCli, "--version"], {
     cwd: installPrefix,
     encoding: "utf8",
   }).trim();
   assert.equal(installedVersion, packedPackageJson.version, "installed CLI reports the package version");
+  const installedBinResolved = JSON.parse(execFileSync("node", [installedBin], {
+    cwd: installPrefix,
+    env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true" },
+    encoding: "utf8",
+  }).trim());
+  assert.equal(installedBinResolved.mode, "installed_package", "installed bin must use installed_package mode");
+  assert.equal(installedBinResolved.artifactPath, realpathSync(join(installedPkg, "dist")),
+    "installed bin must execute its own packaged dist/");
+  const installedBinVersion = execFileSync("node", [installedBin, "--version"], {
+    cwd: installPrefix,
+    encoding: "utf8",
+  }).trim();
+  assert.equal(installedBinVersion, packedPackageJson.version, "installed bin launcher reports the package version");
 
   // P0 (published dependency closure): the staged manifest must be pinned to
   // the exact versions in the candidate's qualification fingerprint, and the

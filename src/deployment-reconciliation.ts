@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import Database from "better-sqlite3";
 import { isRuntimeIdentityLive, readRuntimeIdentity } from "./runtime-identity.js";
+import { isSameArtifactTrack } from "./deployment/active-generation.js";
 import { databasePath } from "./db/client.js";
 import { migrationChain } from "./db/migrations.js";
 import { verifyArtifactContent } from "./release-integrity.js";
@@ -167,10 +168,7 @@ function inspectObservedRuntime(identity: ReturnType<typeof readRuntimeIdentity>
     // track). A record from another track's root (e.g. a devspace
     // checkout while systemd serves the state directory) is reported,
     // not treated as ownership evidence.
-    const liveArtifactRoot = identity.artifactPath ? dirname(resolve(identity.artifactPath)) : undefined;
-    const generationArtifact = generation.artifactPath ? resolve(generation.artifactPath) : undefined;
-    const sameTrack = Boolean(liveArtifactRoot && generationArtifact
-      && (generationArtifact === liveArtifactRoot || generationArtifact.startsWith(`${liveArtifactRoot}/`)));
+    const sameTrack = isSameArtifactTrack(identity.artifactPath, generation.artifactPath ?? undefined);
     if (!sameTrack) {
       return {
         status: "PASS",
@@ -237,10 +235,7 @@ export function inspectUnifiedDeploymentReconciliation(
     // Same track rule as inspectObservedRuntime: only compare when the
     // generation record's artifact lives under the live runtime's
     // artifact root. Another track's record is reported, not compared.
-    const liveArtifactRoot = identity.artifactPath ? dirname(resolve(identity.artifactPath)) : undefined;
-    const generationArtifact = generation.artifactPath ? resolve(generation.artifactPath) : undefined;
-    const sameTrack = Boolean(liveArtifactRoot && generationArtifact
-      && (generationArtifact === liveArtifactRoot || generationArtifact.startsWith(`${liveArtifactRoot}/`)));
+    const sameTrack = isSameArtifactTrack(identity.artifactPath, generation.artifactPath ?? undefined);
     if (!sameTrack) {
       evidence.runtime = { status: "PASS", detail: `pid=${identity.pid} build=${identity.buildId} generation=${identity.generationId ?? "unknown"} artifact=${identity.artifactPath ?? "unknown"}; generation record ${generation.generationId ?? generation.activeBuildId ?? "unknown"} belongs to another artifact root and is not compared` };
     } else {

@@ -534,6 +534,45 @@ async function checkSseStreaming() {
 // The write requires a workspace and runs only when --workspace-path is
 // provided; otherwise the exercise degrades to the identity assertion (3/4)
 // which needs no durable filesystem state.
+async function completeApprovalPresentation(reviewerSessionId, workspaceId, card) {
+  const presentation = card?.presentation;
+  const uiGeneration = `beta-soak-ui-${process.pid}`;
+  if (!presentation) return { workspaceId };
+  const base = {
+    approvalId: card.approvalId,
+    workspaceId,
+    reviewerContextId: presentation.reviewerContextId,
+    uiGeneration,
+    deliveryCorrelationId: presentation.deliveryCorrelationId,
+  };
+  let presentationCorrelationId = presentation.presentationCorrelationId;
+  if (presentation.state !== "acknowledged") {
+    if (presentation.state === "delivery_pending") {
+      const presented = await rpc("tools/call", {
+        name: "report_approval_presentation",
+        arguments: base,
+      }, reviewerSessionId, { reviewer: true, headerless: true });
+      if (presented.payload?.result?.isError === true) {
+        throw new Error(`report_approval_presentation failed: ${JSON.stringify(presented.payload.result)}`);
+      }
+      presentationCorrelationId = presented.payload?.result?.structuredContent?.presentation?.presentationCorrelationId;
+    }
+    const acked = await rpc("tools/call", {
+      name: "acknowledge_approval_presentation",
+      arguments: { ...base, presentationCorrelationId },
+    }, reviewerSessionId, { reviewer: true, headerless: true });
+    if (acked.payload?.result?.isError === true) {
+      throw new Error(`acknowledge_approval_presentation failed: ${JSON.stringify(acked.payload.result)}`);
+    }
+  }
+  return {
+    workspaceId,
+    uiGeneration,
+    deliveryCorrelationId: presentation.deliveryCorrelationId,
+    presentationCorrelationId,
+  };
+}
+
 async function exerciseConversationContinuity() {
   const markerName = `.kontrol-soak-continuity-${process.pid}-${Date.now()}-${report.iterations}.txt`;
   const markerText = `continuity-${process.pid}-${report.iterations}`;
@@ -602,12 +641,14 @@ async function exerciseConversationContinuity() {
           arguments: { workspaceId },
         }, reviewerSessionId, { reviewer: true, headerless: true });
         const approvals = listing.payload?.result?.structuredContent?.approvals ?? [];
-        if (!approvals.some((entry) => entry.approvalId === approvalResumeId)) {
+        const card = approvals.find((entry) => entry.approvalId === approvalResumeId);
+        if (!card) {
           throw new Error(`continuity approval ${approvalResumeId} is missing from the reviewer listing`);
         }
+        const presentationBinding = await completeApprovalPresentation(reviewerSessionId, workspaceId, card);
         const decision = await rpc("tools/call", {
           name: "provide_policy_approval",
-          arguments: { approvalId: approvalResumeId, decision: "approve", reason: "kontrol-beta-soak conversation continuity" },
+          arguments: { approvalId: approvalResumeId, ...presentationBinding, decision: "approve", reason: "kontrol-beta-soak conversation continuity" },
         }, reviewerSessionId, { reviewer: true, headerless: true });
         if (decision.payload?.result?.isError === true) {
           throw new Error(`continuity approval failed: ${JSON.stringify(decision.payload.result)}`);
@@ -753,13 +794,13 @@ async function exerciseApprovalResume() {
   if (!workspacePath) throw new Error("approval-resume qualification requires --workspace-path");
   if (!reviewerSecret) throw new Error("approval-resume qualification requires --reviewer-secret (or KONTROL_TUNNEL_REVIEWER_SECRET / KONTROL_ACP_REVIEWER_SECRET)");
 
-  const command = `printf kontrol-soak-resume-${report.iterations}`;
+  const command = `printf kontrol-soak-resume-${process.pid}-${report.iterations}`;
   // A disposable per-iteration directory guarantees a workspace where NO
   // durable grant can pre-approve the gated command: an "Approve for
   // workspace" decision from any earlier traffic would otherwise silently
   // let bash run and the exercise would prove nothing.
   const exerciseRoot = join(workspacePath, ".kontrol-soak-approval");
-  const exerciseDir = join(exerciseRoot, `it-${report.iterations}`);
+  const exerciseDir = join(exerciseRoot, `it-${process.pid}-${report.iterations}`);
   mkdirSync(exerciseDir, { recursive: true });
   writeFileSync(join(exerciseDir, "marker.txt"), `${command}\n`);
   const openArguments = { path: exerciseDir, mode: "checkout" };
@@ -806,12 +847,14 @@ async function exerciseApprovalResume() {
       arguments: { workspaceId },
     }, reviewerSessionId, { reviewer: true, headerless: true });
     const approvals = listing.payload?.result?.structuredContent?.approvals ?? [];
-    if (!approvals.some((entry) => entry.approvalId === approvalId)) {
+    const approvalCard = approvals.find((entry) => entry.approvalId === approvalId);
+    if (!approvalCard) {
       throw new Error(`approval-resume approval ${approvalId} missing from reviewer listing: ${JSON.stringify(approvals)}`);
     }
+    const presentationBinding = await completeApprovalPresentation(reviewerSessionId, workspaceId, approvalCard);
     const decision = await rpc("tools/call", {
       name: "provide_policy_approval",
-      arguments: { approvalId, decision: "approve", reason: "kontrol-beta-soak resume qualification" },
+      arguments: { approvalId, ...presentationBinding, decision: "approve", reason: "kontrol-beta-soak resume qualification" },
     }, reviewerSessionId, { reviewer: true, headerless: true });
     if (decision.payload?.result?.isError === true) {
       throw new Error(`approval-resume approve failed: ${JSON.stringify(decision.payload)}`);
@@ -842,7 +885,7 @@ async function exerciseApprovalResume() {
         .join("");
       if (retried.payload?.result?.isError === true
         || retried.payload?.result?.structuredContent?.status === "approval_required"
-        || !resultText.includes(`kontrol-soak-resume-${report.iterations}`)) {
+        || !resultText.includes(`kontrol-soak-resume-${process.pid}-${report.iterations}`)) {
         throw new Error(`approval-resume retry did not execute the approved operation: ${JSON.stringify(retried.payload)}`);
       }
       report.approvalResumes++;

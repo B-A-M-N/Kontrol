@@ -168,8 +168,9 @@ function resolveIn(checkout, options = {}) {
 //    start` refuse WITHOUT spawning a server (resolve-only probe).
 {
   const checkout = stageCheckout();
-  mkdirSync(join(checkout, "scripts"), { recursive: true });
+  mkdirSync(join(checkout, "scripts", "lib"), { recursive: true });
   copyFileSync(join(repoRoot, "scripts", "start.mjs"), join(checkout, "scripts", "start.mjs"));
+  copyFileSync(join(repoRoot, "scripts", "lib", "active-generation.mjs"), join(checkout, "scripts", "lib", "active-generation.mjs"));
   stageDist(checkout, { buildId: "d063391dirty000", gitSha: "0".repeat(40), gitDirty: 1 });
   const { spawnSync } = await import("node:child_process");
   const result = spawnSync(
@@ -190,6 +191,144 @@ function resolveIn(checkout, options = {}) {
   );
   assert.equal(result.status, 1, `dirty-built dist must exit 1, got ${result.status}`);
   assert.match(result.stderr ?? "", /dirty checkout/, "refusal must explain the dirty artifact");
+  rmSync(checkout, { recursive: true, force: true });
+}
+
+// 10. P0 regression: stale regular checkout dist/ + live systemd service.json &
+//     server.identity.json + stale tmux generation.json from another root.
+//     `bin/kontrol.mjs` MUST execute build B from the live systemd deployment
+//     and ignore both stale dist/ and the stale tmux generation.json.
+{
+  const checkout = stageCheckout();
+  const stateDir = join(checkout, "state");
+  mkdirSync(join(checkout, "bin"), { recursive: true });
+  mkdirSync(join(checkout, "scripts", "lib"), { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  copyFileSync(join(repoRoot, "bin", "kontrol.mjs"), join(checkout, "bin", "kontrol.mjs"));
+  copyFileSync(join(repoRoot, "scripts", "lib", "active-generation.mjs"), join(checkout, "scripts", "lib", "active-generation.mjs"));
+
+  // Stale regular checkout dist/ (old build A)
+  stageDist(checkout, { buildId: "stale-dist-build-a", gitSha: "1".repeat(40), gitDirty: 0 });
+  // Stale historical tmux generation.json from another artifact root
+  const staleTmuxRelease = stageRelease(checkout, { buildId: "stale-tmux-45d71b", gitSha: "2".repeat(40) });
+  writeFileSync(join(stateDir, "generation.json"), `${JSON.stringify({
+    status: "active",
+    generationId: "gen-old-nov5",
+    activeBuildId: "stale-tmux-45d71b",
+    artifactPath: staleTmuxRelease,
+  })}\n`);
+
+  // Live systemd deployment build B under stateDir/releases/build-b
+  const deployedRelease = join(stateDir, "releases", "build-b-live");
+  mkdirSync(deployedRelease, { recursive: true });
+  writeFileSync(join(deployedRelease, "cli.js"), "#!/usr/bin/env node\nconsole.log('EXECUTED:build-b-live');\n");
+  writeFileSync(join(deployedRelease, "build-meta.json"), `${JSON.stringify({
+    buildId: "build-b-live",
+    gitSha: "3".repeat(40),
+    gitDirty: 0,
+    version: "1.0.4",
+  })}\n`);
+  writeFileSync(join(stateDir, "service.json"), `${JSON.stringify({
+    buildId: "build-b-live",
+    artifactPath: deployedRelease,
+    deploymentId: "dep-live-b",
+  })}\n`);
+  writeFileSync(join(stateDir, "server.identity.json"), `${JSON.stringify({
+    pid: process.pid,
+    processStartTime: "started:2026-11-22T00:00:00.000Z",
+    instanceId: "srv_test_live",
+    buildId: "build-b-live",
+    buildSha: "3".repeat(40),
+    buildDirty: 0,
+    startedAt: "2026-11-22T00:00:00.000Z",
+    command: "node cli.js serve",
+    artifactPath: deployedRelease,
+  })}\n`);
+
+  const { spawnSync } = await import("node:child_process");
+  const resolvedOut = spawnSync(process.execPath, [join(checkout, "bin", "kontrol.mjs")], {
+    cwd: checkout,
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      KONTROL_STATE_DIR: stateDir,
+      KONTROL_CLI_RESOLVE_ONLY: "true",
+    },
+    timeout: 15_000,
+  });
+  assert.equal(resolvedOut.status, 0, `bin/kontrol.mjs resolve-only failed: ${resolvedOut.stderr}`);
+  const parsed = JSON.parse(resolvedOut.stdout.trim());
+  assert.equal(parsed.mode, "source_checkout");
+  assert.equal(parsed.source, "live_systemd");
+  assert.equal(parsed.buildId, "build-b-live");
+  assert.equal(parsed.artifactPath, realpathSync(deployedRelease));
+  assert.equal(parsed.ignoredGenerationTrack, staleTmuxRelease, "stale tmux generation.json must be ignored when live systemd owns another track");
+
+  // Also execute end-to-end (without resolve-only) and verify build-b-live's cli.js ran!
+  const execOut = spawnSync(process.execPath, [join(checkout, "bin", "kontrol.mjs"), "version"], {
+    cwd: checkout,
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      KONTROL_STATE_DIR: stateDir,
+    },
+    timeout: 15_000,
+  });
+  assert.equal(execOut.status, 0, `bin/kontrol.mjs exec failed: ${execOut.stderr}`);
+  assert.match(execOut.stdout, /EXECUTED:build-b-live/);
+  rmSync(checkout, { recursive: true, force: true });
+}
+
+// 11. P0 regression: committed service.json (even when server is stopped) must
+//     still beat a stale tmux generation.json and a stale checkout dist/.
+{
+  const checkout = stageCheckout();
+  const stateDir = join(checkout, "state");
+  mkdirSync(join(checkout, "bin"), { recursive: true });
+  mkdirSync(join(checkout, "scripts", "lib"), { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  copyFileSync(join(repoRoot, "bin", "kontrol.mjs"), join(checkout, "bin", "kontrol.mjs"));
+  copyFileSync(join(repoRoot, "scripts", "lib", "active-generation.mjs"), join(checkout, "scripts", "lib", "active-generation.mjs"));
+
+  stageDist(checkout, { buildId: "stale-dist-build-a", gitSha: "1".repeat(40), gitDirty: 0 });
+  const staleTmuxRelease = stageRelease(checkout, { buildId: "stale-tmux-45d71b", gitSha: "2".repeat(40) });
+  writeFileSync(join(stateDir, "generation.json"), `${JSON.stringify({
+    status: "active",
+    activeBuildId: "stale-tmux-45d71b",
+    artifactPath: staleTmuxRelease,
+  })}\n`);
+  const deployedRelease = join(stateDir, "releases", "build-c-committed");
+  mkdirSync(deployedRelease, { recursive: true });
+  writeFileSync(join(deployedRelease, "cli.js"), "#!/usr/bin/env node\n");
+  writeFileSync(join(deployedRelease, "build-meta.json"), `${JSON.stringify({
+    buildId: "build-c-committed",
+    gitSha: "4".repeat(40),
+    gitDirty: 0,
+  })}\n`);
+  writeFileSync(join(stateDir, "service.json"), `${JSON.stringify({
+    buildId: "build-c-committed",
+    artifactPath: deployedRelease,
+  })}\n`);
+
+  const { spawnSync } = await import("node:child_process");
+  const resolvedOut = spawnSync(process.execPath, [join(checkout, "bin", "kontrol.mjs")], {
+    cwd: checkout,
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      KONTROL_STATE_DIR: stateDir,
+      KONTROL_CLI_RESOLVE_ONLY: "true",
+    },
+    timeout: 15_000,
+  });
+  assert.equal(resolvedOut.status, 0, resolvedOut.stderr);
+  const parsed = JSON.parse(resolvedOut.stdout.trim());
+  assert.equal(parsed.source, "committed_service");
+  assert.equal(parsed.buildId, "build-c-committed");
+  assert.equal(parsed.artifactPath, realpathSync(deployedRelease));
   rmSync(checkout, { recursive: true, force: true });
 }
 
