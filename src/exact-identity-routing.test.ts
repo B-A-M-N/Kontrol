@@ -610,7 +610,7 @@ try {
       // Chrome daemon runs inside this unit test).
       const resetDb = openDatabase(stateDir);
       try {
-        resetDb.sqlite.prepare("update review_browser_profiles set auth_state = 'authenticated' where id = 'prof-qual-live'").run();
+        resetDb.sqlite.prepare("update review_browser_profiles set auth_state = 'authenticated', status = 'ready' where id = 'prof-qual-live'").run();
       } finally {
         resetDb.close();
       }

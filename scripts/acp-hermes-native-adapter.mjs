@@ -643,10 +643,11 @@ async function handle(req, res) {
   // Provider identity is derived from the EXACT private session home after it
   // is prepared, so a config.yaml change invalidates continuations while an
   // auth.json credential rotation does not.
-  run.providerGeneration = (run.hermesSessionHome && existsSync(join(run.hermesSessionHome, "config.yaml")))
-    ? providerGeneration(HERMES_RUNTIME_GENERATION, providerConfigFingerprint(run.hermesSessionHome))
+  const sessionEffectiveProfile = effectiveProviderProfile(run.hermesSessionHome)
+    ?? effectiveProviderProfile(HERMES_SANDBOX_HOME_PROFILE);
+  run.providerGeneration = sessionEffectiveProfile?.configSha256
+    ? providerGeneration(HERMES_RUNTIME_GENERATION, sessionEffectiveProfile.configSha256)
     : HERMES_RUNTIME_GENERATION;
-  const sessionEffectiveProfile = run.hermesSessionHome ? effectiveProviderProfile(run.hermesSessionHome) : undefined;
   run.executionIdentity = {
     agent_id: agentIdentity.agentId,
     runtime_instance_id: RUNTIME_INSTANCE_ID,
