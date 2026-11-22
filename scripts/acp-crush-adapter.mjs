@@ -211,29 +211,39 @@ async function main() {
 
 async function registerAgent() {
   // withRetry returns a boolean (fire-and-forget), but registration needs the
-  // actual Response to read the created agent id — so fetch directly here.
+  // actual Response to read the created agent id — so fetch directly here,
+  // retrying transient network errors (e.g. ECONNREFUSED while kontrol-core
+  // finishes binding on a simultaneous systemd target start).
   let identity = agentIdentity || await loadAgentIdentity(REGISTERED_AGENT_NAME);
   let lastErr = "";
-  for (let i = 0; i < 3; i++) {
-    const res = await fetch(`${KONTROL_ACP_URL}/agents/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", authorization: `Bearer ${AGENT_SECRET}`, ...identityHeaders(identity) },
-      body: JSON.stringify({
-        name: REGISTERED_AGENT_NAME,
-        url: `http://${ADAPTER_HOST}:${ADAPTER_PORT}`,
-        description: `ACP adapter wrapping the ${AGENT_BIN} coding agent`,
-        role: "agent",
-        capabilities: ["file-read", "file-write", "shell", "submit-review", "scheduled:read_only_audit", `agent:${AGENT_BIN}`],
-        ttlSeconds: Math.max(60, Math.floor(HEARTBEAT_INTERVAL_MS / 1000) + 30),
-        runtimeMetadata: {
-          adapter: "crush",
-          adapterGeneration: adapterGenerationId,
-          adapterBuildId: adapterBuildIdentity.buildId,
-          ...(adapterBuildIdentity.contentSha256 ? { adapterContentSha256: adapterBuildIdentity.contentSha256 } : {}),
-          ...(adapterBuildIdentity.artifactPath ? { adapterArtifactPath: adapterBuildIdentity.artifactPath } : {}),
-        },
-      }),
-    });
+  for (let i = 0; i < 15; i++) {
+    let res;
+    try {
+      res = await fetch(`${KONTROL_ACP_URL}/agents/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", authorization: `Bearer ${AGENT_SECRET}`, ...identityHeaders(identity) },
+        body: JSON.stringify({
+          name: REGISTERED_AGENT_NAME,
+          url: `http://${ADAPTER_HOST}:${ADAPTER_PORT}`,
+          description: `ACP adapter wrapping the ${AGENT_BIN} coding agent`,
+          role: "agent",
+          capabilities: ["file-read", "file-write", "shell", "submit-review", "scheduled:read_only_audit", `agent:${AGENT_BIN}`],
+          ttlSeconds: Math.max(60, Math.floor(HEARTBEAT_INTERVAL_MS / 1000) + 30),
+          runtimeMetadata: {
+            adapter: "crush",
+            adapterGeneration: adapterGenerationId,
+            adapterBuildId: adapterBuildIdentity.buildId,
+            ...(adapterBuildIdentity.contentSha256 ? { adapterContentSha256: adapterBuildIdentity.contentSha256 } : {}),
+            ...(adapterBuildIdentity.artifactPath ? { adapterArtifactPath: adapterBuildIdentity.artifactPath } : {}),
+          },
+        }),
+      });
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+      console.warn(`[adapter] register attempt ${i + 1} network error: ${lastErr}`);
+      await sleep(Math.min(500 * (i + 1), 3000));
+      continue;
+    }
     if (res.ok) {
       const json = await res.json();
       const credential = typeof json.agentCredential === "string" ? json.agentCredential : identity?.agentCredential;
@@ -251,7 +261,7 @@ async function registerAgent() {
       continue;
     }
     console.warn(`[adapter] register attempt ${i + 1} failed (${res.status}): ${lastErr}`);
-    await sleep(1000 * Math.pow(2, i));
+    await sleep(Math.min(1000 * (i + 1), 3000));
   }
   throw new Error(`Registration failed: ${lastErr}`);
 }
