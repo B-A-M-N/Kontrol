@@ -144,7 +144,7 @@ async function main(argv: string[]): Promise<void> {
     }
     case "qualify": {
       const { runQualificationCommand } = await import("./cli/qualification.js");
-      await runQualificationCommand(args.slice(1));
+      await runQualificationCommand(args);
       return;
     }
     case "tunnel": {
@@ -170,9 +170,11 @@ function normalizeCommand(command: string | undefined): Command {
   if (command === "review-loop") return "review-loop";
   if (command === "review") return "review";
   if (command === "message") return "message";
+  if (command === "worker") return "worker";
   if (command === "agent") return "agent";
   if (command === "ingress") return "ingress";
   if (command === "webui") return "webui";
+  if (command === "qualify") return "qualify";
   if (command === "tunnel") return "tunnel";
   if (command === "auth") return "auth";
   if (command === "help" || command === "--help" || command === "-h") return "help";
