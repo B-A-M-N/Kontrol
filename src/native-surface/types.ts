@@ -62,12 +62,16 @@ const IMPLEMENTED_SURFACE_ACTION_SET = new Set<string>(IMPLEMENTED_NATIVE_SURFAC
  * `dispatch_native_surface_host_action` entrypoint.
  *
  * Notice what is intentionally omitted:
+ * - generic unsolicited `prompt` / `tui.submit_prompt` is NOT advertised in the
+ *   default capability list because exact-session unsolicited prompt injection
+ *   is not yet wired (`hostActionFeatures.prompt` advertises
+ *   `{ messageReply: true, unsolicited: false }` and `kontrol.message.reply`
+ *   is advertised for explicit clarification replies).
  * - `cancel` / `tui.cancel_turn`: must NOT silently destroy a durable work session.
  * - local-subprocess lifecycle actions (`new_session`, `fork_session`, `set_mode`, etc.).
  */
 export const SUPPORTED_NATIVE_SURFACE_HOST_ACTION_KINDS = Object.freeze([
-  "prompt",
-  "tui.submit_prompt",
+  "kontrol.message.reply",
   "respond",
   "tui.select_permission",
   "deny_permission",
@@ -84,6 +88,24 @@ export type SupportedNativeSurfaceHostActionKind = (typeof SUPPORTED_NATIVE_SURF
 
 const SUPPORTED_HOST_ACTION_SET = new Set<string>(SUPPORTED_NATIVE_SURFACE_HOST_ACTION_KINDS);
 
+export type NativeSurfaceHostActionFeatures = {
+  readonly prompt: {
+    readonly messageReply: true;
+    readonly unsolicited: false;
+    readonly [key: string]: boolean;
+  };
+  readonly [key: string]: {
+    readonly [key: string]: boolean;
+  };
+};
+
+export const NATIVE_SURFACE_HOST_ACTION_FEATURES: NativeSurfaceHostActionFeatures = Object.freeze({
+  prompt: Object.freeze({
+    messageReply: true,
+    unsolicited: false,
+  }),
+});
+
 /**
  * Validated client capability advertised via MCP `initialize`
  * `capabilities.extensions["io.kontrol.nativeSurface"]`.
@@ -96,6 +118,7 @@ export interface NativeSurfaceCapability {
   hostActionSchemaVersion: typeof HOST_ACTION_SCHEMA_VERSION;
   surfaceActions: readonly ImplementedNativeSurfaceActionKind[];
   hostActions: readonly SupportedNativeSurfaceHostActionKind[];
+  hostActionFeatures: NativeSurfaceHostActionFeatures;
   /** Compatibility alias equal to `surfaceActions`. */
   actions: readonly ImplementedNativeSurfaceActionKind[];
 }
@@ -105,7 +128,7 @@ export interface NativeSurfaceCapability {
  * `capabilities.extensions["io.kontrol.nativeSurface"]`.
  */
 export function serverNativeSurfaceCapabilityAdvertisement(): {
-  [key: string]: string | number | boolean | string[];
+  [key: string]: string | number | boolean | string[] | NativeSurfaceHostActionFeatures;
 } {
   return {
     version: NATIVE_SURFACE_PROTOCOL_VERSION,
@@ -113,6 +136,7 @@ export function serverNativeSurfaceCapabilityAdvertisement(): {
     hostActionSchemaVersion: HOST_ACTION_SCHEMA_VERSION,
     surfaceActions: [...IMPLEMENTED_NATIVE_SURFACE_ACTION_KINDS],
     hostActions: [...SUPPORTED_NATIVE_SURFACE_HOST_ACTION_KINDS],
+    hostActionFeatures: NATIVE_SURFACE_HOST_ACTION_FEATURES,
     dispatchTool: NATIVE_SURFACE_DISPATCH_TOOL,
     authority: "kontrol",
   };
@@ -216,6 +240,7 @@ export function parseNativeSurfaceCapability(
     hostActionSchemaVersion: HOST_ACTION_SCHEMA_VERSION,
     surfaceActions,
     hostActions,
+    hostActionFeatures: NATIVE_SURFACE_HOST_ACTION_FEATURES,
     actions: surfaceActions,
   };
 }

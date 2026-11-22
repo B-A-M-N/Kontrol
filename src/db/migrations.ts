@@ -160,6 +160,7 @@ const migrations: Migration[] = [
   { version: 135, name: "qualification-receipt-assurance-class", up: migrateQualificationReceiptAssuranceClass },
   { version: 136, name: "corrective-qualification-receipt-assurance", up: migrateCorrectiveQualificationReceiptAssurance },
   { version: 137, name: "review-browser-provider-auth", up: migrateReviewBrowserProviderAuth },
+  { version: 138, name: "review-route-webui-provider", up: migrateReviewRouteWebuiProvider },
 ];
 
 function migrateWorkspaceGoals(sqlite: Database.Database): void {
@@ -3077,5 +3078,17 @@ function migrateReviewBrowserProviderAuth(sqlite: Database.Database): void {
       created_at,
       updated_at
     from review_browser_profiles;
+  `);
+}
+
+function migrateReviewRouteWebuiProvider(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "review_routes", "webui_provider", "text not null default 'chatgpt'");
+  sqlite.exec(`
+    update review_routes
+       set webui_provider = coalesce(
+         (select b.provider from webui_project_bindings b where b.id = review_routes.webui_project_binding_id),
+         'chatgpt'
+       )
+     where webui_project_binding_id is not null;
   `);
 }

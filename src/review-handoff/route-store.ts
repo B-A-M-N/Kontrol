@@ -3,6 +3,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import { reviewBrowserTurns, reviewHandoffs, reviewRoutes, reviewThreads, reviewThreadMessages, reviewerContexts, type ReviewHandoffRow, type ReviewRouteRow } from "../db/schema.js";
 import { validateRouteProjectBinding } from "../webui-projects/validation.js";
+import type { WebUiProviderId } from "../webui-projects/types.js";
 import { handoffInitialStatus, type ReviewRouteMode } from "../review-thread/conversation-policy.js";
 
 export type { ReviewRouteMode };
@@ -31,6 +32,7 @@ export interface ReviewRoute {
   deliveryPolicy: "explicit_user_action" | "inbox_only";
   deliveryTransport: ReviewDeliveryTransport;
   browserProfileId?: string;
+  webuiProvider?: WebUiProviderId;
   webuiProjectBindingId?: string;
   webuiProjectBindingRevision?: number;
   pinnedConversationId?: string;
@@ -84,6 +86,7 @@ export interface ConfigureReviewLoopInput {
   expectedRevision?: number;
   deliveryTransport?: ReviewDeliveryTransport;
   browserProfileId?: string;
+  webuiProvider?: WebUiProviderId;
   webuiProjectBindingId?: string;
   webuiProjectBindingRevision?: number;
   skillId?: string;
@@ -174,6 +177,7 @@ function rowToRoute(row: ReviewRouteRow): ReviewRoute {
     deliveryPolicy: row.deliveryPolicy as "explicit_user_action" | "inbox_only",
     deliveryTransport: row.deliveryTransport as ReviewDeliveryTransport,
     browserProfileId: row.browserProfileId ?? undefined,
+    webuiProvider: (row.webuiProvider as WebUiProviderId | undefined) ?? "chatgpt",
     webuiProjectBindingId: row.webuiProjectBindingId ?? undefined,
     webuiProjectBindingRevision: row.webuiProjectBindingRevision ?? undefined,
     pinnedConversationId: row.pinnedConversationId ?? undefined,
@@ -342,7 +346,12 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
       const requestedTransport = input.deliveryTransport ?? "mcp_app";
       const requestedProfileId = requestedTransport === "native_cdp" ? input.browserProfileId : undefined;
       if (requestedTransport === "native_cdp" && !requestedProfileId) throw new Error("Native CDP review delivery requires an explicitly selected browser profile.");
-      // P0.26 / Item #10: Project-bound routes require an explicit webuiProjectBindingRevision.
+      let requestedProvider: WebUiProviderId = (input.webuiProvider?.trim().toLowerCase() || "chatgpt") as WebUiProviderId;
+      if (input.webuiProvider !== undefined && !input.webuiProvider.trim()) {
+        throw new Error("webuiProvider must be a non-empty provider identifier when supplied.");
+      }
+      // P0.26 / Item #10: Project-bound routes require an explicit webuiProjectBindingRevision
+      // and must match the Project binding's provider.
       if (input.webuiProjectBindingId) {
         if (input.webuiProjectBindingRevision === undefined) {
           throw new Error("Project-bound review routes require an explicit webuiProjectBindingRevision.");
@@ -358,6 +367,12 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         if (!checked.ok) {
           throw new Error(`Invalid WebUI Project binding for review route (${checked.code}): ${checked.message}`);
         }
+        if (input.webuiProvider && requestedProvider !== checked.binding.provider) {
+          throw new Error(
+            `Review route webuiProvider "${requestedProvider}" does not match Project binding provider "${checked.binding.provider}".`,
+          );
+        }
+        requestedProvider = checked.binding.provider;
       }
       const now = new Date().toISOString();
       const configured = database.sqlite.transaction((): ReviewRoute => {
@@ -375,6 +390,7 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
             deliveryPolicy: "explicit_user_action",
             deliveryTransport: requestedTransport,
             browserProfileId: requestedProfileId ?? null,
+            webuiProvider: requestedProvider,
             webuiProjectBindingId: input.webuiProjectBindingId ?? null,
             webuiProjectBindingRevision: input.webuiProjectBindingRevision ?? null,
             pinnedConversationId: input.pinnedConversationId ?? null,
@@ -407,7 +423,12 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         const nextTransport = input.deliveryTransport ?? existing.deliveryTransport;
         const nextProfileId = nextTransport === "native_cdp" ? (input.browserProfileId ?? existing.browserProfileId) : undefined;
         if (nextTransport === "native_cdp" && !nextProfileId) throw new Error("Native CDP review delivery requires an explicitly selected browser profile.");
-        const changedTransport = nextTransport !== existing.deliveryTransport || nextProfileId !== existing.browserProfileId;
+        const nextProvider: WebUiProviderId = input.webuiProjectBindingId
+          ? requestedProvider
+          : ((input.webuiProvider?.trim().toLowerCase() || existing.webuiProvider || "chatgpt") as WebUiProviderId);
+        const changedTransport = nextTransport !== existing.deliveryTransport
+          || nextProfileId !== existing.browserProfileId
+          || nextProvider !== (existing.webuiProvider ?? "chatgpt");
         // Budget-only updates (when mode, transport, project binding, skill
         // provenance, and active status are unchanged and expectedRevision is
         // explicitly provided) update in place without superseding the route
@@ -454,6 +475,7 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
           mode: input.mode,
           deliveryTransport: nextTransport,
           browserProfileId: nextProfileId ?? null,
+          webuiProvider: nextProvider,
           webuiProjectBindingId: nextProjectBindingId ?? null,
           webuiProjectBindingRevision: nextProjectBindingRevision ?? null,
           pinnedConversationId: input.pinnedConversationId ?? null,

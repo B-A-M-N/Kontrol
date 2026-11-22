@@ -270,6 +270,121 @@ try {
   assert.equal(store.getById(rebound1.id)?.status, "superseded", "old binding is tombstoned as superseded");
   assert.equal(store.getById(active.id)?.webuiProjectKey, "g-p-proj0001", "historical turn binding retains original remote project key");
 
+  // P1 #4 & #5: Provider-scoped Project authorization (validateRouteProjectBinding consults
+  // review_browser_provider_auth, NOT legacy global review_browser_profiles), route.webuiProvider
+  // validation, and multi-provider getForWorkspaceSession ambiguity fail-closed behavior.
+  const { validateRouteProjectBinding } = await import("./validation.js");
+  const { createReviewRouteStore } = await import("../review-handoff/route-store.js");
+  db.sqlite.prepare(`
+    insert into review_browser_provider_auth (
+      profile_id, provider, auth_state, auth_revision, account_identity_sha256, account_identity_assurance, created_at, updated_at
+    ) values (
+      'prof-a', 'gemini', 'authenticated', 4, ?, 'verified', ?, ?
+    )
+  `).run("9".repeat(64), now, now);
+  const geminiBinding = store.createVerifiedBinding({
+    workspaceProjectId: "project_alpha1234",
+    browserProfileId: "prof-a",
+    provider: "gemini",
+    webuiProjectKey: "gem-proj-99",
+    webuiProjectUrl: "https://gemini.google.com/gem/99",
+    contextPolicyVersion: 1,
+    contextPolicySha256: "7".repeat(64),
+    memoryMode: "project_only",
+    sharingStatus: "private",
+    verifiedAuthRevision: 4,
+    verifiedAccountIdentitySha256: "9".repeat(64),
+    accountIdentityAssurance: "verified",
+  });
+  const validGemini = validateRouteProjectBinding({
+    database: db,
+    bindingId: geminiBinding.id,
+    expectedBindingRevision: geminiBinding.revision,
+    expectedBrowserProfileId: "prof-a",
+  });
+  assert.equal(validGemini.ok, true, `expected valid gemini binding, got: ${JSON.stringify(validGemini)}`);
+  if (validGemini.ok) {
+    assert.equal(validGemini.profileAuthRevision, 4, "must return provider-scoped authRevision (4), not legacy global profile authRevision (1)");
+  }
+
+  // Advancing Gemini provider authRevision in review_browser_provider_auth invalidates Gemini binding
+  db.sqlite.prepare(`
+    update review_browser_provider_auth set auth_revision = 5 where profile_id = 'prof-a' and provider = 'gemini'
+  `).run();
+  const staleGemini = validateRouteProjectBinding({
+    database: db,
+    bindingId: geminiBinding.id,
+  });
+  assert.equal(staleGemini.ok, false);
+  if (!staleGemini.ok) {
+    assert.equal(staleGemini.code, "webui_project_auth_revision_stale");
+  }
+  // Restore rev 4 for route test
+  db.sqlite.prepare(`
+    update review_browser_provider_auth set auth_revision = 4 where profile_id = 'prof-a' and provider = 'gemini'
+  `).run();
+
+  // getForWorkspaceSession fails closed (returns undefined) when both ChatGPT and Gemini bindings exist
+  // and caller did not specify provider, but succeeds when provider is specified!
+  db.db.insert(workspaceSessions).values({
+    id: "ws-multi-provider",
+    projectId: "project_alpha1234",
+    root: mainRepo,
+    mode: "checkout",
+    status: "active",
+    createdAt: now,
+    lastUsedAt: now,
+  }).run();
+  assert.equal(
+    store.getForWorkspaceSession("ws-multi-provider", "prof-a"),
+    undefined,
+    "getForWorkspaceSession without provider must fail closed when multiple provider bindings exist on the profile",
+  );
+  assert.equal(store.getForWorkspaceSession("ws-multi-provider", "prof-a", "gemini")?.id, geminiBinding.id);
+  assert.equal(store.getForWorkspaceSession("ws-multi-provider", "prof-a", "chatgpt")?.id, rebound2.id);
+
+  // reviewRoutes.configure rejects mismatched route.webuiProvider vs binding.provider
+  const routeStore = createReviewRouteStore(db);
+  db.db.insert(workSessions).values({
+    id: "wsess-gemini-route",
+    workspaceSessionId: "ws-multi-provider",
+    submittedBy: "owner-1",
+    title: "Gemini route test",
+    status: "in_progress",
+    completionPolicy: "webui_approval_required",
+    createdAt: now,
+    updatedAt: now,
+  }).run();
+  assert.throws(
+    () => routeStore.configure({
+      workSessionId: "wsess-gemini-route",
+      ownerPrincipalId: "owner-1",
+      ownerContextId: "ctx-1",
+      enabled: true,
+      mode: "persistent_project_thread",
+      maxReviewRounds: 3,
+      deliveryTransport: "native_cdp",
+      browserProfileId: "prof-a",
+      webuiProvider: "chatgpt",
+      webuiProjectBindingId: geminiBinding.id,
+      webuiProjectBindingRevision: geminiBinding.revision,
+    }),
+    /does not match Project binding provider "gemini"/,
+  );
+  const configuredGeminiRoute = routeStore.configure({
+    workSessionId: "wsess-gemini-route",
+    ownerPrincipalId: "owner-1",
+    ownerContextId: "ctx-1",
+    enabled: true,
+    mode: "persistent_project_thread",
+    maxReviewRounds: 3,
+    deliveryTransport: "native_cdp",
+    browserProfileId: "prof-a",
+    webuiProjectBindingId: geminiBinding.id,
+    webuiProjectBindingRevision: geminiBinding.revision,
+  });
+  assert.equal(configuredGeminiRoute.webuiProvider, "gemini");
+
   db.close();
   console.log("webui-projects/store.test.ts: all assertions passed");
 } finally {

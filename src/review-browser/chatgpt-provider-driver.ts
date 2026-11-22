@@ -3,24 +3,39 @@
  * controller-owned `ChatGptProjectDriver` and `ChatGptPageDriver` without
  * bypassing any Project policy, identity, or generation safety invariants.
  *
- * NOTE: `BrowserController` and `TurnDispatcher` continue to invoke
- * `ChatGptPageDriver`/`ChatGptProjectDriver` directly for the current ChatGPT
- * runtime until multi-provider dispatch cutover is enabled.
+ * Enforces:
+ * - Canonical `webuiProjectFingerprint("chatgpt", projectKey)` (never a divergent hash)
+ * - Strict `managedContextSha256` extracted ONLY from `<KONTROL_MANAGED_CONTEXT>`
+ *   via `extractManagedProjectContextBlock` (no whole-document fallback)
+ * - Distinct `verifyProjectIdentity()` vs full `verifyProjectPolicy()`
+ * - Provider authentication observation (`inspectAuthentication` + `authenticationStartUrl`)
  */
 
 import { createHash } from "node:crypto";
 import { ChatGptPageDriver } from "./chatgpt-page-driver.js";
 import { createChatGptProjectDriver } from "./chatgpt-project-driver.js";
 import { canonicalReviewerConversation, reviewerConversationFingerprint, type BoundReviewerTarget } from "./target-binding.js";
+import {
+  extractManagedProjectContextBlock,
+  webuiProjectFingerprint,
+} from "../webui-projects/context-policy.js";
 import type { ObservedWebUiProject, ObservedWebUiProjectPolicy } from "../webui-projects/service.js";
+import type { WebUiContextIsolationAssurance, WebUiProjectBinding } from "../webui-projects/types.js";
 import {
   WebUiProviderRegistry,
+  type ProviderAuthenticationObservation,
   type ProviderBrowserContext,
   type ProviderConversationObservation,
   type ProviderGenerationObservation,
   type ProviderProjectPolicyObservation,
   type WebUiProviderDriver,
 } from "./provider-driver.js";
+
+function computeContextIsolationAssurance(memoryMode: ProviderProjectPolicyObservation["memoryMode"]): WebUiContextIsolationAssurance {
+  if (memoryMode === "project_only" || memoryMode === "memory_disabled") return "verified";
+  if (memoryMode === "default") return "degraded";
+  return "unverified";
+}
 
 function toPolicyObservation(
   observed: (ObservedWebUiProject | ObservedWebUiProjectPolicy) & { composerReady?: boolean },
@@ -33,13 +48,21 @@ function toPolicyObservation(
     && Boolean(observed.canonicalUrl);
   const policy = observed as ObservedWebUiProjectPolicy;
   const managedInstructionsReadable = policy.instructionsReadable ?? typeof policy.instructionsText === "string";
-  const managedInstructionsSha256 = policy.managedContextSha256
-    ?? (typeof policy.instructionsText === "string"
-      ? createHash("sha256").update(policy.instructionsText).digest("hex")
-      : undefined);
+  // P1 #7: `managedContextSha256` MUST come strictly from the unambiguous
+  // extracted `<KONTROL_MANAGED_CONTEXT>` block — NEVER from hashing the whole
+  // `instructionsText` document.
+  let managedContextSha256 = policy.managedContextSha256;
+  if (!managedContextSha256 && typeof policy.instructionsText === "string") {
+    const extracted = extractManagedProjectContextBlock(policy.instructionsText);
+    if (extracted.found && !extracted.ambiguous) {
+      managedContextSha256 = extracted.sha256;
+    }
+  }
+  // P1 #6: Canonical project fingerprint shared with durable bindings.
   const projectFingerprint = observed.projectKey
-    ? createHash("sha256").update(`chatgpt:${observed.projectKey}`).digest("hex")
+    ? webuiProjectFingerprint("chatgpt", observed.projectKey)
     : undefined;
+  const memoryMode = observed.memoryMode ?? "unknown";
   return {
     provider: "chatgpt",
     ...(observed.canonicalUrl ? { projectUrl: observed.canonicalUrl } : {}),
@@ -49,10 +72,13 @@ function toPolicyObservation(
     verified,
     loginWall,
     identityAmbiguous,
-    memoryMode: observed.memoryMode ?? "unknown",
+    memoryMode,
+    contextIsolationAssurance: computeContextIsolationAssurance(memoryMode),
     sharingStatus: observed.sharingStatus ?? "unknown",
-    managedInstructionsReadable,
-    ...(managedInstructionsSha256 ? { managedInstructionsSha256 } : {}),
+    ...(policy.instructionsReadable !== undefined || typeof policy.instructionsText === "string"
+      ? { managedInstructionsReadable }
+      : {}),
+    ...(managedContextSha256 ? { managedContextSha256 } : {}),
     ...(observed.accountIdentitySha256 ? { accountIdentitySha256: observed.accountIdentitySha256 } : {}),
     accountIdentityAssurance: observed.accountIdentityAssurance === "verified" ? "verified" : "unverified",
     ...(authRevision !== undefined ? { authRevision } : {}),
@@ -83,6 +109,148 @@ function makeBoundTarget(input: {
 export class ChatGptProviderDriver implements WebUiProviderDriver {
   readonly provider = "chatgpt" as const;
 
+  authenticationStartUrl(): string {
+    return "https://chatgpt.com/";
+  }
+
+  async inspectAuthentication(input: {
+    context: ProviderBrowserContext;
+  }): Promise<ProviderAuthenticationObservation> {
+    const evaluated = await input.context.cdp.send<{
+      result?: {
+        value?: {
+          url?: string;
+          authenticated: boolean;
+          loginRequired: boolean;
+          verificationRequired: boolean;
+          unsupportedBrowser: boolean;
+          safeAccountId?: string;
+        };
+      };
+    }>("Runtime.evaluate", {
+      expression: `(() => {
+        const u = new URL(location.href);
+        if (u.hostname.toLowerCase() === 'accounts.google.com') {
+          return { url: u.href, authenticated: false, loginRequired: false, verificationRequired: false, unsupportedBrowser: true };
+        }
+        if (!/(^|\\.)chatgpt\\.com$/i.test(u.hostname)) {
+          return { url: u.href, authenticated: false, loginRequired: false, verificationRequired: false, unsupportedBrowser: false };
+        }
+        const body = (document.body?.innerText || '').toLowerCase();
+        const visible = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+        const composer = [...document.querySelectorAll('#prompt-textarea,[data-testid="prompt-textarea"],[contenteditable="true"][role="textbox"]')].some(visible);
+        const acctEl = document.querySelector('[data-testid="profile-button"][data-account-id],[data-testid="account-switcher"][data-account-id]');
+        const rawAcct = (acctEl?.getAttribute('data-account-id') || '').trim();
+        const safeAccountId = rawAcct && !rawAcct.includes('@') ? rawAcct.slice(0, 128) : '';
+        return {
+          url: u.href,
+          loginRequired: /^\\/(auth\\/(login|signin)|login)/.test(u.pathname),
+          verificationRequired: ['verify you are human', 'security check', 'complete the captcha'].some(x => body.includes(x)),
+          unsupportedBrowser: ['insecure browser', 'unsupported browser', 'browser may not be secure'].some(x => body.includes(x)),
+          authenticated: composer,
+          safeAccountId,
+        };
+      })()`,
+      returnByValue: true,
+    }, input.context.sessionId);
+
+    const val = evaluated.result?.value;
+    if (!val) {
+      return {
+        provider: "chatgpt",
+        state: "unknown",
+        accountIdentityAssurance: "unverified",
+        canonicalOrigin: "https://chatgpt.com",
+      };
+    }
+    let identityProviderRedirect = false;
+    let navigationUnconfirmed = false;
+    if (val.url) {
+      try {
+        const observedUrl = new URL(val.url);
+        if (observedUrl.hostname.toLowerCase() === "accounts.google.com") {
+          identityProviderRedirect = true;
+        } else if (!/(^|\.)chatgpt\.com$/i.test(observedUrl.hostname)) {
+          navigationUnconfirmed = true;
+        }
+      } catch {
+        navigationUnconfirmed = true;
+      }
+    }
+    if (val.unsupportedBrowser) {
+      return {
+        provider: "chatgpt",
+        state: "auth_blocked",
+        accountIdentityAssurance: "unverified",
+        canonicalOrigin: "https://chatgpt.com",
+        observedUrl: val.url,
+        unsupportedBrowser: true,
+        identityProviderRedirect,
+        navigationUnconfirmed,
+        reason: "identity_provider_unsupported_browser",
+      };
+    }
+    if (val.verificationRequired) {
+      return {
+        provider: "chatgpt",
+        state: "verification_required",
+        accountIdentityAssurance: "unverified",
+        canonicalOrigin: "https://chatgpt.com",
+        observedUrl: val.url,
+        identityProviderRedirect,
+        navigationUnconfirmed,
+        reason: "verification_required",
+      };
+    }
+    if (identityProviderRedirect) {
+      return {
+        provider: "chatgpt",
+        state: "auth_blocked",
+        accountIdentityAssurance: "unverified",
+        canonicalOrigin: "https://chatgpt.com",
+        observedUrl: val.url,
+        identityProviderRedirect: true,
+        navigationUnconfirmed,
+        reason: "identity_provider_rejected",
+      };
+    }
+    if (val.loginRequired) {
+      return {
+        provider: "chatgpt",
+        state: "login_required",
+        accountIdentityAssurance: "unverified",
+        canonicalOrigin: "https://chatgpt.com",
+        observedUrl: val.url,
+        identityProviderRedirect,
+        navigationUnconfirmed,
+        reason: "login_required",
+      };
+    }
+    if (val.authenticated && !navigationUnconfirmed) {
+      const accountIdentitySha256 = val.safeAccountId
+        ? createHash("sha256").update(`chatgpt-account-v1:${val.safeAccountId}`).digest("hex")
+        : undefined;
+      return {
+        provider: "chatgpt",
+        state: "authenticated",
+        ...(accountIdentitySha256 ? { accountIdentitySha256 } : {}),
+        accountIdentityAssurance: accountIdentitySha256 ? "verified" : "unverified",
+        canonicalOrigin: "https://chatgpt.com",
+        observedUrl: val.url,
+      };
+    }
+    return {
+      provider: "chatgpt",
+      state: navigationUnconfirmed ? "unknown" : "login_required",
+      accountIdentityAssurance: "unverified",
+      canonicalOrigin: "https://chatgpt.com",
+      observedUrl: val.url,
+      identityProviderRedirect,
+      navigationUnconfirmed,
+      reason: navigationUnconfirmed ? "navigation_unconfirmed" : "session_not_authenticated",
+    };
+  }
+
   async inspectCurrentProject(input: {
     context: ProviderBrowserContext;
     authRevision?: number;
@@ -94,7 +262,7 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
 
   async openProject(input: {
     context: ProviderBrowserContext;
-    binding: import("../webui-projects/types.js").WebUiProjectBinding;
+    binding: WebUiProjectBinding;
     authRevision?: number;
   }): Promise<ProviderProjectPolicyObservation> {
     const projectDriver = createChatGptProjectDriver(input.context.cdp, input.context.sessionId);
@@ -102,9 +270,9 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
     return toPolicyObservation(observed, input.authRevision);
   }
 
-  async verifyProject(input: {
+  async verifyProjectIdentity(input: {
     context: ProviderBrowserContext;
-    binding: import("../webui-projects/types.js").WebUiProjectBinding;
+    binding: WebUiProjectBinding;
     authRevision?: number;
   }): Promise<{ ok: boolean; reason?: string; observation: ProviderProjectPolicyObservation }> {
     const projectDriver = createChatGptProjectDriver(input.context.cdp, input.context.sessionId);
@@ -116,17 +284,111 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
     if (observation.identityAmbiguous) {
       return { ok: false, reason: "identity_ambiguous", observation };
     }
+    if (!observation.verified || !observation.projectId || !observation.projectUrl) {
+      return { ok: false, reason: "project_unverified", observation };
+    }
     if (input.binding.webuiProjectKey && observation.projectId !== input.binding.webuiProjectKey) {
       return { ok: false, reason: "project_identity_mismatch", observation };
     }
-    if (observation.sharingStatus === "shared") {
-      return { ok: false, reason: "project_shared_unsupported", observation };
+    if (
+      input.binding.projectFingerprint
+      && observation.projectFingerprint
+      && observation.projectFingerprint !== input.binding.projectFingerprint
+    ) {
+      return { ok: false, reason: "project_fingerprint_mismatch", observation };
     }
-    return {
-      ok: observation.verified,
-      ...(observation.verified ? {} : { reason: "project_unverified" }),
-      observation,
-    };
+    return { ok: true, observation };
+  }
+
+  async verifyProjectPolicy(input: {
+    context: ProviderBrowserContext;
+    binding: WebUiProjectBinding;
+    expectedAuthRevision?: number;
+    expectedAccountIdentitySha256?: string;
+    allowSharedProject?: boolean;
+    requireProjectOnlyIsolation?: boolean;
+  }): Promise<{ ok: boolean; reason?: string; observation: ProviderProjectPolicyObservation }> {
+    const projectDriver = createChatGptProjectDriver(input.context.cdp, input.context.sessionId);
+    const observed = await projectDriver.verifyProject(input.binding);
+    let policyObserved: ObservedWebUiProjectPolicy = observed;
+    if (observed.status === "verified_project") {
+      const instructionsText = await projectDriver.readProjectInstructions(input.binding);
+      if (typeof instructionsText !== "string") {
+        policyObserved = { ...observed, instructionsReadable: false };
+      } else {
+        const extracted = extractManagedProjectContextBlock(instructionsText);
+        policyObserved = {
+          ...observed,
+          instructionsReadable: true,
+          instructionsText,
+          managedContextSha256: extracted.found && !extracted.ambiguous ? extracted.sha256 : undefined,
+        };
+      }
+    }
+    const observation = toPolicyObservation(policyObserved, input.expectedAuthRevision ?? input.binding.verifiedAuthRevision);
+    if (observation.loginWall) {
+      return { ok: false, reason: "login_required", observation };
+    }
+    if (observation.identityAmbiguous) {
+      return { ok: false, reason: "identity_ambiguous", observation };
+    }
+    if (!observation.verified || !observation.projectId || !observation.projectUrl) {
+      return { ok: false, reason: "project_unverified", observation };
+    }
+    if (input.binding.webuiProjectKey && observation.projectId !== input.binding.webuiProjectKey) {
+      return { ok: false, reason: "project_identity_mismatch", observation };
+    }
+    if (
+      input.binding.projectFingerprint
+      && observation.projectFingerprint
+      && observation.projectFingerprint !== input.binding.projectFingerprint
+    ) {
+      return { ok: false, reason: "project_fingerprint_mismatch", observation };
+    }
+    if (
+      input.expectedAuthRevision !== undefined
+      && input.binding.verifiedAuthRevision !== undefined
+      && input.binding.verifiedAuthRevision !== input.expectedAuthRevision
+    ) {
+      return { ok: false, reason: "webui_project_auth_revision_stale", observation };
+    }
+    if (observation.sharingStatus === "shared") {
+      if (input.allowSharedProject !== true) {
+        return { ok: false, reason: "shared_project_not_allowed", observation };
+      }
+    } else if (observation.sharingStatus !== "private") {
+      return { ok: false, reason: "sharing_status_unverified", observation };
+    }
+    const requireIsolation = input.requireProjectOnlyIsolation !== false;
+    if (requireIsolation && observation.memoryMode !== "project_only" && observation.memoryMode !== "memory_disabled") {
+      return { ok: false, reason: "webui_project_memory_not_isolated", observation };
+    }
+    if (observation.accountIdentityAssurance !== "verified" || !observation.accountIdentitySha256) {
+      return { ok: false, reason: "webui_account_identity_unverified", observation };
+    }
+    const expectedAccountSha = input.expectedAccountIdentitySha256 ?? input.binding.verifiedAccountIdentitySha256;
+    if (expectedAccountSha && observation.accountIdentitySha256 !== expectedAccountSha) {
+      return { ok: false, reason: "webui_project_account_mismatch", observation };
+    }
+    if (!observation.managedInstructionsReadable) {
+      return { ok: false, reason: "webui_project_context_unverifiable", observation };
+    }
+    if (!observation.managedContextSha256 || observation.managedContextSha256 !== input.binding.contextPolicySha256) {
+      return { ok: false, reason: "webui_project_context_stale", observation };
+    }
+    return { ok: true, observation };
+  }
+
+  async verifyProject(input: {
+    context: ProviderBrowserContext;
+    binding: WebUiProjectBinding;
+    authRevision?: number;
+  }): Promise<{ ok: boolean; reason?: string; observation: ProviderProjectPolicyObservation }> {
+    return this.verifyProjectPolicy({
+      context: input.context,
+      binding: input.binding,
+      expectedAuthRevision: input.authRevision,
+    });
   }
 
   async createProject(input: {
@@ -147,7 +409,7 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
 
   async readManagedInstructions(input: {
     context: ProviderBrowserContext;
-    binding: import("../webui-projects/types.js").WebUiProjectBinding;
+    binding: WebUiProjectBinding;
   }): Promise<string | undefined> {
     const projectDriver = createChatGptProjectDriver(input.context.cdp, input.context.sessionId);
     return projectDriver.readProjectInstructions(input.binding);
@@ -155,7 +417,7 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
 
   async writeManagedInstructions(input: {
     context: ProviderBrowserContext;
-    binding: import("../webui-projects/types.js").WebUiProjectBinding;
+    binding: WebUiProjectBinding;
     instructions: string;
   }): Promise<void> {
     const projectDriver = createChatGptProjectDriver(input.context.cdp, input.context.sessionId);
@@ -164,7 +426,7 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
 
   async openProjectComposer(input: {
     context: ProviderBrowserContext;
-    binding: import("../webui-projects/types.js").WebUiProjectBinding;
+    binding: WebUiProjectBinding;
     authRevision?: number;
   }): Promise<ProviderProjectPolicyObservation> {
     const projectDriver = createChatGptProjectDriver(input.context.cdp, input.context.sessionId);

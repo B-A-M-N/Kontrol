@@ -84,10 +84,36 @@ export interface ReviewerBrowserProfileStore {
   listForOwner(ownerPrincipalId: string): ReviewerBrowserProfile[];
   profileDirectory(profileId: string): Promise<string>;
   getProviderAuth(profileId: string, provider: string): ReviewerBrowserProviderAuth | undefined;
+  /**
+   * Provider-native CAS authority: atomically increments the provider's own
+   * `auth_revision` in `review_browser_provider_auth` (fenced by physical
+   * `expectedBrowserGeneration` and optional `expectedProviderAuthRevision`)
+   * without mutating any other provider's auth revision.
+   */
+  completeProviderAuthentication(input: {
+    profileId: string;
+    provider: string;
+    expectedBrowserGeneration: number;
+    expectedProviderAuthRevision?: number;
+  }): ReviewerBrowserProviderAuth;
+  /**
+   * Provider-native CAS authority: records verified opaque account identity on
+   * `review_browser_provider_auth` under `(profile_id, provider, auth_revision)`
+   * CAS plus physical `expectedBrowserGeneration` fence.
+   */
+  recordProviderAccountIdentity(input: {
+    profileId: string;
+    provider: string;
+    expectedBrowserGeneration?: number;
+    expectedProviderAuthRevision: number;
+    accountIdentitySha256?: string;
+    assurance: "verified" | "unverified";
+  }): ReviewerBrowserProviderAuth;
   upsertProviderAuth(input: {
     profileId: string;
     provider: string;
     authState: ReviewerBrowserAuthState;
+    expectedProviderAuthRevision?: number;
     incrementRevision?: boolean;
     accountIdentitySha256?: string | null;
     accountIdentityAssurance?: "verified" | "unverified";
@@ -100,9 +126,9 @@ export interface ReviewerBrowserProfileStore {
     clearManualAuthOwner?: boolean;
     browserLaunch?: { product: string; remoteDebuggingEnabled: boolean; diagnostic?: string };
   }): ReviewerBrowserProfile;
-  /** P1.3: Atomically increment authRevision and commit authenticated state under one generation CAS. */
+  /** ChatGPT-only compatibility wrapper around `completeProviderAuthentication`. */
   completeAuthentication(input: { profileId: string; expectedGeneration: number; provider?: string }): ReviewerBrowserProfile;
-  /** Persist verified opaque account identity under generation + authRevision CAS. */
+  /** ChatGPT-only compatibility wrapper around `recordProviderAccountIdentity`. */
   recordAccountIdentity(input: {
     profileId: string;
     expectedGeneration: number;
@@ -228,6 +254,147 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
       }
       return undefined;
     },
+    completeProviderAuthentication(input) {
+      assertId(input.profileId);
+      const normProvider = input.provider.trim().toLowerCase();
+      if (!normProvider) throw new Error("Provider name is required.");
+      const now = new Date().toISOString();
+      return database.sqlite.transaction(() => {
+        const current = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, input.profileId)).get();
+        if (!current || current.generation !== input.expectedBrowserGeneration) {
+          throw new Error("Reviewer browser profile generation changed concurrently during provider authentication completion.");
+        }
+        const existingProviderRow = database.db.select().from(reviewBrowserProviderAuth)
+          .where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, normProvider)))
+          .get();
+        if (existingProviderRow) {
+          if (
+            input.expectedProviderAuthRevision !== undefined
+            && existingProviderRow.authRevision !== input.expectedProviderAuthRevision
+          ) {
+            throw new Error(
+              `Provider authentication revision changed concurrently for (${input.profileId}, ${normProvider}): expected ${input.expectedProviderAuthRevision}, actual ${existingProviderRow.authRevision}.`,
+            );
+          }
+          const nextRevision = existingProviderRow.authRevision + 1;
+          const updatedProvider = database.db.update(reviewBrowserProviderAuth).set({
+            authState: "authenticated",
+            authRevision: nextRevision,
+            accountIdentitySha256: null,
+            accountIdentityAssurance: "unverified",
+            lastVerifiedAt: now,
+            updatedAt: now,
+          }).where(and(
+            eq(reviewBrowserProviderAuth.profileId, input.profileId),
+            eq(reviewBrowserProviderAuth.provider, normProvider),
+            eq(reviewBrowserProviderAuth.authRevision, existingProviderRow.authRevision),
+          )).run();
+          if (updatedProvider.changes !== 1) {
+            throw new Error("Provider authentication completion lost its compare-and-swap.");
+          }
+        } else {
+          if (
+            input.expectedProviderAuthRevision !== undefined
+            && input.expectedProviderAuthRevision !== 0
+            && input.expectedProviderAuthRevision !== 1
+          ) {
+            throw new Error(
+              `Provider authentication row for (${input.profileId}, ${normProvider}) does not match expected revision ${input.expectedProviderAuthRevision}.`,
+            );
+          }
+          const initialNextRevision = input.expectedProviderAuthRevision === 1 ? 2 : 1;
+          database.db.insert(reviewBrowserProviderAuth).values({
+            profileId: input.profileId,
+            provider: normProvider,
+            authState: "authenticated",
+            authRevision: initialNextRevision,
+            accountIdentitySha256: null,
+            accountIdentityAssurance: "unverified",
+            lastVerifiedAt: now,
+            createdAt: now,
+            updatedAt: now,
+          }).run();
+        }
+
+        const providerRowAfter = database.db.select().from(reviewBrowserProviderAuth)
+          .where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, normProvider)))
+          .get()!;
+
+        // Update physical browser profile status and clear manual-auth handoff owner;
+        // ONLY mirror legacy global authRevision/account fields when provider === "chatgpt".
+        const updatedProfile = database.db.update(reviewBrowserProfiles).set({
+          status: "ready",
+          ...(normProvider === "chatgpt" ? {
+            authState: "authenticated",
+            authRevision: providerRowAfter.authRevision,
+            accountIdentitySha256: null,
+            accountIdentityAssurance: "unverified",
+          } : {}),
+          lastVerifiedAt: now,
+          manualAuthPid: null,
+          manualAuthProcessStartIdentity: null,
+          manualAuthBootIdentity: null,
+          manualAuthGeneration: null,
+          updatedAt: now,
+        }).where(and(
+          eq(reviewBrowserProfiles.id, current.id),
+          eq(reviewBrowserProfiles.generation, current.generation),
+        )).run();
+        if (updatedProfile.changes !== 1) {
+          throw new Error("Reviewer browser profile generation changed concurrently during provider authentication completion.");
+        }
+        return fromProviderAuthRow(providerRowAfter);
+      })();
+    },
+    recordProviderAccountIdentity(input) {
+      assertId(input.profileId);
+      const normProvider = input.provider.trim().toLowerCase();
+      if (!normProvider) throw new Error("Provider name is required.");
+      const now = new Date().toISOString();
+      const sha = input.assurance === "verified" && input.accountIdentitySha256?.trim()
+        ? input.accountIdentitySha256.trim()
+        : null;
+      const assurance = sha ? "verified" : "unverified";
+      return database.sqlite.transaction(() => {
+        const current = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, input.profileId)).get();
+        if (!current || (input.expectedBrowserGeneration !== undefined && current.generation !== input.expectedBrowserGeneration)) {
+          throw new Error("Reviewer browser profile generation changed concurrently during provider account identity recording.");
+        }
+        const existingProviderRow = database.db.select().from(reviewBrowserProviderAuth)
+          .where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, normProvider)))
+          .get();
+        if (!existingProviderRow || existingProviderRow.authRevision !== input.expectedProviderAuthRevision) {
+          throw new Error("Provider authRevision changed concurrently during provider account identity recording.");
+        }
+        const updatedProvider = database.db.update(reviewBrowserProviderAuth).set({
+          accountIdentitySha256: sha,
+          accountIdentityAssurance: assurance,
+          updatedAt: now,
+        }).where(and(
+          eq(reviewBrowserProviderAuth.profileId, input.profileId),
+          eq(reviewBrowserProviderAuth.provider, normProvider),
+          eq(reviewBrowserProviderAuth.authRevision, input.expectedProviderAuthRevision),
+        )).run();
+        if (updatedProvider.changes !== 1) {
+          throw new Error("Provider account identity recording lost its compare-and-swap.");
+        }
+        if (normProvider === "chatgpt") {
+          database.db.update(reviewBrowserProfiles).set({
+            accountIdentitySha256: sha,
+            accountIdentityAssurance: assurance,
+            updatedAt: now,
+          }).where(and(
+            eq(reviewBrowserProfiles.id, current.id),
+            eq(reviewBrowserProfiles.generation, current.generation),
+          )).run();
+        }
+        return fromProviderAuthRow(
+          database.db.select().from(reviewBrowserProviderAuth)
+            .where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, normProvider)))
+            .get()!,
+        );
+      })();
+    },
     upsertProviderAuth(input) {
       assertId(input.profileId);
       const normProvider = input.provider.trim().toLowerCase();
@@ -236,6 +403,14 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
       const existing = database.db.select().from(reviewBrowserProviderAuth)
         .where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, normProvider)))
         .get();
+      if (
+        input.expectedProviderAuthRevision !== undefined
+        && (existing?.authRevision ?? 0) !== input.expectedProviderAuthRevision
+      ) {
+        throw new Error(
+          `Provider authRevision mismatch for (${input.profileId}, ${normProvider}): expected ${input.expectedProviderAuthRevision}, actual ${existing?.authRevision ?? 0}.`,
+        );
+      }
       const nextRevision = existing
         ? (input.incrementRevision ? existing.authRevision + 1 : existing.authRevision)
         : 1;
@@ -309,76 +484,56 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
       return fromRow(nextProfile);
     },
     completeAuthentication(input) {
-      const current = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, input.profileId)).get();
-      if (!current || current.generation !== input.expectedGeneration) {
-        throw new Error("Reviewer browser profile generation changed concurrently during authentication completion.");
+      const requestedProvider = input.provider?.trim().toLowerCase() || "chatgpt";
+      if (requestedProvider !== "chatgpt") {
+        throw new Error(
+          `completeAuthentication is a ChatGPT-only compatibility wrapper (got provider="${requestedProvider}"); use completeProviderAuthentication for multi-provider authentication.`,
+        );
       }
-      const now = new Date().toISOString();
-      const nextAuthRevision = current.authRevision + 1;
-      const updated = database.db.update(reviewBrowserProfiles).set({
-        authRevision: nextAuthRevision,
-        status: "ready",
-        authState: "authenticated",
-        accountIdentitySha256: null,
-        accountIdentityAssurance: "unverified",
-        lastVerifiedAt: now,
-        manualAuthPid: null,
-        manualAuthProcessStartIdentity: null,
-        manualAuthBootIdentity: null,
-        manualAuthGeneration: null,
-        updatedAt: now,
-      }).where(and(
-        eq(reviewBrowserProfiles.id, current.id),
-        eq(reviewBrowserProfiles.generation, current.generation),
-      )).run();
-      if (updated.changes !== 1) {
-        throw new Error("Reviewer browser profile completeAuthentication lost its compare-and-swap.");
-      }
-      syncProviderAuth({
-        profileId: current.id,
-        provider: input.provider?.trim().toLowerCase() || "chatgpt",
-        authState: "authenticated",
-        authRevision: nextAuthRevision,
-        accountIdentitySha256: null,
-        accountIdentityAssurance: "unverified",
-        lastVerifiedAt: now,
-        now,
+      this.completeProviderAuthentication({
+        profileId: input.profileId,
+        provider: "chatgpt",
+        expectedBrowserGeneration: input.expectedGeneration,
       });
-      return fromRow(database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, current.id)).get()!);
+      return fromRow(database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, input.profileId)).get()!);
     },
     recordAccountIdentity(input) {
+      const requestedProvider = input.provider?.trim().toLowerCase() || "chatgpt";
+      if (requestedProvider !== "chatgpt") {
+        throw new Error(
+          `recordAccountIdentity is a ChatGPT-only compatibility wrapper (got provider="${requestedProvider}"); use recordProviderAccountIdentity for multi-provider account identity.`,
+        );
+      }
+      // Ensure the ChatGPT provider-auth row exists with matching revision (for raw SQLite test fixtures)
       const current = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, input.profileId)).get();
       if (!current || current.generation !== input.expectedGeneration || current.authRevision !== input.expectedAuthRevision) {
         throw new Error("Reviewer browser profile generation or authRevision changed concurrently during account identity recording.");
       }
-      const now = new Date().toISOString();
-      const sha = input.assurance === "verified" && input.accountIdentitySha256?.trim()
-        ? input.accountIdentitySha256.trim()
-        : null;
-      const assurance = sha ? "verified" : "unverified";
-      const updated = database.db.update(reviewBrowserProfiles).set({
-        accountIdentitySha256: sha,
-        accountIdentityAssurance: assurance,
-        updatedAt: now,
-      }).where(and(
-        eq(reviewBrowserProfiles.id, current.id),
-        eq(reviewBrowserProfiles.generation, current.generation),
-        eq(reviewBrowserProfiles.authRevision, current.authRevision),
-      )).run();
-      if (updated.changes !== 1) {
-        throw new Error("Reviewer browser profile recordAccountIdentity lost its compare-and-swap.");
+      const existingProviderRow = database.db.select().from(reviewBrowserProviderAuth)
+        .where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, "chatgpt")))
+        .get();
+      if (!existingProviderRow) {
+        const now = new Date().toISOString();
+        syncProviderAuth({
+          profileId: current.id,
+          provider: "chatgpt",
+          authState: current.authState as ReviewerBrowserAuthState,
+          authRevision: current.authRevision,
+          accountIdentitySha256: current.accountIdentitySha256,
+          accountIdentityAssurance: current.accountIdentityAssurance === "verified" ? "verified" : "unverified",
+          lastVerifiedAt: current.lastVerifiedAt,
+          now,
+        });
       }
-      syncProviderAuth({
-        profileId: current.id,
-        provider: input.provider?.trim().toLowerCase() || "chatgpt",
-        authState: current.authState as ReviewerBrowserAuthState,
-        authRevision: current.authRevision,
-        accountIdentitySha256: sha,
-        accountIdentityAssurance: assurance,
-        lastVerifiedAt: current.lastVerifiedAt,
-        now,
+      this.recordProviderAccountIdentity({
+        profileId: input.profileId,
+        provider: "chatgpt",
+        expectedBrowserGeneration: input.expectedGeneration,
+        expectedProviderAuthRevision: input.expectedAuthRevision,
+        accountIdentitySha256: input.accountIdentitySha256,
+        assurance: input.assurance,
       });
-      return fromRow(database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, current.id)).get()!);
+      return fromRow(database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, input.profileId)).get()!);
     },
   };
 }

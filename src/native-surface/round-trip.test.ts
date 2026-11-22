@@ -640,6 +640,76 @@ try {
   });
   assert.equal(reqIdNoteConflict.payload?.result?.isError, true, "reusing hostAction.requestId with different payload must fail");
 
+  // Adversarial P2 #12: Two distinct work sessions both sending requestId=1 with nested
+  // payload.sessionId (and no outer workSessionId) MUST succeed independently (never
+  // colliding on "native-host:global:..."), while same session + requestId=1 + different
+  // content still conflicts!
+  const secondWorkSession = createWorkSessionManager(dbHandle).create({
+    workspaceSessionId: workspaceId,
+    submittedBy: "tunnel-reviewer",
+    title: "Second native surface session for requestId scope check",
+    completionPolicy: "webui_approval_required",
+  });
+  const secondRegistry = createAgentRegistryManager(dbHandle);
+  secondRegistry.createRun({
+    agentId,
+    agentName: "hermes-live",
+    workSessionId: secondWorkSession.id,
+    workspaceSessionId: workspaceId,
+    inputTask: "Second session task",
+    status: "running",
+  });
+  secondRegistry.close();
+  const nestedNoteSession1 = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "kontrol.reviewer.note",
+        requestId: 1,
+        payload: {
+          sessionId: workSessionId,
+          text: "Session 1 nested requestId=1 note",
+        },
+      },
+      workspaceId,
+    },
+  });
+  assert.notEqual(nestedNoteSession1.payload?.result?.isError, true, `nested session 1 requestId=1 failed: ${JSON.stringify(nestedNoteSession1.payload)}`);
+  const nestedNoteSession2 = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "kontrol.reviewer.note",
+        requestId: 1,
+        payload: {
+          sessionId: secondWorkSession.id,
+          text: "Session 2 nested requestId=1 note (distinct content!)",
+        },
+      },
+      workspaceId,
+    },
+  });
+  assert.notEqual(
+    nestedNoteSession2.payload?.result?.isError,
+    true,
+    `nested session 2 requestId=1 must not collide with session 1: ${JSON.stringify(nestedNoteSession2.payload)}`,
+  );
+  const nestedNoteSession1Conflict = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "kontrol.reviewer.note",
+        requestId: 1,
+        payload: {
+          sessionId: workSessionId,
+          text: "Conflicting text for session 1 requestId=1",
+        },
+      },
+      workspaceId,
+    },
+  });
+  assert.equal(nestedNoteSession1Conflict.payload?.result?.isError, true, "same nested session + same requestId + different text must conflict");
+
   // Adversarial P1 #3: generic ACP permission long-poll (POST /acp/runs/:id/events with
   // approval_requested AND GET /acp/approvals/:id/decision) MUST wake IMMEDIATELY on
   // cancel_permission with { status: "cancelled", decision: null, option_id: null }!

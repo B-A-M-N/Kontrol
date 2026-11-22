@@ -1109,6 +1109,7 @@ export const reviewRoutes = sqliteTable("review_routes", {
   deliveryPolicy: text("delivery_policy").notNull().default("explicit_user_action"),
   deliveryTransport: text("delivery_transport").notNull().default("mcp_app"),
   browserProfileId: text("browser_profile_id"),
+  webuiProvider: text("webui_provider").notNull().default("chatgpt"),
   webuiProjectBindingId: text("webui_project_binding_id"),
   webuiProjectBindingRevision: integer("webui_project_binding_revision"),
   pinnedConversationId: text("pinned_conversation_id"),

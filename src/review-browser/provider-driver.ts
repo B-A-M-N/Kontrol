@@ -4,9 +4,9 @@
  * Kontrol retains 100% of workflow authority (work sessions, review routes,
  * review threads, submissions, approvals, worker execution identities, and
  * continuations). Provider drivers own ONLY browser-transport operations
- * (project policy inspection/creation, managed instructions, conversation
- * creation/restoration, prompt submission, and generation observation) for
- * a specific WebUI provider.
+ * (authentication inspection, project identity/policy inspection & creation,
+ * managed instructions, conversation creation/restoration, prompt submission,
+ * and generation observation) for a specific WebUI provider.
  *
  * Every driver operation receives a controller-owned `ProviderBrowserContext`
  * bound to a specific profile, browser generation, CDP client, target, and
@@ -15,9 +15,11 @@
 
 import type { CdpClient } from "./cdp-client.js";
 import type {
+  WebUiContextIsolationAssurance,
   WebUiProjectBinding,
   WebUiProjectMemoryMode,
   WebUiProjectSharingStatus,
+  WebUiProviderId,
 } from "../webui-projects/types.js";
 import type {
   GenerationState,
@@ -25,7 +27,7 @@ import type {
   TurnBaseline,
 } from "./chatgpt-page-driver.js";
 
-export type WebUiBrowserProviderId = "chatgpt" | "gemini" | "claude" | (string & {});
+export type WebUiBrowserProviderId = WebUiProviderId;
 
 /**
  * Controller-owned browser transport handle passed into provider drivers.
@@ -41,13 +43,39 @@ export interface ProviderBrowserContext {
 }
 
 /**
+ * Provider-scoped login & opaque account identity observation returned after
+ * manual Chrome authentication handoff or session check.
+ */
+export interface ProviderAuthenticationObservation {
+  provider: WebUiProviderId;
+  state:
+    | "authenticated"
+    | "login_required"
+    | "verification_required"
+    | "auth_blocked"
+    | "unknown";
+  accountIdentitySha256?: string;
+  accountIdentityAssurance: "verified" | "unverified";
+  canonicalOrigin?: string;
+  observedUrl?: string;
+  unsupportedBrowser?: boolean;
+  identityProviderRedirect?: boolean;
+  navigationUnconfirmed?: boolean;
+  reason?: string;
+}
+
+/**
  * Full project + isolation policy observation returned by a provider driver.
- * Carries all security/isolation signals required by Kontrol's Project binding
- * verification (account identity, assurance, auth revision, sharing, memory
- * mode, managed instructions readability/hash, and project fingerprint).
+ *
+ * Note on `managedContextSha256`:
+ *   Must be the SHA-256 of the unambiguous extracted `<KONTROL_MANAGED_CONTEXT>`
+ *   block ONLY — NEVER a fallback hash of the whole instructions document. If
+ *   instructions are readable (`managedInstructionsReadable === true`) but the
+ *   managed block is absent or ambiguous, `managedContextSha256` MUST be
+ *   `undefined` and `verifyProjectPolicy()` MUST fail closed.
  */
 export interface ProviderProjectPolicyObservation {
-  provider: WebUiBrowserProviderId;
+  provider: WebUiProviderId;
   projectUrl?: string;
   projectId?: string;
   projectName?: string;
@@ -56,9 +84,10 @@ export interface ProviderProjectPolicyObservation {
   loginWall?: boolean;
   identityAmbiguous?: boolean;
   memoryMode: WebUiProjectMemoryMode;
+  contextIsolationAssurance: WebUiContextIsolationAssurance;
   sharingStatus: WebUiProjectSharingStatus;
   managedInstructionsReadable?: boolean;
-  managedInstructionsSha256?: string;
+  managedContextSha256?: string;
   accountIdentitySha256?: string;
   accountIdentityAssurance: "verified" | "unverified";
   authRevision?: number;
@@ -69,7 +98,7 @@ export interface ProviderProjectPolicyObservation {
 export type ProviderProjectObservation = ProviderProjectPolicyObservation;
 
 export interface ProviderConversationObservation {
-  provider: WebUiBrowserProviderId;
+  provider: WebUiProviderId;
   conversationUrl: string;
   conversationKey: string;
   conversationFingerprint?: string;
@@ -86,7 +115,15 @@ export interface ProviderGenerationObservation {
 }
 
 export interface WebUiProviderDriver {
-  readonly provider: WebUiBrowserProviderId;
+  readonly provider: WebUiProviderId;
+
+  /** Canonical URL opened when verifying or initiating provider authentication. */
+  authenticationStartUrl(): string;
+
+  /** Inspect current page/session for provider login state and opaque account ID. */
+  inspectAuthentication(input: {
+    context: ProviderBrowserContext;
+  }): Promise<ProviderAuthenticationObservation>;
 
   inspectCurrentProject(input: {
     context: ProviderBrowserContext;
@@ -99,6 +136,34 @@ export interface WebUiProviderDriver {
     authRevision?: number;
   }): Promise<ProviderProjectPolicyObservation>;
 
+  /**
+   * Identity-only verification: proves `provider`, `projectId`, `projectUrl`,
+   * and canonical `projectFingerprint` (`webuiProjectFingerprint(provider, projectId)`).
+   * Does NOT assert full isolation/context policy (use `verifyProjectPolicy` for that).
+   */
+  verifyProjectIdentity(input: {
+    context: ProviderBrowserContext;
+    binding: WebUiProjectBinding;
+    authRevision?: number;
+  }): Promise<{ ok: boolean; reason?: string; observation: ProviderProjectPolicyObservation }>;
+
+  /**
+   * Full Project policy gate: proves identity (`provider`, `projectId`,
+   * `projectUrl`, `projectFingerprint`), `authRevision`, verified matching
+   * `accountIdentitySha256`, `sharingStatus === "private"` (unless explicitly
+   * allowed), `memoryMode` (`project_only` / `memory_disabled`), readable
+   * instructions, and exact extracted `managedContextSha256 === binding.contextPolicySha256`.
+   */
+  verifyProjectPolicy(input: {
+    context: ProviderBrowserContext;
+    binding: WebUiProjectBinding;
+    expectedAuthRevision?: number;
+    expectedAccountIdentitySha256?: string;
+    allowSharedProject?: boolean;
+    requireProjectOnlyIsolation?: boolean;
+  }): Promise<{ ok: boolean; reason?: string; observation: ProviderProjectPolicyObservation }>;
+
+  /** Compatibility alias delegating to `verifyProjectPolicy`. */
   verifyProject(input: {
     context: ProviderBrowserContext;
     binding: WebUiProjectBinding;
@@ -170,17 +235,17 @@ export interface WebUiProviderDriver {
  * to their transport driver implementations. Fails closed on unknown providers.
  */
 export class WebUiProviderRegistry {
-  private readonly drivers = new Map<WebUiBrowserProviderId, WebUiProviderDriver>();
+  private readonly drivers = new Map<WebUiProviderId, WebUiProviderDriver>();
 
   register(driver: WebUiProviderDriver): void {
     this.drivers.set(driver.provider, driver);
   }
 
-  get(provider: WebUiBrowserProviderId): WebUiProviderDriver | undefined {
+  get(provider: WebUiProviderId): WebUiProviderDriver | undefined {
     return this.drivers.get(provider);
   }
 
-  require(provider: WebUiBrowserProviderId): WebUiProviderDriver {
+  require(provider: WebUiProviderId): WebUiProviderDriver {
     const driver = this.drivers.get(provider);
     if (!driver) {
       throw new Error(`Unsupported WebUI browser provider "${provider}": no provider driver is registered.`);
@@ -188,7 +253,7 @@ export class WebUiProviderRegistry {
     return driver;
   }
 
-  listProviders(): WebUiBrowserProviderId[] {
+  listProviders(): WebUiProviderId[] {
     return [...this.drivers.keys()];
   }
 }

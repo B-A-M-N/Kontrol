@@ -2,7 +2,9 @@
  * First-class local workspace project <-> WebUI Project binding domain types.
  */
 
-export type WebUiProjectProvider = "chatgpt";
+export type WebUiProviderId = "chatgpt" | "gemini" | "claude" | (string & {});
+
+export type WebUiProjectProvider = WebUiProviderId;
 
 export type WebUiProjectBindingStatus =
   | "unbound"
@@ -75,6 +77,7 @@ export type BrowserProfileResolutionResult =
     ok: true;
     code: "webui_profile_ready";
     profileId: string;
+    provider: WebUiProviderId;
     ownerPrincipalId: string;
     authRevision: number;
     authState: string;
@@ -91,6 +94,7 @@ export type BrowserProfileResolutionResult =
       | "webui_setup_required";
     message: string;
     profileId?: string;
+    provider?: WebUiProviderId;
   };
 
 export type WebUiProjectSetupStatus =

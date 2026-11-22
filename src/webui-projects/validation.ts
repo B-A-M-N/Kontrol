@@ -8,10 +8,11 @@
  *   - authorizeWebUiTurn() / authorizeWebUiInspection()
  */
 import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import {
   reviewBrowserProfiles,
+  reviewBrowserProviderAuth,
   webuiProjectBindings,
   workspaceProjects,
   workspaceSessions,
@@ -23,8 +24,10 @@ import { createWebUiProjectBindingStore } from "./store.js";
 /**
  * Shared exact-turn Project-policy receipt hash computed after live
  * `verifyWebUiProjectPolicy()` succeeds at dispatch and verified at settlement.
+ * Explicitly binds `provider` as material security context.
  */
 export function computeProjectPolicyReceipt(input: {
+  provider?: string;
   projectKey: string;
   bindingId: string;
   bindingRevision: number;
@@ -36,8 +39,10 @@ export function computeProjectPolicyReceipt(input: {
   accountIdentitySha256?: string;
   conversationPolicy: "fresh" | "pinned";
 }): string {
+  const provider = input.provider?.trim().toLowerCase() || "chatgpt";
   return createHash("sha256").update(JSON.stringify({
-    v: 2,
+    v: 3,
+    provider,
     projectKey: input.projectKey,
     bindingId: input.bindingId,
     bindingRevision: input.bindingRevision,
@@ -154,41 +159,79 @@ export function validateRouteProjectBinding(
       message: `Browser profile "${binding.browserProfileId}" for binding ${binding.id} does not exist.`,
     };
   }
-  if (binding.verifiedAuthRevision === undefined || binding.verifiedAuthRevision !== profile.authRevision) {
+  const bindingProvider = (binding.provider || "chatgpt").trim().toLowerCase();
+  const providerAuthRow = input.database.db.select().from(reviewBrowserProviderAuth)
+    .where(and(
+      eq(reviewBrowserProviderAuth.profileId, binding.browserProfileId),
+      eq(reviewBrowserProviderAuth.provider, bindingProvider),
+    ))
+    .get();
+  // Authoritative provider-scoped authentication & account identity (P1 #4):
+  // review_browser_provider_auth is the primary authority for (profileId, binding.provider).
+  // Legacy fallback to review_browser_profiles is permitted ONLY for "chatgpt" when
+  // no provider-auth row was seeded yet (e.g., raw SQLite test fixtures).
+  if (!providerAuthRow && bindingProvider !== "chatgpt") {
+    return {
+      ok: false,
+      code: "webui_auth_required",
+      message: `Browser profile "${binding.browserProfileId}" has no authenticated session for provider "${bindingProvider}".`,
+    };
+  }
+  const authAuthority = providerAuthRow
+    ? {
+        authState: providerAuthRow.authState,
+        authRevision: providerAuthRow.authRevision,
+        accountIdentitySha256: providerAuthRow.accountIdentitySha256,
+        accountIdentityAssurance: providerAuthRow.accountIdentityAssurance,
+      }
+    : {
+        authState: profile.authState,
+        authRevision: profile.authRevision,
+        accountIdentitySha256: profile.accountIdentitySha256,
+        accountIdentityAssurance: profile.accountIdentityAssurance,
+      };
+  if (["manual_auth_required", "manual_auth_in_progress", "handoff_pending", "auth_blocked"].includes(authAuthority.authState)) {
+    return {
+      ok: false,
+      code: authAuthority.authState === "auth_blocked" ? "webui_auth_blocked" : "webui_auth_required",
+      message: `Browser profile "${binding.browserProfileId}" authentication for provider "${bindingProvider}" is ${authAuthority.authState}; manual recovery required.`,
+    };
+  }
+  if (binding.verifiedAuthRevision === undefined || binding.verifiedAuthRevision !== authAuthority.authRevision) {
     return {
       ok: false,
       code: "webui_project_auth_revision_stale",
-      message: `WebUI Project binding ${binding.id} verified auth revision (${binding.verifiedAuthRevision ?? "none"}) does not match profile auth revision (${profile.authRevision}); re-verification required.`,
+      message: `WebUI Project binding ${binding.id} verified auth revision (${binding.verifiedAuthRevision ?? "none"}) does not match provider "${bindingProvider}" auth revision (${authAuthority.authRevision}); re-verification required.`,
     };
   }
   // Account-identity enforcement: automatic supervision requires positively verified,
-  // matching account identity on both browser profile and Project binding.
-  const profileAccountVerified = profile.accountIdentityAssurance === "verified" && Boolean(profile.accountIdentitySha256);
+  // matching account identity on both provider-auth and Project binding.
+  const profileAccountVerified = authAuthority.accountIdentityAssurance === "verified" && Boolean(authAuthority.accountIdentitySha256);
   const bindingAccountVerified = binding.accountIdentityAssurance === "verified" && Boolean(binding.verifiedAccountIdentitySha256);
   if (input.requireVerifiedAccountIdentity !== false) {
     if (!profileAccountVerified || !bindingAccountVerified) {
       return {
         ok: false,
         code: "webui_account_identity_unverified",
-        message: `WebUI Project binding ${binding.id} or browser profile "${binding.browserProfileId}" does not have a positively verified account identity; re-verify in browser first.`,
+        message: `WebUI Project binding ${binding.id} or provider "${bindingProvider}" on browser profile "${binding.browserProfileId}" does not have a positively verified account identity; re-verify in browser first.`,
       };
     }
-    if (profile.accountIdentitySha256 !== binding.verifiedAccountIdentitySha256) {
+    if (authAuthority.accountIdentitySha256 !== binding.verifiedAccountIdentitySha256) {
       return {
         ok: false,
         code: "webui_project_account_mismatch",
-        message: `WebUI Project binding ${binding.id} verified account identity does not match current browser profile account; re-verification required.`,
+        message: `WebUI Project binding ${binding.id} verified account identity does not match current provider "${bindingProvider}" account on browser profile; re-verification required.`,
       };
     }
   } else if (
-    profile.accountIdentitySha256
+    authAuthority.accountIdentitySha256
     && binding.verifiedAccountIdentitySha256
-    && profile.accountIdentitySha256 !== binding.verifiedAccountIdentitySha256
+    && authAuthority.accountIdentitySha256 !== binding.verifiedAccountIdentitySha256
   ) {
     return {
       ok: false,
       code: "webui_project_account_mismatch",
-      message: `WebUI Project binding ${binding.id} verified account identity does not match current browser profile account; re-verification required.`,
+      message: `WebUI Project binding ${binding.id} verified account identity does not match current provider "${bindingProvider}" account on browser profile; re-verification required.`,
     };
   }
   if (input.requireVerifiedIsolation !== false) {
@@ -222,5 +265,5 @@ export function validateRouteProjectBinding(
       message: `WebUI Project binding ${binding.id} is no longer active.`,
     };
   }
-  return { ok: true, binding, profileAuthRevision: profile.authRevision };
+  return { ok: true, binding, profileAuthRevision: authAuthority.authRevision };
 }

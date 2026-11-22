@@ -260,6 +260,51 @@ try {
     "stale",
     "a ChatGPT WebUI receipt must never qualify Gemini",
   );
+
+  // 6. P2 #14: Binding-first WebUI subject resolution: when configuredProfileId is omitted
+  //    and a newer profile exists for Gemini, resolving ChatGPT for a workspaceSessionId
+  //    must follow workspaceSession -> workspaceProjectId -> binding(provider='chatgpt') -> browserProfileId
+  //    rather than picking the most recently updated browser profile.
+  const laterIso = new Date(Date.now() + 10_000).toISOString();
+  db.sqlite.prepare(`
+    insert into workspace_projects (id, canonical_root, created_at, last_used_at)
+    values ('wproj-bind-first', '/tmp/bind-first', ?, ?)
+  `).run(nowIso, nowIso);
+  db.sqlite.prepare(`
+    insert into workspace_sessions (id, project_id, root, mode, status, created_at, last_used_at)
+    values ('ws-bind-first', 'wproj-bind-first', '/tmp/bind-first', 'checkout', 'active', ?, ?)
+  `).run(nowIso, nowIso);
+  db.sqlite.prepare(`
+    insert into review_browser_profiles (id, owner_principal_id, browser_engine, mode, status, auth_state, auth_revision, generation, created_at, updated_at)
+    values ('prof-newer-gemini', 'owner-1', 'chromium', 'headed', 'ready', 'authenticated', 1, 1, ?, ?)
+  `).run(laterIso, laterIso);
+  db.sqlite.prepare(`
+    insert into review_browser_provider_auth (profile_id, provider, auth_state, auth_revision, account_identity_assurance, created_at, updated_at)
+    values ('prof-newer-gemini', 'gemini', 'authenticated', 9, 'verified', ?, ?)
+  `).run(laterIso, laterIso);
+  db.sqlite.prepare(`
+    insert into webui_project_bindings (
+      id, workspace_project_id, browser_profile_id, provider, webui_project_key, webui_project_url,
+      context_policy_version, context_policy_sha256, memory_mode, context_isolation_assurance,
+      sharing_status, verified_auth_revision, status, revision, created_at, updated_at
+    ) values (
+      'bind-chatgpt-prof-multi', 'wproj-bind-first', 'prof-multi', 'chatgpt', 'g-p-cg1', 'https://chatgpt.com/g/g-p-cg1/project',
+      1, 'ctx-sha-cg1', 'project_only', 'verified', 'private', 2, 'active', 3, ?, ?
+    ), (
+      'bind-gemini-prof-newer', 'wproj-bind-first', 'prof-newer-gemini', 'gemini', 'gem-proj-1', 'https://gemini.google.com/gem/1',
+      1, 'ctx-sha-gem1', 'project_only', 'verified', 'private', 9, 'active', 1, ?, ?
+    )
+  `).run(nowIso, nowIso, laterIso, laterIso);
+
+  const resolvedChatGpt = readCurrentWebUiSubjectMaterial(db.sqlite, {
+    buildId: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+    provider: "chatgpt",
+    workspaceSessionId: "ws-bind-first",
+  });
+  assert.equal(resolvedChatGpt.webuiProjectBindingId, "bind-chatgpt-prof-multi");
+  assert.equal(resolvedChatGpt.browserProfileId, "prof-multi", "must resolve profile from exact provider binding, not newer unrelated profile");
+  assert.equal(resolvedChatGpt.browserAuthRevision, "2");
 } finally {
   db.close();
   rmSync(dir, { recursive: true, force: true });

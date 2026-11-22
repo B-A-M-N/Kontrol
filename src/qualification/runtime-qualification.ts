@@ -157,6 +157,20 @@ export function deriveHandoffSubjectFingerprint(input: {
 /** Derive the current WebUI subject material from live SQLite tables. When
  * `workspaceSessionId` is supplied, resolves that exact workspace's Project
  * binding rather than the globally most recently updated binding. */
+/** Derive the current WebUI subject material from live SQLite tables.
+ *
+ * Resolution order (P2 #14 — binding-first, never arbitrary latest profile):
+ *   1. Resolve `workspaceProjectId` from `workspaceSessionId` when supplied.
+ *   2. Resolve eligible non-tombstoned `webui_project_bindings` for `provider`
+ *      (scoped by `workspaceProjectId` and/or `configuredProfileId` when known).
+ *      If multiple bindings match without disambiguating scope, mark binding/profile
+ *      ambiguous rather than picking by `updated_at`.
+ *   3. Derive `browserProfileId` from `configuredProfileId` or the uniquely
+ *      resolved binding (falling back to a unique profile only when no binding
+ *      exists).
+ *   4. Resolve `browserAuthRevision` from `review_browser_provider_auth` for
+ *      `(browserProfileId, provider)` (with legacy `review_browser_profiles`
+ *      fallback for `chatgpt` only). */
 export function readCurrentWebUiSubjectMaterial(
   sqlite: Database.Database,
   input: {
@@ -168,37 +182,12 @@ export function readCurrentWebUiSubjectMaterial(
   },
 ): WebUiSubjectMaterial {
   const provider = input.provider?.trim().toLowerCase() || "chatgpt";
-  let browserProfileId = input.configuredProfileId;
-  let browserAuthRevision: string | undefined;
-  try {
-    const profile = browserProfileId
-      ? sqlite.prepare("select id, auth_revision from review_browser_profiles where id = ? limit 1").get(browserProfileId) as { id: string; auth_revision?: number } | undefined
-      : sqlite.prepare("select id, auth_revision from review_browser_profiles order by updated_at desc limit 1").get() as { id: string; auth_revision?: number } | undefined;
-    if (profile) {
-      browserProfileId = profile.id;
-      browserAuthRevision = String(profile.auth_revision ?? 1);
-      try {
-        const providerAuth = sqlite.prepare(
-          "select auth_revision from review_browser_provider_auth where profile_id = ? and provider = ? limit 1",
-        ).get(browserProfileId, provider) as { auth_revision?: number } | undefined;
-        if (providerAuth && typeof providerAuth.auth_revision === "number") {
-          browserAuthRevision = String(providerAuth.auth_revision);
-        } else if (provider !== "chatgpt") {
-          // Non-chatgpt provider has no authenticated revision yet on this profile;
-          // never inherit ChatGPT's legacy auth_revision for another provider.
-          browserAuthRevision = undefined;
-        }
-      } catch {
-        // review_browser_provider_auth may not exist in older/minimal test fixtures.
-      }
-    }
-  } catch {
-    // Table may not exist in minimal test fixtures.
-  }
-
+  let browserProfileId = input.configuredProfileId?.trim() || undefined;
   let webuiProjectBindingId: string | undefined;
   let webuiProjectBindingRevision: string | undefined;
   let managedContextSha256: string | undefined;
+  let ambiguousBinding = false;
+
   try {
     let workspaceProjectId: string | undefined;
     if (input.workspaceSessionId) {
@@ -207,30 +196,114 @@ export function readCurrentWebUiSubjectMaterial(
       workspaceProjectId = wsRow?.project_id ?? undefined;
     }
 
-    const binding = workspaceProjectId && browserProfileId
-      ? sqlite.prepare(`
-          select id, revision, context_policy_sha256
+    type BindingRow = {
+      id: string;
+      browser_profile_id: string;
+      revision?: number;
+      context_policy_sha256?: string;
+    };
+    const rows: BindingRow[] = workspaceProjectId && browserProfileId
+      ? (sqlite.prepare(`
+          select id, browser_profile_id, revision, context_policy_sha256
             from webui_project_bindings
            where workspace_project_id = ? and browser_profile_id = ? and provider = ? and status not in ('detached', 'superseded')
-           order by updated_at desc limit 1
-        `).get(workspaceProjectId, browserProfileId, provider) as { id: string; revision?: number; context_policy_sha256?: string } | undefined
-      : browserProfileId
-        ? sqlite.prepare(`
-            select id, revision, context_policy_sha256
+           order by updated_at desc
+        `).all(workspaceProjectId, browserProfileId, provider) as BindingRow[])
+      : workspaceProjectId
+        ? (sqlite.prepare(`
+            select id, browser_profile_id, revision, context_policy_sha256
               from webui_project_bindings
-             where browser_profile_id = ? and provider = ? and status not in ('detached', 'superseded')
-             order by updated_at desc limit 1
-          `).get(browserProfileId, provider) as { id: string; revision?: number; context_policy_sha256?: string } | undefined
-        : sqlite.prepare(`
-            select id, revision, context_policy_sha256
-              from webui_project_bindings
-             where provider = ? and status not in ('detached', 'superseded')
-             order by updated_at desc limit 1
-          `).get(provider) as { id: string; revision?: number; context_policy_sha256?: string } | undefined;
-    if (binding) {
+             where workspace_project_id = ? and provider = ? and status not in ('detached', 'superseded')
+             order by updated_at desc
+          `).all(workspaceProjectId, provider) as BindingRow[])
+        : browserProfileId
+          ? (sqlite.prepare(`
+              select id, browser_profile_id, revision, context_policy_sha256
+                from webui_project_bindings
+               where browser_profile_id = ? and provider = ? and status not in ('detached', 'superseded')
+               order by updated_at desc
+            `).all(browserProfileId, provider) as BindingRow[])
+          : (sqlite.prepare(`
+              select id, browser_profile_id, revision, context_policy_sha256
+                from webui_project_bindings
+               where provider = ? and status not in ('detached', 'superseded')
+               order by updated_at desc
+            `).all(provider) as BindingRow[]);
+
+    if (rows.length === 1) {
+      const binding = rows[0]!;
       webuiProjectBindingId = binding.id;
       webuiProjectBindingRevision = String(binding.revision ?? 1);
       managedContextSha256 = binding.context_policy_sha256 ?? undefined;
+      if (!browserProfileId) {
+        browserProfileId = binding.browser_profile_id;
+      }
+    } else if (rows.length > 1) {
+      ambiguousBinding = true;
+      webuiProjectBindingId = "ambiguous";
+    }
+  } catch {
+    // Table may not exist in minimal test fixtures.
+  }
+
+  let browserAuthRevision: string | undefined;
+  try {
+    if (!browserProfileId && !ambiguousBinding) {
+      // Only fall back to profile table when no binding resolved a profile and
+      // only if there is a unique profile (or unique authenticated profile for provider).
+      let resolvedFromProviderAuth = false;
+      try {
+        const providerProfiles = sqlite.prepare(
+          "select profile_id, auth_revision from review_browser_provider_auth where provider = ?",
+        ).all(provider) as Array<{ profile_id: string; auth_revision?: number }>;
+        if (providerProfiles.length === 1) {
+          browserProfileId = providerProfiles[0]!.profile_id;
+          browserAuthRevision = String(providerProfiles[0]!.auth_revision ?? 1);
+          resolvedFromProviderAuth = true;
+        } else if (providerProfiles.length > 1) {
+          browserProfileId = "ambiguous";
+          resolvedFromProviderAuth = true;
+        }
+      } catch {
+        // review_browser_provider_auth may not exist in minimal fixtures.
+      }
+      if (!resolvedFromProviderAuth) {
+        const profiles = sqlite.prepare(
+          "select id, auth_revision from review_browser_profiles order by updated_at desc",
+        ).all() as Array<{ id: string; auth_revision?: number }>;
+        if (profiles.length === 1) {
+          browserProfileId = profiles[0]!.id;
+          if (provider === "chatgpt") {
+            browserAuthRevision = String(profiles[0]!.auth_revision ?? 1);
+          }
+        } else if (profiles.length > 1) {
+          browserProfileId = "ambiguous";
+        }
+      }
+    }
+
+    if (browserProfileId && browserProfileId !== "ambiguous") {
+      const profile = sqlite.prepare(
+        "select id, auth_revision from review_browser_profiles where id = ? limit 1",
+      ).get(browserProfileId) as { id: string; auth_revision?: number } | undefined;
+      if (profile) {
+        browserProfileId = profile.id;
+        if (provider === "chatgpt") {
+          browserAuthRevision = String(profile.auth_revision ?? 1);
+        }
+        try {
+          const providerAuth = sqlite.prepare(
+            "select auth_revision from review_browser_provider_auth where profile_id = ? and provider = ? limit 1",
+          ).get(browserProfileId, provider) as { auth_revision?: number } | undefined;
+          if (providerAuth && typeof providerAuth.auth_revision === "number") {
+            browserAuthRevision = String(providerAuth.auth_revision);
+          } else if (provider !== "chatgpt") {
+            browserAuthRevision = undefined;
+          }
+        } catch {
+          // review_browser_provider_auth may not exist in older/minimal test fixtures.
+        }
+      }
     }
   } catch {
     // Table may not exist in minimal test fixtures.

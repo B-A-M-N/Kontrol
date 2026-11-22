@@ -208,6 +208,7 @@ export function createReviewerTurnDispatcher(input: {
         return { ok: false, errorCode: "webui_project_binding_incomplete" };
       }
       let verifiedAccountSha = binding.verifiedAccountIdentitySha256;
+      const bindingProvider = (binding.provider || "chatgpt").trim().toLowerCase();
       if (typeof input.browser.verifyWebUiProjectPolicy === "function") {
         const live = await input.browser.verifyWebUiProjectPolicy({
           profileId: profileId!,
@@ -215,7 +216,7 @@ export function createReviewerTurnDispatcher(input: {
             id: binding.id,
             workspaceProjectId: binding.workspaceProjectId ?? "",
             browserProfileId: profileId!,
-            provider: "chatgpt",
+            provider: bindingProvider,
             webuiProjectKey: binding.webuiProjectKey,
             webuiProjectUrl: binding.webuiProjectUrl,
             projectFingerprint: binding.projectFingerprint,
@@ -259,7 +260,14 @@ export function createReviewerTurnDispatcher(input: {
         }
         verifiedAccountSha = live.accountIdentitySha256;
       }
+      const providerAuth = input.browser.profiles.getProviderAuth?.(profileId!, bindingProvider);
+      const effectiveProviderAuthRevision =
+        binding.verifiedAuthRevision
+        ?? providerAuth?.authRevision
+        ?? (bindingProvider === "chatgpt" ? profile?.authRevision : undefined)
+        ?? 0;
       const receiptSha256 = computeProjectPolicyReceipt({
+        provider: bindingProvider,
         projectKey: binding.webuiProjectKey,
         bindingId: binding.id,
         bindingRevision: binding.revision ?? 1,
@@ -267,7 +275,7 @@ export function createReviewerTurnDispatcher(input: {
         contextPolicySha256: binding.contextPolicySha256,
         profileId: profileId!,
         browserGeneration: browserGen,
-        profileAuthRevision: binding.verifiedAuthRevision ?? profile?.authRevision ?? 0,
+        profileAuthRevision: effectiveProviderAuthRevision,
         accountIdentitySha256: verifiedAccountSha,
         conversationPolicy,
       });

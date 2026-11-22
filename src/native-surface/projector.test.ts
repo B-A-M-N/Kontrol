@@ -115,13 +115,13 @@ function makeEvent(overrides: Partial<KontrolSurfaceSourceEvent>): KontrolSurfac
       [NATIVE_SURFACE_CAPABILITY]: {
         version: 1,
         surfaceActions: ["chat.append", "client.request", "approval.open", "chat.append"],
-        hostActions: ["tui.submit_prompt", "tui.cancel_turn", "kontrol.approval.present"],
+        hostActions: ["kontrol.message.reply", "tui.submit_prompt", "tui.cancel_turn", "kontrol.approval.present"],
       },
     },
   });
   assert.ok(filtered);
   assert.deepEqual(filtered.surfaceActions, ["chat.append", "approval.open"]);
-  assert.deepEqual(filtered.hostActions, ["tui.submit_prompt", "kontrol.approval.present"]);
+  assert.deepEqual(filtered.hostActions, ["kontrol.message.reply", "kontrol.approval.present"]);
 }
 
 // 4. Raw ACP session/update parity (including session_config_options_update, user_notice, session_notice + sanitization)
@@ -581,6 +581,35 @@ function makeEvent(overrides: Partial<KontrolSurfaceSourceEvent>): KontrolSurfac
   assert.equal(rewritten.resourceUri, expectedProjected);
   assert.equal((rewritten.metadata.ui as Record<string, unknown>).resourceUri, expectedProjected);
   assert.equal(rewritten.metadata["openai/outputTemplate"], expectedProjected);
+
+  // P1 #2: Capability advertisement must NOT claim generic unsolicited prompt support;
+  // it advertises kontrol.message.reply and hostActionFeatures.prompt = { messageReply: true, unsolicited: false }.
+  const { serverNativeSurfaceCapabilityAdvertisement } = await import("./types.js");
+  const adv = serverNativeSurfaceCapabilityAdvertisement();
+  const advHostActions = adv.hostActions as string[];
+  assert.ok(advHostActions.includes("kontrol.message.reply"), "kontrol.message.reply must be advertised");
+  assert.equal(advHostActions.includes("prompt"), false, "generic unsolicited prompt must not be advertised as generally supported");
+  assert.equal(advHostActions.includes("tui.submit_prompt"), false, "generic unsolicited tui.submit_prompt must not be advertised as generally supported");
+  assert.deepEqual(adv.hostActionFeatures, {
+    prompt: {
+      messageReply: true,
+      unsolicited: false,
+    },
+  });
+  const explicitReply = translateNativeSurfaceHostAction({
+    action: "kontrol.message.reply",
+    sessionId: "ws_123",
+    messageId: "msg_77",
+    text: "Explicit reply via kontrol.message.reply",
+  });
+  assert.deepEqual(explicitReply, {
+    supported: true,
+    authority: "kontrol",
+    kind: "resolve_agent_message",
+    sessionId: "ws_123",
+    messageId: "msg_77",
+    reply: "Explicit reply via kontrol.message.reply",
+  });
 }
 
 console.log("native-surface projector.test.ts: all assertions passed");

@@ -60,6 +60,17 @@ function flagValue(args: string[], name: string): string | undefined {
   return val && !val.startsWith("--") ? val : undefined;
 }
 
+/**
+ * Construct a terminal-control sanitization probe containing real ESC (0x1b),
+ * BEL (0x07), and 8-bit CSI (0x9b) bytes — never literal backslash-u text.
+ */
+export function buildNativeSurfaceSanitizationProbe(sentinel: string): string {
+  const ESC = "\x1b";
+  const BEL = "\x07";
+  const CSI8 = "\u009b";
+  return `${ESC}[31m${sentinel}${ESC}[0m ${ESC}]52;c;ZGF0YQ==${BEL} ${CSI8}2J clean`;
+}
+
 function recomputeSubjectFingerprintIfBound(raw: Record<string, unknown>, kind: QualificationKind, toolSurfaceVersion: string): string | undefined {
   const buildId = typeof raw.buildId === "string" ? raw.buildId : undefined;
   if (!buildId) return undefined;
@@ -966,16 +977,21 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
       throw new Error(`Reply ${replyId} acknowledged_attempt (${replyRow.acknowledged_attempt}) does not match authoritative attempt (${authoritativeRun?.attempt_number})`);
     }
 
-    // Determine whether the target worker advertises `native-reply-resume`.
-    // When it does, Phase 2 (sleeping-worker resume) is MANDATORY — never opt-in.
+    // Determine whether the target worker advertises `native-reply-resume` using
+    // ONLY the authoritative `execution.agentId` -> `agent_registry.id` lookup
+    // (never a display-name query that could match a different registration).
+    const authoritativeExecAgentId = typeof execution?.agentId === "string" ? execution.agentId.trim() : "";
+    if (!authoritativeExecAgentId) {
+      throw new Error("Live execution is missing authoritative agentId; refusing display-name fallback for qualification.");
+    }
     let targetAdvertisesSleepingResume = Array.isArray(execution?.capabilities)
       && (execution.capabilities as unknown[]).includes("native-reply-resume");
     if (!targetAdvertisesSleepingResume) {
       const dbCaps = openDatabase(config.stateDir);
       try {
-        const regRow = typeof execution?.agentId === "string"
-          ? (dbCaps.sqlite.prepare("select capabilities_json from agent_registry where id = ? limit 1").get(execution.agentId) as { capabilities_json?: string | null } | undefined)
-          : (dbCaps.sqlite.prepare("select capabilities_json from agent_registry where name = ? and role = 'agent' limit 1").get(agentName) as { capabilities_json?: string | null } | undefined);
+        const regRow = dbCaps.sqlite
+          .prepare("select capabilities_json from agent_registry where id = ? limit 1")
+          .get(authoritativeExecAgentId) as { capabilities_json?: string | null } | undefined;
         if (regRow?.capabilities_json) {
           const parsedCaps = JSON.parse(regRow.capabilities_json) as unknown;
           if (Array.isArray(parsedCaps) && parsedCaps.includes("native-reply-resume")) {
@@ -1060,15 +1076,33 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
         } | undefined;
         const attempts = srRow?.delivery_run_id
           ? (dbSleep.sqlite.prepare(
-              "select attempt_number, agent_id, dispatch_idempotency_key from acp_run_dispatch_attempts where run_id = ? order by attempt_number asc",
-            ).all(srRow.delivery_run_id) as Array<{ attempt_number: number; agent_id?: string | null; dispatch_idempotency_key?: string | null }>)
+              "select attempt_number, agent_id, dispatch_idempotency_key, status from acp_run_dispatch_attempts where run_id = ? order by attempt_number asc",
+            ).all(srRow.delivery_run_id) as Array<{
+              attempt_number: number;
+              agent_id?: string | null;
+              dispatch_idempotency_key?: string | null;
+              status?: string | null;
+            }>)
           : [];
         const matchingKeyCount = attempts.filter((a) => a.dispatch_idempotency_key === srRow?.delivery_dispatch_idempotency_key).length;
-        const destAgentId = attempts[attempts.length - 1]?.agent_id ?? (typeof execution?.agentId === "string" ? execution.agentId : undefined);
         originalAttempt = attempts[0]?.attempt_number ?? 1;
+        const postOriginalAttempts = attempts.filter((a) => a.attempt_number > originalAttempt);
+        const acceptedPostOriginalAttempts = postOriginalAttempts.filter((a) => a.status === "accepted");
+        const resumeAttemptRow = acceptedPostOriginalAttempts[0] ?? postOriginalAttempts[0];
+        const destAgentId = resumeAttemptRow?.agent_id ?? undefined;
         const resumedAttempt = srRow?.acknowledged_attempt ?? (srRow?.delivery_attempt_number ?? 0);
-        if (!srRow?.delivery_dispatch_idempotency_key || !srRow.delivery_run_id || !destAgentId || resumedAttempt <= originalAttempt) {
-          throw new Error(`Sleeping-resume phase did not advance attempt cleanly (original=${originalAttempt}, resumed=${resumedAttempt})`);
+        const noDuplicateAttempt =
+          matchingKeyCount === 1
+          && postOriginalAttempts.length === 1
+          && acceptedPostOriginalAttempts.length === 1
+          && resumedAttempt === originalAttempt + 1
+          && resumeAttemptRow?.attempt_number === resumedAttempt
+          && resumeAttemptRow?.dispatch_idempotency_key === srRow?.delivery_dispatch_idempotency_key
+          && destAgentId === authoritativeExecAgentId;
+        if (!srRow?.delivery_dispatch_idempotency_key || !srRow.delivery_run_id || !destAgentId || !noDuplicateAttempt) {
+          throw new Error(
+            `Sleeping-resume phase failed strict single-resume state machine check (original=${originalAttempt}, resumed=${resumedAttempt}, postAttempts=${postOriginalAttempts.length}, acceptedPost=${acceptedPostOriginalAttempts.length}, matchingKey=${matchingKeyCount})`,
+          );
         }
         sleepingResumeEvidence = {
           workSessionId: sleepSessionId,
@@ -1083,7 +1117,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
           acknowledgedRunId: srRow.acknowledged_run_id ?? srRow.delivery_run_id,
           acknowledgedAttempt: resumedAttempt,
           ...(srRow.acknowledged_at ? { acknowledgedAt: srRow.acknowledged_at } : {}),
-          noDuplicateAttempt: matchingKeyCount === 1,
+          noDuplicateAttempt,
         };
       } finally {
         dbSleep.close();
@@ -1240,31 +1274,48 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     const actionsA = (eventsA.nativeSurfaceActions as NativeSurfaceAction[] | undefined) ?? [];
     if (actionsA.length === 0) throw new Error("Client A did not receive projected nativeSurfaceActions");
     if ("nativeSurfaceActions" in eventsB) throw new Error("Non-native client B unexpectedly received nativeSurfaceActions");
-    const authoritativeAgentId = typeof execution?.agentId === "string" ? execution.agentId : "";
+    const authoritativeAgentId = typeof execution?.agentId === "string" ? execution.agentId.trim() : "";
     if (!authoritativeAgentId) throw new Error("Live execution is missing authoritative agentId");
-    const authoritativeRunId = typeof execution?.runId === "string" && execution.runId.trim().length > 0
+    let authoritativeRunId = typeof execution?.runId === "string" && execution.runId.trim().length > 0
       ? execution.runId.trim()
-      : undefined;
+      : "";
+    if (!authoritativeRunId) {
+      const dbRun = openDatabase(config.stateDir);
+      try {
+        const runRow = dbRun.sqlite
+          .prepare("select run_id from acp_runs where work_session_id = ? order by created_at desc limit 1")
+          .get(workSessionId) as { run_id?: string } | undefined;
+        authoritativeRunId = typeof runRow?.run_id === "string" ? runRow.run_id.trim() : "";
+      } finally {
+        dbRun.close();
+      }
+    }
+    if (!authoritativeRunId) {
+      throw new Error("Live execution is missing authoritative runId");
+    }
     const authoritativeAction = actionsA.find((a) => {
       const payload = (a.payload ?? {}) as Record<string, unknown>;
       const actionAgentId = typeof payload.agentId === "string" ? payload.agentId : undefined;
       const actionRunId = typeof payload.runId === "string" ? payload.runId : undefined;
-      if (actionAgentId !== authoritativeAgentId && a.agent !== authoritativeAgentId) return false;
-      if (authoritativeRunId && actionRunId && actionRunId !== authoritativeRunId) return false;
+      if (actionAgentId !== authoritativeAgentId) return false;
+      if (actionRunId !== authoritativeRunId) return false;
       return true;
     });
     if (!authoritativeAction) {
       throw new Error(
-        `No projected nativeSurfaceAction matched authoritative agentId=${authoritativeAgentId}${authoritativeRunId ? ` runId=${authoritativeRunId}` : ""}`,
+        `No projected nativeSurfaceAction carried both authoritative payload.agentId=${authoritativeAgentId} and payload.runId=${authoritativeRunId}`,
       );
     }
 
     // 2b. Verify live terminal-control sanitization across the real server path:
-    //     post a reviewer note containing ANSI SGR, OSC 52, and C1 CSI bytes,
-    //     then assert the projected chat.append contains the clean text and zero
-    //     raw control/OSC payloads.
+    //     post a reviewer note containing actual ESC (0x1b), BEL (0x07), and
+    //     8-bit CSI (0x9b) control bytes, then assert the projected chat.append
+    //     contains the clean text and zero raw control/OSC payloads.
+    const ESC = "\x1b";
+    const BEL = "\x07";
+    const CSI8 = "\u009b";
     const sanitizeSentinel = `ns-sanitize-${Date.now()}`;
-    const rawControlNote = `\u001b[31m${sanitizeSentinel}\u001b[0m \u001b]52;c;ZGF0YQ==\u0007 \u009b2J clean`;
+    const rawControlNote = buildNativeSurfaceSanitizationProbe(sanitizeSentinel);
     const lastCursorBeforeNote = typeof eventsA.lastSeq === "number" ? eventsA.lastSeq : 0;
     await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
       hostAction: {
@@ -1289,10 +1340,11 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     }
     const sanitizedText = projectedNote.payload.text;
     if (
-      sanitizedText.includes("\u001b")
-      || sanitizedText.includes("\u0007")
-      || sanitizedText.includes("\u009b")
+      sanitizedText.includes(ESC)
+      || sanitizedText.includes(BEL)
+      || sanitizedText.includes(CSI8)
       || sanitizedText.includes("52;c;ZGF0YQ==")
+      || !sanitizedText.includes(sanitizeSentinel)
       || !sanitizedText.includes("clean")
     ) {
       throw new Error(`Projected nativeSurfaceAction failed terminal sanitization check: ${JSON.stringify(sanitizedText)}`);

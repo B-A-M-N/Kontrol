@@ -10,7 +10,7 @@
  */
 import { and, eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
-import { reviewBrowserProfiles, workspaceProjects } from "../db/schema.js";
+import { reviewBrowserProfiles, reviewBrowserProviderAuth, workspaceProjects } from "../db/schema.js";
 import {
   computeLocalProjectIncarnation,
   extractManagedProjectContextBlock,
@@ -23,6 +23,7 @@ import type {
   BrowserProfileResolutionResult,
   WebUiProjectBinding,
   WebUiProjectMemoryMode,
+  WebUiProjectProvider,
   WebUiProjectSharingStatus,
 } from "./types.js";
 
@@ -103,7 +104,7 @@ export interface WebUiProjectService {
   listActiveBindings(): WebUiProjectBinding[];
   resolveBrowserProfile(
     requestedProfileId?: string,
-    options?: { actingPrincipalId?: string; requireAuthenticated?: boolean },
+    options?: { actingPrincipalId?: string; requireAuthenticated?: boolean; provider?: WebUiProjectProvider },
   ): BrowserProfileResolutionResult;
   verifyLocalAndAuthCurrency(binding: WebUiProjectBinding): {
     ok: true;
@@ -117,6 +118,7 @@ export interface WebUiProjectService {
   ensureBinding(input: {
     workspaceProjectId: string;
     browserProfileId?: string;
+    provider?: WebUiProjectProvider;
     actingPrincipalId?: string;
     allowCreate?: boolean;
     requireProjectOnlyIsolation?: boolean;
@@ -124,6 +126,7 @@ export interface WebUiProjectService {
   attachExistingProject(input: {
     workspaceProjectId: string;
     browserProfileId?: string;
+    provider?: WebUiProjectProvider;
     actingPrincipalId?: string;
     targetId?: string;
     allowSharedProject?: boolean;
@@ -186,11 +189,56 @@ function checkIsolationPolicy(
 export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiProjectService {
   const { database, store, defaultBrowserProfileId, browserAdapter } = deps;
 
+  function readProviderAuthAuthority(
+    profile: typeof reviewBrowserProfiles.$inferSelect,
+    provider: WebUiProjectProvider,
+  ): {
+    authState: string;
+    authRevision: number;
+    accountIdentitySha256: string | null;
+    accountIdentityAssurance: string;
+    hasProviderRow: boolean;
+  } {
+    const normProvider = (provider || "chatgpt").trim().toLowerCase();
+    const row = database.db.select().from(reviewBrowserProviderAuth)
+      .where(and(
+        eq(reviewBrowserProviderAuth.profileId, profile.id),
+        eq(reviewBrowserProviderAuth.provider, normProvider),
+      ))
+      .get();
+    if (row) {
+      return {
+        authState: row.authState,
+        authRevision: row.authRevision,
+        accountIdentitySha256: row.accountIdentitySha256,
+        accountIdentityAssurance: row.accountIdentityAssurance,
+        hasProviderRow: true,
+      };
+    }
+    if (normProvider === "chatgpt") {
+      return {
+        authState: profile.authState,
+        authRevision: profile.authRevision,
+        accountIdentitySha256: profile.accountIdentitySha256,
+        accountIdentityAssurance: profile.accountIdentityAssurance,
+        hasProviderRow: false,
+      };
+    }
+    return {
+      authState: "unknown",
+      authRevision: 0,
+      accountIdentitySha256: null,
+      accountIdentityAssurance: "unverified",
+      hasProviderRow: false,
+    };
+  }
+
   function resolveBrowserProfile(
     requestedProfileId?: string,
-    options?: { actingPrincipalId?: string; requireAuthenticated?: boolean },
+    options?: { actingPrincipalId?: string; requireAuthenticated?: boolean; provider?: WebUiProjectProvider },
   ): BrowserProfileResolutionResult {
     const acting = options?.actingPrincipalId?.trim();
+    const provider: WebUiProjectProvider = (options?.provider?.trim().toLowerCase() || "chatgpt") as WebUiProjectProvider;
     const targetId = requestedProfileId?.trim() || defaultBrowserProfileId?.trim();
     let profile: typeof reviewBrowserProfiles.$inferSelect | undefined;
 
@@ -200,6 +248,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
         return {
           ok: false,
           code: "webui_profile_missing",
+          provider,
           message: `Configured WebUI browser profile "${targetId}" does not exist.`,
         };
       }
@@ -210,6 +259,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
         return {
           ok: false,
           code: "webui_profile_missing",
+          provider,
           message: allProfiles.length === 0
             ? "No reviewer browser profile is configured; create a profile or set KONTROL_WEBUI_BROWSER_PROFILE_ID."
             : `No reviewer browser profile owned by principal "${acting}" is configured.`,
@@ -219,6 +269,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
         return {
           ok: false,
           code: "webui_profile_ambiguous",
+          provider,
           message: `Multiple reviewer browser profiles exist (${eligible.map((p) => p.id).join(", ")}); set KONTROL_WEBUI_BROWSER_PROFILE_ID explicitly.`,
         };
       }
@@ -231,26 +282,31 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
         ok: false,
         code: "webui_profile_forbidden",
         profileId: profile.id,
+        provider,
         message: `Browser profile "${profile.id}" is owned by "${profile.ownerPrincipalId}", not "${acting}".`,
       };
     }
 
-    // P1.15: Distinguish profile selection from authentication readiness.
+    const authAuthority = readProviderAuthAuthority(profile, provider);
+
+    // P1.15: Distinguish physical profile selection from provider-scoped authentication readiness.
     if (options?.requireAuthenticated) {
-      if (profile.authState === "auth_blocked" || profile.status === "blocked") {
+      if (authAuthority.authState === "auth_blocked" || profile.status === "blocked") {
         return {
           ok: false,
           code: "webui_auth_blocked",
           profileId: profile.id,
-          message: `Browser profile "${profile.id}" authentication is blocked (${profile.authState}/${profile.status}); manual recovery required.`,
+          provider,
+          message: `Browser profile "${profile.id}" authentication for provider "${provider}" is blocked (${authAuthority.authState}/${profile.status}); manual recovery required.`,
         };
       }
-      if (profile.authState !== "authenticated") {
+      if (authAuthority.authState !== "authenticated") {
         return {
           ok: false,
           code: "webui_auth_required",
           profileId: profile.id,
-          message: `Browser profile "${profile.id}" is not authenticated (authState=${profile.authState}); complete manual ChatGPT sign-in first.`,
+          provider,
+          message: `Browser profile "${profile.id}" is not authenticated for provider "${provider}" (authState=${authAuthority.authState}); complete manual sign-in first.`,
         };
       }
     }
@@ -259,9 +315,10 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       ok: true,
       code: "webui_profile_ready",
       profileId: profile.id,
+      provider,
       ownerPrincipalId: profile.ownerPrincipalId,
-      authRevision: profile.authRevision,
-      authState: profile.authState,
+      authRevision: authAuthority.authRevision,
+      authState: authAuthority.authState,
       status: profile.status,
     };
   }
@@ -283,17 +340,55 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
     return { ok: true };
   }
 
-  function recordProfileAccountIdentity(profileId: string, expectedAuthRevision: number, observed: ObservedWebUiProject): void {
+  function recordProfileAccountIdentity(
+    profileId: string,
+    provider: WebUiProjectProvider,
+    expectedAuthRevision: number,
+    observed: ObservedWebUiProject,
+  ): void {
     if (observed.accountIdentityAssurance !== "verified" || !observed.accountIdentitySha256?.trim()) return;
+    const normProvider = (provider || "chatgpt").trim().toLowerCase();
+    const sha = observed.accountIdentitySha256.trim();
     const now = new Date().toISOString();
-    database.db.update(reviewBrowserProfiles).set({
-      accountIdentitySha256: observed.accountIdentitySha256.trim(),
-      accountIdentityAssurance: "verified",
-      updatedAt: now,
-    }).where(and(
-      eq(reviewBrowserProfiles.id, profileId),
-      eq(reviewBrowserProfiles.authRevision, expectedAuthRevision),
-    )).run();
+    const existingProviderRow = database.db.select().from(reviewBrowserProviderAuth)
+      .where(and(
+        eq(reviewBrowserProviderAuth.profileId, profileId),
+        eq(reviewBrowserProviderAuth.provider, normProvider),
+      ))
+      .get();
+    if (existingProviderRow) {
+      database.db.update(reviewBrowserProviderAuth).set({
+        accountIdentitySha256: sha,
+        accountIdentityAssurance: "verified",
+        updatedAt: now,
+      }).where(and(
+        eq(reviewBrowserProviderAuth.profileId, profileId),
+        eq(reviewBrowserProviderAuth.provider, normProvider),
+        eq(reviewBrowserProviderAuth.authRevision, expectedAuthRevision),
+      )).run();
+    } else if (expectedAuthRevision >= 1) {
+      database.db.insert(reviewBrowserProviderAuth).values({
+        profileId,
+        provider: normProvider,
+        authState: "authenticated",
+        authRevision: expectedAuthRevision,
+        accountIdentitySha256: sha,
+        accountIdentityAssurance: "verified",
+        lastVerifiedAt: now,
+        createdAt: now,
+        updatedAt: now,
+      }).run();
+    }
+    if (normProvider === "chatgpt") {
+      database.db.update(reviewBrowserProfiles).set({
+        accountIdentitySha256: sha,
+        accountIdentityAssurance: "verified",
+        updatedAt: now,
+      }).where(and(
+        eq(reviewBrowserProfiles.id, profileId),
+        eq(reviewBrowserProfiles.authRevision, expectedAuthRevision),
+      )).run();
+    }
   }
 
   /**
@@ -385,12 +480,15 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       }
     }
     const profile = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, binding.browserProfileId)).get();
-    if (profile && binding.verifiedAuthRevision !== undefined && binding.verifiedAuthRevision !== profile.authRevision) {
-      const updated = store.markStale(
-        binding.id,
-        `Browser profile authentication revision changed (${binding.verifiedAuthRevision} -> ${profile.authRevision}); re-verification required.`,
-      ) ?? binding;
-      return { ok: false, code: "requires_reverification", binding: updated, message: updated.lastError ?? "Auth revision changed." };
+    if (profile) {
+      const authAuthority = readProviderAuthAuthority(profile, binding.provider);
+      if (binding.verifiedAuthRevision !== undefined && binding.verifiedAuthRevision !== authAuthority.authRevision) {
+        const updated = store.markStale(
+          binding.id,
+          `Provider "${binding.provider}" authentication revision changed (${binding.verifiedAuthRevision} -> ${authAuthority.authRevision}); re-verification required.`,
+        ) ?? binding;
+        return { ok: false, code: "requires_reverification", binding: updated, message: updated.lastError ?? "Auth revision changed." };
+      }
     }
     return { ok: true, binding };
   }
@@ -409,9 +507,11 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
 
     async ensureBinding(input) {
       const requireIsolation = input.requireProjectOnlyIsolation !== false;
+      const requestedProvider: WebUiProjectProvider = (input.provider?.trim().toLowerCase() || "chatgpt") as WebUiProjectProvider;
       const resolvedProfile = resolveBrowserProfile(input.browserProfileId, {
         actingPrincipalId: input.actingPrincipalId,
         requireAuthenticated: true,
+        provider: requestedProvider,
       });
       if (!resolvedProfile.ok) {
         return { ok: false, code: resolvedProfile.code, message: resolvedProfile.message };
@@ -423,6 +523,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       const existing = store.getForWorkspaceProject({
         workspaceProjectId: input.workspaceProjectId,
         browserProfileId: resolvedProfile.profileId,
+        provider: requestedProvider,
       });
       if (existing) {
         if (existing.status === "uncertain") {
@@ -575,6 +676,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       const lease = store.beginProvisioning({
         workspaceProjectId: localProject.id,
         browserProfileId: resolvedProfile.profileId,
+        provider: requestedProvider,
         suggestedTitle: displayName,
         localProjectIncarnationSha256: incarnation,
         contextPolicyVersion: preliminaryContext.version,
@@ -638,7 +740,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
         // P0.5 / P0.6: Never fabricate memoryMode or sharingStatus.
         const observedMemory: WebUiProjectMemoryMode = created.memoryMode ?? "unknown";
         const observedSharing: WebUiProjectSharingStatus = created.sharingStatus ?? "unknown";
-        recordProfileAccountIdentity(resolvedProfile.profileId, resolvedProfile.authRevision, created);
+        recordProfileAccountIdentity(resolvedProfile.profileId, requestedProvider, resolvedProfile.authRevision, created);
 
         // P0.4: Reserve verification_pending with the real binding ID before read-back verification.
         const pending = store.reserveVerificationPending({
@@ -647,6 +749,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
           expectedProvisioningNonce: provisioningNonce,
           workspaceProjectId: localProject.id,
           browserProfileId: resolvedProfile.profileId,
+          provider: requestedProvider,
           webuiProjectKey: created.projectKey,
           webuiProjectUrl: created.canonicalUrl,
           webuiProjectTitle: created.title ?? displayName,
@@ -743,9 +846,11 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
 
     async attachExistingProject(input) {
       const requireIsolation = input.requireProjectOnlyIsolation ?? false;
+      const requestedProvider: WebUiProjectProvider = (input.provider?.trim().toLowerCase() || "chatgpt") as WebUiProjectProvider;
       const resolvedProfile = resolveBrowserProfile(input.browserProfileId, {
         actingPrincipalId: input.actingPrincipalId,
         requireAuthenticated: true,
+        provider: requestedProvider,
       });
       if (!resolvedProfile.ok) {
         return { ok: false, code: resolvedProfile.code, message: resolvedProfile.message };
@@ -783,7 +888,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
 
       const incarnation = computeLocalProjectIncarnation(localProject.canonicalRoot);
       const displayName = safeProjectDisplayName(localProject.canonicalRoot, localProject.id);
-      recordProfileAccountIdentity(resolvedProfile.profileId, resolvedProfile.authRevision, observed);
+      recordProfileAccountIdentity(resolvedProfile.profileId, requestedProvider, resolvedProfile.authRevision, observed);
 
       // P0.4 / P0.25: Reserve durable verification_pending row FIRST (superseding any
       // existing binding with a different remote key), so the REAL binding ID is
@@ -791,6 +896,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       const pending = store.reserveVerificationPending({
         workspaceProjectId: localProject.id,
         browserProfileId: resolvedProfile.profileId,
+        provider: requestedProvider,
         webuiProjectKey: observed.projectKey,
         webuiProjectUrl: observed.canonicalUrl,
         webuiProjectTitle: observed.title,
@@ -909,6 +1015,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       const resolvedProfile = resolveBrowserProfile(existing.browserProfileId, {
         actingPrincipalId: input.actingPrincipalId,
         requireAuthenticated: true,
+        provider: existing.provider,
       });
       if (!resolvedProfile.ok) {
         return { ok: false, code: resolvedProfile.code, binding: existing, message: resolvedProfile.message };
@@ -938,13 +1045,14 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       }
       const incarnation = computeLocalProjectIncarnation(localProject.canonicalRoot);
       const displayName = safeProjectDisplayName(localProject.canonicalRoot, localProject.id);
-      recordProfileAccountIdentity(existing.browserProfileId, resolvedProfile.authRevision, observed);
+      recordProfileAccountIdentity(existing.browserProfileId, existing.provider, resolvedProfile.authRevision, observed);
 
       const pending = store.reserveVerificationPending({
         expectedId: existing.id,
         expectedRevision: existing.revision,
         workspaceProjectId: localProject.id,
         browserProfileId: existing.browserProfileId,
+        provider: existing.provider,
         webuiProjectKey: observed.projectKey,
         webuiProjectUrl: observed.canonicalUrl,
         webuiProjectTitle: observed.title,
@@ -1007,6 +1115,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
         return { ok: false, code: "browser_adapter_unavailable", message: "Browser project verification adapter is unavailable." };
       }
       const profile = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, existing.browserProfileId)).get();
+      const authAuthority = profile ? readProviderAuthAuthority(profile, existing.provider) : undefined;
       const observed = await browserAdapter.verifyProject({ profileId: existing.browserProfileId, binding: existing });
       if (observed.status !== "verified_project" || !observed.projectKey) {
         store.markUnavailable(existing.id, `Verification failed: ${observed.status}`);
@@ -1034,12 +1143,12 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
         store.markStale(existing.id, "Live WebUI Project account identity could not be positively verified during refresh.");
         return { ok: false, code: "webui_account_identity_unverified", message: "Live WebUI Project account identity could not be verified." };
       }
-      if (profile?.accountIdentitySha256 && profile.accountIdentitySha256 !== observed.accountIdentitySha256) {
-        store.markStale(existing.id, "Live WebUI Project account identity does not match current browser profile account.");
-        return { ok: false, code: "webui_project_account_mismatch", message: "Live WebUI Project account identity does not match browser profile." };
+      if (authAuthority?.accountIdentitySha256 && authAuthority.accountIdentitySha256 !== observed.accountIdentitySha256) {
+        store.markStale(existing.id, "Live WebUI Project account identity does not match current provider account on browser profile.");
+        return { ok: false, code: "webui_project_account_mismatch", message: "Live WebUI Project account identity does not match browser profile provider account." };
       }
-      if (profile) {
-        recordProfileAccountIdentity(existing.browserProfileId, profile.authRevision, observed);
+      if (profile && authAuthority) {
+        recordProfileAccountIdentity(existing.browserProfileId, existing.provider, authAuthority.authRevision, observed);
       }
       // Live managed context block verification is mandatory (fail closed when unreadable).
       if (!browserAdapter.readProjectInstructions) {
@@ -1059,7 +1168,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       const updated = store.touchVerified(existing.id, {
         webuiProjectUrl: observed.canonicalUrl,
         webuiProjectTitle: observed.title,
-        verifiedAuthRevision: profile?.authRevision,
+        verifiedAuthRevision: authAuthority?.authRevision,
         verifiedAccountIdentitySha256: observed.accountIdentitySha256,
         accountIdentityAssurance: "verified",
         memoryMode: observedMemory,

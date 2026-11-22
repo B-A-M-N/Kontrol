@@ -97,7 +97,11 @@ export interface WebUiProjectBindingStore {
     browserProfileId: string;
     provider?: WebUiProjectProvider;
   }): WebUiProjectBinding | undefined;
-  getForWorkspaceSession(workspaceSessionId: string, browserProfileId?: string): WebUiProjectBinding | undefined;
+  getForWorkspaceSession(
+    workspaceSessionId: string,
+    browserProfileId?: string,
+    provider?: WebUiProjectProvider,
+  ): WebUiProjectBinding | undefined;
   listForWorkspaceProject(workspaceProjectId: string, options?: { includeTombstones?: boolean }): WebUiProjectBinding[];
   listActive(): WebUiProjectBinding[];
   /** Returns a human-readable reason if any active route, active/uncertain browser turn, or pending/dispatched supervisor decision references this binding. */
@@ -258,7 +262,11 @@ export function createWebUiProjectBindingStore(database: DatabaseHandle): WebUiP
     return row ? rowToBinding(row) : undefined;
   }
 
-  function getForWorkspaceSession(workspaceSessionId: string, browserProfileId?: string): WebUiProjectBinding | undefined {
+  function getForWorkspaceSession(
+    workspaceSessionId: string,
+    browserProfileId?: string,
+    provider?: WebUiProjectProvider,
+  ): WebUiProjectBinding | undefined {
     const ws = database.db.select({ projectId: workspaceSessions.projectId, canonicalRoot: workspaceSessions.root })
       .from(workspaceSessions)
       .where(eq(workspaceSessions.id, workspaceSessionId))
@@ -271,16 +279,26 @@ export function createWebUiProjectBindingStore(database: DatabaseHandle): WebUiP
         .get()?.id;
     }
     if (!projectId) return undefined;
-    if (browserProfileId) {
-      return getForWorkspaceProject({ workspaceProjectId: projectId, browserProfileId });
+    const normProvider = provider?.trim().toLowerCase();
+    if (browserProfileId && normProvider) {
+      return getForWorkspaceProject({ workspaceProjectId: projectId, browserProfileId, provider: normProvider });
     }
+    const conditions = [
+      eq(webuiProjectBindings.workspaceProjectId, projectId),
+      notInArray(webuiProjectBindings.status, [...TOMBSTONE_STATUSES]),
+      ...(browserProfileId ? [eq(webuiProjectBindings.browserProfileId, browserProfileId)] : []),
+      ...(normProvider ? [eq(webuiProjectBindings.provider, normProvider)] : []),
+    ];
     const rows = database.db.select().from(webuiProjectBindings)
-      .where(and(
-        eq(webuiProjectBindings.workspaceProjectId, projectId),
-        notInArray(webuiProjectBindings.status, [...TOMBSTONE_STATUSES]),
-      ))
+      .where(and(...conditions))
       .orderBy(desc(webuiProjectBindings.updatedAt))
       .all();
+    // P1 #5: When multiple non-tombstoned bindings exist across distinct
+    // providers or browser profiles and the caller did not disambiguate,
+    // fail closed (return undefined) rather than picking by updated_at timing.
+    if (rows.length > 1) {
+      return undefined;
+    }
     return rows[0] ? rowToBinding(rows[0]) : undefined;
   }
 

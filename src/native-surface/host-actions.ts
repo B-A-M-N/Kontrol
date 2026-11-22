@@ -248,6 +248,45 @@ export function translateNativeSurfaceHostAction(
   const expectedAgent = nonEmptyString(rawAction.agent) ?? nonEmptyString(payload.agent);
 
   switch (rawAction.action) {
+    case "kontrol.message.reply": {
+      if (!resolvedSessionId) {
+        return {
+          supported: false,
+          authority: "kontrol",
+          code: "invalid_host_action",
+          reason: "kontrol.message.reply requires an exact work sessionId.",
+        };
+      }
+      const messageId = nonEmptyString(rawAction.messageId) ?? nonEmptyString(payload.messageId);
+      if (!messageId) {
+        return {
+          supported: false,
+          authority: "kontrol",
+          code: "invalid_host_action",
+          reason: "kontrol.message.reply requires an explicit messageId.",
+        };
+      }
+      const text = extractPromptText(rawAction);
+      if (!text) {
+        return {
+          supported: false,
+          authority: "kontrol",
+          code: "invalid_host_action",
+          reason: "kontrol.message.reply requires non-empty text or text blocks.",
+        };
+      }
+      return {
+        supported: true,
+        authority: "kontrol",
+        kind: "resolve_agent_message",
+        sessionId: resolvedSessionId,
+        ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+        ...(expectedAgent ? { expectedAgent } : {}),
+        messageId,
+        reply: text,
+      };
+    }
+
     case "prompt":
     case "tui.submit_prompt": {
       if (!resolvedSessionId) {

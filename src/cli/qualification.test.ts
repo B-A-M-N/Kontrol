@@ -2,8 +2,21 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { importQualificationReceipt, listQualificationReceipts } from "./qualification.js";
+import {
+  buildNativeSurfaceSanitizationProbe,
+  importQualificationReceipt,
+  listQualificationReceipts,
+} from "./qualification.js";
 import { deriveAgentSubjectFingerprint } from "../qualification/runtime-qualification.js";
+
+// P1 #1 regression: live native-surface sanitization probe MUST send actual ESC (0x1b),
+// BEL (0x07), and CSI8 (0x9b) control bytes — never literal "\u001b" backslash text!
+const probe = buildNativeSurfaceSanitizationProbe("sentinel-123");
+assert.equal(probe.charCodeAt(0), 27, "first byte of sanitization probe must be ESC (27), not backslash (92)");
+assert.ok(probe.includes("\x1b"), "probe must contain real ESC (0x1b)");
+assert.ok(probe.includes("\x07"), "probe must contain real BEL (0x07)");
+assert.ok(probe.includes("\u009b"), "probe must contain real 8-bit CSI (0x9b)");
+assert.ok(!probe.includes("\\u001b"), "probe must not contain literal backslash-u text");
 
 const dir = mkdtempSync(join(tmpdir(), "kqualification-cli-"));
 const previous = { ...process.env };

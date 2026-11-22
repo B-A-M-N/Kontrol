@@ -14,6 +14,7 @@
  *   `resolveAgentMessageAuthority`) so WebUI and native-TUI stay 100% identical.
  * - Replay-safe `clientMutationId` idempotency via `runWithMutationReceipt`.
  */
+import { createHash } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod/v4";
 import type { BridgeConfig } from "../bridge/context.js";
@@ -186,7 +187,7 @@ export function registerNativeSurfaceTools(
     {
       title: "Dispatch native surface host action",
       description:
-        "Kontrol-authoritative inbound entrypoint for io.kontrol.nativeSurface TUI hosts. Validates session/workspace/agent identity strictly, enforces ApprovalPresentationStore gates for decisions and cancellations, routes prompts to exact promptable/resumable workers, and executes with clientMutationId replay safety.",
+        "Kontrol-authoritative inbound entrypoint for io.kontrol.nativeSurface TUI hosts. Validates session/workspace/agent identity strictly, enforces ApprovalPresentationStore gates for decisions and cancellations, routes messageId-targeted replies (kontrol.message.reply or prompt+messageId) to open worker questions (unsolicited prompts fail closed with worker_not_promptable), and executes with clientMutationId replay safety.",
       inputSchema: {
         hostAction: nativeSurfaceHostActionInputSchema.describe(
           "Upstream v3 HostAction or Kontrol-namespaced host action object.",
@@ -211,6 +212,10 @@ export function registerNativeSurfaceTools(
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     async ({ hostAction, workSessionId, workspaceId, clientMutationId }) => {
+      const command = translateNativeSurfaceHostAction(hostAction, {
+        workSessionId,
+        workspaceId,
+      });
       const execute = async () => {
         if (!isReviewer(principalRole)) {
           return forbidden(principalRole, NATIVE_SURFACE_DISPATCH_TOOL);
@@ -229,10 +234,6 @@ export function registerNativeSurfaceTools(
           };
         }
 
-        const command = translateNativeSurfaceHostAction(hostAction, {
-          workSessionId,
-          workspaceId,
-        });
         if (!command.supported) {
           return {
             content: [{ type: "text" as const, text: command.reason }],
@@ -612,10 +613,26 @@ export function registerNativeSurfaceTools(
       };
 
       const ownerScope = config.bridge ? liveOwnerContextId(config.bridge) : config.policy?.ownerContextId;
+      const payloadRecord = (hostAction.payload ?? {}) as Record<string, unknown>;
+      const fallbackScope =
+        workSessionId
+        ?? (typeof hostAction.sessionId === "string" && hostAction.sessionId.trim() ? hostAction.sessionId.trim() : undefined)
+        ?? (typeof hostAction.session_id === "string" && hostAction.session_id.trim() ? hostAction.session_id.trim() : undefined)
+        ?? (typeof payloadRecord.sessionId === "string" && payloadRecord.sessionId.trim() ? payloadRecord.sessionId.trim() : undefined)
+        ?? (typeof payloadRecord.session_id === "string" && payloadRecord.session_id.trim() ? payloadRecord.session_id.trim() : undefined)
+        ?? (typeof payloadRecord.workSessionId === "string" && payloadRecord.workSessionId.trim() ? payloadRecord.workSessionId.trim() : undefined)
+        ?? workspaceId
+        ?? (typeof hostAction.workspaceId === "string" && hostAction.workspaceId.trim() ? hostAction.workspaceId.trim() : undefined)
+        ?? (typeof payloadRecord.workspaceId === "string" && payloadRecord.workspaceId.trim() ? payloadRecord.workspaceId.trim() : undefined)
+        ?? (typeof payloadRecord.workspaceSessionId === "string" && payloadRecord.workspaceSessionId.trim() ? payloadRecord.workspaceSessionId.trim() : undefined)
+        ?? "global";
+      const canonicalMutationScope = command.supported
+        ? (command.sessionId ?? command.workspaceId ?? fallbackScope)
+        : fallbackScope;
       const derivedRequestMutationId =
         clientMutationId
-        ?? (hostAction.requestId !== undefined && hostAction.requestId !== null
-          ? `native-host:${workSessionId ?? hostAction.sessionId ?? hostAction.session_id ?? workspaceId ?? "global"}:${hostAction.action}:${String(hostAction.requestId)}`.slice(0, 200)
+        ?? (hostAction.requestId !== undefined && hostAction.requestId !== null && String(hostAction.requestId).trim().length > 0
+          ? `native-host:${canonicalMutationScope}:${hostAction.action}:${createHash("sha256").update(String(hostAction.requestId).trim()).digest("hex").slice(0, 32)}`
           : undefined);
       return runWithMutationReceipt({
         store: mutationReceipts,

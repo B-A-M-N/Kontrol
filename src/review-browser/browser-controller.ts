@@ -6,6 +6,8 @@ import type { DispatchOutbox } from "../dispatch-outbox.js";
 import { inspectChromeProfileOwner, inspectOwnedProcess, launchManualAuthenticationChrome, launchOrReconnectChrome, type ManualChromeAuthentication, type OwnedChrome } from "./chrome-process.js";
 import { BrowserReadinessError, ChatGptPageDriver } from "./chatgpt-page-driver.js";
 import { createChatGptProjectDriver } from "./chatgpt-project-driver.js";
+import { createDefaultWebUiProviderRegistry } from "./chatgpt-provider-driver.js";
+import type { WebUiProviderRegistry } from "./provider-driver.js";
 import type { BrowserReadiness } from "./chatgpt-page-driver.js";
 import { createReviewerBrowserProfileStore, type ReviewerBrowserMode, type ReviewerBrowserProfile, type ReviewerBrowserProfileStore } from "./profile-store.js";
 import { bindReviewerTarget, canonicalReviewerConversation, restoreReviewerTarget, reviewerConversationFingerprint, ReviewerTargetError, type BoundReviewerTarget, type ReviewerTabBinding } from "./target-binding.js";
@@ -31,6 +33,7 @@ export class ManualAuthenticationRequiredError extends Error {
 
 export interface ReviewerBrowserController {
   profiles: ReviewerBrowserProfileStore;
+  providers: WebUiProviderRegistry;
   createProfile(input: { profileId: string; ownerPrincipalId: string; mode?: ReviewerBrowserMode }): ReviewerBrowserProfile;
   startProfile(profileId: string, mode?: ReviewerBrowserMode): Promise<ReviewerBrowserProfile>;
   /** P0.23: Ensure a live browser process exists for profileId, restarting/attaching if DB says ready but process is absent. */
@@ -85,12 +88,14 @@ export function createReviewerBrowserController(input: {
   database: DatabaseHandle;
   stateDir: string;
   dispatchOutbox?: DispatchOutbox;
+  providers?: WebUiProviderRegistry;
   chromePath?: string;
   environment?: NodeJS.ProcessEnv;
   launchControlled?: typeof launchOrReconnectChrome;
   launchManualAuthentication?: typeof launchManualAuthenticationChrome;
 }): ReviewerBrowserController {
   const profiles = createReviewerBrowserProfileStore(input.database, input.stateDir);
+  const providers = input.providers ?? createDefaultWebUiProviderRegistry();
   const processes = new Map<string, OwnedChrome>();
   const manualProcesses = new Map<string, ManualChromeAuthentication>();
   const bindings = new Map<string, BoundReviewerTarget>();
@@ -358,6 +363,7 @@ export function createReviewerBrowserController(input: {
           diagnostic: chrome.launchDiagnostics.stderr,
         },
       });
+      const authDriver = providers.require("chatgpt");
       let listed = await chrome.cdp.send<{ targetInfos?: Array<{ targetId: string; type: string; url: string; title?: string }> }>("Target.getTargets");
       let candidates = (listed.targetInfos ?? []).filter((target) => target.type === "page" && /^https:\/\/([a-z0-9-]+\.)?chatgpt\.com\//i.test(target.url));
       let identityProviderRedirect = false;
@@ -366,7 +372,7 @@ export function createReviewerBrowserController(input: {
         // Chrome does not promise to restore the manually used tab. Create one
         // bounded diagnostic tab and inspect its actual destination; never
         // automate credentials or follow an identity-provider challenge.
-        const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", { url: "https://chatgpt.com/" });
+        const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", { url: authDriver.authenticationStartUrl() });
         if (!created.targetId) throw new Error("Could not open a diagnostic ChatGPT tab after browser handoff.");
         const deadline = Date.now() + 10_000;
         let diagnostic: { targetId: string; type: string; url: string; title?: string } | undefined;
@@ -400,24 +406,23 @@ export function createReviewerBrowserController(input: {
           sessionId = attached.sessionId;
           if (!sessionId) continue;
           await chrome.cdp.send("Runtime.enable", {}, sessionId);
-          const observed = await chrome.cdp.send<{ result?: { value?: { url?: string; authenticated: boolean; loginRequired: boolean; verificationRequired: boolean; unsupportedBrowser: boolean; safeAccountId?: string } } }>("Runtime.evaluate", {
-            expression: `(() => { const u=new URL(location.href); if(!/(^|\\.)chatgpt\\.com$/i.test(u.hostname)) return {url:u.href,authenticated:false,loginRequired:false,verificationRequired:false,unsupportedBrowser:false}; const body=(document.body?.innerText||'').toLowerCase(); const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}; const composer=[...document.querySelectorAll('#prompt-textarea,[data-testid="prompt-textarea"],[contenteditable="true"][role="textbox"]')].some(visible); const acctEl=document.querySelector('[data-testid="profile-button"][data-account-id],[data-testid="account-switcher"][data-account-id]'); const rawAcct=(acctEl?.getAttribute('data-account-id')||'').trim(); const safeAccountId=rawAcct&&!rawAcct.includes('@')?rawAcct.slice(0,128):''; return {url:u.href,loginRequired:/^\\/(auth\\/(login|signin)|login)/.test(u.pathname),verificationRequired:['verify you are human','security check','complete the captcha'].some(x=>body.includes(x)),unsupportedBrowser:['insecure browser','unsupported browser','browser may not be secure'].some(x=>body.includes(x)),authenticated:composer,safeAccountId}; })()`,
-            returnByValue: true,
-          }, sessionId);
-          const value = observed.result?.value;
-          if (value?.url) {
-            try {
-              const observedUrl = new URL(value.url);
-              if (observedUrl.hostname.toLowerCase() === "accounts.google.com") identityProviderRedirect = true;
-              else if (!/(^|\.)chatgpt\.com$/i.test(observedUrl.hostname)) navigationUnconfirmed = true;
-            } catch { navigationUnconfirmed = true; }
-          }
-          if (value?.verificationRequired) blocked = true;
-          if (value?.unsupportedBrowser) { blocked = true; unsupportedBrowser = true; }
-          if (value?.authenticated && !value.loginRequired && !value.verificationRequired && !value.unsupportedBrowser) {
+          const authObs = await authDriver.inspectAuthentication({
+            context: {
+              profileId,
+              browserGeneration: profile.generation,
+              cdp: chrome.cdp,
+              targetId: target.targetId,
+              sessionId,
+            },
+          });
+          if (authObs.identityProviderRedirect) identityProviderRedirect = true;
+          if (authObs.navigationUnconfirmed) navigationUnconfirmed = true;
+          if (authObs.state === "verification_required") blocked = true;
+          if (authObs.unsupportedBrowser) { blocked = true; unsupportedBrowser = true; }
+          if (authObs.state === "authenticated") {
             authenticated = true;
-            if (value.safeAccountId) {
-              observedAccountSha = createHash("sha256").update(`chatgpt-account-v1:${value.safeAccountId}`).digest("hex");
+            if (authObs.accountIdentityAssurance === "verified" && authObs.accountIdentitySha256) {
+              observedAccountSha = authObs.accountIdentitySha256;
             }
           }
         } catch { /* classify from another visible ChatGPT tab if one exists */ }
@@ -425,14 +430,19 @@ export function createReviewerBrowserController(input: {
       }
       const targets = candidates.map(({ targetId, url, title }) => ({ targetId, url: url.slice(0, 500), title: (title ?? "").slice(0, 160) }));
       if (authenticated) {
-        // P1.3: Atomically increment auth_revision and commit authenticated state under one generation CAS.
-        const authed = profiles.completeAuthentication({ profileId, expectedGeneration: profile.generation });
+        // P1.3 / P1 #3: Atomically increment provider-scoped auth_revision and commit authenticated state under generation CAS.
+        const authedProvider = profiles.completeProviderAuthentication({
+          profileId,
+          provider: "chatgpt",
+          expectedBrowserGeneration: profile.generation,
+        });
         if (observedAccountSha) {
           try {
-            profiles.recordAccountIdentity({
+            profiles.recordProviderAccountIdentity({
               profileId,
-              expectedGeneration: authed.generation,
-              expectedAuthRevision: authed.authRevision,
+              provider: "chatgpt",
+              expectedBrowserGeneration: profile.generation,
+              expectedProviderAuthRevision: authedProvider.authRevision,
               accountIdentitySha256: observedAccountSha,
               assurance: "verified",
             });
@@ -968,12 +978,15 @@ export function createReviewerBrowserController(input: {
           return observed;
         }
         const liveProfile = profiles.get(opts.profileId);
-        if (liveProfile && observed.accountIdentityAssurance === "verified" && observed.accountIdentitySha256) {
+        const bindingProvider = (opts.binding.provider || "chatgpt").trim().toLowerCase();
+        const providerAuth = profiles.getProviderAuth(opts.profileId, bindingProvider);
+        if (liveProfile && providerAuth && observed.accountIdentityAssurance === "verified" && observed.accountIdentitySha256) {
           try {
-            profiles.recordAccountIdentity({
+            profiles.recordProviderAccountIdentity({
               profileId: opts.profileId,
-              expectedGeneration: liveProfile.generation,
-              expectedAuthRevision: liveProfile.authRevision,
+              provider: bindingProvider,
+              expectedBrowserGeneration: liveProfile.generation,
+              expectedProviderAuthRevision: providerAuth.authRevision,
               accountIdentitySha256: observed.accountIdentitySha256,
               assurance: "verified",
             });
@@ -1008,6 +1021,7 @@ export function createReviewerBrowserController(input: {
 
   return {
     profiles,
+    providers,
     createProfile: ({ profileId, ownerPrincipalId, mode }) => profiles.create({ id: profileId, ownerPrincipalId, mode }),
     startProfile,
     ensureProfileReady,
