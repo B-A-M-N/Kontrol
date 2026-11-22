@@ -21,7 +21,8 @@ export type WorkSessionHandoffFailureCode =
   | "destination_required"
   | "destination_unavailable"
   | "no_correlated_run"
-  | "handoff_in_progress";
+  | "handoff_in_progress"
+  | "handoff_too_late";
 
 export type WorkSessionHandoffResult =
   | {

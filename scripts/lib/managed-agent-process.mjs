@@ -1,4 +1,4 @@
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -63,8 +63,16 @@ let launch;
 let started = false;
 let worker;
 let reportedWorkerExitCode;
+const cleanupStdinFile = () => {
+  if (launch && typeof launch.stdinFilePath === "string" && launch.stdinFilePath.length > 0) {
+    try { fs.unlinkSync(launch.stdinFilePath); } catch { /* already unlinked or missing */ }
+  }
+};
 const idleGateTimer = setTimeout(() => {
-  if (!started) process.exit(0);
+  if (!started) {
+    cleanupStdinFile();
+    process.exit(0);
+  }
 }, 60_000).unref();
 const send = (message, callback) => controlOutput.write(JSON.stringify(message) + "\n", callback);
 lines.on("line", (line) => {
@@ -72,29 +80,41 @@ lines.on("line", (line) => {
     try {
       launch = JSON.parse(line);
       if (typeof launch.command !== "string" || !Array.isArray(launch.args)
-        || typeof launch.cwd !== "string" || !launch.env || typeof launch.env !== "object") {
+        || typeof launch.cwd !== "string" || !launch.env || typeof launch.env !== "object"
+        || (launch.stdinFilePath !== undefined && typeof launch.stdinFilePath !== "string")) {
         throw new Error("invalid launch specification");
       }
       send({ type: "ready", pid: process.pid });
     } catch (error) {
+      cleanupStdinFile();
       send({ type: "wrapper_error", message: error.message }, () => process.exit(78));
     }
     return;
   }
   if (line === "abort" && !started) {
+    cleanupStdinFile();
     process.exit(0);
     return;
   }
   if (line !== "start" || started) return;
   started = true;
   clearTimeout(idleGateTimer);
+  let stdinFd = null;
   try {
+    if (typeof launch.stdinFilePath === "string" && launch.stdinFilePath.length > 0) {
+      stdinFd = fs.openSync(launch.stdinFilePath, "r");
+    }
     worker = spawn(launch.command, launch.args, {
       cwd: launch.cwd,
       env: launch.env,
-      stdio: "inherit",
+      stdio: stdinFd !== null ? [stdinFd, "inherit", "inherit"] : "inherit",
       windowsHide: true,
     });
+    if (stdinFd !== null) {
+      try { fs.closeSync(stdinFd); } catch { /* ignore */ }
+      stdinFd = null;
+      cleanupStdinFile();
+    }
     worker.once("spawn", () => send({ type: "worker_spawned", pid: worker.pid }));
     worker.once("error", (error) => {
       reportedWorkerExitCode = 127;
@@ -110,18 +130,29 @@ lines.on("line", (line) => {
       setTimeout(() => process.exit(reportedWorkerExitCode), 250).unref();
     });
   } catch (error) {
+    if (stdinFd !== null) {
+      try { fs.closeSync(stdinFd); } catch { /* ignore */ }
+    }
+    cleanupStdinFile();
     send({ type: "worker_error", message: error.message, code: error.code }, () => process.exit(127));
   }
 });
 controlInput.once("end", () => {
-  if (!started) process.exit(0);
+  if (!started) {
+    cleanupStdinFile();
+    process.exit(0);
+  }
   if (reportedWorkerExitCode !== undefined) process.exit(reportedWorkerExitCode);
 });
 lines.once("close", () => {
-  if (!started) process.exit(0);
+  if (!started) {
+    cleanupStdinFile();
+    process.exit(0);
+  }
   if (reportedWorkerExitCode !== undefined) process.exit(reportedWorkerExitCode);
 });
 process.on("SIGTERM", () => {
+  if (!started) cleanupStdinFile();
   if (worker?.pid) {
     try { worker.kill("SIGTERM"); } catch { /* group termination remains authoritative */ }
   }
@@ -209,7 +240,15 @@ export async function prepareOwnedChild(command, args, options = {}) {
 
   try {
     await once(child, "spawn");
-    await sendControl({ command, args, cwd, env });
+    await sendControl({
+      command,
+      args,
+      cwd,
+      env,
+      ...(typeof options.stdinFilePath === "string" && options.stdinFilePath.length > 0
+        ? { stdinFilePath: options.stdinFilePath }
+        : {}),
+    });
     const ready = await waitFor((message) => ["ready", "wrapper_error"].includes(message.type));
     if (ready.type !== "ready" || ready.pid !== child.pid) {
       throw new Error(ready.message || "owned child launch gate returned an invalid identity");
@@ -329,11 +368,39 @@ export async function terminateProcessGroup(record, graceMs = 5_000) {
   return !groupAlive(processGroupId);
 }
 
-export async function reconcileOwnedProcesses(path, logPrefix = "adapter") {
-  if (!existsSync(path)) return { records: [], terminated: 0 };
+export async function writeOwnedStdinFile(dirPath, content, fileName = `stdin-${process.pid}-${randomUUID()}.txt`) {
+  await mkdir(dirPath, { recursive: true, mode: 0o700 });
+  const filePath = join(dirPath, fileName);
+  const handle = await open(filePath, "w", 0o600);
+  try {
+    await handle.writeFile(String(content ?? ""), "utf8");
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  return filePath;
+}
+
+export async function cleanupAbandonedStdinFiles(dirPath) {
+  if (!dirPath || !existsSync(dirPath)) return 0;
+  let removed = 0;
+  const entries = await readdir(dirPath, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+    await unlink(join(dirPath, entry.name)).then(() => { removed += 1; }).catch(() => {});
+  }
+  return removed;
+}
+
+export async function reconcileOwnedProcesses(path, logPrefix = "adapter", options = {}) {
+  if (!existsSync(path)) {
+    if (options.stdinDir) await cleanupAbandonedStdinFiles(options.stdinDir);
+    return { records: [], terminated: 0 };
+  }
   const records = await readJsonOr(path, []);
   if (!Array.isArray(records)) {
     await atomicWriteJson(path, []);
+    if (options.stdinDir) await cleanupAbandonedStdinFiles(options.stdinDir);
     return { records: [], terminated: 0 };
   }
   let terminated = 0;
@@ -346,7 +413,11 @@ export async function reconcileOwnedProcesses(path, logPrefix = "adapter") {
       }
       terminated += 1;
     }
+    if (typeof record?.stdinFilePath === "string" && record.stdinFilePath.length > 0) {
+      await unlink(record.stdinFilePath).catch(() => {});
+    }
   }
+  if (options.stdinDir) await cleanupAbandonedStdinFiles(options.stdinDir);
   await atomicWriteJson(path, []);
   return { records, terminated };
 }

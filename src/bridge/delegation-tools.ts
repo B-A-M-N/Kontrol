@@ -31,6 +31,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         agentName: z.string().optional().describe("Optional registered ACP agent name. Omit to prefer the platform-native registered harness, then any healthy role=agent ACP adapter."),
         completionPolicy: z.enum(["agent_completion", "webui_approval_required"]).optional().describe("Completion policy for newly-created work sessions. Defaults to webui_approval_required for reviewed WebUI dispatch."),
         workflowMode: z.enum(["direct", "kontrol_enforced"]).optional().describe("Workflow enforcement mode. Defaults to kontrol_enforced when completionPolicy is webui_approval_required."),
+        taskKind: z.enum(["implementation", "audit"]).optional().describe("Explicit reviewer-controlled work-session task classification ('implementation' or 'audit'). When omitted, Kontrol classifies from the task prompt heuristic."),
         review: z.object({
           transport: z.enum(["mcp_app", "native_cdp"]).optional(),
           conversationMode: z.enum(["isolated_review", "persistent_project_thread", "pinned_conversation"]).optional(),
@@ -61,7 +62,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ task, dispatchIntent = "optional_assist", workspaceId, workspaceSessionId, workSessionId, sessionId, agentName, completionPolicy, workflowMode, review, missionContract, clientMutationId }) => {
+    async ({ task, dispatchIntent = "optional_assist", workspaceId, workspaceSessionId, workSessionId, sessionId, agentName, completionPolicy, workflowMode, taskKind, review, missionContract, clientMutationId }) => {
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "submit_to_coding_agent");
       }
@@ -80,6 +81,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         dispatchIntent,
         completionPolicy,
         workflowMode,
+        taskKind,
         review,
         mission: missionContract,
         clientMutationId,

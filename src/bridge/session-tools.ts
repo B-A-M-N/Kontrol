@@ -1107,7 +1107,11 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         idempotencyKey: clientMutationId ? `mcp:${livePrincipalId(config) ?? config.principalId ?? "anon"}:${clientMutationId}` : undefined,
       });
       if (!result.ok) {
-        const prefix = result.code === "handoff_in_progress" ? "[handoff_in_progress] " : "";
+        const prefix = result.code === "handoff_in_progress"
+          ? "[handoff_in_progress] "
+          : result.code === "handoff_too_late"
+            ? "[handoff_too_late] "
+            : "";
         return { content: [{ type: "text" as const, text: `${prefix}${result.message}` }], isError: true };
       }
       if (result.status === "unchanged") {

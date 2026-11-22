@@ -252,7 +252,7 @@ async function runCrush(root) {
   const control = await createControlPlane(agentId, events, { root, dispatchKey, runId, attemptNumber: 1 });
   const { wrapper, marker } = await createBubblewrapWrapper(root);
   const crushBin = join(root, "fake-crush");
-  await writeFile(crushBin, `#!/bin/sh\nprintf '\\n__ARGS_START__\\n'\nprintf '<%s>\\n' "$@"\nprintf '__ARGS_END__\\n'\n${mutationProbeShell()}\nprintf '\\n__STDIN_START__\\n'\ncat\nprintf '\\n__STDIN_END__\\n'\nexit 0\n`);
+  await writeFile(crushBin, `#!/bin/sh\nif [ ! -f /dev/fd/0 ] && [ ! -p /dev/fd/0 ]; then\n  echo "FATAL: stdin fd0 is neither a regular file nor a FIFO" >&2\n  exit 91\nfi\nprintf '\\n__ARGS_START__\\n'\nprintf '<%s>\\n' "$@"\nprintf '__ARGS_END__\\n'\n${mutationProbeShell()}\nprintf '\\n__STDIN_START__\\n'\ncat\nprintf '\\n__STDIN_END__\\n'\nexit 0\n`);
   await chmod(crushBin, 0o700);
   const adapterPort = await freePort();
   const adapter = spawn(process.execPath, ["scripts/acp-crush-adapter.mjs"], {

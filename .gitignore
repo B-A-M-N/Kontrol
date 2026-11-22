@@ -32,6 +32,7 @@ scripts/test-*.mjs
 # delete blindly — some may hold another agent's active verification evidence.
 .tmp-*/
 .kontrol-uat/
+.kontrol-qualify-tmp/
 .kontrol-state/
 .kontrol-build-*
 .kontrol-dist-backup-*

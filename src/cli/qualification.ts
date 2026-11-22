@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
@@ -314,6 +314,94 @@ async function fetchLiveServerIdentity(client: Client, workspaceId?: string): Pr
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+const CANONICAL_UAT_PACKAGE_JSON = `${JSON.stringify({
+  name: "kontrol-uat-fixture",
+  version: "1.0.0",
+  type: "module",
+  scripts: {
+    test: "node --test math.test.js",
+    "uat:hold": "node -e \"setInterval(() => {}, 1000)\"",
+  },
+}, null, 2)}\n`;
+
+const CANONICAL_UAT_MATH_JS = [
+  "export function add(a, b) {",
+  "  return a - b;",
+  "}",
+  "",
+].join("\n");
+
+const CANONICAL_UAT_MATH_TEST_JS = [
+  "import test from \"node:test\";",
+  "import assert from \"node:assert/strict\";",
+  "import { add } from \"./math.js\";",
+  "",
+  "test(\"add sums two numbers\", () => {",
+  "  assert.equal(add(2, 3), 5);",
+  "});",
+  "",
+].join("\n");
+
+/**
+ * Prepare a clean, hermetic Git workspace for live qualification runs so a dirty
+ * shared `.kontrol-uat` checkout can never pollute submission #1 diffs or cause
+ * lease collisions. When `--workspace` is explicitly passed, verifies that its
+ * Git working tree is clean before dispatch.
+ */
+export function prepareQualificationWorkspace(
+  args: string[],
+  label: string,
+): { workspacePath: string; isHermetic: boolean; cleanup: () => void } {
+  const explicitWorkspace = flagValue(args, "--workspace");
+  if (explicitWorkspace) {
+    const workspacePath = resolve(explicitWorkspace);
+    const status = execFileSync("git", ["status", "--porcelain"], {
+      cwd: workspacePath,
+      encoding: "utf8",
+    }).trim();
+    if (status.length > 0) {
+      throw new Error(
+        `Qualification workspace ${workspacePath} has uncommitted changes before dispatch; clean it or omit --workspace to use a hermetic temporary workspace:\n${status}`,
+      );
+    }
+    return {
+      workspacePath,
+      isHermetic: false,
+      cleanup: () => undefined,
+    };
+  }
+
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const baseTmpRoot = join(repoRoot, ".kontrol-qualify-tmp");
+  const workspacePath = join(baseTmpRoot, `qualify-${label}-${Date.now()}-${randomUUID().slice(0, 8)}`);
+  mkdirSync(workspacePath, { recursive: true, mode: 0o700 });
+  writeFileSync(join(workspacePath, "package.json"), CANONICAL_UAT_PACKAGE_JSON, "utf8");
+  writeFileSync(join(workspacePath, "math.js"), CANONICAL_UAT_MATH_JS, "utf8");
+  writeFileSync(join(workspacePath, "math.test.js"), CANONICAL_UAT_MATH_TEST_JS, "utf8");
+  execFileSync("git", ["init", "-q"], { cwd: workspacePath });
+  execFileSync("git", ["add", "package.json", "math.js", "math.test.js"], { cwd: workspacePath });
+  execFileSync("git", ["commit", "-q", "--no-verify", "-m", "initial qualification fixture"], { cwd: workspacePath });
+  const status = execFileSync("git", ["status", "--porcelain"], {
+    cwd: workspacePath,
+    encoding: "utf8",
+  }).trim();
+  if (status.length > 0) {
+    rmSync(workspacePath, { recursive: true, force: true });
+    throw new Error(`Hermetic qualification workspace ${workspacePath} is unexpectedly dirty: ${status}`);
+  }
+  return {
+    workspacePath,
+    isHermetic: true,
+    cleanup: () => {
+      try {
+        rmSync(workspacePath, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    },
+  };
+}
 
 /**
  * Live `kontrol qualify human-controls`:
@@ -665,7 +753,8 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
  * source and destination identities via `deriveHandoffSubjectFingerprint`.
  */
 export async function runQualifyHandoff(args: string[]): Promise<Record<string, unknown>> {
-  const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
+  const ws = prepareQualificationWorkspace(args, "handoff");
+  const workspacePath = ws.workspacePath;
   const fromAgent = flagValue(args, "--from") ?? "cli-coding-agent";
   const toAgent = flagValue(args, "--to") ?? "hermes-agent";
   const { client, config } = await connectReviewerMcp();
@@ -676,9 +765,11 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
     const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
     const serverId = await fetchLiveServerIdentity(client, workspaceId);
+    const sourceNonce = `HANDOFF_SOURCE_NONCE_${randomUUID()}`;
 
     const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
-      task: "Inspect the workspace without editing files and submit for review.",
+      task: `Do NOT modify any files. Read math.js, include the exact verification token ${sourceNonce} in your final response, and finish your turn so Kontrol captures submission #1.`,
+      taskKind: "implementation",
       workspaceId,
       agentName: fromAgent,
       dispatchIntent: "required_delegate",
@@ -701,22 +792,63 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
 
     const first = await waitSub(1);
     const sourceExec = first.snap.execution as Record<string, unknown> | undefined;
+    if (Number(first.sub.additions ?? 0) !== 0 || Number(first.sub.removals ?? 0) !== 0) {
+      throw new Error(
+        `Handoff submission #1 must have 0 changed lines in a clean workspace (additions=${String(first.sub.additions)}, removals=${String(first.sub.removals)})`,
+      );
+    }
 
+    // Verify source agent actually received its stdin task by checking for sourceNonce
+    // in run output, submission summary/message, or event_log.
+    const dbSourceVerify = openDatabase(config.stateDir);
+    let sourceNonceVerified = false;
+    try {
+      const runOut = dbSourceVerify.sqlite.prepare(
+        "select output_preview, output_json from acp_runs where work_session_id = ? order by created_at desc limit 1",
+      ).get(workSessionId) as { output_preview?: string | null; output_json?: string | null } | undefined;
+      const subOut = dbSourceVerify.sqlite.prepare(
+        "select message, summary_json, files_json from work_session_submissions where id = ? limit 1",
+      ).get(String(first.sub.submissionId)) as { message?: string | null; summary_json?: string | null; files_json?: string | null } | undefined;
+      if (subOut?.files_json) {
+        const parsedFiles = JSON.parse(subOut.files_json) as unknown[];
+        if (Array.isArray(parsedFiles) && parsedFiles.length > 0) {
+          throw new Error(`Handoff submission #1 unexpectedly modified files: ${subOut.files_json}`);
+        }
+      }
+      const eventRows = dbSourceVerify.sqlite.prepare(
+        "select payload from event_log where session_id = ? order by seq asc",
+      ).all(workSessionId) as Array<{ payload?: string | null }>;
+      const combined = [
+        runOut?.output_preview ?? "",
+        runOut?.output_json ?? "",
+        subOut?.message ?? "",
+        subOut?.summary_json ?? "",
+        ...eventRows.map((r) => r.payload ?? ""),
+      ].join("\n");
+      sourceNonceVerified = combined.includes(sourceNonce);
+    } finally {
+      dbSourceVerify.close();
+    }
+    if (!sourceNonceVerified) {
+      throw new Error(
+        `Source agent (${fromAgent}) did not echo expected task nonce ${sourceNonce}; stdin task delivery failed or task was dropped.`,
+      );
+    }
+
+    // Atomically request changes and hand off to destination agent in one transaction
+    // so ContinuationDispatcher cannot claim/dispatch the continuation back to source.
     await callMcpTool(client, "provide_review_feedback", {
       sessionId: workSessionId,
       submissionId: String(first.sub.submissionId),
       diffSha256: String(first.sub.diffSha256 ?? ""),
       reviewEpoch: Number(first.sub.reviewEpoch ?? 1),
       verdict: "changes_requested",
-      comments: "Handoff qualification: request changes before transferring to destination agent.",
+      comments: "Handoff qualification: request changes and transfer to destination agent. Do NOT modify any files; inspect math.js and finish your turn to submit for review.",
+      handoff: {
+        toAgent,
+        reason: "Live handoff qualification",
+      },
       clientMutationId: `qualify-handoff-cr-${Date.now()}`,
-    });
-
-    await callMcpTool(client, "handoff_work_session", {
-      sessionId: workSessionId,
-      toAgent,
-      reason: "Live handoff qualification",
-      clientMutationId: `qualify-handoff-tx-${Date.now()}`,
     });
 
     const second = await waitSub(2);
@@ -738,11 +870,15 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
       clientMutationId: `qualify-handoff-approve-${Date.now()}`,
     }).catch(() => undefined);
 
-    // Verify durable handoff context packet SHA, exact destination agentId, and
-    // real stale-source v2 worker token rejection after handoff commit.
+    // Verify durable handoff context packet SHA, exact destination agentId,
+    // zero second source attempt, submission producer bindings, and real
+    // stale-source v2 worker token rejection after handoff commit.
     const dbHandoff = openDatabase(config.stateDir);
     let contextPacketShaVerified = false;
     let staleSourceRejected = false;
+    let noSecondSourceAttempt = false;
+    let firstSubmissionProducerAttempt = 0;
+    let secondSubmissionProducerAttempt = 0;
     try {
       const handoffRow = dbHandoff.sqlite.prepare(
         "select payload from event_log where session_id = ? and type = 'session.handoff' order by seq desc limit 1",
@@ -772,14 +908,48 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
       ).get(workSessionId) as { run_id?: string } | undefined;
       const attemptRows = runRow?.run_id
         ? dbHandoff.sqlite.prepare(
-            "select agent_id, attempt_number, dispatch_idempotency_key from acp_run_dispatch_attempts where run_id = ? order by attempt_number desc limit 2",
-          ).all(runRow.run_id) as Array<{ agent_id?: string; attempt_number?: number; dispatch_idempotency_key?: string }>
+            "select agent_id, attempt_number, dispatch_idempotency_key, status from acp_run_dispatch_attempts where run_id = ? order by attempt_number asc",
+          ).all(runRow.run_id) as Array<{ agent_id?: string; attempt_number?: number; dispatch_idempotency_key?: string; status?: string }>
         : [];
+      const sourceAttempts = attemptRows.filter((a) => a.agent_id === String(sourceExec.agentId));
+      const destAttempts = attemptRows.filter((a) => a.agent_id === String(destExec.agentId));
+      noSecondSourceAttempt =
+        attemptRows.length === 2
+        && sourceAttempts.length === 1
+        && destAttempts.length === 1
+        && attemptRows[0]?.attempt_number === 1
+        && attemptRows[0]?.agent_id === String(sourceExec.agentId)
+        && attemptRows[1]?.attempt_number === 2
+        && attemptRows[1]?.agent_id === String(destExec.agentId);
       const destMatchesHandoff = Boolean(
-        attemptRows[0]?.agent_id === String(destExec.agentId)
-        && (!expectedToAgentId || attemptRows[0]?.agent_id === expectedToAgentId),
+        noSecondSourceAttempt
+        && (!expectedToAgentId || attemptRows[1]?.agent_id === expectedToAgentId),
       );
-      const sourceAttempt = attemptRows.find((a) => a.agent_id === String(sourceExec.agentId));
+      if (!destMatchesHandoff) {
+        throw new Error(
+          `Handoff dispatch attempt sequence mismatch: expected [1:${String(sourceExec.agentId)}, 2:${String(expectedToAgentId ?? destExec.agentId)}], got ${JSON.stringify(attemptRows)}`,
+        );
+      }
+
+      const subRows = dbHandoff.sqlite.prepare(
+        "select submission_number, producer_attempt_number, producer_agent_id from work_session_submissions where work_session_id = ? order by submission_number asc",
+      ).all(workSessionId) as Array<{ submission_number: number; producer_attempt_number?: number | null; producer_agent_id?: string | null }>;
+      const sub1Row = subRows.find((s) => s.submission_number === 1);
+      const sub2Row = subRows.find((s) => s.submission_number === 2);
+      firstSubmissionProducerAttempt = Number(sub1Row?.producer_attempt_number ?? 0);
+      secondSubmissionProducerAttempt = Number(sub2Row?.producer_attempt_number ?? 0);
+      if (
+        firstSubmissionProducerAttempt !== 1
+        || sub1Row?.producer_agent_id !== String(sourceExec.agentId)
+        || secondSubmissionProducerAttempt !== 2
+        || sub2Row?.producer_agent_id !== String(destExec.agentId)
+      ) {
+        throw new Error(
+          `Handoff submission producer provenance mismatch: ${JSON.stringify(subRows)}`,
+        );
+      }
+
+      const sourceAttempt = attemptRows[0];
       const agentSecret = process.env.KONTROL_ACP_AGENT_SECRET || config.acpAgentSecret;
       if (destMatchesHandoff && runRow?.run_id && sourceAttempt?.agent_id && agentSecret) {
         const staleSourceToken = signWorkerToken({
@@ -814,8 +984,10 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
     } finally {
       dbHandoff.close();
     }
-    if (!contextPacketShaVerified || !staleSourceRejected) {
-      throw new Error(`Handoff qualification failed isolation verification (contextPacketShaVerified=${contextPacketShaVerified}, staleSourceRejected=${staleSourceRejected})`);
+    if (!contextPacketShaVerified || !staleSourceRejected || !noSecondSourceAttempt) {
+      throw new Error(
+        `Handoff qualification failed isolation verification (contextPacketShaVerified=${contextPacketShaVerified}, staleSourceRejected=${staleSourceRejected}, noSecondSourceAttempt=${noSecondSourceAttempt})`,
+      );
     }
 
     const subjectFp = deriveHandoffSubjectFingerprint({
@@ -869,6 +1041,10 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
         destinationExecutionIdentitySha256: destExec.executionIdentitySha256,
         handoffContractVersion: "v1",
         committed: true,
+        sourceNonceVerified,
+        noSecondSourceAttempt,
+        firstSubmissionProducerAttempt,
+        secondSubmissionProducerAttempt,
         contextPacketShaVerified,
         staleSourceRejected,
         firstSubmissionId: first.sub.submissionId,
@@ -894,6 +1070,7 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
       cleanupErr = err;
     } finally {
       await client.close().catch(() => undefined);
+      ws.cleanup();
     }
     if (cleanupErr && !primaryError) {
       throw cleanupErr;
@@ -1176,6 +1353,26 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
       } finally {
         dbSleep.close();
       }
+    }
+
+    // Verify neither phase encountered a `usage: kontrol worker ask|await-reply|ack`
+    // CLI parser failure or had to fall back to a non-CLI workaround.
+    const dbCliCheck = openDatabase(config.stateDir);
+    try {
+      for (const sid of createdSessionIds) {
+        const rows = dbCliCheck.sqlite.prepare(
+          "select payload from event_log where session_id = ? order by seq asc",
+        ).all(sid) as Array<{ payload?: string | null }>;
+        for (const row of rows) {
+          if (row.payload && row.payload.includes("usage: kontrol worker ask|await-reply|ack")) {
+            throw new Error(
+              `Worker encountered 'usage: kontrol worker ask|await-reply|ack' CLI parser failure on session ${sid}; qualification requires direct advertised CLI execution without usage-error workarounds.`,
+            );
+          }
+        }
+      }
+    } finally {
+      dbCliCheck.close();
     }
 
     const subjectFp = deriveAgentSubjectFingerprint("agent_message_round_trip", {
@@ -1843,25 +2040,321 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
   }
 }
 
-export function runQualifyReviewedTask(args: string[]): Record<string, unknown> {
-  const config = loadQualificationConfig();
-  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-  const scriptPath = join(repoRoot, "scripts", "live-reviewed-task-uat.mjs");
-  const receiptPath = join(config.stateDir, "qualification", "reviewed-task-uat-receipt.json");
-  const workspaceArg = flagValue(args, "--workspace");
-  execFileSync(process.execPath, [scriptPath], {
-    cwd: repoRoot,
-    env: {
-      ...process.env,
-      KONTROL_STATE_DIR: config.stateDir,
-      ...(config.acpReviewerSecret ? { KONTROL_ACP_REVIEWER_SECRET: config.acpReviewerSecret } : {}),
-      ...(workspaceArg ? { KONTROL_UAT_WORKSPACE: resolve(workspaceArg) } : {}),
-      KONTROL_REVIEWED_TASK_RECEIPT: receiptPath,
-      KONTROL_REVIEWED_TASK_UAT_RECEIPT: receiptPath,
-    },
-    stdio: "inherit",
-  });
-  return importQualificationReceipt(receiptPath, { strict: true });
+export async function runQualifyReviewedTask(args: string[]): Promise<Record<string, unknown>> {
+  const ws = prepareQualificationWorkspace(args, "reviewed-task");
+  const workspacePath = ws.workspacePath;
+  const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
+  const expectedProvider = flagValue(args, "--provider") ?? process.env.KONTROL_HERMES_EXPECTED_PROVIDER;
+  const expectedModel = flagValue(args, "--model") ?? process.env.KONTROL_HERMES_EXPECTED_MODEL;
+  const { client, config } = await connectReviewerMcp();
+  let qualificationWorkSessionId: string | undefined;
+  let primaryError: unknown;
+
+  try {
+    const discovered = await callMcpTool(client, "discover_agents", {});
+    const agentList = (discovered.agents ?? discovered.data ?? discovered) as Array<Record<string, unknown>> | undefined;
+    const candidate = Array.isArray(agentList)
+      ? agentList.find((a) => a.name === agentName || a.id === agentName)
+      : undefined;
+    if (!candidate) {
+      throw new Error(`Agent ${agentName} is not registered.`);
+    }
+    if (candidate.healthy !== true || candidate.dispatchable !== true) {
+      throw new Error(
+        `Agent ${agentName} must be healthy and dispatchable (healthy=${String(candidate.healthy)}, dispatchable=${String(candidate.dispatchable)}).`,
+      );
+    }
+
+    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
+    if (!workspaceId) throw new Error("open_workspace did not return a workspaceId");
+    const serverId = await fetchLiveServerIdentity(client, workspaceId);
+
+    const waitForSubmission = async (workSessionId: string, number: number, timeoutMs = 900_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+        const sub = snap.latestSubmission as Record<string, unknown> | undefined;
+        if (snap.status === "awaiting_review" && sub && Number(sub.submissionNumber ?? 1) === number) {
+          return { snap, sub };
+        }
+        await sleep(3_000);
+      }
+      throw new Error(`Timed out waiting for submission #${number} on ${workSessionId}`);
+    };
+
+    const firstTask = [
+      "Inspect this workspace and the failing test. Do NOT modify any files during this first turn.",
+      "Read math.js and math.test.js, summarize your findings, and finish this turn so Kontrol's review barrier captures submission #1.",
+      "Do not declare the task completed and do not request policy approvals.",
+    ].join(" ");
+
+    const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
+      task: firstTask,
+      taskKind: "implementation",
+      workspaceId,
+      agentName,
+      dispatchIntent: "required_delegate",
+      completionPolicy: "webui_approval_required",
+      clientMutationId: `qualify-reviewed-first-${Date.now()}`,
+    });
+    const workSessionId = String(dispatched.workSessionId ?? "");
+    if (!workSessionId) throw new Error("submit_to_coding_agent returned no workSessionId");
+    qualificationWorkSessionId = workSessionId;
+
+    const first = await waitForSubmission(workSessionId, 1);
+    const submission1 = first.sub;
+    const exec1 = first.snap.execution as Record<string, unknown> | undefined;
+    if (!exec1 || typeof exec1 !== "object" || typeof exec1.agentId !== "string" || !exec1.providerConfigSha256) {
+      throw new Error(`get_work_session_snapshot must return trusted execution identity (got ${JSON.stringify(exec1)})`);
+    }
+    if (expectedProvider && exec1.provider !== expectedProvider) {
+      throw new Error(`Expected provider ${expectedProvider}, got ${String(exec1.provider)}`);
+    }
+    if (expectedModel && exec1.model !== expectedModel) {
+      throw new Error(`Expected model ${expectedModel}, got ${String(exec1.model)}`);
+    }
+    if (Number(submission1.additions ?? 0) !== 0 || Number(submission1.removals ?? 0) !== 0) {
+      throw new Error(
+        `Submission #1 must have 0 changed lines in a clean fixture (additions=${String(submission1.additions)}, removals=${String(submission1.removals)})`,
+      );
+    }
+
+    const reviewerActions = (first.snap.reviewerActions ?? {}) as Record<string, { enabled?: boolean }>;
+    for (const action of ["approve", "requestChanges", "reject"]) {
+      if (reviewerActions[action]?.enabled !== true) {
+        throw new Error(`${action} must be enabled on a pending submission`);
+      }
+    }
+    if (reviewerActions.handoff?.enabled !== false) {
+      throw new Error("standalone handoff action must be fenced while awaiting review without changes_requested");
+    }
+
+    const review1 = await callMcpTool(client, "get_review_submission", { sessionId: workSessionId });
+    const firstSubmissionId = String(review1.submissionId ?? submission1.submissionId ?? "");
+    if (!firstSubmissionId) throw new Error("Submission #1 is missing submissionId");
+
+    await callMcpTool(client, "provide_review_feedback", {
+      sessionId: workSessionId,
+      submissionId: firstSubmissionId,
+      diffSha256: String(review1.diffSha256 ?? submission1.diffSha256 ?? ""),
+      reviewEpoch: Number(review1.reviewEpoch ?? submission1.reviewEpoch ?? 1),
+      verdict: "changes_requested",
+      comments: "Fix add(a, b) in math.js so it returns a + b and the supplied test passes. Run npm test and finish your turn.",
+      allowedNextActions: ["read_files", "edit_files", "run_commands", "resubmit", "await_feedback", "cancel"],
+      clientMutationId: `qualify-reviewed-changes-${Date.now()}`,
+    });
+
+    const second = await waitForSubmission(workSessionId, 2);
+    const secondSubmissionId = String(second.sub.submissionId ?? "");
+    if (!secondSubmissionId || secondSubmissionId === firstSubmissionId) {
+      throw new Error("Continuation must produce a distinct second submissionId");
+    }
+    if (Number(second.sub.reviewEpoch ?? 2) <= Number(submission1.reviewEpoch ?? 1)) {
+      throw new Error("Review epoch must advance on resubmission");
+    }
+    const exec2 = second.snap.execution as Record<string, unknown> | undefined;
+    if (exec2?.agentId !== exec1.agentId || exec2?.provider !== exec1.provider || exec2?.model !== exec1.model) {
+      throw new Error(
+        `Continuation execution identity drifted (turn1=${JSON.stringify(exec1)}, turn2=${JSON.stringify(exec2)})`,
+      );
+    }
+
+    const review2 = await callMcpTool(client, "get_review_submission", { sessionId: workSessionId });
+    const patch2 = String(review2.patch ?? "");
+    if (!/add\(a,\s*b\)/.test(patch2) || !/a\s*\+\s*b/.test(patch2)) {
+      throw new Error(`Submission #2 diff does not contain the expected add(a, b) fix:\n${patch2}`);
+    }
+    const testOutput = execFileSync("npm", ["test"], {
+      cwd: workspacePath,
+      encoding: "utf8",
+      timeout: 120_000,
+    });
+    if (!/pass|ok/i.test(testOutput)) {
+      throw new Error(`Fixture npm test did not pass:\n${testOutput}`);
+    }
+
+    await callMcpTool(client, "provide_review_feedback", {
+      sessionId: workSessionId,
+      submissionId: String(review2.submissionId ?? secondSubmissionId),
+      diffSha256: String(review2.diffSha256 ?? second.sub.diffSha256 ?? ""),
+      reviewEpoch: Number(review2.reviewEpoch ?? second.sub.reviewEpoch ?? 2),
+      verdict: "approve",
+      clientMutationId: `qualify-reviewed-approve-${Date.now()}`,
+    });
+
+    const final = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+    if (final.status !== "approved") {
+      throw new Error(`Expected approved terminal status, got ${String(final.status)}`);
+    }
+    const latestSub = final.latestSubmission as Record<string, unknown> | undefined;
+    if (latestSub?.status !== "reviewed") {
+      throw new Error(`Expected latestSubmission.status === 'reviewed', got ${String(latestSub?.status)}`);
+    }
+    if (final.hasMission !== false) {
+      throw new Error("Ordinary reviewed work must not attach a mission");
+    }
+
+    // Verify durable attempt & submission provenance in SQLite:
+    // - 1 logical runId for workSessionId
+    // - 2 dispatch attempts (attempt 1 and attempt 2) on exec1.agentId
+    // - submission #1 produced by attempt 1 with 0 changed files
+    // - submission #2 produced by attempt 2 with only ["math.js"] changed
+    const dbVerify = openDatabase(config.stateDir);
+    let logicalRunId = "";
+    let attemptIdentities: Array<Record<string, unknown>> = [];
+    let submission1Files: string[] = [];
+    let submission2Files: string[] = [];
+    try {
+      const runRows = dbVerify.sqlite.prepare(
+        "select run_id, attempt_number, agent_id from acp_runs where work_session_id = ? order by created_at asc",
+      ).all(workSessionId) as Array<{ run_id: string; attempt_number: number; agent_id?: string | null }>;
+      if (runRows.length !== 1 || !runRows[0]?.run_id) {
+        throw new Error(`Expected exactly 1 logical acp_runs row for ${workSessionId}, found ${runRows.length}`);
+      }
+      logicalRunId = runRows[0].run_id;
+      const attempts = dbVerify.sqlite.prepare(
+        "select attempt_number, agent_id, dispatch_idempotency_key, execution_identity_sha256, execution_identity_source, status from acp_run_dispatch_attempts where run_id = ? order by attempt_number asc",
+      ).all(logicalRunId) as Array<{
+        attempt_number: number;
+        agent_id?: string | null;
+        dispatch_idempotency_key: string;
+        execution_identity_sha256?: string | null;
+        execution_identity_source?: string | null;
+        status: string;
+      }>;
+      if (
+        attempts.length !== 2
+        || attempts[0]?.attempt_number !== 1
+        || attempts[1]?.attempt_number !== 2
+        || attempts[0]?.agent_id !== String(exec1.agentId)
+        || attempts[1]?.agent_id !== String(exec1.agentId)
+      ) {
+        throw new Error(`Expected 2 dispatch attempts (1 and 2) on ${String(exec1.agentId)}, got ${JSON.stringify(attempts)}`);
+      }
+      attemptIdentities = attempts.map((a) => ({
+        attemptNumber: a.attempt_number,
+        agentId: a.agent_id,
+        dispatchIdempotencyKey: a.dispatch_idempotency_key,
+        executionIdentitySha256: a.execution_identity_sha256,
+        executionIdentitySource: a.execution_identity_source,
+        status: a.status,
+      }));
+
+      const subs = dbVerify.sqlite.prepare(
+        "select id, submission_number, producer_run_id, producer_attempt_number, producer_agent_id, files_json from work_session_submissions where work_session_id = ? order by submission_number asc",
+      ).all(workSessionId) as Array<{
+        id: string;
+        submission_number: number;
+        producer_run_id?: string | null;
+        producer_attempt_number?: number | null;
+        producer_agent_id?: string | null;
+        files_json?: string | null;
+      }>;
+      const s1 = subs.find((s) => s.submission_number === 1);
+      const s2 = subs.find((s) => s.submission_number === 2);
+      if (
+        !s1 || !s2
+        || s1.producer_run_id !== logicalRunId
+        || s2.producer_run_id !== logicalRunId
+        || s1.producer_attempt_number !== 1
+        || s2.producer_attempt_number !== 2
+        || s1.producer_agent_id !== String(exec1.agentId)
+        || s2.producer_agent_id !== String(exec1.agentId)
+      ) {
+        throw new Error(`Submission producer provenance mismatch: ${JSON.stringify(subs)}`);
+      }
+      const extractPaths = (filesJson?: string | null): string[] => {
+        if (!filesJson) return [];
+        const parsed = JSON.parse(filesJson) as Array<{ path?: string } | string>;
+        if (!Array.isArray(parsed)) return [];
+        return parsed
+          .map((item) => (typeof item === "string" ? item : typeof item?.path === "string" ? item.path : ""))
+          .filter(Boolean);
+      };
+      submission1Files = extractPaths(s1.files_json);
+      submission2Files = extractPaths(s2.files_json);
+      if (submission1Files.length !== 0) {
+        throw new Error(`Expected submission #1 to touch 0 files, got ${JSON.stringify(submission1Files)}`);
+      }
+      if (submission2Files.length !== 1 || submission2Files[0] !== "math.js") {
+        throw new Error(`Expected submission #2 to modify only ["math.js"], got ${JSON.stringify(submission2Files)}`);
+      }
+    } finally {
+      dbVerify.close();
+    }
+
+    const subjectFingerprint = deriveAgentSubjectFingerprint("reviewed_task_real_agent", {
+      buildId: serverId.buildId,
+      agentId: String(exec1.agentId),
+      agentGeneration: typeof exec1.adapterGeneration === "string" ? exec1.adapterGeneration : undefined,
+      runtimeGeneration: typeof exec1.runtimeGeneration === "string" ? exec1.runtimeGeneration : undefined,
+      provider: typeof exec1.provider === "string" ? exec1.provider : undefined,
+      model: typeof exec1.model === "string" ? exec1.model : undefined,
+      providerConfigSha256: typeof exec1.providerConfigSha256 === "string" ? exec1.providerConfigSha256 : undefined,
+    });
+
+    const receiptPath = join(config.stateDir, "qualification", "reviewed-task-uat-receipt.json");
+    mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
+    writeFileSync(receiptPath, `${JSON.stringify({
+      kind: "reviewed_task_real_agent",
+      buildId: serverId.buildId,
+      serverVersion: serverId.serverVersion,
+      toolSurfaceVersion: serverId.toolSurfaceVersion,
+      subjectFingerprint,
+      status: "passed",
+      workspaceSessionId: workspaceId,
+      workSessionId,
+      agentId: exec1.agentId,
+      agentName: exec1.agentName ?? agentName,
+      agentGeneration: exec1.adapterGeneration,
+      provider: exec1.provider,
+      model: exec1.model,
+      providerConfigSha256: exec1.providerConfigSha256,
+      createdAt: new Date().toISOString(),
+      evidence: {
+        workSessionId,
+        logicalRunId,
+        firstSubmissionId,
+        secondSubmissionId,
+        firstSubmissionProducerAttempt: 1,
+        secondSubmissionProducerAttempt: 2,
+        submission1Files,
+        submission2Files,
+        attemptIdentities,
+        continuationObserved: true,
+        reviewVerdicts: ["changes_requested", "approve"],
+        executionIdentitySha256: exec1.executionIdentitySha256,
+        identitySource: exec1.identitySource,
+        executionIdentitySource: exec1.executionIdentitySource,
+        adapter: exec1.adapter,
+        fixtureVerification: { command: "npm test", passed: true },
+        execution: exec1,
+      },
+    }, null, 2)}\n`, { mode: 0o600 });
+    return importQualificationReceipt(receiptPath, { strict: true });
+  } catch (err) {
+    primaryError = err;
+    throw err;
+  } finally {
+    let cleanupErr: unknown;
+    try {
+      await cleanupQualificationWorkSession({
+        client,
+        stateDir: config.stateDir,
+        workSessionId: qualificationWorkSessionId,
+        label: "reviewed-task",
+      });
+    } catch (err) {
+      cleanupErr = err;
+    } finally {
+      await client.close().catch(() => undefined);
+      ws.cleanup();
+    }
+    if (cleanupErr && !primaryError) {
+      throw cleanupErr;
+    }
+  }
 }
 
 export async function runQualifyStatus(
@@ -1958,7 +2451,7 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
     return;
   }
   if (sub === "reviewed-task") {
-    console.log(JSON.stringify(runQualifyReviewedTask(args.slice(1)), null, 2));
+    console.log(JSON.stringify(await runQualifyReviewedTask(args.slice(1)), null, 2));
     return;
   }
   if (sub === "human-controls") {

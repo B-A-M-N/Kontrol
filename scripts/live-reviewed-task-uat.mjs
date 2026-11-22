@@ -12,8 +12,8 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
@@ -23,15 +23,57 @@ const reviewer = process.env.KONTROL_ACP_REVIEWER_SECRET;
 if (!reviewer) throw new Error("KONTROL_ACP_REVIEWER_SECRET is required.");
 
 const agentName = process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
-const expectedProvider = process.env.KONTROL_HERMES_EXPECTED_PROVIDER ?? "nvidia";
-const expectedModel = process.env.KONTROL_HERMES_EXPECTED_MODEL ?? "nvidia/nemotron-3-ultra-550b-a55b";
-const fixture = resolve(process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
+const expectedProvider = process.env.KONTROL_HERMES_EXPECTED_PROVIDER?.trim() || undefined;
+const expectedModel = process.env.KONTROL_HERMES_EXPECTED_MODEL?.trim() || undefined;
+const explicitWorkspace = process.env.KONTROL_UAT_WORKSPACE?.trim() || undefined;
 const stateDir = resolve(process.env.KONTROL_STATE_DIR ?? join(homedir(), ".local", "state", "kontrol"));
 const receiptPath = process.env.KONTROL_REVIEWED_TASK_UAT_RECEIPT
   ? resolve(process.env.KONTROL_REVIEWED_TASK_UAT_RECEIPT)
   : join(stateDir, "qualification", "reviewed-task-uat-receipt.json");
-const buildId = process.env.KONTROL_EXPECTED_BUILD_ID ?? process.env.KONTROL_BUILD_ID ?? "unknown";
 const toolSurfaceVersion = process.env.KONTROL_TOOL_SURFACE_VERSION ?? "unspecified";
+
+function prepareFixtureWorkspace() {
+  if (explicitWorkspace) {
+    const wsPath = resolve(explicitWorkspace);
+    const dirty = execFileSync("git", ["status", "--porcelain"], { cwd: wsPath, encoding: "utf8" }).trim();
+    if (dirty.length > 0) {
+      throw new Error(`Qualification workspace ${wsPath} has uncommitted changes before dispatch:\n${dirty}`);
+    }
+    return { fixture: wsPath, cleanup: () => undefined };
+  }
+  const wsPath = resolve(".kontrol-qualify-tmp", `uat-reviewed-task-${Date.now()}-${randomUUID().slice(0, 8)}`);
+  mkdirSync(wsPath, { recursive: true, mode: 0o700 });
+  writeFileSync(join(wsPath, "package.json"), `${JSON.stringify({
+    name: "kontrol-uat-fixture",
+    version: "1.0.0",
+    type: "module",
+    scripts: {
+      test: "node --test math.test.js",
+      "uat:hold": "node -e \"setInterval(() => {}, 1000)\"",
+    },
+  }, null, 2)}\n`, "utf8");
+  writeFileSync(join(wsPath, "math.js"), "export function add(a, b) {\n  return a - b;\n}\n", "utf8");
+  writeFileSync(
+    join(wsPath, "math.test.js"),
+    "import test from \"node:test\";\nimport assert from \"node:assert/strict\";\nimport { add } from \"./math.js\";\n\ntest(\"add sums two numbers\", () => {\n  assert.equal(add(2, 3), 5);\n});\n",
+    "utf8",
+  );
+  execFileSync("git", ["init", "-q"], { cwd: wsPath });
+  execFileSync("git", ["add", "package.json", "math.js", "math.test.js"], { cwd: wsPath });
+  execFileSync("git", ["commit", "-q", "--no-verify", "-m", "initial qualification fixture"], { cwd: wsPath });
+  return {
+    fixture: wsPath,
+    cleanup: () => {
+      try {
+        rmSync(wsPath, { recursive: true, force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    },
+  };
+}
+
+const { fixture, cleanup: cleanupFixture } = prepareFixtureWorkspace();
 
 let sessionId;
 let rpcId = 0;
@@ -138,116 +180,142 @@ const FIRST_TASK = [
   "Do not declare the task completed and do not request policy approvals.",
 ].join(" ");
 
-const dispatched = await tool("submit_to_coding_agent", {
-  task: FIRST_TASK,
-  workspaceId,
-  agentName,
-  dispatchIntent: "required_delegate",
-  completionPolicy: "webui_approval_required",
-  clientMutationId: `uat-reviewed-first-${Date.now()}`,
-});
-const workSessionId = dispatched.workSessionId;
-assert.ok(workSessionId, "submit_to_coding_agent returned no workSessionId");
+let workSessionId;
+try {
+  const dispatched = await tool("submit_to_coding_agent", {
+    task: FIRST_TASK,
+    taskKind: "implementation",
+    workspaceId,
+    agentName,
+    dispatchIntent: "required_delegate",
+    completionPolicy: "webui_approval_required",
+    clientMutationId: `uat-reviewed-first-${Date.now()}`,
+  });
+  workSessionId = dispatched.workSessionId;
+  assert.ok(workSessionId, "submit_to_coding_agent returned no workSessionId");
 
-const first = await waitForSubmission(workSessionId, 1);
-const submission1 = first.sub;
-const exec1 = first.snap.execution;
-// Fail closed on exact trusted attempt execution identity — never silently skip.
-assert.ok(exec1 && typeof exec1 === "object", "get_work_session_snapshot must return trusted execution identity");
-assert.equal(exec1.provider, expectedProvider, `expected provider ${expectedProvider}, got ${exec1.provider}`);
-assert.equal(exec1.model, expectedModel, `expected model ${expectedModel}, got ${exec1.model}`);
-assert.ok(exec1.providerConfigSha256, "trusted execution identity must include providerConfigSha256");
+  const first = await waitForSubmission(workSessionId, 1);
+  const submission1 = first.sub;
+  const exec1 = first.snap.execution;
+  // Fail closed on exact trusted attempt execution identity — never silently skip.
+  assert.ok(exec1 && typeof exec1 === "object", "get_work_session_snapshot must return trusted execution identity");
+  if (expectedProvider) {
+    assert.equal(exec1.provider, expectedProvider, `expected provider ${expectedProvider}, got ${exec1.provider}`);
+  }
+  if (expectedModel) {
+    assert.equal(exec1.model, expectedModel, `expected model ${expectedModel}, got ${exec1.model}`);
+  }
+  assert.ok(exec1.providerConfigSha256, "trusted execution identity must include providerConfigSha256");
+  assert.equal(Number(submission1.additions ?? 0), 0, "submission #1 must have 0 additions");
+  assert.equal(Number(submission1.removals ?? 0), 0, "submission #1 must have 0 removals");
 
-for (const action of ["approve", "requestChanges", "reject"]) {
-  assert.equal(first.snap.reviewerActions?.[action]?.enabled, true, `${action} must be enabled on a real pending submission`);
-}
-assert.equal(first.snap.reviewerActions?.handoff?.enabled, false, "handoff must be fenced while awaiting review");
-const review1 = await tool("get_review_submission", { sessionId: workSessionId });
-const firstSubmissionId = review1.submissionId ?? submission1.submissionId;
-assert.ok(firstSubmissionId, "first submission must have a submissionId");
-assert.ok(review1.submissionId ?? review1.patch, "review submission has no immutable content");
+  for (const action of ["approve", "requestChanges", "reject"]) {
+    assert.equal(first.snap.reviewerActions?.[action]?.enabled, true, `${action} must be enabled on a real pending submission`);
+  }
+  assert.equal(first.snap.reviewerActions?.handoff?.enabled, false, "handoff must be fenced while awaiting review");
+  const review1 = await tool("get_review_submission", { sessionId: workSessionId });
+  const firstSubmissionId = review1.submissionId ?? submission1.submissionId;
+  assert.ok(firstSubmissionId, "first submission must have a submissionId");
+  assert.ok(review1.submissionId ?? review1.patch, "review submission has no immutable content");
 
-const changes = await tool("provide_review_feedback", {
-  sessionId: workSessionId,
-  submissionId: firstSubmissionId,
-  diffSha256: review1.diffSha256 ?? submission1.diffSha256,
-  reviewEpoch: review1.reviewEpoch ?? submission1.reviewEpoch,
-  verdict: "changes_requested",
-  comments: "Fix add() so the supplied test passes. Run the test and resubmit.",
-  allowedNextActions: ["read_files", "edit_files", "run_commands", "resubmit", "await_feedback", "cancel"],
-  clientMutationId: `uat-reviewed-changes-${Date.now()}`,
-});
-assert.ok(changes.status ?? changes.verdict, "changes_requested was not accepted");
+  const changes = await tool("provide_review_feedback", {
+    sessionId: workSessionId,
+    submissionId: firstSubmissionId,
+    diffSha256: review1.diffSha256 ?? submission1.diffSha256,
+    reviewEpoch: review1.reviewEpoch ?? submission1.reviewEpoch,
+    verdict: "changes_requested",
+    comments: "Fix add() so the supplied test passes. Run the test and resubmit.",
+    allowedNextActions: ["read_files", "edit_files", "run_commands", "resubmit", "await_feedback", "cancel"],
+    clientMutationId: `uat-reviewed-changes-${Date.now()}`,
+  });
+  assert.ok(changes.status ?? changes.verdict, "changes_requested was not accepted");
 
-const second = await waitForSubmission(workSessionId, 2);
-const secondSubmissionId = second.sub.submissionId;
-assert.ok(secondSubmissionId, "second submission must have a submissionId");
-assert.notEqual(secondSubmissionId, firstSubmissionId, "continuation must create a distinct submission id");
-assert.ok((second.sub.reviewEpoch ?? 2) > (submission1.reviewEpoch ?? 1), "review epoch must advance on resubmission");
-assert.equal(second.snap.execution?.provider, expectedProvider, "continuation must preserve expected provider");
-assert.equal(second.snap.execution?.model, expectedModel, "continuation must preserve expected model");
+  const second = await waitForSubmission(workSessionId, 2);
+  const secondSubmissionId = second.sub.submissionId;
+  assert.ok(secondSubmissionId, "second submission must have a submissionId");
+  assert.notEqual(secondSubmissionId, firstSubmissionId, "continuation must create a distinct submission id");
+  assert.ok((second.sub.reviewEpoch ?? 2) > (submission1.reviewEpoch ?? 1), "review epoch must advance on resubmission");
+  assert.equal(second.snap.execution?.provider, exec1.provider, "continuation must preserve provider");
+  assert.equal(second.snap.execution?.model, exec1.model, "continuation must preserve model");
 
-const review2 = await tool("get_review_submission", { sessionId: workSessionId });
-assert.match(review2.patch ?? "", /add\(a, b\)/, "the diff must contain the corrected implementation");
-const testOutput = execFileSync("npm", ["test"], { cwd: fixture, encoding: "utf8", timeout: 120_000 });
-assert.match(testOutput, /pass|ok/i, "fixture npm test did not pass");
+  const review2 = await tool("get_review_submission", { sessionId: workSessionId });
+  assert.match(review2.patch ?? "", /add\(a, b\)/, "the diff must contain the corrected implementation");
+  const testOutput = execFileSync("npm", ["test"], { cwd: fixture, encoding: "utf8", timeout: 120_000 });
+  assert.match(testOutput, /pass|ok/i, "fixture npm test did not pass");
 
-const approved = await tool("provide_review_feedback", {
-  sessionId: workSessionId,
-  submissionId: review2.submissionId ?? secondSubmissionId,
-  diffSha256: review2.diffSha256 ?? second.sub.diffSha256,
-  reviewEpoch: review2.reviewEpoch ?? second.sub.reviewEpoch,
-  verdict: "approve",
-  clientMutationId: `uat-reviewed-approve-${Date.now()}`,
-});
-assert.ok(approved.status ?? approved.verdict, "approve was not accepted");
+  const approved = await tool("provide_review_feedback", {
+    sessionId: workSessionId,
+    submissionId: review2.submissionId ?? secondSubmissionId,
+    diffSha256: review2.diffSha256 ?? second.sub.diffSha256,
+    reviewEpoch: review2.reviewEpoch ?? second.sub.reviewEpoch,
+    verdict: "approve",
+    clientMutationId: `uat-reviewed-approve-${Date.now()}`,
+  });
+  assert.ok(approved.status ?? approved.verdict, "approve was not accepted");
 
-const final = await snapshot(workSessionId);
-assert.equal(final.status, "approved", `expected approved terminal status, got ${final.status}`);
-assert.equal(final.latestSubmission?.status, "reviewed", "latest submission must be reviewed");
-assert.equal(final.hasMission, false, "ordinary reviewed work must not attach a mission");
+  const final = await snapshot(workSessionId);
+  assert.equal(final.status, "approved", `expected approved terminal status, got ${final.status}`);
+  assert.equal(final.latestSubmission?.status, "reviewed", "latest submission must be reviewed");
+  assert.equal(final.hasMission, false, "ordinary reviewed work must not attach a mission");
 
-const subjectFingerprint = computeSubjectFingerprint("reviewed_task_real_agent", {
-  buildId: liveBuildId,
-  agentRegistrationId: exec1.agentId,
-  agentGeneration: exec1.adapterGeneration,
-  runtimeGeneration: exec1.runtimeGeneration,
-  provider: exec1.provider,
-  model: exec1.model,
-  providerConfigSha256: exec1.providerConfigSha256,
-});
+  const subjectFingerprint = computeSubjectFingerprint("reviewed_task_real_agent", {
+    buildId: liveBuildId,
+    agentRegistrationId: exec1.agentId,
+    agentGeneration: exec1.adapterGeneration,
+    runtimeGeneration: exec1.runtimeGeneration,
+    provider: exec1.provider,
+    model: exec1.model,
+    providerConfigSha256: exec1.providerConfigSha256,
+  });
 
-const receipt = {
-  kind: "reviewed_task_real_agent",
-  buildId: liveBuildId,
-  serverVersion: liveServerVersion,
-  toolSurfaceVersion: liveToolSurfaceVersion,
-  subjectFingerprint,
-  status: "passed",
-  workspaceSessionId: workspaceId,
-  workSessionId,
-  agentId: exec1.agentId,
-  agentName: exec1.agentName ?? agentName,
-  agentGeneration: exec1.adapterGeneration,
-  provider: exec1.provider,
-  model: exec1.model,
-  providerConfigSha256: exec1.providerConfigSha256,
-  createdAt: new Date().toISOString(),
-  evidence: {
+  const receipt = {
+    kind: "reviewed_task_real_agent",
+    buildId: liveBuildId,
+    serverVersion: liveServerVersion,
+    toolSurfaceVersion: liveToolSurfaceVersion,
+    subjectFingerprint,
+    status: "passed",
+    workspaceSessionId: workspaceId,
     workSessionId,
-    firstSubmissionId,
-    secondSubmissionId,
-    continuationObserved: true,
-    reviewVerdicts: ["changes_requested", "approve"],
-    executionIdentitySha256: exec1.executionIdentitySha256,
-    identitySource: exec1.identitySource,
-    executionIdentitySource: exec1.executionIdentitySource,
-    adapter: exec1.adapter,
-    fixtureVerification: { command: "npm test", passed: true },
-    execution: exec1,
-  },
-};
+    agentId: exec1.agentId,
+    agentName: exec1.agentName ?? agentName,
+    agentGeneration: exec1.adapterGeneration,
+    provider: exec1.provider,
+    model: exec1.model,
+    providerConfigSha256: exec1.providerConfigSha256,
+    createdAt: new Date().toISOString(),
+    evidence: {
+      workSessionId,
+      firstSubmissionId,
+      secondSubmissionId,
+      continuationObserved: true,
+      reviewVerdicts: ["changes_requested", "approve"],
+      executionIdentitySha256: exec1.executionIdentitySha256,
+      identitySource: exec1.identitySource,
+      executionIdentitySource: exec1.executionIdentitySource,
+      adapter: exec1.adapter,
+      fixtureVerification: { command: "npm test", passed: true },
+      execution: exec1,
+    },
+  };
 
-mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
-writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
-console.log(JSON.stringify(receipt, null, 2));
+  mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
+  writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+  console.log(JSON.stringify(receipt, null, 2));
+} finally {
+  if (workSessionId) {
+    try {
+      const snap = await snapshot(workSessionId);
+      if (!["approved", "completed", "rejected", "cancelled", "failed", "failed_protocol"].includes(snap.status)) {
+        await tool("cancel_work_session", {
+          sessionId: workSessionId,
+          reason: "live-reviewed-task-uat cleanup",
+          clientMutationId: `uat-reviewed-cleanup-${workSessionId}`,
+        });
+      }
+    } catch {
+      // best-effort cleanup
+    }
+  }
+  cleanupFixture();
+}

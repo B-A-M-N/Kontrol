@@ -123,7 +123,7 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "worker": {
       const { callWorkerControl, parseWorkerControlArgs } = await import("./worker-control-cli.js");
-      const parsed = parseWorkerControlArgs(args.slice(1));
+      const parsed = parseWorkerControlArgs(args);
       if (!parsed.ok) throw new Error(parsed.error);
       const credentialPath = process.env.KONTROL_WORKER_CONTROL_FILE;
       if (!credentialPath) throw new Error("KONTROL_WORKER_CONTROL_FILE is required for worker-control operations");

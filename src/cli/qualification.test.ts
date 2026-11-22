@@ -8,7 +8,10 @@ import {
   cleanupQualificationWorkSession,
   importQualificationReceipt,
   listQualificationReceipts,
+  prepareQualificationWorkspace,
 } from "./qualification.js";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { deriveAgentSubjectFingerprint } from "../qualification/runtime-qualification.js";
 import { openDatabase } from "../db/client.js";
 import { createWorkSessionManager } from "../work-sessions.js";
@@ -260,6 +263,27 @@ try {
 
   writeFileSync(file, JSON.stringify({ kind: "unknown", buildId: "b", subjectFingerprint: "s", status: "passed", evidence: {} }));
   assert.throws(() => importQualificationReceipt(file), /unknown qualification kind/);
+
+  // Hermetic qualification workspace regression:
+  // 1. Default invocation creates a clean Git workspace with canonical fixture files.
+  // 2. Explicit --workspace fails closed if the target Git checkout is dirty.
+  const hermetic = prepareQualificationWorkspace([], "unit-test");
+  try {
+    assert.equal(hermetic.isHermetic, true);
+    assert.equal(existsSync(join(hermetic.workspacePath, "math.js")), true);
+    assert.equal(
+      execFileSync("git", ["status", "--porcelain"], { cwd: hermetic.workspacePath, encoding: "utf8" }).trim(),
+      "",
+    );
+    writeFileSync(join(hermetic.workspacePath, "math.js"), "// dirty\n", "utf8");
+    assert.throws(
+      () => prepareQualificationWorkspace(["--workspace", hermetic.workspacePath], "dirty-check"),
+      /uncommitted changes before dispatch/,
+    );
+  } finally {
+    hermetic.cleanup();
+  }
+  assert.equal(existsSync(hermetic.workspacePath), false, "hermetic workspace is removed by cleanup()");
 } finally {
   process.env = previous;
   rmSync(dir, { recursive: true, force: true });

@@ -23,6 +23,8 @@ import { createReviewPacket } from "./review-thread/review-packet.js";
 import { browserDispatchPolicy } from "./review-thread/conversation-policy.js";
 import { resolveWorkerExecutionIdentity, verifyExecutionIdentity } from "./review-thread/worker-execution-identity.js";
 import { evaluateWorkSessionAuditCompletion } from "./mission/audit-completeness.js";
+import type { PreparedWorkSessionHandoff } from "./work-session-handoff/service.js";
+import { commitPreparedWorkSessionHandoff } from "./work-session-handoff/service.js";
 
 export type WorkflowVerdict = "approve" | "changes_requested" | "reject";
 
@@ -136,6 +138,13 @@ export interface ProvideFeedbackInput {
    * recorded in the feedback event payload.
    */
   acceptIncompleteCoverage?: boolean;
+  /**
+   * Optional pre-validated worker reassignment to commit atomically inside the
+   * exact same SQLite transaction as `changes_requested` feedback and
+   * continuation creation, BEFORE `continuation.created` is published or
+   * `continuation.ready` is enqueued.
+   */
+  preparedHandoff?: PreparedWorkSessionHandoff;
 }
 
 export interface ProvideFeedbackResult {
@@ -148,6 +157,13 @@ export interface ProvideFeedbackResult {
   handoffId?: string;
   handoffRevision?: number;
   handoffStatus?: string;
+  workerHandoff?: {
+    fromAgent?: string;
+    toAgent: string;
+    toAgentId?: string;
+    status: "requested" | "unchanged";
+    transferId?: string;
+  };
 }
 
 export interface ReassessUnknownProvenanceInput {
@@ -1210,10 +1226,34 @@ export function createReviewWorkflowService(
         });
       }
 
-      // 4. Changes requested: create continuation + emit.
+      // 4. Changes requested: commit optional atomic worker handoff FIRST, then
+      //    create continuation + emit so the continuation dispatcher is guaranteed
+      //    to observe the durable `session.handoff` routing authority on wakeup.
       let continuationId: string | undefined;
       let createdContinuation;
+      let committedWorkerHandoff: ProvideFeedbackResult["workerHandoff"];
       if (input.verdict === "changes_requested") {
+        if (input.preparedHandoff) {
+          const handoffCommitted = commitPreparedWorkSessionHandoff(
+            {
+              workSessions,
+              agentRegistry,
+              eventStore,
+              continuationManager,
+              missionLedger,
+            },
+            input.preparedHandoff,
+            appendWorkflowEvent,
+          );
+          committedWorkerHandoff = {
+            fromAgent: handoffCommitted.fromAgent,
+            toAgent: handoffCommitted.toAgent,
+            toAgentId: handoffCommitted.toAgentId,
+            status: handoffCommitted.status,
+            transferId: handoffCommitted.transferId,
+          };
+        }
+
         createdContinuation = continuationManager.create({
           sessionId: input.sessionId,
           reviewId: feedback.id,
@@ -1253,6 +1293,7 @@ export function createReviewWorkflowService(
         continuationId,
         createdContinuation,
         committedHandoff,
+        committedWorkerHandoff,
         settledFreshTargets,
       };
     })();
@@ -1273,6 +1314,7 @@ export function createReviewWorkflowService(
       handoffId: result.committedHandoff?.id,
       handoffRevision: result.committedHandoff?.revision,
       handoffStatus: result.committedHandoff?.status,
+      ...(result.committedWorkerHandoff ? { workerHandoff: result.committedWorkerHandoff } : {}),
     };
   }
 

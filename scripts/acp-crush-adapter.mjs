@@ -20,8 +20,8 @@
 //              registration is a smoke test. Real dispatches REQUIRE a valid
 //              workspace_root (fail-closed, see validateWorkspaceRoot).
 
-import { readFile, realpath, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { readFile, realpath, unlink, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import { createServer } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -29,7 +29,7 @@ import { pathToFileURL } from "node:url";
 import { signWorkerToken, TOKEN_TTL_MS } from "./lib/acp-worker-token.mjs";
 import { clearAgentIdentity, identityHeaders, loadAgentIdentity, saveAgentIdentity } from "./lib/acp-agent-identity.mjs";
 import { readJsonBody, truncateUtf8Tail, writeAdapterError } from "./lib/adapter-http.mjs";
-import { adapterStatePath, atomicWriteJson, prepareOwnedChild, processStartToken, reconcileOwnedProcesses, terminateProcessGroup } from "./lib/managed-agent-process.mjs";
+import { adapterStatePath, atomicWriteJson, prepareOwnedChild, processStartToken, reconcileOwnedProcesses, terminateProcessGroup, writeOwnedStdinFile } from "./lib/managed-agent-process.mjs";
 import { applyWorkspaceLeaseRenewal, workspaceLeaseDeadline, workspaceLeaseDeadlineReached } from "./lib/workspace-lease.mjs";
 import { acknowledgeAdapterDispatchReceipt, adapterDispatchFingerprint, findAdapterDispatchReceipt, isTerminalAdapterDispatchStatus, loadAdapterDispatchReceipts, reconcileAdapterDispatchReceipts, recordAdapterDispatchReceipt } from "./lib/adapter-dispatch-receipts.mjs";
 const readOnlyModuleUrl = process.env.KONTROL_ARTIFACT_PATH
@@ -74,6 +74,8 @@ const DISPATCH_RECEIPTS_PATH = process.env.KONTROL_CRUSH_DISPATCH_RECEIPTS || ad
 const OWNED_PROCESSES_PATH = process.env.KONTROL_CRUSH_OWNED_PROCESSES
   || process.env.KONTROL_ACP_OWNED_PROCESSES
   || adapterStatePath("crush", "owned-processes.json");
+const STDIN_FILES_DIR = process.env.KONTROL_CRUSH_STDIN_DIR
+  || join(dirname(OWNED_PROCESSES_PATH), "stdin-files");
 export const OUTPUT_TAIL_BYTES = 64 * 1024;
 /** @deprecated Protocol budgets are bytes; retained for adapter compatibility. */
 export const OUTPUT_TAIL_CHARS = OUTPUT_TAIL_BYTES;
@@ -117,7 +119,7 @@ async function main() {
     console.error("[adapter] ERROR: KONTROL_ACP_ADAPTER_SECRET is required");
     process.exit(1);
   }
-  const reconciliation = await reconcileOwnedProcesses(OWNED_PROCESSES_PATH, "adapter");
+  const reconciliation = await reconcileOwnedProcesses(OWNED_PROCESSES_PATH, "adapter", { stdinDir: STDIN_FILES_DIR });
   orphanProcessesTerminated = reconciliation.terminated;
   reconciliationComplete = true;
   for (const [key, receipt] of await loadAdapterDispatchReceipts(DISPATCH_RECEIPTS_PATH)) dispatchReceipts.set(key, receipt);
@@ -587,13 +589,16 @@ async function handleRunRequest(req, res, body) {
   }
 
   try {
+    const stdinFilePath = await writeOwnedStdinFile(STDIN_FILES_DIR, run.task, `crush-stdin-${run.remoteRunId}-${randomUUID()}.txt`);
+    run.stdinFilePath = stdinFilePath;
     const launchGate = await prepareOwnedChild(agentLaunch.command, agentLaunch.args, {
       cwd: run.workspaceRoot,
       env: agentLaunch.env,
+      stdinFilePath,
     });
     run.launchGate = launchGate;
     const child = launchGate.child;
-    child.stdin.end(run.task);
+    child.stdin.end();
     activeProcesses.set(child.pid, { child, run });
     run.childPid = child.pid;
     ownedProcesses.set(run.remoteRunId, {
@@ -613,6 +618,7 @@ async function handleRunRequest(req, res, body) {
       workspaceRoot: run.workspaceRoot,
       adapterGenerationId,
       commandIdentity: agentLaunch.command,
+      stdinFilePath,
       startedAt: run.startedAt,
     });
     try {
@@ -625,6 +631,7 @@ async function handleRunRequest(req, res, body) {
       activeProcesses.delete(child.pid);
       ownedProcesses.delete(run.remoteRunId);
       launchGate.abort();
+      await unlink(stdinFilePath).catch(() => {});
       try { await terminateProcessGroup(ownership, 5_000); } catch { /* report the original persistence failure */ }
       throw new Error(`cannot durably record child ownership: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -773,6 +780,7 @@ async function handleRunRequest(req, res, body) {
     else if (run.pendingChildExit) handleChildExit(...run.pendingChildExit);
     return writeJson(res, 202, acceptedResponse);
   } catch (err) {
+    if (run.stdinFilePath) await unlink(run.stdinFilePath).catch(() => {});
     if (!run.launchOpenRequested) run.launchGate?.abort();
     if (run.childPid && !run.finalized) {
       await terminateRun(run, "adapter could not durably accept the dispatch", "failed");

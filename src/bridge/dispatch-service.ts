@@ -90,6 +90,7 @@ export interface DurableDispatchInput {
   dispatchIntent?: "optional_assist" | "required_delegate";
   completionPolicy?: "agent_completion" | "webui_approval_required";
   workflowMode?: "direct" | "kontrol_enforced";
+  taskKind?: "implementation" | "audit";
   /** Optional closed-loop WebUI review transport configuration for ordinary delegation. */
   review?: {
     transport?: "mcp_app" | "native_cdp";
@@ -308,7 +309,7 @@ export async function dispatchToRegisteredAgent(
     }
   }
   if (!wsId) {
-    const taskKind = classifyWorkSessionTaskKind(task);
+    const taskKind = input.taskKind ?? classifyWorkSessionTaskKind(task);
     const taskContract = buildWorkSessionTaskContract(task, {
       taskKind,
       requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.id ?? c.description),

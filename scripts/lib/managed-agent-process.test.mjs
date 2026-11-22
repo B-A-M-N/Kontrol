@@ -6,12 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   atomicWriteJson,
+  cleanupAbandonedStdinFiles,
   prepareOwnedChild,
   processAlive,
   processStartToken,
   readJsonOr,
   reconcileOwnedProcesses,
   terminateProcessGroup,
+  writeOwnedStdinFile,
 } from "./managed-agent-process.mjs";
 
 const root = await mkdtemp(join(tmpdir(), "kontrol-managed-agent-process-"));
@@ -122,6 +124,36 @@ try {
   abortedGate.abort();
   await once(abortedGate.child, "exit");
   await assert.rejects(access(abortedMarker), { code: "ENOENT" }, "closing an unopened launch gate must not execute the worker");
+
+  // Secure regular-file stdin transport for Crush (`MaybePrependStdin` requires
+  // fd0 to be a regular file or FIFO, never a Node socket):
+  const stdinDir = join(root, "stdin-files");
+  const stdinOutPath = join(root, "stdin-probe.json");
+  const stdinPayload = "KONTROL_REGULAR_FILE_STDIN_PAYLOAD\nline-2";
+  const stdinFile = await writeOwnedStdinFile(stdinDir, stdinPayload, "test-stdin.txt");
+  const stdinGate = await prepareOwnedChild(process.execPath, [
+    "-e",
+    "const fs = require('node:fs'); const st = fs.fstatSync(0); const text = fs.readFileSync(0, 'utf8'); fs.writeFileSync(process.argv[1], JSON.stringify({ isFile: st.isFile(), isFIFO: st.isFIFO(), isSocket: st.isSocket(), text }));",
+    stdinOutPath,
+  ], {
+    cwd: root,
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+    stdinFilePath: stdinFile,
+  });
+  const stdinExit = once(stdinGate.child, "exit");
+  await stdinGate.start();
+  await stdinExit;
+  const stdinReport = JSON.parse(await readFile(stdinOutPath, "utf8"));
+  assert.equal(stdinReport.isFile, true, "worker fd0 must be a regular file so Crush MaybePrependStdin reads it");
+  assert.equal(stdinReport.isSocket, false, "worker fd0 must NOT be a Unix socket");
+  assert.equal(stdinReport.text, stdinPayload, "worker receives exact task bytes from regular-file stdin");
+  await assert.rejects(access(stdinFile), { code: "ENOENT" }, "wrapper unlinks the temporary stdin file immediately after worker spawn");
+
+  // Abandoned stdin files from crashed dispatches are cleaned up during reconcileOwnedProcesses:
+  const abandonedFile = await writeOwnedStdinFile(stdinDir, "abandoned-secret-task", "abandoned.txt");
+  await reconcileOwnedProcesses(ownedPath, "test", { stdinDir });
+  await assert.rejects(access(abandonedFile), { code: "ENOENT" }, "reconcileOwnedProcesses removes abandoned stdin files");
+  assert.equal(await cleanupAbandonedStdinFiles(stdinDir), 0);
 } finally {
   await rm(root, { recursive: true, force: true });
 }

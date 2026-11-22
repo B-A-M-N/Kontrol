@@ -18,6 +18,7 @@ import { assertWorkerSessionBinding, defaultLiveWaiters, forbidden, isReviewer, 
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { createWebUiSafeSubmissionProjection } from "../review-browser/webui-cloud-projection.js";
+import { prepareWorkSessionHandoff, type PreparedWorkSessionHandoff } from "../work-session-handoff/service.js";
 
 function hasClaimedReviewSubmissionAccess(config: BridgeConfig, sessionId: string, submissionId: string): boolean {
   if (!isReviewer(config.principalRole)) return false;
@@ -457,19 +458,47 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         reviewerId: z.string().optional().describe("Identifier of the reviewer."),
         deliveryId: z.string().min(1).optional().describe("Exact WebUI browser deliveryId when settling a native_cdp isolated/pinned review turn."),
         acceptIncompleteCoverage: z.boolean().optional().describe("Explicit reviewer acknowledgment that mutations the review checkpoint cannot represent (paths inside excluded/ignored trees, listed in the submission's coverage warning) were reviewed out-of-band. Required to approve a submission flagged with incomplete checkpoint coverage."),
+        handoff: z.object({
+          toAgent: z.string().min(1).optional().describe("Destination registered agent name (role=agent) for the next continuation."),
+          toAgentId: z.string().min(1).optional().describe("Destination registered agent ID (role=agent) for the next continuation."),
+          reason: z.string().optional().describe("Reason for handing off the session with this changes_requested verdict."),
+        }).optional().describe("Optional atomic worker reassignment to commit inside the same transaction as a changes_requested verdict, before the continuation is created or dispatched."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
-      outputSchema: { status: z.string(), verdict: z.string() },
+      outputSchema: {
+        status: z.string(),
+        verdict: z.string(),
+        submissionId: z.string().optional(),
+        handoff: z.object({
+          fromAgent: z.string().optional(),
+          toAgent: z.string(),
+          toAgentId: z.string().optional(),
+          status: z.string(),
+          transferId: z.string().optional(),
+        }).optional(),
+      },
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, verdict, comments, requiredActions, allowedNextActions, reviewerId, deliveryId, submissionId, diffSha256, reviewEpoch, acceptIncompleteCoverage }) => {
+    async ({ sessionId, verdict, comments, requiredActions, allowedNextActions, reviewerId, deliveryId, submissionId, diffSha256, reviewEpoch, acceptIncompleteCoverage, handoff, clientMutationId }) => {
       // ROLE CHECK: provide_review_feedback is reviewer-only (or an ordinary
       // client). A worker (coding agent) must never be able to review/approve
       // its own submitted work.
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "provide_review_feedback");
+      }
+      if (handoff && verdict !== "changes_requested") {
+        return {
+          content: [{ type: "text" as const, text: "Atomic handoff inside provide_review_feedback is valid only with verdict 'changes_requested'." }],
+          isError: true,
+        };
+      }
+      if (handoff && !handoff.toAgent && !handoff.toAgentId) {
+        return {
+          content: [{ type: "text" as const, text: "Atomic handoff requires either handoff.toAgent or handoff.toAgentId." }],
+          isError: true,
+        };
       }
       const isAutomated = isAutomatedWebUiReviewer(config);
       if (isAutomated && !deliveryId) {
@@ -580,6 +609,23 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
             ? reviewClaimContextId(config, config.reviewRoutes.getRouteBySession(sessionId)!.mode)
             : reviewOwnerContextId(config);
         }
+        let preparedHandoff: PreparedWorkSessionHandoff | undefined;
+        if (handoff) {
+          const prep = await prepareWorkSessionHandoff(config, {
+            sessionId,
+            toAgent: handoff.toAgent,
+            toAgentId: handoff.toAgentId,
+            reason: handoff.reason,
+            idempotencyKey: clientMutationId
+              ? `mcp:${livePrincipalId(config) ?? config.principalId ?? "anon"}:feedback-handoff:${clientMutationId}`
+              : undefined,
+          });
+          if (!prep.ok) {
+            const prefix = prep.code === "handoff_in_progress" ? "[handoff_in_progress] " : prep.code === "handoff_too_late" ? "[handoff_too_late] " : "";
+            return { content: [{ type: "text" as const, text: `${prefix}${prep.message}` }], isError: true };
+          }
+          preparedHandoff = prep.prepared;
+        }
         const result = await config.reviewWorkflow.provideFeedback({
           sessionId,
           submissionId: targetSubmissionId,
@@ -595,14 +641,20 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           allowedNextActions,
           reviewerId,
           acceptIncompleteCoverage,
+          ...(preparedHandoff ? { preparedHandoff } : {}),
         });
 
         // The continuation.created event is emitted inside the workflow transaction
         // (atomic with the feedback + continuation writes). Do NOT emit a duplicate.
 
         return {
-          content: [{ type: "text" as const, text: `Feedback recorded: ${verdict}. Session status: ${result.status}.` }],
-          structuredContent: { status: result.status, verdict, submissionId: result.submissionId },
+          content: [{ type: "text" as const, text: `Feedback recorded: ${verdict}. Session status: ${result.status}.${result.workerHandoff ? ` Atomic handoff to ${result.workerHandoff.toAgent} (${result.workerHandoff.status}).` : ""}` }],
+          structuredContent: {
+            status: result.status,
+            verdict,
+            submissionId: result.submissionId,
+            ...(result.workerHandoff ? { handoff: result.workerHandoff } : {}),
+          },
         };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

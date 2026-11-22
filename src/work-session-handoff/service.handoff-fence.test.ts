@@ -91,7 +91,255 @@ try {
   assert.equal(afterCommit.ok, true, JSON.stringify(afterCommit));
   assert.equal(events.filter((e) => e.type === "session.handoff").length, 2, "a settled transfer allows a new one");
   assert.notEqual(afterCommit.ok ? afterCommit.transferId : undefined, transferId);
+
+  // P0 #3 regression: standalone requestHandoff must fail with handoff_too_late
+  // when a non-awaiting_review session's latest continuation has already been
+  // claimed or delivered to the previous worker.
+  const tooLateService = createWorkSessionHandoffService({
+    workSessions: {
+      get: () => ({ id: "session-late", title: "too late regression", status: "changes_requested" }) as never,
+      getLatestSubmission: () => undefined as never,
+      getLatestFeedback: () => undefined as never,
+    },
+    agentRegistry: {
+      listAlive: () => [{ id: "agent-hermes", name: "hermes", role: "agent", url }] as never,
+      get: (id: string) => ({ id, name: "hermes" }) as never,
+      getRunByWorkSessionId: () => ({ runId: "run-late", agentId: "agent-muse", agentName: "muse" }) as never,
+      getLatestDispatchAttemptForRun: () => ({ agentId: "agent-muse" }) as never,
+    },
+    continuationManager: {
+      listForSession: () => [{ id: "cont-1", status: "claimed", reviewEpoch: 1 }] as never,
+    },
+    eventStore: store as never,
+  });
+  const tooLate = await tooLateService.requestHandoff({
+    sessionId: "session-late",
+    toAgent: "hermes",
+    idempotencyKey: "op-too-late",
+  });
+  assert.equal(tooLate.ok, false);
+  assert.equal(tooLate.ok ? "" : tooLate.code, "handoff_too_late");
+  assert.match(tooLate.ok ? "" : tooLate.message, /already advanced to claimed/);
 } finally {
   server.close();
+}
+
+// P0 #3 live-dispatcher concurrency regression:
+// When ContinuationDispatcher is actively subscribed to eventStore (`continuation.created`),
+// calling provideFeedback({ verdict: "changes_requested", preparedHandoff }) commits
+// `session.handoff` inside the SQLite transaction BEFORE `continuation.created` fires.
+// The dispatcher therefore routes attempt #2 strictly to the destination agent with
+// ZERO second dispatch attempts to the source agent.
+{
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { openDatabase } = await import("../db/client.js");
+  const { SqliteWorkspaceStore } = await import("../workspace-store.js");
+  const { createWorkSessionManager } = await import("../work-sessions.js");
+  const { createEventStore } = await import("../event-log.js");
+  const { createContinuationManager } = await import("../continuation.js");
+  const { createDispatchOutbox } = await import("../dispatch-outbox.js");
+  const { createAgentRegistryManager } = await import("../acp-registry.js");
+  const { createReviewWorkflowService } = await import("../review-workflow.js");
+  const { createContinuationDispatcher } = await import("../bridge/dispatcher.js");
+
+  const sourceDispatches: Array<Record<string, unknown>> = [];
+  const destDispatches: Array<Record<string, unknown>> = [];
+
+  const startRecordingAgent = (bucket: Array<Record<string, unknown>>, agentLabel: string): Promise<{ url: string; server: Server }> => {
+    const srv = createServer((req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (req.url === "/health") {
+        res.statusCode = 200;
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url?.startsWith("/runs/by-dispatch-id/")) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: { code: "not_found" } }));
+        return;
+      }
+      if (req.method === "POST" && req.url === "/runs") {
+        let body = "";
+        req.on("data", (chunk) => { body += String(chunk); });
+        req.on("end", () => {
+          const parsed = JSON.parse(body || "{}") as Record<string, unknown>;
+          bucket.push(parsed);
+          res.statusCode = 202;
+          res.end(JSON.stringify({
+            run_id: `${agentLabel}-remote-${bucket.length}`,
+            accepted: true,
+            status: "accepted",
+            dispatch_idempotency_key: parsed.dispatch_idempotency_key,
+          }));
+        });
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: { code: "not_found" } }));
+    });
+    return new Promise((resolve) => {
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address();
+        if (!addr || typeof addr === "string") throw new Error("no listen address");
+        resolve({ url: `http://127.0.0.1:${addr.port}`, server: srv });
+      });
+    });
+  };
+
+  const sourceSrv = await startRecordingAgent(sourceDispatches, "source-crush");
+  const destSrv = await startRecordingAgent(destDispatches, "dest-hermes");
+  const dir = mkdtempSync(join(tmpdir(), "kontrol-atomic-handoff-"));
+  const db = openDatabase(dir);
+  const workspaceStore = new SqliteWorkspaceStore(db);
+  const workSessions = createWorkSessionManager(db);
+  const eventStore = createEventStore(db);
+  const continuationManager = createContinuationManager(db);
+  const dispatchOutbox = createDispatchOutbox(db);
+  const agentRegistry = createAgentRegistryManager(db);
+  const reviewWorkflow = createReviewWorkflowService({
+    db,
+    workSessions,
+    eventStore,
+    continuationManager,
+    dispatchOutbox,
+    agentRegistry,
+  });
+  const handoffDeps = {
+    workSessions,
+    agentRegistry,
+    eventStore,
+    continuationManager,
+  };
+  const { prepareWorkSessionHandoff } = await import("./service.js");
+
+  const liveWaiters = {
+    add: () => "w",
+    remove: () => false,
+    has: () => false,
+  };
+  const dispatcher = createContinuationDispatcher({
+    db,
+    workspaces: {
+      getWorkspace: () => ({ id: "ws-atomic-handoff", root: dir, mode: "checkout" }) as never,
+    } as never,
+    workSessions,
+    reviewCheckpoints: {} as never,
+    agentRegistry,
+    eventStore,
+    continuationManager,
+    reviewWorkflow,
+    dispatchOutbox,
+    liveWaiters,
+    knownAgents: [],
+  });
+  dispatcher.start();
+
+  try {
+    const ws = workspaceStore.createSession({ id: "ws-atomic-handoff", root: dir });
+    const sourceAgent = agentRegistry.register({
+      name: "cli-coding-agent",
+      url: sourceSrv.url,
+      role: "agent",
+      capabilities: ["code"],
+    });
+    const destAgent = agentRegistry.register({
+      name: "hermes-agent",
+      url: destSrv.url,
+      role: "agent",
+      capabilities: ["code"],
+    });
+
+    const session = workSessions.create({
+      workspaceSessionId: ws.id,
+      submittedBy: "cli-coding-agent",
+      completionPolicy: "webui_approval_required",
+      title: "Atomic feedback + handoff test",
+    });
+    const run = agentRegistry.createRun({
+      agentName: sourceAgent.name,
+      agentId: sourceAgent.id,
+      workspaceSessionId: ws.id,
+      workSessionId: session.id,
+      inputTask: "initial task",
+    });
+    agentRegistry.beginDispatchAttempt({
+      key: "attempt-1-key",
+      runId: run.runId,
+      agentId: sourceAgent.id,
+      attemptNumber: 1,
+    });
+    agentRegistry.updateDispatchAttempt("attempt-1-key", {
+      status: "accepted",
+      remoteRunId: "source-remote-1",
+    });
+    agentRegistry.updateRun(run.runId, { status: "completed", remoteRunId: "source-remote-1" });
+
+    const sub1 = workSessions.submitForReview({
+      workSessionId: session.id,
+      diff: "",
+      diffSha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      snapshotKind: "git",
+      snapshotRef: "a".repeat(40),
+      message: "initial submission from source",
+    });
+
+    // Pre-validate handoff target and atomically commit provideFeedback + handoff.
+    const prepared = await prepareWorkSessionHandoff(
+      handoffDeps,
+      {
+        sessionId: session.id,
+        toAgent: "hermes-agent",
+        reason: "atomic handoff test",
+      },
+    );
+    assert.equal(prepared.ok, true, JSON.stringify(prepared));
+    if (!prepared.ok || prepared.prepared.replayed) throw new Error("expected fresh prepared handoff");
+
+    const fbResult = await reviewWorkflow.provideFeedback({
+      sessionId: session.id,
+      submissionId: sub1.id,
+      diffSha256: sub1.diffSha256 ?? undefined,
+      reviewEpoch: sub1.reviewEpoch,
+      verdict: "changes_requested",
+      comments: "Hand off to hermes-agent atomically",
+      invocationOrigin: "authenticated_reviewer",
+      preparedHandoff: prepared.prepared,
+    });
+    assert.equal(fbResult.status, "changes_requested", JSON.stringify(fbResult));
+    assert.equal(fbResult.workerHandoff?.toAgent, "hermes-agent");
+    assert.equal(fbResult.workerHandoff?.status, "requested");
+
+    // Wait for ContinuationDispatcher (triggered synchronously by continuation.created) to finish draining.
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const att = db.sqlite
+        .prepare("select status from acp_run_dispatch_attempts where run_id = ? and attempt_number = 2")
+        .get(run.runId) as { status?: string } | undefined;
+      if (att?.status === "accepted") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    assert.equal(sourceDispatches.length, 0, "source agent must receive ZERO continuation dispatches after atomic handoff");
+    assert.equal(destDispatches.length, 1, "destination agent must receive exactly 1 continuation dispatch");
+
+    const attempts = db.sqlite
+      .prepare("select attempt_number, agent_id, status from acp_run_dispatch_attempts where run_id = ? order by attempt_number asc")
+      .all(run.runId) as Array<{ attempt_number: number; agent_id: string; status: string }>;
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0]?.attempt_number, 1);
+    assert.equal(attempts[0]?.agent_id, sourceAgent.id);
+    assert.equal(attempts[1]?.attempt_number, 2);
+    assert.equal(attempts[1]?.agent_id, destAgent.id);
+    assert.equal(attempts[1]?.status, "accepted");
+  } finally {
+    await dispatcher.stop();
+    workspaceStore.close();
+    db.close();
+    sourceSrv.server.close();
+    destSrv.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 console.log("service.handoff-fence.test.ts: all assertions passed");

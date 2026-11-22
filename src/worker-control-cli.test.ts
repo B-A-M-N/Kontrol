@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import {
   buildWorkerControlToolArguments,
@@ -270,6 +272,81 @@ try {
     url: mcpUrl,
   });
   assert.equal((acked as { isError?: boolean }).isError, undefined, "ack_agent_reply succeeded over real MCP HTTP");
+
+  // ── 2b. Top-level `kontrol worker ask|await-reply|ack` CLI dispatch regression ──
+  // Exercises `src/cli.ts` directly (where `main(process.argv.slice(2))` strips `"worker"`
+  // and passes `args` into `parseWorkerControlArgs(args)`), ensuring the public CLI
+  // never slices off the subcommand token.
+  {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+    const tsxBin = join(repoRoot, "node_modules", ".bin", "tsx");
+    const cliEntry = join(repoRoot, "src", "cli.ts");
+    const cliEnv = {
+      ...process.env,
+      KONTROL_WORKER_CONTROL_FILE: credentialPath,
+      KONTROL_MCP_URL: mcpUrl,
+    };
+
+    const runCli = (args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> =>
+      new Promise((resolvePromise) => {
+        const child = spawn(tsxBin, [cliEntry, ...args], {
+          cwd: repoRoot,
+          env: cliEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk) => { stdout += String(chunk); });
+        child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+        child.on("close", (code) => {
+          resolvePromise({ status: code, stdout, stderr });
+        });
+      });
+
+    const askCli = await runCli(
+      ["worker", "ask", "--kind", "clarification_request", "--title", "CLI dispatch test", "--body", "Top-level CLI ask?", "--client-mutation-id", "cli-ask-1"],
+    );
+    assert.equal(askCli.status, 0, `kontrol worker ask failed: ${askCli.stderr || askCli.stdout}`);
+    const askCliJson = JSON.parse(askCli.stdout) as { structuredContent?: { messageId?: string } };
+    const cliMessageId = askCliJson.structuredContent?.messageId;
+    assert.ok(cliMessageId, "top-level kontrol worker ask returned messageId");
+
+    // Resolve via reviewer so await-reply and ack can run immediately via CLI
+    const cliReplyReviewer = new Client({ name: "worker-control-cli-reply-reviewer", version: "1.0.0" });
+    const cliReplyTransport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+      requestInit: { headers: { "x-kontrol-reviewer-token": REVIEWER_SECRET } },
+    });
+    await cliReplyReviewer.connect(cliReplyTransport);
+    try {
+      await cliReplyReviewer.callTool({
+        name: "resolve_agent_message",
+        arguments: {
+          sessionId: workSession.id,
+          messageId: cliMessageId,
+          reply: "Top-level CLI reply.",
+        },
+      });
+    } finally {
+      await cliReplyReviewer.close();
+    }
+
+    const awaitCli = await runCli(
+      ["worker", "await-reply", "--message-id", cliMessageId!, "--timeout-ms", "5000"],
+    );
+    assert.equal(awaitCli.status, 0, `kontrol worker await-reply failed: ${awaitCli.stderr || awaitCli.stdout}`);
+    const awaitCliJson = JSON.parse(awaitCli.stdout) as { structuredContent?: { replyId?: string; replyRevision?: number; body?: string } };
+    assert.equal(awaitCliJson.structuredContent?.body, "Top-level CLI reply.");
+    const cliReplyId = awaitCliJson.structuredContent?.replyId;
+    const cliReplyRevision = awaitCliJson.structuredContent?.replyRevision ?? 1;
+    assert.ok(cliReplyId, "top-level kontrol worker await-reply returned replyId");
+
+    const ackCli = await runCli(
+      ["worker", "ack", "--reply-id", cliReplyId!, "--reply-revision", String(cliReplyRevision)],
+    );
+    assert.equal(ackCli.status, 0, `kontrol worker ack failed: ${ackCli.stderr || ackCli.stdout}`);
+    const ackCliJson = JSON.parse(ackCli.stdout) as { isError?: boolean };
+    assert.notEqual(ackCliJson.isError, true, "top-level kontrol worker ack succeeded");
+  }
 
   // Supersede attempt 1 with attempt 2: token from attempt 1 must lose live authority immediately!
   agentRegistry.updateRun(run.runId, { attemptNumber: 2 });
