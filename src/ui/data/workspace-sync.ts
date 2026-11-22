@@ -32,6 +32,7 @@ import {
   clearApprovalRecoveryUnavailable,
   markApprovalRecoveryUnavailable,
   mergeAuthoritativeApprovals,
+  rehydrateWorkspaceApprovals,
 } from "./approval-hydrator.js";
 import { refreshMission } from "./mission-hydrator.js";
 import { fetchReviewDiff } from "./review-hydrator.js";
@@ -109,6 +110,40 @@ export function workspaceWatcherHealth(): WorkspaceWatcherHealth {
 }
 
 const snapshotHydrations = new Map<string, Promise<void>>();
+const approvalRehydrations = new Map<string, Promise<void>>();
+const approvalRehydrationQueued = new Set<string>();
+
+/**
+ * Coalescing authoritative approval rehydration for a workspace. Guarantees at
+ * most one in-flight `list_pending_approvals` per workspace; any additional
+ * approval events arriving while one is in-flight coalesce into a single
+ * follow-up pass. Never awaits inline on the event watcher loop.
+ */
+export function queueApprovalRehydration(workspaceId: string): void {
+  const host = getHydrationHost();
+  if (!workspaceId || !host.getApp() || host.getActiveWorkspaceId() !== workspaceId) return;
+  if (approvalRehydrations.has(workspaceId)) {
+    approvalRehydrationQueued.add(workspaceId);
+    return;
+  }
+  const run = (async () => {
+    do {
+      approvalRehydrationQueued.delete(workspaceId);
+      await rehydrateWorkspaceApprovals(workspaceId);
+    } while (
+      approvalRehydrationQueued.has(workspaceId)
+      && host.getApp()
+      && host.getActiveWorkspaceId() === workspaceId
+    );
+  })().finally(() => {
+    approvalRehydrations.delete(workspaceId);
+    if (approvalRehydrationQueued.has(workspaceId)) {
+      approvalRehydrationQueued.delete(workspaceId);
+      queueApprovalRehydration(workspaceId);
+    }
+  });
+  approvalRehydrations.set(workspaceId, run);
+}
 
 export async function rehydrateActiveSessions(): Promise<void> {
   const host = getHydrationHost();
@@ -232,6 +267,21 @@ export async function rehydrateActiveSessions(): Promise<void> {
       view.pendingApprovalCount = s.pendingApprovalCount;
       view.lastSeq = Math.max(view.lastSeq, s.lastSeq);
       view.latestFeedback = s.latestFeedback;
+      if (Array.isArray(s.openMessages)) {
+        for (const msg of s.openMessages) {
+          if (!view.openMessages.has(msg.messageId)) {
+            view.openMessages.set(msg.messageId, {
+              messageId: msg.messageId,
+              kind: msg.kind,
+              title: msg.title,
+              body: msg.bodyPreview,
+              status: "open",
+              runId: msg.runId,
+              createdAt: msg.createdAt,
+            });
+          }
+        }
+      }
       if (s.latestSubmission) {
         const surfaceSubmission: ReviewSubmissionView = {
           submissionId: s.latestSubmission.submissionId,
@@ -388,6 +438,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
       status: string;
       runId?: string;
       lastHeartbeatAt?: string;
+      execution?: WorkSessionViewState["execution"];
       reviewLoop?: WorkSessionViewState["reviewLoop"];
       agentPtys?: NonNullable<WorkSessionViewState["agentPtys"]>;
       lastSeq: number;
@@ -428,6 +479,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
       view.status = snap.status;
       view.runId = snap.runId ?? view.runId;
       view.lastHeartbeatAt = snap.lastHeartbeatAt;
+      view.execution = snap.execution;
       view.agentPtys = snap.agentPtys ?? [];
       view.reviewLoop = snap.reviewLoop;
       view.auditCompleteness = snap.auditCompleteness;
@@ -565,6 +617,21 @@ export async function loadHistoricalPendingReviews(): Promise<void> {
       view.pendingApprovalCount = s.pendingApprovalCount;
       view.lastSeq = Math.max(view.lastSeq, s.lastSeq);
       view.latestFeedback = s.latestFeedback;
+      if (Array.isArray(s.openMessages)) {
+        for (const msg of s.openMessages) {
+          if (!view.openMessages.has(msg.messageId)) {
+            view.openMessages.set(msg.messageId, {
+              messageId: msg.messageId,
+              kind: msg.kind,
+              title: msg.title,
+              body: msg.bodyPreview,
+              status: "open",
+              runId: msg.runId,
+              createdAt: msg.createdAt,
+            });
+          }
+        }
+      }
       if (s.latestSubmission) {
         noteSubmission(view, {
           submissionId: s.latestSubmission.submissionId,
@@ -620,18 +687,25 @@ export async function watchWorkspaceEvents(workspaceId: string, initialSeq: numb
       if (!content) continue;
       for (const event of content.events) {
         const targetSessionId = workspaceEventTargetSessionId(event);
+        const isApprovalRequested = event.type === "policy.approval_requested" || event.type === "approval.requested";
         if (!workSessionViews.has(targetSessionId)) {
           ensureWorkSessionView(targetSessionId, event.workspaceSessionId ?? workspaceId, "");
           reduceWorkSessionEvent(targetSessionId, event);
-          if (event.type === "policy.approval_requested" && targetSessionId === approvalCenterId(workspaceId)) {
-            host.surfaceNewDirectApproval(workspaceId, String(event.payload?.approvalId ?? ""));
+          if (isApprovalRequested) {
+            queueApprovalRehydration(workspaceId);
+            if (targetSessionId === approvalCenterId(workspaceId)) {
+              host.surfaceNewDirectApproval(workspaceId, String(event.payload?.approvalId ?? ""));
+            }
           }
           queueSessionRehydration();
           continue;
         }
         reduceWorkSessionEvent(targetSessionId, event);
-        if (event.type === "policy.approval_requested" && targetSessionId === approvalCenterId(workspaceId)) {
-          host.surfaceNewDirectApproval(workspaceId, String(event.payload?.approvalId ?? ""));
+        if (isApprovalRequested) {
+          queueApprovalRehydration(workspaceId);
+          if (targetSessionId === approvalCenterId(workspaceId)) {
+            host.surfaceNewDirectApproval(workspaceId, String(event.payload?.approvalId ?? ""));
+          }
         } else if ((event.type === "policy.approval.provided" || event.type === "approval.resolved")
           && targetSessionId === approvalCenterId(workspaceId)) {
           host.maybeRestoreAfterApprovalResolved(workspaceId, String(event.payload?.approvalId ?? "") || undefined);

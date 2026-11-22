@@ -19,18 +19,41 @@ import { workSessionViews } from "./session-views.js";
 import type { WorkSessionViewState } from "./session-view-types.js";
 
 export interface ApprovalNotificationInput {
-  /** The workspace whose approval center is authoritative for this surface. */
+  /** The workspace whose pending approvals are authoritative for this surface. */
   activeWorkspaceId: string | null;
-  /** Approvals already visible on the current surface (avoid duplication). */
-  visibleApprovalCount: number;
+  /** Retained for caller compatibility; pending approvals are never suppressed merely because a card exists lower on the surface. */
+  visibleApprovalCount?: number;
   /** Opens the matching approval center for the active workspace. */
   onOpen: (centerWorkSessionId: string) => void;
+  /** When the currently selected session itself holds a pending approval, clicking the gate focuses that card directly. */
+  selectedSessionApprovalId?: string;
+  /** Scrolls to and focuses the exact approval card on the current surface. */
+  onReviewApproval?: (approvalId: string) => void;
 }
 
 /** The active workspace's approval center view, when one exists. */
 export function activeWorkspaceApprovalCenter(activeWorkspaceId: string | null | undefined) {
   if (!activeWorkspaceId) return undefined;
   return workSessionViews.get(approvalCenterId(activeWorkspaceId));
+}
+
+/** All pending approvals across the active workspace (approval center + work sessions), deduped by approvalId. */
+export function collectWorkspacePendingApprovals(activeWorkspaceId: string | null | undefined): Array<{ approvalId: string; title?: string; tool: string }> {
+  if (!activeWorkspaceId) return [];
+  const byId = new Map<string, { approvalId: string; title?: string; tool: string }>();
+  const center = activeWorkspaceApprovalCenter(activeWorkspaceId);
+  if (center) {
+    for (const approval of center.policyApprovals.values()) {
+      byId.set(approval.approvalId, approval);
+    }
+  }
+  for (const view of workSessionViews.values()) {
+    if (view.workspaceSessionId !== activeWorkspaceId) continue;
+    for (const approval of view.policyApprovals.values()) {
+      if (!byId.has(approval.approvalId)) byId.set(approval.approvalId, approval);
+    }
+  }
+  return [...byId.values()];
 }
 
 /** How many waiting operations the notification names before summarizing the rest. */
@@ -41,8 +64,10 @@ const MAX_NAMED_OPERATIONS = 3;
  * pending approvals the reviewer must be able to tell WHICH operations are
  * blocked from the notice itself, without opening the center to find out.
  */
-export function describePendingApprovals(center: WorkSessionViewState): string {
-  const entries = [...center.policyApprovals.values()];
+export function describePendingApprovals(centerOrEntries: WorkSessionViewState | Array<{ approvalId: string; title?: string; tool: string }>): string {
+  const entries = Array.isArray(centerOrEntries)
+    ? centerOrEntries
+    : [...centerOrEntries.policyApprovals.values()];
   const named = entries
     .slice(0, MAX_NAMED_OPERATIONS)
     .map((approval) => approval.title ?? approval.tool ?? approval.approvalId);
@@ -51,14 +76,12 @@ export function describePendingApprovals(center: WorkSessionViewState): string {
 }
 
 /**
- * Should the notification render on this surface? False when there is no
- * active workspace, nothing is pending for it, or the surface already shows
- * the pending approvals itself.
+ * Should the notification render on this surface? True whenever the active
+ * workspace has at least one pending human approval — never suppressed merely
+ * because an approval card also exists farther down the page.
  */
 export function shouldRenderApprovalNotification(input: ApprovalNotificationInput): boolean {
-  const center = activeWorkspaceApprovalCenter(input.activeWorkspaceId);
-  if (!center || center.policyApprovals.size === 0) return false;
-  return input.visibleApprovalCount === 0;
+  return collectWorkspacePendingApprovals(input.activeWorkspaceId).length > 0;
 }
 
 /**
@@ -67,10 +90,14 @@ export function shouldRenderApprovalNotification(input: ApprovalNotificationInpu
  * paths can skip identical rebuilds.
  */
 export function renderApprovalNotification(input: ApprovalNotificationInput): HTMLElement | null {
-  const center = activeWorkspaceApprovalCenter(input.activeWorkspaceId);
-  if (!center || !shouldRenderApprovalNotification(input)) return null;
-  const count = center.policyApprovals.size;
-  const operations = describePendingApprovals(center);
+  if (!input.activeWorkspaceId) return null;
+  const pending = collectWorkspacePendingApprovals(input.activeWorkspaceId);
+  if (pending.length === 0) return null;
+  const centerId = approvalCenterId(input.activeWorkspaceId);
+  const count = pending.length;
+  const operations = describePendingApprovals(pending);
+  const isInSessionTarget = Boolean(input.selectedSessionApprovalId && input.onReviewApproval);
+  const actionMode = isInSessionTarget ? `review:${input.selectedSessionApprovalId}` : `open:${centerId}`;
   const gate = element("div", {
     className: "session-notice warning approval-gate",
     role: "alert",
@@ -80,24 +107,35 @@ export function renderApprovalNotification(input: ApprovalNotificationInput): HT
   // identical node instead of rebuilding it (a rebuild steals keyboard focus
   // mid-interaction), while a changed operation set does force a rebuild.
   gate.dataset.approvalOperations = operations;
-  // The cache identity MUST include the canonical approval-center identity.
-  // Two workspaces can report the same count and the same operation names;
-  // reusing a node across that boundary would keep the previous workspace's
-  // onOpen selection (and focus key), so the click would open — or fail to
-  // open — the wrong workspace's approval center.
-  gate.dataset.approvalCenterId = center.workSessionId;
+  // The cache identity MUST include the canonical approval-center identity and action mode.
+  gate.dataset.approvalCenterId = centerId;
+  gate.dataset.approvalActionMode = actionMode;
   const review = element("button", {
     className: "notice-action approval-gate-action",
     type: "button",
-    text: `Needs approval — ${count} pending operation${count === 1 ? "" : "s"}`,
-    ariaLabel: `Open workspace approvals: ${operations}`,
+    text: isInSessionTarget
+      ? `Review approval — ${count} pending operation${count === 1 ? "" : "s"}`
+      : `Needs approval — ${count} pending operation${count === 1 ? "" : "s"}`,
+    ariaLabel: isInSessionTarget
+      ? `Review pending approval: ${operations}`
+      : `Open workspace approvals: ${operations}`,
   });
-  review.dataset.focusKey = `approval-gate:${center.workSessionId}`;
-  review.addEventListener("click", () => input.onOpen(center.workSessionId));
+  review.dataset.focusKey = isInSessionTarget
+    ? `approval-gate:review:${input.selectedSessionApprovalId}`
+    : `approval-gate:${centerId}`;
+  review.addEventListener("click", () => {
+    if (isInSessionTarget && input.selectedSessionApprovalId && input.onReviewApproval) {
+      input.onReviewApproval(input.selectedSessionApprovalId);
+    } else {
+      input.onOpen(centerId);
+    }
+  });
   gate.append(
     element("span", {
       className: "approval-gate-message",
-      text: `A direct MCP operation is blocked and waiting for your decision: ${operations}.`,
+      text: isInSessionTarget
+        ? `Needs approval — an operation in this session is waiting for your decision: ${operations}.`
+        : `An operation is blocked and waiting for your approval: ${operations}.`,
     }),
     review,
   );
@@ -114,11 +152,12 @@ export function renderApprovalNotification(input: ApprovalNotificationInput): HT
 const noticeNodes = new WeakMap<HTMLElement, HTMLElement>();
 
 /** A stable fingerprint of what the notice must currently say. */
-function noticeMatches(notice: HTMLElement | null, count: number, operations: string, centerId: string): boolean {
+function noticeMatches(notice: HTMLElement | null, count: number, operations: string, centerId: string, actionMode: string): boolean {
   if (!notice) return false;
   return notice.dataset.approvalCount === String(count)
     && notice.dataset.approvalOperations === operations
-    && notice.dataset.approvalCenterId === centerId;
+    && notice.dataset.approvalCenterId === centerId
+    && notice.dataset.approvalActionMode === actionMode;
 }
 
 /**
@@ -133,17 +172,18 @@ export function renderApprovalNotificationInto(
   input: ApprovalNotificationInput,
   placement: "append" | "prepend" = "append",
 ): boolean {
-  const center = activeWorkspaceApprovalCenter(input.activeWorkspaceId);
-  const shouldRender = Boolean(center && center.policyApprovals.size > 0)
-    && input.visibleApprovalCount === 0;
+  const pending = collectWorkspacePendingApprovals(input.activeWorkspaceId);
   const existing = noticeNodes.get(container) ?? null;
-  if (!shouldRender || !center) {
+  if (!input.activeWorkspaceId || pending.length === 0) {
     existing?.remove();
     noticeNodes.delete(container);
     return false;
   }
-  const operations = describePendingApprovals(center);
-  const reusable = noticeMatches(existing, center.policyApprovals.size, operations, center.workSessionId) ? existing : null;
+  const centerId = approvalCenterId(input.activeWorkspaceId);
+  const operations = describePendingApprovals(pending);
+  const isInSessionTarget = Boolean(input.selectedSessionApprovalId && input.onReviewApproval);
+  const actionMode = isInSessionTarget ? `review:${input.selectedSessionApprovalId}` : `open:${centerId}`;
+  const reusable = noticeMatches(existing, pending.length, operations, centerId, actionMode) ? existing : null;
   if (reusable) {
     const positioned = placement === "prepend"
       ? container.firstElementChild === reusable

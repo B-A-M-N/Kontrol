@@ -191,4 +191,41 @@ for (const reason of ["error", "refusal", "max_tokens", "max_turn_requests", "un
   assert.equal(classifyHermesStopReason(reason).status, "failed", `${reason} cannot advance a work session as successful`);
 }
 
+// P0: Hermes provider profile is an explicit, narrow capability boundary.
+assert.match(adapter, /KONTROL_HERMES_PROFILE_HOME/);
+assert.match(adapter, /function resolveHermesProfileSource\(\)/);
+assert.match(adapter, /function validateHermesProfileSource\(sourceRoot, workspaceRoot\)/);
+assert.match(adapter, /profile source must be a real directory, not a symlink/);
+assert.match(adapter, /profile source must be outside the workspace/);
+assert.match(adapter, /auth\.json must be mode 0600 or stricter/);
+assert.doesNotMatch(adapter, /NVIDIA_API_KEY/,
+  "the adapter must never inject provider credentials into the generic child environment");
+assert.match(adapter, /projectHermesProfile\(sourceRoot, home\)/,
+  "only config.yaml and auth.json are projected into private session homes");
+assert.match(adapter, /from "\.\/lib\/hermes-profile-projection\.mjs"/);
+assert.match(adapter, /function prepareWorkerControlCredential\(run\)/);
+assert.match(adapter, /function cleanupWorkerControlCredential\(run\)/);
+assert.match(adapter, /KONTROL_WORKER_CONTROL_FILE/);
+assert.doesNotMatch(adapter, /KONTROL_WORKER_CONTROL_SECRET/,
+  "the global signing secret must never be injected into the worker environment");
+assert.match(adapter, /workspaceLeaseNonce: run\.workspaceLeaseNonce/,
+  "worker-control tokens must bind the live workspace lease nonce");
+assert.match(adapter, /workerControl: \{/);
+assert.match(adapter, /runtimeMetadata/,
+  "Hermes registration must include safe non-secret runtimeMetadata");
+// Provider-generation identity: runtime binary and provider/model config are
+// separate; credentials are deliberately excluded from the generation hash.
+assert.match(adapter, /const HERMES_RUNTIME_GENERATION/);
+assert.doesNotMatch(adapter, /HERMES_PROVIDER_GENERATION/);
+assert.match(adapter, /function providerConfigFingerprint\(sessionHome\)/);
+assert.match(adapter, /function providerGeneration\(runtimeGeneration, configSha256\)/);
+assert.match(adapter, /providerGeneration\(HERMES_RUNTIME_GENERATION, providerConfigFingerprint\(run\.hermesSessionHome\)\)/);
+assert.doesNotMatch(adapter, /createHash[\s\S]{0,400}auth\.json/, "credential rotation must not invalidate a provider session");
+assert.match(adapter, /continuation_session_binding_conflict[\s\S]{0,180}different provider\/model configuration/);
+// Qualification contract is explicit, non-secret, and surfaced on /health.
+assert.match(adapter, /KONTROL_HERMES_EXPECTED_PROVIDER/);
+assert.match(adapter, /KONTROL_HERMES_EXPECTED_MODEL/);
+assert.match(adapter, /providerProfile: providerProfile \?\? \{ configured: false \}/);
+assert.doesNotMatch(adapter, /providerProfile[\s\S]{0,500}(access_token|api_key|secret_fingerprint)/);
+
 console.log("hermes-native-adapter.test.mjs: all assertions passed");

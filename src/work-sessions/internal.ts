@@ -98,6 +98,11 @@ export function rowToSubmission(row: WorkSessionSubmissionRow): WorkSessionSubmi
     files: parseReviewFiles(row.filesJson),
     coverage: parseCheckpointCoverage(row.coverageJson, row.coverageStatus),
     coverageStatus: row.coverageStatus ?? "unknown",
+    producerRunId: row.producerRunId ?? undefined,
+    producerAttemptNumber: row.producerAttemptNumber ?? undefined,
+    producerDispatchIdempotencyKey: row.producerDispatchIdempotencyKey ?? undefined,
+    producerAgentId: row.producerAgentId ?? undefined,
+    producerExecutionIdentitySha256: row.producerExecutionIdentitySha256 ?? undefined,
     status: (row.status as "pending" | "reviewed") ?? "pending",
     createdAt: row.createdAt,
   };

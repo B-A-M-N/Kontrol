@@ -13,6 +13,8 @@ import { forbidden, isReviewer, reviewClaimContextId, reviewOwnerContextId, revi
 import { z } from "zod/v4";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { createReviewPacket } from "../review-thread/review-packet.js";
+import { resolveWorkerExecutionIdentity } from "../review-thread/worker-execution-identity.js";
+import { authorizeWebUiTurn } from "../review-browser/turn-authority.js";
 import { ManualAuthenticationRequiredError } from "../review-browser/browser-controller.js";
 import { reviewBrowserTurnResolutions, reviewBrowserTurns, reviewThreadMessages } from "../db/schema.js";
 import { ReviewerContextStore } from "../mcp/context-authority.js";
@@ -446,6 +448,54 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
     },
   );
 
+  registerAppTool(
+    server,
+    "acknowledge_human_approval_notice",
+    {
+      title: "Acknowledge a human approval notice",
+      description: "Non-authoritative WebUI notice delivery acknowledgement. Confirms the automated WebUI delivery handled the notice and releases the review-thread active-turn fence without granting any approval authority or claiming human UI presentation.",
+      inputSchema: {
+        deliveryId: z.string().min(1),
+        approvalId: z.string().min(1),
+      },
+      outputSchema: {
+        deliveryId: z.string(),
+        approvalId: z.string(),
+        settled: z.literal(true),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({ deliveryId, approvalId }: { deliveryId: string; approvalId: string }) => {
+      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "acknowledge_human_approval_notice");
+      if (!config.db || !config.reviewBrowserJobs) {
+        return { content: [{ type: "text" as const, text: "Review browser turn storage is unavailable." }], isError: true };
+      }
+      const authz = authorizeWebUiTurn({
+        database: config.db,
+        attemptId: deliveryId,
+        authenticatedPrincipalId: config.principalId,
+        expectedProtocol: "kontrol.human-approval-notice.v1",
+        resourceId: approvalId,
+        allowAlreadySettled: true,
+      });
+      if (!authz.ok) {
+        return { content: [{ type: "text" as const, text: `${authz.code}: ${authz.message}` }], isError: true };
+      }
+      const freshTargets = config.reviewBrowserJobs.settleForHumanApprovalNotice({
+        approvalId,
+        routeEpoch: authz.routeEpoch,
+      });
+      for (const target of freshTargets) {
+        await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
+      }
+      return {
+        content: [{ type: "text" as const, text: `WebUI notice delivery acknowledged for ${approvalId}; review thread active-turn fence released (no approval authority granted).` }],
+        structuredContent: { deliveryId, approvalId, settled: true as const },
+      };
+    },
+  );
+
   registerMutationAppTool(
     server,
     "resolve_uncertain_reviewer_browser_attempt",
@@ -718,11 +768,20 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
             eq(reviewThreadMessages.threadId, thread.id), eq(reviewThreadMessages.status, "queued"),
           )).all();
           for (const row of queued) {
-            const handoff = routes?.getHandoffById(row.handoffId);
-            if (!handoff || handoff.routeEpoch !== thread.routeEpoch || handoff.status === "feedback_committed") continue;
             if (createHash("sha256").update(row.payloadJson).digest("hex") !== row.payloadSha256) continue;
             let packet: Record<string, unknown>;
             try { packet = JSON.parse(row.payloadJson) as Record<string, unknown>; } catch { continue; }
+            if (row.kind === "human_approval_notice") {
+              // Non-authoritative human attention notice: does not require a
+              // review_handoffs row; directs the full human surface to
+              // open_approval_center for the exact approvalId.
+              const changed = config.db!.db.update(reviewThreadMessages).set({ status: "presenting", revision: row.revision + 1, updatedAt: new Date().toISOString() })
+                .where(and(eq(reviewThreadMessages.id, row.id), eq(reviewThreadMessages.revision, row.revision), eq(reviewThreadMessages.status, "queued"))).run();
+              if (changed.changes === 1) claimed.push({ threadId: thread.id, handoffId: row.handoffId, handoffRevision: 0, payloadSha256: row.payloadSha256, packet });
+              continue;
+            }
+            const handoff = routes?.getHandoffById(row.handoffId);
+            if (!handoff || handoff.routeEpoch !== thread.routeEpoch || handoff.status === "feedback_committed") continue;
             const changed = config.db!.db.update(reviewThreadMessages).set({ status: "presenting", revision: row.revision + 1, updatedAt: new Date().toISOString() })
               .where(and(eq(reviewThreadMessages.id, row.id), eq(reviewThreadMessages.revision, row.revision), eq(reviewThreadMessages.status, "queued"))).run();
             if (changed.changes === 1) claimed.push({ threadId: thread.id, handoffId: row.handoffId, handoffRevision: handoff.revision, payloadSha256: row.payloadSha256, packet });
@@ -1176,6 +1235,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
         objective: run?.inputPreview,
         mission: missionPacket,
         priorFeedback,
+        workerExecution: resolveWorkerExecutionIdentity(config.agentRegistry, run),
       });
       const externalCatalogAttachments = config.qualificationEvidence
         ?.listHandoffObservationAttachments(handoffId)

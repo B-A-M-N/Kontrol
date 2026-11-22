@@ -93,6 +93,12 @@ const PTY_RELAY_TOOL_NAMES = new Set([
   "post_agent_message",
   "await_agent_reply",
 ]);
+const WORKER_CONTROL_TOOL_NAMES = new Set([
+  "post_agent_message",
+  "await_agent_reply",
+  "ack_agent_reply",
+]);
+
 /**
  * P0.13 / P0.19: Narrow capability profile for automated WebUI semantic
  * reviewers/supervisors (`authSource === "webui_reviewer_token"`, `webuiAutomation === true`).
@@ -114,6 +120,7 @@ export const WEBUI_AUTOMATION_TOOL_NAMES = new Set([
   "resolve_agent_message",
   "provide_review_feedback",
   "submit_supervisor_decision",
+  "acknowledge_human_approval_notice",
 ]);
 const toolSchemaCacheByConfig = new WeakMap<ServerConfig, Map<string, unknown>>();
 
@@ -276,14 +283,16 @@ export function createMcpServer(
     ? peerAllowedToolNames(connectionContext.peerCapabilities ?? [])
     : undefined;
   const isPtyReviewCredential = Boolean(connectionContext?.agentPtyReviewBinding);
+  const isWorkerControlCredential = Boolean(connectionContext?.workerControlBinding);
   const canSeeTool = (name: string) =>
     (!peerTools || peerTools.has(name))
     && (!isPtyReviewCredential || PTY_RELAY_TOOL_NAMES.has(name))
+    && (!isWorkerControlCredential || WORKER_CONTROL_TOOL_NAMES.has(name))
     && (!isWebUiAutomation || WEBUI_AUTOMATION_TOOL_NAMES.has(name));
   const registerTool = server.registerTool.bind(server);
   server.registerTool = ((name: string, definition: any, callback: any) => {
     const key = `${toolRegistrationProfile}:${name}`;
-    const guardedCallback = peerTools || isPtyReviewCredential || isWebUiAutomation
+    const guardedCallback = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation
       ? async (args: unknown, extra: unknown) => {
           if (!canSeeTool(name)) {
             return {
@@ -317,13 +326,15 @@ export function createMcpServer(
         ? "webui-automation:v1"
         : isPtyReviewCredential
           ? `pty-review:${connectionContext?.agentPtyReviewBinding?.bindingId}:${connectionContext?.agentPtyReviewBinding?.processGeneration}`
-          : peerTools ? `peer:${peerToolProfileKey(connectionContext?.peerCapabilities)}` : "owner",
+          : isWorkerControlCredential
+            ? `worker-control:${connectionContext?.workerControlBinding?.bindingId}:${connectionContext?.workerControlBinding?.runId ?? "pty"}`
+            : peerTools ? `peer:${peerToolProfileKey(connectionContext?.peerCapabilities)}` : "owner",
     ),
     toolListDescriptorCache,
     ListToolsRequestSchema,
     TOOL_LIST_DESCRIPTOR_CACHE_MAX_ENTRIES,
   );
-  const visibilityFilterInstallation = peerTools || isPtyReviewCredential || isWebUiAutomation
+  const visibilityFilterInstallation = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation
     ? installToolListFilter(server, ListToolsRequestSchema, canSeeTool)
     : undefined;
   server.server.registerCapabilities({

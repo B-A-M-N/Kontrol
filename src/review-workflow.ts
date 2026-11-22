@@ -20,6 +20,7 @@ import { evaluateSupervisorMutationAuthority, type SupervisorActorKind } from ".
 import type { DispatchOutbox } from "./dispatch-outbox.js";
 import { reviewThreads, reviewThreadMessages } from "./db/schema.js";
 import { createReviewPacket } from "./review-thread/review-packet.js";
+import { resolveWorkerExecutionIdentity, verifyExecutionIdentity } from "./review-thread/worker-execution-identity.js";
 import { evaluateWorkSessionAuditCompletion } from "./mission/audit-completeness.js";
 
 export type WorkflowVerdict = "approve" | "changes_requested" | "reject";
@@ -51,6 +52,14 @@ export class WorkflowError extends Error {
   }
 }
 
+export interface SubmitForReviewProducerClaim {
+  runId: string;
+  attemptNumber?: number;
+  agentId?: string;
+  dispatchIdempotencyKey?: string;
+  executionIdentitySha256?: string;
+}
+
 export interface SubmitForReviewInput {
   workSessionId: string;
   diff?: string;
@@ -65,6 +74,10 @@ export interface SubmitForReviewInput {
   snapshotRef?: string;
   /** @deprecated Legacy Git projection retained for old clients. */
   snapshotCommit?: string;
+  /** Trusted internal invocation origin — never settable by untrusted arguments. */
+  invocationOrigin?: "worker" | "client" | "review_barrier";
+  /** Trusted ACP producer attempt claim supplied by authenticated worker or outer review barrier. */
+  producer?: SubmitForReviewProducerClaim;
 }
 
 export interface SubmitForReviewResult {
@@ -417,6 +430,106 @@ export function createReviewWorkflowService(
           409,
         );
       }
+      const correlatedRun = agentRegistry.getRunByWorkSessionId(input.workSessionId);
+      const latestAttempt = correlatedRun
+        ? agentRegistry.getLatestDispatchAttemptForRun?.(correlatedRun.runId)
+        : undefined;
+      let producerAttempt: typeof latestAttempt | undefined;
+      if (input.invocationOrigin === "worker" && latestAttempt) {
+        // Modern worker-originated submissions on a run with durable dispatch
+        // attempts MUST supply an attempt-bound producer claim matching the
+        // currently authoritative attempt. Never infer latest attempt for an
+        // unbound or stale worker credential.
+        if (!input.producer?.runId || !correlatedRun || correlatedRun.runId !== input.producer.runId) {
+          throw new WorkflowError(
+            `Worker submission requires a valid bound runId matching work session ${input.workSessionId}.`,
+            "conflict",
+            409,
+          );
+        }
+        if (input.producer.attemptNumber === undefined || !input.producer.agentId) {
+          throw new WorkflowError(
+            `Worker submission requires attempt-bound credentials (attemptNumber + agentId) for run ${correlatedRun.runId}.`,
+            "conflict",
+            409,
+          );
+        }
+        if (latestAttempt.attemptNumber !== input.producer.attemptNumber) {
+          throw new WorkflowError(
+            `Superseded worker attempt #${input.producer.attemptNumber} cannot submit for review (current attempt is #${latestAttempt.attemptNumber}).`,
+            "conflict",
+            409,
+          );
+        }
+        if (latestAttempt.agentId && latestAttempt.agentId !== input.producer.agentId) {
+          throw new WorkflowError(
+            `Mismatched worker agent ${input.producer.agentId} cannot submit for review (current attempt belongs to ${latestAttempt.agentId}).`,
+            "conflict",
+            409,
+          );
+        }
+        if (input.producer.dispatchIdempotencyKey && latestAttempt.dispatchIdempotencyKey !== input.producer.dispatchIdempotencyKey) {
+          throw new WorkflowError(
+            `Superseded dispatch attempt ${input.producer.dispatchIdempotencyKey} cannot submit for review.`,
+            "conflict",
+            409,
+          );
+        }
+        producerAttempt = latestAttempt;
+      } else if (input.producer) {
+        if (!correlatedRun || correlatedRun.runId !== input.producer.runId) {
+          throw new WorkflowError(
+            `Stale or mismatched worker run ${input.producer.runId} cannot submit for work session ${input.workSessionId}.`,
+            "conflict",
+            409,
+          );
+        }
+        if (latestAttempt) {
+          if (input.producer.attemptNumber !== undefined && latestAttempt.attemptNumber !== input.producer.attemptNumber) {
+            throw new WorkflowError(
+              `Superseded worker attempt #${input.producer.attemptNumber} cannot submit for review (current attempt is #${latestAttempt.attemptNumber}).`,
+              "conflict",
+              409,
+            );
+          }
+          if (input.producer.agentId && latestAttempt.agentId && latestAttempt.agentId !== input.producer.agentId) {
+            throw new WorkflowError(
+              `Mismatched worker agent ${input.producer.agentId} cannot submit for review (current attempt belongs to ${latestAttempt.agentId}).`,
+              "conflict",
+              409,
+            );
+          }
+          if (input.producer.dispatchIdempotencyKey && latestAttempt.dispatchIdempotencyKey !== input.producer.dispatchIdempotencyKey) {
+            throw new WorkflowError(
+              `Superseded dispatch attempt ${input.producer.dispatchIdempotencyKey} cannot submit for review.`,
+              "conflict",
+              409,
+            );
+          }
+          producerAttempt = latestAttempt;
+        }
+      } else if (input.invocationOrigin === "client") {
+        // Ordinary manual/client submission: must NOT inherit an ACP worker's
+        // producer identity merely because an ACP run exists on this session.
+        producerAttempt = undefined;
+      } else {
+        producerAttempt = latestAttempt;
+      }
+      const verifiedProducerIdentity = producerAttempt ? verifyExecutionIdentity(producerAttempt) : undefined;
+      if (
+        (input.invocationOrigin === "worker" || input.invocationOrigin === "review_barrier")
+        && producerAttempt
+        && verifiedProducerIdentity
+        && !verifiedProducerIdentity.ok
+        && verifiedProducerIdentity.reason !== "missing"
+      ) {
+        throw new WorkflowError(
+          `Execution identity integrity check failed (${verifiedProducerIdentity.reason}) for dispatch attempt ${producerAttempt.dispatchIdempotencyKey}; refusing submission.`,
+          "conflict",
+          409,
+        );
+      }
+      const shouldBindProducer = input.invocationOrigin !== "client" && Boolean(input.producer || producerAttempt);
       const submission = workSessions.submitForReview({
         workSessionId: input.workSessionId,
         diff: input.diff,
@@ -428,9 +541,15 @@ export function createReviewWorkflowService(
         snapshotRef: input.snapshotRef,
         snapshotCommit: input.snapshotCommit,
         coverage,
+        ...(shouldBindProducer ? {
+          producerRunId: input.producer?.runId ?? correlatedRun?.runId,
+          producerAttemptNumber: producerAttempt?.attemptNumber ?? input.producer?.attemptNumber ?? correlatedRun?.attemptNumber,
+          producerDispatchIdempotencyKey: producerAttempt?.dispatchIdempotencyKey ?? input.producer?.dispatchIdempotencyKey,
+          producerAgentId: producerAttempt?.agentId ?? input.producer?.agentId ?? correlatedRun?.agentId,
+          producerExecutionIdentitySha256: verifiedProducerIdentity?.ok ? verifiedProducerIdentity.identitySha256 : undefined,
+        } : {}),
       });
 
-      const correlatedRun = agentRegistry.getRunByWorkSessionId(input.workSessionId);
       if (correlatedRun) {
         agentRegistry.updateRun(correlatedRun.runId, { status: "awaiting_review" });
       }
@@ -480,7 +599,10 @@ export function createReviewWorkflowService(
             requiredActions: (() => { try { return JSON.parse(row.requiredActionsJson ?? "[]") as string[]; } catch { return []; } })(),
             createdAt: row.createdAt,
           })).reverse();
-          const reviewPacket = createReviewPacket({ session, submission, roundNumber: handoff.roundNumber, objective: run?.inputPreview, mission: missionPacket, priorFeedback });
+          const reviewPacket = createReviewPacket({
+            session, submission, roundNumber: handoff.roundNumber, objective: run?.inputPreview, mission: missionPacket, priorFeedback,
+            workerExecution: resolveWorkerExecutionIdentity(agentRegistry, run, producerAttempt),
+          });
           const payloadJson = JSON.stringify(reviewPacket);
           reviewRoutes.setReviewPacket({
             handoffId: handoff.id,

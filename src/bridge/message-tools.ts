@@ -48,6 +48,10 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
       }
       const session = config.workSessions.get(sessionId);
       if (!session) return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
+      const TERMINAL_MESSAGE_STATUSES = new Set(["approved", "rejected", "cancelled", "failed", "failed_protocol"]);
+      if (TERMINAL_MESSAGE_STATUSES.has(session.status)) {
+        return { content: [{ type: "text" as const, text: `Session ${sessionId} is terminal (${session.status}); no further worker messages are accepted.` }], isError: true };
+      }
       // F02: message creation is a worker delivery action and must never use
       // the permissive legacy worker read branch.
       const bind = requireWorkerDeliveryBinding(config, sessionId);
@@ -156,6 +160,10 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
       }
       const session = config.workSessions.get(sessionId);
       if (!session) return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
+      const TERMINAL_MESSAGE_STATUSES = new Set(["approved", "rejected", "cancelled", "failed", "failed_protocol"]);
+      if (TERMINAL_MESSAGE_STATUSES.has(session.status)) {
+        return { content: [{ type: "text" as const, text: `Session ${sessionId} is terminal (${session.status}); no further worker messages are accepted.` }], isError: true };
+      }
       if (["approved", "rejected", "cancelled", "failed", "failed_protocol"].includes(session.status)) {
         return { content: [{ type: "text" as const, text: `Session is ${session.status}; reviewer messages require an active session.` }], isError: true };
       }

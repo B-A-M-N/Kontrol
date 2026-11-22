@@ -2,8 +2,9 @@
  * ACP continuation: resume the bound run against the destination agent.
  */
 import { createHash } from "node:crypto";
-import { callRemoteAgent, selectHealthyAgent } from "../acp-gateway.js";
+import { callRemoteAgent, probeAgent, selectHealthyAgent } from "../acp-gateway.js";
 import { deriveStableDispatchKey } from "./dispatch-identity.js";
+import { resolveBoundExecutionTarget } from "./execution-target.js";
 import type { AgentCallResult } from "../acp-gateway.js";
 import { DEFAULT_CLAIM_LEASE_MS } from "../continuation.js";
 import type { Continuation } from "../continuation.js";
@@ -28,7 +29,7 @@ export async function defaultResume(
   config: BridgeConfig,
   continuation: Continuation,
   session: { workspaceSessionId: string },
-  agentName = "cli-coding-agent",
+  destination: Pick<import("../acp-registry.js").AgentInfo, "id" | "name" | "url"> | string = "cli-coding-agent",
   contextTransfer?: { id: string; sha256: string; packet: Record<string, unknown>; fresh: boolean },
 ): Promise<AgentCallResult> {
   const previousLease = config.workSessions.getWorkspaceLeaseForSession(continuation.sessionId);
@@ -40,7 +41,25 @@ export async function defaultResume(
   const takeoverLease = config.workSessions.getWorkspaceLeaseForSession(continuation.sessionId);
   const run = config.agentRegistry.getRunByWorkSessionId(continuation.sessionId);
   const workSession = config.workSessions.get(continuation.sessionId);
-  const agent = config.agentRegistry.listAlive().find((candidate) => candidate.name === agentName);
+  // When an already-resolved destination identity is supplied, NEVER re-resolve
+  // by display name — verify the exact agentId is still alive or fail closed.
+  const exactDestination = typeof destination === "string" ? undefined : destination;
+  const agentName = exactDestination ? exactDestination.name : (destination as string);
+  let agent: import("../acp-registry.js").AgentInfo | undefined;
+  let agentUrl: string;
+  if (exactDestination) {
+    const liveExact = config.agentRegistry.listAlive().find((candidate) => candidate.id === exactDestination.id);
+    if (!liveExact) {
+      if (activePreviousLease && takeoverLease) config.workSessions.restoreWorkspaceLeaseForSession(activePreviousLease, takeoverLease.leaseNonce);
+      else config.workSessions.releaseUnfencedWorkspaceLeasesForSession(continuation.sessionId);
+      throw new Error(`No healthy dispatchable agent: bound identity ${exactDestination.id} (${exactDestination.name}) disappeared before dispatch.`);
+    }
+    agent = liveExact;
+    agentUrl = exactDestination.url;
+  } else {
+    agent = config.agentRegistry.listAlive().find((candidate) => candidate.name === agentName);
+    agentUrl = await resolveHealthyAgentUrl(config, agentName);
+  }
   const missionPrompt = renderMissionPrompt(config, continuation.sessionId, continuation.promptText);
   const task = [
     continuation.promptText,
@@ -60,9 +79,9 @@ export async function defaultResume(
     const result = await callRemoteAgent(
       { agentRegistry: config.agentRegistry, workspaces: config.workspaces, workSessions: config.workSessions, eventStore: config.eventStore, adapterSecret: config.adapterSecret },
       {
-      agentUrl: await resolveHealthyAgentUrl(config, agentName),
+      agentUrl,
       agentName,
-      agentId: agent?.id,
+      agentId: exactDestination ? exactDestination.id : agent?.id,
       task,
       workspaceSessionId: session.workspaceSessionId,
       workSessionId: continuation.sessionId,
@@ -129,42 +148,160 @@ export async function dispatchAcpContinuation(
       }
       const missionPacket = ctx.config.missionLedger?.getPacket(claimed.sessionId);
       const preferredAgent = missionPacket?.workOrders[0]?.preferredAgent;
-      const agentName = (typeof handoffPayload?.toAgent === "string" ? handoffPayload.toAgent : undefined)
-        || preferredAgent
-        || existingRun.agentName;
-      const selection = await selectHealthyAgent(ctx.config.agentRegistry.listAlive(), {
-        name: agentName,
-        role: "agent",
-        adapterSecret: ctx.config.adapterSecret,
-      });
-      if (!selection.agent) {
-        if (handoff) recordHandoffState(ctx.config, cont.sessionId, handoff, "blocked", `No healthy registered destination agent named ${agentName}.`);
-        // No healthy agent — release the claim so a later wakeup retries it
-        // (the lease prevents it from being re-claimed too eagerly after a blip).
-        ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
-        outboxEvent
-          ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, "No healthy agent available")
-          : undefined;
-        return "deferred";
-      }
-
-      // A handoff binds to the exact adapter identity selected by the
-      // reviewer. If the name now resolves to a replacement registration,
-      // do not silently route the immutable transfer packet to that identity;
-      // require an explicit new handoff so the destination context is bound
-      // and reviewed against the replacement adapter.
       const requestedDestinationId = typeof handoffPayload?.toAgentId === "string"
         ? handoffPayload.toAgentId
         : undefined;
-      if (handoff && requestedDestinationId && requestedDestinationId !== selection.agent.id) {
-        const detail = `Selected destination identity changed (expected ${requestedDestinationId}, found ${selection.agent.id}); a new handoff is required.`;
-        recordHandoffState(ctx.config, cont.sessionId, handoff, "blocked", detail);
-        ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
-        outboxEvent
-          ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, detail)
-          : undefined;
-        return "deferred";
+      let selectedAgent: import("../acp-registry.js").AgentInfo | undefined;
+
+      if (handoff) {
+        // Explicit handoff: route strictly to the reviewer-selected destination.
+        // When `toAgentId` is present, never route to a same-name replacement.
+        const handoffAgentName = (typeof handoffPayload?.toAgent === "string" ? handoffPayload.toAgent : undefined)
+          || preferredAgent
+          || existingRun.agentName;
+        if (requestedDestinationId) {
+          const exactDest = ctx.config.agentRegistry.listAlive().find((candidate) => candidate.id === requestedDestinationId);
+          if (!exactDest) {
+            const detail = `Selected destination identity ${requestedDestinationId} is unavailable; a new handoff is required.`;
+            recordHandoffState(ctx.config, cont.sessionId, handoff, "blocked", detail);
+            ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+            outboxEvent
+              ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, detail)
+              : undefined;
+            return "deferred";
+          }
+          const probe = await probeAgent(exactDest.url, ctx.config.adapterSecret);
+          if (!probe.healthy) {
+            const probeDetail = [
+              probe.failureCategory ? `category=${probe.failureCategory}` : undefined,
+              probe.status ? `http=${probe.status}` : undefined,
+              probe.error ?? probe.note,
+            ].filter(Boolean).join(" ");
+            const detail = `Selected destination ${exactDest.name} (${exactDest.id}) is unhealthy${probeDetail ? ` (${probeDetail})` : ""}.`;
+            recordHandoffState(ctx.config, cont.sessionId, handoff, "blocked", detail);
+            ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+            outboxEvent
+              ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, detail)
+              : undefined;
+            return "deferred";
+          }
+          selectedAgent = exactDest;
+        } else {
+          const selection = await selectHealthyAgent(ctx.config.agentRegistry.listAlive(), {
+            name: handoffAgentName,
+            role: "agent",
+            adapterSecret: ctx.config.adapterSecret,
+          });
+          if (!selection.agent) {
+            recordHandoffState(ctx.config, cont.sessionId, handoff, "blocked", `No healthy registered destination agent named ${handoffAgentName}.`);
+            ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+            outboxEvent
+              ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, "No healthy agent available")
+              : undefined;
+            return "deferred";
+          }
+          selectedAgent = selection.agent;
+        }
+      } else {
+        // Ordinary continuation (changes_requested / resume): route strictly to
+        // the exact producer agentId bound to the submission / latest accepted
+        // attempt — NEVER fall back to a same-name replacement adapter.
+        const latestSubmission = ctx.config.workSessions.getLatestSubmission(claimed.sessionId);
+        const bound = resolveBoundExecutionTarget({
+          config: ctx.config,
+          runId: existingRun.runId,
+          workSessionId: claimed.sessionId,
+          expectedDispatchKey: latestSubmission?.producerDispatchIdempotencyKey,
+          expectedAgentId: latestSubmission?.producerAgentId ?? existingRun.agentId,
+          expectedExecutionIdentitySha256: latestSubmission?.producerExecutionIdentitySha256,
+        });
+        if (bound.ok) {
+          const probe = await probeAgent(bound.agent.url, ctx.config.adapterSecret);
+          if (probe.healthy) {
+            selectedAgent = bound.agent;
+          } else {
+            const probeDetail = [
+              probe.failureCategory ? `category=${probe.failureCategory}` : undefined,
+              probe.status ? `http=${probe.status}` : undefined,
+              probe.error ?? probe.note,
+            ].filter(Boolean).join(" ");
+            const detail = `Original worker ${bound.agent.name} (${bound.agent.id}) is unhealthy${probeDetail ? ` (${probeDetail})` : ""}; waiting or explicit handoff required.`;
+            ctx.config.eventStore.appendEvent({
+              type: "continuation.worker_unavailable",
+              sessionId: claimed.sessionId,
+              payload: {
+                continuationId: claimed.id,
+                reason: "agent_unhealthy",
+                expectedAgentId: bound.agent.id,
+                failureCategory: probe.failureCategory,
+                httpStatus: probe.status,
+                detail,
+                requiresExplicitHandoff: true,
+              },
+            });
+            ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+            outboxEvent
+              ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, detail)
+              : undefined;
+            return "deferred";
+          }
+        } else if (bound.reason === "attempt_not_found" && (latestSubmission?.producerAgentId || existingRun.agentId)) {
+          // Run has a durable exact agentId (e.g., pre-attempt run or synthetic
+          // unit fixture) without a dispatch-attempt row: route STRICTLY by exact
+          // agentId (NEVER by agentName) and verify health.
+          const exactAgentId = latestSubmission?.producerAgentId ?? existingRun.agentId!;
+          const exactAgent = ctx.config.agentRegistry.listAlive().find((candidate) => candidate.id === exactAgentId);
+          if (!exactAgent) {
+            const detail = `Exact agent identity ${exactAgentId} is no longer registered; explicit handoff required.`;
+            ctx.config.eventStore.appendEvent({
+              type: "continuation.worker_unavailable",
+              sessionId: claimed.sessionId,
+              payload: { continuationId: claimed.id, reason: "agent_identity_unavailable", expectedAgentId: exactAgentId, detail, requiresExplicitHandoff: true },
+            });
+            ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+            outboxEvent ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, detail) : undefined;
+            return "deferred";
+          }
+          const probe = await probeAgent(exactAgent.url, ctx.config.adapterSecret);
+          if (!probe.healthy) {
+            const probeDetail = [probe.failureCategory ? `category=${probe.failureCategory}` : undefined, probe.status ? `http=${probe.status}` : undefined, probe.error ?? probe.note].filter(Boolean).join(" ");
+            const detail = `Original worker ${exactAgent.name} (${exactAgent.id}) is unhealthy${probeDetail ? ` (${probeDetail})` : ""}; waiting or explicit handoff required.`;
+            ctx.config.eventStore.appendEvent({
+              type: "continuation.worker_unavailable",
+              sessionId: claimed.sessionId,
+              payload: { continuationId: claimed.id, reason: "agent_unhealthy", expectedAgentId: exactAgent.id, failureCategory: probe.failureCategory, httpStatus: probe.status, detail, requiresExplicitHandoff: true },
+            });
+            ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+            outboxEvent ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, detail) : undefined;
+            return "deferred";
+          }
+          selectedAgent = exactAgent;
+        } else {
+          const isLegacyUnbound = bound.reason === "attempt_not_found" && !existingRun.agentId && !latestSubmission?.producerAgentId;
+          const reason = isLegacyUnbound ? "legacy_execution_identity_unbound" : bound.reason;
+          const detail = isLegacyUnbound
+            ? `Legacy run ${existingRun.runId} lacks durable execution identity; refusing name-based continuation fallback. Explicit handoff required.`
+            : bound.detail;
+          ctx.config.eventStore.appendEvent({
+            type: "continuation.worker_unavailable",
+            sessionId: claimed.sessionId,
+            payload: {
+              continuationId: claimed.id,
+              reason,
+              expectedAgentId: bound.expectedAgentId,
+              detail,
+              requiresExplicitHandoff: true,
+            },
+          });
+          ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+          outboxEvent
+            ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, detail)
+            : undefined;
+          return "deferred";
+        }
       }
+      const selection = { agent: selectedAgent };
+      const agentName = selectedAgent.name;
 
       const initialTransferPacket = handoffPayload?.toAgentId === selection.agent.id
         ? handoffPayload.contextTransferPacket as Record<string, unknown> | undefined
@@ -273,7 +410,7 @@ export async function dispatchAcpContinuation(
           await ctx.config.resumeAgent(claimed, claimed.sessionId);
           result = { runId: claimed.id, agentName, attemptNumber: 1, status: "running", output: "" };
         } else {
-          result = await defaultResume(ctx.config, claimed, session, agentName, transferId && transferPacket && transferSha256
+          result = await defaultResume(ctx.config, claimed, session, selectedAgent, transferId && transferPacket && transferSha256
             ? { id: transferId, sha256: transferSha256, packet: transferPacket, fresh: freshContextTransfer }
             : undefined);
         }

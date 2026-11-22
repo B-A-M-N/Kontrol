@@ -13,6 +13,7 @@ import { SqliteWorkspaceStore } from "../workspace-store.js";
 import { createEventStore } from "../event-log.js";
 import { createWorkSessionManager } from "../work-sessions.js";
 import { registerSessionTools } from "./session-tools.js";
+import { canonicalizeExecutionIdentity } from "../review-thread/worker-execution-identity.js";
 
 function fakeServer() {
   const handlers = new Map<string, (a: any) => any>();
@@ -35,7 +36,46 @@ registerSessionTools(server as any, {
   workspaces: {} as any,
   workSessions,
   reviewCheckpoints: {} as any,
-  agentRegistry: { getRunByWorkSessionId: () => undefined } as any,
+  agentRegistry: {
+    getRunByWorkSessionId: () => ({
+      runId: "run-reviewer-actions",
+      agentId: "agent-hermes",
+      agentName: "hermes-agent",
+      attemptNumber: 2,
+      remoteRunId: "native-42",
+      status: "running",
+      webhookDelivered: false,
+      createdAt: new Date().toISOString(),
+    }),
+    getLatestDispatchAttemptForRun: () => {
+      const pinned = canonicalizeExecutionIdentity({
+        agentId: "agent-hermes",
+        adapter: "hermes-native",
+        provider: "nvidia",
+        model: "nvidia/nemotron-3-ultra-550b-a55b",
+        providerConfigSha256: "cfg-sha",
+      })!;
+      return {
+        dispatchIdempotencyKey: "disp-reviewer-actions-2",
+        runId: "run-1",
+        agentId: "agent-hermes",
+        attemptNumber: 2,
+        remoteRunId: "native-42",
+        status: "accepted",
+        executionIdentityJson: pinned.identityJson,
+        executionIdentitySha256: pinned.identitySha256,
+        executionIdentitySource: "peer_acceptance" as const,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+    },
+    getAgentAdapterMetadata: () => ({
+      adapter: "hermes-native",
+      provider: "other-provider-must-not-override-pinned-attempt",
+      model: "other/model",
+      providerConfigSha256: "other-sha",
+    }),
+  } as any,
   eventStore,
   continuationManager: {} as any,
   reviewWorkflow: {} as any,
@@ -60,6 +100,17 @@ try {
   const before = await snapshot(session.id);
   assert.notEqual(before.isError, true, JSON.stringify(before));
   assert.equal(before.structuredContent.status, "in_progress");
+  assert.equal(before.structuredContent.execution.agentId, "agent-hermes");
+  assert.equal(before.structuredContent.execution.agentName, "hermes-agent");
+  assert.equal(before.structuredContent.execution.attemptNumber, 2);
+  assert.equal(before.structuredContent.execution.remoteRunId, "native-42");
+  assert.equal(before.structuredContent.execution.adapter, "hermes-native");
+  assert.equal(before.structuredContent.execution.provider, "nvidia");
+  assert.equal(before.structuredContent.execution.model, "nvidia/nemotron-3-ultra-550b-a55b");
+  assert.equal(before.structuredContent.execution.providerConfigSha256, "cfg-sha");
+  assert.equal(before.structuredContent.execution.identitySource, "dispatch_attempt");
+  assert.equal(before.structuredContent.execution.executionIdentitySource, "peer_acceptance");
+  assert.equal(before.structuredContent.execution.executionState, "running");
   assert.equal(before.structuredContent.reviewerActions.approve.enabled, false, "no submission yet");
 
   const submission = workSessions.submitForReview({

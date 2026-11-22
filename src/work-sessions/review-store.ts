@@ -74,6 +74,11 @@ export function createReviewSubmissionStore(db: DatabaseHandle, deps: {
       files?: ReviewFile[];
       /** P1 (audit): checkpoint-coverage record for this submission. */
       coverage?: CheckpointCoverage;
+      producerRunId?: string;
+      producerAttemptNumber?: number;
+      producerDispatchIdempotencyKey?: string;
+      producerAgentId?: string;
+      producerExecutionIdentitySha256?: string;
     }): WorkSessionSubmission {
       const snapshot = normalizeWorkspaceSnapshotIdentity(input);
       const diffSha256 = input.diffSha256 ?? sha256(input.diff ?? "");
@@ -99,8 +104,8 @@ export function createReviewSubmissionStore(db: DatabaseHandle, deps: {
         const reviewEpoch = Number(session.review_epoch) + 1;
         db.sqlite.prepare(`
           insert into work_session_submissions
-            (id, work_session_id, submission_number, diff, diff_sha256, files_json, snapshot_commit, snapshot_kind, snapshot_ref, review_epoch, message, summary_json, coverage_json, coverage_status, status, created_at)
-          values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+            (id, work_session_id, submission_number, diff, diff_sha256, files_json, snapshot_commit, snapshot_kind, snapshot_ref, review_epoch, message, summary_json, coverage_json, coverage_status, producer_run_id, producer_attempt_number, producer_dispatch_idempotency_key, producer_agent_id, producer_execution_identity_sha256, status, created_at)
+          values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
         `).run(
           submissionId,
           input.workSessionId,
@@ -116,6 +121,11 @@ export function createReviewSubmissionStore(db: DatabaseHandle, deps: {
           input.summaryJson ?? null,
           input.coverage ? JSON.stringify(input.coverage) : null,
           input.coverage?.status ?? "unknown",
+          input.producerRunId ?? null,
+          input.producerAttemptNumber ?? null,
+          input.producerDispatchIdempotencyKey ?? null,
+          input.producerAgentId ?? null,
+          input.producerExecutionIdentitySha256 ?? null,
           now,
         );
         const updated = db.sqlite.prepare(`
@@ -138,6 +148,11 @@ export function createReviewSubmissionStore(db: DatabaseHandle, deps: {
         snapshotCommit: snapshot?.ref,
         reviewEpoch: createSubmission.reviewEpoch,
         message: input.message,
+        producerRunId: input.producerRunId,
+        producerAttemptNumber: input.producerAttemptNumber,
+        producerDispatchIdempotencyKey: input.producerDispatchIdempotencyKey,
+        producerAgentId: input.producerAgentId,
+        producerExecutionIdentitySha256: input.producerExecutionIdentitySha256,
         summaryJson: input.summaryJson,
         files: input.files,
         coverage: input.coverage,

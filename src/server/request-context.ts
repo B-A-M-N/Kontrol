@@ -136,6 +136,9 @@ export interface McpHttpDeps {
   reviewRoutes?: import("../review-handoff/route-store.js").ReviewRouteStore;
   reviewBrowserController?: import("../review-browser/browser-controller.js").ReviewerBrowserController;
   reviewThreads?: import("../review-thread/thread-store.js").ReviewThreadStore;
+  reviewBrowserJobs?: import("../review-thread/reviewer-job-store.js").ReviewerJobStore;
+  webuiProjectService?: import("../webui-projects/service.js").WebUiProjectService;
+  webuiReviewBootstrap?: import("../webui-projects/types.js").WebUiReviewBootstrap;
 }
 
 export function externalCorrelation(req: Request): string | undefined {

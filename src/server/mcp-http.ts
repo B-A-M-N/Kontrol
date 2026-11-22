@@ -65,7 +65,7 @@ import { readMcpToolSurface } from "../mcp/tool-names.js";
 import { fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
 import type { McpHttpDeps } from "./request-context.js";
 import { externalCorrelation, qualificationCaptureId, requestAdmissionTimeout } from "./request-context.js";
-import { authenticatedConnection, isLoopbackAddress, presentsPtyReviewScope, ptyReviewCredential } from "./session-authority.js";
+import { authenticatedConnection, hasValidWorkerControlScope, isLoopbackAddress, presentsPtyReviewScope, ptyReviewCredential } from "./session-authority.js";
 import { catalogRefreshStats, clearStandaloneSseDelivery, rearmCatalogRefreshDelivery, responseChunkBytes, sendCatalogRefreshPulse } from "./stream-lifecycle.js";
 import { type CatalogRefreshPhase, modernCatalogAcknowledgementMap, modernCatalogMap, modernEventBus } from "./stream-lifecycle.js";
 import { handleModernMcpHttpRequest } from "./stateless-handler.js";
@@ -134,9 +134,11 @@ export function handleAgentPtyCredentialRenewal(deps: McpHttpDeps, req: Request,
 
 export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res: Response): Promise<unknown> {
   const presentedWorkerToken = req.header("x-kontrol-worker-token");
-  if (presentsPtyReviewScope(presentedWorkerToken) && !ptyReviewCredential(req, deps)) {
-    // A stale or rebound PTY credential must never fall through as an
-    // unauthenticated client session when OAuth is disabled.
+  if (presentsPtyReviewScope(presentedWorkerToken)
+    && !ptyReviewCredential(req, deps)
+    && !hasValidWorkerControlScope(presentedWorkerToken, deps.config.acpAgentSecret)) {
+    // A stale or rebound PTY/native-worker credential must never fall through
+    // as an unauthenticated client session when OAuth is disabled.
     res.status(401).json({ error: "unauthorized" });
     return;
   }
@@ -1229,8 +1231,10 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           qualificationEvidence,
           deps.reviewBrowserController,
           deps.reviewThreads,
-          undefined,
+          deps.reviewBrowserJobs,
           deps.goalStore,
+          deps.webuiProjectService,
+          deps.webuiReviewBootstrap,
         );
         sessionMcpServer = server;
         const initializedHandler = server.server.oninitialized;

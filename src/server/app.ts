@@ -122,7 +122,8 @@ export function createHttpApp(deps: HttpAppDeps): { app: Express } {
       const workerToken = req.header("x-kontrol-worker-token");
       if (workerToken && deps.config.acpAgentSecret) {
         try {
-          if (verifyWorkerToken(workerToken, deps.config.acpAgentSecret).agentPtyReview) {
+          const claims = verifyWorkerToken(workerToken, deps.config.acpAgentSecret);
+          if (claims.agentPtyReview || claims.workerControl) {
             next();
             return;
           }

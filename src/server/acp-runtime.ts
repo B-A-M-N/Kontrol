@@ -318,13 +318,22 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
           agentUrl: agent.url,
           adapterSecret: config.acpAdapterSecret,
           dispatchIdempotencyKey: input.dispatchId,
+          expectedAgentId: attempt.agentId,
           requireExecutionReceipt: readOnlyAudit || boundedFileWrite,
           expectedExecutionMode: readOnlyAudit ? "read_only_audit" : boundedFileWrite ? "bounded_file_write" : undefined,
           expectedNetworkPolicy: readOnlyAudit || boundedFileWrite ? config.readOnlyExecutionNetworkPolicy : undefined,
           expectedReceipt,
         });
         if (lookup.status === "found") {
-          agentRegistry.updateDispatchAttempt(input.dispatchId, { status: "accepted", remoteRunId: lookup.remoteRunId });
+          agentRegistry.updateDispatchAttempt(input.dispatchId, {
+            status: "accepted",
+            remoteRunId: lookup.remoteRunId,
+            ...(lookup.executionIdentityJson && lookup.executionIdentitySha256 ? {
+              executionIdentityJson: lookup.executionIdentityJson,
+              executionIdentitySha256: lookup.executionIdentitySha256,
+              executionIdentitySource: lookup.executionIdentitySource ?? "peer_replay",
+            } : {}),
+          });
           if (run.status === "created" || run.status === "dispatch_uncertain" || run.status === "resuming") {
             agentRegistry.updateRun(run.runId, { status: "running", remoteRunId: lookup.remoteRunId });
           }

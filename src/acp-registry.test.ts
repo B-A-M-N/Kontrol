@@ -187,4 +187,24 @@ console.log("acp-registry.test.ts: redirect rejection OK");
   }
 }
 
+await withRegistry(undefined, async (registry) => {
+  const created = registry.register({
+    name: "hermes-nim-qualification",
+    url: "http://127.0.0.1:7676",
+    runtimeMetadata: {
+      adapter: "hermes-native",
+      provider: "nvidia",
+      model: "nvidia/nemotron-3-ultra-550b-a55b",
+      providerConfigSha256: "sha-config",
+      api_key: "must-not-be-stored",
+    },
+  });
+  const metadata = registry.getAgentAdapterMetadata(created.id);
+  assert.equal(metadata?.provider, "nvidia");
+  assert.equal(metadata?.model, "nvidia/nemotron-3-ultra-550b-a55b");
+  assert.equal(metadata?.providerConfigSha256, "sha-config");
+  assert.equal(JSON.stringify(metadata).includes("must-not-be-stored"), false, "credential-shaped metadata keys are dropped");
+  assert.equal(registry.getAgentAdapterMetadata("missing-agent"), undefined);
+});
+
 console.log("acp-registry.test.ts: all assertions passed");

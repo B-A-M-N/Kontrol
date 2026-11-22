@@ -375,6 +375,11 @@ export const workSessionSubmissions = sqliteTable("work_session_submissions", {
   message: text("message"),
   summaryJson: text("summary_json"),
   status: text("status").notNull().default("pending"),
+  producerRunId: text("producer_run_id"),
+  producerAttemptNumber: integer("producer_attempt_number"),
+  producerDispatchIdempotencyKey: text("producer_dispatch_idempotency_key"),
+  producerAgentId: text("producer_agent_id"),
+  producerExecutionIdentitySha256: text("producer_execution_identity_sha256"),
   createdAt: text("created_at").notNull(),
 }, (table) => [
   index("wss_work_session_idx").on(table.workSessionId, table.submissionNumber),
@@ -464,6 +469,9 @@ export const agentRegistry = sqliteTable("agent_registry", {
   role: text("role"),
   /** P1 #11: sha256 of the per-agent opaque credential (never the raw secret). */
   agentCredentialHash: text("agent_credential_hash"),
+  /** Validated, non-secret adapter identity (e.g. provider/model/config SHA). */
+  runtimeMetadataJson: text("runtime_metadata_json"),
+  runtimeMetadataSha256: text("runtime_metadata_sha256"),
   lastHeartbeat: text("last_heartbeat").notNull(),
   createdAt: text("created_at").notNull(),
   ttlSeconds: integer("ttl_seconds").notNull().default(60),
@@ -515,6 +523,9 @@ export const acpRunDispatchAttempts = sqliteTable("acp_run_dispatch_attempts", {
   attemptNumber: integer("attempt_number").notNull(),
   remoteRunId: text("remote_run_id"),
   status: text("status").notNull().default("dispatching"),
+  executionIdentityJson: text("execution_identity_json"),
+  executionIdentitySha256: text("execution_identity_sha256"),
+  executionIdentitySource: text("execution_identity_source"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 }, (table) => [
@@ -1458,6 +1469,44 @@ export const reviewerContexts = sqliteTable("reviewer_contexts", {
  * Audit trail for authorized, unambiguous migrations of legacy conversation-derived
  * owner records to v2 server-issued owner identities.
  */
+/** Operational qualification evidence. Readiness is not qualification: a
+ * passing receipt binds a live workflow to an exact immutable build and an
+ * exact subject fingerprint (profile, binding, agent/provider/model, ...).
+ * No credential, token, or auth material is ever stored here. */
+export const runtimeQualificationReceipts = sqliteTable("runtime_qualification_receipts", {
+  id: text("id").primaryKey(),
+  kind: text("kind").notNull(),
+  buildId: text("build_id").notNull(),
+  serverVersion: text("server_version").notNull(),
+  toolSurfaceVersion: text("tool_surface_version").notNull(),
+  subjectFingerprint: text("subject_fingerprint").notNull(),
+  workspaceSessionId: text("workspace_session_id"),
+  workSessionId: text("work_session_id"),
+  browserProfileId: text("browser_profile_id"),
+  browserAuthRevision: text("browser_auth_revision"),
+  webuiProjectBindingId: text("webui_project_binding_id"),
+  webuiProjectBindingRevision: text("webui_project_binding_revision"),
+  routeId: text("route_id"),
+  routeEpoch: integer("route_epoch"),
+  agentId: text("agent_id"),
+  agentName: text("agent_name"),
+  agentGeneration: text("agent_generation"),
+  provider: text("provider"),
+  model: text("model"),
+  providerConfigSha256: text("provider_config_sha256"),
+  evidenceJson: text("evidence_json").notNull(),
+  evidenceSha256: text("evidence_sha256").notNull(),
+  status: text("status", { enum: ["passed", "failed"] }).notNull(),
+  assuranceClass: text("assurance_class").notNull().default("legacy_import"),
+  contractVersion: integer("contract_version").notNull().default(1),
+  createdAt: text("created_at").notNull(),
+  expiresAt: text("expires_at"),
+}, (table) => [
+  index("runtime_qualification_receipts_current_idx")
+    .on(table.kind, table.buildId, table.subjectFingerprint, table.status, table.createdAt),
+  index("runtime_qualification_receipts_work_session_idx").on(table.workSessionId),
+]);
+
 export const ownershipMigrations = sqliteTable("ownership_migrations", {
   id: text("id").primaryKey(),
   legacyOwnerContextId: text("legacy_owner_context_id").notNull(),

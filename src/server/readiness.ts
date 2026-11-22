@@ -34,9 +34,15 @@ export type ReadinessCheck = {
     browserAutomationConfigured?: boolean;
     webuiSupervisorReady?: boolean;
     hostActionsAvailable: boolean;
+    approvalUIReady: boolean;
+    approvalUIQualified: boolean;
+    approvalUIState: "qualified" | "ready_unqualified" | "unready";
+    /** @deprecated Kept as alias for approvalUIQualified; readiness alone is never operational qualification. */
     approvalUIOperational: boolean;
     workerDispatchReady?: boolean;
+    reviewRoundTripReady: boolean;
     reviewRoundTripQualified: boolean;
+    reviewRoundTripState?: "qualified" | "ready_unqualified" | "unready";
   };
 };
 export interface AgentDispatchabilityEvidence {
@@ -66,6 +72,15 @@ export interface ReadinessDeps {
     defaultBrowserProfileAuthState?: string;
     toolSurfaceAssurance: "qualified" | "incompatible" | "unknown";
   };
+  /** Qualification is NOT readiness. These hooks consult durable, build-bound
+   * receipts produced by live UATs; absent hooks mean unqualified. */
+  qualificationCurrent?: (args: {
+    kind: "webui_round_trip" | "workspace_app_human_control" | "reviewed_task_real_agent";
+    buildId: string;
+    subjectFingerprint: string;
+  }) => boolean;
+  webuiQualificationSubjectFingerprint?: () => string | undefined;
+  approvalQualificationSubjectFingerprint?: () => string | undefined;
 }
 
 /** Cache protocol probes briefly and coalesce concurrent readiness requests. */
@@ -252,6 +267,37 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
     && webuiSupervisorTransportReady,
   );
 
+  const reviewRoundTripReady = Boolean(coreReady && acpConfigured && agentsDispatchable);
+  const webuiSubjectFingerprint = deps.webuiQualificationSubjectFingerprint?.();
+  const reviewRoundTripQualified = Boolean(
+    deps.buildId()
+    && webuiSubjectFingerprint
+    && deps.qualificationCurrent?.({
+      kind: "webui_round_trip",
+      buildId: deps.buildId()!,
+      subjectFingerprint: webuiSubjectFingerprint!,
+    }),
+  );
+  const approvalUIReady = Boolean(
+    (checks.reviewSubsystem?.ok ?? false)
+    && (Boolean(config.acpReviewerSecret) || Boolean(config.tunnelReviewerSecret) || config.authMode === "oauth"),
+  );
+  const approvalSubjectFingerprint = deps.approvalQualificationSubjectFingerprint?.();
+  const approvalUIQualified = Boolean(
+    deps.buildId()
+    && approvalSubjectFingerprint
+    && deps.qualificationCurrent?.({
+      kind: "workspace_app_human_control",
+      buildId: deps.buildId()!,
+      subjectFingerprint: approvalSubjectFingerprint!,
+    }),
+  );
+  const approvalUIState: "qualified" | "ready_unqualified" | "unready" = approvalUIQualified
+    ? "qualified"
+    : approvalUIReady
+      ? "ready_unqualified"
+      : "unready";
+
   checks.agents = {
     ok: deploymentProfile === "webui_supervised"
       ? Boolean(agentsOk && (checks.reviewSubsystem?.ok ?? false) && webuiSupervisorTransportReady)
@@ -285,9 +331,14 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
       browserAutomationConfigured,
       webuiSupervisorReady,
       hostActionsAvailable: checks.mcpHandler?.ok ?? false,
-      approvalUIOperational: checks.reviewSubsystem?.ok ?? false,
+      approvalUIReady,
+      approvalUIQualified,
+      approvalUIState,
+      approvalUIOperational: approvalUIQualified,
       workerDispatchReady: Boolean(coreReady && acpConfigured && agentsDispatchable),
-      reviewRoundTripQualified: Boolean(coreReady && acpConfigured && agentsDispatchable),
+      reviewRoundTripReady: Boolean(coreReady && acpConfigured && agentsDispatchable),
+      reviewRoundTripQualified: reviewRoundTripQualified,
+      reviewRoundTripState: reviewRoundTripQualified ? "qualified" : (reviewRoundTripReady ? "ready_unqualified" : "unready"),
     },
   };
   return checks;

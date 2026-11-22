@@ -92,6 +92,17 @@ export interface ReviewThreadStore {
   listMessages(threadId: string): Array<typeof reviewThreadMessages.$inferSelect>;
   queueAgentMessage(input: { threadId: string; agentMessageId: string; kind: "clarification_request" | "blocker" | "note"; title?: string; body?: string }): typeof reviewThreadMessages.$inferSelect | undefined;
   queueSupervisorDecision(input: { threadId: string; decisionId: string; payload: Record<string, unknown> }): typeof reviewThreadMessages.$inferSelect | undefined;
+  /** Non-authoritative human attention notice for a pending policy/agent
+   * approval. Directs the full human reviewer thread to open_approval_center
+   * without granting any approval authority to automated connectors. */
+  queueHumanApprovalNotice(input: {
+    threadId: string;
+    approvalId: string;
+    workspaceSessionId: string;
+    workSessionId?: string;
+    title: string;
+    createdAt: string;
+  }): typeof reviewThreadMessages.$inferSelect | undefined;
 }
 
 export function createReviewThreadStore(database: DatabaseHandle, options: { installationId?: string } = {}): ReviewThreadStore {
@@ -197,6 +208,51 @@ export function createReviewThreadStore(database: DatabaseHandle, options: { ins
         payloadJson,
         payloadSha256: createHash("sha256").update(payloadJson).digest("hex"),
         status: "queued", revision: 1, createdAt: now, updatedAt: now,
+      }).run();
+      return database.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.id, id)).get();
+    },
+    queueHumanApprovalNotice(input) {
+      const thread = database.db.select().from(reviewThreads).where(eq(reviewThreads.id, input.threadId)).get();
+      if (!thread || thread.status !== "active") return undefined;
+      const existing = database.db.select().from(reviewThreadMessages).where(and(
+        eq(reviewThreadMessages.threadId, thread.id),
+        eq(reviewThreadMessages.submissionId, input.approvalId),
+        eq(reviewThreadMessages.kind, "human_approval_notice"),
+      )).get();
+      if (existing) return existing;
+      const now = new Date().toISOString();
+      const id = `rmsg_${randomUUID()}`;
+      // Non-authoritative attention packet ONLY: carries no approval token,
+      // no options, and no decision capability. Directs the human/full
+      // connector to invoke `open_approval_center`.
+      const payload = {
+        version: 1,
+        kind: "human_approval_notice",
+        approvalId: input.approvalId,
+        workspaceSessionId: input.workspaceSessionId,
+        ...(input.workSessionId ? { workSessionId: input.workSessionId } : {}),
+        title: input.title.slice(0, 300),
+        createdAt: input.createdAt,
+        recommendedTool: "open_approval_center",
+        message: `Human approval required for workspace ${input.workspaceSessionId}: ${input.title.slice(0, 200)}. Open the Kontrol approval center for approval ${input.approvalId}.`,
+      };
+      const payloadJson = JSON.stringify(payload);
+      database.db.insert(reviewThreadMessages).values({
+        id,
+        threadId: thread.id,
+        routeEpoch: thread.routeEpoch,
+        workSessionId: input.workSessionId ?? thread.workSessionId,
+        handoffId: input.approvalId,
+        submissionId: input.approvalId,
+        reviewEpoch: 0,
+        roundNumber: 0,
+        kind: "human_approval_notice",
+        payloadJson,
+        payloadSha256: createHash("sha256").update(payloadJson).digest("hex"),
+        status: "queued",
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
       }).run();
       return database.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.id, id)).get();
     },

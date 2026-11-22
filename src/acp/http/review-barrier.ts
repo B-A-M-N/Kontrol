@@ -41,6 +41,8 @@ export function makeReviewBarrier(ctx: AcpContext) {
       workSessionId,
       markReviewed: false,
     });
+    const barrierRun = agentRegistry.getRun(runId);
+    const barrierAttempt = agentRegistry.getLatestDispatchAttemptForRun?.(runId);
     const submitted = await reviewWorkflow.submitForReview({
       workSessionId,
       diff: review.patch,
@@ -54,6 +56,14 @@ export function makeReviewBarrier(ctx: AcpContext) {
       changedFiles: review.files,
       additions: review.summary.additions,
       removals: review.summary.removals,
+      invocationOrigin: "review_barrier",
+      producer: {
+        runId,
+        attemptNumber: barrierAttempt?.attemptNumber ?? barrierRun?.attemptNumber,
+        agentId: barrierAttempt?.agentId ?? barrierRun?.agentId,
+        dispatchIdempotencyKey: barrierAttempt?.dispatchIdempotencyKey,
+        executionIdentitySha256: barrierAttempt?.executionIdentitySha256,
+      },
     });
     // The native path can return immediately after a continuation. Defend
     // against a stale `changes_requested` status surviving that resubmission:

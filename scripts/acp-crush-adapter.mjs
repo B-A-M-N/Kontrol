@@ -529,10 +529,14 @@ async function handleRunRequest(req, res, body) {
   // that omits/forges this token is treated as a (reviewer-role) client instead.
   if (workSessionId) {
     run.workerToken = signWorkerToken({
+      tokenVersion: 2,
       role: "worker",
       workSessionId,
       workspaceSessionId: workspaceSessionId ?? "",
       runId: devRunId,
+      attemptNumber: run.attemptNumber,
+      agentId: run.agentId,
+      ...(dispatchKey ? { dispatchIdempotencyKey: dispatchKey } : {}),
       continuationId,
       workspaceLeaseNonce: body.workspace_lease_nonce,
       exp: Date.now() + TOKEN_TTL_MS,

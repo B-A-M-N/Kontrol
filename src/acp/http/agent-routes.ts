@@ -77,7 +77,7 @@ export function registerAgentRoutes(router: Router, ctx: AcpContext, auth: Retur
       res.status(400).json({ error: { code: "invalid_input", message: "Invalid agent registration", issues: parsed.error.issues } });
       return;
     }
-    const { name, url, description, publicKey, capabilities, tags, ttlSeconds, role: registeredRole } = parsed.data;
+    const { name, url, description, publicKey, capabilities, tags, ttlSeconds, role: registeredRole, runtimeMetadata } = parsed.data;
     // An agent secret must NOT allow self-registration as "client" or "reviewer".
     // Those roles are reserved for the WebUI / reviewer, which uses the reviewer secret.
     if (registeredRole === "client" || registeredRole === "reviewer") {
@@ -101,6 +101,7 @@ export function registerAgentRoutes(router: Router, ctx: AcpContext, auth: Retur
         capabilities,
         tags,
         ttlSeconds,
+        runtimeMetadata,
         agentId: req.header("x-kontrol-agent-id") ?? undefined,
         agentCredential: req.header("x-kontrol-agent-credential") ?? undefined,
       });

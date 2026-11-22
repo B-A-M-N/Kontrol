@@ -1153,6 +1153,7 @@ try {
     await callWorker("submit_for_review", { sessionId });
     agentRegistry.createRun({
       agentName: "cli-coding-agent",
+      agentId: agentRegistry.listAlive().find((a) => a.name === "cli-coding-agent")?.id,
       workspaceSessionId: WS,
       workSessionId: sessionId,
       inputPreview: "original cli dispatch",
@@ -1184,6 +1185,7 @@ try {
     await callWorker("submit_for_review", { sessionId });
     agentRegistry.createRun({
       agentName: "cli-coding-agent",
+      agentId: agentRegistry.listAlive().find((a) => a.name === "cli-coding-agent")?.id,
       workspaceSessionId: WS,
       workSessionId: sessionId,
       inputPreview: "temporarily unavailable agent",
@@ -1217,6 +1219,7 @@ try {
     await callWorker("submit_for_review", { sessionId });
     agentRegistry.createRun({
       agentName: "cli-coding-agent",
+      agentId: agentRegistry.listAlive().find((a) => a.name === "cli-coding-agent")?.id,
       workspaceSessionId: WS,
       workSessionId: sessionId,
       inputPreview: "cancellable dispatch",
@@ -1245,6 +1248,7 @@ try {
     await callWorker("submit_for_review", { sessionId });
     const run = agentRegistry.createRun({
       agentName: "cli-coding-agent",
+      agentId: agentRegistry.listAlive().find((a) => a.name === "cli-coding-agent")?.id,
       workspaceSessionId: WS,
       workSessionId: sessionId,
       inputPreview: "race dispatch",
@@ -1281,6 +1285,7 @@ try {
     const sessionId = createSession();
     agentRegistry.createRun({
       agentName: "cli-coding-agent",
+      agentId: agentRegistry.listAlive().find((a) => a.name === "cli-coding-agent")?.id,
       workspaceSessionId: WS,
       workSessionId: sessionId,
       inputPreview: "legacy pending continuation",
@@ -2027,6 +2032,7 @@ try {
     await callWorker("submit_for_review", { sessionId });
     const originalRun = agentRegistry.createRun({
       agentName: "mimo-code",
+      agentId: agentRegistry.listAlive().find((a) => a.name === "mimo-code")?.id,
       workspaceSessionId: WS,
       workSessionId: sessionId,
       inputPreview: "original mimo dispatch",
@@ -2093,6 +2099,7 @@ try {
     // A correlated run must exist or the dispatcher emits dispatch_failed instead.
     agentRegistry.createRun({
       agentName: "cli-coding-agent",
+      agentId: agentRegistry.listAlive().find((a) => a.name === "cli-coding-agent")?.id,
       workspaceSessionId: WS,
       workSessionId: sessionId,
       inputPreview: "scenario 10 dispatch",
@@ -2668,6 +2675,7 @@ const claimError = await callReviewer("claim_review_handoff", { handoffId: hando
     await callWorker("submit_for_review", { sessionId });
     const ownedOriginalRun = agentRegistry.createRun({
       agentName: "cli-coding-agent",
+      agentId: agentRegistry.listAlive().find((a) => a.name === "cli-coding-agent")?.id,
       workspaceSessionId: WS,
       workSessionId: sessionId,
       inputPreview: "owned continuation provenance",

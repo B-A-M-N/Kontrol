@@ -41,7 +41,7 @@ export const WEBUI_TURN_SETTLEMENT_STATES = new Set([
 export interface DurableTurnEnvelope {
   attemptId: string;
   messageId: string;
-  messageKind: "supervisor_decision" | "agent_message" | "review_handoff";
+  messageKind: "supervisor_decision" | "agent_message" | "review_handoff" | "human_approval_notice";
   reviewThreadId: string;
   routeId: string;
   routeEpoch: number;
@@ -221,7 +221,9 @@ export function validateDurableTurnEnvelope(input: {
     ? "supervisor_decision"
     : message.kind === "agent_message"
       ? "agent_message"
-      : "review_handoff";
+      : message.kind === "human_approval_notice"
+        ? "human_approval_notice"
+        : "review_handoff";
 
   return {
     ok: true,
@@ -278,9 +280,10 @@ export type AuthorizeWebUiTurnResult =
     message: string;
   };
 
-function expectedMessageKind(protocol: WebUiTurnProtocol): "supervisor_decision" | "agent_message" | "review_handoff" {
+function expectedMessageKind(protocol: WebUiTurnProtocol): "supervisor_decision" | "agent_message" | "review_handoff" | "human_approval_notice" {
   if (protocol === "kontrol.webui-supervisor-decision.v1") return "supervisor_decision";
   if (protocol === "kontrol.webui-agent-message.v1") return "agent_message";
+  if (protocol === "kontrol.human-approval-notice.v1") return "human_approval_notice";
   return "review_handoff";
 }
 

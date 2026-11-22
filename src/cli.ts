@@ -49,7 +49,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { completePtyReviewMutationId, getOrCreatePtyReviewMutationId, readPtyMessagePost, readPtyMessageReply, readPtyReviewFeedback, readPtyReviewMutationId, readPtyReviewMutationIntent, readPtyReviewSubmission } from "./pty-review-cli.js";
 
-type Command = "serve" | "up" | "init" | "doctor" | "config" | "service" | "snapshots" | "review-loop" | "review" | "message" | "agent" | "ingress" | "webui" | "tunnel" | "auth" | "help" | "version";
+type Command = "serve" | "up" | "init" | "doctor" | "config" | "service" | "snapshots" | "review-loop" | "review" | "message" | "worker" | "agent" | "ingress" | "webui" | "qualify" | "tunnel" | "auth" | "help" | "version";
 const require = createRequire(import.meta.url);
 const SUPPORTED_NODE_RANGE = ">=22.19 <23 || >=24 <25 || >=26 <27";
 
@@ -121,6 +121,16 @@ async function main(argv: string[]): Promise<void> {
     case "message":
       await runPtyMessageCommand(args);
       return;
+    case "worker": {
+      const { callWorkerControl, parseWorkerControlArgs } = await import("./worker-control-cli.js");
+      const parsed = parseWorkerControlArgs(args.slice(1));
+      if (!parsed.ok) throw new Error(parsed.error);
+      const credentialPath = process.env.KONTROL_WORKER_CONTROL_FILE;
+      if (!credentialPath) throw new Error("KONTROL_WORKER_CONTROL_FILE is required for worker-control operations");
+      const result = await callWorkerControl({ request: parsed.request, credentialPath, url: process.env.KONTROL_MCP_URL });
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
     case "agent":
       await runAgentCommand(args);
       return;
@@ -130,6 +140,11 @@ async function main(argv: string[]): Promise<void> {
     case "webui": {
       const { runWebUiCommand } = await import("./cli/webui-setup.js");
       await runWebUiCommand(args);
+      return;
+    }
+    case "qualify": {
+      const { runQualificationCommand } = await import("./cli/qualification.js");
+      await runQualificationCommand(args.slice(1));
       return;
     }
     case "tunnel": {
@@ -1574,8 +1589,11 @@ function printHelp(): void {
       "  kontrol review submit [--message <text>] [--client-mutation-id <stable-id>] [--no-wait]   Submit from an agent PTY and await feedback",
       "  kontrol message send [--kind <kind>] [--title <text>] [--body <text>] [--expects-reply]   Post a worker message from an agent PTY",
       "  kontrol message await --message-id <id> [--timeout-ms <ms>]   Await the reviewer reply from an agent PTY",
+      "  kontrol worker ask|await-reply|ack   Narrow worker→reviewer question channel (private credential required)",
       "  kontrol agent list|add|remove      Register any loopback HTTP ACP agent",
       "  kontrol ingress inspect|plan|apply|disable|reconcile|doctor   Tailscale route control and qualification",
+      "  kontrol qualify import <receipt.json>   Import a live UAT receipt (operator-only)",
+      "  kontrol qualify list [kind]              List durable qualification receipts",
       "  kontrol -v, --version   Print the installed version",
       "",
       "For temporary tunnels:",

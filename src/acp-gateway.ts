@@ -14,6 +14,7 @@ import {
 import type { WorkspaceRegistry } from "./workspaces.js";
 import type { WorkSessionManager } from "./work-sessions.js";
 import type { EventStore } from "./event-log.js";
+import { canonicalizeExecutionIdentity, validatePeerExecutionIdentity } from "./review-thread/worker-execution-identity.js";
 import {
   readFileTool,
   writeFileTool,
@@ -60,6 +61,8 @@ export interface PeerDispatchResult {
   body: Record<string, unknown>;
   text: string;
   executionReceipt?: ReadOnlyExecutionReceipt;
+  executionIdentityJson?: string;
+  executionIdentitySha256?: string;
 }
 
 export interface ReadOnlyExecutionReceipt {
@@ -164,6 +167,7 @@ export async function dispatchToPeer(params: {
   adapterSecret?: string;
   body: Record<string, unknown>;
   timeoutMs?: number;
+  expectedAgentId?: string;
 }): Promise<PeerDispatchResult> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   Object.assign(headers, authHeadersForAgent(params.agentUrl, params.adapterSecret));
@@ -287,8 +291,22 @@ export async function dispatchToPeer(params: {
     throw new AcpDispatchError("ACP peer acceptance did not return a correlated signed execution receipt; dispatch outcome is uncertain.", "uncertain", response.status);
   }
   if (executionReceipt) body.execution_receipt = executionReceipt;
+  let executionIdentityJson: string | undefined;
+  let executionIdentitySha256: string | undefined;
+  if (body.execution_identity !== undefined) {
+    const validated = validatePeerExecutionIdentity(body.execution_identity, params.expectedAgentId);
+    if (!validated.ok) {
+      throw new AcpDispatchError(
+        `ACP peer returned invalid execution_identity (${validated.reason}); dispatch outcome is uncertain.`,
+        "uncertain",
+        response.status,
+      );
+    }
+    executionIdentityJson = validated.identityJson;
+    executionIdentitySha256 = validated.identitySha256;
+  }
   if (body.status === "accepted" || body.status === "starting") body.status = "running";
-  return { status: response.status, body, text, executionReceipt };
+  return { status: response.status, body, text, executionReceipt, executionIdentityJson, executionIdentitySha256 };
 }
 
 export interface PeerDispatchLookupResult {
@@ -296,6 +314,9 @@ export interface PeerDispatchLookupResult {
   remoteRunId?: string;
   executionStatus?: string;
   executionReceipt?: ReadOnlyExecutionReceipt;
+  executionIdentityJson?: string;
+  executionIdentitySha256?: string;
+  executionIdentitySource?: "peer_replay";
 }
 
 /** Query an adapter using the same idempotency key sent to POST /runs. */
@@ -303,6 +324,7 @@ export async function lookupPeerDispatch(params: {
   agentUrl: string;
   adapterSecret?: string;
   dispatchIdempotencyKey: string;
+  expectedAgentId?: string;
   requireExecutionReceipt?: boolean;
   expectedExecutionMode?: ReadOnlyExecutionReceipt["mode"];
   expectedNetworkPolicy?: "disabled" | "host";
@@ -346,11 +368,26 @@ export async function lookupPeerDispatch(params: {
       || (params.expectedReceipt?.attemptNumber !== undefined && executionReceipt.attempt_number !== params.expectedReceipt.attemptNumber))) {
       return { status: "unknown" };
     }
+    let executionIdentityJson: string | undefined;
+    let executionIdentitySha256: string | undefined;
+    if (body.execution_identity !== undefined) {
+      const validated = validatePeerExecutionIdentity(body.execution_identity, params.expectedAgentId);
+      if (!validated.ok) {
+        return { status: "unknown" };
+      }
+      executionIdentityJson = validated.identityJson;
+      executionIdentitySha256 = validated.identitySha256;
+    }
     return {
       status: "found",
       remoteRunId,
       executionStatus: typeof body.status === "string" ? body.status : undefined,
       ...(executionReceipt ? { executionReceipt } : {}),
+      ...(executionIdentityJson && executionIdentitySha256 ? {
+        executionIdentityJson,
+        executionIdentitySha256,
+        executionIdentitySource: "peer_replay" as const,
+      } : {}),
     };
   }
   return { status: "unknown" };
@@ -541,19 +578,43 @@ export async function cancelRemoteRun(
   config: GatewayConfig,
   run: PersistentAcpRun,
 ): Promise<AgentCancelResult> {
+  const latestAttempt = config.agentRegistry.getLatestDispatchAttemptForRun?.(run.runId);
+  if (latestAttempt) {
+    // Once a durable attempt exists, treat its agentId and remoteRunId
+    // atomically — never combine attempt N's agentId with attempt N-1's
+    // run.remoteRunId across attempt generations.
+    if (!latestAttempt.agentId || !latestAttempt.remoteRunId) {
+      return {
+        acknowledged: false,
+        error: `cancellation_reconciliation_required: latest attempt ${latestAttempt.dispatchIdempotencyKey} lacks both agentId and remoteRunId`,
+      };
+    }
+    const exactAgent = config.agentRegistry.listAlive().find((candidate) => candidate.id === latestAttempt.agentId);
+    if (!exactAgent) {
+      return {
+        acknowledged: false,
+        error: `cancellation_target_unavailable: exact agent identity ${latestAttempt.agentId} is no longer registered`,
+      };
+    }
+    return cancelRemoteRunById(exactAgent.url, config.adapterSecret, latestAttempt.remoteRunId);
+  }
   if (!run.remoteRunId) {
     return { acknowledged: false, error: "Run has no remoteRunId" };
   }
-  const selection = await selectHealthyAgent(config.agentRegistry.listAlive(), {
-    name: run.agentName,
-    role: "agent",
-    adapterSecret: config.adapterSecret,
-  });
-  if (!selection.agent) {
-    return { acknowledged: false, error: `No healthy registered adapter for ${run.agentName}` };
+  if (run.agentId) {
+    const exactAgent = config.agentRegistry.listAlive().find((candidate) => candidate.id === run.agentId);
+    if (!exactAgent) {
+      return {
+        acknowledged: false,
+        error: `cancellation_target_unavailable: exact agent identity ${run.agentId} is no longer registered`,
+      };
+    }
+    return cancelRemoteRunById(exactAgent.url, config.adapterSecret, run.remoteRunId);
   }
-
-  return cancelRemoteRunById(selection.agent.url, config.adapterSecret, run.remoteRunId);
+  return {
+    acknowledged: false,
+    error: `cancellation_legacy_identity_unbound: legacy run ${run.runId} lacks durable agentId; operator reconciliation required`,
+  };
 }
 
 export async function cancelRemoteRunById(
@@ -820,6 +881,7 @@ export async function callRemoteAgent(
       adapterSecret: config.adapterSecret,
       body,
       timeoutMs: getAcpTimeout(),
+      expectedAgentId: params.agentId,
     });
     requestState = "accepted";
 
@@ -837,7 +899,26 @@ export async function callRemoteAgent(
       // defensive in case a caller is introduced without that helper.
       throw new AcpDispatchError("ACP peer acceptance did not include an adapter run ID.", "uncertain", dispatched.status);
     }
-    config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, { status: "accepted", remoteRunId });
+    const acceptanceIdentity = dispatched.executionIdentityJson && dispatched.executionIdentitySha256
+      ? {
+          identityJson: dispatched.executionIdentityJson,
+          identitySha256: dispatched.executionIdentitySha256,
+          source: "peer_acceptance" as const,
+        }
+      : (() => {
+          const snap = canonicalizeExecutionIdentity(
+            config.agentRegistry.getAgentAdapterMetadata?.(params.agentId),
+            params.agentId,
+          );
+          return snap ? { ...snap, source: "registry_snapshot" as const } : undefined;
+        })();
+    config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, {
+      status: "accepted",
+      remoteRunId,
+      executionIdentityJson: acceptanceIdentity?.identityJson,
+      executionIdentitySha256: acceptanceIdentity?.identitySha256,
+      executionIdentitySource: acceptanceIdentity?.source,
+    });
     const errorMessage = result.error?.message;
 
     // A scheduled bounded-write run is an async logical execution. An adapter may

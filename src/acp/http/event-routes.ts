@@ -397,7 +397,7 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
         workspaceSessionId,
         workSessionId: sessionId,
         runId: run.runId,
-        agentId: eventAgentId ?? run.agentName,
+        agentId: eventAgentId ?? run.agentId,
         title: stringPayload(payload.title) ?? stringPayload(payload.tool) ?? "Agent approval requested",
         description: stringPayload(payload.description) ?? stringPayload(payload.message),
         risk: stringPayload(payload.risk),

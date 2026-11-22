@@ -82,7 +82,12 @@ kontrol config set publicBaseUrl https://kontrol.example.com
 | `KONTROL_STATE_DIR` | Directory for SQLite state. Defaults to `~/.local/share/kontrol`. |
 | `KONTROL_ENV_FILE` | Environment file used by `start-all.sh` and supervised component restarts. Defaults to the checkout `.env`; set explicitly for isolated launcher environments. |
 | `KONTROL_SUPERVISOR_INTERVAL_MS` | Probe interval for the managed component supervisor. Defaults to `5000`. |
-| `KONTROL_OPERATIONAL_UAT` | Set `true` to run the disposable real-agent startup UAT. Defaults to `false`. |
+| `KONTROL_REVIEWED_TASK_UAT` | Set `true` to run the disposable real-agent ordinary reviewed-task UAT (`submit_to_coding_agent`, review barrier, human-style feedback, continuation). Defaults to `false`. |
+| `KONTROL_SUPERVISOR_UAT` | Set `true` to run the disposable real-agent mission UAT. Defaults to `false`. |
+| `KONTROL_OPERATIONAL_UAT` | Deprecated alias for `KONTROL_SUPERVISOR_UAT`. |
+| `KONTROL_REVIEWED_TASK_UAT_AGENT` | Registered agent name used by the reviewed-task UAT. Defaults to `hermes-agent`. |
+| `KONTROL_HERMES_PROFILE_HOME` | Dedicated non-workspace Hermes provider profile. Only `config.yaml` and `auth.json` are projected into private per-session Hermes homes; `.env` and provider environment variables are never copied or injected. |
+| `KONTROL_HERMES_EXPECTED_PROVIDER` / `KONTROL_HERMES_EXPECTED_MODEL` | Non-secret qualification contract for the Hermes adapter. When set, a profile mismatch makes the adapter not-ready. Unset on generic adapters. |
 | `KONTROL_VERIFY_SANDBOX` | Set `1` to require fail-closed Bubblewrap sandboxing for unattended mission verification. Defaults to trusted allowlisted execution. |
 | `KONTROL_BWRAP` | Optional explicit Bubblewrap executable path used when verification sandboxing is enabled. |
 | `KONTROL_CHILD_ENV_ALLOWLIST` | Comma-separated additional non-secret environment names passed to project child processes, for example `SSH_AUTH_SOCK,HTTP_PROXY,NO_PROXY`. Control-plane, token, credential, and secret names are always stripped. |

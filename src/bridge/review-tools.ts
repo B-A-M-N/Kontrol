@@ -119,6 +119,26 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         // (validates status, transitions to awaiting_review, updates the correlated
         // run, and emits review.submitted atomically).
         let submitted;
+        const isWorkerCaller = config.principalRole === "worker";
+        const isAuthenticatedWorkerToken = config.connectionContext?.authSource === "worker_token";
+        const connRunId = config.connectionContext?.runId;
+        const connAttempt = config.connectionContext?.workerAttemptBinding;
+        const connWorkerControl = config.connectionContext?.workerControlBinding;
+        const producerClaim = isWorkerCaller && (connRunId || connAttempt) ? {
+          runId: connAttempt?.runId ?? connRunId ?? "",
+          ...(connAttempt?.attemptNumber !== undefined
+            ? { attemptNumber: connAttempt.attemptNumber }
+            : connWorkerControl?.attemptNumber !== undefined
+              ? { attemptNumber: connWorkerControl.attemptNumber }
+              : {}),
+          ...(connAttempt?.agentId
+            ? { agentId: connAttempt.agentId }
+            : connWorkerControl?.agentId
+              ? { agentId: connWorkerControl.agentId }
+              : {}),
+          ...(connAttempt?.dispatchIdempotencyKey ? { dispatchIdempotencyKey: connAttempt.dispatchIdempotencyKey } : {}),
+          ...(connAttempt?.executionIdentitySha256 ? { executionIdentitySha256: connAttempt.executionIdentitySha256 } : {}),
+        } : undefined;
         try {
           submitted = await config.reviewWorkflow.submitForReview({
           workSessionId: sessionId,
@@ -132,6 +152,12 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           snapshotKind: review.snapshotKind,
           snapshotRef: review.snapshotRef,
           snapshotCommit: review.snapshotCommit,
+          invocationOrigin: isAuthenticatedWorkerToken || producerClaim
+            ? "worker"
+            : isWorkerCaller
+              ? "review_barrier"
+              : "client",
+          ...(producerClaim ? { producer: producerClaim } : {}),
           });
         } catch (error) {
           if (error instanceof Error && "code" in error && "httpStatus" in error) {

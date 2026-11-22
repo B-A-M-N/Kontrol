@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -19,11 +19,13 @@ import { readJsonBody, truncateUtf8Tail, writeAdapterError } from "./lib/adapter
 import { probeFailureCategory, probeFailureDetail } from "./lib/adapter-diagnostics.mjs";
 import { buildToolEnvironment } from "./lib/tool-environment.mjs";
 import { signWorkerToken, TOKEN_TTL_MS } from "./lib/acp-worker-token.mjs";
+import { canonicalizeExecutionIdentity } from "./lib/execution-identity.mjs";
 import { adapterStatePath, atomicWriteJson, prepareOwnedChild, processStartToken, readJsonOr, reconcileOwnedProcesses, terminateProcessGroup } from "./lib/managed-agent-process.mjs";
 import { applyWorkspaceLeaseRenewal, workspaceLeaseDeadline, workspaceLeaseDeadlineReached } from "./lib/workspace-lease.mjs";
 import { formatHermesAcpAttempts, hermesAcpCandidates, selectHermesAcpEntry } from "./lib/hermes-acp-entry.mjs";
 import { classifyHermesStopReason } from "./lib/hermes-stop-reason.mjs";
 import { hermesPythonRuntimeRootFor, isSystemHermesPath } from "./lib/hermes-python-runtime.mjs";
+import { parseHermesModelConfig, projectHermesProfile } from "./lib/hermes-profile-projection.mjs";
 import { acknowledgeAdapterDispatchReceipt, adapterDispatchFingerprint, findAdapterDispatchReceipt, isTerminalAdapterDispatchStatus, loadAdapterDispatchReceipts, reconcileAdapterDispatchReceipts, recordAdapterDispatchReceipt } from "./lib/adapter-dispatch-receipts.mjs";
 const readOnlyModuleUrl = process.env.KONTROL_ARTIFACT_PATH
   ? pathToFileURL(resolve(process.env.KONTROL_ARTIFACT_PATH, "read-only-execution.mjs"))
@@ -152,13 +154,79 @@ const PYTHON_BIN = resolveHermesPython();
 let degraded = PYTHON_BIN === null;
 const HERMES_ACP_PYTHON_SITE_ROOT = PYTHON_BIN ? resolveHermesAcpPythonSiteRoot(PYTHON_BIN) : undefined;
 const HERMES_READ_ONLY_TOOLCHAIN_STATUS = getHermesReadOnlyToolchainStatus(PYTHON_BIN, HERMES_ACP_PYTHON_SITE_ROOT);
-const HERMES_PROVIDER_GENERATION = createHash("sha256").update(JSON.stringify({
+// Runtime identity: the Hermes binary/Python/ACP entrypoint only. This does
+// NOT identify the provider/model configuration; that is derived per session
+// home below and combined into providerGeneration.
+const HERMES_RUNTIME_GENERATION = createHash("sha256").update(JSON.stringify({
   hermesRoot: resolve(HERMES_AGENT_ROOT),
   hermesVersion: detectHermesVersion(),
   python: PYTHON_BIN ? resolve(PYTHON_BIN) : null,
   executable: resolveHermesExecutableIdentity(HERMES_ACP_ENTRY.command),
   args: HERMES_ACP_ENTRY.args,
 })).digest("hex");
+
+const HERMES_EXPECTED_PROVIDER = process.env.KONTROL_HERMES_EXPECTED_PROVIDER || undefined;
+const HERMES_EXPECTED_MODEL = process.env.KONTROL_HERMES_EXPECTED_MODEL || undefined;
+
+function resolveHermesProfileSource() {
+  return resolve(
+    process.env.KONTROL_HERMES_PROFILE_HOME
+    || process.env.HERMES_HOME
+    || join(homedir(), ".hermes"),
+  );
+}
+
+function validateHermesProfileSource(sourceRoot, workspaceRoot) {
+  const source = resolve(sourceRoot);
+  let info;
+  try { info = lstatSync(source); } catch (error) {
+    throw new Error(`Hermes provider profile source is unavailable: ${error?.message ?? String(error)}`);
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error("Hermes provider profile source must be a real directory, not a symlink.");
+  }
+  if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
+    throw new Error("Hermes provider profile source is owned by another user.");
+  }
+  if (workspaceRoot) {
+    const root = realpathSync(source);
+    if (root === workspaceRoot || root.startsWith(`${workspaceRoot}/`)) {
+      throw new Error("Hermes provider profile source must be outside the workspace.");
+    }
+  }
+  for (const name of ["config.yaml", "auth.json"]) {
+    const path = join(source, name);
+    if (!existsSync(path)) {
+      if (name === "config.yaml") throw new Error("Hermes provider profile source has no config.yaml.");
+      continue;
+    }
+    const entry = lstatSync(path);
+    if (entry.isSymbolicLink() || !entry.isFile()) {
+      throw new Error(`Hermes provider profile entry is invalid: ${name}`);
+    }
+    if (name === "auth.json" && (entry.mode & 0o077) !== 0) {
+      throw new Error("Hermes provider profile auth.json must be mode 0600 or stricter.");
+    }
+  }
+  // .env is never projected. Presence is harmless but must never be copied.
+  return realpathSync(source);
+}
+
+function providerConfigFingerprint(sessionHome) {
+  const bytes = readFileSync(join(sessionHome, "config.yaml"));
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function providerGeneration(runtimeGeneration, configSha256) {
+  return createHash("sha256").update(JSON.stringify({ runtimeGeneration, configSha256 })).digest("hex");
+}
+
+function effectiveProviderProfile(sessionHome) {
+  if (!sessionHome || !existsSync(join(sessionHome, "config.yaml"))) return undefined;
+  const text = readFileSync(join(sessionHome, "config.yaml"), "utf8");
+  const { provider, model } = parseHermesModelConfig(text);
+  return { provider, model, configSha256: providerConfigFingerprint(sessionHome) };
+}
 const active = new Map();
 const ownedProcesses = new Map();
 const dispatchReceipts = await loadAdapterDispatchReceipts(DISPATCH_RECEIPTS_PATH);
@@ -172,6 +240,7 @@ let providerSessionWrite = Promise.resolve();
 const pendingTerminalSpool = new Map();
 const pendingEventSpool = new Map();
 let agentIdentity = null;
+const RUNTIME_INSTANCE_ID = randomUUID();
 const adapterGenerationId = process.env.KONTROL_LAUNCH_GENERATION_ID || "unknown";
 let reconciliationComplete = false;
 let orphanProcessesTerminated = 0;
@@ -256,6 +325,23 @@ async function registerAgentWithRetry() {
 
 async function registerAgent() {
   let identity = agentIdentity || await loadAgentIdentity("hermes-agent");
+  let effective;
+  try {
+    effective = effectiveProviderProfile(resolveHermesProfileSource());
+  } catch {
+    effective = undefined;
+  }
+  const runtimeMetadata = {
+    adapter: "hermes-native",
+    runtimeInstanceId: RUNTIME_INSTANCE_ID,
+    adapterGeneration: adapterGenerationId,
+    hermesVersion: detectHermesVersion(),
+    runtimeGeneration: HERMES_RUNTIME_GENERATION,
+    ...(effective?.provider ? { provider: effective.provider } : {}),
+    ...(effective?.model ? { model: effective.model } : {}),
+    ...(effective?.configSha256 ? { providerConfigSha256: effective.configSha256 } : {}),
+    ...(effective?.configSha256 ? { providerGeneration: providerGeneration(HERMES_RUNTIME_GENERATION, effective.configSha256) } : {}),
+  };
   const res = await fetch(`${KONTROL_ACP_URL}/agents/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json", authorization: `Bearer ${AGENT_SECRET}`, ...identityHeaders(identity) },
@@ -266,6 +352,7 @@ async function registerAgent() {
       role: "agent",
       capabilities: ["native-acp", "streaming", "tool-events", "http-approval-bridge", "review-barrier", "scheduled:read_only_audit", "scheduled:bounded_file_write"],
       ttlSeconds: 90,
+      runtimeMetadata,
     }),
   });
   if (!res.ok) {
@@ -298,7 +385,29 @@ async function heartbeat() {
 
 async function handle(req, res) {
   if (req.method === "GET" && req.url === "/health") {
-    const ready = reconciliationComplete && !degraded && !shuttingDown;
+    let providerProfile;
+    let providerQualificationMismatch = false;
+    try {
+      const effective = effectiveProviderProfile(resolveHermesProfileSource());
+      if (effective) {
+        providerQualificationMismatch = Boolean(
+          (HERMES_EXPECTED_PROVIDER && effective.provider !== HERMES_EXPECTED_PROVIDER)
+          || (HERMES_EXPECTED_MODEL && effective.model !== HERMES_EXPECTED_MODEL),
+        );
+        providerProfile = {
+          configured: true,
+          provider: effective.provider ?? null,
+          model: effective.model ?? null,
+          configSha256: effective.configSha256,
+          expectedProvider: HERMES_EXPECTED_PROVIDER ?? null,
+          expectedModel: HERMES_EXPECTED_MODEL ?? null,
+          matchesExpectation: !providerQualificationMismatch,
+        };
+      }
+    } catch {
+      providerProfile = { configured: false };
+    }
+    const ready = reconciliationComplete && !degraded && !shuttingDown && !providerQualificationMismatch;
     return writeJson(res, ready ? 200 : 503, {
       ok: ready,
       ready,
@@ -310,6 +419,7 @@ async function handle(req, res) {
       active: active.size,
       native: true,
       generationId: adapterGenerationId,
+      providerProfile: providerProfile ?? { configured: false },
       executionCapabilities: {
         read_only_audit: {
           supported: true,
@@ -410,6 +520,7 @@ async function handle(req, res) {
         status: receipt.status === "dispatching" ? "uncertain" : receipt.status,
         dispatch_idempotency_key: dispatchIdempotencyKey,
         ...(receipt.executionReceipt ? { execution_receipt: receipt.executionReceipt } : {}),
+        ...(receipt.executionIdentity ? { execution_identity: receipt.executionIdentity } : {}),
         ...(receipt.authoritativelyUnstarted ? { authoritatively_unstarted: true } : {}),
         replayed: true,
       });
@@ -480,7 +591,6 @@ async function handle(req, res) {
     stderrTail: "",
     childExit: undefined,
   };
-  run.providerGeneration = HERMES_PROVIDER_GENERATION;
   run.providerSessionScope = run.contextTransfer?.id
     ? `${run.workSessionId}:transfer:${run.contextTransfer.id}`
     : run.workSessionId;
@@ -488,8 +598,7 @@ async function handle(req, res) {
   const existingProviderBinding = providerSessionKey ? providerSessionBindings.get(providerSessionKey) : undefined;
   if (existingProviderBinding && (existingProviderBinding.workSessionId !== run.workSessionId
     || existingProviderBinding.agentId !== run.agentId
-    || existingProviderBinding.workspaceRoot !== run.workspaceRoot
-    || existingProviderBinding.providerGeneration !== run.providerGeneration)) {
+    || existingProviderBinding.workspaceRoot !== run.workspaceRoot)) {
     return writeJson(res, 409, {
       error: { code: "continuation_session_binding_conflict", message: "The persisted Hermes provider session belongs to a different work session, agent, workspace, or provider generation." },
     });
@@ -520,6 +629,42 @@ async function handle(req, res) {
       return writeJson(res, 503, { error: { code, message: error instanceof Error ? error.message : String(error) } });
     }
   }
+  if (!agentIdentity?.agentId) {
+    return writeJson(res, 503, {
+      error: { code: "agent_identity_unavailable", message: "Hermes adapter has no registered durable agent identity; refusing dispatch." },
+    });
+  }
+  if (typeof body.agent_id === "string" && body.agent_id.length > 0 && body.agent_id !== agentIdentity.agentId) {
+    return writeJson(res, 409, {
+      error: { code: "agent_identity_mismatch", message: `Dispatch targets agent ${body.agent_id}, but this Hermes adapter is registered as ${agentIdentity.agentId}.` },
+    });
+  }
+  run.agentId = agentIdentity.agentId;
+  // Provider identity is derived from the EXACT private session home after it
+  // is prepared, so a config.yaml change invalidates continuations while an
+  // auth.json credential rotation does not.
+  run.providerGeneration = (run.hermesSessionHome && existsSync(join(run.hermesSessionHome, "config.yaml")))
+    ? providerGeneration(HERMES_RUNTIME_GENERATION, providerConfigFingerprint(run.hermesSessionHome))
+    : HERMES_RUNTIME_GENERATION;
+  const sessionEffectiveProfile = run.hermesSessionHome ? effectiveProviderProfile(run.hermesSessionHome) : undefined;
+  run.executionIdentity = {
+    agent_id: agentIdentity.agentId,
+    runtime_instance_id: RUNTIME_INSTANCE_ID,
+    adapter: "hermes-native",
+    adapter_generation: adapterGenerationId,
+    hermes_version: detectHermesVersion(),
+    runtime_generation: HERMES_RUNTIME_GENERATION,
+    ...(sessionEffectiveProfile?.provider ? { provider: sessionEffectiveProfile.provider } : {}),
+    ...(sessionEffectiveProfile?.model ? { model: sessionEffectiveProfile.model } : {}),
+    provider_generation: run.providerGeneration,
+    ...(sessionEffectiveProfile?.configSha256 ? { provider_config_sha256: sessionEffectiveProfile.configSha256 } : {}),
+  };
+  if (existingProviderBinding && existingProviderBinding.providerGeneration
+    && existingProviderBinding.providerGeneration !== run.providerGeneration) {
+    return writeJson(res, 409, {
+      error: { code: "continuation_session_binding_conflict", message: "The persisted Hermes provider session belongs to a different provider/model configuration." },
+    });
+  }
   if (run.workSessionId && hasActiveSession(run.workSessionId)) {
     const existing = [...active.values()].find((item) => item.workSessionId === run.workSessionId);
     return writeJson(res, 409, {
@@ -530,11 +675,18 @@ async function handle(req, res) {
     });
   }
   if (run.workSessionId) {
+    const canonicalAttemptIdentity = canonicalizeExecutionIdentity(run.executionIdentity, run.agentId);
     run.workerToken = signWorkerToken({
+      tokenVersion: 2,
       role: "worker",
       workSessionId: run.workSessionId,
       workspaceSessionId: run.workspaceSessionId ?? "",
       runId: run.devRunId,
+      attemptNumber: run.attemptNumber,
+      agentId: run.agentId,
+      ...(run.dispatchIdempotencyKey ? { dispatchIdempotencyKey: run.dispatchIdempotencyKey } : {}),
+      ...(run.workspaceLeaseNonce ? { workspaceLeaseNonce: run.workspaceLeaseNonce } : {}),
+      ...(canonicalAttemptIdentity ? { executionIdentitySha256: canonicalAttemptIdentity.identitySha256 } : {}),
       exp: Date.now() + TOKEN_TTL_MS,
     }, AGENT_SECRET);
   }
@@ -581,6 +733,21 @@ async function handle(req, res) {
       error: { code: "workspace_lease_lost", message: "A live workspace lease nonce and expiry are required before a worker can start." },
     });
   }
+  // Issue the ephemeral per-attempt worker-control credential ONLY after all
+  // grant, network-policy, and workspace-lease gates pass so rejected
+  // dispatches never leave behind orphan credentials.
+  const workerControlFile = prepareWorkerControlCredential(run);
+  let workerCredentialAdopted = false;
+  let launchGate;
+  let child;
+  let ownership;
+  try {
+  const workerControlEnv = workerControlFile ? {
+    KONTROL_WORKER_CONTROL_FILE: (run.readOnlyAudit || run.boundedFileWrite)
+      ? "/opt/kontrol/worker-control/credential"
+      : workerControlFile,
+    KONTROL_MCP_URL,
+  } : {};
   if (run.readOnlyAudit || run.boundedFileWrite) {
     try {
       const pythonExecutable = resolveExecutablePath(PYTHON_BIN);
@@ -615,6 +782,9 @@ async function handle(req, res) {
         { source: hermesExecutable, target: hermesSandboxCommand },
         hermesPythonBindFile,
       ];
+      const sandboxBindFiles = workerControlFile
+        ? [...hermesRuntimeBindFiles, { source: workerControlFile, target: "/opt/kontrol/worker-control/credential" }]
+        : hermesRuntimeBindFiles;
       const configuredToolchains = (process.env.KONTROL_VERIFY_TOOLCHAIN_PATHS ?? "").split(delimiter).filter(Boolean).map((path) => resolve(path));
       const pythonUsesSystemRuntime = pythonExecutable.startsWith("/usr/") || pythonExecutable.startsWith("/bin/");
       run.readOnlySandbox = buildReadOnlySandboxCommand({
@@ -639,6 +809,7 @@ async function handle(req, res) {
           ...(HERMES_SANDBOX_HOME_PROFILE ? { KONTROL_HERMES_PROFILE_SOURCE: "/opt/kontrol/hermes-runtime/hermes-profile" } : {}),
           KONTROL_MCP_URL,
           KONTROL_WORKER_TOKEN: run.workerToken,
+          ...workerControlEnv,
           KONTROL_HERMES_NATIVE_INPUT: JSON.stringify({
             command: hermesSandboxCommand,
             args: HERMES_ACP_ENTRY.args,
@@ -660,7 +831,7 @@ async function handle(req, res) {
           { source: run.readOnlyRuntimeProjection, target: "/opt/kontrol/hermes-runtime" },
           { source: HERMES_ACP_PYTHON_SITE_ROOT, target: "/opt/kontrol/hermes-python-packages" },
         ],
-        bindFiles: hermesRuntimeBindFiles,
+        bindFiles: sandboxBindFiles,
       });
       run.readOnlyBindMounts = [
         { source: run.readOnlyRuntimeProjection, target: "/opt/kontrol/hermes-runtime" },
@@ -760,6 +931,7 @@ async function handle(req, res) {
         confinement: run.execution.networkPolicy === "host" ? "bubblewrap-read-only-workspace-host-network" : "bubblewrap-read-only-workspace-no-network",
       };
     } catch (error) {
+      cleanupWorkerControlCredential(run);
       removeHermesReadOnlyRuntime(run);
       if (error?.code === "sandbox_unavailable") {
         return writeJson(res, 503, { error: { code: "sandbox_unavailable", message: error.message } });
@@ -767,6 +939,7 @@ async function handle(req, res) {
       throw error;
     }
   }
+
   const hermesLaunch = {
     command: run.readOnlySandbox?.command ?? PYTHON_BIN,
     args: run.readOnlySandbox?.args ?? [RUNNER],
@@ -779,6 +952,7 @@ async function handle(req, res) {
       KONTROL_WORK_SESSION_ID: run.workSessionId || "",
       KONTROL_PARENT_RUN_ID: run.devRunId || "",
       KONTROL_WORKSPACE_LEASE_NONCE: run.workspaceLeaseNonce || "",
+      ...workerControlEnv,
       KONTROL_HERMES_NATIVE_INPUT: JSON.stringify({
         command: HERMES_ACP_ENTRY.command,
         args: HERMES_ACP_ENTRY.args,
@@ -812,7 +986,6 @@ async function handle(req, res) {
       },
     });
   }
-  let launchGate;
   try {
     launchGate = await prepareOwnedChild(hermesLaunch.command, hermesLaunch.args, {
       cwd: workspaceRoot,
@@ -828,7 +1001,7 @@ async function handle(req, res) {
     throw error;
   }
   run.launchGate = launchGate;
-  const child = launchGate.child;
+  child = launchGate.child;
   run.child = child;
   ownedProcesses.set(run.remoteRunId, {
     remoteRunId: run.remoteRunId,
@@ -867,7 +1040,7 @@ async function handle(req, res) {
     }
     throw new Error(`cannot durably record child ownership: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const ownership = ownedProcesses.get(run.remoteRunId);
+  ownership = ownedProcesses.get(run.remoteRunId);
   ownership.launchState = "start_requested";
   try {
     await saveOwnedProcesses();
@@ -908,6 +1081,13 @@ async function handle(req, res) {
     }
   }
   active.set(run.remoteRunId, run);
+  workerCredentialAdopted = true;
+  } finally {
+    if (!workerCredentialAdopted) {
+      cleanupWorkerControlCredential(run);
+      removeHermesReadOnlyRuntime(run);
+    }
+  }
   const heartbeatTimer = setInterval(() => reportEvent(run, "heartbeat"), 20_000);
   run.leaseWatchdogTimer = setInterval(() => {
     if (!run.readOnlyAudit && workspaceLeaseDeadlineReached(run) && !run.finalized && !run.terminating) {
@@ -1013,6 +1193,7 @@ async function handle(req, res) {
       acceptedReceipt = await recordAdapterDispatchReceipt(DISPATCH_RECEIPTS_PATH, dispatchReceipts, dispatchIdempotencyKey, run.remoteRunId, "running", {
         pid: child.pid,
         launchState: "worker_started",
+        executionIdentity: run.executionIdentity,
       });
     } catch (error) {
       await terminateRun(run, "adapter could not persist accepted dispatch receipt", "failed");
@@ -1034,6 +1215,7 @@ async function handle(req, res) {
     ...(dispatchIdempotencyKey ? { dispatch_idempotency_key: dispatchIdempotencyKey } : {}),
     mode: body.mode || "async",
     ...(run.readOnlyExecutionReceipt ? { execution_receipt: run.readOnlyExecutionReceipt } : {}),
+    ...(run.executionIdentity ? { execution_identity: run.executionIdentity } : {}),
   });
 }
 
@@ -1694,6 +1876,7 @@ async function finalizeRun(run, status, stopReason) {
     } : {}),
   });
   active.delete(run.remoteRunId);
+  cleanupWorkerControlCredential(run);
   removeHermesReadOnlyRuntime(run);
   run.lifecycle = "TERMINAL";
   return outcome;
@@ -1830,7 +2013,7 @@ function prepareHermesSessionHome(workSessionId, workspaceRoot, createIfMissing,
     homeInfo = lstatSync(home);
     if (seedFromHostProfile) {
       try {
-        seedHermesProfile(home);
+        seedHermesProfile(home, workspaceRoot);
       } catch (seedError) {
         rmSync(home, { recursive: true, force: true });
         throw seedError;
@@ -1849,19 +2032,62 @@ function prepareHermesSessionHome(workSessionId, workspaceRoot, createIfMissing,
   return resolvedHome;
 }
 
-function seedHermesProfile(home) {
-  const sourceRoot = resolve(process.env.HERMES_HOME || join(homedir(), ".hermes"));
-  for (const name of ["config.yaml", "auth.json"]) {
-    const source = join(sourceRoot, name);
-    if (!existsSync(source)) continue;
-    const info = lstatSync(source);
-    if (info.isSymbolicLink() || !info.isFile()) {
-      throw new Error(`Hermes provider profile entry is invalid: ${name}`);
-    }
-    const destination = join(home, name);
-    copyFileSync(source, destination);
-    chmodSync(destination, 0o600);
+function seedHermesProfile(home, workspaceRoot) {
+  // Explicit, validated source. KONTROL_HERMES_PROFILE_HOME is the dedicated
+  // operator profile; HERMES_HOME and ~/.hermes are compatibility fallbacks.
+  // NEVER project .env, credentials files, or provider environment wholesale.
+  const sourceRoot = validateHermesProfileSource(resolveHermesProfileSource(), workspaceRoot);
+  projectHermesProfile(sourceRoot, home);
+}
+
+/** Issue the narrow worker-control credential for one exact native ACP attempt.
+ * Stored in an ephemeral per-attempt directory outside HERMES_HOME (mode 0700
+ * dir, 0600 file) and destroyed when the attempt terminates. Never passes the
+ * global signing secret to the worker. */
+function prepareWorkerControlCredential(run) {
+  if (!run?.workSessionId || !run.devRunId || !run.workspaceLeaseNonce || !agentIdentity?.agentId) return undefined;
+  const attemptNumber = Number.isSafeInteger(run.attemptNumber) && run.attemptNumber > 0 ? run.attemptNumber : 1;
+  const resolvedAgentId = agentIdentity.agentId;
+  const bindingId = `${run.devRunId}:${attemptNumber}`;
+  const token = signWorkerToken({
+    role: "worker",
+    workSessionId: run.workSessionId,
+    workspaceSessionId: run.workspaceSessionId ?? "",
+    workspaceLeaseNonce: run.workspaceLeaseNonce,
+    runId: run.devRunId,
+    exp: Date.now() + TOKEN_TTL_MS,
+    workerControl: {
+      kind: "acp",
+      bindingId,
+      runId: run.devRunId,
+      attemptNumber,
+      agentId: resolvedAgentId,
+      providerGeneration: run.providerGeneration,
+    },
+  }, AGENT_SECRET);
+  const safeRunId = String(run.devRunId).replace(/[^A-Za-z0-9._-]/g, "_");
+  const nonce = randomUUID().replace(/-/g, "").slice(0, 12);
+  const stateRoot = resolve(process.env.KONTROL_STATE_DIR || join(homedir(), ".local", "state", "kontrol"));
+  const dir = join(stateRoot, "worker-control", safeRunId, `${attemptNumber}-${nonce}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const path = join(dir, "credential");
+  writeFileSync(path, token, { mode: 0o600 });
+  chmodSync(path, 0o600);
+  run.workerControlDir = dir;
+  run.workerControlFile = path;
+  return path;
+}
+
+function cleanupWorkerControlCredential(run) {
+  if (!run?.workerControlDir) return;
+  try {
+    rmSync(run.workerControlDir, { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup of ephemeral per-attempt credential directory.
   }
+  run.workerControlDir = undefined;
+  run.workerControlFile = undefined;
 }
 
 function resolveHermesExecutableIdentity(command) {

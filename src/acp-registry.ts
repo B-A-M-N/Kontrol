@@ -280,6 +280,8 @@ export interface AgentRegistration {
   tags?: string[];
   role?: "agent" | "client" | string;
   ttlSeconds?: number;
+  /** Structured, validated, non-secret adapter runtime identity. */
+  runtimeMetadata?: Record<string, unknown>;
   /** Existing durable identity, supplied only for authenticated re-registration. */
   agentId?: string;
   /** Existing raw credential, supplied only for authenticated re-registration. */
@@ -369,6 +371,9 @@ export interface PersistentAcpDispatchAttempt {
   attemptNumber: number;
   remoteRunId?: string;
   status: string;
+  executionIdentityJson?: string;
+  executionIdentitySha256?: string;
+  executionIdentitySource?: "peer_acceptance" | "peer_replay" | "registry_snapshot" | "legacy";
   createdAt: string;
   updatedAt: string;
 }
@@ -389,8 +394,46 @@ export function hasConfirmedWorkerAttemptExit(
   return Number.isFinite(finishedAt) && Number.isFinite(attemptStartedAt) && attemptStartedAt < finishedAt;
 }
 
+export interface AdapterRuntimeMetadata {
+  adapter?: string;
+  runtimeInstanceId?: string;
+  adapterGeneration?: string;
+  hermesVersion?: string;
+  provider?: string;
+  model?: string;
+  providerConfigSha256?: string;
+  providerGeneration?: string;
+  runtimeGeneration?: string;
+}
+
+const ADAPTER_METADATA_FIELDS = [
+  "adapter", "runtimeInstanceId", "adapterGeneration", "hermesVersion", "provider", "model",
+  "providerConfigSha256", "providerGeneration", "runtimeGeneration",
+] as const;
+
+/** Only non-secret, identity-bearing adapter fields are accepted. Unknown or
+ * credential-shaped keys are discarded, never persisted or projected. */
+function sanitiseAdapterMetadata(raw: unknown): AdapterRuntimeMetadata | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const source = raw as Record<string, unknown>;
+  const out: Record<string, string> = {};
+  for (const key of ADAPTER_METADATA_FIELDS) {
+    const value = source[key];
+    if (typeof value === "string" && value.length > 0 && value.length <= 512) out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function adapterMetadataSha256(metadata: AdapterRuntimeMetadata): string {
+  return createHash("sha256")
+    .update(JSON.stringify(Object.fromEntries(Object.entries(metadata).sort(([a], [b]) => a.localeCompare(b)))))
+    .digest("hex");
+}
+
 export interface AgentRegistryManager {
   register(registration: AgentRegistration): AgentRegistrationResult;
+  /** Structured, validated, non-secret runtime identity for qualification. */
+  getAgentAdapterMetadata(agentId?: string): AdapterRuntimeMetadata | undefined;
   /** P1 #11: verify a presented per-agent credential against the durable hash. */
   verifyAgentCredential(agentId: string, presented: string | undefined): boolean;
   /** Rotate an identity credential; raw output is returned once only. */
@@ -432,7 +475,13 @@ export interface AgentRegistryManager {
   bindInitialDispatchReservation(input: { reservationKey: string; workSessionId: string; taskFingerprint: string }): { workSessionId: string };
   listDispatchAttemptsForRun(runId: string): PersistentAcpDispatchAttempt[];
   beginDispatchAttempt(input: { key: string; runId: string; agentId?: string; attemptNumber: number }): void;
-  updateDispatchAttempt(key: string, input: { status: string; remoteRunId?: string }): void;
+  updateDispatchAttempt(key: string, input: {
+    status: string;
+    remoteRunId?: string;
+    executionIdentityJson?: string;
+    executionIdentitySha256?: string;
+    executionIdentitySource?: "peer_acceptance" | "peer_replay" | "registry_snapshot" | "legacy";
+  }): void;
   listRuns(workspaceSessionId?: string, limit?: number): PersistentAcpRun[];
   enqueueWebhook(runId: string, targetUrl: string, payload: unknown): void;
   processWebhooks(): Promise<number>;
@@ -525,25 +574,49 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
             403,
           );
         }
-        // Preserve the credential on ordinary re-registration. Rotation is a
-        // separate operator-controlled operation, so a bootstrap-secret holder
-        // cannot silently seize a live identity by name.
-        this.database.sqlite.prepare(`
-          update agent_registry
-             set url = ?, description = ?, public_key = ?, capabilities_json = ?,
-                 tags = ?, role = ?, last_heartbeat = ?, ttl_seconds = ?
-           where id = ?
-        `).run(
-          registration.url,
-          registration.description ?? null,
-          registration.publicKey ?? null,
-          registration.capabilities ? JSON.stringify(registration.capabilities) : null,
-          registration.tags?.join(",") ?? null,
-          registration.role ?? "agent",
-          now,
-          registration.ttlSeconds ?? 60,
-          existing.id,
-        );
+        // Preserve the credential on ordinary re-registration. When runtimeMetadata
+        // is omitted (`undefined`), preserve existing runtime metadata rather than
+        // wiping the agent's identity.
+        const hasMetadataUpdate = registration.runtimeMetadata !== undefined;
+        const metadata = hasMetadataUpdate ? sanitiseAdapterMetadata(registration.runtimeMetadata) : undefined;
+        if (hasMetadataUpdate) {
+          this.database.sqlite.prepare(`
+            update agent_registry
+               set url = ?, description = ?, public_key = ?, capabilities_json = ?,
+                   tags = ?, role = ?, last_heartbeat = ?, ttl_seconds = ?,
+                   runtime_metadata_json = ?, runtime_metadata_sha256 = ?
+             where id = ?
+          `).run(
+            registration.url,
+            registration.description ?? null,
+            registration.publicKey ?? null,
+            registration.capabilities ? JSON.stringify(registration.capabilities) : null,
+            registration.tags?.join(",") ?? null,
+            registration.role ?? "agent",
+            now,
+            registration.ttlSeconds ?? 60,
+            metadata ? JSON.stringify(metadata) : null,
+            metadata ? adapterMetadataSha256(metadata) : null,
+            existing.id,
+          );
+        } else {
+          this.database.sqlite.prepare(`
+            update agent_registry
+               set url = ?, description = ?, public_key = ?, capabilities_json = ?,
+                   tags = ?, role = ?, last_heartbeat = ?, ttl_seconds = ?
+             where id = ?
+          `).run(
+            registration.url,
+            registration.description ?? null,
+            registration.publicKey ?? null,
+            registration.capabilities ? JSON.stringify(registration.capabilities) : null,
+            registration.tags?.join(",") ?? null,
+            registration.role ?? "agent",
+            now,
+            registration.ttlSeconds ?? 60,
+            existing.id,
+          );
+        }
         return { id: existing.id, agentCredential: undefined };
       }
 
@@ -557,10 +630,11 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
 
       const newId = `agent_${randomUUID()}`;
       const agentCredential = `agcred_${randomUUID()}`;
+      const metadata = sanitiseAdapterMetadata(registration.runtimeMetadata);
       this.database.sqlite.prepare(`
         insert into agent_registry
-          (id, name, url, description, public_key, capabilities_json, tags, role, agent_credential_hash, last_heartbeat, created_at, ttl_seconds)
-        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          (id, name, url, description, public_key, capabilities_json, tags, role, agent_credential_hash, runtime_metadata_json, runtime_metadata_sha256, last_heartbeat, created_at, ttl_seconds)
+        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         newId,
         registration.name,
@@ -571,6 +645,8 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
         registration.tags?.join(",") ?? null,
         registration.role ?? "agent",
         createHash("sha256").update(agentCredential).digest("hex"),
+        metadata ? JSON.stringify(metadata) : null,
+        metadata ? adapterMetadataSha256(metadata) : null,
         now,
         now,
         registration.ttlSeconds ?? 60,
@@ -643,6 +719,7 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
   /** Update authoritative mutable fields for an existing registration. */
   private reconcile(id: string, registration: AgentRegistration): void {
     const now = new Date().toISOString();
+    const metadata = sanitiseAdapterMetadata(registration.runtimeMetadata);
     this.database.db
       .update(agentRegistry)
       .set({
@@ -653,6 +730,8 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
         tags: registration.tags?.join(",") ?? null,
         ttlSeconds: registration.ttlSeconds ?? 60,
         lastHeartbeat: now,
+        runtimeMetadataJson: metadata ? JSON.stringify(metadata) : null,
+        runtimeMetadataSha256: metadata ? adapterMetadataSha256(metadata) : null,
       })
       .where(eq(agentRegistry.id, id))
       .run();
@@ -673,6 +752,17 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
       ).run(now, id, createHash("sha256").update(presentedCredential).digest("hex"))
       : this.database.db.update(agentRegistry).set({ lastHeartbeat: now }).where(eq(agentRegistry.id, id)).run();
     return result.changes > 0;
+  }
+
+  getAgentAdapterMetadata(agentId?: string): AdapterRuntimeMetadata | undefined {
+    if (!agentId) return undefined;
+    const row = this.database.sqlite.prepare(
+      "select runtime_metadata_json, runtime_metadata_sha256 from agent_registry where id = ?",
+    ).get(agentId) as { runtime_metadata_json?: string | null; runtime_metadata_sha256?: string | null } | undefined;
+    if (!row?.runtime_metadata_json || !row.runtime_metadata_sha256) return undefined;
+    const metadata = sanitiseAdapterMetadata(JSON.parse(row.runtime_metadata_json));
+    if (!metadata || adapterMetadataSha256(metadata) !== row.runtime_metadata_sha256) return undefined;
+    return metadata;
   }
 
   get(id: string): AgentInfo | undefined {
@@ -889,6 +979,9 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
       attemptNumber: row.attemptNumber,
       remoteRunId: row.remoteRunId ?? undefined,
       status: row.status,
+      executionIdentityJson: row.executionIdentityJson ?? undefined,
+      executionIdentitySha256: row.executionIdentitySha256 ?? undefined,
+      executionIdentitySource: (row.executionIdentitySource as PersistentAcpDispatchAttempt["executionIdentitySource"]) ?? undefined,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     };
@@ -941,6 +1034,8 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
         attemptNumber: row.attemptNumber,
         remoteRunId: row.remoteRunId ?? undefined,
         status: row.status,
+        executionIdentityJson: row.executionIdentityJson ?? undefined,
+        executionIdentitySha256: row.executionIdentitySha256 ?? undefined,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
       }));
@@ -959,6 +1054,9 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
       attemptNumber: row.attemptNumber,
       remoteRunId: row.remoteRunId ?? undefined,
       status: row.status,
+      executionIdentityJson: row.executionIdentityJson ?? undefined,
+      executionIdentitySha256: row.executionIdentitySha256 ?? undefined,
+      executionIdentitySource: (row.executionIdentitySource as PersistentAcpDispatchAttempt["executionIdentitySource"]) ?? undefined,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     } : undefined;
@@ -988,13 +1086,23 @@ class SqliteAgentRegistryManager implements AgentRegistryManager {
     })();
   }
 
-  updateDispatchAttempt(key: string, input: { status: string; remoteRunId?: string }): void {
+  updateDispatchAttempt(key: string, input: {
+    status: string;
+    remoteRunId?: string;
+    executionIdentityJson?: string;
+    executionIdentitySha256?: string;
+    executionIdentitySource?: "peer_acceptance" | "peer_replay" | "registry_snapshot" | "legacy";
+  }): void {
+    const patch: Record<string, unknown> = {
+      status: input.status,
+      remoteRunId: input.remoteRunId,
+      updatedAt: new Date().toISOString(),
+    };
+    if (input.executionIdentityJson !== undefined) patch.executionIdentityJson = input.executionIdentityJson;
+    if (input.executionIdentitySha256 !== undefined) patch.executionIdentitySha256 = input.executionIdentitySha256;
+    if (input.executionIdentitySource !== undefined) patch.executionIdentitySource = input.executionIdentitySource;
     this.database.db.update(acpRunDispatchAttempts)
-      .set({
-        status: input.status,
-        remoteRunId: input.remoteRunId,
-        updatedAt: new Date().toISOString(),
-      })
+      .set(patch)
       .where(eq(acpRunDispatchAttempts.dispatchIdempotencyKey, key))
       .run();
   }

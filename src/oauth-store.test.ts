@@ -171,6 +171,12 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 128, name: "webui-project-bindings-and-immutable-inputs" },
       { version: 129, name: "webui-project-binding-revision-and-tombstones" },
       { version: 130, name: "webui-project-turn-policy-and-route-purpose" },
+      { version: 131, name: "runtime-qualification-receipts" },
+      { version: 132, name: "agent-runtime-metadata" },
+      { version: 133, name: "execution-identity-and-submission-producer" },
+      { version: 134, name: "execution-identity-source" },
+      { version: 135, name: "qualification-receipt-assurance-class" },
+      { version: 136, name: "corrective-qualification-receipt-assurance" },
     ]);
   } finally {
     database.close();

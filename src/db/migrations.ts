@@ -153,6 +153,12 @@ const migrations: Migration[] = [
   { version: 128, name: "webui-project-bindings-and-immutable-inputs", up: migrateWebUiProjectBindingsAndImmutableInputs },
   { version: 129, name: "webui-project-binding-revision-and-tombstones", up: migrateWebUiProjectBindingRevisionAndTombstones },
   { version: 130, name: "webui-project-turn-policy-and-route-purpose", up: migrateWebUiProjectTurnPolicyAndRoutePurpose },
+  { version: 131, name: "runtime-qualification-receipts", up: migrateRuntimeQualificationReceipts },
+  { version: 132, name: "agent-runtime-metadata", up: migrateAgentRuntimeMetadata },
+  { version: 133, name: "execution-identity-and-submission-producer", up: migrateExecutionIdentityAndSubmissionProducer },
+  { version: 134, name: "execution-identity-source", up: migrateExecutionIdentitySource },
+  { version: 135, name: "qualification-receipt-assurance-class", up: migrateQualificationReceiptAssuranceClass },
+  { version: 136, name: "corrective-qualification-receipt-assurance", up: migrateCorrectiveQualificationReceiptAssurance },
 ];
 
 function migrateWorkspaceGoals(sqlite: Database.Database): void {
@@ -1172,6 +1178,80 @@ function migratePolicyApprovalDirectReconnectDeadline(sqlite: Database.Database)
     const base = Number.isFinite(createdAtMs) ? createdAtMs : Date.now();
     const orphanedAt = Number.isFinite(createdAtMs) ? new Date(createdAtMs).toISOString() : new Date().toISOString();
     update.run(orphanedAt, new Date(base + DEFAULT_DIRECT_APPROVAL_REATTACH_GRACE_MS).toISOString(), row.id);
+  }
+}
+
+function migrateRuntimeQualificationReceipts(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists runtime_qualification_receipts (
+      id text primary key,
+      kind text not null,
+      build_id text not null,
+      server_version text not null,
+      tool_surface_version text not null,
+      subject_fingerprint text not null,
+      workspace_session_id text,
+      work_session_id text,
+      browser_profile_id text,
+      browser_auth_revision text,
+      webui_project_binding_id text,
+      webui_project_binding_revision text,
+      route_id text,
+      route_epoch integer,
+      agent_id text,
+      agent_name text,
+      agent_generation text,
+      provider text,
+      model text,
+      provider_config_sha256 text,
+      evidence_json text not null,
+      evidence_sha256 text not null,
+      status text not null check (status in ('passed', 'failed')),
+      created_at text not null,
+      expires_at text
+    );
+    create index if not exists runtime_qualification_receipts_current_idx
+      on runtime_qualification_receipts(kind, build_id, subject_fingerprint, status, created_at);
+    create index if not exists runtime_qualification_receipts_work_session_idx
+      on runtime_qualification_receipts(work_session_id);
+  `);
+}
+
+function migrateAgentRuntimeMetadata(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "agent_registry", "runtime_metadata_json", "text");
+  addColumnIfMissing(sqlite, "agent_registry", "runtime_metadata_sha256", "text");
+}
+
+function migrateExecutionIdentityAndSubmissionProducer(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "acp_run_dispatch_attempts", "execution_identity_json", "text");
+  addColumnIfMissing(sqlite, "acp_run_dispatch_attempts", "execution_identity_sha256", "text");
+  addColumnIfMissing(sqlite, "work_session_submissions", "producer_run_id", "text");
+  addColumnIfMissing(sqlite, "work_session_submissions", "producer_attempt_number", "integer");
+  addColumnIfMissing(sqlite, "work_session_submissions", "producer_dispatch_idempotency_key", "text");
+  addColumnIfMissing(sqlite, "work_session_submissions", "producer_agent_id", "text");
+  addColumnIfMissing(sqlite, "work_session_submissions", "producer_execution_identity_sha256", "text");
+}
+
+function migrateExecutionIdentitySource(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "acp_run_dispatch_attempts", "execution_identity_source", "text");
+}
+
+function migrateQualificationReceiptAssuranceClass(sqlite: Database.Database): void {
+  // Fail closed: any preexisting pre-v135 receipt is backfilled as legacy_import
+  // contract version 1 so historical evidence can never self-promote into v2.
+  addColumnIfMissing(sqlite, "runtime_qualification_receipts", "assurance_class", "text not null default 'legacy_import'");
+  addColumnIfMissing(sqlite, "runtime_qualification_receipts", "contract_version", "integer not null default 1");
+}
+
+function migrateCorrectiveQualificationReceiptAssurance(sqlite: Database.Database): void {
+  // Corrective migration for dev DBs that already applied the earlier v135
+  // default before it was made fail-closed: demote any receipt created prior
+  // to migration 135's application timestamp back to legacy_import / v1.
+  const mig135 = sqlite.prepare("select applied_at from kontrol_schema_migrations where version = 135 limit 1").get() as { applied_at?: string } | undefined;
+  if (mig135?.applied_at) {
+    sqlite.prepare(
+      "update runtime_qualification_receipts set assurance_class = 'legacy_import', contract_version = 1 where created_at < ? and assurance_class = 'live_server_issued'",
+    ).run(mig135.applied_at);
   }
 }
 
@@ -2640,7 +2720,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts",
   column: string,
   definition: string,
 ): void {

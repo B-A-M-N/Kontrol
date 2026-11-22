@@ -1,0 +1,449 @@
+/**
+ * Server-owned operational qualification tools:
+ *   - `get_runtime_qualification_identity`: authoritative running buildId,
+ *     serverVersion, toolSurfaceVersion, workspaceAppBuildId, live applied
+ *     schemaVersion + schemaContractOk, and workspace-scoped WebUI/approval
+ *     qualification subjects.
+ *   - `qualify_webui_turn_protocol`: exercises one of the three WebUI turn
+ *     protocols through the server's existing durable ReviewerJobStore /
+ *     DispatchOutbox / ReviewerBrowserController broker (never a second broker)
+ *     using real production primitives (ensureAutomatedTransportBinding,
+ *     validateRouteProjectBinding, reviewWorkflow.submitForReview,
+ *     modelDecisions.createOrGet), cleans up disposable fixture state in
+ *     `finally`, and returns `settled: true` only after authenticated settlement.
+ */
+import type { McpServer } from "@modelcontextprotocol/server";
+import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
+import { createHash, randomUUID } from "node:crypto";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { z } from "zod/v4";
+import type { BridgeConfig } from "./context.js";
+import { forbidden, isReviewer } from "./shared.js";
+import { readBuildIdentity } from "../runtime-identity.js";
+import { inspectDatabaseSchemaContract, LATEST_SCHEMA_VERSION } from "../db/migrations.js";
+import { readMcpServerVersion } from "../mcp/tool-logging.js";
+import { readMcpToolSurface } from "../mcp/tool-names.js";
+import {
+  deriveApprovalSubjectFingerprint,
+  deriveWebUiSubjectFingerprint,
+  readCurrentWebUiSubjectMaterial,
+  type WebUiSubjectMaterial,
+} from "../qualification/runtime-qualification.js";
+import { mcpOwnerContextId } from "../mcp/owner-context.js";
+import { validateRouteProjectBinding } from "../webui-projects/validation.js";
+
+export function registerQualificationTools(server: McpServer, config: BridgeConfig): void {
+  const buildMetaPath = join(dirname(fileURLToPath(import.meta.url)), "..", "build-meta.json");
+
+  function readLiveSchemaStatus(buildId: string): { schemaVersion: number; schemaContractOk: boolean; schemaContractDetail?: string } {
+    if (!config.db) {
+      return { schemaVersion: LATEST_SCHEMA_VERSION, schemaContractOk: false, schemaContractDetail: "database unavailable" };
+    }
+    const contract = inspectDatabaseSchemaContract(config.db.sqlite, { deployedBuildId: buildId });
+    return {
+      schemaVersion: contract.appliedVersion ?? 0,
+      schemaContractOk: contract.ok,
+      ...(!contract.ok ? {
+        schemaContractDetail: `applied=${contract.appliedVersion} expected=${contract.expectedVersion} missing=${contract.missing.length}`,
+      } : {}),
+    };
+  }
+
+  registerAppTool(
+    server,
+    "get_runtime_qualification_identity",
+    {
+      title: "Get runtime qualification identity",
+      description: "Return the running Kontrol server's authoritative buildId, serverVersion, toolSurfaceVersion, workspaceAppBuildId, live applied schemaVersion + schemaContractOk, and workspace-scoped WebUI/approval qualification subjects.",
+      inputSchema: {
+        workspaceId: z.string().optional().describe("Optional workspace session ID to scope the WebUI Project binding subject."),
+      },
+      outputSchema: {
+        buildId: z.string(),
+        serverVersion: z.string(),
+        toolSurfaceVersion: z.string(),
+        workspaceAppBuildId: z.string().optional(),
+        schemaVersion: z.number(),
+        schemaContractOk: z.boolean(),
+        schemaContractDetail: z.string().optional(),
+        launchGenerationId: z.string().optional(),
+        webuiSubject: z.record(z.string(), z.unknown()),
+        webuiSubjectFingerprint: z.string(),
+        approvalSubjectFingerprint: z.string(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: true },
+    },
+    async ({ workspaceId }: { workspaceId?: string }) => {
+      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "get_runtime_qualification_identity");
+      const buildMeta = readBuildIdentity(buildMetaPath);
+      const buildId = buildMeta.buildId ?? process.env.KONTROL_BUILD_ID ?? "unknown";
+      const serverVersion = readMcpServerVersion();
+      const toolSurfaceVersion = readMcpToolSurface().version;
+      const workspaceAppBuildId = buildMeta.workspaceAppBuildId;
+      const schemaStatus = readLiveSchemaStatus(buildId);
+      const webuiSubject: WebUiSubjectMaterial = config.db
+        ? readCurrentWebUiSubjectMaterial(config.db.sqlite, {
+            buildId,
+            toolSurfaceVersion,
+            configuredProfileId: config.serverConfig?.webuiBrowserProfileId,
+            workspaceSessionId: workspaceId,
+          })
+        : { buildId, toolSurfaceVersion };
+      const webuiSubjectFingerprint = deriveWebUiSubjectFingerprint(webuiSubject);
+      const approvalSubjectFingerprint = deriveApprovalSubjectFingerprint({
+        buildId,
+        toolSurfaceVersion,
+        workspaceAppBuildId,
+        browserAuthRevision: webuiSubject.browserAuthRevision,
+      });
+      const payload = {
+        buildId,
+        serverVersion,
+        toolSurfaceVersion,
+        ...(workspaceAppBuildId ? { workspaceAppBuildId } : {}),
+        schemaVersion: schemaStatus.schemaVersion,
+        schemaContractOk: schemaStatus.schemaContractOk,
+        ...(schemaStatus.schemaContractDetail ? { schemaContractDetail: schemaStatus.schemaContractDetail } : {}),
+        ...(config.serverConfig?.launchGenerationId ? { launchGenerationId: config.serverConfig.launchGenerationId } : {}),
+        webuiSubject: webuiSubject as unknown as Record<string, unknown>,
+        webuiSubjectFingerprint,
+        approvalSubjectFingerprint,
+      };
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Runtime qualification identity: build=${buildId} surface=${toolSurfaceVersion} schema=${schemaStatus.schemaVersion} (contractOk=${schemaStatus.schemaContractOk})`,
+        }],
+        structuredContent: payload,
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "qualify_webui_turn_protocol",
+    {
+      title: "Qualify WebUI turn protocol",
+      description: "Enqueue and settle one live WebUI turn protocol (agent message, review prompt, or supervisor decision) through the existing durable ReviewerJobStore / DispatchOutbox / ReviewerBrowserController broker.",
+      inputSchema: {
+        workspaceId: z.string().min(1),
+        protocol: z.enum([
+          "kontrol.webui-agent-message.v1",
+          "kontrol.review-browser-prompt.v1",
+          "kontrol.webui-supervisor-decision.v1",
+        ]),
+        profileId: z.string().optional(),
+        projectBindingId: z.string().optional(),
+        projectBindingRevision: z.number().int().positive().optional(),
+        timeoutMs: z.number().int().min(1_000).max(300_000).optional().default(120_000),
+      },
+      outputSchema: {
+        protocol: z.string(),
+        workSessionId: z.string(),
+        routeId: z.string().optional(),
+        threadId: z.string().optional(),
+        messageId: z.string().optional(),
+        webuiProjectBindingId: z.string().optional(),
+        webuiProjectBindingRevision: z.number().optional(),
+        settled: z.boolean(),
+        detail: z.string(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({
+      workspaceId,
+      protocol,
+      profileId,
+      projectBindingId,
+      projectBindingRevision,
+      timeoutMs = 120_000,
+    }: {
+      workspaceId: string;
+      protocol: "kontrol.webui-agent-message.v1" | "kontrol.review-browser-prompt.v1" | "kontrol.webui-supervisor-decision.v1";
+      profileId?: string;
+      projectBindingId?: string;
+      projectBindingRevision?: number;
+      timeoutMs?: number;
+    }) => {
+      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "qualify_webui_turn_protocol");
+      if (!config.db || !config.reviewRoutes || !config.reviewThreads || !config.dispatchOutbox) {
+        return {
+          content: [{ type: "text" as const, text: "WebUI review-thread broker is unavailable on this server." }],
+          isError: true,
+        };
+      }
+      const buildMeta = readBuildIdentity(buildMetaPath);
+      const buildId = buildMeta.buildId ?? process.env.KONTROL_BUILD_ID ?? "unknown";
+      const schemaStatus = readLiveSchemaStatus(buildId);
+      if (!schemaStatus.schemaContractOk) {
+        return {
+          content: [{ type: "text" as const, text: `Refusing WebUI qualification: live database schema contract is invalid (${schemaStatus.schemaContractDetail ?? "unknown"}).` }],
+          isError: true,
+        };
+      }
+
+      const resolvedProfile = config.webuiProjectService?.resolveBrowserProfile(profileId, { requireAuthenticated: true });
+      if (!resolvedProfile || !resolvedProfile.ok) {
+        return {
+          content: [{ type: "text" as const, text: `Authenticated browser profile unavailable for qualification: ${resolvedProfile && !resolvedProfile.ok ? resolvedProfile.message : "missing"}` }],
+          isError: true,
+        };
+      }
+
+      let verifiedBindingId: string | undefined;
+      let verifiedBindingRevision: number | undefined;
+      if (projectBindingId) {
+        const wsRow = config.db.sqlite.prepare("select project_id from workspace_sessions where id = ? limit 1")
+          .get(workspaceId) as { project_id?: string | null } | undefined;
+        const bindingCheck = validateRouteProjectBinding({
+          database: config.db,
+          bindingId: projectBindingId,
+          expectedBindingRevision: projectBindingRevision,
+          expectedBrowserProfileId: resolvedProfile.profileId,
+          expectedWorkspaceProjectId: wsRow?.project_id ?? undefined,
+          requireVerifiedIsolation: true,
+        });
+        if (!bindingCheck.ok) {
+          return {
+            content: [{ type: "text" as const, text: `WebUI Project binding validation failed (${bindingCheck.code}): ${bindingCheck.message}` }],
+            isError: true,
+          };
+        }
+        verifiedBindingId = bindingCheck.binding.id;
+        verifiedBindingRevision = bindingCheck.binding.revision;
+      }
+
+      const ownerContextId = (config.connectionContext ? mcpOwnerContextId(config.connectionContext) : undefined)
+        ?? `v2:principal:${config.principalId ?? "reviewer"}|transport:qualify`;
+      const ws = config.workSessions.create({
+        workspaceSessionId: workspaceId,
+        submittedBy: "webui-qualification",
+        title: `WebUI qualification fixture (${protocol})`,
+        ownerContextId,
+        principalId: config.principalId,
+      });
+
+      let routeId: string | undefined;
+      let threadId: string | undefined;
+      let messageId: string | undefined;
+      try {
+        const route = config.reviewRoutes.configure({
+          workSessionId: ws.id,
+          ownerPrincipalId: config.principalId ?? "reviewer",
+          ownerContextId,
+          enabled: true,
+          mode: "isolated_review",
+          purpose: protocol === "kontrol.webui-supervisor-decision.v1" ? "supervisor_transport" : "review_loop",
+          deliveryTransport: "native_cdp",
+          browserProfileId: resolvedProfile.profileId,
+          ...(verifiedBindingId ? {
+            webuiProjectBindingId: verifiedBindingId,
+            webuiProjectBindingRevision: verifiedBindingRevision,
+          } : {}),
+          maxReviewRounds: 2,
+        });
+        routeId = route.id;
+
+        const thread = config.reviewThreads.ensureAutomatedTransportBinding({
+          routeId: route.id,
+          routeEpoch: route.routeEpoch,
+          reviewerPrincipalId: "webui-reviewer",
+          browserProfileId: resolvedProfile.profileId,
+        });
+        threadId = thread.id;
+
+        let queuedMessage: { id: string; revision: number } | undefined;
+        if (protocol === "kontrol.webui-agent-message.v1") {
+          if (!config.agentMessages) {
+            return { content: [{ type: "text" as const, text: "Agent message store unavailable." }], isError: true };
+          }
+          const msg = config.agentMessages.post({
+            workSessionId: ws.id,
+            kind: "clarification_request",
+            title: "WebUI qualification ping",
+            body: "Qualification turn: please call resolve_agent_message with a short acknowledgement.",
+            author: "qualification-fixture",
+          });
+          queuedMessage = config.reviewThreads.queueAgentMessage({
+            threadId: thread.id,
+            agentMessageId: msg.id,
+            kind: "clarification_request",
+            title: msg.title,
+            body: msg.body,
+          });
+        } else if (protocol === "kontrol.webui-supervisor-decision.v1") {
+          if (!config.modelDecisions || !config.missionLedger || !config.supervisorRuns) {
+            return { content: [{ type: "text" as const, text: "Supervisor mission/decision stores unavailable." }], isError: true };
+          }
+          const mission = config.missionLedger.createMission({
+            workSessionId: ws.id,
+            workspaceSessionId: workspaceId,
+            objective: "WebUI supervisor decision qualification turn.",
+            acceptanceCriteria: [{
+              description: "Settle WebUI supervisor qualification turn through authenticated submit_supervisor_decision.",
+              verificationType: "manual_review",
+            }],
+          });
+          const supRun = config.supervisorRuns.create({
+            missionId: mission.id,
+            workSessionId: ws.id,
+            workspaceSessionId: workspaceId,
+            decisionMode: "webui_guarded",
+            maxCycles: 1,
+          });
+          const sub = config.workSessions.submitForReview({
+            workSessionId: ws.id,
+            diff: "",
+            message: "WebUI supervisor qualification fixture",
+            snapshotKind: "filesystem",
+            snapshotRef: `fs:${"0".repeat(64)}`,
+          });
+          const evalRun = config.supervisorRuns.transition({
+            id: supRun.id,
+            expectedStatus: supRun.status,
+            expectedRevision: supRun.revision,
+            nextStatus: "evaluation_pending",
+            lastSubmissionId: sub.id,
+          }) ?? supRun;
+          const canonicalInput = JSON.stringify({
+            qualificationFixture: true,
+            workSessionId: ws.id,
+            workspaceSessionId: workspaceId,
+            missionId: mission.id,
+            submissionId: sub.id,
+            objective: "WebUI supervisor decision qualification turn.",
+          });
+          const inputSha256 = createHash("sha256").update(canonicalInput, "utf8").digest("hex");
+          const decision = config.modelDecisions.createOrGet({
+            supervisorRunId: evalRun.id,
+            workSessionId: ws.id,
+            missionId: mission.id,
+            supervisorRevision: evalRun.revision,
+            cycleNumber: 1,
+            submissionId: sub.id,
+            reviewEpoch: sub.reviewEpoch,
+            snapshotKind: "filesystem",
+            snapshotRef: `fs:${"0".repeat(64)}`,
+            diffSha256: sub.diffSha256 ?? inputSha256,
+            decisionMode: "webui_guarded",
+            provider: "chatgpt-webui",
+            endpointIdentity: resolvedProfile.profileId,
+            model: "webui-default",
+            promptSchemaVersion: "kontrol.webui-supervisor-decision.v1",
+            inputSha256,
+            canonicalInputJson: canonicalInput,
+            logicalRequestKey: `qual:${ws.id}:${evalRun.revision}`,
+            inspectionComplete: true,
+            inputTruncated: false,
+          });
+          queuedMessage = config.reviewThreads.queueSupervisorDecision({
+            threadId: thread.id,
+            decisionId: decision.id,
+            payload: {
+              decisionId: decision.id,
+              workSessionId: ws.id,
+              submissionId: sub.id,
+              reviewEpoch: sub.reviewEpoch,
+              inputSha256,
+              supervisorRevision: evalRun.revision,
+              inspectionComplete: true,
+              inputTruncated: false,
+            },
+          });
+        } else {
+          // Exercise the real production reviewWorkflow.submitForReview path so
+          // the handoff carries a canonical version=1 review packet.
+          const submitted = await config.reviewWorkflow.submitForReview({
+            workSessionId: ws.id,
+            diff: "",
+            message: "WebUI qualification review prompt fixture",
+            snapshotKind: "filesystem",
+            snapshotRef: `fs:${"0".repeat(64)}`,
+            invocationOrigin: "client",
+          });
+          const messages = config.reviewThreads.listMessages(thread.id);
+          queuedMessage = messages.find((m) => m.handoffId === submitted.handoffId) ?? messages[0];
+        }
+
+        if (!queuedMessage) {
+          return {
+            content: [{ type: "text" as const, text: `Failed to enqueue durable WebUI turn for ${protocol}.` }],
+            isError: true,
+          };
+        }
+        messageId = queuedMessage.id;
+
+        config.dispatchOutbox.enqueue({
+          eventType: "reviewer.browser_turn.ready",
+          aggregateId: queuedMessage.id,
+          aggregateRevision: queuedMessage.revision,
+          payload: {
+            messageId: queuedMessage.id,
+            threadId: thread.id,
+            profileId: resolvedProfile.profileId,
+            routeEpoch: route.routeEpoch,
+            revision: queuedMessage.revision,
+            conversationPolicy: "fresh",
+          },
+        });
+
+        // Poll ONLY for durable authenticated settlement:
+        //   - agent_message / supervisor_decision settle to `settled`
+        //   - review_handoff settles to `feedback_committed`
+        // Accepted prompt or browser generation alone is NEVER settlement.
+        const deadline = Date.now() + timeoutMs;
+        let settled = false;
+        let lastStatus = "queued";
+        while (Date.now() < deadline) {
+          const row = config.reviewThreads.listMessages(thread.id).find((m) => m.id === queuedMessage!.id);
+          lastStatus = row?.status ?? "missing";
+          if (lastStatus === "settled" || (protocol === "kontrol.review-browser-prompt.v1" && lastStatus === "feedback_committed")) {
+            settled = true;
+            break;
+          }
+          if (lastStatus === "failed") break;
+          await new Promise((resolveWait) => setTimeout(resolveWait, Math.min(250, Math.max(25, deadline - Date.now()))));
+        }
+
+        const detail = settled
+          ? `Protocol ${protocol} durably settled on thread ${thread.id}.`
+          : `Protocol ${protocol} did not reach authenticated settlement (lastStatus=${lastStatus}).`;
+        return {
+          content: [{ type: "text" as const, text: detail }],
+          isError: !settled,
+          structuredContent: {
+            protocol,
+            workSessionId: ws.id,
+            routeId,
+            threadId,
+            messageId,
+            ...(verifiedBindingId ? { webuiProjectBindingId: verifiedBindingId } : {}),
+            ...(verifiedBindingRevision !== undefined ? { webuiProjectBindingRevision: verifiedBindingRevision } : {}),
+            settled,
+            detail,
+          },
+        };
+      } finally {
+        // Deterministically clean up disposable qualification workflow state on
+        // success, timeout, or error so fixtures never leak into product surfaces.
+        try {
+          if (routeId) {
+            config.reviewRoutes.setStatus({ workSessionId: ws.id, status: "closed" });
+          }
+        } catch { /* ignore cleanup error */ }
+        try {
+          config.reviewThreads.closeForSession(ws.id);
+        } catch { /* ignore cleanup error */ }
+        try {
+          config.workSessions.releaseWorkspaceLeasesForSession(ws.id);
+        } catch { /* ignore cleanup error */ }
+        try {
+          config.workSessions.updateStatus(ws.id, "cancelled");
+        } catch { /* ignore cleanup error */ }
+      }
+    },
+  );
+}

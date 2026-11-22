@@ -110,6 +110,16 @@ export interface WorkspaceSessionSurfaceEntry {
     comments?: string;
     reviewerId?: string;
   };
+  /** Bounded open agent questions/blockers for cold-reconnect Decision Center
+   * hydration without N+1 per-session snapshot fetches. */
+  openMessages?: Array<{
+    messageId: string;
+    kind: string;
+    title?: string;
+    bodyPreview?: string;
+    runId?: string;
+    createdAt: string;
+  }>;
 }
 
 /** P1 #7: lifecycle classification distinguishing live work from stale/orphaned sessions. */
@@ -152,6 +162,12 @@ export interface WorkSessionSubmission {
    * until the reviewer explicitly accepts the condition. */
   coverage?: CheckpointCoverage;
   coverageStatus: "complete" | "incomplete" | "unknown";
+  /** Authoritative producer attempt binding captured when the submission was accepted. */
+  producerRunId?: string;
+  producerAttemptNumber?: number;
+  producerDispatchIdempotencyKey?: string;
+  producerAgentId?: string;
+  producerExecutionIdentitySha256?: string;
 }
 
 export interface WorkSessionFeedback {

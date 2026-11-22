@@ -325,6 +325,7 @@ const makeLeaseClient = async (context?: {
   workspaceLeaseNonce?: string;
   mcpSessionId?: string;
   agentPtyReviewBinding?: { bindingId: string; processSessionId: string; processGeneration: number };
+  workerControlBinding?: { kind: "pty" | "acp"; bindingId: string; runId?: string; attemptNumber?: number; agentId?: string };
 }, policy?: { engine?: any; enforcer?: any }) => {
   const server = createMcpServer(
     leaseConfig,
@@ -337,7 +338,7 @@ const makeLeaseClient = async (context?: {
     undefined, undefined,
     context,
   );
-  if (context?.agentPtyReviewBinding) {
+  if (context?.agentPtyReviewBinding || context?.workerControlBinding) {
     // The shared bridge is intentionally omitted from this isolated helper;
     // register stand-ins so this case exercises the production visibility and
     // invocation guards without constructing the full review workflow.
@@ -352,6 +353,9 @@ const makeLeaseClient = async (context?: {
     }));
     server.registerTool("await_agent_reply", { title: "Await agent reply", inputSchema: {} }, async () => ({
       content: [{ type: "text" as const, text: "reply-awaited" }],
+    }));
+    server.registerTool("ack_agent_reply", { title: "Ack agent reply", inputSchema: {} }, async () => ({
+      content: [{ type: "text" as const, text: "reply-acked" }],
     }));
     server.registerTool("provide_review_feedback", { title: "Provide review feedback", inputSchema: {} }, async () => ({
       content: [{ type: "text" as const, text: "must stay hidden over PTY" }],
@@ -434,6 +438,28 @@ try {
     arguments: {},
   });
   assert.equal(ptyReviewerOnlyTool.isError, true, "reviewer-only tools stay forbidden over a PTY worker credential");
+
+  const workerControl = await makeLeaseClient({
+    authenticatedRole: "worker",
+    workSessionId: workSession.id,
+    workspaceSessionId: workspaceId,
+    workspaceLeaseNonce: acquired.lease.leaseNonce,
+    mcpSessionId: "native-worker-control",
+    workerControlBinding: {
+      kind: "acp", bindingId: "acp_binding_fixture", runId: "run_fixture",
+      attemptNumber: 2, agentId: "hermes-agent",
+    },
+  });
+  leaseClients.push(workerControl);
+  const questionTools = await workerControl.client.listTools();
+  assert.deepEqual(questionTools.tools.map((tool) => tool.name).sort(),
+    ["ack_agent_reply", "await_agent_reply", "post_agent_message"],
+    "native worker-control credentials expose only the question channel");
+  const workerControlReviewTool = await workerControl.client.callTool({
+    name: "provide_review_feedback",
+    arguments: {},
+  });
+  assert.equal(workerControlReviewTool.isError, true, "worker-control credentials cannot grant reviewer authority");
 
   const workerReopen = await worker.client.callTool({
     name: "open_workspace",

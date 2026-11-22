@@ -143,6 +143,8 @@ function renderApprovalCenterEmpty(): void {
 export function renderPolicyApproval(view: WorkSessionViewState, approval: PolicyApprovalView): HTMLElement {
   const host = getFeedbackHost();
   const item = element("div", { className: "approval-card" });
+  item.dataset.approvalId = approval.approvalId;
+  item.tabIndex = -1;
   const title = element("div", { className: "approval-title", text: approval.title ?? approval.tool });
   const workspace = approval.workspaceId ?? host.getActiveWorkspaceId() ?? view.workspaceSessionId;
   const source = approval.origin === "work_session"

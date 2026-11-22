@@ -32,6 +32,8 @@ import type { LogicalContinuityIndex } from "../mcp-logical-continuity.js";
 import { startMcpSseHeartbeat } from "./mcp-sse-heartbeat.js";
 import { logEvent, requestPath, sessionIdPrefix } from "../logger.js";
 import { verifyWorkerToken, type WorkerTokenClaims } from "../acp-worker-token.mjs";
+import { verifyWorkerControlClaims } from "../worker-control-credential.js";
+import { verifyExecutionIdentity } from "../review-thread/worker-execution-identity.js";
 import { exchangeAgentPtyReviewCredential } from "../agent-pty-review-credential.js";
 import {
   constantTimeStringEqual,
@@ -90,8 +92,136 @@ export function presentsPtyReviewScope(token: string | undefined): boolean {
   try {
     const payload = token.split(".")[1];
     if (!payload) return false;
-    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { agentPtyReview?: unknown };
-    return claims.agentPtyReview !== undefined;
+    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as { agentPtyReview?: unknown; workerControl?: unknown };
+    return claims.agentPtyReview !== undefined || claims.workerControl !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+const WORKER_CONTROL_TERMINAL_SESSION_STATUSES = new Set([
+  "approved",
+  "rejected",
+  "cancelled",
+  "failed",
+  "failed_protocol",
+]);
+
+const WORKER_CONTROL_TERMINAL_RUN_STATUSES = new Set([
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+/** Compare verified worker-control claims against live work-session, lease,
+ * and dispatch-attempt state so a cryptographically valid token from a
+ * superseded or terminal attempt loses authority immediately. */
+export function validateLiveWorkerControlClaims(
+  verified: WorkerTokenClaims & { workerControl: NonNullable<WorkerTokenClaims["workerControl"]> },
+  deps: Pick<McpHttpDeps, "workSessions" | "agentRegistry" | "agentPtyBindings">,
+): boolean {
+  const session = deps.workSessions?.get?.(verified.workSessionId);
+  if (!session) return false;
+  if (session.workspaceSessionId !== verified.workspaceSessionId) return false;
+  if (WORKER_CONTROL_TERMINAL_SESSION_STATUSES.has(session.status)) return false;
+
+  const lease = deps.workSessions?.getWorkspaceLeaseForSession?.(verified.workSessionId);
+  if (!lease || lease.leaseNonce !== verified.workspaceLeaseNonce) return false;
+  const leaseExpiresMs = Date.parse(lease.expiresAt);
+  if (!Number.isFinite(leaseExpiresMs) || leaseExpiresMs <= Date.now()) return false;
+
+  const scope = verified.workerControl;
+  if (scope.kind === "pty") {
+    const binding = scope.processSessionId
+      ? deps.agentPtyBindings?.getByProcessSession?.(scope.processSessionId)
+      : undefined;
+    if (!binding || !["attached", "detached"].includes(binding.status)) return false;
+    return binding.processGeneration === scope.processGeneration
+      && binding.workSessionId === verified.workSessionId
+      && binding.workspaceSessionId === verified.workspaceSessionId;
+  }
+
+  if (!scope.runId || !scope.attemptNumber || !scope.agentId) return false;
+  const run = deps.agentRegistry?.getRun?.(scope.runId);
+  if (!run || run.workSessionId !== verified.workSessionId) return false;
+  if (WORKER_CONTROL_TERMINAL_RUN_STATUSES.has(run.status)) return false;
+  if (run.attemptNumber !== scope.attemptNumber) return false;
+
+  const latestAttempt = deps.agentRegistry?.getLatestDispatchAttemptForRun?.(scope.runId);
+  if (!latestAttempt) return false;
+  if (latestAttempt.attemptNumber !== scope.attemptNumber) return false;
+  if (latestAttempt.agentId !== scope.agentId) return false;
+  if (latestAttempt.status !== "accepted" && latestAttempt.status !== "dispatching") return false;
+
+  if (scope.providerGeneration) {
+    // Fail closed: if the token binds a providerGeneration, the authoritative
+    // dispatch attempt MUST have a hash-verified execution identity proving
+    // that exact providerGeneration. Missing/corrupt/unpinned = reject.
+    const verifiedIdentity = verifyExecutionIdentity(latestAttempt);
+    if (!verifiedIdentity.ok) return false;
+    if (!verifiedIdentity.identity.providerGeneration || verifiedIdentity.identity.providerGeneration !== scope.providerGeneration) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Central live validation for v2 attempt-bound general worker tokens.
+ * Enforces non-terminal work session, current logical run, exact current
+ * attemptNumber + agentId + dispatchIdempotencyKey, and exact verified
+ * executionIdentitySha256 when carried by the token. Stale/superseded v2
+ * tokens fail closed and cease to authenticate as a worker. */
+export function validateLiveWorkerAttemptClaims(
+  claims: WorkerTokenClaims,
+  deps: Pick<McpHttpDeps, "workSessions" | "agentRegistry">,
+): boolean {
+  const isV2 = claims.tokenVersion === 2
+    || (typeof claims.attemptNumber === "number" && typeof claims.agentId === "string");
+  if (!isV2) return true;
+  if (!claims.runId || !Number.isSafeInteger(claims.attemptNumber) || (claims.attemptNumber ?? 0) < 1 || !claims.agentId) {
+    return false;
+  }
+  const session = deps.workSessions?.get?.(claims.workSessionId);
+  if (!session) return false;
+  if (claims.workspaceSessionId && session.workspaceSessionId !== claims.workspaceSessionId) return false;
+  if (WORKER_CONTROL_TERMINAL_SESSION_STATUSES.has(session.status)) return false;
+
+  if (claims.workspaceLeaseNonce) {
+    const lease = deps.workSessions?.getWorkspaceLeaseForSession?.(claims.workSessionId);
+    if (!lease || lease.leaseNonce !== claims.workspaceLeaseNonce) return false;
+    const leaseExpiresMs = Date.parse(lease.expiresAt);
+    if (!Number.isFinite(leaseExpiresMs) || leaseExpiresMs <= Date.now()) return false;
+  }
+
+  const run = deps.agentRegistry?.getRun?.(claims.runId);
+  if (!run || run.workSessionId !== claims.workSessionId) return false;
+  if (WORKER_CONTROL_TERMINAL_RUN_STATUSES.has(run.status)) return false;
+  if (run.attemptNumber !== claims.attemptNumber) return false;
+
+  const latestAttempt = deps.agentRegistry?.getLatestDispatchAttemptForRun?.(claims.runId);
+  if (!latestAttempt) return false;
+  if (latestAttempt.attemptNumber !== claims.attemptNumber) return false;
+  if (latestAttempt.agentId !== claims.agentId) return false;
+  if (latestAttempt.status !== "accepted" && latestAttempt.status !== "dispatching") return false;
+  if (claims.dispatchIdempotencyKey && latestAttempt.dispatchIdempotencyKey !== claims.dispatchIdempotencyKey) {
+    return false;
+  }
+  if (claims.executionIdentitySha256) {
+    const verifiedIdentity = verifyExecutionIdentity(latestAttempt);
+    if (!verifiedIdentity.ok || verifiedIdentity.identitySha256 !== claims.executionIdentitySha256) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** A presented native-worker-control credential is valid only while its
+ * signature, expiry and binding shape verify against the current secret. */
+export function hasValidWorkerControlScope(token: string | undefined, secret: string | undefined): boolean {
+  if (!token || !secret) return false;
+  try {
+    verifyWorkerControlClaims({ token, secret, now: Date.now() });
+    return true;
   } catch {
     return false;
   }
@@ -148,6 +278,41 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
   const ptyCredential = ptyReviewCredential(req, deps);
   if (workerClaims?.agentPtyReview && !ptyCredential) workerClaims = undefined;
   if (ptyCredential) workerClaims = ptyCredential.claims;
+  // Enforce live attempt-bound authority for v2 general worker tokens centrally
+  // (excluding narrow workerControl/PTY credentials which have their own gates).
+  if (workerClaims && !workerClaims.workerControl && !workerClaims.agentPtyReview) {
+    if (!validateLiveWorkerAttemptClaims(workerClaims, deps)) {
+      logEvent(config.logging, "warn", "worker_attempt_token_fenced", {
+        requestId,
+        workSessionId: workerClaims.workSessionId,
+        runId: workerClaims.runId,
+        attemptNumber: workerClaims.attemptNumber,
+        agentId: workerClaims.agentId,
+        ...requestLogFields(req, config),
+      });
+      workerClaims = undefined;
+    }
+  }
+  // Native-worker question channel: signed ACP/PTY binding, narrow tool set.
+  const workerControlToken = req.header("x-kontrol-worker-token");
+  type VerifiedWorkerControlClaims = WorkerTokenClaims & { workerControl: NonNullable<WorkerTokenClaims["workerControl"]> };
+  let workerControlClaims: VerifiedWorkerControlClaims | undefined;
+  if (workerControlToken && config.acpAgentSecret) {
+    try {
+      const verified = verifyWorkerControlClaims({
+        token: workerControlToken, secret: config.acpAgentSecret, now: Date.now(),
+      });
+      if (validateLiveWorkerControlClaims(verified, deps)) {
+        workerControlClaims = verified;
+        if (!ptyCredential) workerClaims = verified;
+      } else {
+        // Stale/superseded attempt token must never fall through as a generic worker.
+        if (workerClaims?.workerControl) workerClaims = undefined;
+      }
+    } catch {
+      // Invalid/expired worker-control credentials continue through normal auth.
+    }
+  }
   // P0: Accept the narrow automated WebUI reviewer secret ONLY via its dedicated
   // header (never silently via the generic X-Kontrol-Reviewer-Token header).
   const verifiedWebUiReviewer = Boolean(config.webuiReviewerSecret)
@@ -248,6 +413,23 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
       processSessionId: ptyCredential.binding.processSessionId,
       processGeneration: ptyCredential.binding.processGeneration,
     } } : {}),
+    ...(workerControlClaims ? { workerControlBinding: {
+      kind: workerControlClaims.workerControl.kind,
+      bindingId: workerControlClaims.workerControl.bindingId,
+      ...(workerControlClaims.workerControl.runId ? { runId: workerControlClaims.workerControl.runId } : {}),
+      ...(workerControlClaims.workerControl.attemptNumber !== undefined ? { attemptNumber: workerControlClaims.workerControl.attemptNumber } : {}),
+      ...(workerControlClaims.workerControl.agentId ? { agentId: workerControlClaims.workerControl.agentId } : {}),
+      ...(workerControlClaims.workerControl.providerGeneration ? { providerGeneration: workerControlClaims.workerControl.providerGeneration } : {}),
+    } } : {}),
+    ...(workerClaims && typeof workerClaims.attemptNumber === "number" && Number.isSafeInteger(workerClaims.attemptNumber) && workerClaims.attemptNumber >= 1 && typeof workerClaims.agentId === "string" && workerClaims.agentId.trim().length > 0 ? {
+      workerAttemptBinding: {
+        ...(workerClaims.runId ? { runId: workerClaims.runId } : {}),
+        attemptNumber: workerClaims.attemptNumber,
+        agentId: workerClaims.agentId.trim(),
+        ...(workerClaims.dispatchIdempotencyKey ? { dispatchIdempotencyKey: workerClaims.dispatchIdempotencyKey } : {}),
+        ...(workerClaims.executionIdentitySha256 ? { executionIdentitySha256: workerClaims.executionIdentitySha256 } : {}),
+      },
+    } : {}),
     workspaceLeaseNonce:
       (workerClaims as (WorkerTokenClaims & { workspaceLeaseNonce?: string }) | undefined)?.workspaceLeaseNonce
       || (workerClaims ? req.header("x-kontrol-workspace-lease-nonce") ?? undefined : undefined),

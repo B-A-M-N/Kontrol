@@ -5,6 +5,7 @@ import { agentMessages, reviewRoutes, reviewThreads, reviewThreadMessages, revie
 import { redactValue } from "../redaction.js";
 import { isCloudProtectedPath, sanitizeCloudReviewPayload } from "../review-browser/webui-cloud-projection.js";
 import { validateRouteProjectBinding } from "../webui-projects/validation.js";
+import type { WorkerExecutionIdentity } from "./worker-execution-identity.js";
 
 const ACTIVE = ["leased", "browser_ready", "dispatching", "prompt_accepted", "model_generating", "generation_finished", "awaiting_feedback", "uncertain"] as const;
 const ACTIVE_SQL = sql`${reviewBrowserTurns.state} in (${sql.join(ACTIVE.map((status) => sql`${status}`), sql`, `)})`;
@@ -22,7 +23,8 @@ export type TurnConversationPolicy =
 export type WebUiTurnProtocol =
   | "kontrol.webui-agent-message.v1"
   | "kontrol.webui-supervisor-decision.v1"
-  | "kontrol.review-browser-prompt.v1";
+  | "kontrol.review-browser-prompt.v1"
+  | "kontrol.human-approval-notice.v1";
 
 export interface ReviewerJobClaim {
   attemptId: string; messageId: string; reviewThreadId: string; handoffId: string; routeId: string;
@@ -48,6 +50,8 @@ export interface ReviewerJobClaim {
   conversationUrl?: string; conversationKey?: string;
   conversationFingerprint?: string; bindingRevision?: number;
   promptPayloadSha256: string; prompt: string;
+  /** Server-pinned coding-worker identity from the hashed packet. Read-only. */
+  pinnedWorkerExecution?: WorkerExecutionIdentity;
 }
 
 export interface ReviewerAttempt {
@@ -147,6 +151,7 @@ export interface ReviewerJobStore {
   settleForFeedback(input: { handoffId: string; routeEpoch: number }): Array<{ profileId: string; targetId: string }>;
   settleForAgentMessage(input: { agentMessageId: string; routeEpoch: number }): Array<{ profileId: string; targetId: string }>;
   settleForSupervisorDecision(input: { decisionId: string; routeEpoch?: number }): Array<{ profileId: string; targetId: string }>;
+  settleForHumanApprovalNotice(input: { approvalId: string; routeEpoch?: number }): Array<{ profileId: string; targetId: string }>;
   abandonSupervisorDecision(input: {
     decisionId: string;
     reasonCode: string;
@@ -448,6 +453,7 @@ export function createReviewerJobStore(
 
         let consultation: Record<string, unknown> | undefined;
         let supervisorJob: Record<string, unknown> | undefined;
+        let humanApprovalNotice: Record<string, unknown> | undefined;
         if (message.kind === "agent_message") {
           const source = database.db.select().from(agentMessages).where(eq(agentMessages.id, message.handoffId)).get();
           if (!source || source.workSessionId !== thread.workSessionId || source.status !== "open") return undefined;
@@ -458,6 +464,10 @@ export function createReviewerJobStore(
           try { supervisorJob = JSON.parse(message.payloadJson) as Record<string, unknown>; } catch { return undefined; }
           if (sha256(message.payloadJson) !== message.payloadSha256 || supervisorJob.version !== 1
             || typeof supervisorJob.decisionId !== "string") return undefined;
+        } else if (message.kind === "human_approval_notice") {
+          try { humanApprovalNotice = JSON.parse(message.payloadJson) as Record<string, unknown>; } catch { return undefined; }
+          if (sha256(message.payloadJson) !== message.payloadSha256 || humanApprovalNotice.version !== 1
+            || typeof humanApprovalNotice.approvalId !== "string") return undefined;
         } else {
           const handoff = database.sqlite.prepare("select status from review_handoffs where id = ? and route_epoch = ?")
             .get(message.handoffId, route.routeEpoch) as { status?: string } | undefined;
@@ -476,6 +486,11 @@ export function createReviewerJobStore(
         const rawFiles = Array.isArray(packet.submission && (packet.submission as Record<string, unknown>).affectedFiles)
           ? (packet.submission as Record<string, unknown>).affectedFiles as Array<Record<string, unknown>> : [];
         const sourceSubmission = packet.submission && typeof packet.submission === "object" ? packet.submission as Record<string, unknown> : {};
+        // Server-pinned worker identity is read from the already hash-verified
+        // packet. The WebUI model never supplies or changes it.
+        const pinnedWorkerExecution = packet.workerExecution && typeof packet.workerExecution === "object"
+          ? packet.workerExecution as WorkerExecutionIdentity
+          : undefined;
         const safePacket = sanitizeCloudReviewPayload(redactValue({
           version: 1,
           workSessionId: packet.workSessionId,
@@ -493,11 +508,13 @@ export function createReviewerJobStore(
               .slice(0, 20).map((file) => ({ path: file.path, previousPath: file.previousPath, type: file.type })),
           },
         }));
-        const protocol: WebUiTurnProtocol = consultation
-          ? "kontrol.webui-agent-message.v1"
-          : supervisorJob
-            ? "kontrol.webui-supervisor-decision.v1"
-            : "kontrol.review-browser-prompt.v1";
+        const protocol: WebUiTurnProtocol = humanApprovalNotice
+          ? "kontrol.human-approval-notice.v1"
+          : consultation
+            ? "kontrol.webui-agent-message.v1"
+            : supervisorJob
+              ? "kontrol.webui-supervisor-decision.v1"
+              : "kontrol.review-browser-prompt.v1";
         const projectScopeHeader = [
           ...(projectBinding ? [`Project binding: ${projectBinding.id} (rev ${projectBinding.revision}, fingerprint ${(projectBinding.projectFingerprint ?? "").slice(0, 12)})`] : []),
           ...(workspaceProjectId ? [`Local project: ${workspaceProjectId}`] : []),
@@ -512,6 +529,7 @@ export function createReviewerJobStore(
           ...(workspaceProjectId ? { workspaceProjectId } : {}),
           ...(workspaceSessionId ? { workspaceSessionId } : {}),
           workSessionId: thread.workSessionId,
+          ...(pinnedWorkerExecution ? { pinnedWorkerExecution } : {}),
           ...(projectBinding ? {
             webuiProjectBindingId: projectBinding.id,
             webuiProjectBindingRevision: projectBinding.revision,
@@ -519,7 +537,18 @@ export function createReviewerJobStore(
             projectContextSha256: projectBinding.contextPolicySha256,
           } : {}),
         };
-        const prompt = consultation
+        const prompt = humanApprovalNotice
+          ? JSON.stringify({
+              protocol,
+              ...scopeEnvelope,
+              reviewThreadId: thread.id,
+              deliveryId: attemptId,
+              approvalId: humanApprovalNotice.approvalId,
+              title: humanApprovalNotice.title,
+              payloadSha256: message.payloadSha256,
+              instructions: `${projectScopeHeader}\nHuman approval is required for approval ${String(humanApprovalNotice.approvalId)} (${String(humanApprovalNotice.title ?? "pending operation")}). This notice carries NO approval authority. Inform the human that this approval is waiting in their normal Kontrol Approval Center, then call acknowledge_human_approval_notice with deliveryId=${attemptId} and approvalId=${String(humanApprovalNotice.approvalId)} to release the review thread. Never attempt to approve or deny the operation yourself.`,
+            })
+          : consultation
           ? JSON.stringify({
               protocol,
               ...scopeEnvelope,
@@ -617,6 +646,7 @@ export function createReviewerJobStore(
             bindingRevision: conversationPolicy.bindingRevision,
           } : {}),
           promptPayloadSha256: sha256(prompt), prompt,
+          ...(pinnedWorkerExecution ? { pinnedWorkerExecution } : {}),
         };
       })();
       if (claimed) {
@@ -953,6 +983,37 @@ export function createReviewerJobStore(
         database.sqlite.prepare(`update review_thread_messages set status = 'settled', revision = revision + 1, updated_at = ?
           where handoff_id = ? and kind = 'supervisor_decision' and status in ('presented', 'presenting', 'queued')`)
           .run(now, input.decisionId);
+        return freshTargets;
+      })();
+    },
+    settleForHumanApprovalNotice(input) {
+      const now = new Date().toISOString();
+      const statuses = ACTIVE.map(() => "?").join(",");
+      return database.sqlite.transaction(() => {
+        const freshTargets = (input.routeEpoch !== undefined
+          ? database.sqlite.prepare(`select profile_id as profileId, attempt_target_id as targetId from review_browser_turns
+              where route_epoch = ? and conversation_policy = 'fresh' and attempt_target_id is not null
+                and review_message_id in (select id from review_thread_messages where handoff_id = ? and kind = 'human_approval_notice')
+                and state in (${statuses})`).all(input.routeEpoch, input.approvalId, ...ACTIVE)
+          : database.sqlite.prepare(`select profile_id as profileId, attempt_target_id as targetId from review_browser_turns
+              where conversation_policy = 'fresh' and attempt_target_id is not null
+                and review_message_id in (select id from review_thread_messages where handoff_id = ? and kind = 'human_approval_notice')
+                and state in (${statuses})`).all(input.approvalId, ...ACTIVE)) as Array<{ profileId: string; targetId: string }>;
+        if (input.routeEpoch !== undefined) {
+          database.sqlite.prepare(`update review_browser_turns set state = 'settled', feedback_committed_at = ?, lease_token_sha256 = null, lease_expires_at = null
+            where route_epoch = ? and review_message_id in (select id from review_thread_messages where handoff_id = ? and kind = 'human_approval_notice')
+              and state in (${statuses})`).run(now, input.routeEpoch, input.approvalId, ...ACTIVE);
+          database.sqlite.prepare(`update review_thread_messages set status = 'settled', revision = revision + 1, updated_at = ?
+            where route_epoch = ? and handoff_id = ? and kind = 'human_approval_notice' and status in ('presented', 'presenting', 'queued')`)
+            .run(now, input.routeEpoch, input.approvalId);
+        } else {
+          database.sqlite.prepare(`update review_browser_turns set state = 'settled', feedback_committed_at = ?, lease_token_sha256 = null, lease_expires_at = null
+            where review_message_id in (select id from review_thread_messages where handoff_id = ? and kind = 'human_approval_notice')
+              and state in (${statuses})`).run(now, input.approvalId, ...ACTIVE);
+          database.sqlite.prepare(`update review_thread_messages set status = 'settled', revision = revision + 1, updated_at = ?
+            where handoff_id = ? and kind = 'human_approval_notice' and status in ('presented', 'presenting', 'queued')`)
+            .run(now, input.approvalId);
+        }
         return freshTargets;
       })();
     },

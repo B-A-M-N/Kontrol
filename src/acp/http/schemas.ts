@@ -18,6 +18,18 @@ export const acpRunRequestSchema = z.object({
   webhook_url: z.string().min(1).optional(),
 });
 
+export const adapterRuntimeMetadataSchema = z.object({
+  adapter: z.string().max(120).optional(),
+  runtimeInstanceId: z.string().max(160).optional(),
+  adapterGeneration: z.string().max(200).optional(),
+  hermesVersion: z.string().max(120).optional(),
+  provider: z.string().max(120).optional(),
+  model: z.string().max(200).optional(),
+  providerConfigSha256: z.string().max(128).optional(),
+  providerGeneration: z.string().max(200).optional(),
+  runtimeGeneration: z.string().max(200).optional(),
+}).strict();
+
 export const agentRegistrationSchema = z.object({
   name: z.string().min(1).max(200),
   url: z.string().url(),
@@ -27,6 +39,7 @@ export const agentRegistrationSchema = z.object({
   tags: z.array(z.string().max(100)).max(100).optional(),
   ttlSeconds: z.number().int().min(10).max(31_536_000).optional(),
   role: z.string().max(100).optional(),
+  runtimeMetadata: adapterRuntimeMetadataSchema.optional(),
 });
 
 export const acpRunEventSchema = z.object({

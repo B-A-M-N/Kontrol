@@ -70,7 +70,18 @@ function getSchemaVersion() {
   }
 }
 
+function getToolSurfaceVersion() {
+  try {
+    const src = readFileSync(join(root, "src/mcp/tool-names.ts"), "utf8");
+    const match = src.match(/MCP_TOOL_SURFACE_VERSION\s*=\s*["']([^"']+)["']/);
+    return match?.[1] || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const schemaVersion = getSchemaVersion();
+const toolSurfaceVersion = getToolSurfaceVersion();
 const releaseFormatVersion = Number(process.env.KONTROL_RELEASE_FORMAT_VERSION || 1);
 const workspaceAppPath = join(distDir, "ui", "workspace-app.html");
 if (!existsSync(workspaceAppPath)) {
@@ -153,6 +164,7 @@ const buildMeta = {
   releaseFormatVersion,
   workspaceAppBuildId,
   workspaceAppHistory,
+  ...(toolSurfaceVersion ? { toolSurfaceVersion } : {}),
   nodeVersion: process.version,
   // Exact runtime-dependency closure of the qualification environment (P0).
   dependencies: resolvedRuntimeDependencies(),

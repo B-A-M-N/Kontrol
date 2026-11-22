@@ -52,6 +52,25 @@ export interface ConnectionContext {
     processSessionId: string;
     processGeneration: number;
   };
+  /** Signed, narrow native-worker question-channel binding. Grants only
+   * post_agent_message, await_agent_reply, and ack_agent_reply. */
+  workerControlBinding?: {
+    kind: "pty" | "acp";
+    bindingId: string;
+    runId?: string;
+    attemptNumber?: number;
+    agentId?: string;
+    providerGeneration?: string;
+  };
+  /** Signed, immutable attempt binding from v2 general worker tokens,
+   * projected independently of the narrow workerControl channel. */
+  workerAttemptBinding?: {
+    runId?: string;
+    attemptNumber: number;
+    agentId: string;
+    dispatchIdempotencyKey?: string;
+    executionIdentitySha256?: string;
+  };
   workspaceSessionId?: string;
   workSessionId?: string;
   runId?: string;

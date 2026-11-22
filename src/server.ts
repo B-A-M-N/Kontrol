@@ -50,6 +50,13 @@ import { createDatabaseIntegrityMonitor } from "./runtime/database-integrity.js"
 import { createStartupReconciliation } from "./server/startup-recovery.js";
 import { createShutdownController, McpDrainIncompleteError } from "./server/shutdown.js";
 import { createAcpRuntime } from "./server/acp-runtime.js";
+import { RuntimeQualificationReceiptStore } from "./qualification/runtime-receipts.js";
+import {
+  deriveApprovalSubjectFingerprint,
+  deriveWebUiSubjectFingerprint,
+  readCurrentWebUiSubjectMaterial,
+} from "./qualification/runtime-qualification.js";
+import { readMcpToolSurface } from "./mcp/tool-names.js";
 import {
   constantTimeStringEqual,
   createMcpServer,
@@ -415,6 +422,28 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   const mcpCapacityRejectionsByTool = sessionLifecycle.capacityRejectionsByTool;
   const mcpCapacityRejectionsByWeight = sessionLifecycle.capacityRejectionsByWeight;
 
+  const qualificationReceipts = new RuntimeQualificationReceiptStore(db.db);
+  const currentToolSurfaceVersion = () => readMcpToolSurface().version;
+  const currentWebUiSubjectMaterial = () => readCurrentWebUiSubjectMaterial(db.sqlite, {
+    buildId: buildMeta.buildId ?? "unknown",
+    toolSurfaceVersion: currentToolSurfaceVersion(),
+    configuredProfileId: config.webuiBrowserProfileId,
+  });
+  const currentWebUiSubjectFingerprint = () => {
+    if (!buildMeta.buildId) return undefined;
+    return deriveWebUiSubjectFingerprint(currentWebUiSubjectMaterial());
+  };
+  const currentApprovalSubjectFingerprint = () => {
+    if (!buildMeta.buildId) return undefined;
+    const webuiMat = currentWebUiSubjectMaterial();
+    return deriveApprovalSubjectFingerprint({
+      buildId: buildMeta.buildId,
+      toolSurfaceVersion: currentToolSurfaceVersion(),
+      workspaceAppBuildId: buildMeta.workspaceAppBuildId,
+      browserAuthRevision: webuiMat.browserAuthRevision,
+    });
+  };
+
   const readinessDeps = {
     config,
     databaseProbe: () => {
@@ -461,6 +490,18 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
         toolSurfaceAssurance: checkWebUiToolSurfaceAssurance(),
       };
     },
+    qualificationCurrent: (args: {
+      kind: "webui_round_trip" | "workspace_app_human_control" | "reviewed_task_real_agent";
+      buildId: string;
+      subjectFingerprint: string;
+    }) => Boolean(qualificationReceipts.current({
+      kind: args.kind,
+      buildId: args.buildId,
+      subjectFingerprint: args.subjectFingerprint,
+      toolSurfaceVersion: currentToolSurfaceVersion(),
+    })),
+    webuiQualificationSubjectFingerprint: currentWebUiSubjectFingerprint,
+    approvalQualificationSubjectFingerprint: currentApprovalSubjectFingerprint,
   };
   let revokeWorkSessionGrants: ((workSessionId: string) => void) | undefined;
   const workSessions = createWorkSessionManager(db, {
@@ -513,6 +554,85 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     stateDir: config.stateDir,
     dispatchOutbox,
     chromePath: config.reviewBrowserChromePath,
+  });
+  // Route pending human approvals on active work-session review threads as
+  // non-authoritative `human_approval_notice` packets so the human host knows
+  // approval is pending in the Approval Center. Never grants approval authority.
+  // Also auto-settle any outstanding notice when the approval resolves so the
+  // per-thread active-turn fence is released immediately and fresh tabs close.
+  eventStore.subscribeAll((event) => {
+    if (event.type === "policy.approval.provided" || event.type === "approval.resolved") {
+      const payload = (event.payload ?? {}) as Record<string, unknown>;
+      const approvalId = typeof payload.approvalId === "string" ? payload.approvalId : undefined;
+      if (approvalId) {
+        try {
+          const freshTargets = reviewBrowserJobs.settleForHumanApprovalNotice({ approvalId });
+          for (const target of freshTargets) {
+            void reviewBrowserController.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
+          }
+        } catch {
+          // Best-effort settlement on approval resolution.
+        }
+      }
+      return;
+    }
+    if (event.type !== "policy.approval_requested" && event.type !== "approval.requested") return;
+    const payload = (event.payload ?? {}) as Record<string, unknown>;
+    const approvalId = typeof payload.approvalId === "string" ? payload.approvalId : undefined;
+    const workSessionId = typeof payload.workSessionId === "string"
+      ? payload.workSessionId
+      : (typeof event.sessionId === "string" && event.sessionId.startsWith("wsess_") ? event.sessionId : undefined);
+    const workspaceSessionId = typeof payload.workspaceSessionId === "string"
+      ? payload.workspaceSessionId
+      : typeof payload.workspaceId === "string" ? payload.workspaceId : undefined;
+    if (!approvalId || !workSessionId || !workspaceSessionId) return;
+    try {
+      const route = reviewRoutes.getRouteBySession(workSessionId);
+      if (!route || route.status !== "active") return;
+      const thread = reviewThreads.getForRoute(route.id, route.routeEpoch);
+      if (!thread || thread.status !== "active") return;
+      const queued = reviewThreads.queueHumanApprovalNotice({
+        threadId: thread.id,
+        approvalId,
+        workspaceSessionId,
+        workSessionId,
+        title: typeof payload.title === "string" ? payload.title : (typeof payload.tool === "string" ? payload.tool : "Pending approval"),
+        createdAt: event.createdAt,
+      });
+      if (queued) {
+        // Unified wake event so MCP-App clients immediately drain queued
+        // review-thread messages (including human_approval_notice).
+        const queuedEvent = eventStore.appendEvent({
+          type: "review.thread.delivery_queued",
+          sessionId: workSessionId,
+          workspaceSessionId,
+          payload: {
+            threadId: thread.id,
+            messageId: queued.id,
+            kind: "human_approval_notice",
+            approvalId,
+          },
+        }, { publish: false });
+        eventStore.publishEvents([queuedEvent]);
+        if (route.deliveryTransport === "native_cdp") {
+          dispatchOutbox.enqueue({
+            eventType: "reviewer.browser_turn.ready",
+            aggregateId: queued.id,
+            aggregateRevision: queued.revision,
+            payload: {
+              messageId: queued.id,
+              threadId: thread.id,
+              profileId: route.browserProfileId,
+              routeEpoch: route.routeEpoch,
+              revision: queued.revision,
+              conversationPolicy: route.mode === "pinned_conversation" ? "pinned" : "fresh",
+            },
+          });
+        }
+      }
+    } catch {
+      // Attention notice enqueue is best-effort and must never fail approval creation.
+    }
   });
   const webuiProjectStore = createWebUiProjectBindingStore(db);
   // Item #7: Transition any expired provisioning leases left behind by a prior crash to `uncertain`.
@@ -939,7 +1059,10 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     scheduledJobs,
     reviewRoutes,
     reviewThreads,
+    reviewBrowserJobs,
     reviewBrowserController,
+    webuiProjectService,
+    webuiReviewBootstrap,
     reviewerTurnDispatcher,
   };
 
@@ -1113,10 +1236,28 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     if (!signals.noUnresolvedProjectBindingAmbiguity) failures.push("Unresolved WebUI Project binding ambiguity detected");
 
     const ready = failures.length === 0;
+    const webuiSubject = currentWebUiSubjectMaterial();
+    const webuiSubjectFp = buildMeta.buildId ? deriveWebUiSubjectFingerprint(webuiSubject) : undefined;
+    const qualifiedByReceipt = Boolean(
+      buildMeta.buildId
+      && webuiSubjectFp
+      && qualificationReceipts.current({
+        kind: "webui_round_trip",
+        buildId: buildMeta.buildId,
+        subjectFingerprint: webuiSubjectFp,
+        toolSurfaceVersion: currentToolSurfaceVersion(),
+      }),
+    );
     res.setHeader("Cache-Control", "no-store");
     res.status(ready ? 200 : 503).json({
       ok: ready,
       ready,
+      qualified: qualifiedByReceipt,
+      buildId: buildMeta.buildId,
+      workspaceAppBuildId: buildMeta.workspaceAppBuildId,
+      toolSurfaceVersion: currentToolSurfaceVersion(),
+      webuiSubjectFingerprint: webuiSubjectFp,
+      webuiSubject,
       signals,
       failures,
     });

@@ -22,6 +22,7 @@ const WEBUI_AUTOMATION_MUTATION_ALLOWLIST = new Set([
   "submit_supervisor_decision",
   "resolve_agent_message",
   "provide_review_feedback",
+  "acknowledge_human_approval_notice",
 ]);
 
 /**

@@ -30,6 +30,7 @@ import type { DispatchOutboxEvent } from "../dispatch-outbox.js";
           agentUrl: agent.url,
           adapterSecret: ctx.config.adapterSecret,
           dispatchIdempotencyKey: attempt.dispatchIdempotencyKey,
+          expectedAgentId: attempt.agentId,
         }).catch(() => ({ status: "unknown" as const }));
         if (lookup.status === "unknown") continue;
         if (lookup.status === "unstarted") {
@@ -46,7 +47,15 @@ import type { DispatchOutboxEvent } from "../dispatch-outbox.js";
         accepted = true;
         remoteRunId = lookup.remoteRunId;
         if (remoteRunId) {
-          ctx.config.agentRegistry.updateDispatchAttempt(attempt.dispatchIdempotencyKey, { status: "accepted", remoteRunId });
+          ctx.config.agentRegistry.updateDispatchAttempt(attempt.dispatchIdempotencyKey, {
+            status: "accepted",
+            remoteRunId,
+            ...(lookup.executionIdentityJson && lookup.executionIdentitySha256 ? {
+              executionIdentityJson: lookup.executionIdentityJson,
+              executionIdentitySha256: lookup.executionIdentitySha256,
+              executionIdentitySource: lookup.executionIdentitySource ?? "peer_replay",
+            } : {}),
+          });
         }
       }
       if (!accepted || !remoteRunId) continue;

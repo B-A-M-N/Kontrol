@@ -21,8 +21,31 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const root = mkdtempSync(join(tmpdir(), "kontrol-hermes-dispatch-regression-"));
 const stateDir = join(root, "state");
 const workspaceRoot = join(root, "workspace");
-const { mkdirSync } = await import("node:fs");
+const { chmodSync, mkdirSync, writeFileSync } = await import("node:fs");
 mkdirSync(workspaceRoot, { recursive: true });
+
+// Deterministic fake Hermes ACP Python environment so this regression test
+// validates grant/lease/replay ordering without depending on whatever Hermes
+// virtualenv happens to be installed on the developer machine.
+const fakeHermesRoot = join(root, "fake-hermes");
+const fakeSite = join(fakeHermesRoot, "site");
+const fakeBin = join(fakeHermesRoot, "bin");
+const fakeProfile = join(root, "hermes-profile");
+mkdirSync(join(fakeSite, "acp"), { recursive: true });
+mkdirSync(join(fakeSite, "acp_adapter"), { recursive: true });
+mkdirSync(fakeBin, { recursive: true });
+mkdirSync(fakeProfile, { recursive: true });
+writeFileSync(join(fakeHermesRoot, "pyproject.toml"), 'version = "0.0.0-regression"\n');
+writeFileSync(join(fakeProfile, "config.yaml"), "model:\n  provider: regression-provider\n  default: regression-model\n");
+writeFileSync(join(fakeSite, "acp", "__init__.py"), "");
+writeFileSync(join(fakeSite, "acp", "core.py"), "async def connect_to_agent(*args, **kwargs):\n    raise RuntimeError('stub')\n");
+writeFileSync(join(fakeSite, "acp", "schema.py"), "class ClientCapabilities: pass\nclass FileSystemCapabilities: pass\nclass Implementation: pass\nclass TextContentBlock: pass\n");
+writeFileSync(join(fakeSite, "acp_adapter", "__init__.py"), "");
+writeFileSync(join(fakeSite, "acp_adapter", "entry.py"), "");
+writeFileSync(join(fakeSite, "acp_adapter", "server.py"), "");
+const fakeHermesAcpBin = join(fakeBin, "hermes-acp");
+writeFileSync(fakeHermesAcpBin, "#!/bin/sh\nif [ \"$1\" = \"--check\" ]; then exit 0; fi\nsleep 30\n");
+chmodSync(fakeHermesAcpBin, 0o755);
 
 const ADAPTER_SECRET = "regression-adapter-secret";
 const freePort = await new Promise((resolve, reject) => {
@@ -64,6 +87,11 @@ const adapter = spawn(process.execPath, ["scripts/acp-hermes-native-adapter.mjs"
     KONTROL_ACP_URL: `http://127.0.0.1:${stubPort}`,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_ACP_AGENT_STATE_FILE: join(stateDir, "agent-identity.json"),
+    HERMES_AGENT_ROOT: fakeHermesRoot,
+    HERMES_ACP_BIN: fakeHermesAcpBin,
+    HERMES_NATIVE_PYTHON: "python3",
+    PYTHONPATH: fakeSite,
+    KONTROL_HERMES_PROFILE_HOME: fakeProfile,
   },
   stdio: ["ignore", "pipe", "pipe"],
 });
@@ -90,7 +118,7 @@ function ordinaryBody(key, withLease) {
     parent_run_id: `regression-${key}`,
     session_id: `regression-session-${key}`,
     workspace_session_id: `regression-workspace-${key}`,
-    agent_id: "hermes-agent",
+    agent_id: "agent-hermes-regression",
     attempt_number: 1,
     dispatch_idempotency_key: key,
     ...(withLease ? {

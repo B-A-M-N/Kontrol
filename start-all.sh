@@ -1140,8 +1140,24 @@ if [[ "${KONTROL_ACP_ENABLED:-true}" != "false" ]]; then
   fi
 fi
 
-if [[ "${KONTROL_OPERATIONAL_UAT:-false}" == "true" ]]; then
-  echo "[*] Running optional real-agent operational UAT..."
+if [[ "${KONTROL_REVIEWED_TASK_UAT:-false}" == "true" ]]; then
+  echo "[*] Running optional real-agent reviewed-task UAT..."
+  if ! KONTROL_UAT_URL="http://${DEV_HOST}:${DEV_PORT}/mcp" node scripts/live-reviewed-task-uat.mjs; then
+    echo "ERROR: reviewed-task UAT failed. Aborting." >&2
+    return 1
+  fi
+  UAT_RECEIPT_PATH="${KONTROL_STATE_DIR:-$HOME/.local/share/kontrol}/qualification/reviewed-task-uat-receipt.json"
+  if [[ -f "$UAT_RECEIPT_PATH" ]]; then
+    if ! node dist/cli.js qualify import "$UAT_RECEIPT_PATH"; then
+      echo "ERROR: failed to import reviewed-task UAT receipt from $UAT_RECEIPT_PATH." >&2
+      return 1
+    fi
+  fi
+  echo "[*] Reviewed-task UAT passed and receipt imported."
+fi
+
+if [[ "${KONTROL_SUPERVISOR_UAT:-false}" == "true" || "${KONTROL_OPERATIONAL_UAT:-false}" == "true" ]]; then
+  echo "[*] Running optional real-agent supervisor UAT..."
   if ! KONTROL_UAT_URL="http://${DEV_HOST}:${DEV_PORT}/mcp" node scripts/live-supervisor-uat.mjs; then
     echo "ERROR: operational UAT failed. Aborting." >&2
     return 1

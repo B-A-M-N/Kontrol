@@ -1,9 +1,14 @@
 // Type declarations for the plain-JS worker-token module (src/acp-worker-token.mjs).
 export interface WorkerTokenClaims {
+  tokenVersion?: 2;
   role: "worker";
   workSessionId: string;
   workspaceSessionId: string;
   runId?: string;
+  attemptNumber?: number;
+  agentId?: string;
+  dispatchIdempotencyKey?: string;
+  executionIdentitySha256?: string;
   continuationId?: string;
   workspaceLeaseNonce?: string;
   exp: number;
@@ -12,6 +17,18 @@ export interface WorkerTokenClaims {
     bindingId: string;
     processSessionId: string;
     processGeneration: number;
+  };
+  /** General worker-control side channel: one narrow credential per exact
+   * live worker binding (PTY process generation or native ACP run attempt). */
+  workerControl?: {
+    kind: "pty" | "acp";
+    bindingId: string;
+    processSessionId?: string;
+    processGeneration?: number;
+    runId?: string;
+    attemptNumber?: number;
+    agentId?: string;
+    providerGeneration?: string;
   };
 }
 

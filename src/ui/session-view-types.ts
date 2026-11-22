@@ -265,6 +265,26 @@ export interface HandoffTransferView {
   updatedAt: string;
 }
 
+export interface ExecutionView {
+  agentId: string;
+  agentName: string;
+  attemptNumber: number;
+  remoteRunId?: string;
+  runtimeInstanceId?: string;
+  adapter?: string;
+  adapterGeneration?: string;
+  runtimeGeneration?: string;
+  provider?: string;
+  model?: string;
+  providerGeneration?: string;
+  providerConfigSha256?: string;
+  dispatchIdempotencyKey?: string;
+  executionIdentitySha256?: string;
+  executionIdentitySource?: "peer_acceptance" | "peer_replay" | "registry_snapshot" | "legacy";
+  identitySource?: "dispatch_attempt" | "legacy_run";
+  executionState: "starting" | "running" | "awaiting_review" | "cancelling" | "detached" | "terminal";
+}
+
 export interface WorkSessionViewState {
   workspaceSessionId: string;
   workSessionId: string;
@@ -274,6 +294,7 @@ export interface WorkSessionViewState {
   status: string;
   updatedAt?: string;
   lastHeartbeatAt?: string;
+  execution?: ExecutionView;
   auditCompleteness?: AuditCompletenessView;
   agentPtys?: Array<{
     processSessionId: string;
@@ -393,6 +414,14 @@ export interface WorkspaceSurfaceSession {
     reviewEpoch?: number;
   };
   latestFeedback?: { id: string; submissionId?: string; verdict: string; comments?: string; reviewerId?: string };
+  openMessages?: Array<{
+    messageId: string;
+    kind: string;
+    title?: string;
+    bodyPreview?: string;
+    runId?: string;
+    createdAt: string;
+  }>;
 }
 
 export interface WorkSessionDom {
@@ -404,6 +433,7 @@ export interface WorkSessionDom {
   statusBadge: HTMLElement;
   meta: HTMLElement;
   notice: HTMLElement;
+  reviewAttention: HTMLElement;
   mission: HTMLElement;
   messages: HTMLElement;
   messageKey?: string;

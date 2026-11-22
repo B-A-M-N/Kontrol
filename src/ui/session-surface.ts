@@ -58,6 +58,7 @@ import {
   queueSessionRehydration,
 } from "./session-hydration.js";
 import { renderSessionControls } from "./features/session-controls/session-controls-view.js";
+import { collectPendingHumanDecisions, renderDecisionCenterSummary } from "./features/decision-center/decision-center-view.js";
 import type { ApprovalAttentionState } from "./approval-attention.js";
 import type {
   LegacyReviewDom,
@@ -168,6 +169,19 @@ export function renderWorkSessionView(view: WorkSessionViewState): void {
     text: `${humanizeStatus(view.lifecycle ?? view.status)}${view.updatedAt ? ` · updated ${relativeSessionAge(view.updatedAt)}` : ""}`,
   });
   dom.meta.append(primaryMeta);
+  if (view.execution) {
+    const exec = view.execution;
+    const identityParts = [
+      exec.agentName,
+      exec.provider,
+      exec.model,
+      `Attempt ${exec.attemptNumber} · ${humanizeStatus(exec.executionState)}`,
+    ].filter((part): part is string => Boolean(part && part.trim().length > 0));
+    dom.meta.append(element("div", {
+      className: "agent-meta-row agent-execution-meta",
+      text: identityParts.join(" · "),
+    }));
+  }
   if (view.lastHeartbeatAt) {
     const ageSeconds = Math.max(0, Math.round((Date.now() - Date.parse(view.lastHeartbeatAt)) / 1000));
     dom.meta.append(element("span", {
@@ -250,10 +264,10 @@ export function renderWorkSessionView(view: WorkSessionViewState): void {
 
   renderSessionSwitcher(dom.sessionSwitcher);
   renderSessionNotice(dom.notice, view);
-  // P0.3: a direct approval must be discoverable on every current surface.
-  // When the reviewer's focus is inside an input/textarea, focus is preserved
-  // and the high-priority banner carries the action instead.
+  // P0.3: a pending approval must be discoverable on every current surface,
+  // never suppressed merely because the card exists lower down.
   renderSessionApprovalGateBanner(dom, view);
+  renderReviewAttentionBanner(dom, view);
   const missionKey = `${view.missionLoading ? "loading" : "ready"}:${view.missionError ?? ""}:${view.mission ? JSON.stringify(view.mission) : "none"}:${view.auditCompleteness ? JSON.stringify(view.auditCompleteness) : "no-audit"}`;
   if (dom.mission.dataset.stateKey !== missionKey) {
     dom.mission.replaceChildren();
@@ -351,6 +365,7 @@ export function createWorkSessionDom(workSessionId: string): WorkSessionDom {
   header.append(icon, titleGroup, statusBadge);
   const meta = element("div", { className: "agent-meta" });
   const notice = element("div", { className: "session-notice", hidden: true });
+  const reviewAttention = element("div", { className: "review-attention-slot", hidden: true });
   const mission = element("div", { className: "mission-slot" });
   const messages = element("div", { className: "message-slot" });
   const activityHeader = element("div", { className: "agent-activity-header", text: "Agent activity" });
@@ -362,7 +377,9 @@ export function createWorkSessionDom(workSessionId: string): WorkSessionDom {
   const reviewFeedback = element("div", { className: "review-feedback" });
   const sessionControls = element("div", { className: "session-controls", hidden: true });
   review.append(reviewTitle, reviewPayload, reviewFeedback);
-  section.append(header, meta, notice, mission, messages, activityHeader, activity, approvals, review, sessionControls);
+  // Human attention (approvals, worker questions, pending review decision)
+  // comes before mission/activity so decisions are never buried below logs.
+  section.append(header, meta, notice, reviewAttention, approvals, messages, mission, activityHeader, activity, review, sessionControls);
   main.append(sessionSwitcher, section);
   return {
     workSessionId,
@@ -373,6 +390,7 @@ export function createWorkSessionDom(workSessionId: string): WorkSessionDom {
     statusBadge,
     meta,
     notice,
+    reviewAttention,
     mission,
     messages,
     activity,
@@ -453,17 +471,94 @@ export function renderSessionSwitcher(container: HTMLElement): void {
   }
 }
 
-/** P0.3: prominent in-surface "Needs approval" banner for direct approvals.
- * The visibility rule and the rendered control live in approval-notification.ts
- * so every surface (session, tool card, empty state) advertises the same
- * pending action with the same open-center behavior (B.2/B.4/B.6). */
+function escapeCssAttributeValue(value: string): string {
+  if (typeof globalThis.CSS !== "undefined" && typeof globalThis.CSS.escape === "function") {
+    return globalThis.CSS.escape(value);
+  }
+  return value.replace(/["\\]/g, "\\$&");
+}
+
+function focusApprovalCard(approvalId: string): void {
+  const card = document.querySelector<HTMLElement>(`[data-approval-id="${escapeCssAttributeValue(approvalId)}"]`);
+  if (!card) return;
+  card.scrollIntoView?.({ block: "center" });
+  card.focus?.();
+}
+
+/** P0.3: prominent in-surface "Needs approval" banner. Never suppressed merely
+ * because an approval card also exists lower down on the page. */
 export function renderSessionApprovalGateBanner(dom: WorkSessionDom, view: WorkSessionViewState): void {
+  const firstSessionApproval = view.policyApprovals.values().next().value;
   renderApprovalNotificationInto(dom.section, {
     activeWorkspaceId: host.getActiveWorkspaceId(),
-    // The banner must not cover the selected work session's own approvals.
     visibleApprovalCount: view.policyApprovals.size,
     onOpen: (centerWorkSessionId) => selectWorkSession(centerWorkSessionId),
+    selectedSessionApprovalId: firstSessionApproval?.approvalId,
+    onReviewApproval: (approvalId) => focusApprovalCard(approvalId),
   }, "prepend");
+}
+
+/** Prominent top attention card when a submission is awaiting a human review
+ * decision. Navigates to the canonical verdict form in feedback-view.ts
+ * without duplicating verdict logic. */
+export function renderReviewAttentionBanner(dom: WorkSessionDom, view: WorkSessionViewState): void {
+  if (isApprovalCenterId(view.workSessionId)) {
+    // Unified Human Decisions inbox on the Approval Center surface: show
+    // pending reviews and open agent questions alongside policy approvals.
+    const otherDecisions = collectPendingHumanDecisions(host.getActiveWorkspaceId())
+      .filter((decision) => decision.kind !== "policy_approval");
+    if (otherDecisions.length === 0) {
+      dom.reviewAttention.hidden = true;
+      dom.reviewAttention.replaceChildren();
+      delete dom.reviewAttention.dataset.stateKey;
+      return;
+    }
+    const stateKey = `decision-center:${otherDecisions.map((d) => `${d.kind}:${d.id}`).join("|")}`;
+    dom.reviewAttention.hidden = false;
+    if (dom.reviewAttention.dataset.stateKey === stateKey) return;
+    dom.reviewAttention.dataset.stateKey = stateKey;
+    const panel = renderDecisionCenterSummary(otherDecisions, {
+      onSelectSession: (workSessionId) => selectWorkSession(workSessionId),
+    });
+    if (panel) dom.reviewAttention.replaceChildren(panel);
+    return;
+  }
+  if (view.status !== "awaiting_review") {
+    dom.reviewAttention.hidden = true;
+    dom.reviewAttention.replaceChildren();
+    delete dom.reviewAttention.dataset.stateKey;
+    return;
+  }
+  const submission = view.activeSubmissionId ? view.submissions.get(view.activeSubmissionId) : undefined;
+  const summary = submission
+    ? `Submission #${submission.submissionNumber} · +${submission.additions} / -${submission.removals}`
+    : "Awaiting review decision";
+  const stateKey = `${view.workSessionId}:${submission?.submissionId ?? "none"}:${summary}`;
+  dom.reviewAttention.hidden = false;
+  if (dom.reviewAttention.dataset.stateKey === stateKey) return;
+  dom.reviewAttention.dataset.stateKey = stateKey;
+  const card = element("div", {
+    className: "session-notice warning review-attention-card",
+    role: "status",
+  });
+  const textWrap = element("div", { className: "review-attention-text" });
+  textWrap.append(
+    element("strong", { text: "Human review required" }),
+    element("span", { text: ` — ${summary}` }),
+  );
+  const reviewBtn = element("button", {
+    className: "notice-action review-attention-action",
+    type: "button",
+    text: "Review submission",
+  });
+  reviewBtn.addEventListener("click", () => {
+    const target = dom.reviewFeedback.querySelector<HTMLElement>("textarea, button") ?? dom.review;
+    if (target === dom.review && target.tabIndex < 0) target.tabIndex = -1;
+    dom.review.scrollIntoView?.({ block: "center" });
+    target.focus?.();
+  });
+  card.append(textWrap, reviewBtn);
+  dom.reviewAttention.replaceChildren(card);
 }
 
 export function selectWorkSession(workSessionId: string): void {

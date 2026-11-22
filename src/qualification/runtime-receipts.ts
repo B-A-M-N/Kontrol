@@ -1,0 +1,363 @@
+import { createHash, randomUUID } from "node:crypto";
+import { and, desc, eq, sql } from "drizzle-orm";
+import type { AppDatabase } from "../db/client.js";
+import { runtimeQualificationReceipts } from "../db/schema.js";
+
+export const QUALIFICATION_KINDS = [
+  "webui_round_trip",
+  "workspace_app_human_control",
+  "reviewed_task_real_agent",
+  "worker_cancellation",
+  "worker_handoff",
+  "agent_message_round_trip",
+] as const;
+export type QualificationKind = (typeof QUALIFICATION_KINDS)[number];
+
+const SECRET_KEY = /(api_?key|token|secret|password|authorization|cookie|credential|access_key)/i;
+
+/** Receipt evidence is inspector-friendly JSON. Credential-shaped keys are
+ * removed recursively before hashing or persisting anything. */
+export function redactEvidence(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactEvidence);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = SECRET_KEY.test(key) ? "[redacted]" : redactEvidence(child);
+    }
+    return out;
+  }
+  return value;
+}
+
+/** Recursively sort object keys so evidence hashing is deterministic regardless
+ * of property insertion order. */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => a.localeCompare(b));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function canonicalEvidenceSha256(evidence: unknown): string {
+  return createHash("sha256").update(canonicalJson(redactEvidence(evidence))).digest("hex");
+}
+
+export const QUALIFICATION_ASSURANCE_CLASSES = [
+  "live_server_issued",
+  "strict_import",
+  "legacy_import",
+  "test_fixture",
+] as const;
+export type QualificationAssuranceClass = (typeof QUALIFICATION_ASSURANCE_CLASSES)[number];
+
+export const OPERATIONAL_ASSURANCE_CLASSES: ReadonlySet<QualificationAssuranceClass> = new Set([
+  "live_server_issued",
+  "strict_import",
+]);
+
+export const CURRENT_QUALIFICATION_CONTRACT_VERSION = 2;
+
+const HEX_SHA256_RE = /^[a-f0-9]{64}$/i;
+
+/** Per-kind evidence validation so invalid, synthetic, or non-human authority
+ * evidence can never be recorded as a passing operational qualification receipt. */
+export function validateQualificationReceiptEvidence(
+  kind: QualificationKind,
+  evidence: Record<string, unknown>,
+  status: "passed" | "failed",
+  options?: { strict?: boolean },
+): void {
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) {
+    throw new Error("receipt evidence must be a JSON object");
+  }
+  if (status !== "passed") return;
+
+  if (kind === "workspace_app_human_control") {
+    if (evidence.webuiAutomation === true || evidence.authSource === "webui_reviewer_token") {
+      throw new Error(
+        "workspace_app_human_control receipt cannot use webuiAutomation or webui_reviewer_token; real human reviewer authority is required",
+      );
+    }
+    for (const phase of ["approveOnce", "deny"]) {
+      const entry = evidence[phase] as Record<string, unknown> | undefined;
+      if (entry && (entry.webuiAutomation === true || entry.authSource === "webui_reviewer_token")) {
+        throw new Error(
+          `workspace_app_human_control ${phase} phase cannot use webuiAutomation or webui_reviewer_token`,
+        );
+      }
+      if (options?.strict) {
+        if (!entry || entry.operationConsequenceVerified !== true) {
+          throw new Error(`workspace_app_human_control ${phase} phase must verify operationConsequenceVerified=true`);
+        }
+        if (entry.sawPresented !== true || entry.sawAcknowledged !== true
+          || typeof entry.decisionCommittedAt !== "string" || entry.decisionCommittedAt.trim().length === 0) {
+          throw new Error(
+            `workspace_app_human_control ${phase} phase must prove Workspace App presentation lifecycle (sawPresented=true, sawAcknowledged=true, decisionCommittedAt)`,
+          );
+        }
+      }
+    }
+    return;
+  }
+
+  if (!options?.strict) return;
+
+  if (kind === "reviewed_task_real_agent") {
+    if (typeof evidence.firstSubmissionId !== "string" || typeof evidence.secondSubmissionId !== "string"
+      || evidence.firstSubmissionId === evidence.secondSubmissionId) {
+      throw new Error("reviewed_task_real_agent requires two distinct submission IDs");
+    }
+    const verdicts = Array.isArray(evidence.reviewVerdicts) ? evidence.reviewVerdicts : [];
+    const changesIdx = verdicts.indexOf("changes_requested");
+    const approveIdx = verdicts.lastIndexOf("approve");
+    if (changesIdx < 0 || approveIdx < 0 || changesIdx >= approveIdx) {
+      throw new Error("reviewed_task_real_agent requires ordered changes_requested followed by approve verdicts");
+    }
+    if (typeof evidence.executionIdentitySha256 !== "string" || !HEX_SHA256_RE.test(evidence.executionIdentitySha256)) {
+      throw new Error("reviewed_task_real_agent requires a valid 64-char executionIdentitySha256");
+    }
+    if (evidence.identitySource !== "dispatch_attempt") {
+      throw new Error("reviewed_task_real_agent requires identitySource='dispatch_attempt'");
+    }
+    const idSource = typeof evidence.executionIdentitySource === "string" ? evidence.executionIdentitySource : undefined;
+    if (!idSource || !["peer_acceptance", "peer_replay", "registry_snapshot"].includes(idSource)) {
+      throw new Error("reviewed_task_real_agent requires valid executionIdentitySource");
+    }
+    if (evidence.adapter === "hermes-native" && idSource === "registry_snapshot") {
+      throw new Error("reviewed_task_real_agent for hermes-native requires peer-attested executionIdentitySource (not registry_snapshot)");
+    }
+    const fixture = evidence.fixtureVerification as Record<string, unknown> | undefined;
+    if (fixture?.passed !== true) {
+      throw new Error("reviewed_task_real_agent requires fixtureVerification.passed=true");
+    }
+  } else if (kind === "worker_cancellation") {
+    const states = Array.isArray(evidence.observedStates) ? evidence.observedStates : [];
+    if (!states.includes("in_progress") || !states.includes("cancelled")) {
+      throw new Error("worker_cancellation requires observed in_progress and cancelled states");
+    }
+    if (evidence.leaseReleased !== true) {
+      throw new Error("worker_cancellation requires leaseReleased=true");
+    }
+    if (evidence.remoteTerminationConfirmed !== true || evidence.staleAttemptRejected !== true) {
+      throw new Error("worker_cancellation requires remoteTerminationConfirmed=true and staleAttemptRejected=true");
+    }
+    if (typeof evidence.executionIdentitySha256 !== "string" || !HEX_SHA256_RE.test(evidence.executionIdentitySha256)) {
+      throw new Error("worker_cancellation requires a valid 64-char executionIdentitySha256");
+    }
+  } else if (kind === "worker_handoff") {
+    if (typeof evidence.sourceAgentId !== "string" || typeof evidence.destinationAgentId !== "string"
+      || evidence.sourceAgentId === evidence.destinationAgentId) {
+      throw new Error("worker_handoff requires distinct sourceAgentId and destinationAgentId");
+    }
+    if (evidence.committed !== true) {
+      throw new Error("worker_handoff requires committed=true");
+    }
+    if (typeof evidence.sourceExecutionIdentitySha256 !== "string" || !HEX_SHA256_RE.test(evidence.sourceExecutionIdentitySha256)
+      || typeof evidence.destinationExecutionIdentitySha256 !== "string" || !HEX_SHA256_RE.test(evidence.destinationExecutionIdentitySha256)) {
+      throw new Error("worker_handoff requires verified sourceExecutionIdentitySha256 and destinationExecutionIdentitySha256");
+    }
+    if (evidence.contextPacketShaVerified !== true || evidence.staleSourceRejected !== true) {
+      throw new Error("worker_handoff requires contextPacketShaVerified=true and staleSourceRejected=true");
+    }
+    if (typeof evidence.destinationSubmissionId !== "string" || evidence.destinationSubmissionId.trim().length === 0) {
+      throw new Error("worker_handoff requires destinationSubmissionId produced by destination execution");
+    }
+  } else if (kind === "agent_message_round_trip") {
+    if (typeof evidence.messageId !== "string" || typeof evidence.replyId !== "string" || evidence.replyAcknowledged !== true) {
+      throw new Error("agent_message_round_trip requires messageId, replyId, and replyAcknowledged=true");
+    }
+    const postedMs = typeof evidence.postedAt === "string" ? Date.parse(evidence.postedAt) : NaN;
+    const deliveredMs = typeof evidence.replyDeliveredAt === "string" ? Date.parse(evidence.replyDeliveredAt) : NaN;
+    const ackedMs = typeof evidence.acknowledgedAt === "string" ? Date.parse(evidence.acknowledgedAt) : NaN;
+    if (!Number.isFinite(postedMs) || !Number.isFinite(deliveredMs) || !Number.isFinite(ackedMs)
+      || postedMs > deliveredMs || deliveredMs > ackedMs) {
+      throw new Error("agent_message_round_trip requires monotonic postedAt <= replyDeliveredAt <= acknowledgedAt timestamps");
+    }
+  } else if (kind === "webui_round_trip") {
+    const protocols = evidence.protocols as Record<string, unknown> | undefined;
+    for (const proto of ["kontrol.webui-agent-message.v1", "kontrol.review-browser-prompt.v1", "kontrol.webui-supervisor-decision.v1"]) {
+      if (!protocols || !protocols[proto]) {
+        throw new Error(`webui_round_trip requires settled protocol evidence for ${proto}`);
+      }
+    }
+    if (evidence.authenticatedSettlement !== true) {
+      throw new Error("webui_round_trip requires authenticatedSettlement=true");
+    }
+  }
+}
+
+export interface QualificationReceiptInput {
+  kind: QualificationKind;
+  buildId: string;
+  serverVersion: string;
+  toolSurfaceVersion: string;
+  subjectFingerprint: string;
+  status: "passed" | "failed";
+  evidence: Record<string, unknown>;
+  workspaceSessionId?: string;
+  workSessionId?: string;
+  browserProfileId?: string;
+  browserAuthRevision?: string;
+  webuiProjectBindingId?: string;
+  webuiProjectBindingRevision?: string;
+  routeId?: string;
+  routeEpoch?: number;
+  agentId?: string;
+  agentName?: string;
+  agentGeneration?: string;
+  provider?: string;
+  model?: string;
+  providerConfigSha256?: string;
+  assuranceClass?: QualificationAssuranceClass;
+  contractVersion?: number;
+  createdAt?: string;
+  expiresAt?: string;
+}
+
+export type QualificationReceipt = Omit<QualificationReceiptInput, "evidence"> & {
+  id: string;
+  evidenceJson: string;
+  evidenceSha256: string;
+  assuranceClass: QualificationAssuranceClass;
+  contractVersion: number;
+  createdAt: string;
+};
+
+function toReceipt(row: typeof runtimeQualificationReceipts.$inferSelect): QualificationReceipt {
+  return {
+    id: row.id,
+    kind: row.kind as QualificationKind,
+    buildId: row.buildId,
+    serverVersion: row.serverVersion,
+    toolSurfaceVersion: row.toolSurfaceVersion,
+    subjectFingerprint: row.subjectFingerprint,
+    status: row.status as "passed" | "failed",
+    workspaceSessionId: row.workspaceSessionId ?? undefined,
+    workSessionId: row.workSessionId ?? undefined,
+    browserProfileId: row.browserProfileId ?? undefined,
+    browserAuthRevision: row.browserAuthRevision ?? undefined,
+    webuiProjectBindingId: row.webuiProjectBindingId ?? undefined,
+    webuiProjectBindingRevision: row.webuiProjectBindingRevision ?? undefined,
+    routeId: row.routeId ?? undefined,
+    routeEpoch: row.routeEpoch ?? undefined,
+    agentId: row.agentId ?? undefined,
+    agentName: row.agentName ?? undefined,
+    agentGeneration: row.agentGeneration ?? undefined,
+    provider: row.provider ?? undefined,
+    model: row.model ?? undefined,
+    providerConfigSha256: row.providerConfigSha256 ?? undefined,
+    evidenceJson: row.evidenceJson,
+    evidenceSha256: row.evidenceSha256,
+    assuranceClass: (row.assuranceClass as QualificationAssuranceClass) ?? "legacy_import",
+    contractVersion: row.contractVersion ?? 1,
+    createdAt: row.createdAt,
+    expiresAt: row.expiresAt ?? undefined,
+  };
+}
+
+/** Durable operational qualification receipts. A receipt is immutable: a
+ * changed build, tool surface, or subject fingerprint is a NEW claim and the
+ * old receipt is STALE, never "close enough". Strict evidence validation is
+ * enforced at this durable store boundary by default for all operational
+ * assurance classes. */
+export class RuntimeQualificationReceiptStore {
+  constructor(private readonly db: AppDatabase) {}
+
+  record(input: QualificationReceiptInput, options?: { allowLegacy?: boolean }): QualificationReceipt {
+    const assuranceClass: QualificationAssuranceClass = input.assuranceClass
+      ?? (options?.allowLegacy ? "legacy_import" : "live_server_issued");
+    const contractVersion = input.contractVersion
+      ?? (assuranceClass === "legacy_import" ? 1 : CURRENT_QUALIFICATION_CONTRACT_VERSION);
+    const enforceStrict = !options?.allowLegacy && OPERATIONAL_ASSURANCE_CLASSES.has(assuranceClass);
+    validateQualificationReceiptEvidence(input.kind, input.evidence, input.status, { strict: enforceStrict });
+    const now = input.createdAt ?? new Date().toISOString();
+    const evidenceJson = canonicalJson(redactEvidence(input.evidence));
+    const receipt: QualificationReceipt = {
+      ...input,
+      id: randomUUID(),
+      evidenceJson,
+      evidenceSha256: canonicalEvidenceSha256(input.evidence),
+      assuranceClass,
+      contractVersion,
+      createdAt: now,
+    };
+    this.db.insert(runtimeQualificationReceipts).values({
+      id: receipt.id,
+      kind: receipt.kind,
+      buildId: receipt.buildId,
+      serverVersion: receipt.serverVersion,
+      toolSurfaceVersion: receipt.toolSurfaceVersion,
+      subjectFingerprint: receipt.subjectFingerprint,
+      workspaceSessionId: receipt.workspaceSessionId ?? null,
+      workSessionId: receipt.workSessionId ?? null,
+      browserProfileId: receipt.browserProfileId ?? null,
+      browserAuthRevision: receipt.browserAuthRevision ?? null,
+      webuiProjectBindingId: receipt.webuiProjectBindingId ?? null,
+      webuiProjectBindingRevision: receipt.webuiProjectBindingRevision ?? null,
+      routeId: receipt.routeId ?? null,
+      routeEpoch: receipt.routeEpoch ?? null,
+      agentId: receipt.agentId ?? null,
+      agentName: receipt.agentName ?? null,
+      agentGeneration: receipt.agentGeneration ?? null,
+      provider: receipt.provider ?? null,
+      model: receipt.model ?? null,
+      providerConfigSha256: receipt.providerConfigSha256 ?? null,
+      evidenceJson: receipt.evidenceJson,
+      evidenceSha256: receipt.evidenceSha256,
+      status: receipt.status,
+      assuranceClass: receipt.assuranceClass,
+      contractVersion: receipt.contractVersion,
+      createdAt: receipt.createdAt,
+      expiresAt: receipt.expiresAt ?? null,
+    }).run();
+    return receipt;
+  }
+
+  current(params: {
+    kind: QualificationKind;
+    buildId: string;
+    subjectFingerprint: string;
+    toolSurfaceVersion?: string;
+    at?: string;
+  }): QualificationReceipt | undefined {
+    const at = params.at ?? new Date().toISOString();
+    const filters = [
+      eq(runtimeQualificationReceipts.kind, params.kind),
+      eq(runtimeQualificationReceipts.buildId, params.buildId),
+      eq(runtimeQualificationReceipts.subjectFingerprint, params.subjectFingerprint),
+      eq(runtimeQualificationReceipts.status, "passed"),
+      sql`${runtimeQualificationReceipts.assuranceClass} in ('live_server_issued', 'strict_import')`,
+      sql`${runtimeQualificationReceipts.contractVersion} >= ${CURRENT_QUALIFICATION_CONTRACT_VERSION}`,
+      sql`(${runtimeQualificationReceipts.expiresAt} is null or ${runtimeQualificationReceipts.expiresAt} > ${at})`,
+    ];
+    if (params.toolSurfaceVersion) {
+      filters.push(eq(runtimeQualificationReceipts.toolSurfaceVersion, params.toolSurfaceVersion));
+    }
+    const [row] = this.db.select().from(runtimeQualificationReceipts)
+      .where(and(...filters))
+      .orderBy(desc(runtimeQualificationReceipts.createdAt))
+      .limit(1)
+      .all();
+    return row ? toReceipt(row) : undefined;
+  }
+
+  hasCurrent(params: Parameters<RuntimeQualificationReceiptStore["current"]>[0]): boolean {
+    return Boolean(this.current(params));
+  }
+
+  list(kind?: QualificationKind, limit = 20): QualificationReceipt[] {
+    const rows = kind
+      ? this.db.select().from(runtimeQualificationReceipts)
+          .where(eq(runtimeQualificationReceipts.kind, kind))
+          .orderBy(desc(runtimeQualificationReceipts.createdAt)).limit(limit).all()
+      : this.db.select().from(runtimeQualificationReceipts)
+          .orderBy(desc(runtimeQualificationReceipts.createdAt)).limit(limit).all();
+    return rows.map(toReceipt);
+  }
+}

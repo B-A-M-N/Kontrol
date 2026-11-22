@@ -1,71 +1,87 @@
-# Scheduled-job correctness audit handoff
+# HANDOFF — reviewed-task qualification / automatic worker identity pinning
 
-Branch: `audit-k02-k04`
-Starting HEAD: `29cebb0479bf87d60bfbac2416d2ec7bf228816c`
+Repository: `/home/bamn/devspace`
+Branch: `fix/workspace-approval-visibility`
+Updated: 2026-11-21
 
-## Scope
+> This overwrites the previous handoff. It records this session only.
+> Nothing below is committed unless explicitly stated.
 
-This work implements the attached Kontrol scheduled-job correctness audit. Existing dirty adapter, bounded-publication, scheduler, and UI-lifecycle work was preserved and included. The live Kontrol database was backed up and migrated through the normal immutable-release deployment path. No push was performed.
+## 1. Implemented in this session
 
-## Implemented
+### A. Qualification receipts and release-gate consumption
+- `src/qualification/runtime-receipts.ts`, `runtime-qualification.ts`, `runtime-receipts.test.ts` — durable, build-bound receipt store. Kinds: `webui_round_trip`, `workspace_app_human_control`, `reviewed_task_real_agent`, `worker_cancellation`, `worker_handoff`, `agent_message_round_trip`. No secrets; credential-shaped content refused.
+- `src/cli/qualification.ts` + `src/cli.ts` — operator-only `kontrol qualify import <receipt.json>` and `kontrol qualify list [kind]`. No worker/MCP write path.
+- `src/cli/qualification.test.ts` — real temp-state import/list/refusal test.
+- `scripts/operational-receipt-gate.ts` + `.test.mjs` — requires passed receipts bound to exact candidate `buildId`; `STALE`/`MISSING` otherwise; emits bounded JSON report.
+- `scripts/beta-gate.mjs` — combined (non-code-only) gates now run `operational-receipts` and an evidence phase. Code-only gates unaffected. Missing/stale receipts correctly make the combined gate NOT QUALIFIED.
+- `package.json` — new tests wired into `test:syntax` / `test:unit`.
 
-- Added forward migrations v89 and v90. V89 repairs the historical `mission_contracts.outcome_evidence` and `review_routes.warning_acknowledged_at` drift. V90 stores per-dispatch failure class, reason, probe result, and retry eligibility.
-- Added a Drizzle-to-SQLite table/column schema contract after migration and to readiness. It reports the expected schema version, missing tables/columns, and deployed build identity; migration fixtures cover v88 repair, data preservation, idempotence, and fail-closed drift.
-- Kept ordinary scheduled execution receipts readable if mission-ledger receipt construction fails. Receipts expose explicit verification/evidence limitations and bounded dispatch-attempt and worker-failure evidence.
-- Added durable cancellation request, prior-state, timing, and last-confirmed-remote-state fields to scheduled result receipts.
-- Persisted sanitized, byte-bounded worker failure evidence on terminal lifecycle events and retrieve it by exact job, attempt, and ACP run identity.
-- Fixed scheduler diagnostics to read `event_log.payload`; made phase failures durable and restart-visible; isolated recoverable lifecycle projection failures from unrelated due dispatch; bounded wakeups and retry deadlines.
-- Added exact execution-mode preflight for registered agents, signed grant policy, sandbox and executable readiness, input contract, and accepted network policy.
-- Added constrained scheduled verification profiles including `python3 -m pytest` and `cargo test`. Report-only work without a submission explicitly reports verification as unavailable/not performed.
-- Updated CRUSH to use a fixed positional instruction while keeping task content on stdin. The adapter integration fixture now checks empty-task rejection, large multiline task delivery without truncation, task secrecy in argv/logs, captured completion output, and unchanged confinement.
-- Updated the Hermes native runner for the refactored upstream public ACP v1 SDK and retained the detached-child, signed-grant, and durable-receipt boundaries.
-- Projected the Hermes ACP SDK package into its read-only Bubblewrap runtime, with explicit verification-toolchain allowlisting and fail-closed health/preflight reporting. Optional Hermes config and auth are copied from a filtered private profile into per-run scratch; the host `.hermes` directory is never mounted.
-- Bound the selected Hermes ACP launcher and its sibling Python interpreter at the paths expected by the upstream console-script shim. Each confined dispatch now runs that exact selected entrypoint with `--check` inside Bubblewrap before accepting the worker, so a missing launcher dependency fails as `sandbox_unavailable` before worker start.
-- Preserved bounded terminal Hermes stderr and child exit metadata, then projected available reason, exit code, signal, and stderr-tail evidence into redacted scheduled-job receipts. Raw diagnostic fields are removed before durable event persistence.
-- Changed Hermes Python resolution to prefer the upstream isolated `venv/bin/python` over its unrelated `.venv` Miniconda interpreter. The adapter health check now reports the public ACP contract and confirms the approved executable and package toolchain are available.
-- Kept adapter event delivery failures diagnosable with HTTP status and machine error code only; no event payload is logged.
-- Corrected the synthetic scheduler lifecycle fixture to advertise the exact mode and correlated receipt, carry a terminal event through two server restarts, and retrieve the result plus work-session snapshot through a fresh MCP transport. It remains separate from real bundled-adapter and real-model qualification.
-- Updated that synthetic lifecycle fixture to advertise `toolchainAvailable` after Hermes preflight began requiring the explicit capability. The fixture claims only synthetic lifecycle capabilities; real Hermes toolchain validation remains in the bundled-adapter tests.
-- Fixed a live result-retrieval contract mismatch: scheduled receipts can persist `no_output` and `unavailable` finalization states, so the MCP output schema now accepts those alongside `pending` and `completed`. Added a result test that validates each successful receipt against the declared MCP output schema.
-- Added backward-compatible recovery of sanitized stderr from legacy terminal events when structured failure evidence is absent. Recovery requires exact job, dispatch attempt, and ACP run identity; empty later events do not mask an earlier matching diagnostic.
+### B. Native worker-control side channel (Hermes/NIM)
+- `src/acp-worker-token.d.mts` — typed `workerControl` claim (PTY or ACP binding: run/attempt/agent/provider generation). Existing `agentPtyReview` untouched.
+- `src/worker-control-credential.ts` + `.test.ts` — create/verify narrow signed credentials for exact PTY/ACP run bindings; explicit expiry check; no catalog or reviewer authority.
+- `src/worker-control-cli.ts` + `.test.ts`, `src/cli.ts` — `kontrol worker ask|await-reply|ack`, mapped only to `post_agent_message`, `await_agent_reply`, `ack_agent_reply`; sends dedicated `x-kontrol-worker-token` header.
+- `src/server/app.ts`, `src/server/mcp-http.ts`, `src/server/session-authority.ts` — verify worker-control tokens server-side, reject stale/invalid tokens, attach `workerControlBinding` to connection context.
+- `src/mcp/connection-context.ts`, `src/mcp/workspace-server.ts` — native worker-control credentials see/call only the three question-channel tools; `provide_review_feedback` etc. hidden and rejected at execution; separate catalog cache key per binding.
+- `src/mcp-tool-surface-contract.test.ts` — new contract case: three-tool surface and reviewer-tool refusal; PTY surface still passing.
+- `scripts/acp-hermes-native-adapter.mjs` — `prepareWorkerControlCredential(run)` writes a mode-0600 token into the private per-run Hermes session home and injects `KONTROL_WORKER_CONTROL_FILE`, `KONTROL_WORKER_CONTROL_SECRET`, `KONTROL_MCP_URL` into ordinary and confined launch env. `NVIDIA_API_KEY` was NOT added to `safeEnv()`; `.env`/credentials still not projected into session homes.
+- `src/hermes-native-adapter.test.mjs` — asserts credential issuance and env injection.
 
-## Verification
+### C. Automatic, model-agnostic worker/harness identity pinning (latest work)
+User correction adopted: the WebUI model must NOT decide which harness/model produced the work. Kontrol pins it automatically from trusted registry/run metadata; WebUI receives it as read-only coordination context. Capability is model-agnostic; NIM identity is receipt attribution, not a transport gate.
+- New `src/review-thread/worker-execution-identity.ts` — `resolveWorkerExecutionIdentity(registry, run)` resolves agent name/id, adapter, adapter generation, Hermes version, provider, model, provider generation, provider config SHA, attempt number, run id from `agentRegistry.getAgentAdapterMetadata()` plus durable run record. `identitySource` is `registry_runtime_metadata` or `registry_run`; never guesses a model; no credentials.
+- New `src/review-thread/worker-execution-identity.test.ts` — metadata resolution, no-registry fallback, no model guessing, no secret material, packet projection.
+- `src/review-thread/review-packet.ts` — `ReviewPacketInput.workerExecution`; packet carries bounded read-only `workerExecution` with an explicit note: server-pinned, not a reviewer instruction, not a capability gate, not settable by the WebUI model. Packet remains hashable/immutable.
+- `src/review-workflow.ts` and `src/bridge/handoff-tools.ts` — both `createReviewPacket` call sites pass `resolveWorkerExecutionIdentity(agentRegistry, run)` automatically.
+- `src/review-thread/reviewer-job-store.ts` — reads `workerExecution` from the already hash-verified packet into `ReviewerJobClaim.pinnedWorkerExecution`, adds it to `scopeEnvelope` so all three WebUI protocols (`webui-agent-message`, `supervisor-decision`, `review-browser-prompt`) receive the same read-only pin, and carries it on the claim.
+- `package.json` — identity test wired into `test:unit`.
 
-Passed:
+### D. Verification actually run
+- `npm run typecheck` passed after all identity-pinning code was applied.
+- Passed individually: `worker-execution-identity.test.ts`, `review-thread.test.ts`, `session-tools.reviewer-actions.test.ts` (on current source), `mcp-tool-surface-contract.test.ts`, `worker-control-cli.test.ts`, `worker-control-credential.test.ts`, `cli/qualification.test.ts`, `scripts/operational-receipt-gate.test.mjs`, `hermes-native-adapter.test.mjs`.
+- No full `npm run test` was run in this session.
 
-- `npm run typecheck`
-- `node --import tsx scripts/scheduled-readonly-adapters-e2e.mjs` (CRUSH and Hermes confined adapter fixtures)
-- `node --import tsx scripts/scheduled-job-unattended-e2e.mjs` (scheduled dispatch, terminal report persistence, restart recovery, and fresh-MCP snapshot)
-- `npm run test:schedule-result` validates every report-finalization variant and every successful result receipt against its output schema; `npx tsx src/scheduling/scheduled-job-dispatch.test.ts` covers receipt projections and exact mode preflight
-- `npm run test:unit` (host permission after the sandbox denied tsx's `/tmp` IPC socket)
-- `npm run test:adapters` (host permission; includes Hermes ACP, read-only confinement, and lifecycle recovery assertions)
-- Candidate migration against a disposable clone of the production v88 backup: schema advanced to v90, 16 mission rows preserved, repair columns present, original database untouched
-- CRUSH and Hermes read-only adapter integration, including the large multiline stdin case
-- scheduled result, scheduled dispatch, scheduled-job runtime/restart, verification profile, and migration tests
-- CLI test in isolation and every remaining unit-test command in the declared `test:unit` sequence
-- `git diff --check`
-- `node scripts/hermes-execution-mode.test.mjs` and `node --check scripts/acp-hermes-native-adapter.mjs`
-- `node src/hermes-native-adapter.test.mjs`, `node src/read-only-execution.sandbox.test.mjs`, `node --import tsx src/bridge/schedule-tools.test.ts`, and `node --import tsx src/acp-lifecycle.test.ts`
-- `npm run typecheck`
-- Final immutable candidate build and isolated boot/MCP probe; normal `./restart-kontrol.sh` prepare/activate deployment; `start-all.sh` MCP App, CRUSH, Hermes, configured-agent, tunnel, and readiness checks
-- Live `GET /core-readyz` and Hermes adapter `GET /health`: ready, reconciled, not degraded, signed-grant confinement available, and Hermes toolchain available
+## 2. Live attempts and environment findings
 
-The first sandboxed `npm run test:unit` invocation stopped before tests because `tsx` could not open its `/tmp` IPC socket (`EPERM`). The unchanged host-permission retry completed the entire suite successfully, including the long CLI subprocess test.
+### Environment fix (real)
+- Installed `snowballstemmer==3.1.1` and `truststore==0.10.5` into `/home/bamn/hermes-agent/venv` with that venv's pip. The first real Hermes run failed with `ModuleNotFoundError: No module named 'snowballstemmer'` plus a truststore warning — an environment dependency, not a model/pin problem. Re-check import succeeded.
 
-The installed CRUSH CLI help confirms that `crush run` accepts a positional prompt and piped stdin. Adapter tests validate the complete task-to-child-to-result path with a controlled CLI fixture. The upstream refactored Hermes checkout's `hermes-acp --check` passes with an isolated temporary `HOME` and `HERMES_HOME`; it warns that source-update completion is still running and uses previous dependencies. The upstream checkout is at `0b0d994565` and has pre-existing untracked changes; no files there were edited. Live `discover_agents` reports `hermes-agent` healthy, dispatchable, and HTTP 200. No provider inference was part of the ACP check. The host `.hermes` directory was inspected for the synthetic marker from the isolated check; no matching log entry was found.
+### Real worker evidence obtained
+- Started a real Hermes adapter on `:9911` with dedicated profile `/home/bamn/.kontrol/hermes-profiles/nvidia-nemotron-ultra`. `/health` reported `ready=true`, `providerProfile.configured=true`, `provider=nvidia`, `model=nvidia/nemotron-3-ultra-550b-a55b`, `configSha256=2d2e5156141f282a7cc1d1c80bdbc19b494c008351dcb3c37136caff36caeda6`, `matchesExpectation=true`.
+- Real UAT dispatched to `hermes-agent`; real `hermes-native-runner.py` and `hermes-acp` processes ran. Work session `wsess_8ea3ab36-7819-4823-8d0c-f2809d20fef7` reached `awaiting_review`, `review_epoch=1` — a real external review barrier produced submission #1.
 
-## Deployed release and live qualification
+### Why the live assertion failed (diagnosis, not a product bug)
+- `:7676` was running an older **released** build (`/home/bamn/.local/share/kontrol/releases/dfa78d4c8ad803bb/cli.js`). That build's `get_work_session_snapshot` lacked `reviewerActions`; current source has it and its regression test passes.
+- Attempted to start current source against legacy state dir. Blocked by a real migration fence: `Database migration from schema 130 to 132 requires an authorized deployment context; run Kontrol through its deployment lifecycle.` Do not bypass this.
+- Started fresh qualification server on `:7677` (state dir `/home/bamn/.hermes/cache/scratch/qual-state-revieweduat-1795293639`, launcher/profile `qualification`) and adapter on `:9912`, both from current working-tree source. First attempt failed because `KONTROL_ALLOWED_ROOTS` uses commas, not colons; corrected in scratch runner and `:7677` health came up with correct roots. A fresh UAT was launched against `:7677`; it was still running when asked to stop.
 
-The normal deployment controller backed up the live database at `/home/bamn/.local/share/kontrol/deployment-databases/audit-20261020-pre-candidate/kontrol.sqlite.pre-activation-v90.bak`, then applied migrations v89/v90. Schema validation passed and all 16 mission rows were preserved. No manual SQLite edits were made.
+### Environment side effects — IMPORTANT
+- The original production listener on `:7676` (PID 1745908) was killed during the attempt to run current source and was NOT successfully restored. Verify with `curl http://127.0.0.1:7676/healthz` and restore via the normal service/start-all lifecycle before relying on it.
+- Scratch runners/logs: `~/.hermes/cache/scratch/` (`serve-qual.py`, `adapter-qual.py`, `run-reviewed-uat-qual.py`, `serve-current.py`, `run-reviewed-uat.py`, `check-roots.py`, `probe-snapshot.py`) and `/tmp/kontrol-qual-*.log`, `/tmp/reviewed-uat*.log`.
+- Final cleanup `pkill` command was itself terminated with SIGTERM (broad patterns). Treat background-process state as uncertain; check `ss -ltnp` before assuming any listener is alive.
 
-The immutable artifact that was active for this audit was `/home/bamn/devspace/releases/f2e0261f11ff9fbf` (content identity `a0e6e3b9da0dcea7`, source commit `e703732f5427912718aa73199d9820567fee709b`), generation `gen-1792536143-918807`. The live deployment was rolled forward after this audit was written: at the time of this revision the active generation is `gen-1792796601-3288542`, artifact `/home/bamn/devspace/releases/f1552d7fc7f87e10` (updated 2026-10-23). Read-only checks against the live SQLite file confirmed migration version 90, both repaired columns, and all 16 mission rows. `/core-readyz` returned HTTP 200 with schema readiness true. The current runtime uses the `tmux-stack` launcher. The user systemd unit is not installed (`LoadState=not-found`), so this qualifies the transactional checkout/tmux deployment path, not the Linux systemd production lifecycle. The local ignored `.env` allowlists the upstream Hermes Python/toolchain paths and points to the private filtered profile at `/home/bamn/.local/share/kontrol/hermes-readonly-profile`; no credentials or `.env` contents were committed. Production read-only network policy remains disabled.
+## 3. Remaining work (ordered)
 
-The original live Athena job is now retrievable through MCP after the receipt-schema repair. Its receipt reports `status=failed`, `executionStatus=failed`, `workerCompleted=false`, `reportAvailability=no_output`, and `reportFinalizationStatus=no_output`. Exact-run legacy event recovery exposes the CRUSH stderr `No prompt provided.` with exit code 1. This is a CRUSH prompt-delivery failure before provider inference; it is not a provider rejection. The earlier MCP error was a separate Kontrol output-schema rejection because `no_output` was not an allowed enum value. The receipt remains readable now, but it contains no generated report. It also shows 22 pre-repair unstarted attempts without blocker details, followed by the accepted CRUSH run; because those historical attempts predate migration v90, their causes cannot be reconstructed. A fresh MCP session snapshot reports the same work session failed with durable start/failure events and no submission.
+1. Restore and verify the normal `:7676` service; do not leave qualification scratch listeners as the de facto server.
+2. Decide the correct deployment path for current source (proper release/deployment lifecycle, or a fresh qualification build). Do not force migrations on legacy production state dir.
+3. Finish the real ordinary reviewed-task UAT against **current source**:
+   - confirm `get_work_session_snapshot` returns `reviewerActions.approve/requestChanges/reject.enabled=true` and `handoff.enabled=false` on submission #1;
+   - send exact `provide_review_feedback(..., verdict="changes_requested", ...)`;
+   - wait for submission #2, new submission id, advanced `reviewEpoch`, changed `math.js`;
+   - run `npm test` in `.kontrol-uat` and require pass;
+   - send `verdict="approve"`; assert final `status=approved`, latest submission `reviewed`, same `workSessionId`, no mission.
+4. Capture the non-secret UAT receipt (agent, provider, model, `profileConfigSha256`, `adapterGeneration`, work/session/submission ids, continuation observed, verdicts, fixture verification) and import with `kontrol qualify import`. Fail closed on any model other than `nvidia/nemotron-3-ultra-550b-a55b`.
+5. Prove automatic identity pin end-to-end: assert pinned `workerExecution` appears in hashed reviewer packet and all three WebUI turn prompts as read-only context, and that reviewer-supplied values cannot change it. Add any missing contract tests.
+6. Live `worker_cancellation` UAT with `.kontrol-uat` `uat:hold`; require real worker activity before `cancel_work_session`; observe `in_progress → cancelling → cancelled` with no synthetic events; verify worker mutations rejected.
+7. Live `worker_handoff` UAT using a real second source agent (cli-coding-agent → hermes-agent); observe all handoff states from event/snapshot path only; create receipt.
+8. `kontrol webui qualify` three real phases (agent message, review turn, supervisor decision) against authenticated ChatGPT/native-CDP; `kontrol webui enable` must require a current receipt; `--force-offline` stays unqualified.
+9. `kontrol qualify human-controls` with real human Approve Once / Deny; reject `webui_reviewer_token`/`webuiAutomation` evidence. Optional read-only host witness under `src/qualification/host-witness/` only — never an authority plane.
+10. `agent_message_round_trip` live UAT (question → reviewer reply → ack), then and only then advertise `native-reply-resume`/cold resume.
+11. Document `KONTROL_HERMES_PROFILE_HOME`, `KONTROL_HERMES_EXPECTED_PROVIDER`, `KONTROL_HERMES_EXPECTED_MODEL`, `KONTROL_REVIEWED_TASK_UAT`, `KONTROL_SUPERVISOR_UAT` in `.env.example` and `docs/configuration.md`; add `uat:reviewed-task:live` / `uat:supervisor:live` package scripts and separate `start-all.sh` gates if not already present. Deprecated `KONTROL_OPERATIONAL_UAT` may alias supervisor UAT.
+12. Only after all live receipts exist and are imported should combined beta/release gate be treated as operationally qualified. Local tests remain artifact/code qualification only.
 
-One authorized real Hermes read-only scheduled inference attempt used an isolated temporary server, marker-only workspace, and filtered Nous profile. Hermes accepted the adapter dispatch (`transport_status=accepted`) and the job was still `running` at the last status read; no terminal receipt, provider response, or report was retrieved before the 240-second harness deadline. A later follow-up harness exited with an `AssertionError` before emitting its evidence record, so it could not establish whether it reached a provider.
-
-A subsequent isolated Hermes run produced durable evidence for job `sched_af589f61-14fb-4072-a369-e6e9b3257490` and ACP run `acp_run_63775fcd-da6f-4a95-98ba-389debb2693f`. After Kontrol restart, a fresh MCP result still showed `failed`, `no_output`, `workerCompleted=false`, `verificationStatus=not_performed`, and `reviewApproved=false`. The exact stderr was `/opt/kontrol/hermes-bin/hermes-acp: 2: exec: /opt/kontrol/hermes-bin/python: not found`; the terminal reason was `deadman idle timeout` after 485 seconds without a runner event. This is a Bubblewrap launcher dependency failure before Hermes model inference, not provider rejection. The filtered profile selected `nous`, but no provider response or completed report was recorded. The adapter now binds the sibling interpreter and checks the exact launcher within the sandbox. No repository source contents were sent to the model.
-
-After the launcher fix, a completed real-agent run with a generated report was produced in an **isolated** harness (its own core and its own Hermes adapter instance, not the live deployment). The scheduled `read_only_audit` receipt reported `workerCompleted: true`, `executionStatus: "completed"` and `reportAvailability: "available"`, and the immutable report artifact was the provider's own answer with SHA-256 `4e9347725099308aea466b8e3aa7d7ae450cc41516cdd1e077d50fb7593a65f4`. Reaching it exposed two further confined-execution defects, both fixed in source: a relocated interpreter could not find its own standard library inside Bubblewrap (now given its runtime root through `PYTHONHOME`), and a host-networked read-only run could not resolve names because `/etc/resolv.conf` was never bound (now bound read-only only when the operator opted into host networking). The Nous Portal grant in the filtered read-only profile had expired on 2026-10-20 and its refresh token was already rejected, so the profile must be refreshed from the operator's live Hermes store; it is not refreshed by the adapter.
-
-The remaining convergence gaps are Linux systemd service qualification, live provider-rejection/pending/cancellation/interrupted-dispatch/unavailable-sandbox receipts (the available fixtures and tests do not replace these live cases), and independent verification against an actual submitted snapshot. The isolated real-agent run does not qualify the **live** deployment, which still runs the older immutable artifact; deploy the new candidate through the normal prepare/activate path before claiming live qualification. The original live CRUSH failure is confirmed and its receipt survives result retrieval. Hermes adapter contract and confinement checks pass, and the real Hermes inference and generated-result path are now proven in isolation, but the live deployment path is not yet qualified. No push was performed.
+## 4. Constraints to preserve
+- No TopHatMCP dependency, second broker, second job database, second browser worker, or TopHat authoritative results.
+- No `NVIDIA_API_KEY` in `safeEnv()`; provider credential stays in dedicated `auth.json` credential pool. Only `config.yaml` and `auth.json` are projected into private session homes; `auth.json` is never hashed into provider generation.
+- Worker never approves/rejects itself and never grants policy permissions. ChatGPT/native-CDP reviewer transport remains a separate qualification dimension.
+- Report evidence, not intent: no synthetic events, no fabricated receipts, no claiming ChatGPT/native-CDP was live-qualified.

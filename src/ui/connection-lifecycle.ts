@@ -8,6 +8,7 @@ import { approvalCenterId } from "./approval-center.js";
 import { renderApprovalNotification } from "./approval-notification.js";
 import { element } from "./ui-dom.js";
 import { renderPolicyApproval, renderPolicyGrants } from "./review-feedback.js";
+import { collectPendingHumanDecisions, renderDecisionCenterSummary } from "./features/decision-center/decision-center-view.js";
 import { queueSessionRehydration } from "./session-hydration.js";
 import { ensureSurface } from "./payload-mount.js";
 import type { WorkSessionViewState } from "./session-view-types.js";
@@ -238,8 +239,17 @@ export function renderApprovalCenterView(view: WorkSessionViewState): void {
   const section = element("section", { className: "tool-card agent" });
   section.append(
     element("div", { className: "tool-title", text: "Workspace approvals" }),
-    element("div", { className: "tool-label", text: `${view.policyApprovals.size} pending direct MCP operation(s)` }),
+    element("div", { className: "tool-label", text: `${view.policyApprovals.size} pending approval operation(s)` }),
   );
+  // First-class unified Human Decisions inbox: surface pending work-session
+  // reviews and open agent questions alongside policy approvals while keeping
+  // each backend authority distinct.
+  const otherDecisions = collectPendingHumanDecisions(host.getActiveWorkspaceId())
+    .filter((decision) => decision.kind !== "policy_approval");
+  const decisionPanel = renderDecisionCenterSummary(otherDecisions, {
+    onSelectSession: (workSessionId) => host.selectWorkSession(workSessionId),
+  });
+  if (decisionPanel) section.append(decisionPanel);
   if (view.policyApprovals.size === 0) {
     section.append(element("div", { className: "empty muted", text: "No pending approvals." }));
     // C.7: an unhealthy recovery state means the empty state may be a failed

@@ -27,6 +27,7 @@ const faultReportPath = resolve(process.env.KONTROL_BETA_FAULT_REPORT ?? join(ro
 const soakReportPath = resolve(process.env.KONTROL_BETA_SOAK_REPORT ?? join(root, "beta-soak.json"));
 const deploymentUptimeReceiptPath = resolve(process.env.KONTROL_BETA_DEPLOYMENT_UPTIME_RECEIPT ?? join(root, "deployment-uptime-qualification.json"));
 const externalCatalogReceiptPath = resolve(process.env.KONTROL_BETA_EXTERNAL_CATALOG_RECEIPT ?? join(root, "beta-external-catalog.json"));
+const operationalReceiptReportPath = resolve(process.env.KONTROL_OPERATIONAL_RECEIPT_REPORT ?? join(root, "beta-operational-receipts.json"));
 const minimumDeploymentUptimeHours = MINIMUM_DEPLOYMENT_UPTIME_MS / 3_600_000;
 const startedAt = new Date().toISOString();
 const receipt = {
@@ -333,6 +334,52 @@ try {
   }
 } finally {
   rmSync(buildRoot, { recursive: true, force: true });
+}
+
+// Combined gates require live operational evidence bound to the exact
+// immutable candidate build. A missing or stale receipt is a failure, not a
+// warning: local tests never substitute for a real WebUI/human/worker round trip.
+if (!codeOnly) {
+  const expectedToolSurface = receipt.candidate?.metadata?.toolSurfaceVersion
+    || process.env.KONTROL_EXPECTED_TOOL_SURFACE_VERSION
+    || undefined;
+  const operationalPass = await runPhase(
+    "operational-receipts",
+    process.execPath,
+    ["--import", "tsx", "scripts/operational-receipt-gate.ts"],
+    {
+      KONTROL_EXPECTED_BUILD_ID: receipt.candidate?.buildId ?? "",
+      ...(receipt.candidate?.metadata?.workspaceAppBuildId ? { KONTROL_EXPECTED_WORKSPACE_APP_BUILD_ID: receipt.candidate.metadata.workspaceAppBuildId } : {}),
+      ...(expectedToolSurface ? { KONTROL_EXPECTED_TOOL_SURFACE_VERSION: expectedToolSurface } : {}),
+      ...(process.env.KONTROL_QUALIFY_AGENT ? { KONTROL_QUALIFY_AGENT: process.env.KONTROL_QUALIFY_AGENT } : {}),
+      ...(process.env.KONTROL_QUALIFY_HANDOFF_FROM ? { KONTROL_QUALIFY_HANDOFF_FROM: process.env.KONTROL_QUALIFY_HANDOFF_FROM } : {}),
+      ...(process.env.KONTROL_QUALIFY_HANDOFF_TO ? { KONTROL_QUALIFY_HANDOFF_TO: process.env.KONTROL_QUALIFY_HANDOFF_TO } : {}),
+      ...(process.env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID ? { KONTROL_QUALIFY_WORKSPACE_SESSION_ID: process.env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID } : {}),
+      ...(process.env.KONTROL_DEPLOYMENT_PROFILE ? { KONTROL_DEPLOYMENT_PROFILE: process.env.KONTROL_DEPLOYMENT_PROFILE } : {}),
+      ...(process.env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT ? { KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT: process.env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT } : {}),
+      KONTROL_OPERATIONAL_RECEIPT_REPORT: operationalReceiptReportPath,
+      KONTROL_CONFIG_DIR: process.env.KONTROL_CONFIG_DIR,
+      KONTROL_STATE_DIR: process.env.KONTROL_STATE_DIR,
+      KONTROL_ALLOWED_ROOTS: process.env.KONTROL_ALLOWED_ROOTS,
+      KONTROL_OAUTH_OWNER_TOKEN: process.env.KONTROL_OAUTH_OWNER_TOKEN,
+    },
+  );
+  let operationalReport;
+  try {
+    operationalReport = JSON.parse(readFileSync(operationalReceiptReportPath, "utf8"));
+  } catch {
+    operationalReport = { status: "missing" };
+  }
+  receipt.operationalReceipts = operationalReport;
+  receipt.phases.push({
+    id: "operational-receipts-evidence",
+    command: `read ${operationalReceiptReportPath}`,
+    status: operationalPass && operationalReport.qualified === true ? "passed" : "failed",
+    qualified: operationalPass && operationalReport.qualified === true,
+    results: operationalReport.results,
+    finishedAt: new Date().toISOString(),
+  });
+  persist();
 }
 
 await runPhase("fault-matrix", process.execPath, ["scripts/beta-fault-matrix.mjs"], {

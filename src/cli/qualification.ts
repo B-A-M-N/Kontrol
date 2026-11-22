@@ -1,0 +1,983 @@
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { loadConfig } from "../config.js";
+import { openDatabase } from "../db/client.js";
+import { signWorkerToken, TOKEN_TTL_MS } from "../acp-worker-token.mjs";
+import {
+  QUALIFICATION_KINDS,
+  RuntimeQualificationReceiptStore,
+  validateQualificationReceiptEvidence,
+  type QualificationKind,
+} from "../qualification/runtime-receipts.js";
+import {
+  deriveAgentSubjectFingerprint,
+  deriveApprovalSubjectFingerprint,
+  deriveHandoffSubjectFingerprint,
+  deriveWebUiSubjectFingerprint,
+} from "../qualification/runtime-qualification.js";
+import { readMcpServerVersion } from "../mcp/tool-logging.js";
+import { readMcpToolSurface } from "../mcp/tool-names.js";
+
+function usage(): never {
+  console.log(
+    "usage: kontrol qualify import <receipt.json>"
+    + " | kontrol qualify list [kind]"
+    + " | kontrol qualify reviewed-task [--workspace <path>]"
+    + " | kontrol qualify human-controls [--workspace <path>]"
+    + " | kontrol qualify cancellation [--workspace <path>] [--agent <name>]"
+    + " | kontrol qualify handoff [--workspace <path>] --from <agentA> --to <agentB>"
+    + " | kontrol qualify agent-message [--workspace <path>] [--agent <name>]",
+  );
+  process.exit(2);
+}
+
+function flagValue(args: string[], name: string): string | undefined {
+  const idx = args.indexOf(name);
+  if (idx < 0) return undefined;
+  const val = args[idx + 1];
+  return val && !val.startsWith("--") ? val : undefined;
+}
+
+function recomputeSubjectFingerprintIfBound(raw: Record<string, unknown>, kind: QualificationKind, toolSurfaceVersion: string): string | undefined {
+  const buildId = typeof raw.buildId === "string" ? raw.buildId : undefined;
+  if (!buildId) return undefined;
+  const evidence = (raw.evidence && typeof raw.evidence === "object" ? raw.evidence : {}) as Record<string, unknown>;
+  if (kind === "workspace_app_human_control") {
+    return deriveApprovalSubjectFingerprint({
+      buildId,
+      toolSurfaceVersion,
+      workspaceAppBuildId: typeof evidence.workspaceAppBuildId === "string" ? evidence.workspaceAppBuildId : undefined,
+      browserAuthRevision: typeof raw.browserAuthRevision === "string" ? raw.browserAuthRevision : undefined,
+    });
+  }
+  if (kind === "webui_round_trip" && raw.browserProfileId) {
+    return deriveWebUiSubjectFingerprint({
+      buildId,
+      toolSurfaceVersion,
+      browserProfileId: String(raw.browserProfileId),
+      browserAuthRevision: raw.browserAuthRevision ? String(raw.browserAuthRevision) : undefined,
+      webuiProjectBindingId: raw.webuiProjectBindingId ? String(raw.webuiProjectBindingId) : undefined,
+      webuiProjectBindingRevision: raw.webuiProjectBindingRevision ? String(raw.webuiProjectBindingRevision) : undefined,
+      managedContextSha256: typeof evidence.managedContextSha256 === "string" ? evidence.managedContextSha256 : undefined,
+    });
+  }
+  if (kind === "worker_handoff" && typeof evidence.sourceAgentId === "string" && typeof evidence.destinationAgentId === "string") {
+    return deriveHandoffSubjectFingerprint({
+      buildId,
+      sourceAgentId: evidence.sourceAgentId,
+      sourceAgentGeneration: typeof evidence.sourceAgentGeneration === "string" ? evidence.sourceAgentGeneration : undefined,
+      sourceRuntimeGeneration: typeof evidence.sourceRuntimeGeneration === "string" ? evidence.sourceRuntimeGeneration : undefined,
+      sourceProvider: typeof evidence.sourceProvider === "string" ? evidence.sourceProvider : undefined,
+      sourceModel: typeof evidence.sourceModel === "string" ? evidence.sourceModel : undefined,
+      sourceProviderConfigSha256: typeof evidence.sourceProviderConfigSha256 === "string" ? evidence.sourceProviderConfigSha256 : undefined,
+      destinationAgentId: evidence.destinationAgentId,
+      destinationAgentGeneration: typeof evidence.destinationAgentGeneration === "string" ? evidence.destinationAgentGeneration : undefined,
+      destinationRuntimeGeneration: typeof evidence.destinationRuntimeGeneration === "string" ? evidence.destinationRuntimeGeneration : undefined,
+      destinationProvider: typeof evidence.destinationProvider === "string" ? evidence.destinationProvider : undefined,
+      destinationModel: typeof evidence.destinationModel === "string" ? evidence.destinationModel : undefined,
+      destinationProviderConfigSha256: typeof evidence.destinationProviderConfigSha256 === "string" ? evidence.destinationProviderConfigSha256 : undefined,
+      handoffContractVersion: typeof evidence.handoffContractVersion === "string" ? evidence.handoffContractVersion : "v1",
+    });
+  }
+  if (
+    (kind === "reviewed_task_real_agent" || kind === "worker_cancellation" || kind === "agent_message_round_trip")
+    && (raw.agentId || raw.provider || raw.model)
+  ) {
+    const exec = (evidence.execution && typeof evidence.execution === "object" ? evidence.execution : {}) as Record<string, unknown>;
+    return deriveAgentSubjectFingerprint(kind, {
+      buildId,
+      agentId: raw.agentId ? String(raw.agentId) : undefined,
+      agentGeneration: raw.agentGeneration ? String(raw.agentGeneration) : undefined,
+      runtimeGeneration: typeof exec.runtimeGeneration === "string"
+        ? exec.runtimeGeneration
+        : typeof evidence.runtimeGeneration === "string" ? evidence.runtimeGeneration : undefined,
+      provider: raw.provider ? String(raw.provider) : undefined,
+      model: raw.model ? String(raw.model) : undefined,
+      providerConfigSha256: raw.providerConfigSha256 ? String(raw.providerConfigSha256) : undefined,
+    });
+  }
+  return undefined;
+}
+
+/** Import an evidence file produced by a real UAT run. Validates per-kind
+ * schema, refuses credential-shaped content, refuses automated/non-human
+ * authority for human-control receipts, and independently recomputes subject
+ * fingerprints when material fields are present. */
+export function importQualificationReceipt(filePath: string, options?: { strict?: boolean }): Record<string, unknown> {
+  const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("receipt must be a JSON object");
+  if (!QUALIFICATION_KINDS.includes(raw.kind as QualificationKind)) {
+    throw new Error(`unknown qualification kind: ${String(raw.kind)}`);
+  }
+  const kind = raw.kind as QualificationKind;
+  for (const key of ["buildId", "subjectFingerprint", "evidence"]) {
+    if (!raw[key]) throw new Error(`receipt is missing ${key}`);
+  }
+  if (raw.status !== "passed" && raw.status !== "failed") throw new Error("receipt status must be passed or failed");
+  const serialised = JSON.stringify(raw);
+  if (/(api[_-]?key|access[_-]?token|nvidia[_-]?api|secret[_-]?value)/i.test(serialised)) {
+    throw new Error("receipt contains credential-shaped content; refusing to persist it");
+  }
+  const evidence = raw.evidence as Record<string, unknown>;
+  validateQualificationReceiptEvidence(kind, evidence, raw.status, { strict: options?.strict ?? false });
+
+  const config = loadConfig();
+  const toolSurfaceVersion = String(
+    raw.toolSurfaceVersion
+    ?? process.env.KONTROL_TOOL_SURFACE_VERSION
+    ?? readMcpToolSurface().version,
+  );
+  const recomputed = recomputeSubjectFingerprintIfBound(raw, kind, toolSurfaceVersion);
+  const declaredFp = String(raw.subjectFingerprint);
+  if (options?.strict && !/^[a-f0-9]{64}$/i.test(declaredFp)) {
+    throw new Error("strict receipt import requires a canonical 64-character SHA-256 subjectFingerprint");
+  }
+  if (recomputed && /^[a-f0-9]{64}$/i.test(declaredFp) && declaredFp !== recomputed) {
+    throw new Error(`receipt subjectFingerprint (${declaredFp}) does not match independently computed fingerprint (${recomputed})`);
+  }
+  const effectiveFingerprint = recomputed && /^[a-f0-9]{64}$/i.test(declaredFp) ? recomputed : declaredFp;
+
+  const db = openDatabase(config.stateDir);
+  try {
+    const store = new RuntimeQualificationReceiptStore(db.db);
+    const isStrict = options?.strict ?? true;
+    const receipt = store.record({
+      kind,
+      buildId: String(raw.buildId),
+      serverVersion: String(raw.serverVersion ?? readMcpServerVersion()),
+      toolSurfaceVersion,
+      subjectFingerprint: effectiveFingerprint,
+      status: raw.status,
+      assuranceClass: isStrict ? "strict_import" : "legacy_import",
+      evidence,
+      workspaceSessionId: raw.workspaceSessionId as string | undefined,
+      workSessionId: raw.workSessionId as string | undefined,
+      browserProfileId: raw.browserProfileId as string | undefined,
+      browserAuthRevision: raw.browserAuthRevision as string | undefined,
+      webuiProjectBindingId: raw.webuiProjectBindingId as string | undefined,
+      webuiProjectBindingRevision: raw.webuiProjectBindingRevision as string | undefined,
+      routeId: raw.routeId as string | undefined,
+      routeEpoch: raw.routeEpoch as number | undefined,
+      agentId: raw.agentId as string | undefined,
+      agentName: raw.agentName as string | undefined,
+      agentGeneration: raw.agentGeneration as string | undefined,
+      provider: raw.provider as string | undefined,
+      model: raw.model as string | undefined,
+      providerConfigSha256: raw.providerConfigSha256 as string | undefined,
+      createdAt: raw.createdAt as string | undefined,
+      expiresAt: raw.expiresAt as string | undefined,
+    }, { allowLegacy: !isStrict });
+    return {
+      id: receipt.id,
+      kind: receipt.kind,
+      buildId: receipt.buildId,
+      subjectFingerprint: receipt.subjectFingerprint,
+      status: receipt.status,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export function listQualificationReceipts(kind?: string): Record<string, unknown>[] {
+  if (kind && !QUALIFICATION_KINDS.includes(kind as QualificationKind)) throw new Error(`unknown qualification kind: ${kind}`);
+  const config = loadConfig();
+  const db = openDatabase(config.stateDir);
+  try {
+    return new RuntimeQualificationReceiptStore(db.db)
+      .list(kind as QualificationKind | undefined)
+      .map((receipt) => ({
+        id: receipt.id,
+        kind: receipt.kind,
+        buildId: receipt.buildId,
+        subjectFingerprint: receipt.subjectFingerprint,
+        status: receipt.status,
+        createdAt: receipt.createdAt,
+      }));
+  } finally {
+    db.close();
+  }
+}
+
+async function connectReviewerMcp(): Promise<{ client: Client; config: ReturnType<typeof loadConfig>; mcpUrl: string }> {
+  const config = loadConfig();
+  const reviewerSecret = process.env.KONTROL_ACP_REVIEWER_SECRET || config.acpReviewerSecret;
+  if (!reviewerSecret) throw new Error("KONTROL_ACP_REVIEWER_SECRET is required for live qualification.");
+  const mcpUrl = process.env.KONTROL_UAT_URL ?? `http://127.0.0.1:${config.port}/mcp`;
+  const client = new Client({ name: "kontrol-qualify-cli", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+    requestInit: {
+      headers: {
+        "x-kontrol-reviewer-token": reviewerSecret,
+        ...(process.env.KONTROL_TUNNEL_TOKEN ? { authorization: `Bearer ${process.env.KONTROL_TUNNEL_TOKEN}` } : {}),
+      },
+    },
+  });
+  await client.connect(transport);
+  return { client, config, mcpUrl };
+}
+
+async function callMcpTool(client: Client, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const res = await client.callTool({ name, arguments: args });
+  if ((res as { isError?: boolean }).isError) {
+    const msg = ((res as { content?: Array<{ text?: string }> }).content ?? []).map((c) => c.text ?? "").join(" ");
+    throw new Error(`${name}: ${msg || "tool error"}`);
+  }
+  return ((res as { structuredContent?: Record<string, unknown> }).structuredContent ?? res) as Record<string, unknown>;
+}
+
+/** Query the running server's authoritative build/surface/app identity and
+ * assert KONTROL_EXPECTED_BUILD_ID matches when set (never trust caller env
+ * as the source of build identity). */
+async function fetchLiveServerIdentity(client: Client, workspaceId?: string): Promise<{
+  buildId: string;
+  serverVersion: string;
+  toolSurfaceVersion: string;
+  workspaceAppBuildId?: string;
+  approvalSubjectFingerprint: string;
+  webuiSubject: Record<string, unknown>;
+}> {
+  const id = await callMcpTool(client, "get_runtime_qualification_identity", workspaceId ? { workspaceId } : {});
+  const buildId = String(id.buildId ?? "");
+  const serverVersion = String(id.serverVersion ?? "");
+  const toolSurfaceVersion = String(id.toolSurfaceVersion ?? "");
+  if (!buildId || buildId === "unknown") {
+    throw new Error("Running server did not report an immutable buildId; refusing to record qualification receipt.");
+  }
+  const expectedBuildId = process.env.KONTROL_EXPECTED_BUILD_ID;
+  if (expectedBuildId && expectedBuildId !== buildId) {
+    throw new Error(`Running server buildId (${buildId}) does not match KONTROL_EXPECTED_BUILD_ID (${expectedBuildId}).`);
+  }
+  return {
+    buildId,
+    serverVersion,
+    toolSurfaceVersion,
+    workspaceAppBuildId: typeof id.workspaceAppBuildId === "string" ? id.workspaceAppBuildId : undefined,
+    approvalSubjectFingerprint: String(id.approvalSubjectFingerprint ?? ""),
+    webuiSubject: (id.webuiSubject && typeof id.webuiSubject === "object" ? id.webuiSubject : {}) as Record<string, unknown>,
+  };
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Live `kontrol qualify human-controls`:
+ * Creates two harmless disposable policy approvals (Approve Once and Deny),
+ * waits for actual human interaction through the Workspace App, retries each
+ * exact operation with `approvalResumeId` to prove consequence (executed once
+ * on approve, blocked on deny), queries `approval_presentations` (never a
+ * nonexistent column), and rejects any webuiAutomation / webui_reviewer_token.
+ */
+export async function runQualifyHumanControls(args: string[]): Promise<Record<string, unknown>> {
+  const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? process.cwd());
+  const timeoutMs = Number(flagValue(args, "--timeout-ms") ?? 300_000);
+  const { client, config } = await connectReviewerMcp();
+
+  try {
+    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
+    if (!workspaceId) throw new Error("open_workspace returned no workspaceId");
+    const serverId = await fetchLiveServerIdentity(client, workspaceId);
+
+    const runPhase = async (phase: "approveOnce" | "deny", expectedEffect: "approve" | "deny") => {
+      const marker = `kontrol-human-control-${phase}-${Date.now()}`;
+      const command = `printf '%s\\n' '${marker}'`;
+      const requested = await callMcpTool(client, "bash", {
+        workspaceId,
+        command,
+      }).catch((err) => ({ status: "error", error: String(err) })) as Record<string, unknown>;
+
+      const approvalId = typeof requested.approvalId === "string" ? requested.approvalId : undefined;
+      if (!approvalId) {
+        throw new Error(
+          `Phase ${phase} did not trigger a pending policy approval (policy must be in 'ask' mode for qualification). Got: ${JSON.stringify(requested)}`,
+        );
+      }
+      console.error(`[qualify:human-controls] Phase "${phase}": approval ${approvalId} is pending. Please ${expectedEffect === "approve" ? "click 'Approve Once'" : "click 'Deny'"} in the real ChatGPT Workspace App.`);
+
+      const deadline = Date.now() + timeoutMs;
+      let sawDeliveryPending = false;
+      let sawPresented = false;
+      let sawAcknowledged = false;
+      let resolved = false;
+
+      while (Date.now() < deadline) {
+        const pending = await callMcpTool(client, "list_pending_approvals", { workspaceId });
+        const list = (pending.approvals as Array<Record<string, unknown>> | undefined) ?? [];
+        const match = list.find((a) => a.approvalId === approvalId || a.id === approvalId);
+        if (match) {
+          const pState = (match.presentation as Record<string, unknown> | undefined)?.state;
+          if (pState === "delivery_pending") sawDeliveryPending = true;
+          if (pState === "presented") sawPresented = true;
+          if (pState === "acknowledged") sawAcknowledged = true;
+        } else {
+          resolved = true;
+          break;
+        }
+        await sleep(1_500);
+      }
+      if (!resolved) throw new Error(`Timed out waiting for human decision on ${approvalId} (${phase})`);
+
+      // Retry the exact operation with `approvalResumeId` to verify actual consequence!
+      let operationConsequenceVerified = false;
+      const retryRaw = await client.callTool({
+        name: "bash",
+        arguments: { workspaceId, command, approvalResumeId: approvalId },
+      });
+      const retryText = ((retryRaw as { content?: Array<{ text?: string }> }).content ?? []).map((c) => c.text ?? "").join("\n");
+      const retryStructured = (retryRaw as { structuredContent?: Record<string, unknown> }).structuredContent;
+      if (expectedEffect === "approve") {
+        if ((retryRaw as { isError?: boolean }).isError || !retryText.includes(marker)) {
+          throw new Error(`Approved operation ${approvalId} did not execute its expected marker on retry: ${retryText.slice(0, 300)}`);
+        }
+        operationConsequenceVerified = true;
+      } else {
+        const wasDenied = Boolean((retryRaw as { isError?: boolean }).isError)
+          || retryStructured?.status === "policy_denied"
+          || /denied/i.test(retryText);
+        if (!wasDenied || retryText.includes(marker)) {
+          throw new Error(`Denied operation ${approvalId} was not blocked on retry: ${retryText.slice(0, 300)}`);
+        }
+        operationConsequenceVerified = true;
+      }
+
+      // Verify durable presentation & authority records by joining `approval_presentations`.
+      const db = openDatabase(config.stateDir);
+      try {
+        const row = db.sqlite.prepare(`
+          select ar.status, ar.resolution_json,
+                 ap.state as presentation_state,
+                 ap.delivery_requested_at, ap.presented_at, ap.acknowledged_at, ap.decision_committed_at,
+                 ap.reviewer_context_id, ap.delivery_correlation_id, ap.presentation_correlation_id
+            from approval_requests ar
+            left join approval_presentations ap on ap.approval_id = ar.id
+           where ar.id = ?
+        `).get(approvalId) as Record<string, unknown> | undefined;
+        const resolution = typeof row?.resolution_json === "string" ? JSON.parse(row.resolution_json) as Record<string, unknown> : {};
+        if (resolution.webuiAutomation === true || resolution.authSource === "webui_reviewer_token") {
+          throw new Error(`Rejected non-human approval authority on ${approvalId}: webuiAutomation/webui_reviewer_token is forbidden for human-control qualification.`);
+        }
+        if (expectedEffect === "approve" && row?.status !== "approved") {
+          throw new Error(`Expected approval ${approvalId} to be approved, got ${String(row?.status ?? "missing")}`);
+        }
+        if (expectedEffect === "deny" && row?.status !== "denied") {
+          throw new Error(`Expected approval ${approvalId} to be denied, got ${String(row?.status ?? "missing")}`);
+        }
+        const effectiveSawPresented = sawPresented || Boolean(row?.presented_at);
+        const effectiveSawAcknowledged = sawAcknowledged || Boolean(row?.acknowledged_at);
+        const committedAt = typeof row?.decision_committed_at === "string" && row.decision_committed_at.trim().length > 0
+          ? row.decision_committed_at
+          : undefined;
+        if (!effectiveSawPresented || !effectiveSawAcknowledged || !committedAt) {
+          throw new Error(
+            `Phase ${phase} did not prove real Workspace App presentation lifecycle for ${approvalId} `
+            + `(sawPresented=${effectiveSawPresented}, sawAcknowledged=${effectiveSawAcknowledged}, decisionCommittedAt=${String(committedAt ?? "missing")}).`,
+          );
+        }
+        return {
+          approvalId,
+          status: row?.status,
+          presentationState: row?.presentation_state,
+          sawDeliveryPending: sawDeliveryPending || Boolean(row?.delivery_requested_at),
+          sawPresented: effectiveSawPresented,
+          sawAcknowledged: effectiveSawAcknowledged,
+          decisionCommittedAt: committedAt,
+          deliveryCorrelationId: row?.delivery_correlation_id ?? undefined,
+          presentationCorrelationId: row?.presentation_correlation_id ?? undefined,
+          reviewerContextId: row?.reviewer_context_id ?? undefined,
+          selectedOption: resolution.decision ?? resolution.optionId,
+          authSource: resolution.authSource ?? "human_reviewer",
+          webuiAutomation: false,
+          operationConsequenceVerified,
+        };
+      } finally {
+        db.close();
+      }
+    };
+
+    const approveOnce = await runPhase("approveOnce", "approve");
+    const deny = await runPhase("deny", "deny");
+
+    const receiptPath = join(config.stateDir, "qualification", "workspace-app-human-control-receipt.json");
+    mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
+    const payload = {
+      kind: "workspace_app_human_control" as const,
+      buildId: serverId.buildId,
+      serverVersion: serverId.serverVersion,
+      toolSurfaceVersion: serverId.toolSurfaceVersion,
+      subjectFingerprint: serverId.approvalSubjectFingerprint,
+      status: "passed" as const,
+      workspaceSessionId: workspaceId,
+      browserAuthRevision: typeof serverId.webuiSubject.browserAuthRevision === "string"
+        ? serverId.webuiSubject.browserAuthRevision
+        : undefined,
+      evidence: {
+        workspaceAppBuildId: serverId.workspaceAppBuildId,
+        approveOnce,
+        deny,
+        webuiAutomation: false,
+      },
+    };
+    writeFileSync(receiptPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+    return importQualificationReceipt(receiptPath, { strict: true });
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Live `kontrol qualify cancellation`:
+ * Creates a real delegated run, waits for observed `in_progress` + `running`
+ * state, cancels it, records actual observed states, verifies workspace lease
+ * release, and emits a `worker_cancellation` receipt bound to live identity.
+ */
+export async function runQualifyCancellation(args: string[]): Promise<Record<string, unknown>> {
+  const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
+  const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
+  const { client, config } = await connectReviewerMcp();
+
+  try {
+    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
+    const serverId = await fetchLiveServerIdentity(client, workspaceId);
+
+    const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
+      task: "Run a long-running hold check (`npm run uat:hold` or sleep 60) so cancellation can be qualified while active.",
+      workspaceId,
+      agentName,
+      dispatchIntent: "required_delegate",
+      completionPolicy: "webui_approval_required",
+      clientMutationId: `qualify-cancel-${Date.now()}`,
+    });
+    const workSessionId = String(dispatched.workSessionId ?? "");
+    if (!workSessionId) throw new Error("submit_to_coding_agent returned no workSessionId");
+
+    const observedStates: string[] = [];
+    const noteState = (s: unknown) => {
+      if (typeof s === "string" && s.length > 0 && observedStates[observedStates.length - 1] !== s) {
+        observedStates.push(s);
+      }
+    };
+
+    const activeDeadline = Date.now() + 120_000;
+    let sawRunning = false;
+    let execution: Record<string, unknown> | undefined;
+    while (Date.now() < activeDeadline) {
+      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+      noteState(snap.status);
+      execution = snap.execution as Record<string, unknown> | undefined;
+      if (snap.status === "in_progress" && execution?.executionState === "running") {
+        sawRunning = true;
+        break;
+      }
+      await sleep(2_000);
+    }
+    if (!sawRunning || !execution) {
+      throw new Error(`Worker never reached active running state on ${workSessionId} (observed: ${observedStates.join(" -> ")})`);
+    }
+
+    await callMcpTool(client, "cancel_work_session", {
+      sessionId: workSessionId,
+      clientMutationId: `qualify-cancel-stop-${Date.now()}`,
+    });
+
+    const terminalDeadline = Date.now() + 120_000;
+    let reachedCancelled = false;
+    while (Date.now() < terminalDeadline) {
+      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+      noteState(snap.status);
+      if (snap.status === "cancelled") {
+        reachedCancelled = true;
+        break;
+      }
+      await sleep(2_000);
+    }
+    if (!reachedCancelled) {
+      throw new Error(`Work session ${workSessionId} did not reach terminal cancelled state (observed: ${observedStates.join(" -> ")})`);
+    }
+
+    // Verify workspace lease for this work session is released in SQLite.
+    const db = openDatabase(config.stateDir);
+    let leaseReleased = false;
+    try {
+      const lease = db.sqlite.prepare("select id from workspace_leases where work_session_id = ?").get(workSessionId);
+      leaseReleased = !lease;
+    } finally {
+      db.close();
+    }
+    if (!leaseReleased) {
+      throw new Error(`Workspace lease for cancelled work session ${workSessionId} is still held.`);
+    }
+
+    const subjectFp = deriveAgentSubjectFingerprint("worker_cancellation", {
+      buildId: serverId.buildId,
+      agentId: typeof execution.agentId === "string" ? execution.agentId : undefined,
+      agentGeneration: typeof execution.adapterGeneration === "string" ? execution.adapterGeneration : undefined,
+      runtimeGeneration: typeof execution.runtimeGeneration === "string" ? execution.runtimeGeneration : undefined,
+      provider: typeof execution.provider === "string" ? execution.provider : undefined,
+      model: typeof execution.model === "string" ? execution.model : undefined,
+      providerConfigSha256: typeof execution.providerConfigSha256 === "string" ? execution.providerConfigSha256 : undefined,
+    });
+    const dbCancel = openDatabase(config.stateDir);
+    let remoteTerminationConfirmed = false;
+    let staleAttemptRejected = false;
+    try {
+      const runRow = dbCancel.sqlite.prepare("select run_id, status, finished_at, attempt_number, agent_id from acp_runs where work_session_id = ? order by created_at desc limit 1")
+        .get(workSessionId) as { run_id?: string; status?: string; finished_at?: string | null; attempt_number?: number; agent_id?: string } | undefined;
+      const attemptRow = runRow?.run_id
+        ? dbCancel.sqlite.prepare("select dispatch_idempotency_key, attempt_number, agent_id from acp_run_dispatch_attempts where run_id = ? order by attempt_number desc limit 1")
+            .get(runRow.run_id) as { dispatch_idempotency_key?: string; attempt_number?: number; agent_id?: string } | undefined
+        : undefined;
+      remoteTerminationConfirmed = Boolean(runRow && runRow.status === "cancelled" && runRow.finished_at);
+      // Probe with a real v2 worker token bound to the cancelled run/attempt/agent
+      // and verify the live server rejects it.
+      const agentSecret = process.env.KONTROL_ACP_AGENT_SECRET || config.acpAgentSecret;
+      if (agentSecret && runRow?.run_id && (attemptRow?.agent_id || runRow.agent_id)) {
+        const staleToken = signWorkerToken({
+          tokenVersion: 2,
+          role: "worker",
+          workSessionId,
+          workspaceSessionId: workspaceId,
+          runId: runRow.run_id,
+          attemptNumber: attemptRow?.attempt_number ?? runRow.attempt_number ?? 1,
+          agentId: attemptRow?.agent_id ?? runRow.agent_id,
+          ...(attemptRow?.dispatch_idempotency_key ? { dispatchIdempotencyKey: attemptRow.dispatch_idempotency_key } : {}),
+          exp: Date.now() + TOKEN_TTL_MS,
+        }, agentSecret);
+        const mcpUrl = process.env.KONTROL_UAT_URL ?? `http://127.0.0.1:${config.port}/mcp`;
+        const staleClient = new Client({ name: "kontrol-qualify-stale-probe", version: "1.0.0" });
+        const staleTransport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+          requestInit: { headers: { "x-kontrol-worker-token": staleToken } },
+        });
+        try {
+          await staleClient.connect(staleTransport);
+          const probe = await staleClient.callTool({
+            name: "post_agent_message",
+            arguments: { sessionId: workSessionId, kind: "note", title: "stale", body: "must fail" },
+          });
+          staleAttemptRejected = Boolean((probe as { isError?: boolean }).isError);
+        } catch {
+          // Connection / auth rejection for fenced stale v2 worker token counts as rejected.
+          staleAttemptRejected = true;
+        } finally {
+          await staleClient.close().catch(() => undefined);
+        }
+      }
+    } finally {
+      dbCancel.close();
+    }
+    if (!remoteTerminationConfirmed || !staleAttemptRejected) {
+      throw new Error(`Cancellation qualification did not confirm remote termination (${remoteTerminationConfirmed}) and stale attempt rejection (${staleAttemptRejected})`);
+    }
+    const receiptPath = join(config.stateDir, "qualification", "worker-cancellation-receipt.json");
+    mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
+    writeFileSync(receiptPath, `${JSON.stringify({
+      kind: "worker_cancellation",
+      buildId: serverId.buildId,
+      serverVersion: serverId.serverVersion,
+      toolSurfaceVersion: serverId.toolSurfaceVersion,
+      subjectFingerprint: subjectFp,
+      status: "passed",
+      workspaceSessionId: workspaceId,
+      workSessionId,
+      agentId: execution.agentId,
+      agentName: execution.agentName,
+      agentGeneration: execution.adapterGeneration,
+      provider: execution.provider,
+      model: execution.model,
+      providerConfigSha256: execution.providerConfigSha256,
+      evidence: {
+        workSessionId,
+        observedStates,
+        leaseReleased,
+        remoteTerminationConfirmed,
+        staleAttemptRejected,
+        executionIdentitySha256: execution.executionIdentitySha256,
+        execution,
+      },
+    }, null, 2)}\n`, { mode: 0o600 });
+    return importQualificationReceipt(receiptPath, { strict: true });
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Live `kontrol qualify handoff`:
+ * Exercises two actual registered agents (from -> submission -> Request Changes
+ * -> handoff -> committed transfer -> to -> new submission), verifies
+ * `handoffTransfer.state === "committed"`, and binds the receipt to BOTH
+ * source and destination identities via `deriveHandoffSubjectFingerprint`.
+ */
+export async function runQualifyHandoff(args: string[]): Promise<Record<string, unknown>> {
+  const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
+  const fromAgent = flagValue(args, "--from") ?? "cli-coding-agent";
+  const toAgent = flagValue(args, "--to") ?? "hermes-agent";
+  const { client, config } = await connectReviewerMcp();
+
+  try {
+    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
+    const serverId = await fetchLiveServerIdentity(client, workspaceId);
+
+    const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
+      task: "Inspect the workspace without editing files and submit for review.",
+      workspaceId,
+      agentName: fromAgent,
+      dispatchIntent: "required_delegate",
+      completionPolicy: "webui_approval_required",
+      clientMutationId: `qualify-handoff-start-${Date.now()}`,
+    });
+    const workSessionId = String(dispatched.workSessionId ?? "");
+
+    const waitSub = async (num: number) => {
+      const deadline = Date.now() + 600_000;
+      while (Date.now() < deadline) {
+        const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+        const sub = snap.latestSubmission as Record<string, unknown> | undefined;
+        if (snap.status === "awaiting_review" && sub && Number(sub.submissionNumber) === num) return { snap, sub };
+        await sleep(3_000);
+      }
+      throw new Error(`Timed out waiting for submission #${num} during handoff qualification`);
+    };
+
+    const first = await waitSub(1);
+    const sourceExec = first.snap.execution as Record<string, unknown> | undefined;
+
+    await callMcpTool(client, "provide_review_feedback", {
+      sessionId: workSessionId,
+      submissionId: String(first.sub.submissionId),
+      diffSha256: String(first.sub.diffSha256 ?? ""),
+      reviewEpoch: Number(first.sub.reviewEpoch ?? 1),
+      verdict: "changes_requested",
+      comments: "Handoff qualification: request changes before transferring to destination agent.",
+      clientMutationId: `qualify-handoff-cr-${Date.now()}`,
+    });
+
+    await callMcpTool(client, "handoff_work_session", {
+      sessionId: workSessionId,
+      toAgent,
+      reason: "Live handoff qualification",
+      clientMutationId: `qualify-handoff-tx-${Date.now()}`,
+    });
+
+    const second = await waitSub(2);
+    const destExec = second.snap.execution as Record<string, unknown> | undefined;
+    const handoffTransfer = second.snap.handoffTransfer as Record<string, unknown> | undefined;
+    if (!sourceExec?.agentId || !destExec?.agentId || sourceExec.agentId === destExec.agentId) {
+      throw new Error(`Handoff qualification requires two distinct agent identities (source=${String(sourceExec?.agentId)}, dest=${String(destExec?.agentId)})`);
+    }
+    if (handoffTransfer?.state !== "committed") {
+      throw new Error(`Handoff transfer must reach committed state (observed: ${String(handoffTransfer?.state ?? "missing")})`);
+    }
+
+    // Verify durable handoff context packet SHA, exact destination agentId, and
+    // real stale-source v2 worker token rejection after handoff commit.
+    const dbHandoff = openDatabase(config.stateDir);
+    let contextPacketShaVerified = false;
+    let staleSourceRejected = false;
+    try {
+      const handoffRow = dbHandoff.sqlite.prepare(
+        "select payload_json from event_log where session_id = ? and type = 'session.handoff' order by seq desc limit 1",
+      ).get(workSessionId) as { payload_json?: string } | undefined;
+      const handoffPayload = handoffRow?.payload_json ? JSON.parse(handoffRow.payload_json) as Record<string, unknown> : undefined;
+      const transferId = typeof handoffPayload?.transferId === "string" ? handoffPayload.transferId : undefined;
+      const expectedToAgentId = typeof handoffPayload?.toAgentId === "string" ? handoffPayload.toAgentId : undefined;
+
+      const ctxRows = dbHandoff.sqlite.prepare(
+        "select payload_json from event_log where session_id = ? and type = 'session.handoff.context' order by seq desc limit 5",
+      ).all(workSessionId) as Array<{ payload_json?: string }>;
+      for (const row of ctxRows) {
+        if (!row.payload_json) continue;
+        const ctxPayload = JSON.parse(row.payload_json) as Record<string, unknown>;
+        if (transferId && ctxPayload.transferId !== transferId) continue;
+        const sha = typeof ctxPayload.contextTransferSha256 === "string" ? ctxPayload.contextTransferSha256 : undefined;
+        const packet = ctxPayload.contextTransferPacket;
+        if (sha && packet && typeof packet === "object") {
+          const recomputed = createHash("sha256").update(JSON.stringify(packet), "utf8").digest("hex");
+          contextPacketShaVerified = recomputed === sha;
+          break;
+        }
+      }
+
+      const runRow = dbHandoff.sqlite.prepare(
+        "select run_id from acp_runs where work_session_id = ? order by created_at desc limit 1",
+      ).get(workSessionId) as { run_id?: string } | undefined;
+      const attemptRows = runRow?.run_id
+        ? dbHandoff.sqlite.prepare(
+            "select agent_id, attempt_number, dispatch_idempotency_key from acp_run_dispatch_attempts where run_id = ? order by attempt_number desc limit 2",
+          ).all(runRow.run_id) as Array<{ agent_id?: string; attempt_number?: number; dispatch_idempotency_key?: string }>
+        : [];
+      const destMatchesHandoff = Boolean(
+        attemptRows[0]?.agent_id === String(destExec.agentId)
+        && (!expectedToAgentId || attemptRows[0]?.agent_id === expectedToAgentId),
+      );
+      const sourceAttempt = attemptRows.find((a) => a.agent_id === String(sourceExec.agentId));
+      const agentSecret = process.env.KONTROL_ACP_AGENT_SECRET || config.acpAgentSecret;
+      if (destMatchesHandoff && runRow?.run_id && sourceAttempt?.agent_id && agentSecret) {
+        const staleSourceToken = signWorkerToken({
+          tokenVersion: 2,
+          role: "worker",
+          workSessionId,
+          workspaceSessionId: workspaceId,
+          runId: runRow.run_id,
+          attemptNumber: sourceAttempt.attempt_number ?? 1,
+          agentId: sourceAttempt.agent_id,
+          ...(sourceAttempt.dispatch_idempotency_key ? { dispatchIdempotencyKey: sourceAttempt.dispatch_idempotency_key } : {}),
+          exp: Date.now() + TOKEN_TTL_MS,
+        }, agentSecret);
+        const mcpUrl = process.env.KONTROL_UAT_URL ?? `http://127.0.0.1:${config.port}/mcp`;
+        const staleClient = new Client({ name: "kontrol-qualify-stale-source", version: "1.0.0" });
+        const staleTransport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+          requestInit: { headers: { "x-kontrol-worker-token": staleSourceToken } },
+        });
+        try {
+          await staleClient.connect(staleTransport);
+          const probe = await staleClient.callTool({
+            name: "post_agent_message",
+            arguments: { sessionId: workSessionId, kind: "note", title: "stale source", body: "must fail" },
+          });
+          staleSourceRejected = Boolean((probe as { isError?: boolean }).isError);
+        } catch {
+          staleSourceRejected = true;
+        } finally {
+          await staleClient.close().catch(() => undefined);
+        }
+      }
+    } finally {
+      dbHandoff.close();
+    }
+    if (!contextPacketShaVerified || !staleSourceRejected) {
+      throw new Error(`Handoff qualification failed isolation verification (contextPacketShaVerified=${contextPacketShaVerified}, staleSourceRejected=${staleSourceRejected})`);
+    }
+
+    const subjectFp = deriveHandoffSubjectFingerprint({
+      buildId: serverId.buildId,
+      sourceAgentId: String(sourceExec.agentId),
+      sourceAgentGeneration: typeof sourceExec.adapterGeneration === "string" ? sourceExec.adapterGeneration : undefined,
+      sourceRuntimeGeneration: typeof sourceExec.runtimeGeneration === "string" ? sourceExec.runtimeGeneration : undefined,
+      sourceProvider: typeof sourceExec.provider === "string" ? sourceExec.provider : undefined,
+      sourceModel: typeof sourceExec.model === "string" ? sourceExec.model : undefined,
+      sourceProviderConfigSha256: typeof sourceExec.providerConfigSha256 === "string" ? sourceExec.providerConfigSha256 : undefined,
+      destinationAgentId: String(destExec.agentId),
+      destinationAgentGeneration: typeof destExec.adapterGeneration === "string" ? destExec.adapterGeneration : undefined,
+      destinationRuntimeGeneration: typeof destExec.runtimeGeneration === "string" ? destExec.runtimeGeneration : undefined,
+      destinationProvider: typeof destExec.provider === "string" ? destExec.provider : undefined,
+      destinationModel: typeof destExec.model === "string" ? destExec.model : undefined,
+      destinationProviderConfigSha256: typeof destExec.providerConfigSha256 === "string" ? destExec.providerConfigSha256 : undefined,
+      handoffContractVersion: "v1",
+    });
+    const receiptPath = join(config.stateDir, "qualification", "worker-handoff-receipt.json");
+    mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
+    writeFileSync(receiptPath, `${JSON.stringify({
+      kind: "worker_handoff",
+      buildId: serverId.buildId,
+      serverVersion: serverId.serverVersion,
+      toolSurfaceVersion: serverId.toolSurfaceVersion,
+      subjectFingerprint: subjectFp,
+      status: "passed",
+      workspaceSessionId: workspaceId,
+      workSessionId,
+      agentId: destExec.agentId,
+      agentName: destExec.agentName,
+      agentGeneration: destExec.adapterGeneration,
+      provider: destExec.provider,
+      model: destExec.model,
+      providerConfigSha256: destExec.providerConfigSha256,
+      evidence: {
+        workSessionId,
+        sourceAgentId: sourceExec.agentId,
+        sourceAgentGeneration: sourceExec.adapterGeneration,
+        sourceRuntimeGeneration: sourceExec.runtimeGeneration,
+        sourceProvider: sourceExec.provider,
+        sourceModel: sourceExec.model,
+        sourceProviderConfigSha256: sourceExec.providerConfigSha256,
+        sourceExecutionIdentitySha256: sourceExec.executionIdentitySha256,
+        destinationAgentId: destExec.agentId,
+        destinationAgentGeneration: destExec.adapterGeneration,
+        destinationRuntimeGeneration: destExec.runtimeGeneration,
+        destinationProvider: destExec.provider,
+        destinationModel: destExec.model,
+        destinationProviderConfigSha256: destExec.providerConfigSha256,
+        destinationExecutionIdentitySha256: destExec.executionIdentitySha256,
+        handoffContractVersion: "v1",
+        committed: true,
+        contextPacketShaVerified,
+        staleSourceRejected,
+        firstSubmissionId: first.sub.submissionId,
+        secondSubmissionId: second.sub.submissionId,
+        destinationSubmissionId: second.sub.submissionId,
+        handoffTransfer,
+      },
+    }, null, 2)}\n`, { mode: 0o600 });
+    return importQualificationReceipt(receiptPath, { strict: true });
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Live `kontrol qualify agent-message`:
+ * Dispatches a worker instructed to ask a clarifying question via
+ * `kontrol worker ask`, resolves it via `resolve_agent_message`, verifies
+ * worker acknowledgement, and records an `agent_message_round_trip` receipt.
+ */
+export async function runQualifyAgentMessage(args: string[]): Promise<Record<string, unknown>> {
+  const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
+  const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
+  const { client, config } = await connectReviewerMcp();
+
+  try {
+    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
+    const serverId = await fetchLiveServerIdentity(client, workspaceId);
+
+    const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
+      task: "Ask the reviewer which target environment to use via `kontrol worker ask --body \"Which environment?\"`, await the reply via `kontrol worker await-reply`, acknowledge it via `kontrol worker ack`, and then complete the turn.",
+      workspaceId,
+      agentName,
+      dispatchIntent: "required_delegate",
+      completionPolicy: "webui_approval_required",
+      clientMutationId: `qualify-msg-${Date.now()}`,
+    });
+    const workSessionId = String(dispatched.workSessionId ?? "");
+
+    const deadline = Date.now() + 300_000;
+    let messageId: string | undefined;
+    let postedAt: string | undefined;
+    let execution: Record<string, unknown> | undefined;
+    while (Date.now() < deadline) {
+      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+      execution = snap.execution as Record<string, unknown> | undefined;
+      const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
+      const open = msgs.find((m) => m.status === "open");
+      if (open && typeof open.messageId === "string") {
+        messageId = open.messageId;
+        postedAt = typeof open.createdAt === "string" ? open.createdAt : new Date().toISOString();
+        break;
+      }
+      await sleep(2_000);
+    }
+    if (!messageId) throw new Error(`Worker did not post an agent message on ${workSessionId}`);
+
+    const resolved = await callMcpTool(client, "resolve_agent_message", {
+      sessionId: workSessionId,
+      messageId,
+      reply: "Use staging.",
+      clientMutationId: `qualify-msg-reply-${Date.now()}`,
+    });
+    const replyDeliveredAt = new Date().toISOString();
+
+    const ackDeadline = Date.now() + 180_000;
+    let acknowledged = false;
+    let acknowledgedAt: string | undefined;
+    while (Date.now() < ackDeadline) {
+      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+      const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
+      const target = msgs.find((m) => m.messageId === messageId);
+      if (target?.replyStatus === "acknowledged") {
+        acknowledged = true;
+        acknowledgedAt = new Date().toISOString();
+        break;
+      }
+      await sleep(2_000);
+    }
+    if (!acknowledged) throw new Error(`Worker did not acknowledge reply ${String(resolved.replyId ?? "")}`);
+
+    const subjectFp = deriveAgentSubjectFingerprint("agent_message_round_trip", {
+      buildId: serverId.buildId,
+      agentId: typeof execution?.agentId === "string" ? execution.agentId : undefined,
+      agentGeneration: typeof execution?.adapterGeneration === "string" ? execution.adapterGeneration : undefined,
+      runtimeGeneration: typeof execution?.runtimeGeneration === "string" ? execution.runtimeGeneration : undefined,
+      provider: typeof execution?.provider === "string" ? execution.provider : undefined,
+      model: typeof execution?.model === "string" ? execution.model : undefined,
+      providerConfigSha256: typeof execution?.providerConfigSha256 === "string" ? execution.providerConfigSha256 : undefined,
+    });
+    const receiptPath = join(config.stateDir, "qualification", "agent-message-round-trip-receipt.json");
+    mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
+    writeFileSync(receiptPath, `${JSON.stringify({
+      kind: "agent_message_round_trip",
+      buildId: serverId.buildId,
+      serverVersion: serverId.serverVersion,
+      toolSurfaceVersion: serverId.toolSurfaceVersion,
+      subjectFingerprint: subjectFp,
+      status: "passed",
+      workspaceSessionId: workspaceId,
+      workSessionId,
+      agentId: execution?.agentId,
+      agentName: execution?.agentName,
+      agentGeneration: execution?.adapterGeneration,
+      provider: execution?.provider,
+      model: execution?.model,
+      providerConfigSha256: execution?.providerConfigSha256,
+      evidence: {
+        workSessionId,
+        messageId,
+        replyId: resolved.replyId,
+        replyAcknowledged: true,
+        postedAt,
+        replyDeliveredAt,
+        acknowledgedAt,
+        execution,
+      },
+    }, null, 2)}\n`, { mode: 0o600 });
+    return importQualificationReceipt(receiptPath, { strict: true });
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
+export function runQualifyReviewedTask(args: string[]): Record<string, unknown> {
+  const config = loadConfig();
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const scriptPath = join(repoRoot, "scripts", "live-reviewed-task-uat.mjs");
+  const receiptPath = join(config.stateDir, "qualification", "reviewed-task-uat-receipt.json");
+  const workspaceArg = flagValue(args, "--workspace");
+  execFileSync(process.execPath, [scriptPath], {
+    cwd: repoRoot,
+    env: {
+      ...process.env,
+      ...(workspaceArg ? { KONTROL_UAT_WORKSPACE: resolve(workspaceArg) } : {}),
+      KONTROL_REVIEWED_TASK_RECEIPT: receiptPath,
+    },
+    stdio: "inherit",
+  });
+  return importQualificationReceipt(receiptPath, { strict: true });
+}
+
+export async function runQualificationCommand(args: string[]): Promise<void> {
+  const [sub, value] = args;
+  if (sub === "import" && value) {
+    console.log(JSON.stringify(importQualificationReceipt(value, { strict: !args.includes("--allow-legacy") }), null, 2));
+    return;
+  }
+  if (sub === "list") {
+    console.log(JSON.stringify(listQualificationReceipts(value), null, 2));
+    return;
+  }
+  if (sub === "reviewed-task") {
+    console.log(JSON.stringify(runQualifyReviewedTask(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "human-controls") {
+    console.log(JSON.stringify(await runQualifyHumanControls(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "cancellation") {
+    console.log(JSON.stringify(await runQualifyCancellation(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "handoff") {
+    console.log(JSON.stringify(await runQualifyHandoff(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "agent-message") {
+    console.log(JSON.stringify(await runQualifyAgentMessage(args.slice(1)), null, 2));
+    return;
+  }
+  usage();
+}

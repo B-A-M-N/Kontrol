@@ -2,6 +2,7 @@ import { DEFAULT_CLAIM_LEASE_MS } from "../continuation.js";
 import type { DispatchOutboxEvent, OutboxClaim } from "../dispatch-outbox.js";
 import { lookupPeerDispatch } from "../acp-gateway.js";
 import type { BridgeConfig } from "./context.js";
+import { resolveBoundExecutionTarget } from "./execution-target.js";
 import { acquireCheckoutModifyLease, checkoutLeaseMetadata } from "./shared.js";
 
 export interface ReplyDispatcher {
@@ -19,28 +20,13 @@ const claimOf = (event: DispatchOutboxEvent): OutboxClaim => ({ eventId: event.i
 /** Resolve the worker that currently owns the logical run after any transfer.
  * A run's agentName is its immutable origin identity and cannot route replies. */
 export function resolveReplyDispatchTarget(config: BridgeConfig, runId: string, workSessionId: string) {
-  const run = config.agentRegistry.getRun(runId);
-  if (!run || run.workSessionId !== workSessionId) return undefined;
-  const attempt = config.agentRegistry.getLatestDispatchAttemptForRun(runId);
-  if (!attempt || attempt.runId !== runId || !attempt.agentId || attempt.status !== "accepted") return undefined;
-  const sessionEvents = config.eventStore.getEventsForSession(workSessionId);
-  const handoff = sessionEvents.filter((event) => event.type === "session.handoff"
-    && (event.payload as Record<string, unknown>).runId === runId).at(-1);
-  if (handoff) {
-    const payload = handoff.payload as Record<string, unknown>;
-    const transferId = payload.transferId;
-    if (typeof transferId !== "string") return undefined;
-    const currentState = sessionEvents.filter((event) => event.type === "session.handoff.state"
-      && (event.payload as Record<string, unknown>).transferId === transferId).at(-1)?.payload as Record<string, unknown> | undefined;
-    if (currentState?.state !== "committed") return undefined;
-  }
-  const agent = config.agentRegistry.listAlive().find((candidate) => candidate.id === attempt.agentId);
-  if (!agent) return undefined;
-  if (handoff) {
-    const toAgent = (handoff.payload as Record<string, unknown>).toAgent;
-    if (typeof toAgent !== "string" || agent.name !== toAgent) return undefined;
-  }
-  return agent;
+  const resolved = resolveBoundExecutionTarget({
+    config,
+    runId,
+    workSessionId,
+    enforceCommittedHandoff: true,
+  });
+  return resolved.ok ? resolved.agent : undefined;
 }
 
 export function createReplyDispatcher(config: BridgeConfig): ReplyDispatcher {
@@ -191,12 +177,21 @@ export function createReplyDispatcher(config: BridgeConfig): ReplyDispatcher {
             agentUrl: agentForRun.url,
             adapterSecret: config.adapterSecret,
             dispatchIdempotencyKey: dispatchKey,
+            expectedAgentId: priorAttempt.agentId ?? agentForRun.id,
           });
         } catch {
           return "deferred";
         }
         if (lookup.status === "found" && lookup.remoteRunId) {
-          config.agentRegistry.updateDispatchAttempt(dispatchKey, { status: "accepted", remoteRunId: lookup.remoteRunId });
+          config.agentRegistry.updateDispatchAttempt(dispatchKey, {
+            status: "accepted",
+            remoteRunId: lookup.remoteRunId,
+            ...(lookup.executionIdentityJson && lookup.executionIdentitySha256 ? {
+              executionIdentityJson: lookup.executionIdentityJson,
+              executionIdentitySha256: lookup.executionIdentitySha256,
+              executionIdentitySource: lookup.executionIdentitySource ?? "peer_replay",
+            } : {}),
+          });
           config.agentRegistry.updateRun(run.runId, { status: "running", remoteRunId: lookup.remoteRunId, attemptNumber: priorAttempt.attemptNumber });
           const updated = recordReplyDispatch({
             replyId: reply.id,

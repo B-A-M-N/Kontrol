@@ -1,0 +1,294 @@
+import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import {
+  buildWorkerControlToolArguments,
+  callWorkerControl,
+  decodeWorkerControlClaims,
+  parseWorkerControlArgs,
+} from "./worker-control-cli.js";
+import { createWorkerControlToken, verifyWorkerControlClaims } from "./worker-control-credential.js";
+import { validateLiveWorkerControlClaims } from "./server/session-authority.js";
+import { createServer } from "./server.js";
+import { loadConfig } from "./config.js";
+import { openDatabase } from "./db/client.js";
+import { createWorkSessionManager } from "./work-sessions.js";
+import { createAgentRegistryManager } from "./acp-registry.js";
+import { createAgentMessageManager } from "./agent-messages.js";
+import { canonicalizeExecutionIdentity } from "./review-thread/worker-execution-identity.js";
+
+const root = mkdtempSync(join(tmpdir(), "worker-control-cli-"));
+const workspaceRoot = join(root, "workspace");
+const stateDir = join(root, "state");
+const configDir = join(root, "config");
+const worktreeRoot = join(root, "worktrees");
+mkdirSync(workspaceRoot, { recursive: true });
+mkdirSync(stateDir, { recursive: true });
+mkdirSync(configDir, { recursive: true });
+mkdirSync(worktreeRoot, { recursive: true });
+writeFileSync(join(workspaceRoot, "README.md"), "worker control test\n");
+
+const AGENT_SECRET = "worker-control-test-agent-secret-32chars";
+const REVIEWER_SECRET = "worker-control-test-reviewer-secret-32chars";
+const ADAPTER_SECRET = "worker-control-test-adapter-secret-32chars";
+
+// ── 1. CLI argument parsing & claim-injected schemas (no signing secret) ──
+const ask = parseWorkerControlArgs(["ask", "--body", "Which environment?", "--client-mutation-id", "ask-1"]);
+assert.equal(ask.ok, true);
+assert.equal(ask.request?.tool, "post_agent_message");
+assert.deepEqual(ask.request?.args, {
+  kind: "clarification_request",
+  title: "Worker question",
+  body: "Which environment?",
+  expectsReply: true,
+  clientMutationId: "ask-1",
+});
+assert.equal(parseWorkerControlArgs(["ask"]).ok, false);
+
+const awaitReply = parseWorkerControlArgs(["await-reply", "--message-id", "msg-1", "--timeout-ms", "5000"]);
+assert.equal(awaitReply.ok, true);
+assert.equal(awaitReply.request?.tool, "await_agent_reply");
+
+const ack = parseWorkerControlArgs(["ack", "--reply-id", "rep-1", "--reply-revision", "2"]);
+assert.equal(ack.ok, true);
+assert.equal(ack.request?.tool, "ack_agent_reply");
+assert.deepEqual(ack.request?.args, { replyId: "rep-1", replyRevision: 2 });
+assert.equal(parseWorkerControlArgs(["ack", "--reply-id", "rep-1"]).ok, false, "ack requires --reply-revision");
+
+// ── 2. Live Kontrol HTTP MCP server integration test ──
+const config = loadConfig({
+  KONTROL_CONFIG_DIR: configDir,
+  KONTROL_ALLOWED_ROOTS: workspaceRoot,
+  KONTROL_STATE_DIR: stateDir,
+  KONTROL_WORKTREE_ROOT: worktreeRoot,
+  KONTROL_AUTH_MODE: "tunnel",
+  KONTROL_TUNNEL_REVIEWER_SECRET: REVIEWER_SECRET,
+  KONTROL_ACP_ENABLED: "true",
+  KONTROL_ACP_AGENT_SECRET: AGENT_SECRET,
+  KONTROL_ACP_REVIEWER_SECRET: REVIEWER_SECRET,
+  KONTROL_ACP_ADAPTER_SECRET: ADAPTER_SECRET,
+  KONTROL_POLICY_MODE: "allow",
+  KONTROL_TOOL_MODE: "full",
+  KONTROL_LOG_LEVEL: "error",
+  KONTROL_BUILD_ID: "worker-control-live-test",
+});
+
+const running = createServer(config);
+const httpServer = running.app.listen(0, "127.0.0.1");
+await new Promise<void>((resolve) => httpServer.once("listening", resolve));
+const address = httpServer.address();
+assert.ok(address && typeof address === "object");
+const mcpUrl = `http://127.0.0.1:${address.port}/mcp`;
+
+// Open handles against the same live SQLite state dir to seed and inspect durable state.
+const db = openDatabase(stateDir);
+const workSessions = createWorkSessionManager(db);
+const agentRegistry = createAgentRegistryManager(db);
+const agentMessages = createAgentMessageManager(db);
+
+try {
+  // Open workspace via real reviewer MCP client so workspace_sessions row exists.
+  const reviewerClient = new Client({ name: "worker-control-reviewer", version: "1.0.0" });
+  const reviewerTransport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+    requestInit: { headers: { "x-kontrol-reviewer-token": REVIEWER_SECRET } },
+  });
+  await reviewerClient.connect(reviewerTransport);
+  let workspaceSessionId = "";
+  try {
+    const opened = await reviewerClient.callTool({
+      name: "open_workspace",
+      arguments: { path: workspaceRoot },
+    });
+    const structured = (opened as { structuredContent?: { workspaceId?: string } }).structuredContent;
+    assert.ok(structured?.workspaceId, "open_workspace returned a workspaceId");
+    workspaceSessionId = structured.workspaceId;
+  } finally {
+    await reviewerClient.close();
+  }
+
+  const workSession = workSessions.create({
+    workspaceSessionId,
+    submittedBy: "hermes-agent",
+    title: "Worker control live test",
+    ownerContextId: "owner-test",
+  });
+  const leaseResult = workSessions.acquireWorkspaceLease({
+    canonicalRoot: workspaceRoot,
+    workspaceSessionId,
+    workSessionId: workSession.id,
+    ownerInstanceId: "test-instance",
+    ttlMs: 120_000,
+  });
+  assert.equal(leaseResult.acquired, true);
+  const leaseNonce = leaseResult.lease.leaseNonce;
+
+  const registered = agentRegistry.register({
+    name: "hermes-agent",
+    url: "http://127.0.0.1:9999",
+    role: "agent",
+    runtimeMetadata: {
+      adapter: "hermes-native",
+      provider: "nvidia",
+      model: "nvidia/nemotron-3-ultra-550b-a55b",
+      providerGeneration: "prov-gen-live-1",
+    },
+  });
+  const run = agentRegistry.createRun({
+    agentName: "hermes-agent",
+    agentId: registered.id,
+    workspaceSessionId,
+    workSessionId: workSession.id,
+    status: "running",
+    attemptNumber: 1,
+  });
+  agentRegistry.beginDispatchAttempt({
+    key: "disp-live-1",
+    runId: run.runId,
+    agentId: registered.id,
+    attemptNumber: 1,
+  });
+  const pinnedLive = canonicalizeExecutionIdentity({
+    agentId: registered.id,
+    providerGeneration: "prov-gen-live-1",
+  })!;
+  agentRegistry.updateDispatchAttempt("disp-live-1", {
+    status: "accepted",
+    remoteRunId: "remote-live-1",
+    executionIdentityJson: pinnedLive.identityJson,
+    executionIdentitySha256: pinnedLive.identitySha256,
+    executionIdentitySource: "peer_acceptance",
+  });
+
+  const token = createWorkerControlToken({
+    secret: AGENT_SECRET,
+    binding: {
+      kind: "acp",
+      bindingId: `${run.runId}:1`,
+      workSessionId: workSession.id,
+      workspaceSessionId,
+      workspaceLeaseNonce: leaseNonce,
+      runId: run.runId,
+      attemptNumber: 1,
+      agentId: registered.id,
+      providerGeneration: "prov-gen-live-1",
+    },
+  });
+
+  const decoded = decodeWorkerControlClaims(token);
+  const builtAckArgs = buildWorkerControlToolArguments(ack.request!, decoded);
+  assert.equal(builtAckArgs.sessionId, workSession.id);
+  assert.equal(builtAckArgs.deliveryAttemptId, `${run.runId}:1`);
+  assert.equal(builtAckArgs.replyId, "rep-1");
+  assert.equal(builtAckArgs.replyRevision, 2);
+
+  // Live claim validation passes for active attempt 1
+  const verified = verifyWorkerControlClaims({ token, secret: AGENT_SECRET });
+  assert.equal(validateLiveWorkerControlClaims(verified, { workSessions, agentRegistry }), true);
+
+  // Write ephemeral credential file (mode 0600) — NO signing secret passed to CLI
+  const credentialPath = join(root, "credential");
+  writeFileSync(credentialPath, token, { mode: 0o600 });
+  chmodSync(credentialPath, 0o600);
+
+  // Verify narrow tools/list and forbidden tools over real MCP Streamable HTTP
+  const probeClient = new Client({ name: "worker-control-probe", version: "1.0.0" });
+  const probeTransport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+    requestInit: { headers: { authorization: `Bearer ${token}`, "x-kontrol-worker-token": token } },
+  });
+  await probeClient.connect(probeTransport);
+  try {
+    const listed = await probeClient.listTools();
+    const names = listed.tools.map((t) => t.name).sort();
+    assert.deepEqual(names, ["ack_agent_reply", "await_agent_reply", "post_agent_message"],
+      "worker-control connection sees ONLY the three question-channel tools");
+
+    for (const forbiddenTool of ["provide_policy_approval", "provide_review_feedback", "bash", "write"]) {
+      let rejected = false;
+      try {
+        const res = await probeClient.callTool({ name: forbiddenTool, arguments: {} });
+        if ((res as { isError?: boolean }).isError) rejected = true;
+      } catch {
+        rejected = true;
+      }
+      assert.equal(rejected, true, `forbidden tool ${forbiddenTool} must be unavailable/rejected for worker-control`);
+    }
+  } finally {
+    await probeClient.close();
+  }
+
+  // Real end-to-end ask -> reviewer resolve -> await-reply -> ack over MCP HTTP
+  const posted = await callWorkerControl({
+    request: ask.request!,
+    credentialPath,
+    url: mcpUrl,
+  });
+  const postedStructured = (posted as { structuredContent?: { messageId?: string } }).structuredContent;
+  assert.ok(postedStructured?.messageId, "post_agent_message returned a real messageId over MCP HTTP");
+
+  // Reviewer resolves the message through the real MCP `resolve_agent_message` tool
+  const replyReviewer = new Client({ name: "worker-control-reply-reviewer", version: "1.0.0" });
+  const replyReviewerTransport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+    requestInit: { headers: { "x-kontrol-reviewer-token": REVIEWER_SECRET } },
+  });
+  await replyReviewer.connect(replyReviewerTransport);
+  let replyId = "";
+  let replyRevision = 1;
+  try {
+    const resolvedTool = await replyReviewer.callTool({
+      name: "resolve_agent_message",
+      arguments: {
+        sessionId: workSession.id,
+        messageId: postedStructured.messageId,
+        reply: "Use staging.",
+      },
+    });
+    const resolvedStructured = (resolvedTool as { structuredContent?: { replyId?: string; replyRevision?: number } }).structuredContent;
+    assert.ok(resolvedStructured?.replyId, "resolve_agent_message created a durable reply");
+    replyId = resolvedStructured.replyId;
+    replyRevision = resolvedStructured.replyRevision ?? 1;
+  } finally {
+    await replyReviewer.close();
+  }
+
+  const awaited = await callWorkerControl({
+    request: { tool: "await_agent_reply", args: { messageId: postedStructured.messageId, timeoutMs: 2_000 } },
+    credentialPath,
+    url: mcpUrl,
+  });
+  const awaitedStructured = (awaited as { structuredContent?: { replyId?: string; replyRevision?: number; body?: string } }).structuredContent;
+  assert.equal(awaitedStructured?.replyId, replyId);
+  assert.equal(awaitedStructured?.body, "Use staging.");
+
+  const acked = await callWorkerControl({
+    request: {
+      tool: "ack_agent_reply",
+      args: { replyId, replyRevision },
+    },
+    credentialPath,
+    url: mcpUrl,
+  });
+  assert.equal((acked as { isError?: boolean }).isError, undefined, "ack_agent_reply succeeded over real MCP HTTP");
+
+  // Supersede attempt 1 with attempt 2: token from attempt 1 must lose live authority immediately!
+  agentRegistry.updateRun(run.runId, { attemptNumber: 2 });
+  agentRegistry.beginDispatchAttempt({
+    key: "disp-live-2",
+    runId: run.runId,
+    agentId: registered.id,
+    attemptNumber: 2,
+  });
+  agentRegistry.updateDispatchAttempt("disp-live-2", { status: "accepted", remoteRunId: "remote-live-2" });
+  assert.equal(validateLiveWorkerControlClaims(verified, { workSessions, agentRegistry }), false,
+    "attempt 1 token must be rejected as soon as attempt 2 takes ownership");
+} finally {
+  agentRegistry.close();
+  db.close();
+  httpServer.closeAllConnections();
+  await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+  await running.close();
+  rmSync(root, { recursive: true, force: true });
+}
+
+console.log("worker-control-cli.test.ts: all assertions passed");

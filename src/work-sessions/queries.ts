@@ -162,6 +162,7 @@ export function createWorkSessionQueries(db: DatabaseHandle, deps: {
           (select f.reviewer_id from work_session_feedback f join work_session_submissions s on s.id = f.submission_id where f.work_session_id = ws.id order by s.submission_number desc, s.review_epoch desc, f.id desc limit 1) as latest_feedback_reviewer_id
         from work_sessions ws
         where ${scopeSql}
+          and ws.submitted_by <> 'webui-qualification'
           ${ownerScopeSql}
           ${after ? "and (ws.updated_at < ? or (ws.updated_at = ? and ws.id < ?))" : ""}
           and ${filter === "pending_review"
@@ -180,12 +181,45 @@ export function createWorkSessionQueries(db: DatabaseHandle, deps: {
           : [...(ownerContextId ? [ownerContextId] : []), ...(principalId ? [principalId] : []), ...(after ? [after.updatedAt, after.updatedAt, after.sessionId] : []), boundedLimit]
       )) as Array<Record<string, unknown>>;
 
+      // Batch-load bounded open agent messages for all returned sessions in ONE
+      // SQL query so cold-reconnect Decision Center surfaces non-selected
+      // session blockers immediately without N+1 snapshot fetches.
+      const openMessagesBySession = new Map<string, NonNullable<WorkspaceSessionSurfaceEntry["openMessages"]>>();
+      const sessionIdsWithOpen = rows
+        .filter((row) => Number(row.unresolved_message_count ?? 0) > 0)
+        .map((row) => String(row.session_id));
+      if (sessionIdsWithOpen.length > 0) {
+        const placeholders = sessionIdsWithOpen.map(() => "?").join(", ");
+        const msgRows = db.sqlite.prepare(`
+          select id, work_session_id, kind, title, body, run_id, created_at
+            from agent_messages
+           where work_session_id in (${placeholders}) and status = 'open'
+           order by created_at desc, id desc
+        `).all(...sessionIdsWithOpen) as Array<Record<string, unknown>>;
+        for (const msg of msgRows) {
+          const sid = String(msg.work_session_id);
+          const list = openMessagesBySession.get(sid) ?? [];
+          if (list.length >= 5) continue;
+          const body = typeof msg.body === "string" ? msg.body : undefined;
+          list.push({
+            messageId: String(msg.id),
+            kind: String(msg.kind ?? "clarification_request"),
+            title: typeof msg.title === "string" ? msg.title.slice(0, 160) : undefined,
+            bodyPreview: body ? body.slice(0, 240) : undefined,
+            runId: typeof msg.run_id === "string" ? msg.run_id : undefined,
+            createdAt: String(msg.created_at ?? ""),
+          });
+          openMessagesBySession.set(sid, list);
+        }
+      }
+
       return rows.map((row) => {
         const status = String(row.status);
         const runtimeState = String(row.runtime_state) as WorkSessionRuntimeState;
         const latestSubmissionId = typeof row.latest_submission_id === "string" ? row.latest_submission_id : undefined;
         const latestFeedbackId = typeof row.latest_feedback_id === "string" ? row.latest_feedback_id : undefined;
         const latestFeedbackSubmissionId = typeof row.latest_feedback_submission_id === "string" ? row.latest_feedback_submission_id : undefined;
+        const sessionOpenMessages = openMessagesBySession.get(String(row.session_id));
         return {
           sessionId: String(row.session_id),
           workspaceSessionId: String(row.workspace_session_id),
@@ -221,6 +255,7 @@ export function createWorkSessionQueries(db: DatabaseHandle, deps: {
             comments: typeof row.latest_feedback_comments === "string" ? row.latest_feedback_comments : undefined,
             reviewerId: typeof row.latest_feedback_reviewer_id === "string" ? row.latest_feedback_reviewer_id : undefined,
           } : undefined,
+          ...(sessionOpenMessages && sessionOpenMessages.length > 0 ? { openMessages: sessionOpenMessages } : {}),
         } satisfies WorkspaceSessionSurfaceEntry;
       });
     },

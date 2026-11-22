@@ -17,6 +17,7 @@ export {
   hydrateWorkSessionSnapshot,
   invalidateHistoricalPendingReviewLoad,
   loadHistoricalPendingReviews,
+  queueApprovalRehydration,
   queueSessionRehydration,
   rehydrateActiveSessions,
   watchWorkspaceEvents,

@@ -18,6 +18,7 @@ import { registerMessageTools } from "./message-tools.js";
 import { registerScheduleTools } from "./schedule-tools.js";
 import { registerReplyTools } from "./reply-tools.js";
 import { registerHandoffTools } from "./handoff-tools.js";
+import { registerQualificationTools } from "./qualification-tools.js";
 import { registerAgentTools } from "./agent-tools.js";
 import { registerWorkResultTools } from "./work-result-tools.js";
 import { registerWebUiProjectTools } from "./webui-project-tools.js";
@@ -82,6 +83,7 @@ export function registerBridgeToolsBack(server: McpServer, config: BridgeConfig)
   registerSupervisorAdminTools(guarded, config);
   registerScheduleTools(guarded, config);
   registerHandoffTools(guarded, config);
+  registerQualificationTools(guarded, config);
   registerWebUiProjectTools(guarded, config);
 }
 

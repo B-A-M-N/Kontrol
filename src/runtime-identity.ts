@@ -14,6 +14,8 @@ export interface BuildIdentity {
   schemaCompatibility?: string;
   releaseFormatVersion?: number;
   buildId?: string;
+  workspaceAppBuildId?: string;
+  toolSurfaceVersion?: string;
   nodeVersion?: string;
 }
 

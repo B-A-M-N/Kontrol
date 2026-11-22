@@ -18,6 +18,7 @@ import { z } from "zod/v4";
 import { createWorkSessionHandoffService } from "../work-session-handoff/service.js";
 import { createHash, randomUUID } from "node:crypto";
 import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
+import { resolveWorkerExecutionIdentity } from "../review-thread/worker-execution-identity.js";
 
 export type ReviewerDecisionAction = "approve" | "requestChanges" | "reject";
 
@@ -219,6 +220,25 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         submittedBy: z.string(),
         runId: z.string().optional(),
         lastHeartbeatAt: z.string().optional(),
+        execution: z.object({
+          agentId: z.string(),
+          agentName: z.string(),
+          attemptNumber: z.number(),
+          remoteRunId: z.string().optional(),
+          runtimeInstanceId: z.string().optional(),
+          adapter: z.string().optional(),
+          adapterGeneration: z.string().optional(),
+          runtimeGeneration: z.string().optional(),
+          provider: z.string().optional(),
+          model: z.string().optional(),
+          providerGeneration: z.string().optional(),
+          providerConfigSha256: z.string().optional(),
+          dispatchIdempotencyKey: z.string().optional(),
+          executionIdentitySha256: z.string().optional(),
+          executionIdentitySource: z.enum(["peer_acceptance", "peer_replay", "registry_snapshot", "legacy"]).optional(),
+          identitySource: z.enum(["dispatch_attempt", "legacy_run"]).optional(),
+          executionState: z.enum(["starting", "running", "awaiting_review", "cancelling", "detached", "terminal"]),
+        }).optional(),
         submissionCount: z.number(),
         lastSeq: z.number(),
         updatedAt: z.string(),
@@ -505,6 +525,42 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           submittedBy: session.submittedBy,
           runId: run?.runId,
           lastHeartbeatAt: run?.lastHeartbeatAt ?? undefined,
+          // Trusted attempt-pinned execution metadata only. Never derived from
+          // worker prose, model output, or mutable current registry state after
+          // the attempt was accepted.
+          execution: (() => {
+            if (!run) return undefined;
+            const pinned = resolveWorkerExecutionIdentity(config.agentRegistry, run);
+            return {
+              agentId: pinned?.agentId || run.agentId || "",
+              agentName: run.agentName,
+              attemptNumber: pinned?.attemptNumber ?? run.attemptNumber,
+              remoteRunId: run.remoteRunId ?? undefined,
+              runtimeInstanceId: pinned?.runtimeInstanceId,
+              adapter: pinned?.adapter,
+              adapterGeneration: pinned?.adapterGeneration,
+              runtimeGeneration: pinned?.runtimeGeneration,
+              provider: pinned?.provider,
+              model: pinned?.model,
+              providerGeneration: pinned?.providerGeneration,
+              providerConfigSha256: pinned?.providerConfigSha256,
+              dispatchIdempotencyKey: pinned?.dispatchIdempotencyKey,
+              executionIdentitySha256: pinned?.executionIdentitySha256,
+              executionIdentitySource: pinned?.executionIdentitySource,
+              identitySource: pinned?.identitySource,
+              executionState: session.status === "cancelling"
+                ? "cancelling"
+                : session.status === "awaiting_review" || session.status === "in_review" || session.status === "review_in_progress"
+                  ? "awaiting_review"
+                  : ["approved", "rejected", "cancelled", "failed", "failed_protocol"].includes(session.status)
+                    ? "terminal"
+                    : run.status === "starting" || run.status === "queued"
+                      ? "starting"
+                      : run.finishedAt && !run.workerLeaseUntil
+                        ? "detached"
+                        : "running",
+            };
+          })(),
           submissionCount: config.workSessions.getSubmissions(sessionId).length,
           lastSeq,
           updatedAt: session.updatedAt,
@@ -817,6 +873,14 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
             comments: z.string().optional(),
             reviewerId: z.string().optional(),
           }).optional(),
+          openMessages: z.array(z.object({
+            messageId: z.string(),
+            kind: z.string(),
+            title: z.string().optional(),
+            bodyPreview: z.string().optional(),
+            runId: z.string().optional(),
+            createdAt: z.string(),
+          })).optional(),
         })),
       },
       _meta: {},
