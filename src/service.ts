@@ -1337,9 +1337,25 @@ function stackStopScope(manifest: { systemdUnit: string }[]): string[] {
  */
 async function verifyStackStopped(manifest: { systemdUnit: string }[], dependencies: ServiceCommandDependencies, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
+  let explicitFallbackIssued = false;
   for (;;) {
     const survivors = stackStopScope(manifest).filter((unit) => probeUnitActive(unit, dependencies));
     if (survivors.length === 0) return;
+    // On systemd 249, rewriting ExecStart and running daemon-reload before
+    // `systemctl stop kontrol.target` can leave an already-running member unit
+    // active with "Current command vanished from the unit file". Explicitly
+    // stop any surviving member units on real systemd hosts before failing.
+    if (!explicitFallbackIssued && !dependencies.systemctl && Date.now() >= deadline - Math.floor(timeoutMs / 2)) {
+      explicitFallbackIssued = true;
+      const memberSurvivors = survivors.filter((u) => u !== "kontrol.target");
+      if (memberSurvivors.length > 0) {
+        try {
+          spawnSync("systemctl", ["--user", "stop", ...memberSurvivors], { stdio: "ignore" });
+        } catch {
+          // continue polling until deadline
+        }
+      }
+    }
     if (Date.now() >= deadline) {
       throw new Error(`stop did not fully shut down the owned stack; still active: ${survivors.join(", ")}`);
     }

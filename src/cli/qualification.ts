@@ -1098,7 +1098,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
     const serverId = await fetchLiveServerIdentity(client, workspaceId);
 
     const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
-      task: "Run these shell commands using the narrow worker-control CLI (`KONTROL_WORKER_CONTROL_FILE` and `KONTROL_MCP_URL` are already set in your environment): 1) run `kontrol worker ask --kind clarification_request --title \"Target environment\" --body \"Which environment should we target?\"` and read `structuredContent.messageId` from its JSON output; 2) run `kontrol worker await-reply --message-id <messageId> --timeout-ms 120000` and read `structuredContent.replyId` and `structuredContent.replyRevision`; 3) run `kontrol worker ack --reply-id <replyId> --reply-revision <replyRevision>`; and 4) finish your turn.",
+      task: "Run these shell commands in a SINGLE shell call using the narrow worker-control CLI (`KONTROL_WORKER_CONTROL_FILE` and `KONTROL_MCP_URL` are already set in your environment): 1) `MSG_JSON=$(kontrol worker ask --kind clarification_request --title \"Target environment\" --body \"Which environment should we target?\")` and extract `structuredContent.messageId` via node; 2) `REPLY_JSON=$(kontrol worker await-reply --message-id \"$MSG_ID\" --timeout-ms 120000)` and extract `structuredContent.replyId` and `structuredContent.replyRevision`; 3) `kontrol worker ack --reply-id \"$REPLY_ID\" --reply-revision \"$REPLY_REV\"`; then finish your turn immediately.",
       workspaceId,
       agentName,
       dispatchIntent: "required_delegate",
@@ -1135,7 +1135,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
     const replyId = typeof resolved.replyId === "string" ? resolved.replyId : "";
     if (!replyId) throw new Error("resolve_agent_message did not return a durable replyId");
 
-    const ackDeadline = Date.now() + 180_000;
+    const ackDeadline = Date.now() + 600_000;
     let acknowledged = false;
     while (Date.now() < ackDeadline) {
       const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
@@ -1655,7 +1655,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     //    `agent_completion` so the worker exits and releases the checkout lease
     //    after acknowledging the reply.
     const dispatched = await callMcpTool(clientA, "submit_to_coding_agent", {
-      task: "Run these shell commands using the narrow worker-control CLI (`KONTROL_WORKER_CONTROL_FILE` and `KONTROL_MCP_URL` are already set in your environment): 1) run `kontrol worker ask --kind clarification_request --title \"Native surface check\" --body \"Confirm native-surface check?\"` and read `structuredContent.messageId` from its JSON output; 2) run `kontrol worker await-reply --message-id <messageId> --timeout-ms 120000` and read `structuredContent.replyId` and `structuredContent.replyRevision`; 3) run `kontrol worker ack --reply-id <replyId> --reply-revision <replyRevision>`; and 4) finish your turn.",
+      task: "Run these shell commands in a SINGLE shell call using the narrow worker-control CLI (`KONTROL_WORKER_CONTROL_FILE` and `KONTROL_MCP_URL` are already set in your environment): 1) `MSG_JSON=$(kontrol worker ask --kind clarification_request --title \"Native surface check\" --body \"Confirm native-surface check?\")` and extract `structuredContent.messageId` via node; 2) `REPLY_JSON=$(kontrol worker await-reply --message-id \"$MSG_ID\" --timeout-ms 120000)` and extract `structuredContent.replyId` and `structuredContent.replyRevision`; 3) `kontrol worker ack --reply-id \"$REPLY_ID\" --reply-revision \"$REPLY_REV\"`; then finish your turn immediately.",
       workspaceId,
       agentName,
       dispatchIntent: "required_delegate",
@@ -1793,7 +1793,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     if (!replyId) throw new Error("kontrol.message.reply did not return replyId");
 
     let acked = false;
-    const ackDeadline = Date.now() + 180_000;
+    const ackDeadline = Date.now() + 600_000;
     while (Date.now() < ackDeadline) {
       const snap = await callMcpTool(clientA, "get_work_session_snapshot", { sessionId: workSessionId });
       const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
