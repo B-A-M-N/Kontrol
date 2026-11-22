@@ -309,6 +309,8 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
             expectsReply: message.data.expectsReply === true,
             resumeOnReply: message.data.resumeOnReply === true,
             runId: run?.runId,
+            ...(run?.agentId ? { agentId: run.agentId } : {}),
+            ...(run?.agentName ? { agentName: run.agentName } : {}),
           },
         }, { publish: false });
         return { message, event, browserWakeQueued };

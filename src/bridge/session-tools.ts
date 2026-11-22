@@ -290,6 +290,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           type: z.string(),
           sessionId: z.string(),
           workspaceSessionId: z.string().optional(),
+          workspaceProjectId: z.string().optional(),
           payload: z.record(z.string(), z.unknown()),
           createdAt: z.string(),
         })).optional(),
@@ -471,7 +472,17 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       // watcher starts strictly after lastSeq, so reconnecting restores the
       // visible timeline without replaying or duplicating this tail.
       const recentActivity = lastSeq > 0
-        ? config.eventStore.getEventsAfter(sessionId, Math.max(0, lastSeq - 50), 50)
+        ? config.eventStore.getEventsAfter(sessionId, Math.max(0, lastSeq - 50), 50).map((e) => ({
+            id: e.id,
+            seq: e.seq,
+            durable: e.durable,
+            type: e.type,
+            sessionId: e.sessionId,
+            workspaceSessionId: e.workspaceSessionId,
+            workspaceProjectId: e.workspaceProjectId,
+            payload: e.payload,
+            createdAt: e.createdAt,
+          }))
         : [];
 
       // P0 #6: Expand snapshot to include pending approvals and agent messages

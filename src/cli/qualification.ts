@@ -1259,10 +1259,12 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
 
     let messageId: string | undefined;
     let execution: Record<string, unknown> | undefined;
+    let snapRunId: string | undefined;
     const deadline = Date.now() + 300_000;
     while (Date.now() < deadline) {
       const snap = await callMcpTool(clientA, "get_work_session_snapshot", { sessionId: workSessionId });
       execution = snap.execution as Record<string, unknown> | undefined;
+      if (typeof snap.runId === "string") snapRunId = snap.runId;
       const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
       const open = msgs.find((m) => m.status === "open");
       if (open && typeof open.messageId === "string") {
@@ -1284,9 +1286,11 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     if ("nativeSurfaceActions" in eventsB) throw new Error("Non-native client B unexpectedly received nativeSurfaceActions");
     const authoritativeAgentId = typeof execution?.agentId === "string" ? execution.agentId.trim() : "";
     if (!authoritativeAgentId) throw new Error("Live execution is missing authoritative agentId");
-    let authoritativeRunId = typeof execution?.runId === "string" && execution.runId.trim().length > 0
-      ? execution.runId.trim()
-      : "";
+    let authoritativeRunId = typeof snapRunId === "string" && snapRunId.trim().length > 0
+      ? snapRunId.trim()
+      : typeof execution?.runId === "string" && execution.runId.trim().length > 0
+        ? execution.runId.trim()
+        : "";
     if (!authoritativeRunId) {
       const dbRun = openDatabase(config.stateDir);
       try {
@@ -1553,8 +1557,11 @@ export function runQualifyReviewedTask(args: string[]): Record<string, unknown> 
     cwd: repoRoot,
     env: {
       ...process.env,
+      KONTROL_STATE_DIR: config.stateDir,
+      ...(config.acpReviewerSecret ? { KONTROL_ACP_REVIEWER_SECRET: config.acpReviewerSecret } : {}),
       ...(workspaceArg ? { KONTROL_UAT_WORKSPACE: resolve(workspaceArg) } : {}),
       KONTROL_REVIEWED_TASK_RECEIPT: receiptPath,
+      KONTROL_REVIEWED_TASK_UAT_RECEIPT: receiptPath,
     },
     stdio: "inherit",
   });
