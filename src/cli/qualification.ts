@@ -1653,6 +1653,17 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
 
     // 4. Read-only policy preflight + real policy approval lifecycle through
     //    dispatch_native_surface_host_action
+    let workspaceCursorBeforeApproval = 0;
+    const dbCursor = openDatabase(config.stateDir);
+    try {
+      const maxRow = dbCursor.sqlite
+        .prepare("select max(seq) as m from event_log")
+        .get() as { m?: number | null } | undefined;
+      workspaceCursorBeforeApproval = typeof maxRow?.m === "number" && maxRow.m > 0 ? maxRow.m : 0;
+    } finally {
+      dbCursor.close();
+    }
+
     const approvalProbe = `kontrol-native-surface-policy-${Date.now()}`;
     const approvalCommand = `printf '%s\\n' '${approvalProbe}'`;
     const effectivePolicy = await callMcpTool(clientA, "describe_effective_policy", {
@@ -1680,7 +1691,11 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       throw new Error(classifiedBash.message);
     }
     const approvalId = classifiedBash.approvalId;
-    const wsPoll = await callMcpTool(clientA, "await_workspace_events", { workspaceId, afterSeq: 0, timeoutMs: 0 });
+    const wsPoll = await callMcpTool(clientA, "await_workspace_events", {
+      workspaceId,
+      afterSeq: workspaceCursorBeforeApproval,
+      timeoutMs: 0,
+    });
     const openApproval = ((wsPoll.nativeSurfaceActions as NativeSurfaceAction[] | undefined) ?? [])
       .find((a) => a.action === "approval.open" && a.payload.approvalId === approvalId);
     if (!openApproval) throw new Error(`approval.open was not projected for ${approvalId}`);
