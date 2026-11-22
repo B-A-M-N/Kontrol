@@ -197,6 +197,29 @@ export function validateQualificationReceiptEvidence(
     if (typeof evidence.deliveryAttemptNumber === "number" && evidence.deliveryAttemptNumber !== ackAttempt) {
       throw new Error("agent_message_round_trip deliveryAttemptNumber must match acknowledgedAttempt");
     }
+    if (evidence.sleepingResume !== undefined) {
+      const sr = evidence.sleepingResume as Record<string, unknown>;
+      if (!sr || typeof sr !== "object" || Array.isArray(sr)) {
+        throw new Error("agent_message_round_trip sleepingResume must be an object");
+      }
+      const origAttempt = typeof sr.originalAttempt === "number" ? sr.originalAttempt : NaN;
+      const resumedAttempt = typeof sr.resumedAttempt === "number" ? sr.resumedAttempt : NaN;
+      const srAckAttempt = typeof sr.acknowledgedAttempt === "number" ? sr.acknowledgedAttempt : NaN;
+      if (!Number.isInteger(origAttempt) || origAttempt < 1 || !Number.isInteger(resumedAttempt) || resumedAttempt <= origAttempt) {
+        throw new Error("agent_message_round_trip sleepingResume requires integer originalAttempt >= 1 and resumedAttempt > originalAttempt");
+      }
+      for (const f of ["deliveryDispatchIdempotencyKey", "deliveryRunId", "destinationAgentId", "acknowledgedRunId"]) {
+        if (typeof sr[f] !== "string" || !(sr[f] as string).trim()) {
+          throw new Error(`agent_message_round_trip sleepingResume requires non-empty ${f}`);
+        }
+      }
+      if (sr.deliveryRunId !== sr.acknowledgedRunId || srAckAttempt !== resumedAttempt) {
+        throw new Error("agent_message_round_trip sleepingResume acknowledgedRunId/acknowledgedAttempt must match deliveryRunId/resumedAttempt");
+      }
+      if (sr.noDuplicateAttempt !== true) {
+        throw new Error("agent_message_round_trip sleepingResume requires noDuplicateAttempt=true");
+      }
+    }
   } else if (kind === "webui_round_trip") {
     const protocols = evidence.protocols as Record<string, unknown> | undefined;
     for (const proto of ["kontrol.webui-agent-message.v1", "kontrol.review-browser-prompt.v1", "kontrol.webui-supervisor-decision.v1"]) {
@@ -260,8 +283,26 @@ export function validateQualificationReceiptEvidence(
         "native_surface_round_trip requires approvalLifecycle with approvalId, sawPresented=true, sawAcknowledged=true, and decisionCommitted=true",
       );
     }
-    if (evidence.hostReplyDelivered !== true || typeof evidence.replyMessageId !== "string" || evidence.replyMessageId.trim().length === 0) {
-      throw new Error("native_surface_round_trip requires hostReplyDelivered=true and replyMessageId");
+    if (
+      evidence.hostReplyAccepted !== true
+      || evidence.hostReplyDelivered !== true
+      || evidence.hostReplyAcknowledged !== true
+      || typeof evidence.replyId !== "string"
+      || evidence.replyId.trim().length === 0
+      || typeof evidence.replyMessageId !== "string"
+      || evidence.replyMessageId.trim().length === 0
+    ) {
+      throw new Error(
+        "native_surface_round_trip requires hostReplyAccepted=true, hostReplyDelivered=true, hostReplyAcknowledged=true, replyId, and replyMessageId",
+      );
+    }
+    const nsAckRunId = typeof evidence.acknowledgedRunId === "string" ? evidence.acknowledgedRunId.trim() : "";
+    const nsAckAttempt = typeof evidence.acknowledgedAttempt === "number" ? evidence.acknowledgedAttempt : NaN;
+    const nsAckMs = typeof evidence.acknowledgedAt === "string" ? Date.parse(evidence.acknowledgedAt) : NaN;
+    if (!nsAckRunId || !Number.isInteger(nsAckAttempt) || nsAckAttempt < 1 || !Number.isFinite(nsAckMs)) {
+      throw new Error(
+        "native_surface_round_trip requires durable worker acknowledgement provenance (acknowledgedRunId, integer acknowledgedAttempt >= 1, valid acknowledgedAt)",
+      );
     }
     if (evidence.nonNativeClientIsolated !== true) {
       throw new Error("native_surface_round_trip requires nonNativeClientIsolated=true");

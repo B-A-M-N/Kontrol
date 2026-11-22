@@ -15,6 +15,197 @@ import { forbidden, isReviewer, requireWorkerDeliveryBinding, requireWorkSession
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 
+const TERMINAL_REVIEWER_MESSAGE_STATUSES = new Set([
+  "approved",
+  "rejected",
+  "cancelled",
+  "failed",
+  "failed_protocol",
+]);
+
+/**
+ * Shared canonical authority for `post_reviewer_message` and
+ * `kontrol.reviewer.note`. Always emits `title`, `body`, and `status` on
+ * `reviewer.message.posted` so WebUI and native-TUI surfaces project identical
+ * message text.
+ */
+export function postReviewerMessageAuthority(
+  config: BridgeConfig,
+  input: { sessionId: string; title?: string; body: string },
+) {
+  const { sessionId, title, body } = input;
+  if (!isReviewer(config.principalRole)) {
+    return forbidden(config.principalRole, "post_reviewer_message");
+  }
+  const access = requireWorkSessionMutation(config, sessionId);
+  if (access) return access;
+  if (!config.agentMessages) {
+    return { content: [{ type: "text" as const, text: "Agent-message store unavailable." }], isError: true as const };
+  }
+  const session = config.workSessions.get(sessionId);
+  if (!session) return { content: [{ type: "text" as const, text: "Session not found." }], isError: true as const };
+  if (TERMINAL_REVIEWER_MESSAGE_STATUSES.has(session.status)) {
+    return {
+      content: [{ type: "text" as const, text: `Session ${sessionId} is terminal (${session.status}); no further worker messages are accepted.` }],
+      isError: true as const,
+    };
+  }
+  const run = config.agentRegistry.getRunByWorkSessionId(sessionId);
+  if (!run) {
+    return {
+      content: [{ type: "text" as const, text: "No dispatched run for this session; message the worker after dispatch." }],
+      isError: true as const,
+    };
+  }
+  const commit = () => {
+    const message = config.agentMessages!.post({
+      workSessionId: sessionId,
+      runId: run.runId,
+      kind: "note",
+      author: "reviewer",
+      title,
+      body,
+    });
+    const event = config.eventStore.appendEvent({
+      type: "reviewer.message.posted",
+      sessionId,
+      payload: {
+        messageId: message.id,
+        kind: message.kind,
+        author: "reviewer",
+        runId: run.runId,
+        ...(message.title ? { title: message.title } : {}),
+        body: message.body,
+        status: message.status,
+      },
+    }, { publish: false });
+    return { message, event };
+  };
+  const committed = config.db ? config.db.sqlite.transaction(commit)() : commit();
+  config.eventStore.publishEvents([committed.event]);
+  return {
+    content: [{ type: "text" as const, text: `Posted reviewer note ${committed.message.id} to worker on session ${sessionId}.` }],
+    structuredContent: { messageId: committed.message.id, status: committed.message.status },
+  };
+}
+
+/**
+ * Shared canonical authority for `resolve_agent_message` and native-surface
+ * clarification/blocker replies.
+ */
+export async function resolveAgentMessageAuthority(
+  config: BridgeConfig,
+  input: { sessionId: string; messageId: string; deliveryId?: string; reply?: string },
+) {
+  const { sessionId, messageId, deliveryId, reply } = input;
+  if (!isReviewer(config.principalRole)) {
+    return forbidden(config.principalRole, "resolve_agent_message");
+  }
+  if (deliveryId || isAutomatedWebUiReviewer(config)) {
+    if (!deliveryId || !config.db) {
+      return { content: [{ type: "text" as const, text: "Forbidden: automated WebUI message settlement requires an exact deliveryId." }], isError: true as const };
+    }
+    const turn = authorizeWebUiTurn({
+      database: config.db,
+      attemptId: deliveryId,
+      authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+      expectedProtocol: "kontrol.webui-agent-message.v1",
+      workSessionId: sessionId,
+      resourceId: messageId,
+      allowAlreadySettled: true,
+    });
+    if (!turn.ok) {
+      return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true as const };
+    }
+  } else {
+    const access = requireWorkSessionMutation(config, sessionId);
+    if (access) return access;
+  }
+  if (!config.agentMessages) {
+    return { content: [{ type: "text" as const, text: "Agent-message store unavailable." }], isError: true as const };
+  }
+  const existing = config.agentMessages.get(messageId);
+  if (!existing || existing.workSessionId !== sessionId) {
+    return { content: [{ type: "text" as const, text: "Message not found for this session." }], isError: true as const };
+  }
+  const commit = () => {
+    if (reply && reply.trim()) {
+      const acceptedResult = config.agentMessages!.acceptReply({
+        messageId,
+        workSessionId: sessionId,
+        body: reply,
+        reviewerPrincipalId: config.principalId ?? `role:${config.principalRole ?? "reviewer"}`,
+      });
+      const accepted = acceptedResult.reply;
+      const currentAttempt = existing.runId
+        ? config.agentRegistry.getLatestDispatchAttemptForRun(existing.runId)
+        : undefined;
+      const destinationAgent = currentAttempt?.agentId
+        ? config.agentRegistry.listAlive().find((agent) => agent.id === currentAttempt.agentId)
+        : undefined;
+      const event = acceptedResult.created
+        ? config.eventStore.appendEvent({
+            type: "agent.message.reply_accepted",
+            sessionId,
+            payload: {
+              messageId,
+              replyId: accepted.id,
+              replyRevision: accepted.replyRevision,
+              status: accepted.status,
+              replyBody: accepted.body,
+              deliveryAttemptNumber: currentAttempt?.attemptNumber,
+              destinationAgentId: currentAttempt?.agentId,
+              destinationAgentName: destinationAgent?.name,
+              replyToKind: existing.kind,
+            },
+          }, { publish: false })
+        : undefined;
+      config.dispatchOutbox?.enqueue({
+        eventType: "agent.reply.ready",
+        aggregateId: accepted.id,
+        aggregateRevision: accepted.replyRevision,
+        payload: { replyId: accepted.id, messageId, workSessionId: sessionId },
+      });
+      return { accepted, event };
+    }
+    const resolution = config.agentMessages!.resolve(messageId);
+    const event = resolution.changed
+      ? config.eventStore.appendEvent({
+          type: "agent.message.resolved",
+          sessionId,
+          payload: { messageId, replyToKind: existing.kind },
+        }, { publish: false })
+      : undefined;
+    return { resolved: resolution.message, changed: resolution.changed, event };
+  };
+  const committed = config.db ? config.db.sqlite.transaction(commit)() : commit();
+  if (committed.event) config.eventStore.publishEvents([committed.event]);
+  if ("accepted" in committed && committed.accepted) {
+    const route = config.reviewRoutes?.getRouteBySession(sessionId);
+    if (route?.deliveryTransport === "native_cdp") {
+      const freshTargets = config.reviewBrowserJobs?.settleForAgentMessage({ agentMessageId: messageId, routeEpoch: route.routeEpoch }) ?? [];
+      for (const target of freshTargets) {
+        await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
+      }
+    }
+    return {
+      content: [{ type: "text" as const, text: `Reply ${committed.accepted.id} saved; awaiting agent acknowledgement.` }],
+      structuredContent: { messageId, replyId: committed.accepted.id, status: committed.accepted.status },
+    };
+  }
+  const resolved = committed.resolved;
+  if (committed.changed === false) {
+    return {
+      content: [{ type: "text" as const, text: `Message ${messageId} was already resolved; no change recorded.` }],
+      structuredContent: { messageId, status: resolved?.status ?? "resolved" },
+    };
+  }
+  return {
+    content: [{ type: "text" as const, text: `Resolved ${messageId}.` }],
+    structuredContent: { messageId, status: resolved?.status ?? "resolved" },
+  };
+}
+
 export function registerMessageTools(server: McpServer, config: BridgeConfig): void {
   registerMutationAppTool(
     server,
@@ -149,51 +340,7 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, title, body }) => {
-      if (!isReviewer(config.principalRole)) {
-        return forbidden(config.principalRole, "post_reviewer_message");
-      }
-      const access = requireWorkSessionMutation(config, sessionId);
-      if (access) return access;
-      if (!config.agentMessages) {
-        return { content: [{ type: "text" as const, text: "Agent-message store unavailable." }], isError: true };
-      }
-      const session = config.workSessions.get(sessionId);
-      if (!session) return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
-      const TERMINAL_MESSAGE_STATUSES = new Set(["approved", "rejected", "cancelled", "failed", "failed_protocol"]);
-      if (TERMINAL_MESSAGE_STATUSES.has(session.status)) {
-        return { content: [{ type: "text" as const, text: `Session ${sessionId} is terminal (${session.status}); no further worker messages are accepted.` }], isError: true };
-      }
-      if (["approved", "rejected", "cancelled", "failed", "failed_protocol"].includes(session.status)) {
-        return { content: [{ type: "text" as const, text: `Session is ${session.status}; reviewer messages require an active session.` }], isError: true };
-      }
-      const run = config.agentRegistry.getRunByWorkSessionId(sessionId);
-      if (!run) {
-        return { content: [{ type: "text" as const, text: "No dispatched run for this session; message the worker after dispatch." }], isError: true };
-      }
-      const commit = () => {
-        const message = config.agentMessages!.post({
-          workSessionId: sessionId,
-          runId: run.runId,
-          kind: "note",
-          author: "reviewer",
-          title,
-          body,
-        });
-        const event = config.eventStore.appendEvent({
-          type: "reviewer.message.posted",
-          sessionId,
-          payload: { messageId: message.id, kind: message.kind, author: "reviewer", runId: run.runId },
-        }, { publish: false });
-        return { message, event };
-      };
-      const committed = config.db ? config.db.sqlite.transaction(commit)() : commit();
-      config.eventStore.publishEvents([committed.event]);
-      return {
-        content: [{ type: "text" as const, text: `Posted reviewer note ${committed.message.id} to worker on session ${sessionId}.` }],
-        structuredContent: { messageId: committed.message.id, status: committed.message.status },
-      };
-    },
+    async (input) => postReviewerMessageAuthority(config, input),
   );
 
   registerAppTool(
@@ -262,121 +409,6 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, messageId, deliveryId, reply }) => {
-      if (!isReviewer(config.principalRole)) {
-        return forbidden(config.principalRole, "resolve_agent_message");
-      }
-      if (deliveryId || isAutomatedWebUiReviewer(config)) {
-        if (!deliveryId || !config.db) {
-          return { content: [{ type: "text" as const, text: "Forbidden: automated WebUI message settlement requires an exact deliveryId." }], isError: true };
-        }
-        const turn = authorizeWebUiTurn({
-          database: config.db,
-          attemptId: deliveryId,
-          authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
-          expectedProtocol: "kontrol.webui-agent-message.v1",
-          workSessionId: sessionId,
-          resourceId: messageId,
-          allowAlreadySettled: true,
-        });
-        if (!turn.ok) {
-          return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true };
-        }
-      } else {
-        const access = requireWorkSessionMutation(config, sessionId);
-        if (access) return access;
-      }
-      if (!config.agentMessages) {
-        return { content: [{ type: "text" as const, text: "Agent-message store unavailable." }], isError: true };
-      }
-      const existing = config.agentMessages.get(messageId);
-      if (!existing || existing.workSessionId !== sessionId) {
-        return { content: [{ type: "text" as const, text: "Message not found for this session." }], isError: true };
-      }
-      const commit = () => {
-        // Compatibility behavior: a nonempty reply is now a durable pending
-        // delivery, not a proof of worker consumption. Empty reply keeps the
-        // old explicit resolution semantics.
-        if (reply && reply.trim()) {
-          // getReply is keyed by reply ID, not message ID, so the authoritative
-          // duplicate signal is acceptReply returning a prior row.
-          const acceptedResult = config.agentMessages!.acceptReply({
-            messageId,
-            workSessionId: sessionId,
-            body: reply,
-            reviewerPrincipalId: config.principalId ?? `role:${config.principalRole ?? "reviewer"}`,
-          });
-          const accepted = acceptedResult.reply;
-          const currentAttempt = existing.runId
-            ? config.agentRegistry.getLatestDispatchAttemptForRun(existing.runId)
-            : undefined;
-          const destinationAgent = currentAttempt?.agentId
-            ? config.agentRegistry.listAlive().find((agent) => agent.id === currentAttempt.agentId)
-            : undefined;
-          const event = acceptedResult.created
-            ? config.eventStore.appendEvent({
-                type: "agent.message.reply_accepted",
-                sessionId,
-                payload: {
-                  messageId,
-                  replyId: accepted.id,
-                  replyRevision: accepted.replyRevision,
-                  status: accepted.status,
-                  replyBody: accepted.body,
-                  deliveryAttemptNumber: currentAttempt?.attemptNumber,
-                  destinationAgentId: currentAttempt?.agentId,
-                  destinationAgentName: destinationAgent?.name,
-                  replyToKind: existing.kind,
-                },
-              }, { publish: false })
-            : undefined;
-          config.dispatchOutbox?.enqueue({
-            eventType: "agent.reply.ready",
-            aggregateId: accepted.id,
-            aggregateRevision: accepted.replyRevision,
-            payload: { replyId: accepted.id, messageId, workSessionId: sessionId },
-          });
-          return { accepted, event };
-        }
-        const resolution = config.agentMessages!.resolve(messageId);
-        // F03: only a real open→resolved transition may produce a resolution
-        // event. A repeat request that finds the message already resolved is a
-        // truthful no-op and must not append a duplicate apparent resolution.
-        const event = resolution.changed
-          ? config.eventStore.appendEvent({
-              type: "agent.message.resolved",
-              sessionId,
-              payload: { messageId, replyToKind: existing.kind },
-            }, { publish: false })
-          : undefined;
-        return { resolved: resolution.message, changed: resolution.changed, event };
-      };
-      const committed = config.db ? config.db.sqlite.transaction(commit)() : commit();
-      if (committed.event) config.eventStore.publishEvents([committed.event]);
-      if ("accepted" in committed && committed.accepted) {
-        const route = config.reviewRoutes?.getRouteBySession(sessionId);
-        if (route?.deliveryTransport === "native_cdp") {
-          const freshTargets = config.reviewBrowserJobs?.settleForAgentMessage({ agentMessageId: messageId, routeEpoch: route.routeEpoch }) ?? [];
-          for (const target of freshTargets) {
-            await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
-          }
-        }
-        return {
-          content: [{ type: "text" as const, text: `Reply ${committed.accepted.id} saved; awaiting agent acknowledgement.` }],
-          structuredContent: { messageId, replyId: committed.accepted.id, status: committed.accepted.status },
-        };
-      }
-      const resolved = committed.resolved;
-      if (committed.changed === false) {
-        return {
-          content: [{ type: "text" as const, text: `Message ${messageId} was already resolved; no change recorded.` }],
-          structuredContent: { messageId, status: resolved?.status ?? "resolved" },
-        };
-      }
-      return {
-        content: [{ type: "text" as const, text: `Resolved ${messageId}.` }],
-        structuredContent: { messageId, status: resolved?.status ?? "resolved" },
-      };
-    },
+    async (input) => resolveAgentMessageAuthority(config, input),
   );
 }

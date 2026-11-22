@@ -380,7 +380,7 @@ export function registerProcessPollingTool(
         maxOutputTokens: z.number().int().positive().max(100_000).optional().describe("Approximate output token budget. Defaults to 10000."),
       },
       outputSchema: processOutputSchema(),
-      ...toolWidgetDescriptorMeta(config, "shell"),
+      ...toolWidgetDescriptorMeta(config, "process_poll"),
       // Idempotent ONLY on the cursor path: the same afterCursor re-read is
       // retry-safe. A no-cursor poll advances the shared read pointer, so it
       // is a read-once operation, not an idempotent one.

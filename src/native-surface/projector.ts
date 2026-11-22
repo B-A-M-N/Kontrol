@@ -451,16 +451,20 @@ export function projectKontrolEventToNativeSurface(
 
     case "approval.resolved":
     case "policy.approval.provided":
-    case "policy.approval_resolved": {
+    case "policy.approval_resolved":
+    case "policy.approval.cancelled":
+    case "approval.cancelled": {
       const approvalId = asString(payload.approvalId) ?? event.id;
+      const isCancelled = event.type === "policy.approval.cancelled" || event.type === "approval.cancelled" || payload.status === "cancelled";
       return [
         makeAction(event, agent, "approval.close", {
           request_id: approvalId,
           approvalId,
-          decision: asString(payload.decision) ?? asString(payload.status) ?? "resolved",
-          ...(asString(payload.optionId) ? { option_id: payload.optionId } : {}),
-          ...(asString(payload.scope) ? { scope: payload.scope } : {}),
-          ...(asString(payload.status) ? { status: payload.status } : {}),
+          decision: isCancelled ? "cancel" : (asString(payload.decision) ?? asString(payload.status) ?? "resolved"),
+          ...(isCancelled ? { option_id: null, effect: null, status: "cancelled" } : {}),
+          ...(!isCancelled && asString(payload.optionId) ? { option_id: payload.optionId } : {}),
+          ...(!isCancelled && asString(payload.scope) ? { scope: payload.scope } : {}),
+          ...(!isCancelled && asString(payload.status) ? { status: payload.status } : {}),
           ...(asString(payload.reason) ? { reason: payload.reason } : {}),
           ...(asString(payload.reviewerId) ? { reviewerId: payload.reviewerId } : {}),
         }),
@@ -754,13 +758,23 @@ export function projectKontrolEventsForCapability(
   return projected;
 }
 
+export interface NativeSurfaceMessageView {
+  role: string;
+  text: string;
+  closed: boolean;
+  agent: string;
+  agentId?: string;
+  runId?: string;
+  seq: number;
+}
+
 export interface NativeSurfaceViewState {
   sessionId: string | null;
   agent: string | null;
   lifecycleState: string;
   terminal: boolean;
   historyTruncated: boolean;
-  messages: Array<{ role: string; text: string; closed: boolean }>;
+  messages: NativeSurfaceMessageView[];
   tools: Record<string, Record<string, unknown>>;
   pendingApprovals: Record<string, Record<string, unknown>>;
   plan: unknown[];
@@ -822,11 +836,28 @@ export class NativeSurfaceReducer {
       case "chat.append": {
         const role = typeof p.role === "string" ? p.role : "assistant";
         const text = typeof p.text === "string" ? p.text : "";
+        const agentId = typeof p.agentId === "string" ? p.agentId : undefined;
+        const runId = typeof p.runId === "string" ? p.runId : undefined;
         const last = this.state.messages[this.state.messages.length - 1];
-        if (last && !last.closed && last.role === role) {
+        if (
+          last
+          && !last.closed
+          && last.role === role
+          && last.agent === action.agent
+          && last.agentId === agentId
+          && last.runId === runId
+        ) {
           last.text += text;
         } else {
-          this.state.messages.push({ role, text, closed: false });
+          this.state.messages.push({
+            role,
+            text,
+            closed: false,
+            agent: action.agent,
+            ...(agentId ? { agentId } : {}),
+            ...(runId ? { runId } : {}),
+            seq: action.seq,
+          });
         }
         break;
       }
@@ -836,8 +867,17 @@ export class NativeSurfaceReducer {
         break;
       }
       case "tool.upsert": {
-        const id = typeof p.tool_call_id === "string" ? p.tool_call_id : `tool-${action.seq}`;
-        this.state.tools[id] = { ...(this.state.tools[id] ?? {}), ...p };
+        const toolCallId = typeof p.tool_call_id === "string" ? p.tool_call_id : `tool-${action.seq}`;
+        const runScope = typeof p.runId === "string" && p.runId.length > 0 ? p.runId : "default";
+        const agentScope = typeof p.agentId === "string" && p.agentId.length > 0 ? p.agentId : action.agent;
+        const executionKey = `${runScope}:${agentScope}:${toolCallId}`;
+        this.state.tools[executionKey] = {
+          ...(this.state.tools[executionKey] ?? {}),
+          ...p,
+          tool_call_id: toolCallId,
+          executionKey,
+          agent: action.agent,
+        };
         break;
       }
       case "approval.open": {

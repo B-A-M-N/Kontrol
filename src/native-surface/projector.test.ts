@@ -364,10 +364,12 @@ function makeEvent(overrides: Partial<KontrolSurfaceSourceEvent>): KontrolSurfac
   const viewB = store.getSession("ws_B")!;
   assert.equal(viewA.messages[0].text, "Alpha");
   assert.equal(viewB.messages[0].text, "Beta");
-  assert.equal(viewA.tools.tc_shared.title, "A tool");
-  assert.equal(viewA.tools.tc_shared.status, "in_progress");
-  assert.equal(viewB.tools.tc_shared.title, "B tool");
-  assert.equal(viewB.tools.tc_shared.status, "completed");
+  const toolA = Object.values(viewA.tools).find((t) => t.tool_call_id === "tc_shared")!;
+  const toolB = Object.values(viewB.tools).find((t) => t.tool_call_id === "tc_shared")!;
+  assert.equal(toolA.title, "A tool");
+  assert.equal(toolA.status, "in_progress");
+  assert.equal(toolB.title, "B tool");
+  assert.equal(toolB.status, "completed");
   assert.ok(viewA.pendingApprovals.apr_A);
   assert.equal(Object.keys(viewB.pendingApprovals).length, 0);
   assert.equal(viewA.plan.length, 0);
@@ -376,21 +378,72 @@ function makeEvent(overrides: Partial<KontrolSurfaceSourceEvent>): KontrolSurfac
   assert.equal(viewB.terminal, true);
   assert.equal(viewA.historyTruncated, true);
   assert.equal(viewB.historyTruncated, false);
+
+  // Handoff within ONE work session: two runs/agents reusing tool_call_id "tc_same"
+  // must NOT overwrite each other and must keep message provenance distinct.
+  const handoffReducer = new NativeSurfaceReducer("ws_handoff");
+  for (const act of [
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 1, id: "h1", sessionId: "ws_handoff", type: "agent.run.output_delta", payload: { agentId: "agent_A", agentName: "hermes", runId: "run_1", text: "From Hermes" } })),
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 2, id: "h2", sessionId: "ws_handoff", type: "agent.tool.started", payload: { agentId: "agent_A", agentName: "hermes", runId: "run_1", toolCallId: "tc_same", title: "Hermes grep" } })),
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 3, id: "h3", sessionId: "ws_handoff", type: "agent.run.output_delta", payload: { agentId: "agent_B", agentName: "crush", runId: "run_2", text: "From Crush" } })),
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 4, id: "h4", sessionId: "ws_handoff", type: "agent.tool.completed", payload: { agentId: "agent_B", agentName: "crush", runId: "run_2", toolCallId: "tc_same", title: "Crush grep" } })),
+  ]) {
+    handoffReducer.apply(act);
+  }
+  const handoffView = handoffReducer.snapshot();
+  assert.equal(handoffView.messages.length, 2, "messages from different post-handoff runs/agents must not merge");
+  assert.equal(handoffView.messages[0].agent, "hermes");
+  assert.equal(handoffView.messages[0].runId, "run_1");
+  assert.equal(handoffView.messages[1].agent, "crush");
+  assert.equal(handoffView.messages[1].runId, "run_2");
+  assert.equal(Object.keys(handoffView.tools).length, 2, "identical tool_call_id across post-handoff runs must not collide");
+  assert.equal(handoffView.tools["run_1:agent_A:tc_same"].title, "Hermes grep");
+  assert.equal(handoffView.tools["run_2:agent_B:tc_same"].title, "Crush grep");
 }
 
-// 7. Upstream v3 HostAction + Kontrol-namespaced translations (safe semantics!)
+// 7. Upstream v3 HostAction + Kontrol-namespaced translations (strict consistency & safe semantics!)
 {
-  // General prompt -> post_reviewer_message (NEVER a review verdict!)
-  const note = translateNativeSurfaceHostAction(
+  // Conflicting outer vs nested sessionId / workspaceId MUST fail closed!
+  const sessionMismatch = translateNativeSurfaceHostAction(
+    { action: "tui.submit_prompt", agent: "hermes", session_id: "ws_B", text: "hi" },
+    { workSessionId: "ws_A" },
+  );
+  assert.equal(sessionMismatch.supported, false);
+  assert.equal(sessionMismatch.code, "native_surface_session_context_mismatch");
+
+  const workspaceMismatch = translateNativeSurfaceHostAction(
+    { action: "kontrol.approval.present", approvalId: "apr_1", workspaceId: "wsp_B", reviewerContextId: "rc", uiGeneration: "g", deliveryCorrelationId: "d" },
+    { workspaceId: "wsp_A" },
+  );
+  assert.equal(workspaceMismatch.supported, false);
+  assert.equal(workspaceMismatch.code, "native_surface_workspace_context_mismatch");
+
+  // Untargeted prompt -> agent_prompt (NEVER passive note, NEVER review verdict!)
+  const promptCmd = translateNativeSurfaceHostAction(
     { action: "tui.submit_prompt", agent: "hermes", text: "Check edge cases please" },
     { workSessionId: "ws_123" },
   );
-  assert.deepEqual(note, {
+  assert.deepEqual(promptCmd, {
+    supported: true,
+    authority: "kontrol",
+    kind: "agent_prompt",
+    sessionId: "ws_123",
+    expectedAgent: "hermes",
+    text: "Check edge cases please",
+  });
+
+  // Explicit passive note -> kontrol.reviewer.note
+  const noteCmd = translateNativeSurfaceHostAction(
+    { action: "kontrol.reviewer.note", agent: "hermes", text: "FYI background context" },
+    { workSessionId: "ws_123" },
+  );
+  assert.deepEqual(noteCmd, {
     supported: true,
     authority: "kontrol",
     kind: "post_reviewer_message",
     sessionId: "ws_123",
-    body: "Check edge cases please",
+    expectedAgent: "hermes",
+    body: "FYI background context",
   });
 
   // Reply to open agent message -> resolve_agent_message with exact sessionId + messageId
@@ -403,9 +456,47 @@ function makeEvent(overrides: Partial<KontrolSurfaceSourceEvent>): KontrolSurfac
     authority: "kontrol",
     kind: "resolve_agent_message",
     sessionId: "ws_123",
+    expectedAgent: "hermes",
     messageId: "msg_7",
     reply: "Use Postgres",
   });
+
+  // cancel_permission MUST map to approval_cancel (NEVER decision: "deny"!)
+  const cancelPerm = translateNativeSurfaceHostAction(
+    {
+      action: "cancel_permission",
+      agent: "hermes",
+      permissionId: "apr_42",
+      workspaceId: "wsp_1",
+      uiGeneration: "tui-gen-1",
+      deliveryCorrelationId: "del_1",
+      presentationCorrelationId: "pres_1",
+    },
+  );
+  assert.deepEqual(cancelPerm, {
+    supported: true,
+    authority: "kontrol",
+    kind: "approval_cancel",
+    approvalId: "apr_42",
+    workspaceId: "wsp_1",
+    uiGeneration: "tui-gen-1",
+    deliveryCorrelationId: "del_1",
+    presentationCorrelationId: "pres_1",
+  });
+
+  // policy.approval.cancelled projects approval.close with status=cancelled & option_id=null
+  const cancelledClose = projectKontrolEventToNativeSurface(
+    makeEvent({
+      seq: 30,
+      id: "e30",
+      type: "policy.approval.cancelled",
+      payload: { approvalId: "apr_42", decision: "cancel", status: "cancelled", optionId: null, effect: null },
+    }),
+  );
+  assert.equal(cancelledClose[0].action, "approval.close");
+  assert.equal(cancelledClose[0].payload.status, "cancelled");
+  assert.equal(cancelledClose[0].payload.decision, "cancel");
+  assert.equal(cancelledClose[0].payload.option_id, null);
 
   // Explicit review verdict -> kontrol.review.feedback
   const verdict = translateNativeSurfaceHostAction(

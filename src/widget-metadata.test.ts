@@ -90,10 +90,10 @@ try {
       assert.ok(showUi, `${mode} mode must expose the on-demand workspace UI tool`);
       const appResources = await import("./workspace-app-resource.js");
       const showUiMeta = showUi._meta as { ui?: { resourceUri?: string }; "openai/outputTemplate"?: string } | undefined;
-      assert.ok(showUiMeta?.ui?.resourceUri, "show_workspace_ui must advertise the standard Workspace App resource");
-      assert.equal(showUiMeta?.["openai/outputTemplate"], appResources.OPENAI_WORKSPACE_APP_URI,
-        "show_workspace_ui must advertise the content-hashed ChatGPT compatibility resource");
-      for (const name of ["read", "grep", "ls"]) {
+      assert.equal(showUiMeta?.ui?.resourceUri, appResources.WORKSPACE_APP_URI, "show_workspace_ui must advertise the canonical modern Workspace App resource");
+      assert.equal(showUiMeta?.["openai/outputTemplate"], appResources.WORKSPACE_APP_URI,
+        "show_workspace_ui must point openai/outputTemplate at the exact same canonical modern Workspace App resource");
+      for (const name of ["read", "grep", "ls", "poll_process", "bash", "exec_command"]) {
         const toolMeta = byName.get(name)?._meta as Record<string, unknown> | undefined;
         const ui = toolMeta?.ui as { resourceUri?: string; visibility?: string[] } | undefined;
         assert.equal(Boolean(ui), mode === "full", `${name} app-callable metadata must follow ${mode} mode`);
@@ -103,14 +103,14 @@ try {
       }
       const showChangesMeta = byName.get("show_changes")?._meta as Record<string, unknown> | undefined;
       const showChangesUi = showChangesMeta?.ui as { resourceUri?: string } | undefined;
-      assert.ok(showChangesUi?.resourceUri, "show_changes is a deliberate render entry point");
-      assert.equal(showChangesMeta?.["openai/outputTemplate"], appResources.OPENAI_WORKSPACE_APP_URI);
+      assert.equal(showChangesUi?.resourceUri, appResources.WORKSPACE_APP_URI, "show_changes is a deliberate render entry point");
+      assert.equal(showChangesMeta?.["openai/outputTemplate"], appResources.WORKSPACE_APP_URI);
       assert.equal(byName.has("show_changes"), true, `${mode} mode must expose show_changes for explicit aggregate review`);
       if (mode === "full") {
         const approvalCenterMeta = byName.get("open_approval_center")?._meta as Record<string, unknown> | undefined;
         const approvalCenterUi = approvalCenterMeta?.ui as { resourceUri?: string; visibility?: string[] } | undefined;
-        assert.ok(approvalCenterUi?.resourceUri, "open_approval_center is a deliberate render entry point");
-        assert.equal(approvalCenterMeta?.["openai/outputTemplate"], appResources.OPENAI_WORKSPACE_APP_URI);
+        assert.equal(approvalCenterUi?.resourceUri, appResources.WORKSPACE_APP_URI, "open_approval_center is a deliberate render entry point");
+        assert.equal(approvalCenterMeta?.["openai/outputTemplate"], appResources.WORKSPACE_APP_URI);
         const pendingApprovalsUi = byName.get("list_pending_approvals")?._meta?.ui as { resourceUri?: string; visibility?: string[] } | undefined;
         // P0 correction: approval data tools stay app-callable AND
         // model-callable; the old app-only visibility hid them from the model.

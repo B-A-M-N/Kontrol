@@ -21,6 +21,7 @@ import {
   logicalClientId,
   logicalClientIdentity,
   mcpSessionLabel,
+  normalizeClientInstanceHeader,
   sendJsonRpcError,
   type McpPolicyWaiter,
   type McpSessionState,
@@ -81,7 +82,7 @@ export async function handleModernMcpHttpRequest(
   // - Principal-wide acknowledgement when no per-client context is bound (do not
   //   claim per-client catalog parity across distinct instances in that mode, and
   //   never partition by untrusted conversation headers).
-  const clientInstance = req.header("x-kontrol-client-instance")?.trim();
+  const clientInstance = normalizeClientInstanceHeader(req);
   const clientContextKey = connectionContext.trustedOwnerContextId
     ?? connectionContext.reviewerContextId
     ?? clientInstance;

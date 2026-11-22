@@ -2,20 +2,28 @@
  * Canonical inbound MCP entrypoint for `io.kontrol.nativeSurface` hosts:
  * `dispatch_native_surface_host_action`.
  *
- * Registered ONLY when the client explicitly negotiated
- * `io.kontrol.nativeSurface` (never exposed to ChatGPT WebUI or ordinary MCP
- * clients). Parses upstream v3 `HostAction` envelopes and Kontrol-namespaced
- * extensions, authorizes the exact work session / reviewer context, applies
- * `clientMutationId` idempotency, and invokes Kontrol's underlying authorities
- * directly (never dynamic tool-name dispatch).
+ * Enforces:
+ * - Conditional registration ONLY when `io.kontrol.nativeSurface` was explicitly negotiated.
+ * - Strict session/workspace/agent consistency validation against authoritative
+ *   work-session and current bound execution-target state (post-handoff).
+ * - Full `ApprovalPresentationStore` gate for both approval decisions AND
+ *   approval cancellations (`cancelPolicyApprovalAuthority`).
+ * - Exact-worker prompt delivery (`agent_prompt`) failing closed with
+ *   `worker_not_promptable` when the bound worker cannot receive/resume prompts.
+ * - Shared message authorities (`postReviewerMessageAuthority` /
+ *   `resolveAgentMessageAuthority`) so WebUI and native-TUI stay 100% identical.
+ * - Replay-safe `clientMutationId` idempotency via `runWithMutationReceipt`.
  */
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod/v4";
 import type { BridgeConfig } from "../bridge/context.js";
+import { resolveBoundExecutionTarget } from "../bridge/execution-target.js";
+import { postReviewerMessageAuthority, resolveAgentMessageAuthority } from "../bridge/message-tools.js";
 import { forbidden, isReviewer, liveOwnerContextId, requireWorkSessionMutation } from "../bridge/shared.js";
 import { mutationPrincipalId, runWithMutationReceipt } from "../mutation-receipts.js";
 import {
   acknowledgeApprovalPresentationAuthority,
+  cancelPolicyApprovalAuthority,
   providePolicyApprovalAuthority,
   reportApprovalPresentationAuthority,
   type PolicyToolConfig,
@@ -26,7 +34,7 @@ import {
 } from "./host-actions.js";
 import { NATIVE_SURFACE_DISPATCH_TOOL, parseNativeSurfaceCapability } from "./types.js";
 
-const TERMINAL_MESSAGE_STATUSES = new Set([
+const TERMINAL_SESSION_STATUSES = new Set([
   "approved",
   "rejected",
   "cancelled",
@@ -37,6 +45,91 @@ const TERMINAL_MESSAGE_STATUSES = new Set([
 export interface NativeSurfaceToolConfig {
   bridge?: BridgeConfig;
   policy?: PolicyToolConfig;
+}
+
+function validateSessionWorkspaceAndAgent(
+  bridge: BridgeConfig,
+  input: {
+    sessionId: string;
+    callerWorkspaceId?: string;
+    expectedAgent?: string;
+    requireAgentTarget?: boolean;
+  },
+):
+  | {
+      ok: true;
+      session: NonNullable<ReturnType<BridgeConfig["workSessions"]["get"]>>;
+      run?: ReturnType<BridgeConfig["agentRegistry"]["getRunByWorkSessionId"]>;
+      boundAgent?: { id: string; name: string; capabilities: readonly string[] };
+    }
+  | {
+      ok: false;
+      reason: string;
+      message: string;
+    } {
+  const session = bridge.workSessions.get(input.sessionId);
+  if (!session) {
+    return { ok: false, reason: "session_not_found", message: `Session ${input.sessionId} not found.` };
+  }
+  if (input.callerWorkspaceId && input.callerWorkspaceId !== session.workspaceSessionId) {
+    return {
+      ok: false,
+      reason: "native_surface_workspace_context_mismatch",
+      message: `Session ${input.sessionId} belongs to workspace ${session.workspaceSessionId}, not ${input.callerWorkspaceId}.`,
+    };
+  }
+  const run = bridge.agentRegistry.getRunByWorkSessionId(input.sessionId);
+  let boundAgent: { id: string; name: string; capabilities: readonly string[] } | undefined;
+  if (run) {
+    const resolved = resolveBoundExecutionTarget({
+      config: bridge,
+      runId: run.runId,
+      workSessionId: input.sessionId,
+      enforceCommittedHandoff: true,
+    });
+    if (resolved.ok) {
+      boundAgent = {
+        id: resolved.agent.id,
+        name: resolved.agent.name,
+        capabilities: resolved.agent.capabilities,
+      };
+    } else {
+      // Fall back to latest dispatch attempt / run's bound agentId when no
+      // live dispatch attempt exists yet (e.g. seeded or freshly transitioned run).
+      const latestAttempt = bridge.agentRegistry.getLatestDispatchAttemptForRun?.(run.runId);
+      const currentAgentId = latestAttempt?.agentId ?? run.agentId;
+      const alive = currentAgentId
+        ? bridge.agentRegistry.listAlive().find((a) => a.id === currentAgentId)
+        : undefined;
+      if (alive) {
+        boundAgent = { id: alive.id, name: alive.name, capabilities: alive.capabilities };
+      } else if (currentAgentId) {
+        boundAgent = {
+          id: currentAgentId,
+          name: run.agentName,
+          capabilities: [],
+        };
+      }
+    }
+  }
+  if (input.expectedAgent) {
+    if (!boundAgent) {
+      if (input.requireAgentTarget) {
+        return {
+          ok: false,
+          reason: "native_surface_agent_context_mismatch",
+          message: `Session ${input.sessionId} has no bound execution target matching agent "${input.expectedAgent}".`,
+        };
+      }
+    } else if (input.expectedAgent !== boundAgent.id && input.expectedAgent !== boundAgent.name) {
+      return {
+        ok: false,
+        reason: "native_surface_agent_context_mismatch",
+        message: `Agent "${input.expectedAgent}" does not match current bound execution target "${boundAgent.name}" (${boundAgent.id}) for session ${input.sessionId}.`,
+      };
+    }
+  }
+  return { ok: true, session, run, boundAgent };
 }
 
 export function registerNativeSurfaceTools(
@@ -61,7 +154,7 @@ export function registerNativeSurfaceTools(
     {
       title: "Dispatch native surface host action",
       description:
-        "Kontrol-authoritative inbound entrypoint for io.kontrol.nativeSurface TUI hosts. Parses upstream v3 HostActions and Kontrol-namespaced extensions (kontrol.approval.present, kontrol.approval.acknowledge, kontrol.review.feedback), enforces exact work-session/reviewer authority and approval presentation gates, and executes with clientMutationId replay safety.",
+        "Kontrol-authoritative inbound entrypoint for io.kontrol.nativeSurface TUI hosts. Validates session/workspace/agent identity strictly, enforces ApprovalPresentationStore gates for decisions and cancellations, routes prompts to exact promptable/resumable workers, and executes with clientMutationId replay safety.",
       inputSchema: {
         hostAction: nativeSurfaceHostActionInputSchema.describe(
           "Upstream v3 HostAction or Kontrol-namespaced host action object.",
@@ -120,148 +213,272 @@ export function registerNativeSurfaceTools(
           };
         }
 
-        switch (command.kind) {
-          case "post_reviewer_message": {
-            const bridge = config.bridge;
-            if (!bridge || !bridge.agentMessages) {
-              return {
-                content: [{ type: "text" as const, text: "Agent-message authority is unavailable." }],
-                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, reason: "unavailable" },
-                isError: true,
-              };
-            }
-            const access = requireWorkSessionMutation(bridge, command.sessionId);
-            if (access) return access;
-            const session = bridge.workSessions.get(command.sessionId);
-            if (!session) {
-              return {
-                content: [{ type: "text" as const, text: `Session ${command.sessionId} not found.` }],
-                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, reason: "session_not_found" },
-                isError: true,
-              };
-            }
-            if (TERMINAL_MESSAGE_STATUSES.has(session.status)) {
-              return {
-                content: [{ type: "text" as const, text: `Session ${command.sessionId} is terminal (${session.status}).` }],
-                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, reason: "session_terminal" },
-                isError: true,
-              };
-            }
-            const run = bridge.agentRegistry.getRunByWorkSessionId(command.sessionId);
-            if (!run) {
-              return {
-                content: [{ type: "text" as const, text: "No dispatched run for this session; message the worker after dispatch." }],
-                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, reason: "no_dispatched_run" },
-                isError: true,
-              };
-            }
-            const commit = () => {
-              const message = bridge.agentMessages!.post({
-                workSessionId: command.sessionId,
-                runId: run.runId,
-                kind: "note",
-                author: "reviewer",
-                title: command.title,
-                body: command.body,
-              });
-              const event = bridge.eventStore.appendEvent({
-                type: "reviewer.message.posted",
-                sessionId: command.sessionId,
-                payload: {
-                  messageId: message.id,
-                  kind: message.kind,
-                  author: "reviewer",
-                  runId: run.runId,
-                  ...(command.title ? { title: command.title } : {}),
-                  body: command.body,
-                },
-              }, { publish: false });
-              return { message, event };
-            };
-            const committed = bridge.db ? bridge.db.sqlite.transaction(commit)() : commit();
-            bridge.eventStore.publishEvents([committed.event]);
+        // For approval commands that also supplied a workSessionId, verify the
+        // session's authoritative workspace matches before proceeding.
+        if (
+          config.bridge
+          && (command.kind === "approval_present"
+            || command.kind === "approval_acknowledge"
+            || command.kind === "approval_decide"
+            || command.kind === "approval_cancel")
+          && command.sessionId
+        ) {
+          const scopeCheck = validateSessionWorkspaceAndAgent(config.bridge, {
+            sessionId: command.sessionId,
+            callerWorkspaceId: command.workspaceId,
+          });
+          if (!scopeCheck.ok) {
             return {
-              content: [{ type: "text" as const, text: `Posted reviewer note ${committed.message.id} to session ${command.sessionId}.` }],
+              content: [{ type: "text" as const, text: scopeCheck.message }],
               structuredContent: {
-                status: committed.message.status,
+                status: "rejected",
                 kind: command.kind,
                 authority: "kontrol" as const,
                 sessionId: command.sessionId,
-                messageId: committed.message.id,
+                approvalId: command.approvalId,
+                reason: scopeCheck.reason,
               },
+              isError: true,
             };
           }
+        }
 
-          case "resolve_agent_message": {
+        switch (command.kind) {
+          case "agent_prompt": {
             const bridge = config.bridge;
             if (!bridge || !bridge.agentMessages) {
               return {
-                content: [{ type: "text" as const, text: "Agent-message authority is unavailable." }],
+                content: [{ type: "text" as const, text: "Agent-prompt authority is unavailable." }],
                 structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, reason: "unavailable" },
                 isError: true,
               };
             }
             const access = requireWorkSessionMutation(bridge, command.sessionId);
             if (access) return access;
-            const existing = bridge.agentMessages.get(command.messageId);
-            if (!existing || existing.workSessionId !== command.sessionId) {
+            const scope = validateSessionWorkspaceAndAgent(bridge, {
+              sessionId: command.sessionId,
+              callerWorkspaceId: command.workspaceId,
+              expectedAgent: command.expectedAgent,
+              requireAgentTarget: true,
+            });
+            if (!scope.ok) {
               return {
-                content: [{ type: "text" as const, text: "Message not found for this session." }],
-                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, reason: "message_not_found" },
+                content: [{ type: "text" as const, text: scope.message }],
+                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, sessionId: command.sessionId, reason: scope.reason },
                 isError: true,
               };
             }
-            const commit = () => {
-              const acceptedResult = bridge.agentMessages!.acceptReply({
-                messageId: command.messageId,
-                workSessionId: command.sessionId,
-                body: command.reply,
-                reviewerPrincipalId: bridge.principalId ?? `role:${bridge.principalRole ?? "reviewer"}`,
+            if (TERMINAL_SESSION_STATUSES.has(scope.session.status)) {
+              return {
+                content: [{ type: "text" as const, text: `Session ${command.sessionId} is terminal (${scope.session.status}).` }],
+                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, sessionId: command.sessionId, reason: "session_terminal" },
+                isError: true,
+              };
+            }
+            if (!scope.run || !scope.boundAgent) {
+              return {
+                content: [{ type: "text" as const, text: `Session ${command.sessionId} has no bound promptable worker.` }],
+                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, sessionId: command.sessionId, reason: "worker_not_promptable" },
+                isError: true,
+              };
+            }
+
+            // 1. If the worker has an open gating question/blocker with an active
+            //    wait, route the untargeted prompt directly into that exact wait.
+            const openMessages = bridge.agentMessages.list(command.sessionId, { openOnly: true });
+            const activeWaits = openMessages
+              .map((m) => ({ message: m, wait: bridge.agentMessages!.getActiveWaitForMessage(m.id) }))
+              .filter((entry) => Boolean(entry.wait));
+            if (activeWaits.length === 1) {
+              const target = activeWaits[0]!;
+              const res = await resolveAgentMessageAuthority(bridge, {
+                sessionId: command.sessionId,
+                messageId: target.message.id,
+                reply: command.text,
               });
-              const accepted = acceptedResult.reply;
-              const currentAttempt = existing.runId
-                ? bridge.agentRegistry.getLatestDispatchAttemptForRun(existing.runId)
-                : undefined;
-              const destinationAgent = currentAttempt?.agentId
-                ? bridge.agentRegistry.listAlive().find((agent) => agent.id === currentAttempt.agentId)
-                : undefined;
-              const event = acceptedResult.created
-                ? bridge.eventStore.appendEvent({
-                    type: "agent.message.reply_accepted",
-                    sessionId: command.sessionId,
-                    payload: {
-                      messageId: command.messageId,
-                      replyId: accepted.id,
-                      replyRevision: accepted.replyRevision,
-                      status: accepted.status,
-                      replyBody: accepted.body,
-                      deliveryAttemptNumber: currentAttempt?.attemptNumber,
-                      destinationAgentId: currentAttempt?.agentId,
-                      destinationAgentName: destinationAgent?.name,
-                      replyToKind: existing.kind,
-                    },
-                  }, { publish: false })
-                : undefined;
+              const isErr = "isError" in res && res.isError === true;
+              const sc = (res as { structuredContent?: Record<string, unknown> }).structuredContent ?? {};
+              return {
+                content: res.content,
+                structuredContent: {
+                  status: typeof sc.status === "string" ? sc.status : (isErr ? "rejected" : "pending_delivery"),
+                  kind: command.kind,
+                  authority: "kontrol" as const,
+                  sessionId: command.sessionId,
+                  messageId: target.message.id,
+                  ...(typeof sc.replyId === "string" ? { replyId: sc.replyId } : {}),
+                },
+                ...(isErr ? { isError: true } : {}),
+              };
+            }
+
+            // 2. Otherwise require explicit interactive prompt/resume capability
+            //    (`native-reviewer-prompt` or `native-reply-resume`) on the exact
+            //    bound execution target; fail closed if the worker cannot receive
+            //    or resume interactive prompts (never silently fall back to a note).
+            const supportsPrompt =
+              scope.boundAgent.capabilities.includes("native-reviewer-prompt")
+              || scope.boundAgent.capabilities.includes("native-reply-resume");
+            if (!supportsPrompt) {
+              return {
+                content: [{
+                  type: "text" as const,
+                  text: `Worker "${scope.boundAgent.name}" (${scope.boundAgent.id}) is not actively awaiting a reply and does not advertise native-reviewer-prompt or native-reply-resume. Use kontrol.reviewer.note to record a passive note.`,
+                }],
+                structuredContent: {
+                  status: "rejected",
+                  kind: command.kind,
+                  authority: "kontrol" as const,
+                  sessionId: command.sessionId,
+                  reason: "worker_not_promptable",
+                },
+                isError: true,
+              };
+            }
+
+            const run = scope.run;
+            const boundAgent = scope.boundAgent;
+            const commit = () => {
+              const promptMsg = bridge.agentMessages!.post({
+                workSessionId: command.sessionId,
+                runId: run.runId,
+                kind: "clarification_request",
+                author: "reviewer",
+                title: "Native TUI prompt",
+                body: command.text,
+              });
+              bridge.agentMessages!.waitForReply({
+                messageId: promptMsg.id,
+                workSessionId: command.sessionId,
+                runId: run.runId,
+                attempt: run.attemptNumber ?? 1,
+                expectsReply: true,
+                resumeOnReply: boundAgent.capabilities.includes("native-reply-resume"),
+              });
+              const accepted = bridge.agentMessages!.acceptReply({
+                messageId: promptMsg.id,
+                workSessionId: command.sessionId,
+                body: command.text,
+                reviewerPrincipalId: bridge.principalId ?? `role:${bridge.principalRole ?? "reviewer"}`,
+              }).reply;
+              const event = bridge.eventStore.appendEvent({
+                type: "agent.message.reply_accepted",
+                sessionId: command.sessionId,
+                payload: {
+                  messageId: promptMsg.id,
+                  replyId: accepted.id,
+                  replyRevision: accepted.replyRevision,
+                  status: accepted.status,
+                  replyBody: accepted.body,
+                  deliveryAttemptNumber: run.attemptNumber ?? 1,
+                  destinationAgentId: boundAgent.id,
+                  destinationAgentName: boundAgent.name,
+                  replyToKind: "native_surface_prompt",
+                },
+              }, { publish: false });
               bridge.dispatchOutbox?.enqueue({
                 eventType: "agent.reply.ready",
                 aggregateId: accepted.id,
                 aggregateRevision: accepted.replyRevision,
-                payload: { replyId: accepted.id, messageId: command.messageId, workSessionId: command.sessionId },
+                payload: { replyId: accepted.id, messageId: promptMsg.id, workSessionId: command.sessionId },
               });
-              return { accepted, event };
+              return { promptMsg, accepted, event };
             };
             const committed = bridge.db ? bridge.db.sqlite.transaction(commit)() : commit();
-            if (committed.event) bridge.eventStore.publishEvents([committed.event]);
+            bridge.eventStore.publishEvents([committed.event]);
             return {
-              content: [{ type: "text" as const, text: `Reply ${committed.accepted.id} accepted for message ${command.messageId}.` }],
+              content: [{ type: "text" as const, text: `Dispatched prompt ${committed.accepted.id} to worker ${boundAgent.name} (${boundAgent.id}).` }],
               structuredContent: {
                 status: committed.accepted.status,
                 kind: command.kind,
                 authority: "kontrol" as const,
                 sessionId: command.sessionId,
-                messageId: command.messageId,
+                messageId: committed.promptMsg.id,
                 replyId: committed.accepted.id,
               },
+            };
+          }
+
+          case "post_reviewer_message": {
+            const bridge = config.bridge;
+            if (!bridge) {
+              return {
+                content: [{ type: "text" as const, text: "Agent-message authority is unavailable." }],
+                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, reason: "unavailable" },
+                isError: true,
+              };
+            }
+            const scope = validateSessionWorkspaceAndAgent(bridge, {
+              sessionId: command.sessionId,
+              callerWorkspaceId: command.workspaceId,
+              expectedAgent: command.expectedAgent,
+            });
+            if (!scope.ok) {
+              return {
+                content: [{ type: "text" as const, text: scope.message }],
+                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, sessionId: command.sessionId, reason: scope.reason },
+                isError: true,
+              };
+            }
+            const res = postReviewerMessageAuthority(bridge, {
+              sessionId: command.sessionId,
+              title: command.title,
+              body: command.body,
+            });
+            const isErr = "isError" in res && res.isError === true;
+            const sc = (res as { structuredContent?: Record<string, unknown> }).structuredContent ?? {};
+            return {
+              content: res.content,
+              structuredContent: {
+                status: typeof sc.status === "string" ? sc.status : (isErr ? "rejected" : "open"),
+                kind: command.kind,
+                authority: "kontrol" as const,
+                sessionId: command.sessionId,
+                ...(typeof sc.messageId === "string" ? { messageId: sc.messageId } : {}),
+              },
+              ...(isErr ? { isError: true } : {}),
+            };
+          }
+
+          case "resolve_agent_message": {
+            const bridge = config.bridge;
+            if (!bridge) {
+              return {
+                content: [{ type: "text" as const, text: "Agent-message authority is unavailable." }],
+                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, reason: "unavailable" },
+                isError: true,
+              };
+            }
+            const scope = validateSessionWorkspaceAndAgent(bridge, {
+              sessionId: command.sessionId,
+              callerWorkspaceId: command.workspaceId,
+              expectedAgent: command.expectedAgent,
+            });
+            if (!scope.ok) {
+              return {
+                content: [{ type: "text" as const, text: scope.message }],
+                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, sessionId: command.sessionId, reason: scope.reason },
+                isError: true,
+              };
+            }
+            const res = await resolveAgentMessageAuthority(bridge, {
+              sessionId: command.sessionId,
+              messageId: command.messageId,
+              reply: command.reply,
+            });
+            const isErr = "isError" in res && res.isError === true;
+            const sc = (res as { structuredContent?: Record<string, unknown> }).structuredContent ?? {};
+            return {
+              content: res.content,
+              structuredContent: {
+                status: typeof sc.status === "string" ? sc.status : (isErr ? "rejected" : "pending_delivery"),
+                kind: command.kind,
+                authority: "kontrol" as const,
+                sessionId: command.sessionId,
+                messageId: command.messageId,
+                ...(typeof sc.replyId === "string" ? { replyId: sc.replyId } : {}),
+              },
+              ...(isErr ? { isError: true } : {}),
             };
           }
 
@@ -271,6 +488,18 @@ export function registerNativeSurfaceTools(
               return {
                 content: [{ type: "text" as const, text: "Review workflow authority is unavailable." }],
                 structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, reason: "unavailable" },
+                isError: true,
+              };
+            }
+            const scope = validateSessionWorkspaceAndAgent(bridge, {
+              sessionId: command.sessionId,
+              callerWorkspaceId: command.workspaceId,
+              expectedAgent: command.expectedAgent,
+            });
+            if (!scope.ok) {
+              return {
+                content: [{ type: "text" as const, text: scope.message }],
+                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, sessionId: command.sessionId, reason: scope.reason },
                 isError: true,
               };
             }
@@ -389,6 +618,30 @@ export function registerNativeSurfaceTools(
               content: res.content,
               structuredContent: {
                 status: typeof sc.status === "string" ? sc.status : (isErr ? "rejected" : "recorded"),
+                kind: command.kind,
+                authority: "kontrol" as const,
+                approvalId: command.approvalId,
+                ...(typeof sc.reason === "string" ? { reason: sc.reason } : {}),
+              },
+              ...(isErr ? { isError: true } : {}),
+            };
+          }
+
+          case "approval_cancel": {
+            if (!config.policy) {
+              return {
+                content: [{ type: "text" as const, text: "Policy approval authority is unavailable." }],
+                structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, reason: "unavailable" },
+                isError: true,
+              };
+            }
+            const res = cancelPolicyApprovalAuthority(config.policy, command);
+            const isErr = "isError" in res && res.isError === true;
+            const sc = (res as { structuredContent?: Record<string, unknown> }).structuredContent ?? {};
+            return {
+              content: res.content,
+              structuredContent: {
+                status: typeof sc.status === "string" ? sc.status : (isErr ? "rejected" : "cancelled"),
                 kind: command.kind,
                 authority: "kontrol" as const,
                 approvalId: command.approvalId,

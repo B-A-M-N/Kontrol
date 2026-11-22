@@ -107,8 +107,9 @@ async function openSession(): Promise<{ sessionId: string; workspaceId: string }
 try {
   const { sessionId, workspaceId } = await openSession();
 
-  // P0.1: in changes mode the bash descriptor must advertise the Workspace App
-  // because its effective policy can produce an ask outcome.
+  // P1: in changes mode routine bash/poll_process/read descriptors must NOT
+  // force-open the Workspace App renderer; instead open_approval_center is the
+  // deliberate renderer entry point pointed to by approval_required results.
   const tools = await rpc("tools/list", {}, { sessionId });
   assert.equal(tools.response.status, 200);
   const listed: any[] = tools.payload?.result?.tools ?? [];
@@ -116,22 +117,25 @@ try {
   const byName = new Map(listed.map((tool) => [tool.name, tool]));
   const bashTool = byName.get("bash");
   assert.ok(bashTool, "bash tool is registered");
-  assert.ok(
-    typeof bashTool._meta?.ui?.resourceUri === "string" && bashTool._meta.ui.resourceUri.startsWith("ui://kontrol/workspace-app-"),
-    `changes-mode bash descriptor must carry the workspace app _meta; got ${JSON.stringify(bashTool._meta)}`,
-  );
-  assert.deepEqual(bashTool._meta?.ui?.visibility, ["model"]);
-  assert.equal(
-    bashTool._meta?.["openai/outputTemplate"],
-    bashTool._meta?.ui?.resourceUri?.replace(/\.html$/, ".skybridge.html"),
-    "approval-capable renderer descriptor must advertise the matching Skybridge alias",
-  );
-  // A read-only tool whose effective policy is also ask carries it too.
+  assert.equal(bashTool._meta?.ui?.resourceUri, undefined, "routine bash must not auto-mount the Workspace App renderer");
+  assert.equal(bashTool._meta?.["openai/outputTemplate"], undefined, "routine bash must not advertise openai/outputTemplate");
+  const pollTool = byName.get("poll_process");
+  assert.ok(pollTool, "poll_process tool is registered");
+  assert.equal(pollTool._meta?.ui?.resourceUri, undefined, "read-only poll_process must not auto-mount the Workspace App renderer");
+  assert.equal(pollTool._meta?.["openai/outputTemplate"], undefined, "read-only poll_process must not advertise openai/outputTemplate");
   const readTool = byName.get("read");
   assert.ok(readTool, "read tool is registered");
+  assert.equal(readTool._meta?.ui?.resourceUri, undefined, "read must not auto-mount the Workspace App renderer");
+  const approvalCenter = byName.get("open_approval_center");
+  assert.ok(approvalCenter, "open_approval_center tool is registered");
   assert.ok(
-    typeof readTool._meta?.ui?.resourceUri === "string",
-    `changes-mode read descriptor must carry the workspace app _meta under ask policy; got ${JSON.stringify(readTool._meta)}`,
+    typeof approvalCenter._meta?.ui?.resourceUri === "string" && approvalCenter._meta.ui.resourceUri.startsWith("ui://kontrol/workspace-app-"),
+    `open_approval_center must advertise the canonical modern Workspace App URI; got ${JSON.stringify(approvalCenter._meta)}`,
+  );
+  assert.equal(
+    approvalCenter._meta?.["openai/outputTemplate"],
+    approvalCenter._meta?.ui?.resourceUri,
+    "open_approval_center openai/outputTemplate must match its canonical modern resourceUri",
   );
 
   // P0.2: a blocked bash result must expose _meta.tool plus a renderable card.

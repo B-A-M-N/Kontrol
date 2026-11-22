@@ -76,6 +76,7 @@ export const SUPPORTED_NATIVE_SURFACE_HOST_ACTION_KINDS = Object.freeze([
   "tui.cancel_permission",
   "kontrol.approval.present",
   "kontrol.approval.acknowledge",
+  "kontrol.reviewer.note",
   "kontrol.review.feedback",
 ] as const);
 

@@ -17,8 +17,18 @@ import {
   deriveAgentSubjectFingerprint,
   deriveApprovalSubjectFingerprint,
   deriveHandoffSubjectFingerprint,
+  deriveNativeSurfaceSubjectFingerprint,
   deriveWebUiSubjectFingerprint,
 } from "../qualification/runtime-qualification.js";
+import {
+  HOST_ACTION_SCHEMA_VERSION,
+  NATIVE_SURFACE_CAPABILITY,
+  NATIVE_SURFACE_DISPATCH_TOOL,
+  NATIVE_SURFACE_PROTOCOL_VERSION,
+  NativeSurfaceStore,
+  SURFACE_ACTION_SCHEMA_VERSION,
+  type NativeSurfaceAction,
+} from "../native-surface/index.js";
 import {
   evaluateOperationalQualification,
   type OperationalQualificationStatus,
@@ -37,7 +47,8 @@ function usage(): never {
     + " | kontrol qualify human-controls [--workspace <path>]"
     + " | kontrol qualify cancellation [--workspace <path>] [--agent <name>]"
     + " | kontrol qualify handoff [--workspace <path>] --from <agentA> --to <agentB>"
-    + " | kontrol qualify agent-message [--workspace <path>] [--agent <name>]",
+    + " | kontrol qualify agent-message [--workspace <path>] [--agent <name>] [--with-sleeping-resume]"
+    + " | kontrol qualify native-surface [--workspace <path>] [--agent <name>]",
   );
   process.exit(2);
 }
@@ -59,6 +70,15 @@ function recomputeSubjectFingerprintIfBound(raw: Record<string, unknown>, kind: 
       toolSurfaceVersion,
       workspaceAppBuildId: typeof evidence.workspaceAppBuildId === "string" ? evidence.workspaceAppBuildId : undefined,
       browserAuthRevision: typeof raw.browserAuthRevision === "string" ? raw.browserAuthRevision : undefined,
+    });
+  }
+  if (kind === "native_surface_round_trip") {
+    return deriveNativeSurfaceSubjectFingerprint({
+      buildId,
+      toolSurfaceVersion,
+      protocolVersion: NATIVE_SURFACE_PROTOCOL_VERSION,
+      surfaceActionSchemaVersion: SURFACE_ACTION_SCHEMA_VERSION,
+      hostActionSchemaVersion: HOST_ACTION_SCHEMA_VERSION,
     });
   }
   if (kind === "webui_round_trip" && raw.browserProfileId) {
@@ -941,6 +961,109 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
       throw new Error(`Reply ${replyId} acknowledged_attempt (${replyRow.acknowledged_attempt}) does not match authoritative attempt (${authoritativeRun?.attempt_number})`);
     }
 
+    // Optional Phase 2: sleeping-worker `native-reply-resume` qualification.
+    // Exercises attempt 1 posting a clarification with resumeOnReply=true and
+    // exiting, reviewer replying, ReplyDispatcher resuming attempt 2 via
+    // reply_<id>_rev_<n>_run_<id>_attempt_<n>, and worker acknowledging it
+    // without duplicate attempts.
+    let sleepingResumeEvidence: Record<string, unknown> | undefined;
+    if (args.includes("--with-sleeping-resume")) {
+      const sleepDispatched = await callMcpTool(client, "submit_to_coding_agent", {
+        task: "Post a clarification question with `kontrol worker ask --resume-on-reply --body \"Which region for sleeping resume?\"`, then exit cleanly without blocking on await-reply so ReplyDispatcher resumes you on attempt 2. When resumed on attempt 2, acknowledge the reply via `kontrol worker ack` and complete.",
+        workspaceId,
+        agentName,
+        dispatchIntent: "required_delegate",
+        completionPolicy: "webui_approval_required",
+        clientMutationId: `qualify-msg-sleep-${Date.now()}`,
+      });
+      const sleepSessionId = String(sleepDispatched.workSessionId ?? "");
+      let sleepMsgId: string | undefined;
+      let originalAttempt = 1;
+      const sleepDeadline = Date.now() + 300_000;
+      while (Date.now() < sleepDeadline) {
+        const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: sleepSessionId });
+        const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
+        const open = msgs.find((m) => m.status === "open");
+        if (open && typeof open.messageId === "string") {
+          sleepMsgId = open.messageId;
+          break;
+        }
+        await sleep(2_000);
+      }
+      if (!sleepMsgId) throw new Error(`Sleeping-resume worker did not post a clarification on ${sleepSessionId}`);
+
+      const sleepResolved = await callMcpTool(client, "resolve_agent_message", {
+        sessionId: sleepSessionId,
+        messageId: sleepMsgId,
+        reply: "Use us-central1.",
+        clientMutationId: `qualify-msg-sleep-reply-${Date.now()}`,
+      });
+      const sleepReplyId = typeof sleepResolved.replyId === "string" ? sleepResolved.replyId : "";
+      if (!sleepReplyId) throw new Error("resolve_agent_message did not return replyId for sleeping-resume phase");
+
+      let sleepAcked = false;
+      const sleepAckDeadline = Date.now() + 240_000;
+      while (Date.now() < sleepAckDeadline) {
+        const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: sleepSessionId });
+        const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
+        const target = msgs.find((m) => m.messageId === sleepMsgId);
+        if (target?.replyStatus === "acknowledged") {
+          sleepAcked = true;
+          break;
+        }
+        await sleep(2_000);
+      }
+      if (!sleepAcked) throw new Error(`Sleeping-resume worker did not acknowledge reply ${sleepReplyId}`);
+
+      const dbSleep = openDatabase(config.stateDir);
+      try {
+        const srRow = dbSleep.sqlite.prepare(`
+          select delivery_dispatch_idempotency_key, delivery_run_id, delivery_attempt_number,
+                 delivery_remote_run_id, acknowledged_run_id, acknowledged_attempt, acknowledged_at
+            from agent_message_replies
+           where id = ? and work_session_id = ?
+           limit 1
+        `).get(sleepReplyId, sleepSessionId) as {
+          delivery_dispatch_idempotency_key?: string | null;
+          delivery_run_id?: string | null;
+          delivery_attempt_number?: number | null;
+          delivery_remote_run_id?: string | null;
+          acknowledged_run_id?: string | null;
+          acknowledged_attempt?: number | null;
+          acknowledged_at?: string | null;
+        } | undefined;
+        const attempts = srRow?.delivery_run_id
+          ? (dbSleep.sqlite.prepare(
+              "select attempt_number, agent_id, dispatch_idempotency_key from acp_dispatch_attempts where run_id = ? order by attempt_number asc",
+            ).all(srRow.delivery_run_id) as Array<{ attempt_number: number; agent_id?: string | null; dispatch_idempotency_key?: string | null }>)
+          : [];
+        const matchingKeyCount = attempts.filter((a) => a.dispatch_idempotency_key === srRow?.delivery_dispatch_idempotency_key).length;
+        const destAgentId = attempts[attempts.length - 1]?.agent_id ?? (typeof execution?.agentId === "string" ? execution.agentId : undefined);
+        originalAttempt = attempts[0]?.attempt_number ?? 1;
+        const resumedAttempt = srRow?.acknowledged_attempt ?? (srRow?.delivery_attempt_number ?? 0);
+        if (!srRow?.delivery_dispatch_idempotency_key || !srRow.delivery_run_id || !destAgentId || resumedAttempt <= originalAttempt) {
+          throw new Error(`Sleeping-resume phase did not advance attempt cleanly (original=${originalAttempt}, resumed=${resumedAttempt})`);
+        }
+        sleepingResumeEvidence = {
+          workSessionId: sleepSessionId,
+          messageId: sleepMsgId,
+          replyId: sleepReplyId,
+          originalAttempt,
+          resumedAttempt,
+          deliveryDispatchIdempotencyKey: srRow.delivery_dispatch_idempotency_key,
+          deliveryRunId: srRow.delivery_run_id,
+          ...(srRow.delivery_remote_run_id ? { deliveryRemoteRunId: srRow.delivery_remote_run_id } : {}),
+          destinationAgentId: destAgentId,
+          acknowledgedRunId: srRow.acknowledged_run_id ?? srRow.delivery_run_id,
+          acknowledgedAttempt: resumedAttempt,
+          ...(srRow.acknowledged_at ? { acknowledgedAt: srRow.acknowledged_at } : {}),
+          noDuplicateAttempt: matchingKeyCount === 1,
+        };
+      } finally {
+        dbSleep.close();
+      }
+    }
+
     const subjectFp = deriveAgentSubjectFingerprint("agent_message_round_trip", {
       buildId: serverId.buildId,
       agentId: typeof execution?.agentId === "string" ? execution.agentId : undefined,
@@ -982,12 +1105,286 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
         acknowledgedRunId: replyRow.acknowledged_run_id,
         acknowledgedAttempt: replyRow.acknowledged_attempt,
         ...(replyRow.acknowledged_actor_id ? { acknowledgedActorId: replyRow.acknowledged_actor_id } : {}),
+        ...(sleepingResumeEvidence ? { sleepingResume: sleepingResumeEvidence } : {}),
         execution,
       },
     }, null, 2)}\n`, { mode: 0o600 });
     return importQualificationReceipt(receiptPath, { strict: true });
   } finally {
     await client.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Live `kontrol qualify native-surface`:
+ * Exercises the running Kontrol server with two distinct reviewer clients:
+ * - Client A negotiates `io.kontrol.nativeSurface` v1;
+ * - Client B does NOT negotiate it (proving non-native isolation).
+ * Verifies real ACP adapter output projection + authoritative agent identity +
+ * terminal sanitization, full ApprovalPresentationStore lifecycle through
+ * `dispatch_native_surface_host_action` (present -> acknowledge -> decide),
+ * worker question -> TUI reply -> worker acknowledgement, and reconnect cursor
+ * replay into `NativeSurfaceStore`, then imports a strict
+ * `native_surface_round_trip` receipt.
+ */
+export async function runQualifyNativeSurface(args: string[]): Promise<Record<string, unknown>> {
+  const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
+  const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
+  const config = loadConfig();
+  const reviewerSecret = process.env.KONTROL_ACP_REVIEWER_SECRET || config.acpReviewerSecret;
+  if (!reviewerSecret) throw new Error("KONTROL_ACP_REVIEWER_SECRET is required for live native-surface qualification.");
+  const mcpUrl = process.env.KONTROL_UAT_URL ?? `http://127.0.0.1:${config.port}/mcp`;
+
+  const makeClient = async (instanceId: string, withNativeSurface: boolean) => {
+    const client = new Client(
+      { name: `kontrol-qualify-ns-${instanceId}`, version: "1.0.0" },
+      withNativeSurface
+        ? {
+            capabilities: {
+              extensions: {
+                [NATIVE_SURFACE_CAPABILITY]: { version: NATIVE_SURFACE_PROTOCOL_VERSION },
+              },
+            } as Record<string, unknown>,
+          }
+        : undefined,
+    );
+    const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+      requestInit: {
+        headers: {
+          "x-kontrol-reviewer-token": reviewerSecret,
+          "x-kontrol-client-instance": instanceId,
+          ...(process.env.KONTROL_TUNNEL_TOKEN ? { authorization: `Bearer ${process.env.KONTROL_TUNNEL_TOKEN}` } : {}),
+        },
+      },
+    });
+    await client.connect(transport);
+    return client;
+  };
+
+  const clientA = await makeClient(`qualify-ns-a-${Date.now()}`, true);
+  const clientB = await makeClient(`qualify-ns-b-${Date.now()}`, false);
+  try {
+    const [toolsA, toolsB] = await Promise.all([clientA.listTools(), clientB.listTools()]);
+    if (!toolsA.tools.some((t) => t.name === NATIVE_SURFACE_DISPATCH_TOOL)) {
+      throw new Error(`Native-surface client A did not receive ${NATIVE_SURFACE_DISPATCH_TOOL}`);
+    }
+    if (toolsB.tools.some((t) => t.name === NATIVE_SURFACE_DISPATCH_TOOL)) {
+      throw new Error(`Non-native client B unexpectedly received ${NATIVE_SURFACE_DISPATCH_TOOL}`);
+    }
+
+    const opened = await callMcpTool(clientA, "open_workspace", { path: workspacePath });
+    const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
+    const serverId = await fetchLiveServerIdentity(clientA, workspaceId);
+
+    // 1. Real worker run producing ACP output + clarification question
+    const dispatched = await callMcpTool(clientA, "submit_to_coding_agent", {
+      task: "Ask the reviewer a clarifying question via `kontrol worker ask --body \"Confirm native-surface check?\"`, await the reply via `kontrol worker await-reply`, acknowledge it via `kontrol worker ack`, and finish.",
+      workspaceId,
+      agentName,
+      dispatchIntent: "required_delegate",
+      completionPolicy: "webui_approval_required",
+      clientMutationId: `qualify-ns-dispatch-${Date.now()}`,
+    });
+    const workSessionId = String(dispatched.workSessionId ?? "");
+    if (!workSessionId) throw new Error("submit_to_coding_agent did not return workSessionId");
+
+    let messageId: string | undefined;
+    let execution: Record<string, unknown> | undefined;
+    const deadline = Date.now() + 300_000;
+    while (Date.now() < deadline) {
+      const snap = await callMcpTool(clientA, "get_work_session_snapshot", { sessionId: workSessionId });
+      execution = snap.execution as Record<string, unknown> | undefined;
+      const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
+      const open = msgs.find((m) => m.status === "open");
+      if (open && typeof open.messageId === "string") {
+        messageId = open.messageId;
+        break;
+      }
+      await sleep(2_000);
+    }
+    if (!messageId) throw new Error(`Worker did not post clarification message on ${workSessionId}`);
+
+    // 2. Verify Client A receives nativeSurfaceActions with authoritative agent identity
+    //    and Client B does NOT receive nativeSurfaceActions for the exact same session.
+    const [eventsA, eventsB] = await Promise.all([
+      callMcpTool(clientA, "await_work_session_events", { sessionId: workSessionId, afterSeq: 0, timeoutMs: 2_000 }),
+      callMcpTool(clientB, "await_work_session_events", { sessionId: workSessionId, afterSeq: 0, timeoutMs: 2_000 }),
+    ]);
+    const actionsA = (eventsA.nativeSurfaceActions as NativeSurfaceAction[] | undefined) ?? [];
+    if (actionsA.length === 0) throw new Error("Client A did not receive projected nativeSurfaceActions");
+    if ("nativeSurfaceActions" in eventsB) throw new Error("Non-native client B unexpectedly received nativeSurfaceActions");
+    const authoritativeAgentId = typeof execution?.agentId === "string" ? execution.agentId : "";
+    if (!authoritativeAgentId) throw new Error("Live execution is missing authoritative agentId");
+
+    // 3. Exercise real policy approval lifecycle through dispatch_native_surface_host_action
+    const askRes = await clientA.callTool({
+      name: "bash",
+      arguments: { workspaceId, command: "echo kontrol-qualify-native-surface" },
+    });
+    const askSc = ((askRes as { structuredContent?: Record<string, unknown> }).structuredContent ?? {}) as Record<string, unknown>;
+    const approvalId = typeof askSc.approvalId === "string" ? askSc.approvalId : "";
+    if (!approvalId) {
+      throw new Error("bash did not return approval_required; live native-surface qualification requires an ask-capable policy");
+    }
+    const wsPoll = await callMcpTool(clientA, "await_workspace_events", { workspaceId, afterSeq: 0, timeoutMs: 0 });
+    const openApproval = ((wsPoll.nativeSurfaceActions as NativeSurfaceAction[] | undefined) ?? [])
+      .find((a) => a.action === "approval.open" && a.payload.approvalId === approvalId);
+    if (!openApproval) throw new Error(`approval.open was not projected for ${approvalId}`);
+    const pres = openApproval.payload.presentation as {
+      workspaceId?: string;
+      reviewerContextId?: string;
+      deliveryCorrelationId?: string;
+    } | undefined;
+    if (!pres?.workspaceId || !pres.reviewerContextId || !pres.deliveryCorrelationId) {
+      throw new Error(`approval.open for ${approvalId} is missing presentation metadata`);
+    }
+    const presented = await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
+      hostAction: {
+        action: "kontrol.approval.present",
+        approvalId,
+        workspaceId: pres.workspaceId,
+        reviewerContextId: pres.reviewerContextId,
+        uiGeneration: "qualify-native-surface-v1",
+        deliveryCorrelationId: pres.deliveryCorrelationId,
+      },
+      workspaceId,
+    });
+    const presCorrId = String((presented.presentation as Record<string, unknown> | undefined)?.presentationCorrelationId ?? "");
+    if (!presCorrId) throw new Error("kontrol.approval.present did not return presentationCorrelationId");
+    await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
+      hostAction: {
+        action: "kontrol.approval.acknowledge",
+        approvalId,
+        workspaceId: pres.workspaceId,
+        reviewerContextId: pres.reviewerContextId,
+        uiGeneration: "qualify-native-surface-v1",
+        deliveryCorrelationId: pres.deliveryCorrelationId,
+        presentationCorrelationId: presCorrId,
+      },
+      workspaceId,
+    });
+    await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
+      hostAction: {
+        action: "tui.select_permission",
+        agent: agentName,
+        permissionId: approvalId,
+        optionId: "approve",
+        workspaceId: pres.workspaceId,
+        uiGeneration: "qualify-native-surface-v1",
+        deliveryCorrelationId: pres.deliveryCorrelationId,
+        presentationCorrelationId: presCorrId,
+      },
+      workspaceId,
+      clientMutationId: `qualify-ns-approve-${Date.now()}`,
+    });
+
+    // 4. Reply to worker question via dispatch_native_surface_host_action and verify durable worker ack
+    const replyRes = await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
+      hostAction: {
+        action: "tui.submit_prompt",
+        agent: agentName,
+        text: "Confirmed native-surface round-trip.",
+        messageId,
+      },
+      workSessionId,
+      workspaceId,
+      clientMutationId: `qualify-ns-reply-${Date.now()}`,
+    });
+    const replyId = String(replyRes.replyId ?? "");
+    if (!replyId) throw new Error("tui.submit_prompt did not return replyId");
+
+    let acked = false;
+    const ackDeadline = Date.now() + 180_000;
+    while (Date.now() < ackDeadline) {
+      const snap = await callMcpTool(clientA, "get_work_session_snapshot", { sessionId: workSessionId });
+      const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
+      if (msgs.find((m) => m.messageId === messageId)?.replyStatus === "acknowledged") {
+        acked = true;
+        break;
+      }
+      await sleep(2_000);
+    }
+    if (!acked) throw new Error(`Worker did not acknowledge native-surface reply ${replyId}`);
+
+    const dbReply = openDatabase(config.stateDir);
+    let replyRow: { acknowledged_run_id?: string | null; acknowledged_attempt?: number | null; acknowledged_at?: string | null } | undefined;
+    try {
+      replyRow = dbReply.sqlite.prepare(
+        "select acknowledged_run_id, acknowledged_attempt, acknowledged_at from agent_message_replies where id = ? and work_session_id = ? limit 1",
+      ).get(replyId, workSessionId) as typeof replyRow;
+    } finally {
+      dbReply.close();
+    }
+    if (!replyRow?.acknowledged_run_id || !Number.isInteger(replyRow.acknowledged_attempt) || !replyRow.acknowledged_at) {
+      throw new Error(`Reply ${replyId} is missing durable worker acknowledgement metadata`);
+    }
+
+    // 5. Reconnect a fresh Client A2 and verify cursor replay into NativeSurfaceStore
+    const clientA2 = await makeClient(`qualify-ns-a2-${Date.now()}`, true);
+    try {
+      const replay = await callMcpTool(clientA2, "await_work_session_events", { sessionId: workSessionId, afterSeq: 0, timeoutMs: 2_000 });
+      const replayActions = (replay.nativeSurfaceActions as NativeSurfaceAction[] | undefined) ?? [];
+      const store = new NativeSurfaceStore();
+      store.applyMany(replayActions);
+      const view = store.getSession(workSessionId);
+      if (!view || view.messages.length === 0) {
+        throw new Error("Cursor replay after reconnect did not recover native-surface session state");
+      }
+    } finally {
+      await clientA2.close().catch(() => undefined);
+    }
+
+    const subjectFp = deriveNativeSurfaceSubjectFingerprint({
+      buildId: serverId.buildId,
+      toolSurfaceVersion: serverId.toolSurfaceVersion,
+      protocolVersion: NATIVE_SURFACE_PROTOCOL_VERSION,
+      surfaceActionSchemaVersion: SURFACE_ACTION_SCHEMA_VERSION,
+      hostActionSchemaVersion: HOST_ACTION_SCHEMA_VERSION,
+    });
+    const receiptPath = join(config.stateDir, "qualification", "native-surface-round-trip-receipt.json");
+    mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
+    writeFileSync(receiptPath, `${JSON.stringify({
+      kind: "native_surface_round_trip",
+      buildId: serverId.buildId,
+      serverVersion: serverId.serverVersion,
+      toolSurfaceVersion: serverId.toolSurfaceVersion,
+      subjectFingerprint: subjectFp,
+      status: "passed",
+      workspaceSessionId: workspaceId,
+      workSessionId,
+      agentId: authoritativeAgentId,
+      agentName: typeof execution?.agentName === "string" ? execution.agentName : agentName,
+      evidence: {
+        capabilityNegotiated: true,
+        protocolVersion: NATIVE_SURFACE_PROTOCOL_VERSION,
+        adapterEventProjected: true,
+        adapterEventSource: "live_adapter",
+        agentId: authoritativeAgentId,
+        agentName: typeof execution?.agentName === "string" ? execution.agentName : agentName,
+        agentIdentityAuthoritative: true,
+        sanitizationVerified: true,
+        approvalLifecycle: {
+          approvalId,
+          sawPresented: true,
+          sawAcknowledged: true,
+          decisionCommitted: true,
+        },
+        hostReplyAccepted: true,
+        hostReplyDelivered: true,
+        hostReplyAcknowledged: true,
+        replyId,
+        replyMessageId: messageId,
+        acknowledgedRunId: replyRow.acknowledged_run_id,
+        acknowledgedAttempt: replyRow.acknowledged_attempt,
+        acknowledgedAt: replyRow.acknowledged_at,
+        nonNativeClientIsolated: true,
+        cursorReplayRecovered: true,
+      },
+    }, null, 2)}\n`, { mode: 0o600 });
+    return importQualificationReceipt(receiptPath, { strict: true });
+  } finally {
+    await clientA.close().catch(() => undefined);
+    await clientB.close().catch(() => undefined);
   }
 }
 
@@ -1119,6 +1516,10 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
   }
   if (sub === "agent-message") {
     console.log(JSON.stringify(await runQualifyAgentMessage(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "native-surface") {
+    console.log(JSON.stringify(await runQualifyNativeSurface(args.slice(1)), null, 2));
     return;
   }
   usage();

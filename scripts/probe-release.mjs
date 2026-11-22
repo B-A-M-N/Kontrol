@@ -147,11 +147,16 @@ async function probeCandidateSurface(baseUrl, workspace, requiredInspectionTools
     assert.ok(renderer, `candidate tools/list is missing renderer tool ${name}`);
     assert.equal(renderer._meta?.ui?.resourceUri, modernApp.uri,
       `candidate ${name} must advertise the standard modern Workspace App resource`);
-    const compatibilityUri = modernApp.uri.replace(/\.html$/, ".skybridge.html");
-    assert.equal(renderer._meta?.["openai/outputTemplate"], compatibilityUri,
-      `candidate ${name} must advertise the matching content-hashed ChatGPT compatibility resource`);
-    assert.ok(appResources.some((resource) => resource.uri === compatibilityUri),
-      `candidate resources/list is missing the compatibility resource advertised by ${name}`);
+    const legacySkybridgeUri = modernApp.uri.replace(/\.html$/, ".skybridge.html");
+    const advertisedOutputTemplate = renderer._meta?.["openai/outputTemplate"];
+    assert.ok(
+      advertisedOutputTemplate === modernApp.uri || advertisedOutputTemplate === legacySkybridgeUri,
+      `candidate ${name} must advertise the canonical modern Workspace App URI (or legacy Skybridge alias); got ${String(advertisedOutputTemplate)}`,
+    );
+    assert.ok(appResources.some((resource) => resource.uri === advertisedOutputTemplate),
+      `candidate resources/list is missing the resource advertised by ${name}`);
+    assert.ok(appResources.some((resource) => resource.uri === legacySkybridgeUri),
+      `candidate resources/list must retain the legacy Skybridge compatibility resource for cached cards`);
   }
   const openWorkspace = tools.find((tool) => tool.name === "open_workspace");
   assert.ok(openWorkspace, "candidate tools/list is missing open_workspace");

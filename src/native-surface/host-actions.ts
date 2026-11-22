@@ -2,24 +2,22 @@
  * Upstream v3 `HostAction` + Kontrol-namespaced host-action parser and
  * semantic translator.
  *
- * Accepts the real upstream `acp-native-surface` v3 HostAction shape
- * (`schema/host-action.schema.json`: top-level `action`, `agent`, `text`,
- * `blocks`, `permissionId`, `optionId`, `optionIndex`, `requestId`, etc.)
- * along with explicit Kontrol-namespaced extensions:
- * - `kontrol.approval.present`     -> ApprovalPresentationStore.reportPresentation
- * - `kontrol.approval.acknowledge` -> ApprovalPresentationStore.acknowledgePresentation
- * - `kontrol.review.feedback`      -> ReviewWorkflowService.provideFeedback
- *
- * Safety invariants:
- * - `prompt` / `tui.submit_prompt` NEVER becomes a review verdict. Ordinary
- *   text routes to `post_reviewer_message`; answers targeting an open
- *   clarification/blocker (`messageId`) route to `resolve_agent_message` with
- *   exact `sessionId + messageId`.
- * - `cancel` / `tui.cancel_turn` NEVER calls `cancel_work_session` (which
- *   abandons the entire durable work session); it returns unsupported.
- * - Approval decisions preserve the full `ApprovalPresentationStore`
- *   correlation chain (`workspaceId`, `uiGeneration`, `deliveryCorrelationId`,
- *   `presentationCorrelationId`).
+ * Security & authority invariants:
+ * - Fail closed on ANY conflicting outer vs nested `sessionId` or `workspaceId`
+ *   (`native_surface_session_context_mismatch` /
+ *   `native_surface_workspace_context_mismatch`). Never silently override an
+ *   outer authority context with a nested ID.
+ * - Preserves `expectedAgent` on agent-directed actions so server execution
+ *   verifies it against the exact current bound execution target (post-handoff).
+ * - `prompt` / `tui.submit_prompt` routes replies targeting `messageId` to
+ *   `resolve_agent_message` and untargeted text to `agent_prompt` (exact-worker
+ *   prompt/resume delivery — NEVER a passive note and NEVER a review verdict).
+ * - `kontrol.reviewer.note` explicitly represents a passive durable note
+ *   (`post_reviewer_message`).
+ * - `cancel_permission` / `tui.cancel_permission` maps to `approval_cancel`
+ *   (`status: "cancelled"`, no option, no deny effect, no grant) — NEVER denial.
+ * - `cancel` / `tui.cancel_turn` fails closed (`unsupported_host_action`) so
+ *   Ctrl-X never destroys a durable work session.
  */
 import { z } from "zod/v4";
 
@@ -35,7 +33,7 @@ export const nativeSurfaceHostActionInputSchema = z.object({
   // Optional Kontrol routing metadata for prompt/message actions
   title: z.string().optional(),
   messageId: z.string().min(1).optional(),
-  // Upstream v3 permission fields (`respond` / `tui.select_permission` / `deny_permission`)
+  // Upstream v3 permission fields (`respond` / `tui.select_permission` / `deny_permission` / `cancel_permission`)
   permissionId: z.string().min(1).optional(),
   approvalId: z.string().min(1).optional(),
   optionId: z.string().min(1).nullable().optional(),
@@ -68,12 +66,29 @@ export const nativeSurfaceHostActionInputSchema = z.object({
 
 export type NativeSurfaceHostActionInput = z.infer<typeof nativeSurfaceHostActionInputSchema>;
 
+export type HostActionFailureCode =
+  | "invalid_host_action"
+  | "unsupported_host_action"
+  | "native_surface_session_context_mismatch"
+  | "native_surface_workspace_context_mismatch";
+
 export type ParsedNativeSurfaceHostCommand =
+  | {
+      supported: true;
+      authority: "kontrol";
+      kind: "agent_prompt";
+      sessionId: string;
+      workspaceId?: string;
+      expectedAgent?: string;
+      text: string;
+    }
   | {
       supported: true;
       authority: "kontrol";
       kind: "post_reviewer_message";
       sessionId: string;
+      workspaceId?: string;
+      expectedAgent?: string;
       title?: string;
       body: string;
     }
@@ -82,6 +97,8 @@ export type ParsedNativeSurfaceHostCommand =
       authority: "kontrol";
       kind: "resolve_agent_message";
       sessionId: string;
+      workspaceId?: string;
+      expectedAgent?: string;
       messageId: string;
       reply: string;
     }
@@ -90,6 +107,8 @@ export type ParsedNativeSurfaceHostCommand =
       authority: "kontrol";
       kind: "review_feedback";
       sessionId: string;
+      workspaceId?: string;
+      expectedAgent?: string;
       submissionId: string;
       diffSha256: string;
       reviewEpoch: number;
@@ -103,6 +122,7 @@ export type ParsedNativeSurfaceHostCommand =
       supported: true;
       authority: "kontrol";
       kind: "approval_present";
+      sessionId?: string;
       approvalId: string;
       workspaceId: string;
       reviewerContextId: string;
@@ -113,6 +133,7 @@ export type ParsedNativeSurfaceHostCommand =
       supported: true;
       authority: "kontrol";
       kind: "approval_acknowledge";
+      sessionId?: string;
       approvalId: string;
       workspaceId: string;
       reviewerContextId: string;
@@ -124,6 +145,7 @@ export type ParsedNativeSurfaceHostCommand =
       supported: true;
       authority: "kontrol";
       kind: "approval_decide";
+      sessionId?: string;
       approvalId: string;
       decision?: string;
       optionIndex?: number;
@@ -135,9 +157,21 @@ export type ParsedNativeSurfaceHostCommand =
       presentationCorrelationId?: string;
     }
   | {
+      supported: true;
+      authority: "kontrol";
+      kind: "approval_cancel";
+      sessionId?: string;
+      approvalId: string;
+      reason?: string;
+      workspaceId?: string;
+      uiGeneration?: string;
+      deliveryCorrelationId?: string;
+      presentationCorrelationId?: string;
+    }
+  | {
       supported: false;
       authority: "kontrol";
-      code: "invalid_host_action" | "unsupported_host_action";
+      code: HostActionFailureCode;
       reason: string;
     };
 
@@ -147,7 +181,7 @@ function nonEmptyString(value: unknown): string | undefined {
 
 function extractPromptText(input: NativeSurfaceHostActionInput): string | undefined {
   const payload = input.payload ?? {};
-  const direct = nonEmptyString(input.text) ?? nonEmptyString(payload.text) ?? nonEmptyString(payload.prompt);
+  const direct = nonEmptyString(input.text) ?? nonEmptyString(payload.text) ?? nonEmptyString(payload.prompt) ?? nonEmptyString(payload.body);
   if (direct) return direct;
   const blocks = input.blocks ?? (Array.isArray(payload.blocks) ? payload.blocks : undefined);
   if (Array.isArray(blocks)) {
@@ -166,18 +200,52 @@ function extractPromptText(input: NativeSurfaceHostActionInput): string | undefi
 
 /**
  * Parse an upstream v3 `HostAction` (or Kontrol-namespaced extension) into a
- * strongly-typed Kontrol control-plane command.
+ * strongly-typed Kontrol control-plane command, failing closed on any
+ * conflicting outer/nested session or workspace identity.
  */
 export function translateNativeSurfaceHostAction(
   rawAction: NativeSurfaceHostActionInput,
   context: { workSessionId?: string; workspaceId?: string } = {},
 ): ParsedNativeSurfaceHostCommand {
   const payload = rawAction.payload ?? {};
-  const resolvedSessionId =
-    nonEmptyString(rawAction.sessionId)
-    ?? nonEmptyString(rawAction.session_id)
-    ?? nonEmptyString(payload.sessionId)
-    ?? nonEmptyString(context.workSessionId);
+
+  // Consistency validation (NEVER precedence override!): every supplied
+  // session ID and workspace ID across outer context and nested payload must
+  // agree, or the host action fails closed with zero side effects.
+  const suppliedSessionIds = [
+    nonEmptyString(context.workSessionId),
+    nonEmptyString(rawAction.sessionId),
+    nonEmptyString(rawAction.session_id),
+    nonEmptyString(payload.sessionId),
+    nonEmptyString(payload.session_id),
+    nonEmptyString(payload.workSessionId),
+  ].filter((id): id is string => Boolean(id));
+  if (new Set(suppliedSessionIds).size > 1) {
+    return {
+      supported: false,
+      authority: "kontrol",
+      code: "native_surface_session_context_mismatch",
+      reason: `Conflicting work session IDs supplied across outer context and hostAction (${[...new Set(suppliedSessionIds)].join(" vs ")}).`,
+    };
+  }
+  const resolvedSessionId = suppliedSessionIds[0];
+
+  const suppliedWorkspaceIds = [
+    nonEmptyString(context.workspaceId),
+    nonEmptyString(rawAction.workspaceId),
+    nonEmptyString(payload.workspaceId),
+    nonEmptyString(payload.workspaceSessionId),
+  ].filter((id): id is string => Boolean(id));
+  if (new Set(suppliedWorkspaceIds).size > 1) {
+    return {
+      supported: false,
+      authority: "kontrol",
+      code: "native_surface_workspace_context_mismatch",
+      reason: `Conflicting workspace IDs supplied across outer context and hostAction (${[...new Set(suppliedWorkspaceIds)].join(" vs ")}).`,
+    };
+  }
+  const resolvedWorkspaceId = suppliedWorkspaceIds[0];
+  const expectedAgent = nonEmptyString(rawAction.agent) ?? nonEmptyString(payload.agent);
 
   switch (rawAction.action) {
     case "prompt":
@@ -206,8 +274,39 @@ export function translateNativeSurfaceHostAction(
           authority: "kontrol",
           kind: "resolve_agent_message",
           sessionId: resolvedSessionId,
+          ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+          ...(expectedAgent ? { expectedAgent } : {}),
           messageId,
           reply: text,
+        };
+      }
+      return {
+        supported: true,
+        authority: "kontrol",
+        kind: "agent_prompt",
+        sessionId: resolvedSessionId,
+        ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+        ...(expectedAgent ? { expectedAgent } : {}),
+        text,
+      };
+    }
+
+    case "kontrol.reviewer.note": {
+      if (!resolvedSessionId) {
+        return {
+          supported: false,
+          authority: "kontrol",
+          code: "invalid_host_action",
+          reason: "kontrol.reviewer.note requires an exact work sessionId.",
+        };
+      }
+      const text = extractPromptText(rawAction);
+      if (!text) {
+        return {
+          supported: false,
+          authority: "kontrol",
+          code: "invalid_host_action",
+          reason: "kontrol.reviewer.note requires non-empty text or body.",
         };
       }
       const title = nonEmptyString(rawAction.title) ?? nonEmptyString(payload.title);
@@ -216,6 +315,8 @@ export function translateNativeSurfaceHostAction(
         authority: "kontrol",
         kind: "post_reviewer_message",
         sessionId: resolvedSessionId,
+        ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+        ...(expectedAgent ? { expectedAgent } : {}),
         ...(title ? { title } : {}),
         body: text,
       };
@@ -255,6 +356,8 @@ export function translateNativeSurfaceHostAction(
         authority: "kontrol",
         kind: "review_feedback",
         sessionId: resolvedSessionId,
+        ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+        ...(expectedAgent ? { expectedAgent } : {}),
         submissionId,
         diffSha256,
         reviewEpoch,
@@ -271,15 +374,11 @@ export function translateNativeSurfaceHostAction(
         nonEmptyString(rawAction.approvalId)
         ?? nonEmptyString(rawAction.permissionId)
         ?? nonEmptyString(payload.approvalId);
-      const workspaceId =
-        nonEmptyString(rawAction.workspaceId)
-        ?? nonEmptyString(payload.workspaceId)
-        ?? nonEmptyString(context.workspaceId);
       const reviewerContextId = nonEmptyString(rawAction.reviewerContextId) ?? nonEmptyString(payload.reviewerContextId);
       const uiGeneration = nonEmptyString(rawAction.uiGeneration) ?? nonEmptyString(payload.uiGeneration);
       const deliveryCorrelationId =
         nonEmptyString(rawAction.deliveryCorrelationId) ?? nonEmptyString(payload.deliveryCorrelationId);
-      if (!approvalId || !workspaceId || !reviewerContextId || !uiGeneration || !deliveryCorrelationId) {
+      if (!approvalId || !resolvedWorkspaceId || !reviewerContextId || !uiGeneration || !deliveryCorrelationId) {
         return {
           supported: false,
           authority: "kontrol",
@@ -291,8 +390,9 @@ export function translateNativeSurfaceHostAction(
         supported: true,
         authority: "kontrol",
         kind: "approval_present",
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
         approvalId,
-        workspaceId,
+        workspaceId: resolvedWorkspaceId,
         reviewerContextId,
         uiGeneration,
         deliveryCorrelationId,
@@ -304,10 +404,6 @@ export function translateNativeSurfaceHostAction(
         nonEmptyString(rawAction.approvalId)
         ?? nonEmptyString(rawAction.permissionId)
         ?? nonEmptyString(payload.approvalId);
-      const workspaceId =
-        nonEmptyString(rawAction.workspaceId)
-        ?? nonEmptyString(payload.workspaceId)
-        ?? nonEmptyString(context.workspaceId);
       const reviewerContextId = nonEmptyString(rawAction.reviewerContextId) ?? nonEmptyString(payload.reviewerContextId);
       const uiGeneration = nonEmptyString(rawAction.uiGeneration) ?? nonEmptyString(payload.uiGeneration);
       const deliveryCorrelationId =
@@ -316,7 +412,7 @@ export function translateNativeSurfaceHostAction(
         nonEmptyString(rawAction.presentationCorrelationId) ?? nonEmptyString(payload.presentationCorrelationId);
       if (
         !approvalId
-        || !workspaceId
+        || !resolvedWorkspaceId
         || !reviewerContextId
         || !uiGeneration
         || !deliveryCorrelationId
@@ -333,8 +429,9 @@ export function translateNativeSurfaceHostAction(
         supported: true,
         authority: "kontrol",
         kind: "approval_acknowledge",
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
         approvalId,
-        workspaceId,
+        workspaceId: resolvedWorkspaceId,
         reviewerContextId,
         uiGeneration,
         deliveryCorrelationId,
@@ -368,10 +465,6 @@ export function translateNativeSurfaceHostAction(
           reason: `${rawAction.action} requires permissionId/approvalId and either optionId or optionIndex >= 1.`,
         };
       }
-      const workspaceId =
-        nonEmptyString(rawAction.workspaceId)
-        ?? nonEmptyString(payload.workspaceId)
-        ?? nonEmptyString(context.workspaceId);
       const uiGeneration = nonEmptyString(rawAction.uiGeneration) ?? nonEmptyString(payload.uiGeneration);
       const deliveryCorrelationId =
         nonEmptyString(rawAction.deliveryCorrelationId) ?? nonEmptyString(payload.deliveryCorrelationId);
@@ -382,12 +475,13 @@ export function translateNativeSurfaceHostAction(
         supported: true,
         authority: "kontrol",
         kind: "approval_decide",
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
         approvalId,
         ...(optionId ? { decision: optionId } : {}),
         ...(optionIndex !== undefined ? { optionIndex } : {}),
         ...(rawAction.scope ? { scope: rawAction.scope } : {}),
         ...(reason ? { reason } : {}),
-        ...(workspaceId ? { workspaceId } : {}),
+        ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
         ...(uiGeneration ? { uiGeneration } : {}),
         ...(deliveryCorrelationId ? { deliveryCorrelationId } : {}),
         ...(presentationCorrelationId ? { presentationCorrelationId } : {}),
@@ -395,7 +489,42 @@ export function translateNativeSurfaceHostAction(
     }
 
     case "deny_permission":
-    case "tui.deny_permission":
+    case "tui.deny_permission": {
+      const approvalId =
+        nonEmptyString(rawAction.permissionId)
+        ?? nonEmptyString(rawAction.approvalId)
+        ?? nonEmptyString(payload.permissionId)
+        ?? nonEmptyString(payload.approvalId)
+        ?? nonEmptyString(payload.request_id);
+      if (!approvalId) {
+        return {
+          supported: false,
+          authority: "kontrol",
+          code: "invalid_host_action",
+          reason: `${rawAction.action} requires permissionId/approvalId.`,
+        };
+      }
+      const uiGeneration = nonEmptyString(rawAction.uiGeneration) ?? nonEmptyString(payload.uiGeneration);
+      const deliveryCorrelationId =
+        nonEmptyString(rawAction.deliveryCorrelationId) ?? nonEmptyString(payload.deliveryCorrelationId);
+      const presentationCorrelationId =
+        nonEmptyString(rawAction.presentationCorrelationId) ?? nonEmptyString(payload.presentationCorrelationId);
+      const reason = nonEmptyString(rawAction.reason) ?? nonEmptyString(payload.reason);
+      return {
+        supported: true,
+        authority: "kontrol",
+        kind: "approval_decide",
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+        approvalId,
+        decision: "deny",
+        ...(reason ? { reason } : {}),
+        ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
+        ...(uiGeneration ? { uiGeneration } : {}),
+        ...(deliveryCorrelationId ? { deliveryCorrelationId } : {}),
+        ...(presentationCorrelationId ? { presentationCorrelationId } : {}),
+      };
+    }
+
     case "cancel_permission":
     case "tui.cancel_permission": {
       const approvalId =
@@ -412,10 +541,6 @@ export function translateNativeSurfaceHostAction(
           reason: `${rawAction.action} requires permissionId/approvalId.`,
         };
       }
-      const workspaceId =
-        nonEmptyString(rawAction.workspaceId)
-        ?? nonEmptyString(payload.workspaceId)
-        ?? nonEmptyString(context.workspaceId);
       const uiGeneration = nonEmptyString(rawAction.uiGeneration) ?? nonEmptyString(payload.uiGeneration);
       const deliveryCorrelationId =
         nonEmptyString(rawAction.deliveryCorrelationId) ?? nonEmptyString(payload.deliveryCorrelationId);
@@ -425,11 +550,11 @@ export function translateNativeSurfaceHostAction(
       return {
         supported: true,
         authority: "kontrol",
-        kind: "approval_decide",
+        kind: "approval_cancel",
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
         approvalId,
-        decision: "deny",
         ...(reason ? { reason } : {}),
-        ...(workspaceId ? { workspaceId } : {}),
+        ...(resolvedWorkspaceId ? { workspaceId: resolvedWorkspaceId } : {}),
         ...(uiGeneration ? { uiGeneration } : {}),
         ...(deliveryCorrelationId ? { deliveryCorrelationId } : {}),
         ...(presentationCorrelationId ? { presentationCorrelationId } : {}),

@@ -409,9 +409,140 @@ try {
   assert.notEqual(replayed.payload?.result?.isError, true, "replayed clientMutationId must succeed idempotently");
   assert.equal(replayed.payload?.result?.structuredContent?.status, "recorded");
 
-  // 4. Worker posts clarification message; TUI replies via tui.submit_prompt
-  //    (with messageId); tui.cancel_turn fails closed!
-  const agentMsg = createAgentMessageManager(dbHandle).post({
+  // 4. Adversarial identity mismatch & handoff checks (P0 #1), approval cancellation
+  //    vs denial (P0 #2), untargeted prompt fail-closed + WebUI reviewer note parity (P0 #3 / P1 #7).
+
+  // 4a. Conflicting outer vs nested workSessionId -> fails closed with zero side effects
+  const sessionConflict = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: { action: "kontrol.reviewer.note", session_id: "ws_other", text: "should not land" },
+      workSessionId,
+    },
+  });
+  assert.equal(sessionConflict.payload?.result?.isError, true);
+  assert.equal(sessionConflict.payload?.result?.structuredContent?.reason, "native_surface_session_context_mismatch");
+
+  // 4b. Wrong workspaceId for the target work session -> fails closed
+  const workspaceConflict = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: { action: "kontrol.reviewer.note", text: "wrong workspace" },
+      workSessionId,
+      workspaceId: "wsp_wrong_other",
+    },
+  });
+  assert.equal(workspaceConflict.payload?.result?.isError, true);
+  assert.equal(workspaceConflict.payload?.result?.structuredContent?.reason, "native_surface_workspace_context_mismatch");
+
+  // 4c. Stale pre-handoff agent rejected; current bound agent accepted
+  const wrongAgent = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: { action: "kontrol.reviewer.note", agent: "stale-pre-handoff-agent", text: "stale" },
+      workSessionId,
+      workspaceId,
+    },
+  });
+  assert.equal(wrongAgent.payload?.result?.isError, true);
+  assert.equal(wrongAgent.payload?.result?.structuredContent?.reason, "native_surface_agent_context_mismatch");
+
+  // 4d. Untargeted `tui.submit_prompt` on a non-promptable worker (no open wait,
+  //     no native-reviewer-prompt / native-reply-resume) MUST fail closed with worker_not_promptable!
+  const unpromptable = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: { action: "tui.submit_prompt", agent: "hermes-live", text: "continue please" },
+      workSessionId,
+      workspaceId,
+    },
+  });
+  assert.equal(unpromptable.payload?.result?.isError, true);
+  assert.equal(unpromptable.payload?.result?.structuredContent?.reason, "worker_not_promptable");
+
+  // 4e. Canonical WebUI `post_reviewer_message` emits full body text so native TUIs project it as chat.append!
+  const webuiNote = await modernRpc("webui-instance-B", "tools/call", {
+    name: "post_reviewer_message",
+    arguments: { sessionId: workSessionId, title: "WebUI note", body: "Message typed from WebUI" },
+  });
+  assert.notEqual(webuiNote.payload?.result?.isError, true, `post_reviewer_message failed: ${JSON.stringify(webuiNote.payload)}`);
+
+  // 4f. Real `cancel_permission` (distinct from denial!): status=cancelled, optionId=null, effect=null, NO grant!
+  const cancelBashAsk = await modernRpc("tui-instance-A", "tools/call", {
+    name: "bash",
+    arguments: { workspaceId, command: "echo cancel-permission-check" },
+  });
+  const cancelApprovalId = cancelBashAsk.payload?.result?.structuredContent?.approvalId as string;
+  assert.ok(cancelApprovalId);
+  const cancelWsPoll = await modernRpc("tui-instance-A", "tools/call", {
+    name: "await_workspace_events",
+    arguments: { workspaceId, afterSeq: 0, timeoutMs: 0 },
+  });
+  const cancelOpen = ((cancelWsPoll.payload?.result?.structuredContent?.nativeSurfaceActions ?? []) as NativeSurfaceAction[])
+    .find((a) => a.action === "approval.open" && a.payload.approvalId === cancelApprovalId);
+  assert.ok(cancelOpen);
+  const cancelPres = cancelOpen.payload.presentation as { workspaceId: string; reviewerContextId: string; deliveryCorrelationId: string };
+  const cancelPresented = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "kontrol.approval.present",
+        approvalId: cancelApprovalId,
+        workspaceId: cancelPres.workspaceId,
+        reviewerContextId: cancelPres.reviewerContextId,
+        uiGeneration: "tui-gen-cancel",
+        deliveryCorrelationId: cancelPres.deliveryCorrelationId,
+      },
+      workspaceId,
+    },
+  });
+  const cancelPresCorrId = cancelPresented.payload?.result?.structuredContent?.presentation?.presentationCorrelationId as string;
+  await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "kontrol.approval.acknowledge",
+        approvalId: cancelApprovalId,
+        workspaceId: cancelPres.workspaceId,
+        reviewerContextId: cancelPres.reviewerContextId,
+        uiGeneration: "tui-gen-cancel",
+        deliveryCorrelationId: cancelPres.deliveryCorrelationId,
+        presentationCorrelationId: cancelPresCorrId,
+      },
+      workspaceId,
+    },
+  });
+  const cancelledRes = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "cancel_permission",
+        agent: "hermes-live",
+        permissionId: cancelApprovalId,
+        workspaceId: cancelPres.workspaceId,
+        uiGeneration: "tui-gen-cancel",
+        deliveryCorrelationId: cancelPres.deliveryCorrelationId,
+        presentationCorrelationId: cancelPresCorrId,
+        reason: "User closed approval dialog",
+      },
+      workspaceId,
+    },
+  });
+  assert.notEqual(cancelledRes.payload?.result?.isError, true, `cancel_permission failed: ${JSON.stringify(cancelledRes.payload)}`);
+  assert.equal(cancelledRes.payload?.result?.structuredContent?.status, "cancelled");
+  const cancelledStatus = await modernRpc("tui-instance-A", "tools/call", {
+    name: "get_approval_status",
+    arguments: { approvalId: cancelApprovalId },
+  });
+  const cancelledApproval = cancelledStatus.payload?.result?.structuredContent?.approval as Record<string, unknown>;
+  assert.equal(cancelledApproval?.status, "cancelled");
+  assert.equal(cancelledApproval?.optionId, undefined);
+  assert.equal(cancelledApproval?.effect, undefined);
+
+  // 4g. Worker posts clarification message; TUI replies via tui.submit_prompt
+  //     (with messageId); worker acknowledges exact reply; tui.cancel_turn fails closed!
+  const msgManager = createAgentMessageManager(dbHandle);
+  const agentMsg = msgManager.post({
     workSessionId,
     runId,
     kind: "clarification_request",
@@ -431,17 +562,29 @@ try {
         messageId: agentMsgId,
       },
       workSessionId,
+      workspaceId,
       clientMutationId: "mut-reply-1",
     },
   });
   assert.notEqual(replyRes.payload?.result?.isError, true, `host reply failed: ${JSON.stringify(replyRes.payload)}`);
-  assert.ok(replyRes.payload?.result?.structuredContent?.replyId);
+  const replyId = replyRes.payload?.result?.structuredContent?.replyId as string;
+  assert.ok(replyId);
+  const ackedReply = msgManager.acknowledgeReply({
+    replyId,
+    workSessionId,
+    runId,
+    attempt: 1,
+    actorId: `worker:${agentId}`,
+  });
+  assert.equal(ackedReply.reply.status, "acknowledged");
+  assert.ok(ackedReply.reply.acknowledgedAt);
 
   const cancelRes = await modernRpc("tui-instance-A", "tools/call", {
     name: NATIVE_SURFACE_DISPATCH_TOOL,
     arguments: {
       hostAction: { action: "tui.cancel_turn", agent: "hermes-live" },
       workSessionId,
+      workspaceId,
     },
   });
   assert.equal(cancelRes.payload?.result?.isError, true);
@@ -457,7 +600,7 @@ try {
     "tui.cancel_turn must NOT destroy the work session",
   );
 
-  // 5. Cursor reconnect replay into NativeSurfaceStore
+  // 5. Cursor reconnect replay into NativeSurfaceStore (verifies WebUI note AND TUI reply both recover!)
   const replayPoll = await modernRpc("tui-instance-A", "tools/call", {
     name: "await_work_session_events",
     arguments: { sessionId: workSessionId, afterSeq: 0, timeoutMs: 1000 },
@@ -467,9 +610,10 @@ try {
   store.applyMany(replayActions);
   const recovered = store.getSession(workSessionId)!;
   assert.ok(recovered.messages.some((m) => m.role === "assistant" && m.text.includes("Safe output")));
+  assert.ok(recovered.messages.some((m) => m.role === "user" && m.text.includes("Message typed from WebUI")));
   assert.ok(recovered.messages.some((m) => m.role === "user" && m.text.includes("Yes, use SQLite")));
 
-  // 6. Strict `native_surface_round_trip` operational qualification receipt!
+  // 6. Strict `native_surface_round_trip` operational qualification receipt with real worker ack!
   const receiptStore = new RuntimeQualificationReceiptStore(dbHandle.db);
   const subjectFp = deriveNativeSurfaceSubjectFingerprint({
     buildId: "native-surface-e2e-build",
@@ -489,6 +633,7 @@ try {
       capabilityNegotiated: true,
       protocolVersion: 1,
       adapterEventProjected: true,
+      adapterEventSource: "http_event_ingress",
       agentId,
       agentName: "hermes-live",
       agentIdentityAuthoritative: true,
@@ -499,8 +644,14 @@ try {
         sawAcknowledged: true,
         decisionCommitted: true,
       },
+      hostReplyAccepted: true,
       hostReplyDelivered: true,
+      hostReplyAcknowledged: true,
+      replyId,
       replyMessageId: agentMsgId,
+      acknowledgedRunId: runId,
+      acknowledgedAttempt: 1,
+      acknowledgedAt: ackedReply.reply.acknowledgedAt,
       nonNativeClientIsolated: true,
       cursorReplayRecovered: true,
     },

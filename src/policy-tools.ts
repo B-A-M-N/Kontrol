@@ -885,6 +885,135 @@ export function providePolicyApprovalAuthority(
 }
 
 /**
+ * Shared server-side authority for cancelling a pending approval without
+ * converting cancellation into a policy denial.
+ *
+ * Enforces the exact same reviewer role, non-automated WebUI check,
+ * owner-context isolation, and ApprovalPresentationStore gate, then resolves
+ * with `status: "cancelled"`, `optionId: null`, `effect: null`, and NO grant.
+ */
+export function cancelPolicyApprovalAuthority(
+  config: PolicyToolConfig,
+  input: {
+    approvalId: string;
+    reason?: string;
+    workspaceId?: string;
+    uiGeneration?: string;
+    deliveryCorrelationId?: string;
+    presentationCorrelationId?: string;
+  },
+) {
+  const {
+    approvalId,
+    reason,
+    workspaceId: presentedWorkspaceId,
+    uiGeneration,
+    deliveryCorrelationId,
+    presentationCorrelationId,
+  } = input;
+  if (!isReviewer(config.principalRole)) {
+    return {
+      content: [{ type: "text" as const, text: "Forbidden: cancelling an approval requires reviewer authority." }],
+      isError: true as const,
+    };
+  }
+  if (config.connectionContext?.webuiAutomation === true || config.connectionContext?.authSource === "webui_reviewer_token") {
+    return {
+      content: [{ type: "text" as const, text: "Forbidden: automated WebUI reviewer cannot cancel policy approvals." }],
+      isError: true as const,
+    };
+  }
+  const authority = resolvePolicyReviewerAuthority(config);
+  if (authority.kind === "none") return authorityErrorResponse(authority);
+
+  const pending = config.policyEngine.getPendingApprovals();
+  const match = pending.find((a) => a.id === approvalId);
+  if (!match) {
+    const generic = config.approvalRequests?.get(approvalId);
+    if (generic?.status === "pending") {
+      if (approvalOwnedByAnotherContext(config, authority, generic.ownerContextId)) {
+        return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true as const };
+      }
+      const gateDenied = presentationGateDenial(config, authority, approvalId, generic.workspaceSessionId, {
+        workspaceId: presentedWorkspaceId,
+        uiGeneration,
+        deliveryCorrelationId,
+        presentationCorrelationId,
+      });
+      if (gateDenied) return gateDenied;
+      runAtomicPersistence(config, () => {
+        config.approvalRequests?.resolve(approvalId, {
+          status: "cancelled",
+          reviewerId: config.principalId ?? "reviewer",
+          reason: reason ?? "Cancelled by reviewer",
+        });
+        config.eventStore.appendEvent({
+          type: "approval.cancelled",
+          sessionId: generic.workSessionId ?? generic.workspaceSessionId,
+          payload: {
+            approvalId,
+            kind: generic.kind,
+            decision: "cancel",
+            status: "cancelled",
+            optionId: null,
+            effect: null,
+            reviewerId: config.principalId ?? "reviewer",
+            reason: reason ?? "Cancelled by reviewer",
+            ownerContextId: reviewerOwnerContextId(config),
+          },
+        });
+      });
+      return {
+        content: [{ type: "text" as const, text: `Approval ${approvalId} cancelled.` }],
+        structuredContent: { status: "cancelled", approvalId },
+      };
+    }
+    return {
+      content: [{ type: "text" as const, text: `Approval "${approvalId}" not found.` }],
+      isError: true as const,
+    };
+  }
+
+  if (approvalOwnedByAnotherContext(config, authority, match.ownerContextId)) {
+    return { content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }], isError: true as const };
+  }
+  const policyGateDenied = presentationGateDenial(config, authority, approvalId, match.workspaceId, {
+    workspaceId: presentedWorkspaceId,
+    uiGeneration,
+    deliveryCorrelationId,
+    presentationCorrelationId,
+  });
+  if (policyGateDenied) return policyGateDenied;
+
+  runAtomicPersistence(config, () => {
+    // Deliberately record NO policy grant and NO optionId/effect.
+    config.policyEngine.resolvePending(
+      approvalId,
+      "cancelled",
+      reason ?? "Cancelled by reviewer",
+    );
+    config.eventStore.appendEvent({
+      type: "policy.approval.cancelled",
+      sessionId: match.workSessionId ?? match.workspaceId,
+      payload: {
+        approvalId,
+        decision: "cancel",
+        status: "cancelled",
+        optionId: null,
+        effect: null,
+        reason: reason ?? "Cancelled by reviewer",
+        ownerContextId: reviewerOwnerContextId(config),
+      },
+    });
+  });
+
+  return {
+    content: [{ type: "text" as const, text: `Approval ${approvalId} cancelled.` }],
+    structuredContent: { status: "cancelled", approvalId },
+  };
+}
+
+/**
  * MCP tools for policy approval workflow.
  *
  * The WebUI (or any client) uses these to:

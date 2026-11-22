@@ -420,7 +420,7 @@ export function createPolicyEnforcer(
           const event = await eventStore.waitForMatchingEventAfter(
             inv.workSessionId ?? inv.workspaceId,
             requestAfterSeq,
-            (candidate) => candidate.type === "policy.approval.provided"
+            (candidate) => (candidate.type === "policy.approval.provided" || candidate.type === "policy.approval.cancelled")
               && candidate.payload.approvalId === approvalId,
             timeoutMs,
             inv.signal,
@@ -457,9 +457,21 @@ export function createPolicyEnforcer(
           // do NOT resume the dead invocation. The durable row is resolved,
           // which releases the grant for any future live retry that already
           // attached and matches the row key.
-          const decision2 = String(event.payload.decision ?? "deny");
+          const decision2 = event.type === "policy.approval.cancelled"
+            ? "cancel"
+            : String(event.payload.decision ?? "deny");
           const scope = (event.payload.scope as ApprovalScope) ?? "once";
           const myLiveState = policy.getLiveWaiterState(approvalId, liveWaiterId);
+
+          if (decision2 === "cancel" || event.payload.status === "cancelled") {
+            policy.resolvePending(approvalId, "cancelled", String(event.payload.reason ?? "cancelled by reviewer"));
+            if (myLiveState === "dead") {
+              await endLifecycle("caller_gone");
+              return { allowed: false, decision, outcome: "caller_gone" };
+            }
+            await endLifecycle("cancelled");
+            return { allowed: false, decision, outcome: "cancelled" };
+          }
 
           if (decision2 !== "approve") {
             policy.resolvePending(approvalId, "denied", String(event.payload.reason ?? "denied by reviewer"), { scope });

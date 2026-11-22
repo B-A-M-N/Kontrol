@@ -2,6 +2,7 @@
  * MCP session-state types, logical-client identity derivation, and HTTP body
  * gates for the MCP/ACP hops. Extracted verbatim from src/server.ts (P1.2).
  */
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import { dirname, join } from "node:path";
@@ -295,6 +296,26 @@ export interface RunningServer {
   drain(): Promise<void>;
 }
 
+const SAFE_CLIENT_INSTANCE_RE = /^[A-Za-z0-9._:@/-]{1,200}$/;
+
+/**
+ * Single canonical normalizer for `x-kontrol-client-instance` shared by
+ * stateful `logicalClientIdentity()` and stateless modern MCP handlers.
+ * Strips control characters, enforces a 200-char bound, and hashes arbitrary
+ * non-identifier text into an opaque SHA-256 token so every subsystem reasons
+ * about the exact same client-instance identity.
+ */
+export function normalizeClientInstanceHeader(req: Request): string | undefined {
+  const raw = req.header("x-kontrol-client-instance");
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(/[\x00-\x1f\x7f-\x9f]/g, "").trim();
+  if (!cleaned) return undefined;
+  if (SAFE_CLIENT_INSTANCE_RE.test(cleaned)) {
+    return cleaned;
+  }
+  return `sha256:${createHash("sha256").update(cleaned, "utf8").digest("hex")}`;
+}
+
 export function logicalClientIdentity(req: Request): { id: string; source: McpSessionState["identitySource"] } {
   // Client-supplied conversation headers (`x-kontrol-conversation-id`,
   // `x-openai-conversation-id`) are attribution metadata only and NEVER
@@ -305,9 +326,9 @@ export function logicalClientIdentity(req: Request): { id: string; source: McpSe
   if (req.auth?.clientId) {
     return { id: `oauth:${req.auth.clientId}`, source: "oauth" };
   }
-  const supplied = req.header("x-kontrol-client-instance")?.trim();
+  const supplied = normalizeClientInstanceHeader(req);
   if (supplied) {
-    return { id: `instance:${supplied.slice(0, 200)}`, source: "instance_header" };
+    return { id: `instance:${supplied}`, source: "instance_header" };
   }
   const clientInfo = (req.body as { params?: { clientInfo?: { name?: unknown; version?: unknown } } } | undefined)
     ?.params?.clientInfo;

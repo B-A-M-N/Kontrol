@@ -476,6 +476,62 @@ export function isWorkspaceAppUri(value: unknown): boolean {
   return workspaceAppResourceKind(value) !== undefined;
 }
 
+export interface CanonicalAppResource {
+  artifactId: string;
+  uri: string;
+  mimeType: "text/html;profile=mcp-app";
+  buildId: string;
+}
+
+export interface AppSurfaceProjection {
+  resourceUri: string;
+  metadata: Record<string, unknown>;
+}
+
+/**
+ * Single authoritative Workspace App renderer identity for this release build.
+ * Legacy `.skybridge.html` remains registered in `workspaceAppResourceRegistry`
+ * for historical cached cards, but newly advertised tools project one canonical
+ * modern MCP Apps resource URI.
+ */
+export function canonicalWorkspaceAppResource(): CanonicalAppResource {
+  return Object.freeze({
+    artifactId: `kontrol.workspace-app@${WORKSPACE_APP_BUILD_ID}`,
+    uri: WORKSPACE_APP_URI,
+    mimeType: MCP_APP_RESOURCE_MIME_TYPE,
+    buildId: WORKSPACE_APP_BUILD_ID,
+  });
+}
+
+/**
+ * Project one connection-local renderer URI consistently across all tool
+ * metadata fields. Intermediary gateways may namespace the canonical URI, and
+ * provider adapters may attach compatibility aliases pointing to the exact
+ * same projected URI without creating competing resources.
+ */
+export function projectAppSurface(options?: {
+  canonicalResource?: CanonicalAppResource;
+  visibility?: readonly ("model" | "app")[];
+  includeOpenAiCompatibility?: boolean;
+  transportNamespace?: string;
+}): AppSurfaceProjection {
+  const canonical = options?.canonicalResource ?? canonicalWorkspaceAppResource();
+  const ns = options?.transportNamespace?.trim();
+  const resourceUri = ns
+    ? canonical.uri.replace(/^ui:\/\//, `ui://${ns}+`)
+    : canonical.uri;
+  const visibility = options?.visibility ?? ["model"];
+  const metadata: Record<string, unknown> = {
+    ui: Object.freeze({ resourceUri, visibility: [...visibility] }),
+    ...(visibility.includes("app") ? { "openai/widgetAccessible": true } : {}),
+    ...(options?.includeOpenAiCompatibility !== false ? { "openai/outputTemplate": resourceUri } : {}),
+  };
+  return {
+    resourceUri,
+    metadata: Object.freeze(metadata),
+  };
+}
+
 export function workspaceAppToolMeta(visibility: readonly ("model" | "app")[] = ["model", "app"]) {
   const key = visibility.join(",");
   const cached = workspaceAppToolMetadata.get(key);
@@ -488,12 +544,17 @@ export function workspaceAppToolMeta(visibility: readonly ("model" | "app")[] = 
   return metadata;
 }
 
-/** Metadata for intentional model-invoked render tools. */
+/** Metadata for intentional model-invoked render tools. Advertises ONE
+ * canonical modern MCP Apps URI (`WORKSPACE_APP_URI`) across both
+ * `_meta.ui.resourceUri` and the `openai/outputTemplate` compatibility alias. */
 export function workspaceAppRenderToolMeta() {
-  return Object.freeze({
-    ...workspaceAppToolMeta(["model"]),
-    "openai/outputTemplate": OPENAI_WORKSPACE_APP_URI,
-  });
+  return projectAppSurface({
+    visibility: ["model"],
+    includeOpenAiCompatibility: true,
+  }).metadata as {
+    ui: { resourceUri: string; visibility: ("model" | "app")[] };
+    "openai/outputTemplate": string;
+  };
 }
 
 /** Metadata for tools the Workspace App may call without mounting the app as their renderer. */

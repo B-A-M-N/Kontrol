@@ -82,18 +82,19 @@ assert.ok(showUiTool?._meta?.ui?.resourceUri,
   "show_workspace_ui must advertise the standard modern Workspace App resource");
 assert.equal(showUiTool._meta.ui.resourceUri, modern.uri,
   "show_workspace_ui must advertise the modern resource returned by resources/list");
-const expectedCompatibilityUri = modern.uri.replace(/\.html$/, ".skybridge.html");
+const expectedLegacySkybridgeUri = modern.uri.replace(/\.html$/, ".skybridge.html");
 const advertisedCompatibilityUri = showUiTool._meta["openai/outputTemplate"];
 if (advertisedCompatibilityUri === undefined && allowMissingChatGptTemplate) {
   console.warn("[workspace-app-probe] rollback target has no legacy ChatGPT outputTemplate; checking its modern renderer and compatibility resource instead");
 } else {
-  assert.equal(advertisedCompatibilityUri, expectedCompatibilityUri,
-    "show_workspace_ui must advertise the matching content-hashed ChatGPT compatibility resource");
+  assert.ok(
+    advertisedCompatibilityUri === modern.uri || advertisedCompatibilityUri === expectedLegacySkybridgeUri,
+    `show_workspace_ui must advertise the canonical modern Workspace App URI (or legacy Skybridge alias); got ${String(advertisedCompatibilityUri)}`,
+  );
 }
-const compatibilityUri = advertisedCompatibilityUri ?? expectedCompatibilityUri;
-assert.ok(resources.some((resource) => resource.uri === compatibilityUri
+assert.ok(resources.some((resource) => resource.uri === expectedLegacySkybridgeUri
   && resource.mimeType === "text/html+skybridge"),
-"resources/list must include the exact content-hashed compatibility URI for show_workspace_ui");
+"resources/list must retain the legacy content-hashed Skybridge compatibility URI for cached cards");
 const opened = await rpc("tools/call", { name: "open_workspace", arguments: { path: process.cwd(), mode: "checkout" } });
 const openedContent = opened.structuredContent ?? opened;
 assert.equal(typeof openedContent.workspaceId, "string", "open_workspace must return a workspace card payload");
