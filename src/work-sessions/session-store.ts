@@ -234,7 +234,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
         // afterwards without a new review epoch would invalidate the
         // checkpoint. Terminal sessions are immutable outright.
         const FROZEN_COVERAGE_STATUSES = new Set(["awaiting_review", "in_review", "review_in_progress"]);
-        const TERMINAL_COVERAGE_STATUSES = new Set(["approved", "rejected", "stale", "cancelled", "failed"]);
+        const TERMINAL_COVERAGE_STATUSES = new Set(["completed", "approved", "rejected", "stale", "cancelled", "failed"]);
         if (TERMINAL_COVERAGE_STATUSES.has(row.status)) {
           throw new Error(`Work session ${id} is ${row.status}; its audit coverage is immutable.`);
         }

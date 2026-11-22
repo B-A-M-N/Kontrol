@@ -57,6 +57,7 @@ export function createAcpServer(
       approvalRequests,
       agentSecret,
       reviewerSecret,
+      database,
       scheduledJobs,
     },
     webhookPolicy,

@@ -398,6 +398,9 @@ export interface AdapterRuntimeMetadata {
   adapter?: string;
   runtimeInstanceId?: string;
   adapterGeneration?: string;
+  adapterBuildId?: string;
+  adapterContentSha256?: string;
+  adapterArtifactPath?: string;
   hermesVersion?: string;
   provider?: string;
   model?: string;
@@ -407,7 +410,8 @@ export interface AdapterRuntimeMetadata {
 }
 
 const ADAPTER_METADATA_FIELDS = [
-  "adapter", "runtimeInstanceId", "adapterGeneration", "hermesVersion", "provider", "model",
+  "adapter", "runtimeInstanceId", "adapterGeneration", "adapterBuildId", "adapterContentSha256", "adapterArtifactPath",
+  "hermesVersion", "provider", "model",
   "providerConfigSha256", "providerGeneration", "runtimeGeneration",
 ] as const;
 

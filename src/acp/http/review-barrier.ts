@@ -15,6 +15,7 @@ export function makeReviewBarrier(ctx: AcpContext) {
   // Session statuses after which a fresh `failed`/`completed` event must not
   // overwrite the logical outcome (the reviewer's verdict is authoritative).
   const TERMINAL_SESSION_STATUSES = new Set([
+    "completed",
     "approved",
     "rejected",
     "cancelled",
@@ -95,11 +96,40 @@ export function makeReviewBarrier(ctx: AcpContext) {
     return true;
   }
 
+  function hasPendingSleepingResumeWait(workSessionId: string): boolean {
+    const sqlite = ctx.database?.sqlite;
+    if (!sqlite) return false;
+    try {
+      const waitRow = sqlite.prepare(
+        "select 1 from agent_message_waits where work_session_id = ? and status = 'waiting' and resume_on_reply = 1 limit 1",
+      ).get(workSessionId);
+      if (waitRow) return true;
+      const replyRow = sqlite.prepare(
+        "select 1 from agent_message_replies where work_session_id = ? and status in ('pending_delivery', 'dispatching', 'delivering', 'awaiting_acknowledgement') limit 1",
+      ).get(workSessionId);
+      return Boolean(replyRow);
+    } catch {
+      return false;
+    }
+  }
+
   async function evaluateCompletion(runId: string, workSessionId: string): Promise<void> {
     const session = workSessions.get(workSessionId);
     if (!session) return;
     if (session.completionPolicy !== "webui_approval_required") {
-      agentRegistry.updateRun(runId, { status: "completed", finishedAt: new Date().toISOString() });
+      agentRegistry.updateRun(runId, {
+        status: "completed",
+        finishedAt: new Date().toISOString(),
+        workerLeaseUntil: null,
+      });
+      // For `agent_completion` sessions, finishing a turn with no active
+      // sleeping-resume reply wait naturally completes the work session and
+      // releases its workspace modify lease. When a sleeping-resume wait is
+      // active (e.g. `kontrol worker ask --resume-on-reply`), the session stays
+      // open so ReplyDispatcher can resume attempt N+1 when the reviewer replies.
+      if (!TERMINAL_SESSION_STATUSES.has(session.status) && !hasPendingSleepingResumeWait(workSessionId)) {
+        workSessions.updateStatus(workSessionId, "completed");
+      }
       return;
     }
 

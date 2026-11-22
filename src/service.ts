@@ -11,11 +11,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
+import { isSameArtifactTrack } from "./deployment/active-generation.js";
 import { loadKontrolFiles, type KontrolServiceComponent } from "./user-config.js";
 import {
   SCHEMA_INCOMPATIBLE_EXIT_CODE,
@@ -82,12 +83,31 @@ interface DeploymentRecord {
   deploymentId: string;
   operation: "install" | "start" | "stop" | "restart" | "upgrade" | "uninstall" | "recover-tunnel";
   stage: "prepare" | "prepared" | "stop" | "activate" | "rollback" | "commit" | "rollback_failed" | "failed";
+  /** Disambiguates a candidate commit from a rollback-restored commit. */
+  outcome?: "committed" | "rolled_back";
   previous?: InstalledServiceState;
   candidate?: InstalledServiceState;
   databaseRestore?: unknown;
   memberRestore?: MemberEnablementRestore;
   error?: string;
   updatedAt: string;
+}
+
+export interface DeploymentTransactionInspection {
+  deploymentId?: string;
+  recordPath?: string;
+  operation?: DeploymentRecord["operation"];
+  stage?: DeploymentRecord["stage"];
+  /** Authoritative reconciled verdict distinguishing commit, rollback, rollback_failed, failed, in_progress, and unknown. */
+  status: "commit" | "rollback" | "rollback_failed" | "failed" | "in_progress" | "unknown";
+  installedBuildId?: string;
+  liveBuildId?: string;
+  candidateBuildId?: string;
+  previousBuildId?: string;
+  lockHeld: boolean;
+  error?: string;
+  detail: string;
+  updatedAt?: string;
 }
 
 /**
@@ -593,6 +613,25 @@ function validateServiceComponents(components: unknown): KontrolServiceComponent
     if (entry.authority !== undefined && entry.authority !== "human" && entry.authority !== "webui") {
       throw new Error(`serviceComponents[${name}].authority must be "human" or "webui".`);
     }
+    let validatedEnv: Record<string, string> | undefined;
+    if (entry.env !== undefined) {
+      if (!entry.env || typeof entry.env !== "object" || Array.isArray(entry.env)) {
+        throw new Error(`serviceComponents[${name}].env must be a string map.`);
+      }
+      validatedEnv = {};
+      for (const [k, v] of Object.entries(entry.env)) {
+        if (!/^[A-Z][A-Z0-9_]{0,127}$/.test(k)) {
+          throw new Error(`serviceComponents[${name}].env key ${JSON.stringify(k)} must be an uppercase environment variable name.`);
+        }
+        if (/(SECRET|TOKEN|PASSWORD|API_?KEY|CREDENTIAL|COOKIE|AUTH)/i.test(k)) {
+          throw new Error(`serviceComponents[${name}].env refuses secret-shaped key ${JSON.stringify(k)}; place secrets in the 0600 EnvironmentFile instead.`);
+        }
+        if (typeof v !== "string" || /[\r\n]/.test(v)) {
+          throw new Error(`serviceComponents[${name}].env[${k}] must be a single-line string.`);
+        }
+        validatedEnv[k] = v;
+      }
+    }
     return {
       name: name!,
       kind: entry.kind,
@@ -600,6 +639,7 @@ function validateServiceComponents(components: unknown): KontrolServiceComponent
       command: entry.command,
       ...(entry.port !== undefined ? { port: entry.port } : {}),
       ...(entry.required !== undefined ? { required: entry.required } : {}),
+      ...(validatedEnv && Object.keys(validatedEnv).length > 0 ? { env: validatedEnv } : {}),
     };
   });
 }
@@ -639,6 +679,7 @@ export function renderServiceComponentUnit(component: KontrolServiceComponent, o
     buildId: options.buildId,
     environmentFile: options.environmentFile,
     workingDirectory: options.workingDirectory,
+    ...(component.env ? { env: component.env } : {}),
   });
 }
 
@@ -652,6 +693,7 @@ export function renderComponentServiceUnit(options: {
   buildId: string;
   environmentFile: string;
   workingDirectory: string;
+  env?: Record<string, string>;
 }): string {
   const execArgs = options.command.map((part) => {
     // "@ARTIFACT" (as its own argv element or a prefix) stands in for the
@@ -693,6 +735,11 @@ export function renderComponentServiceUnit(options: {
       : []),
     `Environment=${systemdQuote(`KONTROL_LAUNCHER=systemd`)}`,
     `Environment=${systemdQuote(`KONTROL_EXPECTED_BUILD_ID=${options.buildId}`)}`,
+    `Environment=${systemdQuote(`KONTROL_ARTIFACT_PATH=${options.artifactPath}`)}`,
+    `Environment=${systemdQuote(`KONTROL_LAUNCH_GENERATION_ID=${options.buildId}`)}`,
+    ...Object.entries(options.env ?? {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => `Environment=${systemdQuote(`${k}=${v.replaceAll("@ARTIFACT", options.artifactPath)}`)}`),
     ...startupGate,
     `ExecStart=/usr/bin/env ${execArgs}`,
     "Restart=on-failure",
@@ -885,14 +932,279 @@ async function waitForReady(paths: ServicePaths, expected: InstalledServiceState
   throw new Error(`Kontrol build ${expected.buildId} did not become ready as the exact installed artifact`);
 }
 
-async function withDeploymentLock<T>(paths: ServicePaths, operation: DeploymentRecord["operation"], action: (lock: DeploymentLockHandle, deploymentId: string) => Promise<T>): Promise<T> {
-  const deploymentId = `systemd-${operation}-${Date.now()}-${process.pid}-${randomUUID()}`;
+async function withDeploymentLock<T>(
+  paths: ServicePaths,
+  operation: DeploymentRecord["operation"],
+  action: (lock: DeploymentLockHandle, deploymentId: string) => Promise<T>,
+  explicitDeploymentId?: string,
+): Promise<T> {
+  const deploymentId = explicitDeploymentId && /^[A-Za-z0-9._-]{8,128}$/.test(explicitDeploymentId)
+    ? explicitDeploymentId
+    : `systemd-${operation}-${Date.now()}-${process.pid}-${randomUUID()}`;
   const lock = await acquireDeploymentLock(paths.stateDir, { operation: `systemd-${operation}`, deploymentId, pid: process.pid });
   try {
     return await action(lock, deploymentId);
   } finally {
     await releaseDeploymentLock(paths.stateDir, lock.record.token);
   }
+}
+
+/**
+ * Retire any stale active tmux `generation.json` record in the production state
+ * directory when systemd assumes or commits authority on a different artifact
+ * track. Preserves history rather than deleting the file ad hoc.
+ */
+export function retireStaleTmuxGeneration(
+  stateDir: string,
+  activeSystemdBuild: { buildId: string; artifactPath: string },
+): boolean {
+  const genPath = join(stateDir, "generation.json");
+  if (!existsSync(genPath)) return false;
+  const gen = readJson<Record<string, unknown>>(genPath);
+  if (!gen || gen.status !== "active") return false;
+  const genArtifact = typeof gen.artifactPath === "string" ? gen.artifactPath : undefined;
+  if (genArtifact && isSameArtifactTrack(activeSystemdBuild.artifactPath, genArtifact)) {
+    return false;
+  }
+  writeJsonAtomic(genPath, {
+    ...gen,
+    status: "inactive",
+    retiredBy: "systemd",
+    retiredAt: new Date().toISOString(),
+    supersededBySystemdBuildId: activeSystemdBuild.buildId,
+    supersededBySystemdArtifactPath: activeSystemdBuild.artifactPath,
+  });
+  return true;
+}
+
+/**
+ * Install an independent production CLI launcher at `<dataRoot>/bin/kontrol`
+ * so global `kontrol` resolution is completely decoupled from any source
+ * checkout (`~/devspace/bin/kontrol.mjs`). Resolves the active systemd release
+ * from `service.json` + `server.identity.json` and supports
+ * `KONTROL_CLI_RESOLVE_ONLY=true`.
+ */
+export function installProductionCliLauncher(paths: ServicePaths): string {
+  const launcherPath = join(paths.dataRoot, "bin", "kontrol");
+  const script = `#!/usr/bin/env node
+// Standalone production Kontrol CLI launcher (installed by kontrol service).
+// Independent of any source checkout; resolves the committed/live systemd
+// release in ${JSON.stringify(paths.stateDir)} and spawns its cli.js.
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { join, resolve } from "node:path";
+
+const DEFAULT_STATE_DIR = ${JSON.stringify(paths.stateDir)};
+const stateDir = process.env.KONTROL_STATE_DIR?.trim() ? resolve(process.env.KONTROL_STATE_DIR.trim()) : DEFAULT_STATE_DIR;
+
+function readJson(file) {
+  try { return JSON.parse(readFileSync(file, "utf8")); } catch { return undefined; }
+}
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch { return false; }
+}
+function normalizeArtifact(candidatePath, expectedBuildId) {
+  if (typeof candidatePath !== "string" || !candidatePath.trim()) return undefined;
+  const resolved = resolve(candidatePath.trim());
+  if (!existsSync(join(resolved, "cli.js")) || !existsSync(join(resolved, "build-meta.json"))) return undefined;
+  let canonical;
+  try { canonical = realpathSync(resolved); } catch { return undefined; }
+  const meta = readJson(join(canonical, "build-meta.json"));
+  if (expectedBuildId && meta?.buildId && meta.buildId !== expectedBuildId) return undefined;
+  return { artifactPath: canonical, buildId: meta?.buildId || expectedBuildId || null };
+}
+
+const serviceManifest = readJson(join(stateDir, "service.json"));
+const runtimeIdentity = readJson(join(stateDir, "server.identity.json"));
+const liveIdentity = runtimeIdentity && isPidAlive(runtimeIdentity.pid) ? runtimeIdentity : undefined;
+const liveArtifact = liveIdentity ? normalizeArtifact(liveIdentity.artifactPath, liveIdentity.buildId) : undefined;
+const serviceArtifact = serviceManifest ? normalizeArtifact(serviceManifest.artifactPath, serviceManifest.buildId) : undefined;
+
+let resolved;
+if (liveArtifact && serviceArtifact && liveArtifact.artifactPath === serviceArtifact.artifactPath) {
+  resolved = { ...serviceArtifact, source: "live_systemd", stateDir };
+} else if (liveArtifact) {
+  resolved = { ...liveArtifact, source: "live_runtime", stateDir };
+} else if (serviceArtifact) {
+  resolved = { ...serviceArtifact, source: "committed_service", stateDir };
+}
+
+if (!resolved) {
+  console.error(\`[kontrol] no valid deployed release found in \${stateDir}\`);
+  process.exit(1);
+}
+
+if (process.env.KONTROL_CLI_RESOLVE_ONLY === "true") {
+  process.stdout.write(\`\${JSON.stringify({
+    artifactPath: resolved.artifactPath,
+    buildId: resolved.buildId,
+    mode: "production_launcher",
+    source: resolved.source,
+    stateDir: resolved.stateDir,
+  })}\\n\`);
+  process.exit(0);
+}
+
+const entry = join(resolved.artifactPath, "cli.js");
+const child = spawn(process.execPath, [entry, ...process.argv.slice(2)], {
+  stdio: "inherit",
+  env: {
+    ...process.env,
+    KONTROL_CLI_RESOLVED_ARTIFACT_PATH: resolved.artifactPath,
+    ...(resolved.buildId ? { KONTROL_CLI_RESOLVED_BUILD_ID: resolved.buildId } : {}),
+  },
+});
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => { try { child.kill(signal); } catch {} });
+}
+child.on("error", (error) => {
+  console.error(\`[kontrol] failed to execute \${entry}: \${error instanceof Error ? error.message : String(error)}\`);
+  process.exit(1);
+});
+child.on("exit", (code, signal) => {
+  process.exit(signal ? 1 : (typeof code === "number" ? code : 1));
+});
+`;
+  mkdirSync(dirname(launcherPath), { recursive: true, mode: 0o755 });
+  const temp = `${launcherPath}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    writeFileSync(temp, script, { mode: 0o755 });
+    chmodSync(temp, 0o755);
+    renameSync(temp, launcherPath);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+  return launcherPath;
+}
+
+/**
+ * Reconcile a deployment transaction from its durable journal record
+ * (`deployment.<id>.json`), `service.json`, `server.identity.json`, and
+ * `deployment.lock`. Allows callers whose transport severed mid-upgrade
+ * (such as an MCP session hosted by the restarting service) to distinguish
+ * `commit`, `rollback`, `rollback_failed`, `failed`, `in_progress`, and
+ * `unknown`.
+ */
+export function inspectDeploymentTransaction(
+  paths: ServicePaths,
+  deploymentId?: string,
+): DeploymentTransactionInspection {
+  let targetId = deploymentId?.trim() || undefined;
+  let recordPath: string | undefined;
+  if (targetId) {
+    recordPath = deploymentRecordPath(paths, targetId);
+  } else if (existsSync(paths.stateDir)) {
+    const candidates = readdirSync(paths.stateDir)
+      .filter((name) => name.startsWith("deployment.") && name.endsWith(".json"))
+      .map((name) => {
+        const full = join(paths.stateDir, name);
+        const parsed = readJson<DeploymentRecord>(full);
+        const updatedMs = parsed?.updatedAt ? Date.parse(parsed.updatedAt) : 0;
+        return { name, full, parsed, updatedMs: Number.isFinite(updatedMs) ? updatedMs : 0 };
+      })
+      .filter((entry) => Boolean(entry.parsed?.deploymentId))
+      .sort((a, b) => b.updatedMs - a.updatedMs);
+    if (candidates[0]) {
+      targetId = candidates[0].parsed!.deploymentId;
+      recordPath = candidates[0].full;
+    }
+  }
+
+  const installed = readJson<InstalledServiceState>(paths.statePath);
+  const liveIdentity = readJson<{ buildId?: string; artifactPath?: string; pid?: number }>(join(paths.stateDir, "server.identity.json"));
+  const lockRecord = readJson<{ deploymentId?: string; pid?: number }>(join(paths.stateDir, "deployment.lock"));
+  const lockPidAlive = (() => {
+    const pid = lockRecord?.pid;
+    if (!Number.isInteger(pid) || (pid as number) <= 0) return false;
+    try { process.kill(pid as number, 0); return true; } catch { return false; }
+  })();
+  const lockHeld = Boolean(lockRecord && lockPidAlive && (!targetId || lockRecord.deploymentId === targetId));
+
+  if (!targetId || !recordPath || !existsSync(recordPath)) {
+    return {
+      ...(targetId ? { deploymentId: targetId } : {}),
+      ...(recordPath ? { recordPath } : {}),
+      status: "unknown",
+      installedBuildId: installed?.buildId,
+      liveBuildId: liveIdentity?.buildId,
+      lockHeld,
+      detail: targetId
+        ? `no deployment journal record found for ${targetId}`
+        : `no deployment journal records found in ${paths.stateDir}`,
+    };
+  }
+
+  const record = readJson<DeploymentRecord>(recordPath);
+  if (!record) {
+    return {
+      deploymentId: targetId,
+      recordPath,
+      status: "unknown",
+      installedBuildId: installed?.buildId,
+      liveBuildId: liveIdentity?.buildId,
+      lockHeld,
+      detail: `deployment journal ${recordPath} is unreadable`,
+    };
+  }
+
+  const candidateBuildId = record.candidate?.buildId;
+  const previousBuildId = record.previous?.buildId;
+  const base = {
+    deploymentId: record.deploymentId,
+    recordPath,
+    operation: record.operation,
+    stage: record.stage,
+    installedBuildId: installed?.buildId,
+    liveBuildId: liveIdentity?.buildId,
+    ...(candidateBuildId ? { candidateBuildId } : {}),
+    ...(previousBuildId ? { previousBuildId } : {}),
+    lockHeld,
+    ...(record.error ? { error: record.error } : {}),
+    updatedAt: record.updatedAt,
+  };
+
+  if (record.stage === "rollback_failed") {
+    return { ...base, status: "rollback_failed", detail: record.error ?? "rollback failed" };
+  }
+  if (record.stage === "failed") {
+    return { ...base, status: "failed", detail: record.error ?? "deployment failed" };
+  }
+  if (record.stage === "commit") {
+    const wasRollback = record.outcome === "rolled_back"
+      || Boolean(record.error && previousBuildId && installed?.buildId === previousBuildId && previousBuildId !== candidateBuildId);
+    if (wasRollback) {
+      const verified = !previousBuildId || (installed?.buildId === previousBuildId && (!liveIdentity?.buildId || liveIdentity.buildId === previousBuildId));
+      return {
+        ...base,
+        status: verified ? "rollback" : "unknown",
+        detail: verified
+          ? `rolled back cleanly to build ${previousBuildId ?? "previous"}`
+          : `journal indicates rollback to ${previousBuildId ?? "unknown"}, but installed=${installed?.buildId ?? "none"} live=${liveIdentity?.buildId ?? "none"}`,
+      };
+    }
+    const expectedBuild = candidateBuildId ?? previousBuildId;
+    const verified = !expectedBuild || (installed?.buildId === expectedBuild && (!liveIdentity?.buildId || liveIdentity.buildId === expectedBuild));
+    return {
+      ...base,
+      status: verified ? "commit" : "unknown",
+      detail: verified
+        ? `committed build ${expectedBuild ?? "unknown"}`
+        : `journal shows commit for ${expectedBuild ?? "unknown"}, but installed=${installed?.buildId ?? "none"} live=${liveIdentity?.buildId ?? "none"}`,
+    };
+  }
+  if (lockHeld) {
+    return {
+      ...base,
+      status: "in_progress",
+      detail: `deployment ${record.deploymentId} is actively in stage ${record.stage}`,
+    };
+  }
+  return {
+    ...base,
+    status: "unknown",
+    detail: `deployment ${record.deploymentId} stopped in non-terminal stage ${record.stage} without an active deployment lock`,
+  };
 }
 
 function makeRecord(deploymentId: string, operation: DeploymentRecord["operation"], previous?: InstalledServiceState, candidate?: InstalledServiceState): DeploymentRecord {
@@ -929,7 +1241,9 @@ async function install(paths: ServicePaths, dependencies: ServiceCommandDependen
         writeUnit(paths, state, components);
         systemctl(paths, ["daemon-reload"], dependencies);
         disableRemovedMembers(paths, removedMembers, dependencies);
-        updateDeploymentRecord(paths, record, { stage: "commit" });
+        try { installProductionCliLauncher(paths); } catch { /* best-effort */ }
+        try { retireStaleTmuxGeneration(paths.stateDir, state); } catch { /* best-effort */ }
+        updateDeploymentRecord(paths, record, { stage: "commit", outcome: "committed" });
       } catch (error) {
         // Best-effort cleanup of this install's own artifacts: only a
         // release directory THIS transaction created is deleted; a
@@ -1281,7 +1595,12 @@ function manifestFromUnitSnapshot(paths: ServicePaths, unitSnapshot: Map<string,
   return specs;
 }
 
-async function upgrade(paths: ServicePaths, dependencies: ServiceCommandDependencies, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+async function upgrade(
+  paths: ServicePaths,
+  dependencies: ServiceCommandDependencies,
+  env: NodeJS.ProcessEnv = process.env,
+  options: { transactionId?: string } = {},
+): Promise<void> {
   requireSystemd(dependencies);
   const previous = readInstalledState(paths);
   if (!previous) throw new Error(`No installed Kontrol service at ${paths.statePath}; run \`kontrol service install\` first.`);
@@ -1318,6 +1637,7 @@ async function upgrade(paths: ServicePaths, dependencies: ServiceCommandDependen
     let record = makeRecord(deploymentId, "upgrade", previous, candidate);
     writeDeploymentRecord(paths, record);
     record = updateDeploymentRecord(paths, record, { stage: "prepared" });
+    console.log(`[kontrol] deployment transaction started: ${deploymentId} (${deploymentRecordPath(paths, deploymentId)})`);
     try {
       // Reconcile the full configured stack: obsolete members are stopped
       // while systemd still knows them, then added components gain units,
@@ -1343,7 +1663,9 @@ async function upgrade(paths: ServicePaths, dependencies: ServiceCommandDependen
       // pre-commit failure path: closing the window before the commit
       // write would leave a failed commit unrecoverable. An unverifiable
       // close fails retentive (backup stays protected), never additive.
-      updateDeploymentRecord(paths, record, { stage: "commit" });
+      try { installProductionCliLauncher(paths); } catch { /* best-effort */ }
+      try { retireStaleTmuxGeneration(paths.stateDir, candidate); } catch { /* best-effort */ }
+      updateDeploymentRecord(paths, record, { stage: "commit", outcome: "committed" });
       try {
         markMigrationRollbackWindowComplete(paths.stateDir, deploymentId);
       } catch {
@@ -1378,7 +1700,7 @@ async function upgrade(paths: ServicePaths, dependencies: ServiceCommandDependen
         systemctl(paths, ["enable", "--now", "kontrol.target"], dependencies);
         await (dependencies.waitForReady?.(paths, previous) ?? waitForReady(paths, previous));
         verifyAuxiliariesActive(manifestFromUnitSnapshot(paths, unitSnapshot), dependencies);
-        updateDeploymentRecord(paths, record, { stage: "commit" });
+        updateDeploymentRecord(paths, record, { stage: "commit", outcome: "rolled_back" });
       } catch (rollbackError) {
         const rollbackReason = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
         updateDeploymentRecord(paths, record, { stage: "rollback_failed", error: `${reason}; rollback: ${rollbackReason}` });
@@ -1386,7 +1708,7 @@ async function upgrade(paths: ServicePaths, dependencies: ServiceCommandDependen
       }
       throw new Error(`Candidate ${candidate.buildId} failed readiness; previous build ${previous.buildId} and database were restored (cause: ${reason}).`);
     }
-  });
+  }, options.transactionId);
 }
 
 async function uninstall(paths: ServicePaths, dependencies: ServiceCommandDependencies): Promise<void> {
@@ -1631,6 +1953,27 @@ async function runStatus(paths: ServicePaths, dependencies: ServiceCommandDepend
       if (!endpoint.reachable) {
         failed = true;
         detail = `systemd-active but not reachable on 127.0.0.1:${c.port} (${endpoint.detail ?? "no detail"})`;
+      } else if (c.kind === "adapter" && !dependencies.probeComponentEndpoint) {
+        try {
+          const healthRes = await fetch(`http://127.0.0.1:${c.port}/health`, { signal: AbortSignal.timeout(1_500) });
+          const healthBody = await healthRes.json().catch(() => ({})) as { ready?: boolean; buildId?: string; generationId?: string };
+          const reportedBuild = typeof healthBody.buildId === "string" ? healthBody.buildId : undefined;
+          if (!healthRes.ok || healthBody.ready !== true) {
+            failed = true;
+            detail = `adapter /health on 127.0.0.1:${c.port} reported not ready (HTTP ${healthRes.status})`;
+          } else if (reportedBuild && reportedBuild !== installed.buildId) {
+            failed = true;
+            detail = `cross-generation drift: adapter build ${reportedBuild} != installed core build ${installed.buildId}`;
+          } else {
+            qualification.set(
+              c.name,
+              `adapter /health READY on 127.0.0.1:${c.port}${reportedBuild ? ` (build ${reportedBuild})` : ""}`,
+            );
+          }
+        } catch (err) {
+          failed = true;
+          detail = `adapter /health probe failed on 127.0.0.1:${c.port}: ${err instanceof Error ? err.message : String(err)}`;
+        }
       } else {
         qualification.set(c.name, `endpoint 127.0.0.1:${c.port} reachable (TCP transport only; application protocol not verified)`);
       }
@@ -1798,6 +2141,56 @@ export async function runServiceCommand(args: string[], env: NodeJS.ProcessEnv =
     console.log(`core ready: build ${installed.buildId}`);
     return;
   }
+  if (command === "transaction") {
+    const jsonFlag = args.includes("--json");
+    const txId = args.slice(1).find((a) => !a.startsWith("--"));
+    const tx = inspectDeploymentTransaction(paths, txId);
+    if (jsonFlag) {
+      console.log(JSON.stringify(tx, null, 2));
+    } else {
+      console.log(`deployment transaction: ${tx.deploymentId ?? "none"}`);
+      console.log(`status:                 ${tx.status}`);
+      if (tx.operation) console.log(`operation:              ${tx.operation}`);
+      if (tx.stage) console.log(`stage:                  ${tx.stage}`);
+      if (tx.installedBuildId) console.log(`installed build:        ${tx.installedBuildId}`);
+      if (tx.liveBuildId) console.log(`live build:             ${tx.liveBuildId}`);
+      console.log(`detail:                 ${tx.detail}`);
+    }
+    if (tx.status === "rollback_failed" || tx.status === "failed" || tx.status === "unknown") {
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (command === "upgrade") {
+    const detach = args.includes("--detach");
+    const txIdx = args.indexOf("--transaction-id");
+    const transactionId = txIdx >= 0 ? args[txIdx + 1] : undefined;
+    if (detach) {
+      requireSystemd(dependencies);
+      const txId = transactionId || `systemd-upgrade-${Date.now()}-${process.pid}-${randomUUID()}`;
+      const cliEntry = join(dependencies.currentArtifactPath?.() ?? compiledArtifactPath(), "cli.js");
+      const child = spawn(process.execPath, [cliEntry, "service", "upgrade", "--transaction-id", txId], {
+        detached: true,
+        stdio: "ignore",
+        env,
+      });
+      child.unref();
+      const recordPath = deploymentRecordPath(paths, txId);
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline && !existsSync(recordPath)) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      console.log(JSON.stringify({
+        deploymentId: txId,
+        recordPath,
+        detached: true,
+        recordCreated: existsSync(recordPath),
+        reconcileCommand: `kontrol service transaction ${txId} --json`,
+      }, null, 2));
+      return;
+    }
+    return upgrade(paths, dependencies, env, { transactionId });
+  }
   if (command === "recover-tunnel") {
     if (args.length > 1) throw new Error("Usage: kontrol service recover-tunnel");
     requireSystemd(dependencies);
@@ -1805,12 +2198,11 @@ export async function runServiceCommand(args: string[], env: NodeJS.ProcessEnv =
     console.log([`tunnel recovery: ${result.outcome}`, `reason: ${result.reason}`].join("\n"));
     return;
   }
-  if (args.length > 1) throw new Error(`Usage: kontrol service ${command ?? "install|start|stop|restart|upgrade|status|logs|uninstall|wait-core-ready|recover-tunnel"}`);
+  if (args.length > 1) throw new Error(`Usage: kontrol service ${command ?? "install|start|stop|restart|upgrade|transaction|status|logs|uninstall|wait-core-ready|recover-tunnel"}`);
   if (command === "install") return install(paths, dependencies, env);
   if (command === "start") return activate(paths, "start", dependencies, env);
   if (command === "stop") return activate(paths, "stop", dependencies, env);
   if (command === "restart") return activate(paths, "restart", dependencies, env);
-  if (command === "upgrade") return upgrade(paths, dependencies, env);
   if (command === "uninstall") return uninstall(paths, dependencies);
   if (command === "status") {
     requireSystemd(dependencies);

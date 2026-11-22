@@ -241,7 +241,35 @@ const pendingTerminalSpool = new Map();
 const pendingEventSpool = new Map();
 let agentIdentity = null;
 const RUNTIME_INSTANCE_ID = randomUUID();
-const adapterGenerationId = process.env.KONTROL_LAUNCH_GENERATION_ID || "unknown";
+function readAdapterBuildIdentity() {
+  const artifactRoot = process.env.KONTROL_ARTIFACT_PATH
+    ? resolve(process.env.KONTROL_ARTIFACT_PATH)
+    : resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const metaPath = join(artifactRoot, "build-meta.json");
+  try {
+    if (existsSync(metaPath)) {
+      const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+      if (meta && typeof meta.buildId === "string" && meta.buildId.length > 0) {
+        return {
+          buildId: meta.buildId,
+          contentSha256: typeof meta.contentSha256 === "string" ? meta.contentSha256 : undefined,
+          artifactPath: artifactRoot,
+        };
+      }
+    }
+  } catch {
+    // Fall back to environment or unreleased_checkout below.
+  }
+  return {
+    buildId: process.env.KONTROL_EXPECTED_BUILD_ID || "unreleased_checkout",
+    contentSha256: undefined,
+    artifactPath: process.env.KONTROL_ARTIFACT_PATH ? resolve(process.env.KONTROL_ARTIFACT_PATH) : undefined,
+  };
+}
+const adapterBuildIdentity = readAdapterBuildIdentity();
+const adapterGenerationId = process.env.KONTROL_LAUNCH_GENERATION_ID
+  || (adapterBuildIdentity.buildId !== "unreleased_checkout" ? adapterBuildIdentity.buildId : undefined)
+  || "unknown";
 let reconciliationComplete = false;
 let orphanProcessesTerminated = 0;
 
@@ -335,6 +363,9 @@ async function registerAgent() {
     adapter: "hermes-native",
     runtimeInstanceId: RUNTIME_INSTANCE_ID,
     adapterGeneration: adapterGenerationId,
+    adapterBuildId: adapterBuildIdentity.buildId,
+    ...(adapterBuildIdentity.contentSha256 ? { adapterContentSha256: adapterBuildIdentity.contentSha256 } : {}),
+    ...(adapterBuildIdentity.artifactPath ? { adapterArtifactPath: adapterBuildIdentity.artifactPath } : {}),
     hermesVersion: detectHermesVersion(),
     runtimeGeneration: HERMES_RUNTIME_GENERATION,
     ...(effective?.provider ? { provider: effective.provider } : {}),
@@ -419,6 +450,9 @@ async function handle(req, res) {
       active: active.size,
       native: true,
       generationId: adapterGenerationId,
+      buildId: adapterBuildIdentity.buildId,
+      ...(adapterBuildIdentity.contentSha256 ? { contentSha256: adapterBuildIdentity.contentSha256 } : {}),
+      ...(adapterBuildIdentity.artifactPath ? { artifactPath: adapterBuildIdentity.artifactPath } : {}),
       providerProfile: providerProfile ?? { configured: false },
       executionCapabilities: {
         read_only_audit: {

@@ -106,7 +106,9 @@ export function resolveActiveGeneration(options: {
     ? normalizeArtifact(serviceManifest.artifactPath, serviceManifest.buildId)
     : undefined;
 
-  const genPath = typeof generationRecord?.artifactPath === "string" ? generationRecord.artifactPath : undefined;
+  const genPath = generationRecord?.status === "active" && typeof generationRecord?.artifactPath === "string"
+    ? generationRecord.artifactPath
+    : undefined;
 
   if (liveArtifact && serviceArtifact) {
     const matchesCommitted = liveArtifact.artifactPath === serviceArtifact.artifactPath

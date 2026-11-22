@@ -17,6 +17,7 @@ export type WorkSessionStatus =
   | "review_in_progress"
   | "resuming"
   | "changes_requested"
+  | "completed"
   | "approved"
   | "rejected"
   | "stale"

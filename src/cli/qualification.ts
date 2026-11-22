@@ -372,8 +372,9 @@ export function prepareQualificationWorkspace(
     };
   }
 
-  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
-  const baseTmpRoot = join(repoRoot, ".kontrol-qualify-tmp");
+  const config = loadQualificationConfig();
+  const baseParent = config.allowedRoots[0] ? resolve(config.allowedRoots[0]) : process.cwd();
+  const baseTmpRoot = join(baseParent, ".kontrol-qualify-tmp");
   const workspacePath = join(baseTmpRoot, `qualify-${label}-${Date.now()}-${randomUUID().slice(0, 8)}`);
   mkdirSync(workspacePath, { recursive: true, mode: 0o700 });
   writeFileSync(join(workspacePath, "package.json"), CANONICAL_UAT_PACKAGE_JSON, "utf8");
@@ -1817,10 +1818,15 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       throw new Error(`Reply ${replyId} is missing durable worker acknowledgement metadata`);
     }
 
-    // Wait for the agent_completion worker session to complete and release its modify lease
-    // before exercising direct reviewer bash approval on the same workspace.
+    // Wait for the agent_completion worker session to naturally reach a terminal
+    // state and release its modify lease before exercising direct reviewer bash
+    // approval on the same workspace. Failure to naturally complete MUST fail
+    // the qualification rather than falling back to cleanup and emitting a
+    // passing receipt; cleanup runs exclusively in `finally`.
     const completionDeadline = Date.now() + 60_000;
     let leaseReleasedAfterWorker = false;
+    let observedPostCompletionStatus: string | undefined;
+    let observedRemainingLease = false;
     while (Date.now() < completionDeadline) {
       const dbLease = openDatabase(config.stateDir);
       try {
@@ -1830,6 +1836,8 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
         const lease = dbLease.sqlite
           .prepare("select workspace_session_id from workspace_leases where work_session_id = ? limit 1")
           .get(workSessionId) as { workspace_session_id?: string } | undefined;
+        observedPostCompletionStatus = ws?.status;
+        observedRemainingLease = Boolean(lease);
         if (!lease && ws?.status && TERMINAL_QUALIFICATION_SESSION_STATUSES.has(ws.status)) {
           leaseReleasedAfterWorker = true;
           break;
@@ -1840,12 +1848,9 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       await sleep(1_000);
     }
     if (!leaseReleasedAfterWorker) {
-      await cleanupQualificationWorkSession({
-        client: clientA,
-        stateDir: config.stateDir,
-        workSessionId,
-        label: "native-surface-pre-approval",
-      });
+      throw new Error(
+        `agent_completion work session ${workSessionId} did not naturally reach terminal status and release its workspace modify lease within 60s after worker acknowledgement (status=${String(observedPostCompletionStatus ?? "missing")}, leaseStillHeld=${observedRemainingLease})`,
+      );
     }
 
     // 4. Read-only policy preflight + real policy approval lifecycle through
@@ -2013,6 +2018,8 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
         acknowledgedAt: replyRow.acknowledged_at,
         nonNativeClientIsolated: true,
         cursorReplayRecovered: true,
+        naturalAgentCompletionVerified: true,
+        postCompletionStatus: observedPostCompletionStatus,
       },
     }, null, 2)}\n`, { mode: 0o600 });
     return importQualificationReceipt(receiptPath, { strict: true });
@@ -2070,15 +2077,76 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
     if (!workspaceId) throw new Error("open_workspace did not return a workspaceId");
     const serverId = await fetchLiveServerIdentity(client, workspaceId);
 
-    const waitForSubmission = async (workSessionId: string, number: number, timeoutMs = 900_000) => {
-      const deadline = Date.now() + timeoutMs;
+    const approvedAgentPermissions: Array<{ approvalId: string; title?: string; optionId: string }> = [];
+    const resolvedPermissionIds = new Set<string>();
+
+    const waitForSubmission = async (
+      workSessionId: string,
+      number: number,
+      options?: { approveFixturePermissions?: boolean; timeoutMs?: number },
+    ) => {
+      const deadline = Date.now() + (options?.timeoutMs ?? 900_000);
       while (Date.now() < deadline) {
+        if (options?.approveFixturePermissions) {
+          const pending = await callMcpTool(client, "list_pending_approvals", { workspaceId }).catch(() => ({ approvals: [] }));
+          const approvals = (pending.approvals as Array<Record<string, unknown>> | undefined) ?? [];
+          for (const appr of approvals) {
+            const apprId = typeof appr.approvalId === "string" ? appr.approvalId : typeof appr.id === "string" ? appr.id : "";
+            if (!apprId || resolvedPermissionIds.has(apprId)) continue;
+            if (appr.workSessionId !== workSessionId) continue;
+            if (appr.kind !== "agent_permission") continue;
+            const title = typeof appr.title === "string" ? appr.title : "";
+            const apprPath = typeof appr.path === "string" ? appr.path : "";
+            const targetsFixture = title.includes(workspacePath) || apprPath.startsWith(workspacePath) || title.includes("math.js") || title.includes("npm test");
+            if (!targetsFixture) continue;
+            const opts = Array.isArray(appr.options) ? appr.options as Array<{ id?: string; effect?: string }> : [];
+            const allowOpt = opts.find((o) => o.id === "allow_once" || o.effect === "approve");
+            const decision = allowOpt?.id ?? "approve";
+            const pres = appr.presentation as { workspaceId?: string; reviewerContextId?: string; deliveryCorrelationId?: string } | undefined;
+            let presCorrId: string | undefined;
+            if (pres?.workspaceId && pres.reviewerContextId && pres.deliveryCorrelationId) {
+              const presented = await callMcpTool(client, "report_approval_presentation", {
+                approvalId: apprId,
+                workspaceId: pres.workspaceId,
+                reviewerContextId: pres.reviewerContextId,
+                uiGeneration: "qualify-reviewed-task-v1",
+                deliveryCorrelationId: pres.deliveryCorrelationId,
+              });
+              presCorrId = String((presented.presentation as Record<string, unknown> | undefined)?.presentationCorrelationId ?? "");
+              if (presCorrId) {
+                await callMcpTool(client, "acknowledge_approval_presentation", {
+                  approvalId: apprId,
+                  workspaceId: pres.workspaceId,
+                  reviewerContextId: pres.reviewerContextId,
+                  uiGeneration: "qualify-reviewed-task-v1",
+                  deliveryCorrelationId: pres.deliveryCorrelationId,
+                  presentationCorrelationId: presCorrId,
+                });
+              }
+            }
+            await callMcpTool(client, "provide_policy_approval", {
+              approvalId: apprId,
+              decision,
+              scope: "once",
+              reason: "Reviewed-task qualification approved fixture edit/test permission.",
+              ...(pres?.workspaceId && pres.deliveryCorrelationId && presCorrId ? {
+                workspaceId: pres.workspaceId,
+                uiGeneration: "qualify-reviewed-task-v1",
+                deliveryCorrelationId: pres.deliveryCorrelationId,
+                presentationCorrelationId: presCorrId,
+              } : {}),
+              clientMutationId: `qualify-reviewed-perm-${apprId}`,
+            });
+            resolvedPermissionIds.add(apprId);
+            approvedAgentPermissions.push({ approvalId: apprId, ...(title ? { title } : {}), optionId: decision });
+          }
+        }
         const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
         const sub = snap.latestSubmission as Record<string, unknown> | undefined;
         if (snap.status === "awaiting_review" && sub && Number(sub.submissionNumber ?? 1) === number) {
           return { snap, sub };
         }
-        await sleep(3_000);
+        await sleep(2_000);
       }
       throw new Error(`Timed out waiting for submission #${number} on ${workSessionId}`);
     };
@@ -2145,7 +2213,7 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       clientMutationId: `qualify-reviewed-changes-${Date.now()}`,
     });
 
-    const second = await waitForSubmission(workSessionId, 2);
+    const second = await waitForSubmission(workSessionId, 2, { approveFixturePermissions: true });
     const secondSubmissionId = String(second.sub.submissionId ?? "");
     if (!secondSubmissionId || secondSubmissionId === firstSubmissionId) {
       throw new Error("Continuation must produce a distinct second submissionId");
@@ -2321,6 +2389,7 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
         secondSubmissionProducerAttempt: 2,
         submission1Files,
         submission2Files,
+        approvedAgentPermissions,
         attemptIdentities,
         continuationObserved: true,
         reviewVerdicts: ["changes_requested", "approve"],

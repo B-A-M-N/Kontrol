@@ -29,6 +29,8 @@ export interface KontrolServiceComponent {
   command: string[];
   port?: number;
   required?: boolean;
+  /** Non-secret static environment overrides rendered as systemd Environment= lines. */
+  env?: Record<string, string>;
 }
 
 export interface KontrolUserConfig {

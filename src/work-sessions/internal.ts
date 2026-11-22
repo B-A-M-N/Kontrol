@@ -41,7 +41,7 @@ export function rowToWorkspaceLease(row: WorkspaceLeaseRow): WorkspaceLease {
 }
 
 export function isTerminalStatus(status: WorkSessionStatus): boolean {
-  return status === "approved" || status === "rejected" || status === "cancelled" || status === "failed" || status === "failed_protocol";
+  return status === "completed" || status === "approved" || status === "rejected" || status === "cancelled" || status === "failed" || status === "failed_protocol";
 }
 
 export function lifecycleForRuntimeState(status: WorkSessionStatus, runtimeState: WorkSessionRuntimeState): WorkSessionLifecycle {

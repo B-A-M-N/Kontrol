@@ -320,11 +320,55 @@ export function evaluateOperationalQualification(
       return false;
     };
 
+    const crossGenerationDriftFor = (kind: QualificationKind, latestReceipt?: QualificationReceipt): string | undefined => {
+      if (kind === "webui_round_trip" || kind === "persistent_review_loop" || kind === "workspace_app_human_control") {
+        return undefined;
+      }
+      const workersToCheck = (() => {
+        if (kind === "worker_handoff") {
+          let srcRef = input.handoffFrom;
+          let dstRef = input.handoffTo;
+          if ((!srcRef || !dstRef) && latestReceipt) {
+            try {
+              const ev = JSON.parse(latestReceipt.evidenceJson) as Record<string, unknown>;
+              if (!srcRef && typeof ev.sourceAgentId === "string") srcRef = ev.sourceAgentId;
+              if (!dstRef && typeof ev.destinationAgentId === "string") dstRef = ev.destinationAgentId;
+            } catch {
+              // ignore malformed evidence
+            }
+          }
+          const resolved = [resolveAliveByNameOrId(srcRef), resolveAliveByNameOrId(dstRef)].filter(Boolean);
+          return resolved.length > 0 ? resolved : aliveWorkers;
+        }
+        const target = resolveTargetWorker(kind, latestReceipt?.agentId);
+        return target ? [target] : aliveWorkers;
+      })();
+      for (const worker of workersToCheck) {
+        if (!worker) continue;
+        const meta = registry!.getAgentAdapterMetadata(worker.id);
+        if (meta?.adapterBuildId && meta.adapterBuildId !== buildId) {
+          return `cross-generation drift: adapter ${worker.name} build=${meta.adapterBuildId} does not match core build=${buildId}`;
+        }
+      }
+      return undefined;
+    };
+
     const items: OperationalQualificationItem[] = QUALIFICATION_KINDS.map((kind) => {
       const required = requiredSet.has(kind);
       const availableToExecute = isAvailableToExecute(kind);
       const prior = store.list(kind, 1);
       const expectedSubjectFingerprint = expectedSubjectFor(kind, prior[0]);
+      const driftReason = crossGenerationDriftFor(kind, prior[0]);
+      if (driftReason) {
+        return {
+          kind,
+          required,
+          state: "stale",
+          availableToExecute,
+          expectedSubjectFingerprint,
+          reason: driftReason,
+        };
+      }
       const current = store.current({
         kind,
         buildId,

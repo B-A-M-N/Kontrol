@@ -91,7 +91,7 @@ export function createReplyDispatcher(config: BridgeConfig): ReplyDispatcher {
       return "completed";
     }
     const session = config.workSessions.get(reply.workSessionId);
-    if (!session || ["approved", "rejected", "cancelled", "failed", "failed_protocol"].includes(session.status)) {
+    if (!session || ["completed", "approved", "rejected", "cancelled", "failed", "failed_protocol"].includes(session.status)) {
       setReplyDelivery({
         replyId: reply.id,
         expectedStatus: reply.status as "pending_delivery" | "delivering",

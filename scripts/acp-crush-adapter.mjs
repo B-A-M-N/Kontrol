@@ -25,7 +25,7 @@ import { dirname, join, resolve } from "node:path";
 import { createServer } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { signWorkerToken, TOKEN_TTL_MS } from "./lib/acp-worker-token.mjs";
 import { clearAgentIdentity, identityHeaders, loadAgentIdentity, saveAgentIdentity } from "./lib/acp-agent-identity.mjs";
 import { readJsonBody, truncateUtf8Tail, writeAdapterError } from "./lib/adapter-http.mjs";
@@ -105,7 +105,35 @@ const dispatchReceipts = new Map();
 const ownedProcesses = new Map(); // remoteRunId -> durable detached-child identity
 let agentIdentity = null;
 let shuttingDown = false;
-const adapterGenerationId = process.env.KONTROL_LAUNCH_GENERATION_ID || "unknown";
+function readAdapterBuildIdentity() {
+  const artifactRoot = process.env.KONTROL_ARTIFACT_PATH
+    ? resolve(process.env.KONTROL_ARTIFACT_PATH)
+    : resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const metaPath = join(artifactRoot, "build-meta.json");
+  try {
+    if (existsSync(metaPath)) {
+      const meta = JSON.parse(readFileSync(metaPath, "utf8"));
+      if (meta && typeof meta.buildId === "string" && meta.buildId.length > 0) {
+        return {
+          buildId: meta.buildId,
+          contentSha256: typeof meta.contentSha256 === "string" ? meta.contentSha256 : undefined,
+          artifactPath: artifactRoot,
+        };
+      }
+    }
+  } catch {
+    // Fall back to environment or unreleased_checkout below.
+  }
+  return {
+    buildId: process.env.KONTROL_EXPECTED_BUILD_ID || "unreleased_checkout",
+    contentSha256: undefined,
+    artifactPath: process.env.KONTROL_ARTIFACT_PATH ? resolve(process.env.KONTROL_ARTIFACT_PATH) : undefined,
+  };
+}
+const adapterBuildIdentity = readAdapterBuildIdentity();
+const adapterGenerationId = process.env.KONTROL_LAUNCH_GENERATION_ID
+  || (adapterBuildIdentity.buildId !== "unreleased_checkout" ? adapterBuildIdentity.buildId : undefined)
+  || "unknown";
 const TERMINAL_REPLAY_STATUSES = new Set(["completed", "failed", "failed_protocol", "cancelled", "rejected", "unstarted"]);
 let reconciliationComplete = false;
 let orphanProcessesTerminated = 0;
@@ -197,6 +225,13 @@ async function registerAgent() {
         role: "agent",
         capabilities: ["file-read", "file-write", "shell", "submit-review", "scheduled:read_only_audit", `agent:${AGENT_BIN}`],
         ttlSeconds: Math.max(60, Math.floor(HEARTBEAT_INTERVAL_MS / 1000) + 30),
+        runtimeMetadata: {
+          adapter: "crush",
+          adapterGeneration: adapterGenerationId,
+          adapterBuildId: adapterBuildIdentity.buildId,
+          ...(adapterBuildIdentity.contentSha256 ? { adapterContentSha256: adapterBuildIdentity.contentSha256 } : {}),
+          ...(adapterBuildIdentity.artifactPath ? { adapterArtifactPath: adapterBuildIdentity.artifactPath } : {}),
+        },
       }),
     });
     if (res.ok) {
@@ -260,6 +295,9 @@ async function handleRequest(req, res) {
       orphanProcessesTerminated,
       workers: activeProcesses.size,
       generationId: adapterGenerationId,
+      buildId: adapterBuildIdentity.buildId,
+      ...(adapterBuildIdentity.contentSha256 ? { contentSha256: adapterBuildIdentity.contentSha256 } : {}),
+      ...(adapterBuildIdentity.artifactPath ? { artifactPath: adapterBuildIdentity.artifactPath } : {}),
       executionCapabilities: {
         read_only_audit: {
           supported: true,
