@@ -34,6 +34,7 @@ export function parseWorkerControlArgs(args: string[]): { ok: true; request: Wor
   if (operation === "ask") {
     const body = value(rest, "--body");
     if (!body) return { ok: false, error: "--body requires a value" };
+    const resumeOnReply = rest.includes("--resume-on-reply");
     return {
       ok: true,
       request: {
@@ -43,6 +44,7 @@ export function parseWorkerControlArgs(args: string[]): { ok: true; request: Wor
           title: value(rest, "--title") ?? "Worker question",
           body,
           expectsReply: true,
+          ...(resumeOnReply ? { resumeOnReply: true } : {}),
           ...(mutationId ? { clientMutationId: mutationId } : {}),
         },
       },

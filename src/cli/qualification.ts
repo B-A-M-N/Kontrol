@@ -725,6 +725,15 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
     if (handoffTransfer?.state !== "committed") {
       throw new Error(`Handoff transfer must reach committed state (observed: ${String(handoffTransfer?.state ?? "missing")})`);
     }
+    await callMcpTool(client, "provide_review_feedback", {
+      sessionId: workSessionId,
+      submissionId: String(second.sub.submissionId),
+      diffSha256: String(second.sub.diffSha256 ?? ""),
+      reviewEpoch: Number(second.sub.reviewEpoch ?? 2),
+      verdict: "approve",
+      comments: "Handoff qualification approved.",
+      clientMutationId: `qualify-handoff-approve-${Date.now()}`,
+    }).catch(() => undefined);
 
     // Verify durable handoff context packet SHA, exact destination agentId, and
     // real stale-source v2 worker token rejection after handoff commit.
@@ -888,7 +897,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
     const serverId = await fetchLiveServerIdentity(client, workspaceId);
 
     const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
-      task: "Use your Kontrol MCP worker tools on this work session: 1) call `post_agent_message` with `kind: \"clarification_request\"`, `title: \"Target environment\"`, and `body: \"Which environment should we target?\"`; 2) call `await_agent_reply` for that `messageId`; 3) call `acknowledge_agent_reply` for the returned `replyId`; and 4) finish your turn.",
+      task: "Run these shell commands using the narrow worker-control CLI (`KONTROL_WORKER_CONTROL_FILE` and `KONTROL_MCP_URL` are already set in your environment): 1) run `kontrol worker ask --kind clarification_request --title \"Target environment\" --body \"Which environment should we target?\"` and read `structuredContent.messageId` from its JSON output; 2) run `kontrol worker await-reply --message-id <messageId> --timeout-ms 120000` and read `structuredContent.replyId` and `structuredContent.replyRevision`; 3) run `kontrol worker ack --reply-id <replyId> --reply-revision <replyRevision>`; and 4) finish your turn.",
       workspaceId,
       agentName,
       dispatchIntent: "required_delegate",
@@ -984,6 +993,11 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
     if (Number.isInteger(authoritativeRun?.attempt_number) && replyRow.acknowledged_attempt !== authoritativeRun?.attempt_number) {
       throw new Error(`Reply ${replyId} acknowledged_attempt (${replyRow.acknowledged_attempt}) does not match authoritative attempt (${authoritativeRun?.attempt_number})`);
     }
+    await callMcpTool(client, "cancel_work_session", {
+      sessionId: workSessionId,
+      reason: "agent-message qualification phase 1 complete",
+      clientMutationId: `qualify-msg-cleanup-${Date.now()}`,
+    }).catch(() => undefined);
 
     // Determine whether the target worker advertises `native-reply-resume` using
     // ONLY the authoritative `execution.agentId` -> `agent_registry.id` lookup
@@ -1019,7 +1033,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
     let sleepingResumeEvidence: Record<string, unknown> | undefined;
     if (targetAdvertisesSleepingResume || args.includes("--with-sleeping-resume")) {
       const sleepDispatched = await callMcpTool(client, "submit_to_coding_agent", {
-        task: "Use your Kontrol MCP worker tools on this work session: on attempt 1, call `post_agent_message` with `kind: \"clarification_request\"`, `resumeOnReply: true`, `title: \"Sleeping resume region\"`, and `body: \"Which region for sleeping resume?\"`, then exit your turn immediately without calling `await_agent_reply` so ReplyDispatcher resumes you on attempt 2. When resumed on attempt 2 with the reply, call `acknowledge_agent_reply` for the delivered `replyId` and complete your turn.",
+        task: "Run this shell command using the narrow worker-control CLI (`KONTROL_WORKER_CONTROL_FILE` and `KONTROL_MCP_URL` are already set in your environment): on attempt 1, run `kontrol worker ask --kind clarification_request --resume-on-reply --title \"Sleeping resume region\" --body \"Which region for sleeping resume?\"`, then exit your turn immediately without running `kontrol worker await-reply` so ReplyDispatcher resumes you on attempt 2. When resumed on attempt 2 with the reviewer reply ID and revision in the continuation prompt, run `kontrol worker ack --reply-id <replyId> --reply-revision <replyRevision>` and finish your turn.",
         workspaceId,
         agentName,
         dispatchIntent: "required_delegate",
@@ -1064,6 +1078,11 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
         await sleep(2_000);
       }
       if (!sleepAcked) throw new Error(`Sleeping-resume worker did not acknowledge reply ${sleepReplyId}`);
+      await callMcpTool(client, "cancel_work_session", {
+        sessionId: sleepSessionId,
+        reason: "agent-message qualification phase 2 complete",
+        clientMutationId: `qualify-msg-sleep-cleanup-${Date.now()}`,
+      }).catch(() => undefined);
 
       const dbSleep = openDatabase(config.stateDir);
       try {
@@ -1247,7 +1266,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
 
     // 1. Real worker run producing ACP output + clarification question
     const dispatched = await callMcpTool(clientA, "submit_to_coding_agent", {
-      task: "Use your Kontrol MCP worker tools on this work session: 1) call `post_agent_message` with `kind: \"clarification_request\"`, `title: \"Native surface check\"`, and `body: \"Confirm native-surface check?\"`; 2) call `await_agent_reply` for that `messageId`; 3) call `acknowledge_agent_reply` for the returned `replyId`; and 4) finish your turn.",
+      task: "Run these shell commands using the narrow worker-control CLI (`KONTROL_WORKER_CONTROL_FILE` and `KONTROL_MCP_URL` are already set in your environment): 1) run `kontrol worker ask --kind clarification_request --title \"Native surface check\" --body \"Confirm native-surface check?\"` and read `structuredContent.messageId` from its JSON output; 2) run `kontrol worker await-reply --message-id <messageId> --timeout-ms 120000` and read `structuredContent.replyId` and `structuredContent.replyRevision`; 3) run `kontrol worker ack --reply-id <replyId> --reply-revision <replyRevision>`; and 4) finish your turn.",
       workspaceId,
       agentName,
       dispatchIntent: "required_delegate",
@@ -1464,6 +1483,14 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       await sleep(2_000);
     }
     if (!acked) throw new Error(`Worker did not acknowledge native-surface reply ${replyId}`);
+
+    // Cleanly release the workspace lease by cancelling the qualification work session
+    // after durable reply acknowledgement has been observed.
+    await callMcpTool(clientA, "cancel_work_session", {
+      sessionId: workSessionId,
+      reason: "native-surface qualification complete",
+      clientMutationId: `qualify-ns-cleanup-${Date.now()}`,
+    }).catch(() => undefined);
 
     const dbReply = openDatabase(config.stateDir);
     let replyRow: { acknowledged_run_id?: string | null; acknowledged_attempt?: number | null; acknowledged_at?: string | null } | undefined;
