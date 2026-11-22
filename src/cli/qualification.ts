@@ -60,6 +60,14 @@ function flagValue(args: string[], name: string): string | undefined {
   return val && !val.startsWith("--") ? val : undefined;
 }
 
+function loadQualificationConfig(env: NodeJS.ProcessEnv = process.env): ReturnType<typeof loadConfig> {
+  const config = loadConfig(env);
+  const active = resolveActiveGeneration({ stateDir: env.KONTROL_STATE_DIR?.trim() || undefined, env })
+    ?? resolveActiveGeneration({ stateDir: config.stateDir, env });
+  const effectiveStateDir = env.KONTROL_STATE_DIR?.trim() || active?.stateDir || config.stateDir;
+  return { ...config, stateDir: effectiveStateDir };
+}
+
 /**
  * Construct a terminal-control sanitization probe containing real ESC (0x1b),
  * BEL (0x07), and 8-bit CSI (0x9b) bytes — never literal backslash-u text.
@@ -168,7 +176,7 @@ export function importQualificationReceipt(filePath: string, options?: { strict?
   const evidence = raw.evidence as Record<string, unknown>;
   validateQualificationReceiptEvidence(kind, evidence, raw.status, { strict: options?.strict ?? false });
 
-  const config = loadConfig();
+  const config = loadQualificationConfig();
   const toolSurfaceVersion = String(
     raw.toolSurfaceVersion
     ?? process.env.KONTROL_TOOL_SURFACE_VERSION
@@ -228,7 +236,7 @@ export function importQualificationReceipt(filePath: string, options?: { strict?
 
 export function listQualificationReceipts(kind?: string): Record<string, unknown>[] {
   if (kind && !QUALIFICATION_KINDS.includes(kind as QualificationKind)) throw new Error(`unknown qualification kind: ${kind}`);
-  const config = loadConfig();
+  const config = loadQualificationConfig();
   const db = openDatabase(config.stateDir);
   try {
     return new RuntimeQualificationReceiptStore(db.db)
@@ -247,7 +255,7 @@ export function listQualificationReceipts(kind?: string): Record<string, unknown
 }
 
 async function connectReviewerMcp(): Promise<{ client: Client; config: ReturnType<typeof loadConfig>; mcpUrl: string }> {
-  const config = loadConfig();
+  const config = loadQualificationConfig();
   const reviewerSecret = process.env.KONTROL_ACP_REVIEWER_SECRET || config.acpReviewerSecret;
   if (!reviewerSecret) throw new Error("KONTROL_ACP_REVIEWER_SECRET is required for live qualification.");
   const mcpUrl = process.env.KONTROL_UAT_URL ?? `http://127.0.0.1:${config.port}/mcp`;
@@ -547,7 +555,7 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
     const db = openDatabase(config.stateDir);
     let leaseReleased = false;
     try {
-      const lease = db.sqlite.prepare("select id from workspace_leases where work_session_id = ?").get(workSessionId);
+      const lease = db.sqlite.prepare("select workspace_session_id from workspace_leases where work_session_id = ?").get(workSessionId);
       leaseReleased = !lease;
     } finally {
       db.close();
@@ -725,18 +733,18 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
     let staleSourceRejected = false;
     try {
       const handoffRow = dbHandoff.sqlite.prepare(
-        "select payload_json from event_log where session_id = ? and type = 'session.handoff' order by seq desc limit 1",
-      ).get(workSessionId) as { payload_json?: string } | undefined;
-      const handoffPayload = handoffRow?.payload_json ? JSON.parse(handoffRow.payload_json) as Record<string, unknown> : undefined;
+        "select payload from event_log where session_id = ? and type = 'session.handoff' order by seq desc limit 1",
+      ).get(workSessionId) as { payload?: string } | undefined;
+      const handoffPayload = handoffRow?.payload ? JSON.parse(handoffRow.payload) as Record<string, unknown> : undefined;
       const transferId = typeof handoffPayload?.transferId === "string" ? handoffPayload.transferId : undefined;
       const expectedToAgentId = typeof handoffPayload?.toAgentId === "string" ? handoffPayload.toAgentId : undefined;
 
       const ctxRows = dbHandoff.sqlite.prepare(
-        "select payload_json from event_log where session_id = ? and type = 'session.handoff.context' order by seq desc limit 5",
-      ).all(workSessionId) as Array<{ payload_json?: string }>;
+        "select payload from event_log where session_id = ? and type = 'session.handoff.context' order by seq desc limit 5",
+      ).all(workSessionId) as Array<{ payload?: string }>;
       for (const row of ctxRows) {
-        if (!row.payload_json) continue;
-        const ctxPayload = JSON.parse(row.payload_json) as Record<string, unknown>;
+        if (!row.payload) continue;
+        const ctxPayload = JSON.parse(row.payload) as Record<string, unknown>;
         if (transferId && ctxPayload.transferId !== transferId) continue;
         const sha = typeof ctxPayload.contextTransferSha256 === "string" ? ctxPayload.contextTransferSha256 : undefined;
         const packet = ctxPayload.contextTransferPacket;
@@ -880,7 +888,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
     const serverId = await fetchLiveServerIdentity(client, workspaceId);
 
     const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
-      task: "Ask the reviewer which target environment to use via `kontrol worker ask --body \"Which environment?\"`, await the reply via `kontrol worker await-reply`, acknowledge it via `kontrol worker ack`, and then complete the turn.",
+      task: "Use your Kontrol MCP worker tools on this work session: 1) call `post_agent_message` with `kind: \"clarification_request\"`, `title: \"Target environment\"`, and `body: \"Which environment should we target?\"`; 2) call `await_agent_reply` for that `messageId`; 3) call `acknowledge_agent_reply` for the returned `replyId`; and 4) finish your turn.",
       workspaceId,
       agentName,
       dispatchIntent: "required_delegate",
@@ -1011,7 +1019,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
     let sleepingResumeEvidence: Record<string, unknown> | undefined;
     if (targetAdvertisesSleepingResume || args.includes("--with-sleeping-resume")) {
       const sleepDispatched = await callMcpTool(client, "submit_to_coding_agent", {
-        task: "Post a clarification question with `kontrol worker ask --resume-on-reply --body \"Which region for sleeping resume?\"`, then exit cleanly without blocking on await-reply so ReplyDispatcher resumes you on attempt 2. When resumed on attempt 2, acknowledge the reply via `kontrol worker ack` and complete.",
+        task: "Use your Kontrol MCP worker tools on this work session: on attempt 1, call `post_agent_message` with `kind: \"clarification_request\"`, `resumeOnReply: true`, `title: \"Sleeping resume region\"`, and `body: \"Which region for sleeping resume?\"`, then exit your turn immediately without calling `await_agent_reply` so ReplyDispatcher resumes you on attempt 2. When resumed on attempt 2 with the reply, call `acknowledge_agent_reply` for the delivered `replyId` and complete your turn.",
         workspaceId,
         agentName,
         dispatchIntent: "required_delegate",
@@ -1191,7 +1199,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
 export async function runQualifyNativeSurface(args: string[]): Promise<Record<string, unknown>> {
   const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
   const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
-  const config = loadConfig();
+  const config = loadQualificationConfig();
   const reviewerSecret = process.env.KONTROL_ACP_REVIEWER_SECRET || config.acpReviewerSecret;
   if (!reviewerSecret) throw new Error("KONTROL_ACP_REVIEWER_SECRET is required for live native-surface qualification.");
   const mcpUrl = process.env.KONTROL_UAT_URL ?? `http://127.0.0.1:${config.port}/mcp`;
@@ -1239,7 +1247,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
 
     // 1. Real worker run producing ACP output + clarification question
     const dispatched = await callMcpTool(clientA, "submit_to_coding_agent", {
-      task: "Ask the reviewer a clarifying question via `kontrol worker ask --body \"Confirm native-surface check?\"`, await the reply via `kontrol worker await-reply`, acknowledge it via `kontrol worker ack`, and finish.",
+      task: "Use your Kontrol MCP worker tools on this work session: 1) call `post_agent_message` with `kind: \"clarification_request\"`, `title: \"Native surface check\"`, and `body: \"Confirm native-surface check?\"`; 2) call `await_agent_reply` for that `messageId`; 3) call `acknowledge_agent_reply` for the returned `replyId`; and 4) finish your turn.",
       workspaceId,
       agentName,
       dispatchIntent: "required_delegate",
@@ -1316,7 +1324,11 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     const CSI8 = "\u009b";
     const sanitizeSentinel = `ns-sanitize-${Date.now()}`;
     const rawControlNote = buildNativeSurfaceSanitizationProbe(sanitizeSentinel);
-    const lastCursorBeforeNote = typeof eventsA.lastSeq === "number" ? eventsA.lastSeq : 0;
+    const lastCursorBeforeNote = typeof eventsA.nextSeq === "number"
+      ? eventsA.nextSeq
+      : typeof eventsA.lastSeq === "number"
+        ? eventsA.lastSeq
+        : 0;
     await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
       hostAction: {
         action: "kontrol.reviewer.note",
@@ -1412,16 +1424,19 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       clientMutationId: `qualify-ns-approve-${Date.now()}`,
     });
     const approvalStatusAfter = await callMcpTool(clientA, "get_approval_status", { approvalId });
-    if (approvalStatusAfter.status !== "approved") {
+    const effectiveApprovalStatus =
+      (approvalStatusAfter.approval as Record<string, unknown> | undefined)?.status
+      ?? approvalStatusAfter.status;
+    if (effectiveApprovalStatus !== "approved") {
       throw new Error(
-        `Approval ${approvalId} did not commit to approved status after tui.select_permission (status=${String(approvalStatusAfter.status ?? "missing")})`,
+        `Approval ${approvalId} did not commit to approved status after tui.select_permission (status=${String(effectiveApprovalStatus ?? "missing")})`,
       );
     }
 
     // 4. Reply to worker question via dispatch_native_surface_host_action and verify durable worker ack
     const replyRes = await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
       hostAction: {
-        action: "tui.submit_prompt",
+        action: "kontrol.message.reply",
         agent: agentName,
         text: "Confirmed native-surface round-trip.",
         messageId,
@@ -1431,7 +1446,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       clientMutationId: `qualify-ns-reply-${Date.now()}`,
     });
     const replyId = String(replyRes.replyId ?? "");
-    if (!replyId) throw new Error("tui.submit_prompt did not return replyId");
+    if (!replyId) throw new Error("kontrol.message.reply did not return replyId");
 
     let acked = false;
     const ackDeadline = Date.now() + 180_000;
@@ -1529,7 +1544,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
 }
 
 export function runQualifyReviewedTask(args: string[]): Record<string, unknown> {
-  const config = loadConfig();
+  const config = loadQualificationConfig();
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
   const scriptPath = join(repoRoot, "scripts", "live-reviewed-task-uat.mjs");
   const receiptPath = join(config.stateDir, "qualification", "reviewed-task-uat-receipt.json");
