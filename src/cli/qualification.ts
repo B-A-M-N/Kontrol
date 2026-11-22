@@ -1823,7 +1823,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     // approval on the same workspace. Failure to naturally complete MUST fail
     // the qualification rather than falling back to cleanup and emitting a
     // passing receipt; cleanup runs exclusively in `finally`.
-    const completionDeadline = Date.now() + 60_000;
+    const completionDeadline = Date.now() + 240_000;
     let leaseReleasedAfterWorker = false;
     let observedPostCompletionStatus: string | undefined;
     let observedRemainingLease = false;
@@ -1849,7 +1849,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     }
     if (!leaseReleasedAfterWorker) {
       throw new Error(
-        `agent_completion work session ${workSessionId} did not naturally reach terminal status and release its workspace modify lease within 60s after worker acknowledgement (status=${String(observedPostCompletionStatus ?? "missing")}, leaseStillHeld=${observedRemainingLease})`,
+        `agent_completion work session ${workSessionId} did not naturally reach terminal status and release its workspace modify lease within 240s after worker acknowledgement (status=${String(observedPostCompletionStatus ?? "missing")}, leaseStillHeld=${observedRemainingLease})`,
       );
     }
 

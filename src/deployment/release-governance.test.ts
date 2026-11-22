@@ -188,6 +188,30 @@ try {
     assert.equal(workSessions.get(session.id)?.status, "completed", "agent_completion must naturally reach completed");
     assert.equal(workSessions.getActiveWorkspaceLease(dir), undefined, "agent_completion must naturally release checkout lease");
 
+    // Sleeping-resume guard: an active agent_reply_waits row with resume_on_reply=1
+    // must keep an agent_completion session open so ReplyDispatcher can resume attempt 2.
+    const sleepingSession = workSessions.create({
+      workspaceSessionId: ws.id,
+      submittedBy: "reviewer",
+      completionPolicy: "agent_completion",
+    });
+    const sleepingRun = agentRegistry.createRun({
+      agentName: "hermes-agent",
+      agentId: "agent-1",
+      workspaceSessionId: ws.id,
+      workSessionId: sleepingSession.id,
+      inputTask: "ask and sleep",
+    });
+    const nowIso = new Date().toISOString();
+    db.sqlite.prepare(
+      "insert into agent_messages (id, work_session_id, kind, status, title, body, created_at) values (?, ?, 'clarification_request', 'open', 'Q', 'A?', ?)",
+    ).run("msg-sleep-1", sleepingSession.id, nowIso);
+    db.sqlite.prepare(
+      "insert into agent_reply_waits (id, message_id, work_session_id, run_id, worker_attempt, expects_reply, resume_on_reply, active, created_at, updated_at) values (?, ?, ?, ?, 1, 1, 1, 1, ?, ?)",
+    ).run("wait-sleep-1", "msg-sleep-1", sleepingSession.id, sleepingRun.runId, nowIso, nowIso);
+    await barrier.evaluateCompletion(sleepingRun.runId, sleepingSession.id);
+    assert.equal(workSessions.get(sleepingSession.id)?.status, "in_progress", "active resume_on_reply wait must keep session open");
+
     // ── 6. evaluateOperationalQualification rejects cross-generation adapter drift ──
     const driftedAgent = agentRegistry.register({
       name: "hermes-agent",

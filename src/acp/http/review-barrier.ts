@@ -101,7 +101,7 @@ export function makeReviewBarrier(ctx: AcpContext) {
     if (!sqlite) return false;
     try {
       const waitRow = sqlite.prepare(
-        "select 1 from agent_message_waits where work_session_id = ? and status = 'waiting' and resume_on_reply = 1 limit 1",
+        "select 1 from agent_reply_waits where work_session_id = ? and active = 1 and resume_on_reply = 1 limit 1",
       ).get(workSessionId);
       if (waitRow) return true;
       const replyRow = sqlite.prepare(
