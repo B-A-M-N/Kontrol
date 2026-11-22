@@ -2102,12 +2102,15 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
             const opts = Array.isArray(appr.options) ? appr.options as Array<{ id?: string; effect?: string }> : [];
             const allowOpt = opts.find((o) => o.id === "allow_once" || o.effect === "approve");
             const decision = allowOpt?.id ?? "approve";
-            const pres = appr.presentation as { workspaceId?: string; reviewerContextId?: string; deliveryCorrelationId?: string } | undefined;
+            const pres = appr.presentation as { reviewerContextId?: string; deliveryCorrelationId?: string } | undefined;
+            const presWorkspaceId = typeof appr.workspaceId === "string" && appr.workspaceId.trim().length > 0
+              ? appr.workspaceId
+              : workspaceId;
             let presCorrId: string | undefined;
-            if (pres?.workspaceId && pres.reviewerContextId && pres.deliveryCorrelationId) {
+            if (presWorkspaceId && pres?.reviewerContextId && pres.deliveryCorrelationId) {
               const presented = await callMcpTool(client, "report_approval_presentation", {
                 approvalId: apprId,
-                workspaceId: pres.workspaceId,
+                workspaceId: presWorkspaceId,
                 reviewerContextId: pres.reviewerContextId,
                 uiGeneration: "qualify-reviewed-task-v1",
                 deliveryCorrelationId: pres.deliveryCorrelationId,
@@ -2116,7 +2119,7 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
               if (presCorrId) {
                 await callMcpTool(client, "acknowledge_approval_presentation", {
                   approvalId: apprId,
-                  workspaceId: pres.workspaceId,
+                  workspaceId: presWorkspaceId,
                   reviewerContextId: pres.reviewerContextId,
                   uiGeneration: "qualify-reviewed-task-v1",
                   deliveryCorrelationId: pres.deliveryCorrelationId,
@@ -2129,8 +2132,8 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
               decision,
               scope: "once",
               reason: "Reviewed-task qualification approved fixture edit/test permission.",
-              ...(pres?.workspaceId && pres.deliveryCorrelationId && presCorrId ? {
-                workspaceId: pres.workspaceId,
+              ...(presWorkspaceId && pres?.deliveryCorrelationId && presCorrId ? {
+                workspaceId: presWorkspaceId,
                 uiGeneration: "qualify-reviewed-task-v1",
                 deliveryCorrelationId: pres.deliveryCorrelationId,
                 presentationCorrelationId: presCorrId,
