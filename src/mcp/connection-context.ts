@@ -93,8 +93,13 @@ export interface ConnectionContext {
   approvalCorrelationId?: string;
   /** Exact catalog observed for this authenticated modern-protocol client. */
   toolCatalogFingerprint?: { sha256: string; toolCount: number };
-  /** Client-declared capabilities, used only to validate the catalog handshake. */
+  /** Client-declared capabilities, used for catalog handshake and optional surface extensions. */
   clientCapabilities?: { extensions?: Record<string, unknown> };
+  /**
+   * Explicitly negotiated `io.kontrol.nativeSurface` capability from MCP
+   * `initialize`. Never inferred from `clientPlatformHint` or `clientInfo.name`.
+   */
+  nativeSurfaceCapability?: import("../native-surface/types.js").NativeSurfaceCapability;
 }
 
 /**

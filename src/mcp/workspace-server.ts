@@ -46,6 +46,11 @@ import {
   ToolCatalogAcceptedNotificationSchema,
   type ToolCatalogFingerprint,
 } from "./tool-catalog-handshake.js";
+import {
+  NATIVE_SURFACE_ACTION_KINDS,
+  NATIVE_SURFACE_CAPABILITY,
+  NATIVE_SURFACE_PROTOCOL_VERSION,
+} from "../native-surface/types.js";
 import { registerPolicyTools } from "../policy-tools.js";
 import { registerPeerStatusTool } from "../peer/peer-tools.js";
 import { registerIngressManagementTool } from "../ingress/ingress-tools.js";
@@ -344,6 +349,11 @@ export function createMcpServer(
         notificationMethod: "notifications/experimental/kontrol/tool-catalog-accepted",
         fingerprint: "sha256-canonical-json-v1",
         required: config.mcpToolCatalogAckRequired === true,
+      },
+      [NATIVE_SURFACE_CAPABILITY]: {
+        version: NATIVE_SURFACE_PROTOCOL_VERSION,
+        actions: [...NATIVE_SURFACE_ACTION_KINDS],
+        authority: "kontrol",
       },
     },
   });

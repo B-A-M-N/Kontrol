@@ -12,6 +12,23 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { currentMcpRequestSignal } from "../mcp/request-context.js";
 import { workSessionTerminalOutcome } from "../work-session-lifecycle.js";
+import {
+  nativeSurfaceActionSchema,
+  parseNativeSurfaceCapability,
+  projectKontrolEventsForCapability,
+  type NativeSurfaceCapability,
+} from "../native-surface/index.js";
+
+function negotiatedNativeSurfaceCapability(
+  server: McpServer,
+  config: BridgeConfig,
+): NativeSurfaceCapability | undefined {
+  return (
+    config.connectionContext?.nativeSurfaceCapability
+    ?? parseNativeSurfaceCapability(config.connectionContext?.clientCapabilities)
+    ?? parseNativeSurfaceCapability(server.server?.getClientCapabilities?.() as { extensions?: Record<string, unknown> } | undefined)
+  );
+}
 
 // Keep the normal Workspace App heartbeat below common intermediary idle
 // limits. Callers may request a shorter bounded wait, but the default must not
@@ -42,6 +59,7 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
         })),
         nextSeq: z.number(),
         terminal: z.boolean(),
+        nativeSurfaceActions: z.array(nativeSurfaceActionSchema).optional(),
       },
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: true },
@@ -58,20 +76,26 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
       config.onPhaseTiming?.("event.session_wait", performance.now() - waitStartedAt);
       const terminal = events.some((event) => Boolean(workSessionTerminalOutcome(event.type, session.completionPolicy)));
       const nextSeq = events.length ? events[events.length - 1].seq : afterSeq;
+      const mappedEvents = events.map((e) => ({
+        seq: e.seq,
+        id: e.id,
+        type: e.type,
+        sessionId: e.sessionId,
+        workspaceSessionId: e.workspaceSessionId,
+        payload: e.payload,
+        createdAt: e.createdAt,
+      }));
+      const nativeSurfaceCap = negotiatedNativeSurfaceCapability(server, config);
+      const nativeSurfaceActions = nativeSurfaceCap
+        ? projectKontrolEventsForCapability(mappedEvents, nativeSurfaceCap)
+        : undefined;
       return {
         content: [{ type: "text" as const, text: `${events.length} event(s) after seq ${afterSeq}; terminal=${terminal}.` }],
         structuredContent: {
-          events: events.map((e) => ({
-            seq: e.seq,
-            id: e.id,
-            type: e.type,
-            sessionId: e.sessionId,
-            workspaceSessionId: e.workspaceSessionId,
-            payload: e.payload,
-            createdAt: e.createdAt,
-          })),
+          events: mappedEvents,
           nextSeq,
           terminal,
+          ...(nativeSurfaceActions !== undefined ? { nativeSurfaceActions } : {}),
         },
       };
     },
@@ -150,6 +174,7 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
           createdAt: z.string(),
         })),
         nextSeq: z.number(),
+        nativeSurfaceActions: z.array(nativeSurfaceActionSchema).optional(),
       },
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: true },
@@ -185,19 +210,25 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
         return false;
       });
       const nextSeq = rawEvents.length ? rawEvents[rawEvents.length - 1].seq : afterSeq;
+      const mappedEvents = events.map((event) => ({
+        seq: event.seq,
+        id: event.id,
+        type: event.type,
+        sessionId: event.sessionId,
+        workspaceSessionId: event.workspaceSessionId,
+        payload: event.payload,
+        createdAt: event.createdAt,
+      }));
+      const nativeSurfaceCap = negotiatedNativeSurfaceCapability(server, config);
+      const nativeSurfaceActions = nativeSurfaceCap
+        ? projectKontrolEventsForCapability(mappedEvents, nativeSurfaceCap)
+        : undefined;
       return {
         content: [{ type: "text" as const, text: `${events.length} workspace event(s) after seq ${afterSeq}.` }],
         structuredContent: {
-          events: events.map((event) => ({
-            seq: event.seq,
-            id: event.id,
-            type: event.type,
-            sessionId: event.sessionId,
-            workspaceSessionId: event.workspaceSessionId,
-            payload: event.payload,
-            createdAt: event.createdAt,
-          })),
+          events: mappedEvents,
           nextSeq,
+          ...(nativeSurfaceActions !== undefined ? { nativeSurfaceActions } : {}),
         },
       };
       } finally {

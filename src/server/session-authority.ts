@@ -59,6 +59,7 @@ import type { LiveWaiterRegistry } from "../acp-bridge.js";
 import type { Request, Response } from "express";
 import { readMcpToolSurface } from "../mcp/tool-names.js";
 import { fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
+import { parseNativeSurfaceCapability } from "../native-surface/types.js";
 import { ReviewerContextStore } from "../mcp/context-authority.js";
 
 import type { McpHttpDeps } from "./request-context.js";
@@ -236,16 +237,31 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
   const body = req.body as {
     params?: {
       clientInfo?: { name?: unknown };
+      capabilities?: { extensions?: Record<string, unknown> };
       _meta?: Record<string, unknown>;
     };
     clientInfo?: { name?: unknown };
   } | undefined;
   const clientName = body?.params?.clientInfo?.name ?? body?.clientInfo?.name;
   const clientPlatformHint = typeof clientName === "string" ? clientName.slice(0, 200) : undefined;
-  const clientCapabilities = body?.params?._meta?.["io.modelcontextprotocol/clientCapabilities"];
-  const capabilities = clientCapabilities && typeof clientCapabilities === "object"
-    ? clientCapabilities as { extensions?: Record<string, unknown> }
-    : undefined;
+  const metaCapabilities = body?.params?._meta?.["io.modelcontextprotocol/clientCapabilities"];
+  const initCapabilities = body?.params?.capabilities;
+  const mergedExtensions: Record<string, unknown> = {
+    ...(initCapabilities && typeof initCapabilities === "object" && initCapabilities.extensions && typeof initCapabilities.extensions === "object"
+      ? initCapabilities.extensions
+      : {}),
+    ...(metaCapabilities && typeof metaCapabilities === "object" && (metaCapabilities as { extensions?: unknown }).extensions && typeof (metaCapabilities as { extensions?: unknown }).extensions === "object"
+      ? ((metaCapabilities as { extensions: Record<string, unknown> }).extensions)
+      : {}),
+  };
+  const capabilities = Object.keys(mergedExtensions).length > 0
+    ? { extensions: mergedExtensions }
+    : (metaCapabilities && typeof metaCapabilities === "object"
+        ? metaCapabilities as { extensions?: Record<string, unknown> }
+        : initCapabilities && typeof initCapabilities === "object"
+          ? initCapabilities as { extensions?: Record<string, unknown> }
+          : undefined);
+  const nativeSurfaceCapability = parseNativeSurfaceCapability(capabilities);
   if (peer) {
     return {
       context: {
@@ -258,6 +274,7 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
         conversationId: conversationId(req),
         clientPlatformHint,
         clientCapabilities: capabilities,
+        ...(nativeSurfaceCapability ? { nativeSurfaceCapability } : {}),
       },
     };
   }
@@ -437,6 +454,7 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     ...(label ? { conversationLabel: label } : {}),
     clientPlatformHint,
     clientCapabilities: capabilities,
+    ...(nativeSurfaceCapability ? { nativeSurfaceCapability } : {}),
   };
   return { context, workerClaims };
 }
