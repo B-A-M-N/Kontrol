@@ -1335,7 +1335,7 @@ function stackStopScope(manifest: { systemdUnit: string }[]): string[] {
  * session attached), so poll briefly instead of failing on the first probe
  * while a unit is still deactivating. A unit that never drains still fails.
  */
-async function verifyStackStopped(manifest: { systemdUnit: string }[], dependencies: ServiceCommandDependencies, timeoutMs = 5_000): Promise<void> {
+async function verifyStackStopped(manifest: { systemdUnit: string }[], dependencies: ServiceCommandDependencies, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let explicitFallbackIssued = false;
   for (;;) {
@@ -1344,16 +1344,17 @@ async function verifyStackStopped(manifest: { systemdUnit: string }[], dependenc
     // On systemd 249, rewriting ExecStart and running daemon-reload before
     // `systemctl stop kontrol.target` can leave an already-running member unit
     // active with "Current command vanished from the unit file". Explicitly
-    // stop any surviving member units on real systemd hosts before failing.
-    if (!explicitFallbackIssued && !dependencies.systemctl && Date.now() >= deadline - Math.floor(timeoutMs / 2)) {
+    // stop any surviving member units on real systemd hosts and re-probe.
+    if (!explicitFallbackIssued && !dependencies.systemctl && Date.now() >= deadline - Math.floor(timeoutMs * 0.8)) {
       explicitFallbackIssued = true;
       const memberSurvivors = survivors.filter((u) => u !== "kontrol.target");
       if (memberSurvivors.length > 0) {
         try {
           spawnSync("systemctl", ["--user", "stop", ...memberSurvivors], { stdio: "ignore" });
         } catch {
-          // continue polling until deadline
+          // re-probe below
         }
+        continue;
       }
     }
     if (Date.now() >= deadline) {
