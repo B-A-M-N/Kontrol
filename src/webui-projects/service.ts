@@ -58,8 +58,26 @@ export interface ObservedWebUiProjectPolicy extends ObservedWebUiProject {
   managedContextSha256?: string;
 }
 
+export interface DiscoveredWebUiProjectCandidate extends ObservedWebUiProject {
+  instructionsText?: string;
+}
+
+export type DiscoverWebUiProjectCandidatesResult =
+  | { status: "complete"; candidates: DiscoveredWebUiProjectCandidate[] }
+  | { status: "incomplete" | "unavailable"; reason?: string };
+
 export interface WebUiProjectBrowserAdapter {
   inspectTargetProject(input: { profileId: string; targetId?: string }): Promise<ObservedWebUiProject>;
+  /**
+   * Discover existing remote WebUI Projects before automatic creation so losing
+   * local DB state recovers the existing managed Project instead of creating a
+   * duplicate.
+   */
+  discoverProjectCandidates?(input: {
+    profileId: string;
+    suggestedTitle: string;
+    workspaceProjectId: string;
+  }): Promise<DiscoverWebUiProjectCandidatesResult>;
   createProject?(input: {
     profileId: string;
     suggestedTitle: string;
@@ -518,7 +536,42 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
         workspaceProjectId: localProject.id,
       });
 
-      // P0.3: Acquire exclusive CAS provisioning lease before crossing remote create boundary.
+      // Remote Project discovery before automatic creation: if the local DB
+      // binding was lost but a managed ChatGPT Project for this workspaceProjectId
+      // already exists, recover and attach it instead of creating a duplicate.
+      let discoveredMatch: DiscoveredWebUiProjectCandidate | undefined;
+      if (browserAdapter.discoverProjectCandidates) {
+        const discovery = await browserAdapter.discoverProjectCandidates({
+          profileId: resolvedProfile.profileId,
+          suggestedTitle: displayName,
+          workspaceProjectId: localProject.id,
+        });
+        if (discovery.status !== "complete") {
+          return {
+            ok: false,
+            code: "webui_project_discovery_incomplete",
+            binding: existing,
+            message: `Remote WebUI Project discovery was ${discovery.status}${discovery.reason ? ` (${discovery.reason})` : ""}; refusing to silently create a duplicate Project. Attach or create explicitly.`,
+          };
+        }
+        const verifiedMatches = discovery.candidates.filter((candidate) => {
+          if (candidate.status !== "verified_project" || !candidate.projectKey || !candidate.canonicalUrl) return false;
+          if (typeof candidate.instructionsText !== "string") return false;
+          const extracted = extractManagedProjectContextBlock(candidate.instructionsText);
+          return extracted.found && !extracted.ambiguous && Boolean(extracted.block?.includes(`(${localProject.id})`));
+        });
+        if (verifiedMatches.length > 1) {
+          return {
+            ok: false,
+            code: "webui_project_discovery_ambiguous",
+            binding: existing,
+            message: `Found ${verifiedMatches.length} remote WebUI Projects matching local project ${localProject.id}; attach the exact Project explicitly.`,
+          };
+        }
+        discoveredMatch = verifiedMatches[0];
+      }
+
+      // P0.3: Acquire exclusive CAS provisioning lease before crossing remote create/attach boundary.
       const lease = store.beginProvisioning({
         workspaceProjectId: localProject.id,
         browserProfileId: resolvedProfile.profileId,
@@ -545,12 +598,14 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
 
       let effect: "not_sent" | "maybe_sent" | "created" = "not_sent";
       try {
-        const created = await browserAdapter.createProject({
-          profileId: resolvedProfile.profileId,
-          suggestedTitle: displayName,
-          memoryMode: "project_only",
-          managedInstructions: finalContext.block,
-        });
+        const created: ObservedWebUiProject = discoveredMatch
+          ? { ...discoveredMatch, effect: "created" }
+          : await browserAdapter.createProject({
+              profileId: resolvedProfile.profileId,
+              suggestedTitle: displayName,
+              memoryMode: "project_only",
+              managedInstructions: finalContext.block,
+            });
         // Item #8: Determine creation boundary certainty from explicit adapter effect.
         effect = created.effect ?? (created.crossedCreateBoundary ? "maybe_sent" : (created.status === "verified_project" ? "created" : "not_sent"));
         if (created.status !== "verified_project" || !created.projectKey || !created.canonicalUrl) {

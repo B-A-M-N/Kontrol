@@ -440,7 +440,7 @@ async function runReviewLoopCommand(args: string[]): Promise<void> {
   const sub = args[0];
   const workSessionId = flagValue(args, "--session") ?? flagValue(args, "--work-session");
   if (!sub || sub === "help") {
-    output.write("Usage: kontrol review-loop <status|on|off|pause|resume> --session <workSessionId> [--max-rounds N] [--mode pinned_conversation|isolated_review]\n");
+    output.write("Usage: kontrol review-loop <status|on|off|pause|resume> --session <workSessionId> [--max-rounds N] [--mode pinned_conversation|isolated_review|persistent_project_thread]\n");
     return;
   }
   if (!workSessionId) throw new Error("review-loop requires --session <workSessionId>");
@@ -475,7 +475,7 @@ async function runReviewLoopCommand(args: string[]): Promise<void> {
     }
     if (sub === "on" || sub === "off") {
       const rounds = Number(flagValue(args, "--max-rounds") ?? "3");
-      const mode = (flagValue(args, "--mode") ?? "isolated_review") as "pinned_conversation" | "isolated_review";
+      const mode = (flagValue(args, "--mode") ?? "isolated_review") as "pinned_conversation" | "isolated_review" | "persistent_project_thread";
       const route = routes.configure({
         workSessionId,
         ownerPrincipalId: "cli-operator",

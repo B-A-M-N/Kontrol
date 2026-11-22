@@ -240,8 +240,11 @@ export function reviewerThreadContextId(config: BridgeConfig): string | undefine
   return `principal:${principalId}|mcp-session:${mcpSessionId}`;
 }
 
-export function reviewClaimContextId(config: BridgeConfig, mode: "isolated_review" | "pinned_conversation"): string | undefined {
-  return mode === "isolated_review" ? reviewerThreadContextId(config) : reviewOwnerContextId(config);
+export function reviewClaimContextId(
+  config: BridgeConfig,
+  mode: "isolated_review" | "persistent_project_thread" | "pinned_conversation",
+): string | undefined {
+  return mode === "pinned_conversation" ? reviewOwnerContextId(config) : reviewerThreadContextId(config);
 }
 
 export function liveOwnerContextId(config: BridgeConfig): string | undefined {
@@ -277,14 +280,28 @@ export function isWorkerOrClient(role?: PrincipalRole): boolean {
 }
 
 /**
- * Native ACP agents such as Hermes do not receive Kontrol's MCP tool list.
- * Their adapter turns a completed native turn into the durable review
- * submission on their behalf (see acp-server's native review barrier). Giving
- * them the stdio-worker instruction would make them search for tools that do
- * not exist and, in practice, keep an otherwise completed turn alive.
+ * Proxy-managed execution/transport distinction (`native-acp`):
+ * Native ACP agents such as Hermes do not receive Kontrol's MCP tool list;
+ * packet movement, turn completion, and continuation resumption are mediated
+ * by the ACP/proxy layer.
  */
-export function usesExternalReviewBarrier(agent?: Pick<AgentInfo, "capabilities">): boolean {
+export function usesProxyManagedTransport(agent?: Pick<AgentInfo, "capabilities">): boolean {
   return agent?.capabilities.includes("native-acp") === true;
+}
+
+/**
+ * Independent capability assertion (`review-barrier`):
+ * Proves that a proxy-managed adapter can convert a completed worker turn into
+ * the required durable Kontrol review submission. Never conflated with
+ * `usesProxyManagedTransport`.
+ */
+export function supportsProxyReviewBarrier(agent?: Pick<AgentInfo, "capabilities">): boolean {
+  return agent?.capabilities.includes("review-barrier") === true;
+}
+
+/** Compatibility alias for `usesProxyManagedTransport`. */
+export function usesExternalReviewBarrier(agent?: Pick<AgentInfo, "capabilities">): boolean {
+  return usesProxyManagedTransport(agent);
 }
 
 /**

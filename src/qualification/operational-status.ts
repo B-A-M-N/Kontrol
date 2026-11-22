@@ -58,10 +58,12 @@ export interface EvaluateOperationalQualificationInput {
   buildIdentity: string | { buildId: string; workspaceAppBuildId?: string };
   toolSurfaceVersion?: string;
   deploymentProfile?: string;
+  defaultConversationMode?: "isolated_review" | "persistent_project_thread" | "pinned_conversation";
   configuredAgents?: readonly ConfiguredAgentContract[];
   requiredCapabilities?: readonly string[];
   requiredKinds?: readonly QualificationKind[];
   requireAgentMessageReceipt?: boolean;
+  requirePersistentReviewLoop?: boolean;
   configuredProfileId?: string;
   workspaceSessionId?: string;
   targetAgentName?: string;
@@ -99,10 +101,12 @@ function persistedAgentsDeclaringCapability(db: DatabaseHandle, capability: stri
 export function resolveRequiredQualificationKinds(options: {
   db: DatabaseHandle;
   deploymentProfile?: string;
+  defaultConversationMode?: "isolated_review" | "persistent_project_thread" | "pinned_conversation";
   configuredAgents?: readonly ConfiguredAgentContract[];
   requiredCapabilities?: readonly string[];
   requiredKinds?: readonly QualificationKind[];
   requireAgentMessageReceipt?: boolean;
+  requirePersistentReviewLoop?: boolean;
 }): Set<QualificationKind> {
   if (options.requiredKinds && options.requiredKinds.length > 0) {
     for (const kind of options.requiredKinds) {
@@ -114,6 +118,12 @@ export function resolveRequiredQualificationKinds(options: {
   }
 
   const required = new Set<QualificationKind>(DEFAULT_REQUIRED_QUALIFICATION_KINDS);
+  if (
+    options.defaultConversationMode === "persistent_project_thread"
+    || options.requirePersistentReviewLoop === true
+  ) {
+    required.add("persistent_review_loop");
+  }
   const configuredDeclaresReplyResume = (options.configuredAgents ?? []).some(
     (agent) => Array.isArray(agent.capabilities) && agent.capabilities.includes("native-reply-resume"),
   );
@@ -159,10 +169,12 @@ export function evaluateOperationalQualification(
   const requiredSet = resolveRequiredQualificationKinds({
     db: input.db,
     deploymentProfile: input.deploymentProfile,
+    defaultConversationMode: input.defaultConversationMode,
     configuredAgents: input.configuredAgents,
     requiredCapabilities: input.requiredCapabilities,
     requiredKinds: input.requiredKinds,
     requireAgentMessageReceipt: input.requireAgentMessageReceipt,
+    requirePersistentReviewLoop: input.requirePersistentReviewLoop,
   });
   let registry: AgentRegistryManager | undefined;
   try {
@@ -211,6 +223,9 @@ export function evaluateOperationalQualification(
       const override = input.subjectOverrides?.[kind];
       if (override) return override;
       if (kind === "webui_round_trip") {
+        return deriveWebUiSubjectFingerprint(resolveWebUiSubject(latestReceipt?.workspaceSessionId));
+      }
+      if (kind === "persistent_review_loop") {
         return deriveWebUiSubjectFingerprint(resolveWebUiSubject(latestReceipt?.workspaceSessionId));
       }
       if (kind === "workspace_app_human_control") {
@@ -272,6 +287,7 @@ export function evaluateOperationalQualification(
     const isAvailableToExecute = (kind: QualificationKind): boolean => {
       if (kind === "workspace_app_human_control") return true;
       if (kind === "webui_round_trip") return Boolean(defaultWebuiSubject.browserProfileId);
+      if (kind === "persistent_review_loop") return Boolean(defaultWebuiSubject.browserProfileId) && aliveWorkers.length > 0;
       if (kind === "reviewed_task_real_agent" || kind === "worker_cancellation") {
         if (input.targetAgentName) {
           return aliveWorkers.some((a) => a.name === input.targetAgentName || a.id === input.targetAgentName);

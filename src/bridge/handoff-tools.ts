@@ -72,7 +72,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
     const contextId = reviewClaimContextId(config, route.mode);
     const principalId = config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
     if (!contextId || handoff.claimedByOwnerContextId !== contextId || handoff.claimedByPrincipalId !== principalId) return false;
-    if (route.mode === "isolated_review") {
+    if (route.mode !== "pinned_conversation") {
       const thread = config.reviewThreads?.getForRoute(route.id, route.routeEpoch);
       return Boolean(thread && (thread.status === "active" || thread.status === "paused")
         && thread.reviewerPrincipalId === principalId && thread.reviewerContextId === contextId);
@@ -89,7 +89,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
       inputSchema: {
         workSessionId: z.string(),
         enabled: z.boolean(),
-        mode: z.enum(["pinned_conversation", "isolated_review"]).default("isolated_review"),
+        mode: z.enum(["pinned_conversation", "isolated_review", "persistent_project_thread"]).default("isolated_review"),
         deliveryTransport: z.enum(["mcp_app", "native_cdp", "manual"]).optional(),
         browserProfileId: z.string().optional(),
         maxReviewRounds: z.number().int().min(1).max(10).default(3),
@@ -873,7 +873,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
         const reviewerContextId = reviewClaimContextId(config, route.mode);
         if (!reviewerContextId) throw new Error("An authenticated reviewer context bound to this MCP session is required.");
         const destinationConversationMetadata = destinationConversationId
-          ?? (route.mode === "isolated_review"
+          ?? (route.mode !== "pinned_conversation"
             ? config.reviewThreads?.getById(reviewThreadId ?? "")?.hostConversationId
             : route.pinnedConversationId);
         const claimed = routes.claimHandoff({

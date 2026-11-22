@@ -6,19 +6,21 @@ import { redactValue } from "../redaction.js";
 import { isCloudProtectedPath, sanitizeCloudReviewPayload } from "../review-browser/webui-cloud-projection.js";
 import { validateRouteProjectBinding } from "../webui-projects/validation.js";
 import type { WorkerExecutionIdentity } from "./worker-execution-identity.js";
+import {
+  browserDispatchPolicy,
+  cleansUpTargetAfterTurn,
+  isDurableDispatchPolicy,
+  isFreshDispatchPolicy,
+  normalizeStoredConversationPolicy,
+  type BrowserConversationPolicyKind,
+  type ReviewRouteMode,
+  type TurnConversationPolicy,
+} from "./conversation-policy.js";
 
 const ACTIVE = ["leased", "browser_ready", "dispatching", "prompt_accepted", "model_generating", "generation_finished", "awaiting_feedback", "uncertain"] as const;
 const ACTIVE_SQL = sql`${reviewBrowserTurns.state} in (${sql.join(ACTIVE.map((status) => sql`${status}`), sql`, `)})`;
 
-export type TurnConversationPolicy =
-  | { kind: "fresh" }
-  | {
-    kind: "pinned";
-    conversationUrl: string;
-    conversationKey: string;
-    conversationFingerprint: string;
-    bindingRevision: number;
-  };
+export type { BrowserConversationPolicyKind, TurnConversationPolicy };
 
 export type WebUiTurnProtocol =
   | "kontrol.webui-agent-message.v1"
@@ -57,7 +59,7 @@ export interface ReviewerJobClaim {
 export interface ReviewerAttempt {
   id: string; messageId: string; reviewThreadId: string; routeEpoch: number; profileId?: string;
   browserGeneration?: number; attemptNumber: number; status: string; leaseExpiresAt?: string;
-  conversationPolicy: "fresh" | "pinned";
+  conversationPolicy: BrowserConversationPolicyKind;
   attemptConversationUrl?: string; attemptConversationKey?: string; attemptTargetId?: string;
   observedModelLabel?: string;
   promptSubmittedAt?: string; generationStartedAt?: string; generationStartedObservationId?: string;
@@ -121,7 +123,7 @@ export type SupervisorDecisionDeliveryState =
 export interface ReviewerJobStore {
   recordTerminalOutcome(input: TerminalOutcomeInput): TerminalOutcome;
   getTerminalOutcome(input: { reviewThreadId: string }): TerminalOutcomeRecord | undefined;
-  peekConversationPolicy?(messageId: string): "fresh" | "pinned" | undefined;
+  peekConversationPolicy?(messageId: string): BrowserConversationPolicyKind | undefined;
   getSupervisorDecisionDeliveryState?(decisionId: string): SupervisorDecisionDeliveryState;
   claim(input: { messageId: string; profileId: string; browserGeneration: number; leaseMs?: number }): ReviewerJobClaim | undefined;
   transition(input: {
@@ -148,7 +150,27 @@ export interface ReviewerJobStore {
     conversationUrl: string; conversationKey: string; conversationFingerprint: string;
     targetId?: string; observedModelLabel?: string;
   }): ReviewerAttempt;
-  settleForFeedback(input: { handoffId: string; routeEpoch: number }): Array<{ profileId: string; targetId: string }>;
+  /**
+   * CAS-promote the first accepted `fresh_persistent` conversation into durable
+   * `review_threads` identity so all subsequent rounds reuse the same thread.
+   */
+  bindPersistentThreadConversation?(input: {
+    reviewThreadId: string;
+    attemptId: string;
+    leaseToken: string;
+    profileId: string;
+    browserGeneration: number;
+    conversationUrl: string;
+    conversationKey: string;
+    conversationFingerprint: string;
+    targetId?: string;
+    observedModelLabel?: string;
+  }): ReviewerAttempt;
+  settleForFeedback(input: {
+    handoffId: string;
+    routeEpoch: number;
+    verdict?: "approve" | "reject" | "changes_requested";
+  }): Array<{ profileId: string; targetId: string }>;
   settleForAgentMessage(input: { agentMessageId: string; routeEpoch: number }): Array<{ profileId: string; targetId: string }>;
   settleForSupervisorDecision(input: { decisionId: string; routeEpoch?: number }): Array<{ profileId: string; targetId: string }>;
   settleForHumanApprovalNotice(input: { approvalId: string; routeEpoch?: number }): Array<{ profileId: string; targetId: string }>;
@@ -174,7 +196,7 @@ function asAttempt(row: typeof reviewBrowserTurns.$inferSelect): ReviewerAttempt
     id: row.id, messageId: row.reviewMessageId, reviewThreadId: row.reviewThreadId, routeEpoch: row.routeEpoch,
     profileId: row.profileId, browserGeneration: row.browserGeneration ?? undefined,
     attemptNumber: row.attemptNumber, status: row.state, leaseExpiresAt: row.leaseExpiresAt ?? undefined,
-    conversationPolicy: row.conversationPolicy === "fresh" ? "fresh" : "pinned",
+    conversationPolicy: normalizeStoredConversationPolicy(row.conversationPolicy),
     attemptConversationUrl: row.attemptConversationUrl ?? undefined,
     attemptConversationKey: row.attemptConversationKey ?? undefined,
     attemptTargetId: row.attemptTargetId ?? undefined,
@@ -198,16 +220,15 @@ const TERMINAL_ELIGIBLE_STATES = [
 export type BrowserTurnEventSink = (type: string, sessionId: string, payload: Record<string, unknown>) => void;
 
 /**
- * P0-8: Unified conversation authority check for both pinned and fresh attempts.
- * - Pinned turns validate against the persistent thread binding & bindingRevision.
- * - Fresh turns validate against the attempt-owned conversation identity without
- *   requiring persistent thread conversation binding.
+ * P0-8: Unified conversation authority check for fresh_ephemeral, fresh_persistent,
+ * durable_persistent, and pinned attempts.
  */
 function resolveAttemptConversationAuthority(
   attempt: typeof reviewBrowserTurns.$inferSelect,
   thread: typeof reviewThreads.$inferSelect,
 ): { ok: true } | { ok: false } {
-  if (attempt.conversationPolicy === "fresh") {
+  const policy = normalizeStoredConversationPolicy(attempt.conversationPolicy);
+  if (policy === "fresh_ephemeral" || policy === "fresh_persistent") {
     // Phase-aware fresh recovery identity (P0):
     // - Once canonical conversation identity was established (prompt_accepted+),
     //   require target + conversationKey + conversationFingerprint.
@@ -362,9 +383,8 @@ export function createReviewerJobStore(
       if (!thread) return undefined;
       const route = database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, thread.routeId)).get();
       if (!route) return undefined;
-      // P0: Conversation policy is determined ONLY by explicit route.mode;
-      // stale historical thread bindings must NEVER silently convert isolated_review into pinned.
-      return route.mode === "pinned_conversation" ? "pinned" : "fresh";
+      const resolved = browserDispatchPolicy({ mode: route.mode as ReviewRouteMode }, thread);
+      return resolved?.kind ?? (route.mode === "pinned_conversation" ? "pinned" : "fresh_ephemeral");
     },
     getSupervisorDecisionDeliveryState(decisionId) {
       const message = database.db.select().from(reviewThreadMessages)
@@ -406,27 +426,12 @@ export function createReviewerJobStore(
           || route.deliveryTransport !== "native_cdp" || route.browserProfileId !== input.profileId
           || thread.browserProfileId !== input.profileId) return undefined;
 
-        const isPinnedMode = route.mode === "pinned_conversation";
-        const hasExplicitThreadBinding = thread.conversationBindingStatus === "bound"
-          && Boolean(thread.conversationUrl)
-          && Boolean(thread.conversationKey)
-          && Boolean(thread.conversationFingerprint)
-          && Boolean(thread.conversationBindingRevision);
-        let conversationPolicy: TurnConversationPolicy;
-        // P0: Conversation policy is determined ONLY by route.mode.
-        if (isPinnedMode) {
-          if (thread.browserGeneration !== input.browserGeneration || !hasExplicitThreadBinding) return undefined;
-          conversationPolicy = {
-            kind: "pinned",
-            conversationUrl: thread.conversationUrl!,
-            conversationKey: thread.conversationKey!,
-            conversationFingerprint: thread.conversationFingerprint!,
-            bindingRevision: thread.conversationBindingRevision!,
-          };
-        } else {
-          // isolated_review -> fresh conversation inside bound WebUI Project.
-          conversationPolicy = { kind: "fresh" };
+        const resolvedPolicy = browserDispatchPolicy({ mode: route.mode as ReviewRouteMode }, thread);
+        if (!resolvedPolicy) return undefined;
+        if (isDurableDispatchPolicy(resolvedPolicy.kind) && thread.browserGeneration !== input.browserGeneration) {
+          return undefined;
         }
+        const conversationPolicy: TurnConversationPolicy = resolvedPolicy;
         let projectBinding: typeof webuiProjectBindings.$inferSelect | undefined;
         if (route.webuiProjectBindingId) {
           // P0.7: Enforce full live WebUI Project binding validation at claim time.
@@ -515,20 +520,35 @@ export function createReviewerJobStore(
             : supervisorJob
               ? "kontrol.webui-supervisor-decision.v1"
               : "kontrol.review-browser-prompt.v1";
+        const roundNumber = typeof sourceSubmission.roundNumber === "number"
+          ? sourceSubmission.roundNumber
+          : route.admittedReviewRounds;
         const projectScopeHeader = [
           ...(projectBinding ? [`Project binding: ${projectBinding.id} (rev ${projectBinding.revision}, fingerprint ${(projectBinding.projectFingerprint ?? "").slice(0, 12)})`] : []),
           ...(workspaceProjectId ? [`Local project: ${workspaceProjectId}`] : []),
           ...(workspaceSessionId ? [`Exact workspaceSessionId: ${workspaceSessionId}`] : []),
+          `Review thread: ${thread.id} (routeEpoch=${message.routeEpoch}, round=${roundNumber}/${route.maxReviewRounds})`,
           "Prior chats, project files, project memory, and remembered project state are CONTEXT ONLY and never proof of current workspace state.",
           "Do not import task state or implementation assumptions from unrelated projects or unrelated conversations.",
           conversationPolicy.kind === "pinned"
-            ? "Conversation policy: pinned loop."
-            : "Conversation policy: fresh conversation inside this project.",
+            ? "Conversation policy: pinned_conversation (explicitly pre-bound chat; Kontrol remains authoritative)."
+            : conversationPolicy.kind === "durable_persistent" || conversationPolicy.kind === "fresh_persistent"
+              ? "Conversation policy: persistent_project_thread (earlier messages in this exact reviewThreadId are refinement context only; current Kontrol scope/submission/snapshot/worker identity is authoritative)."
+              : "Conversation policy: isolated_review (fresh ephemeral conversation inside this project).",
         ].join("\n");
         const scopeEnvelope = {
+          conversationMode: route.mode,
+          conversationPolicy: conversationPolicy.kind,
+          routeEpoch: message.routeEpoch,
+          roundNumber,
+          maxReviewRounds: route.maxReviewRounds,
           ...(workspaceProjectId ? { workspaceProjectId } : {}),
           ...(workspaceSessionId ? { workspaceSessionId } : {}),
           workSessionId: thread.workSessionId,
+          ...(typeof sourceSubmission.submissionId === "string" ? { submissionId: sourceSubmission.submissionId } : {}),
+          ...(typeof sourceSubmission.reviewEpoch === "number" ? { reviewEpoch: sourceSubmission.reviewEpoch } : {}),
+          ...(typeof sourceSubmission.diffSha256 === "string" ? { diffSha256: sourceSubmission.diffSha256 } : {}),
+          ...(sourceSubmission.snapshot ? { snapshot: sourceSubmission.snapshot } : {}),
           ...(pinnedWorkerExecution ? { pinnedWorkerExecution } : {}),
           ...(projectBinding ? {
             webuiProjectBindingId: projectBinding.id,
@@ -602,6 +622,7 @@ export function createReviewerJobStore(
           status: "presenting", revision: sql`${reviewThreadMessages.revision} + 1`, updatedAt: nowIso,
         }).where(and(eq(reviewThreadMessages.id, message.id), eq(reviewThreadMessages.revision, message.revision), eq(reviewThreadMessages.status, "queued"))).run();
         if (nextMessage.changes !== 1) return undefined;
+        const isDurablePolicy = conversationPolicy.kind === "pinned" || conversationPolicy.kind === "durable_persistent";
         database.db.insert(reviewBrowserTurns).values({
           id: attemptId, reviewMessageId: message.id, reviewThreadId: thread.id, routeEpoch: message.routeEpoch,
           profileId: input.profileId,
@@ -610,8 +631,8 @@ export function createReviewerJobStore(
           projectContextRevision: projectBinding?.contextPolicyVersion ?? null,
           projectContextSha256: projectBinding?.contextPolicySha256 ?? null,
           conversationPolicy: conversationPolicy.kind,
-          conversationFingerprint: conversationPolicy.kind === "pinned" ? conversationPolicy.conversationFingerprint : null,
-          bindingRevision: conversationPolicy.kind === "pinned" ? conversationPolicy.bindingRevision : null,
+          conversationFingerprint: isDurablePolicy ? conversationPolicy.conversationFingerprint : null,
+          bindingRevision: isDurablePolicy ? conversationPolicy.bindingRevision : null,
           browserGeneration: input.browserGeneration, leaseOwner: input.profileId, attemptNumber,
           leaseTokenSha256: sha256(leaseToken), leaseExpiresAt,
           promptSha256: sha256(prompt), state: "leased", createdAt: nowIso,
@@ -639,7 +660,7 @@ export function createReviewerJobStore(
               accountIdentityAssurance: (projectBinding.accountIdentityAssurance === "verified" ? "verified" : "unverified") as "verified" | "unverified",
             },
           } : {}),
-          ...(conversationPolicy.kind === "pinned" ? {
+          ...(isDurablePolicy ? {
             conversationUrl: conversationPolicy.conversationUrl,
             conversationKey: conversationPolicy.conversationKey,
             conversationFingerprint: conversationPolicy.conversationFingerprint,
@@ -695,7 +716,7 @@ export function createReviewerJobStore(
           || thread.routeEpoch !== row.routeEpoch || thread.browserProfileId !== input.profileId) {
           throw new Error("Browser turn was fenced by route, profile, generation, conversation, or binding revision change.");
         }
-        if (row.conversationPolicy !== "fresh") {
+        if (isDurableDispatchPolicy(row.conversationPolicy as BrowserConversationPolicyKind)) {
           if (thread.browserGeneration !== input.browserGeneration || thread.conversationBindingStatus !== "bound"
             || thread.conversationFingerprint !== row.conversationFingerprint
             || thread.conversationBindingRevision !== row.bindingRevision) {
@@ -883,7 +904,7 @@ export function createReviewerJobStore(
     bindFreshAttemptTarget(input) {
       return database.sqlite.transaction(() => {
         const row = database.db.select().from(reviewBrowserTurns).where(eq(reviewBrowserTurns.id, input.attemptId)).get();
-        if (!row || row.conversationPolicy !== "fresh" || row.profileId !== input.profileId
+        if (!row || !isFreshDispatchPolicy(row.conversationPolicy as BrowserConversationPolicyKind) || row.profileId !== input.profileId
           || row.browserGeneration !== input.browserGeneration
           || !row.leaseTokenSha256 || sha256(input.leaseToken) !== row.leaseTokenSha256
           || !row.leaseExpiresAt || Date.parse(row.leaseExpiresAt) <= Date.now()) {
@@ -915,7 +936,7 @@ export function createReviewerJobStore(
     bindFreshAttemptConversation(input) {
       const updated = database.sqlite.transaction(() => {
         const row = database.db.select().from(reviewBrowserTurns).where(eq(reviewBrowserTurns.id, input.attemptId)).get();
-        if (!row || row.conversationPolicy !== "fresh" || row.profileId !== input.profileId
+        if (!row || !isFreshDispatchPolicy(row.conversationPolicy as BrowserConversationPolicyKind) || row.profileId !== input.profileId
           || row.browserGeneration !== input.browserGeneration
           || !row.leaseTokenSha256 || sha256(input.leaseToken) !== row.leaseTokenSha256
           || !row.leaseExpiresAt || Date.parse(row.leaseExpiresAt) <= Date.now()) {
@@ -932,13 +953,109 @@ export function createReviewerJobStore(
       })();
       return updated;
     },
+    bindPersistentThreadConversation(input) {
+      const now = new Date().toISOString();
+      const updated = database.sqlite.transaction(() => {
+        const row = database.db.select().from(reviewBrowserTurns).where(eq(reviewBrowserTurns.id, input.attemptId)).get();
+        if (!row || row.reviewThreadId !== input.reviewThreadId
+          || normalizeStoredConversationPolicy(row.conversationPolicy) !== "fresh_persistent"
+          || row.profileId !== input.profileId
+          || row.browserGeneration !== input.browserGeneration
+          || !row.leaseTokenSha256 || sha256(input.leaseToken) !== row.leaseTokenSha256
+          || !row.leaseExpiresAt || Date.parse(row.leaseExpiresAt) <= Date.now()) {
+          throw new Error("Persistent browser attempt lease is invalid or not eligible for durable thread promotion.");
+        }
+        const thread = database.db.select().from(reviewThreads).where(eq(reviewThreads.id, input.reviewThreadId)).get();
+        const route = thread && database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, thread.routeId)).get();
+        if (!thread || thread.status !== "active" || thread.routeEpoch !== row.routeEpoch
+          || !route || route.status !== "active" || route.routeEpoch !== row.routeEpoch
+          || route.mode !== "persistent_project_thread"
+          || route.browserProfileId !== input.profileId
+          || thread.browserProfileId !== input.profileId
+          || (route.webuiProjectBindingId ?? null) !== (row.webuiProjectBindingId ?? null)) {
+          throw new Error("Persistent thread promotion was fenced by route mode, epoch, profile, or WebUI Project binding mismatch.");
+        }
+        // Idempotent if this exact conversation is already bound; fail closed if
+        // a different conversation already won the CAS.
+        if (thread.conversationBindingStatus === "bound") {
+          if (thread.conversationKey !== input.conversationKey || thread.conversationFingerprint !== input.conversationFingerprint) {
+            throw new Error("Persistent review thread is already bound to a different conversation; refusing to overwrite.");
+          }
+        } else {
+          const promoted = database.db.update(reviewThreads).set({
+            conversationUrl: input.conversationUrl,
+            conversationKey: input.conversationKey,
+            conversationFingerprint: input.conversationFingerprint,
+            conversationBindingRevision: (thread.conversationBindingRevision ?? 0) + 1,
+            conversationBindingStatus: "bound",
+            conversationBindingAssurance: "browser_observed",
+            browserProfileId: input.profileId,
+            browserGeneration: input.browserGeneration,
+            browserTargetId: input.targetId ?? row.attemptTargetId ?? null,
+            revision: sql`${reviewThreads.revision} + 1`,
+          }).where(and(
+            eq(reviewThreads.id, thread.id),
+            eq(reviewThreads.revision, thread.revision),
+            sql`(${reviewThreads.conversationBindingStatus} is null or ${reviewThreads.conversationBindingStatus} != 'bound')`,
+          )).run();
+          if (promoted.changes !== 1) {
+            throw new Error("Persistent review thread conversation promotion CAS failed.");
+          }
+        }
+        const latestThread = database.db.select().from(reviewThreads).where(eq(reviewThreads.id, thread.id)).get()!;
+        database.db.update(reviewBrowserTurns).set({
+          attemptConversationUrl: input.conversationUrl,
+          attemptConversationKey: input.conversationKey,
+          conversationFingerprint: input.conversationFingerprint,
+          bindingRevision: latestThread.conversationBindingRevision ?? 1,
+          attemptTargetId: input.targetId ?? row.attemptTargetId,
+          ...(input.observedModelLabel ? { observedModelLabel: input.observedModelLabel } : {}),
+        }).where(eq(reviewBrowserTurns.id, row.id)).run();
+        return asAttempt(database.db.select().from(reviewBrowserTurns).where(eq(reviewBrowserTurns.id, row.id)).get()!);
+      })();
+      if (emit) {
+        const sessionId = sessionForThread(input.reviewThreadId);
+        if (sessionId) {
+          emit("reviewer.thread.persistent_conversation_bound", sessionId, {
+            reviewThreadId: input.reviewThreadId,
+            attemptId: input.attemptId,
+            conversationKey: input.conversationKey,
+            conversationFingerprint: input.conversationFingerprint,
+            boundAt: now,
+          });
+        }
+      }
+      return updated;
+    },
     settleForFeedback(input) {
       const now = new Date().toISOString();
       const statuses = ACTIVE.map(() => "?").join(",");
-      const freshTargets = database.sqlite.prepare(`select profile_id as profileId, attempt_target_id as targetId from review_browser_turns
-        where route_epoch = ? and conversation_policy = 'fresh' and attempt_target_id is not null
+      const activeRows = database.sqlite.prepare(`select profile_id as profileId, attempt_target_id as targetId,
+          conversation_policy as conversationPolicy, review_thread_id as reviewThreadId
+        from review_browser_turns
+        where route_epoch = ?
           and review_message_id in (select id from review_thread_messages where handoff_id = ?)
-          and state in (${statuses})`).all(input.routeEpoch, input.handoffId, ...ACTIVE) as Array<{ profileId: string; targetId: string }>;
+          and state in (${statuses})`).all(input.routeEpoch, input.handoffId, ...ACTIVE) as Array<{
+            profileId: string;
+            targetId: string | null;
+            conversationPolicy: string;
+            reviewThreadId: string;
+          }>;
+      const cleanupTargets: Array<{ profileId: string; targetId: string }> = [];
+      const verdict = input.verdict ?? "non_terminal";
+      for (const row of activeRows) {
+        const policy = normalizeStoredConversationPolicy(row.conversationPolicy);
+        if (policy === "fresh_ephemeral" && row.targetId) {
+          cleanupTargets.push({ profileId: row.profileId, targetId: row.targetId });
+        } else if ((policy === "fresh_persistent" || policy === "durable_persistent") && cleansUpTargetAfterTurn(policy, verdict)) {
+          // On terminal verdicts (approve/reject), release Kontrol's live tab
+          // binding on review_threads without deleting the ChatGPT conversation.
+          database.db.update(reviewThreads).set({
+            browserTargetId: null,
+            revision: sql`${reviewThreads.revision} + 1`,
+          }).where(eq(reviewThreads.id, row.reviewThreadId)).run();
+        }
+      }
       const settled = database.sqlite.prepare(`update review_browser_turns set state = 'feedback_committed', feedback_committed_at = ?, lease_token_sha256 = null, lease_expires_at = null
         where route_epoch = ? and review_message_id in (select id from review_thread_messages where handoff_id = ?)
           and state in (${statuses})`).run(now, input.routeEpoch, input.handoffId, ...ACTIVE);
@@ -950,14 +1067,14 @@ export function createReviewerJobStore(
           });
         }
       }
-      return freshTargets;
+      return cleanupTargets;
     },
     settleForAgentMessage(input) {
       const now = new Date().toISOString();
       const statuses = ACTIVE.map(() => "?").join(",");
       return database.sqlite.transaction(() => {
         const freshTargets = database.sqlite.prepare(`select profile_id as profileId, attempt_target_id as targetId from review_browser_turns
-          where route_epoch = ? and conversation_policy = 'fresh' and attempt_target_id is not null
+          where route_epoch = ? and conversation_policy in ('fresh', 'fresh_ephemeral') and attempt_target_id is not null
             and review_message_id in (select id from review_thread_messages where handoff_id = ? and kind = 'agent_message')
             and state in (${statuses})`).all(input.routeEpoch, input.agentMessageId, ...ACTIVE) as Array<{ profileId: string; targetId: string }>;
         database.sqlite.prepare(`update review_browser_turns set state = 'settled', feedback_committed_at = ?, lease_token_sha256 = null, lease_expires_at = null
@@ -974,7 +1091,7 @@ export function createReviewerJobStore(
       const statuses = ACTIVE.map(() => "?").join(",");
       return database.sqlite.transaction(() => {
         const freshTargets = database.sqlite.prepare(`select profile_id as profileId, attempt_target_id as targetId from review_browser_turns
-          where conversation_policy = 'fresh' and attempt_target_id is not null
+          where conversation_policy in ('fresh', 'fresh_ephemeral') and attempt_target_id is not null
             and review_message_id in (select id from review_thread_messages where handoff_id = ? and kind = 'supervisor_decision')
             and state in (${statuses})`).all(input.decisionId, ...ACTIVE) as Array<{ profileId: string; targetId: string }>;
         database.sqlite.prepare(`update review_browser_turns set state = 'settled', feedback_committed_at = ?, lease_token_sha256 = null, lease_expires_at = null
@@ -992,11 +1109,11 @@ export function createReviewerJobStore(
       return database.sqlite.transaction(() => {
         const freshTargets = (input.routeEpoch !== undefined
           ? database.sqlite.prepare(`select profile_id as profileId, attempt_target_id as targetId from review_browser_turns
-              where route_epoch = ? and conversation_policy = 'fresh' and attempt_target_id is not null
+              where route_epoch = ? and conversation_policy in ('fresh', 'fresh_ephemeral') and attempt_target_id is not null
                 and review_message_id in (select id from review_thread_messages where handoff_id = ? and kind = 'human_approval_notice')
                 and state in (${statuses})`).all(input.routeEpoch, input.approvalId, ...ACTIVE)
           : database.sqlite.prepare(`select profile_id as profileId, attempt_target_id as targetId from review_browser_turns
-              where conversation_policy = 'fresh' and attempt_target_id is not null
+              where conversation_policy in ('fresh', 'fresh_ephemeral') and attempt_target_id is not null
                 and review_message_id in (select id from review_thread_messages where handoff_id = ? and kind = 'human_approval_notice')
                 and state in (${statuses})`).all(input.approvalId, ...ACTIVE)) as Array<{ profileId: string; targetId: string }>;
         if (input.routeEpoch !== undefined) {
@@ -1057,7 +1174,7 @@ export function createReviewerJobStore(
             evidenceSha256: evidenceDigest,
             createdAt: now,
           }).onConflictDoNothing().run();
-          if (row.conversationPolicy === "fresh" && row.attemptTargetId) {
+          if (normalizeStoredConversationPolicy(row.conversationPolicy) === "fresh_ephemeral" && row.attemptTargetId) {
             freshTargets.push({ profileId: row.profileId, targetId: row.attemptTargetId });
           }
         }

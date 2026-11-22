@@ -14,9 +14,11 @@ export interface WebUiProjectDiagnosticsInput {
   browserAuthState?: string;
   browserAuthRevision?: number;
   toolSurfaceAssurance?: "qualified" | "incompatible" | "unknown";
-  conversationMode?: "isolated_review" | "pinned_conversation";
+  conversationMode?: "isolated_review" | "persistent_project_thread" | "pinned_conversation";
   activeDeliveryId?: string;
   activeDeliveryState?: string;
+  activeConversationUrl?: string;
+  activeConversationKey?: string;
 }
 
 export interface WebUiProjectDiagnosticsView {
@@ -174,9 +176,15 @@ export function diagnosticsFromWebUiProjectSummary(
       || summary.toolSurfaceAssurance === "unknown"
       ? summary.toolSurfaceAssurance
       : undefined,
-    conversationMode: summary.conversationMode === "pinned_conversation" ? "pinned_conversation" : "isolated_review",
+    conversationMode: summary.conversationMode === "pinned_conversation"
+      ? "pinned_conversation"
+      : summary.conversationMode === "persistent_project_thread"
+        ? "persistent_project_thread"
+        : "isolated_review",
     activeDeliveryId: typeof summary.activeDeliveryId === "string" ? summary.activeDeliveryId : undefined,
     activeDeliveryState: typeof summary.activeDeliveryState === "string" ? summary.activeDeliveryState : undefined,
+    activeConversationUrl: typeof summary.activeConversationUrl === "string" ? summary.activeConversationUrl : undefined,
+    activeConversationKey: typeof summary.activeConversationKey === "string" ? summary.activeConversationKey : undefined,
   };
 }
 
@@ -240,6 +248,34 @@ export function renderWebUiProjectPanelElement(
     dl.append(dt, dd);
   }
   section.append(dl);
+
+  // Human-only direct navigation links to the exact WebUI Project and active
+  // persistent review conversation when canonical HTTPS URLs exist.
+  const projectUrl = diagnostics.binding?.webuiProjectUrl;
+  const threadUrl = diagnostics.activeConversationUrl;
+  if ((projectUrl && /^https:\/\//i.test(projectUrl)) || (threadUrl && /^https:\/\//i.test(threadUrl))) {
+    const navDiv = document.createElement("div");
+    navDiv.className = "webui-project-nav";
+    if (projectUrl && /^https:\/\//i.test(projectUrl)) {
+      const a = document.createElement("a");
+      a.href = projectUrl;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.setAttribute("data-testid", "webui-project-open-project");
+      a.textContent = "Open WebUI Project";
+      navDiv.append(a);
+    }
+    if (threadUrl && /^https:\/\//i.test(threadUrl)) {
+      const a = document.createElement("a");
+      a.href = threadUrl;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.setAttribute("data-testid", "webui-project-open-thread");
+      a.textContent = "Open active review thread";
+      navDiv.append(a);
+    }
+    section.append(navDiv);
+  }
 
   if (handlers.onAction && view.availableActions.length > 0) {
     const actionsDiv = document.createElement("div");

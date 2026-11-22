@@ -22,7 +22,7 @@ import { createWebUiSafeSubmissionProjection } from "../review-browser/webui-clo
 function hasClaimedReviewSubmissionAccess(config: BridgeConfig, sessionId: string, submissionId: string): boolean {
   if (!isReviewer(config.principalRole)) return false;
   const route = config.reviewRoutes?.getRouteBySession(sessionId);
-  if (!route || route.mode !== "isolated_review" || (route.status !== "active" && route.status !== "paused")) return false;
+  if (!route || route.mode === "pinned_conversation" || (route.status !== "active" && route.status !== "paused")) return false;
   const contextId = reviewClaimContextId(config, route.mode);
   if (!contextId || !config.reviewThreads) return false;
   const thread = config.reviewThreads.getForRoute(route.id, route.routeEpoch);

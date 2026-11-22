@@ -5,6 +5,7 @@ import { BrowserReadinessError } from "./chatgpt-page-driver.js";
 import type { ChatGptPageDriver, PartialResponseObservation, TurnBaseline } from "./chatgpt-page-driver.js";
 import { ReviewerTargetError } from "./target-binding.js";
 import { computeProjectPolicyReceipt } from "../webui-projects/validation.js";
+import { isFreshDispatchPolicy, type BrowserConversationPolicyKind } from "../review-thread/conversation-policy.js";
 
 const EVENT = "reviewer.browser_turn.ready";
 const LEASE_MS = 30 * 60_000;
@@ -294,10 +295,16 @@ export function createReviewerTurnDispatcher(input: {
     }
     try {
       const threadId = typeof event.payload.threadId === "string" ? event.payload.threadId : "";
-      const peekedPolicy = event.payload.conversationPolicy === "fresh"
-        ? "fresh"
-        : (input.jobs.peekConversationPolicy?.(messageId) ?? "pinned");
-      let isFresh = peekedPolicy === "fresh";
+      const peekedPolicy: BrowserConversationPolicyKind =
+        event.payload.conversationPolicy === "fresh_ephemeral"
+        || event.payload.conversationPolicy === "fresh_persistent"
+        || event.payload.conversationPolicy === "durable_persistent"
+        || event.payload.conversationPolicy === "pinned"
+          ? event.payload.conversationPolicy
+          : event.payload.conversationPolicy === "fresh"
+            ? "fresh_ephemeral"
+            : (input.jobs.peekConversationPolicy?.(messageId) ?? "pinned");
+      const isFresh = isFreshDispatchPolicy(peekedPolicy);
       // Bound fresh-context concurrency to 1 active WebUI turn per profile (or
       // all turns per profile when explicitly configured with maxConcurrentPerProfile=1).
       if (isFresh || input.maxConcurrentPerProfile === 1) {
@@ -452,17 +459,32 @@ export function createReviewerTurnDispatcher(input: {
       if (turnState!.shutdownPersisted) return;
       if (result.status === "accepted") {
         if (isFresh && result.conversationUrl && result.conversationKey && result.conversationFingerprint) {
-          // Bind the fresh conversation to the ATTEMPT, never the durable reviewer thread.
-          input.jobs.bindFreshAttemptConversation({
-            attemptId: turnClaim.attemptId,
-            leaseToken: turnClaim.leaseToken,
-            profileId,
-            browserGeneration: profile.generation,
-            conversationUrl: result.conversationUrl,
-            conversationKey: result.conversationKey,
-            conversationFingerprint: result.conversationFingerprint,
-            targetId,
-          });
+          if (turnClaim.conversationPolicy.kind === "fresh_persistent" && input.jobs.bindPersistentThreadConversation) {
+            // Promote the first persistent_project_thread conversation to durable review_threads identity.
+            input.jobs.bindPersistentThreadConversation({
+              reviewThreadId: turnClaim.reviewThreadId,
+              attemptId: turnClaim.attemptId,
+              leaseToken: turnClaim.leaseToken,
+              profileId,
+              browserGeneration: profile.generation,
+              conversationUrl: result.conversationUrl,
+              conversationKey: result.conversationKey,
+              conversationFingerprint: result.conversationFingerprint,
+              targetId,
+            });
+          } else {
+            // isolated_review (fresh_ephemeral): bind to the ATTEMPT only, never the durable reviewer thread.
+            input.jobs.bindFreshAttemptConversation({
+              attemptId: turnClaim.attemptId,
+              leaseToken: turnClaim.leaseToken,
+              profileId,
+              browserGeneration: profile.generation,
+              conversationUrl: result.conversationUrl,
+              conversationKey: result.conversationKey,
+              conversationFingerprint: result.conversationFingerprint,
+              targetId,
+            });
+          }
           baseline.conversationKey = result.conversationKey;
         }
         input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: "prompt_accepted" });

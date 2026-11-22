@@ -30,6 +30,13 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         sessionId: z.string().optional().describe("Legacy alias for workSessionId."),
         agentName: z.string().optional().describe("Optional registered ACP agent name. Omit to prefer the platform-native registered harness, then any healthy role=agent ACP adapter."),
         completionPolicy: z.enum(["agent_completion", "webui_approval_required"]).optional().describe("Completion policy for newly-created work sessions. Defaults to webui_approval_required for reviewed WebUI dispatch."),
+        workflowMode: z.enum(["direct", "kontrol_enforced"]).optional().describe("Workflow enforcement mode. Defaults to kontrol_enforced when completionPolicy is webui_approval_required."),
+        review: z.object({
+          transport: z.enum(["mcp_app", "native_cdp"]).optional(),
+          conversationMode: z.enum(["isolated_review", "persistent_project_thread", "pinned_conversation"]).optional(),
+          maxRounds: z.number().int().min(1).max(10).optional(),
+          pinnedTargetId: z.string().min(1).optional(),
+        }).optional().describe("Optional closed-loop review transport contract. When transport is native_cdp, Kontrol bootstraps the WebUI Project, review route, and review thread before dispatching the worker."),
         missionContract: supervisedMissionOptionsSchema.extend({
           objective: z.string(),
           workOrder: workOrderSchema.optional(),
@@ -54,7 +61,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ task, dispatchIntent = "optional_assist", workspaceId, workspaceSessionId, workSessionId, sessionId, agentName, completionPolicy, missionContract, clientMutationId }) => {
+    async ({ task, dispatchIntent = "optional_assist", workspaceId, workspaceSessionId, workSessionId, sessionId, agentName, completionPolicy, workflowMode, review, missionContract, clientMutationId }) => {
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "submit_to_coding_agent");
       }
@@ -72,6 +79,8 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         agentName,
         dispatchIntent,
         completionPolicy,
+        workflowMode,
+        review,
         mission: missionContract,
         clientMutationId,
       });

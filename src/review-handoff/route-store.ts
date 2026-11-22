@@ -3,8 +3,9 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import { reviewBrowserTurns, reviewHandoffs, reviewRoutes, reviewThreads, reviewThreadMessages, reviewerContexts, type ReviewHandoffRow, type ReviewRouteRow } from "../db/schema.js";
 import { validateRouteProjectBinding } from "../webui-projects/validation.js";
+import { handoffInitialStatus, type ReviewRouteMode } from "../review-thread/conversation-policy.js";
 
-export type ReviewRouteMode = "pinned_conversation" | "isolated_review";
+export type { ReviewRouteMode };
 export type ReviewRoutePurpose = "review_loop" | "supervisor_transport";
 export type ReviewRouteStatus = "active" | "paused" | "disabled" | "closed";
 export type ReviewDeliveryTransport = "mcp_app" | "native_cdp" | "manual";
@@ -407,11 +408,10 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         const nextProfileId = nextTransport === "native_cdp" ? (input.browserProfileId ?? existing.browserProfileId) : undefined;
         if (nextTransport === "native_cdp" && !nextProfileId) throw new Error("Native CDP review delivery requires an explicitly selected browser profile.");
         const changedTransport = nextTransport !== existing.deliveryTransport || nextProfileId !== existing.browserProfileId;
-        // The round budget is locked to the loop generation: changing it is an
-        // explicit audited reconfiguration that opens a fresh generation with
-        // a fresh reviewer thread. It is never mutated in place within an
-        // epoch, so a worker or a repeated configure call cannot silently
-        // stretch the active loop.
+        // Budget-only updates (when mode, transport, project binding, skill
+        // provenance, and active status are unchanged and expectedRevision is
+        // explicitly provided) update in place without superseding the route
+        // epoch or destroying a persistent WebUI conversation.
         const changedBudget = input.maxReviewRounds !== existing.maxReviewRounds;
         const changedProvenance = (skillId ?? null) !== (existing.skillId ?? null)
           || (skillVersion ?? null) !== (existing.skillVersion ?? null)
@@ -437,9 +437,18 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
             }
           }
         }
-        const changesGeneration = changedMode || changedTransport || changedBudget || changedProvenance || changedProjectBinding
-          || (input.enabled && existing.status === "disabled")
+        const changedEnabled = (input.enabled && existing.status === "disabled")
           || (!input.enabled && existing.status !== "disabled");
+        const budgetOnlyInPlace = changedBudget
+          && !changedMode
+          && !changedTransport
+          && !changedProvenance
+          && !changedProjectBinding
+          && !changedEnabled
+          && input.enabled
+          && input.expectedRevision !== undefined;
+        const changesGeneration = changedMode || changedTransport || (changedBudget && !budgetOnlyInPlace)
+          || changedProvenance || changedProjectBinding || changedEnabled;
         if (changesGeneration) supersedeRouteEpoch(existing.id, existing.routeEpoch, now);
         database.db.update(reviewRoutes).set({
           mode: input.mode,
@@ -458,10 +467,25 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
           warningAcknowledgedAt: existing.warningAcknowledgedAt ?? null,
           updatedAt: now,
         }).where(eq(reviewRoutes.id, existing.id)).run();
-        // No in-place budget propagation: any budget change above forced a new
-        // generation, so open threads of this epoch always carry the budget
-        // they were admitted under. The next handoff opens a fresh thread
-        // with the new generation budget.
+        if (budgetOnlyInPlace) {
+          database.db.update(reviewThreads).set({
+            maxRounds: input.maxReviewRounds,
+            revision: sql`${reviewThreads.revision} + 1`,
+          }).where(and(
+            eq(reviewThreads.routeId, existing.id),
+            eq(reviewThreads.routeEpoch, existing.routeEpoch),
+            sql`${reviewThreads.status} != 'closed'`,
+          )).run();
+          if (emit) {
+            emit("review.route.budget_changed", existing.workSessionId, {
+              routeId: existing.id,
+              routeEpoch: existing.routeEpoch,
+              previousMaxReviewRounds: existing.maxReviewRounds,
+              maxReviewRounds: input.maxReviewRounds,
+              revision: existing.revision + 1,
+            });
+          }
+        }
         if (!changesGeneration && input.enabled) syncThreadDeliveryStatus(existing.id, existing.routeEpoch, "active", now);
         return getRouteBySession(input.workSessionId)!;
       });
@@ -546,7 +570,7 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
           diffSha256: input.diffSha256,
           routeEpoch: route.routeEpoch,
           roundNumber: nextRound,
-          status: route.mode === "pinned_conversation" ? "ready" : "awaiting_attachment",
+          status: handoffInitialStatus(route, thread),
           revision: 1,
           createdAt: now,
         }).run();
@@ -594,8 +618,8 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         if (options.installationId && route.installationId && route.installationId !== options.installationId) {
           throw new Error(`Review handoff belongs to a different installation (${route.installationId}); this instance (${options.installationId}) cannot claim it.`);
         }
-        if (route.mode === "isolated_review") {
-          if (!input.reviewThreadId) throw new Error("An activated reviewer thread is required to claim isolated review.");
+        if (route.mode === "isolated_review" || route.mode === "persistent_project_thread") {
+          if (!input.reviewThreadId) throw new Error(`An activated reviewer thread is required to claim ${route.mode}.`);
           const thread = database.db.select().from(reviewThreads).where(and(
             eq(reviewThreads.id, input.reviewThreadId), eq(reviewThreads.routeId, route.id),
             eq(reviewThreads.routeEpoch, route.routeEpoch), eq(reviewThreads.workSessionId, route.workSessionId),
@@ -624,7 +648,7 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         }
         const expectedSource = reclaimingExpiredClaim
           ? "claimed"
-          : route.mode === "pinned_conversation" ? "ready" : "awaiting_attachment";
+          : handoff.status === "ready" ? "ready" : "awaiting_attachment";
         const updated = database.db.update(reviewHandoffs).set({
           status: "claimed",
           claimedByPrincipalId: input.principalId,

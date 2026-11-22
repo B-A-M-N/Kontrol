@@ -120,22 +120,24 @@ export function createWebUiReviewBootstrap(
       return { ok: true, plan };
     },
 
-    async attachToWorkSession(workSessionId, plan) {
+    async attachToWorkSession(workSessionId, plan, options) {
+      const purpose = options?.purpose ?? "supervisor_transport";
+      const maxReviewRounds = options?.maxReviewRounds ?? (purpose === "review_loop" ? 5 : 10);
       const route = deps.reviewRoutes.configure({
         workSessionId,
         ownerPrincipalId: plan.operatorPrincipalId || "owner",
         ownerContextId: plan.ownerContextId || plan.operatorPrincipalId || "owner",
         enabled: true,
         mode: plan.conversationMode,
-        purpose: "supervisor_transport",
-        // supervisor_transport routes are not subject to review-round budget enforcement;
-        // maxReviewRounds is stored to satisfy the schema but is never checked for this purpose.
-        // Mission maxCorrectionRounds governs the actual supervision cycle ceiling.
-        maxReviewRounds: 10,
+        purpose,
+        maxReviewRounds,
         deliveryTransport: "native_cdp",
         browserProfileId: plan.browserProfileId,
         webuiProjectBindingId: plan.webuiProjectBindingId,
         webuiProjectBindingRevision: plan.webuiProjectBindingRevision,
+        ...(options?.skillId ? { skillId: options.skillId } : {}),
+        ...(options?.skillVersion ? { skillVersion: options.skillVersion } : {}),
+        ...(options?.skillConfigSha256 ? { skillConfigSha256: options.skillConfigSha256 } : {}),
       });
 
       const thread = deps.reviewThreads.ensureAutomatedTransportBinding({

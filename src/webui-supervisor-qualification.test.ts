@@ -285,7 +285,7 @@ try {
     });
     await turnDispatcher.drainOnce();
     const attemptA = reviewBrowserJobs.getActiveForThread(thread.id)!;
-    assert.equal(attemptA.conversationPolicy, "fresh");
+    assert.equal(attemptA.conversationPolicy, "fresh_ephemeral");
     assert.ok(attemptA.attemptConversationKey, "fresh attempt owns its created conversation key");
     assert.equal(closedFreshTargets.length, 0, "fresh tab MUST NOT close before durable MCP settlement even though generation finished");
     // Durable settlement closes fresh tab!

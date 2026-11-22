@@ -201,7 +201,7 @@ export const supervisedMissionOptionsSchema = z.object({
   decisionMode: z.enum(["deterministic", "webui_guarded", "cloud_guarded"]).optional().transform((value) =>
     value === "cloud_guarded" ? "webui_guarded" as const : value,
   ),
-  webuiConversationMode: z.enum(["isolated_review", "pinned_conversation"]).default("isolated_review"),
+  webuiConversationMode: z.enum(["isolated_review", "persistent_project_thread", "pinned_conversation"]).default("isolated_review"),
   pinnedTargetId: z.string().min(1).optional().describe("Required when webuiConversationMode is pinned_conversation: exact browser targetId of the verified Project conversation to bind before worker dispatch."),
   workflowMode: z.enum(["direct", "kontrol_enforced"]).optional(),
 }).superRefine((data, ctx) => {

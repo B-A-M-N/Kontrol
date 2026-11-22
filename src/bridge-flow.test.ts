@@ -2337,37 +2337,36 @@ claimResult = await callReviewer("claim_review_handoff", { handoffId: handoff.id
     await callReviewer("provide_review_feedback", { sessionId, verdict: "changes_requested", comments: "round 2 fix" });
     assert.equal(reviewRoutes.getRouteBySession(sessionId)!.completedReviewRounds, 2, "round 2 consumed a review round");
 
-    // Round 3.
+    // Round 3 (final round 3/3): changes_requested is REFUSED before creating a
+    // continuation so Kontrol never dispatches a worker whose submission would
+    // be rejected for budget exhaustion.
     await callWorker("submit_for_review", { sessionId });
     sub = workSessions.get(sessionId)!.latestSubmission!;
     handoff = reviewRoutes.getHandoffBySubmission(sessionId, sub.id, sub.reviewEpoch)!;
-const claimError = await callReviewer("claim_review_handoff", { handoffId: handoff.id, expectedRevision: handoff.revision });
+    const claimError = await callReviewer("claim_review_handoff", { handoffId: handoff.id, expectedRevision: handoff.revision });
     if (claimError.isError) throw new Error(claimError.content?.[0]?.text ?? "claim failed");
-    await callReviewer("provide_review_feedback", { sessionId, verdict: "changes_requested", comments: "round 3 fix" });
-    assert.equal(reviewRoutes.getRouteBySession(sessionId)!.completedReviewRounds, 3, "round 3 consumed the final review round");
+    const blockedFinalChanges = await callReviewer("provide_review_feedback", { sessionId, verdict: "changes_requested", comments: "round 3 fix" });
+    assert.ok(blockedFinalChanges.isError, "round 3/3 changes_requested must be refused before continuation creation");
+    assert.match(String(blockedFinalChanges.content?.[0]?.text ?? ""), /review_round_budget_exhausted/i);
+    assert.equal(reviewRoutes.getRouteBySession(sessionId)!.completedReviewRounds, 2, "refused final-round changes_requested does not consume the round");
 
-    // A 4th submission is rejected at admission; it cannot open a new automatic
-    // review round, leave an orphan submission, or consume another round.
-    let fourthSubmission: any;
-    try {
-      fourthSubmission = await callWorker("submit_for_review", { sessionId });
-    } catch (error) {
-      fourthSubmission = { isError: true, content: [{ text: error instanceof Error ? error.message : String(error) }] };
-    }
-    assert.ok(fourthSubmission.isError, "a 4th automatic round is blocked at submission admission");
-    assert.match(String(fourthSubmission.content?.[0]?.text ?? ""), /review round limit reached/i);
-    assert.equal(workSessions.get(sessionId)!.latestSubmission?.submissionNumber, 3, "the budget refusal leaves no orphan submission");
-    assert.equal(reviewRoutes.getRouteBySession(sessionId)!.completedReviewRounds, 3, "the exhausted round count is unchanged");
-
+    // Explicit owner-side budget extension updates maxReviewRounds in place
+    // (preserving routeEpoch and the active claim), allowing round 3 changes_requested
+    // and then round 4 admission.
     const beforeExtension = reviewRoutes.getRouteBySession(sessionId)!;
     const extension = await callReviewer("configure_review_loop", {
       workSessionId: sessionId,
       enabled: true,
       mode: "pinned_conversation",
       maxReviewRounds: 4,
+      pinnedConversationId: "unknown-owner",
       expectedRevision: beforeExtension.revision,
     });
     assert.ok(!extension.isError, "the authorized route owner can explicitly extend the exhausted budget");
+    assert.equal(reviewRoutes.getRouteBySession(sessionId)!.routeEpoch, beforeExtension.routeEpoch, "budget-only extension preserves routeEpoch");
+    const allowedRound3Changes = await callReviewer("provide_review_feedback", { sessionId, verdict: "changes_requested", comments: "round 3 fix after extension" });
+    assert.ok(!allowedRound3Changes.isError, "round 3 changes_requested succeeds after explicit budget extension");
+    assert.equal(reviewRoutes.getRouteBySession(sessionId)!.completedReviewRounds, 3, "round 3 consumed a review round");
     const extendedSubmission = await callWorker("submit_for_review", { sessionId });
     assert.ok(!extendedSubmission.isError, "a new review round is admitted only after the explicit extension");
     const extended = workSessions.get(sessionId)!.latestSubmission!;

@@ -5,6 +5,7 @@ import { runtimeQualificationReceipts } from "../db/schema.js";
 
 export const QUALIFICATION_KINDS = [
   "webui_round_trip",
+  "persistent_review_loop",
   "workspace_app_human_control",
   "reviewed_task_real_agent",
   "worker_cancellation",
@@ -204,6 +205,33 @@ export function validateQualificationReceiptEvidence(
     }
     if (evidence.authenticatedSettlement !== true) {
       throw new Error("webui_round_trip requires authenticatedSettlement=true");
+    }
+  } else if (kind === "persistent_review_loop") {
+    for (const field of ["workspaceProjectId", "webuiProjectBindingId", "reviewThreadId", "conversationKey"]) {
+      if (typeof evidence[field] !== "string" || !(evidence[field] as string).trim()) {
+        throw new Error(`persistent_review_loop requires ${field}`);
+      }
+    }
+    if (typeof evidence.conversationFingerprint !== "string" || !HEX_SHA256_RE.test(evidence.conversationFingerprint)) {
+      throw new Error("persistent_review_loop requires a valid 64-char conversationFingerprint");
+    }
+    if (typeof evidence.routeEpoch !== "number" || !Number.isInteger(evidence.routeEpoch) || evidence.routeEpoch < 1) {
+      throw new Error("persistent_review_loop requires integer routeEpoch >= 1");
+    }
+    if (typeof evidence.firstSubmissionId !== "string" || typeof evidence.secondSubmissionId !== "string"
+      || evidence.firstSubmissionId === evidence.secondSubmissionId) {
+      throw new Error("persistent_review_loop requires two distinct submission IDs");
+    }
+    if (typeof evidence.firstAttemptId !== "string" || typeof evidence.secondAttemptId !== "string"
+      || evidence.firstAttemptId === evidence.secondAttemptId) {
+      throw new Error("persistent_review_loop requires two distinct browser attempt IDs");
+    }
+    if (typeof evidence.completedRounds !== "number" || !Number.isInteger(evidence.completedRounds) || evidence.completedRounds < 2) {
+      throw new Error("persistent_review_loop requires completedRounds >= 2");
+    }
+    const workers = evidence.workerExecutionIdentities;
+    if (!Array.isArray(workers) || workers.length === 0) {
+      throw new Error("persistent_review_loop requires workerExecutionIdentities");
     }
   }
 }

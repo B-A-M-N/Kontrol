@@ -25,7 +25,7 @@ try {
     toolSurfaceVersion: "surface-op-1",
   });
   assert.equal(initial.qualified, false);
-  assert.equal(initial.items.length, 6);
+  assert.equal(initial.items.length, 7);
   const byKind = Object.fromEntries(initial.items.map((i) => [i.kind, i]));
   assert.equal(byKind.webui_round_trip?.required, true);
   assert.equal(byKind.webui_round_trip?.state, "missing");

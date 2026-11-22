@@ -104,7 +104,10 @@ export type WebUiProjectSetupStatus =
   | "webui_project_memory_not_isolated"
   | "webui_project_ready";
 
-export type WebUiConversationMode = "isolated_review" | "pinned_conversation";
+export type WebUiConversationMode =
+  | "isolated_review"
+  | "persistent_project_thread"
+  | "pinned_conversation";
 
 export interface WebUiReviewBootstrapPlan {
   workspaceProjectId: string;
@@ -117,6 +120,14 @@ export interface WebUiReviewBootstrapPlan {
   pinnedTargetId?: string;
   operatorPrincipalId: string;
   ownerContextId?: string;
+}
+
+export interface WebUiReviewBootstrapAttachOptions {
+  purpose?: "review_loop" | "supervisor_transport";
+  maxReviewRounds?: number;
+  skillId?: string;
+  skillVersion?: string;
+  skillConfigSha256?: string;
 }
 
 export interface WebUiReviewBootstrap {
@@ -133,5 +144,6 @@ export interface WebUiReviewBootstrap {
   attachToWorkSession(
     workSessionId: string,
     plan: WebUiReviewBootstrapPlan,
+    options?: WebUiReviewBootstrapAttachOptions,
   ): Promise<void>;
 }

@@ -38,8 +38,11 @@ import {
   livePrincipalId,
   requireWorkSessionRead,
   renderMissionPrompt,
+  supportsProxyReviewBarrier,
+  usesProxyManagedTransport,
   workSessionInstructions,
 } from "./shared.js";
+import type { WebUiConversationMode, WebUiReviewBootstrapPlan } from "../webui-projects/types.js";
 
 /**
  * The ONE canonical intent fingerprint (Finding 4 follow-up): task text
@@ -86,6 +89,14 @@ export interface DurableDispatchInput {
   agentName?: string;
   dispatchIntent?: "optional_assist" | "required_delegate";
   completionPolicy?: "agent_completion" | "webui_approval_required";
+  workflowMode?: "direct" | "kontrol_enforced";
+  /** Optional closed-loop WebUI review transport configuration for ordinary delegation. */
+  review?: {
+    transport?: "mcp_app" | "native_cdp";
+    conversationMode?: WebUiConversationMode;
+    maxRounds?: number;
+    pinnedTargetId?: string;
+  };
   submittedBy?: string;
   /**
    * When true, an existing session is reused without the strict
@@ -182,6 +193,47 @@ export async function dispatchToRegisteredAgent(
   const peer = selection.agent;
   const selectedAgentName = peer.name;
 
+  // --- Workflow mode & proxy review-barrier enforcement ---
+  const effectiveCompletionPolicy = input.mission
+    ? "webui_approval_required"
+    : input.completionPolicy ?? "webui_approval_required";
+  const effectiveWorkflowMode: "direct" | "kontrol_enforced" | undefined =
+    input.workflowMode
+    ?? input.mission?.workflowMode
+    ?? (effectiveCompletionPolicy === "webui_approval_required" ? "kontrol_enforced" : undefined);
+
+  if (
+    effectiveWorkflowMode === "kontrol_enforced"
+    && effectiveCompletionPolicy === "webui_approval_required"
+    && usesProxyManagedTransport(peer)
+    && !supportsProxyReviewBarrier(peer)
+  ) {
+    const text = `Selected proxy adapter "${peer.name}" advertises native-acp without review-barrier capability; refusing kontrol_enforced reviewed dispatch.`;
+    return { status: "failed", workspaceSessionId, error: text, isError: true, text };
+  }
+
+  // --- Optional WebUI Project / native_cdp review-loop preflight BEFORE session/worker creation ---
+  let ordinaryReviewPlan: WebUiReviewBootstrapPlan | undefined;
+  const wantsNativeCdpReview = !input.mission && input.review?.transport === "native_cdp";
+  if (wantsNativeCdpReview) {
+    if (!config.webuiReviewBootstrap) {
+      const text = "Native CDP review transport requested, but WebUiReviewBootstrap is not configured on this server.";
+      return { status: "failed", workspaceSessionId, error: text, isError: true, text };
+    }
+    const preflight = await config.webuiReviewBootstrap.preflight({
+      workspaceSessionId,
+      operatorPrincipalId: livePrincipalId(config) ?? config.principalId ?? "owner",
+      ownerContextId: liveOwnerContextId(config) ?? config.principalId,
+      conversationMode: input.review?.conversationMode ?? "persistent_project_thread",
+      ...(input.review?.pinnedTargetId ? { pinnedTargetId: input.review.pinnedTargetId } : {}),
+    });
+    if (!preflight.ok) {
+      const text = `WebUI review preflight failed (${preflight.code}): ${preflight.message}`;
+      return { status: "failed", workspaceSessionId, error: text, isError: true, text };
+    }
+    ordinaryReviewPlan = preflight.plan;
+  }
+
   // --- Mission validation (before any durable resource is stranded) ---
   if (input.mission) {
     const criteria = (input.mission.acceptanceCriteria as Array<{ priority?: string }> | undefined) ?? [];
@@ -265,8 +317,8 @@ export async function dispatchToRegisteredAgent(
       workspaceSessionId,
       submittedBy: input.submittedBy ?? "webui",
       title: task.slice(0, 80),
-      completionPolicy: input.mission ? "webui_approval_required" : input.completionPolicy ?? "webui_approval_required",
-      workflowMode: input.mission ? "kontrol_enforced" : undefined,
+      completionPolicy: effectiveCompletionPolicy,
+      workflowMode: effectiveWorkflowMode,
       ownerContextId: liveOwnerContextId(config) ?? config.principalId,
       principalId: livePrincipalId(config),
       taskKind,
@@ -274,6 +326,18 @@ export async function dispatchToRegisteredAgent(
     });
     wsId = created.id;
     createdSessionForDispatch = true;
+    if (ordinaryReviewPlan && config.webuiReviewBootstrap) {
+      try {
+        await config.webuiReviewBootstrap.attachToWorkSession(wsId, ordinaryReviewPlan, {
+          purpose: "review_loop",
+          maxReviewRounds: input.review?.maxRounds ?? 5,
+        });
+      } catch (error) {
+        config.workSessions.updateStatus(wsId, "cancelled");
+        const text = `Failed to attach WebUI review route before worker dispatch: ${error instanceof Error ? error.message : String(error)}`;
+        return { status: "failed", workspaceSessionId, error: text, isError: true, text };
+      }
+    }
     // Bind the reservation at creation so the very next retry (whose lost
     // response motivated it) adopts THIS session instead of creating one.
     if (reservationKey && reservationFingerprint) {

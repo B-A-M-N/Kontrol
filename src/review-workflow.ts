@@ -20,6 +20,7 @@ import { evaluateSupervisorMutationAuthority, type SupervisorActorKind } from ".
 import type { DispatchOutbox } from "./dispatch-outbox.js";
 import { reviewThreads, reviewThreadMessages } from "./db/schema.js";
 import { createReviewPacket } from "./review-thread/review-packet.js";
+import { browserDispatchPolicy } from "./review-thread/conversation-policy.js";
 import { resolveWorkerExecutionIdentity, verifyExecutionIdentity } from "./review-thread/worker-execution-identity.js";
 import { evaluateWorkSessionAuditCompletion } from "./mission/audit-completeness.js";
 
@@ -612,10 +613,11 @@ export function createReviewWorkflowService(
           const currentRoute = reviewRoutes.getRouteBySession(input.workSessionId);
           const message = db.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.handoffId, handoff.id)).get();
           const thread = message && db.db.select().from(reviewThreads).where(eq(reviewThreads.id, message.threadId)).get();
-          const readyForDispatch = currentRoute?.mode === "isolated_review"
-            || (currentRoute?.mode === "pinned_conversation" && thread?.conversationBindingStatus === "bound");
+          const dispatchPolicy = currentRoute
+            ? browserDispatchPolicy(currentRoute, thread)
+            : undefined;
           if (currentRoute?.deliveryTransport === "native_cdp" && thread?.status === "active"
-            && readyForDispatch && message?.status === "queued") {
+            && dispatchPolicy && message?.status === "queued") {
             dispatchOutbox?.enqueue({
               eventType: "reviewer.browser_turn.ready",
               aggregateId: message.id,
@@ -626,7 +628,7 @@ export function createReviewWorkflowService(
                 profileId: currentRoute.browserProfileId,
                 routeEpoch: currentRoute.routeEpoch,
                 revision: message.revision,
-                conversationPolicy: currentRoute.mode === "pinned_conversation" ? "pinned" : "fresh",
+                conversationPolicy: dispatchPolicy.kind,
               },
             });
           }
@@ -796,6 +798,21 @@ export function createReviewWorkflowService(
         if (handoff.routeEpoch !== route.routeEpoch) {
           throw new WorkflowError(
             "Review routing conflict: the claimed handoff belongs to a superseded route epoch.",
+            "conflict",
+            409,
+          );
+        }
+        // N-round terminal-edge enforcement: on the final review round of an
+        // ordinary review_loop route, reject changes_requested BEFORE creating
+        // a continuation so Kontrol never dispatches work whose submission
+        // would be immediately rejected for budget exhaustion.
+        if (
+          input.verdict === "changes_requested"
+          && route.purpose === "review_loop"
+          && route.admittedReviewRounds >= route.maxReviewRounds
+        ) {
+          throw new WorkflowError(
+            `review_round_budget_exhausted: Review round budget reached (${route.admittedReviewRounds}/${route.maxReviewRounds}). Approve, reject, or explicitly extend maxReviewRounds before requesting changes.`,
             "conflict",
             409,
           );
@@ -1111,13 +1128,28 @@ export function createReviewWorkflowService(
             || !input.reviewerPrincipalId || currentHandoff.claimedByPrincipalId !== input.reviewerPrincipalId) {
             throw new WorkflowError("Review routing conflict: this reviewer did not claim the handoff.", "conflict", 409);
           }
+          if (
+            input.verdict === "changes_requested"
+            && currentRoute.purpose === "review_loop"
+            && currentRoute.admittedReviewRounds >= currentRoute.maxReviewRounds
+          ) {
+            throw new WorkflowError(
+              `review_round_budget_exhausted: Review round budget reached (${currentRoute.admittedReviewRounds}/${currentRoute.maxReviewRounds}). Approve, reject, or explicitly extend maxReviewRounds before requesting changes.`,
+              "conflict",
+              409,
+            );
+          }
           committedHandoff = reviewRoutes.markHandoffStatus({
             handoffId: currentHandoff.id,
             expectedRevision: currentHandoff.revision,
             nextStatus: "feedback_committed",
             completed: true,
           });
-          settledFreshTargets = reviewBrowserJobs?.settleForFeedback({ handoffId: currentHandoff.id, routeEpoch: currentHandoff.routeEpoch }) ?? [];
+          settledFreshTargets = reviewBrowserJobs?.settleForFeedback({
+            handoffId: currentHandoff.id,
+            routeEpoch: currentHandoff.routeEpoch,
+            verdict: input.verdict,
+          }) ?? [];
         }
       }
       const feedback = workSessions.submitFeedback({

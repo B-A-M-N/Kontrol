@@ -39,11 +39,19 @@ export interface ReviewerDecisionAvailabilityInput {
   session: WorkSession;
   submission?: WorkSessionSubmission;
   /** Governing review route, when one exists for the session. */
-  route?: { status: string; mode: "isolated_review" | "pinned_conversation" };
+  route?: {
+    status: string;
+    mode: "isolated_review" | "persistent_project_thread" | "pinned_conversation";
+    purpose?: "review_loop" | "supervisor_transport";
+    admittedReviewRounds?: number;
+    maxReviewRounds?: number;
+  };
   /** Handoff claimed for this exact submission, when a route governs it. */
   handoff?: { status: string; claimedByOwnerContextId?: string };
   /** Reviewer's durable owner context for the claim comparison. */
   reviewerOwnerContextId?: string;
+  /** Optional specific action being evaluated (used for final-round requestChanges gating). */
+  action?: ReviewerDecisionAction;
 }
 
 /**
@@ -66,6 +74,18 @@ export function evaluateReviewerDecisionAvailability(
     }
     if (input.handoff.claimedByOwnerContextId !== expected) {
       return { enabled: false, reason: "Review handoff is claimed by a different reviewer context." };
+    }
+    if (
+      input.action === "requestChanges"
+      && (input.route.purpose ?? "review_loop") === "review_loop"
+      && typeof input.route.admittedReviewRounds === "number"
+      && typeof input.route.maxReviewRounds === "number"
+      && input.route.admittedReviewRounds >= input.route.maxReviewRounds
+    ) {
+      return {
+        enabled: false,
+        reason: `Review round budget exhausted (${input.route.admittedReviewRounds}/${input.route.maxReviewRounds}); approve, reject, or extend the round budget before requesting changes.`,
+      };
     }
   }
   return { enabled: true };
@@ -708,20 +728,30 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
             const isAwaitingReview = session.status === "awaiting_review";
             const reviewRoute = config.reviewRoutes?.getRouteBySession(sessionId);
             const expectedReviewerContext = reviewRoute ? reviewClaimContextId(config, reviewRoute.mode) : undefined;
-            const decision = evaluateReviewerDecisionAvailability({
-              session,
-              submission: latestSubmission,
-              route: reviewRoute ? { status: reviewRoute.status, mode: reviewRoute.mode } : undefined,
-              handoff: latestSubmission && reviewRoute
-                ? config.reviewRoutes?.getHandoffBySubmission(sessionId, latestSubmission.id, latestSubmission.reviewEpoch)
-                : undefined,
-              reviewerOwnerContextId: expectedReviewerContext,
-            });
+            const handoffForSubmission = latestSubmission && reviewRoute
+              ? config.reviewRoutes?.getHandoffBySubmission(sessionId, latestSubmission.id, latestSubmission.reviewEpoch)
+              : undefined;
+            const routeProjection = reviewRoute
+              ? {
+                  status: reviewRoute.status,
+                  mode: reviewRoute.mode,
+                  purpose: reviewRoute.purpose,
+                  admittedReviewRounds: reviewRoute.admittedReviewRounds,
+                  maxReviewRounds: reviewRoute.maxReviewRounds,
+                }
+              : undefined;
             return {
-              ...(Object.fromEntries((["approve", "requestChanges", "reject"] as const).map((action) => [
-                action,
-                { enabled: decision.enabled, ...(decision.reason ? { reason: decision.reason } : {}) },
-              ])) as Record<"approve" | "requestChanges" | "reject", { enabled: boolean; reason?: string }>),
+              ...(Object.fromEntries((["approve", "requestChanges", "reject"] as const).map((action) => {
+                const d = evaluateReviewerDecisionAvailability({
+                  session,
+                  submission: latestSubmission,
+                  route: routeProjection,
+                  handoff: handoffForSubmission,
+                  reviewerOwnerContextId: expectedReviewerContext,
+                  action,
+                });
+                return [action, { enabled: d.enabled, ...(d.reason ? { reason: d.reason } : {}) }];
+              })) as Record<"approve" | "requestChanges" | "reject", { enabled: boolean; reason?: string }>),
               cancel: { enabled: !isTerminal && !isCancelling, confirmationRequired: true },
               handoff: {
                 enabled: !isTerminal && !isCancelling && !isAwaitingReview,
