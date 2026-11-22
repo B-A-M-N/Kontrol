@@ -16,6 +16,7 @@ import {
 import { workspaceAppModelAndAppMeta } from "./bridge/shared.js";
 import { mutationPrincipalId, runWithMutationReceipt, type MutationReceiptStore } from "./mutation-receipts.js";
 import { mcpOwnerContextId } from "./mcp/owner-context.js";
+import { directPolicyPrincipal } from "./mcp/tool-policy.js";
 import { resolveReviewerAuthority, reviewerAuthorityErrorText, type ReviewerAuthority, type ReviewerAuthorityReason } from "./mcp/reviewer-authority.js";
 
 export interface PolicyToolConfig {
@@ -1165,14 +1166,24 @@ export function registerPolicyTools(
         }
       }
       const decision = config.policyEngine.evaluate(tool, path, workspaceId);
-      const principalId = config.principalId ?? "client";
+      const directPrincipalId = directPolicyPrincipal(workspaceId, {
+        trustedOwnerContextId: config.connectionContext?.trustedOwnerContextId,
+        principalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+      });
       const now = Date.now();
       const coveringGrant = config.policyEngine.listGrants().find((grant) => {
         if (grant.approvalKey !== decision.approvalKey) return false;
         if (grant.revokedAt) return false;
         if (grant.expiresAt && Date.parse(grant.expiresAt) <= now) return false;
-        if (grant.scope === "workspace") return grant.scopeId === workspaceId;
-        if (grant.scope === "work_session") return grant.scopeId === workSessionId;
+        if (grant.scope === "workspace") {
+          return grant.scopeId === workspaceId
+            && (grant.principalId === directPrincipalId || (workSessionId !== undefined && grant.principalId === workSessionId));
+        }
+        if (grant.scope === "work_session") {
+          return workSessionId !== undefined
+            && grant.scopeId === workSessionId
+            && (grant.principalId === workSessionId || grant.principalId === directPrincipalId);
+        }
         return false;
       });
       const approvalInterfaceAvailable = true;

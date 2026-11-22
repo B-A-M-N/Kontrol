@@ -15,11 +15,14 @@ import { mcpRequestContext } from "./request-context.js";
 import { mcpOwnerContextId } from "./owner-context.js";
 import { shellTelemetrySync } from "../redaction.js";
 
-function directPolicyPrincipal(workspaceId: string): string {
+export function directPolicyPrincipal(workspaceId: string, fallback?: {
+  trustedOwnerContextId?: string;
+  principalId?: string;
+}): string {
   const context = mcpRequestContext.getStore();
-  const trustedOwner = context?.trustedOwnerContextId?.trim();
+  const trustedOwner = context?.trustedOwnerContextId?.trim() || fallback?.trustedOwnerContextId?.trim();
   if (trustedOwner) return trustedOwner;
-  const authenticated = context?.principalId?.trim();
+  const authenticated = context?.principalId?.trim() || fallback?.principalId?.trim();
   if (authenticated) return authenticated;
   // Keep operation identity stable enough to reconnect exact approval cards,
   // while policy-tools rejects durable grants for this unauthenticated

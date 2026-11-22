@@ -421,10 +421,10 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   const sessionTwo = effectiveSessions.create({ workspaceSessionId: workspaceOne.id, submittedBy: "reviewer" });
   const foreignSession = effectiveSessions.create({ workspaceSessionId: workspaceTwo.id, submittedBy: "reviewer" });
 
-  const grant = (id: string, scope: "workspace" | "work_session", scopeId: string) =>
+  const grant = (id: string, scope: "workspace" | "work_session", scopeId: string, principalId = OWNER) =>
     effectiveGrantStore.insert({
       id,
-      principalId: "test-reviewer",
+      principalId,
       scope,
       scopeId,
       approvalKey: "tool:bash",
@@ -504,10 +504,38 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   assert.equal(missing.isError, true, "a nonexistent work session must be refused");
   assert.match(missing.content?.[0]?.text ?? "", /not found/);
 
-  // The inspector in the parent block has no workSessions binding; even a
+  //The inspector in the parent block has no workSessions binding; even a
   // valid session id is ignored there rather than partially validated.
   const inspector = await describe({ workspaceId: workspaceOne.id, workSessionId: sessionOne.id, tool: "bash" });
   assert.equal(inspector.structuredContent.workSessionId, sessionOne.id);
+
+  // Principal isolation: Principal A's workspace grant must NEVER make
+  // describe_effective_policy tell Principal B that the operation is allowed.
+  const otherOwner = "v2:context:conv-b";
+  const otherServer = fakeServer();
+  registerPolicyTools(otherServer as any, {
+    requireApprovalPresentation: false,
+    eventStore,
+    policyEngine: effectiveEngine,
+    approvalRequests,
+    workSessions: effectiveSessions,
+    principalRole: "reviewer",
+    principalId: "other-reviewer",
+    connectionContext: {
+      authenticatedPrincipalId: "other-reviewer",
+      trustedOwnerContextId: otherOwner,
+      conversationId: "conv-b",
+      mcpSessionId: "sess-effective-b",
+    } as any,
+  });
+  const otherDescribe = (args: Record<string, unknown>) =>
+    otherServer.handlers.get("describe_effective_policy")!(args) as Promise<{
+      isError?: boolean;
+      structuredContent: Record<string, any>;
+    }>;
+  const otherDecision = await otherDescribe({ workspaceId: workspaceOne.id, tool: "bash" });
+  assert.equal(otherDecision.structuredContent.decision, "approval_required", "Principal A's workspace grant must not cover Principal B");
+  assert.equal(otherDecision.structuredContent.grant, null);
 }
 
 approvalRequests.close();
