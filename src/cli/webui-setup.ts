@@ -398,7 +398,8 @@ export async function runWebUiStatus(
   const cfgForState = (() => {
     try { return loadConfig(env); } catch { return undefined; }
   })();
-  const activeGen = resolveActiveGeneration({ stateDir: cfgForState?.stateDir, env });
+  const activeGen = resolveActiveGeneration({ stateDir: env.KONTROL_STATE_DIR?.trim() || undefined, env })
+    ?? resolveActiveGeneration({ stateDir: cfgForState?.stateDir, env });
   const decisionMode = files.config.supervisorDecisionMode ?? "deterministic";
   let qualified = false;
   const browserProfileId = files.config.webuiBrowserProfileId ?? "none";
@@ -470,7 +471,7 @@ export async function runWebUiStatus(
     }
   }
 
-  const activeBuildId = readyz?.buildId ?? activeGen?.buildId;
+  const activeBuildId = readyz?.buildId ?? activeGen?.buildId ?? env.KONTROL_CLI_RESOLVED_BUILD_ID;
 
   return {
     ...(activeBuildId ? { activeBuildId } : {}),

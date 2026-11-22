@@ -1017,12 +1017,15 @@ export async function runQualifyStatus(
   activeGenerationSource?: string;
 }> {
   const config = loadConfig(env);
-  const active = resolveActiveGeneration({ stateDir: config.stateDir, env });
+  const active = resolveActiveGeneration({ stateDir: env.KONTROL_STATE_DIR?.trim() || undefined, env })
+    ?? resolveActiveGeneration({ stateDir: config.stateDir, env });
+  const effectiveStateDir = env.KONTROL_STATE_DIR?.trim() || active?.stateDir || config.stateDir;
   const buildMeta = active ? readBuildIdentity(join(active.artifactPath, "build-meta.json")) : undefined;
   const buildId = flagValue(args, "--build-id")
     ?? env.KONTROL_EXPECTED_BUILD_ID
     ?? active?.buildId
     ?? buildMeta?.buildId
+    ?? env.KONTROL_CLI_RESOLVED_BUILD_ID
     ?? "unknown";
   const toolSurfaceVersion = flagValue(args, "--tool-surface")
     ?? env.KONTROL_EXPECTED_TOOL_SURFACE_VERSION
@@ -1043,7 +1046,7 @@ export async function runQualifyStatus(
     serverReadiness = "UNREACHABLE";
   }
 
-  const db = openDatabase(config.stateDir);
+  const db = openDatabase(effectiveStateDir);
   try {
     const status = evaluateOperationalQualification({
       db,
