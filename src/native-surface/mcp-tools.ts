@@ -47,13 +47,20 @@ export interface NativeSurfaceToolConfig {
   policy?: PolicyToolConfig;
 }
 
+const STRICT_TARGET_FAILURE_REASONS = new Set([
+  "attempt_not_accepted",
+  "handoff_uncommitted",
+  "handoff_agent_mismatch",
+  "execution_identity_mismatch",
+]);
+
 function validateSessionWorkspaceAndAgent(
   bridge: BridgeConfig,
   input: {
     sessionId: string;
     callerWorkspaceId?: string;
     expectedAgent?: string;
-    requireAgentTarget?: boolean;
+    requireStrictExecutionTarget?: boolean;
   },
 ):
   | {
@@ -78,6 +85,13 @@ function validateSessionWorkspaceAndAgent(
       message: `Session ${input.sessionId} belongs to workspace ${session.workspaceSessionId}, not ${input.callerWorkspaceId}.`,
     };
   }
+
+  // Passive operations without `expectedAgent` and without strict target
+  // requirement do not need to resolve a live execution endpoint.
+  if (!input.expectedAgent && !input.requireStrictExecutionTarget) {
+    return { ok: true, session };
+  }
+
   const run = bridge.agentRegistry.getRunByWorkSessionId(input.sessionId);
   let boundAgent: { id: string; name: string; capabilities: readonly string[] } | undefined;
   if (run) {
@@ -94,34 +108,52 @@ function validateSessionWorkspaceAndAgent(
         capabilities: resolved.agent.capabilities,
       };
     } else {
-      // Fall back to latest dispatch attempt / run's bound agentId when no
-      // live dispatch attempt exists yet (e.g. seeded or freshly transitioned run).
-      const latestAttempt = bridge.agentRegistry.getLatestDispatchAttemptForRun?.(run.runId);
-      const currentAgentId = latestAttempt?.agentId ?? run.agentId;
-      const alive = currentAgentId
-        ? bridge.agentRegistry.listAlive().find((a) => a.id === currentAgentId)
+      // NEVER soften strict handoff/attempt/identity failures into a guess.
+      if (input.requireStrictExecutionTarget || STRICT_TARGET_FAILURE_REASONS.has(resolved.reason)) {
+        return {
+          ok: false,
+          reason: resolved.reason,
+          message: resolved.detail,
+        };
+      }
+      // Narrow compatibility fallback ONLY when no dispatch attempt exists yet
+      // (e.g. seeded run) and no handoff event exists for this session.
+      const hasHandoff = bridge.eventStore
+        .getEventsForSession(input.sessionId)
+        .some((event) => event.type === "session.handoff" && (event.payload as Record<string, unknown>).runId === run.runId);
+      if (resolved.reason !== "attempt_not_found" || hasHandoff) {
+        return {
+          ok: false,
+          reason: resolved.reason,
+          message: resolved.detail,
+        };
+      }
+      const alive = run.agentId
+        ? bridge.agentRegistry.listAlive().find((a) => a.id === run.agentId)
         : undefined;
       if (alive) {
         boundAgent = { id: alive.id, name: alive.name, capabilities: alive.capabilities };
-      } else if (currentAgentId) {
-        boundAgent = {
-          id: currentAgentId,
-          name: run.agentName,
-          capabilities: [],
-        };
+      } else if (run.agentId) {
+        boundAgent = { id: run.agentId, name: run.agentName, capabilities: [] };
       }
     }
+  } else if (input.requireStrictExecutionTarget) {
+    return {
+      ok: false,
+      reason: "run_not_found",
+      message: `Session ${input.sessionId} has no bound ACP run.`,
+    };
   }
+
   if (input.expectedAgent) {
     if (!boundAgent) {
-      if (input.requireAgentTarget) {
-        return {
-          ok: false,
-          reason: "native_surface_agent_context_mismatch",
-          message: `Session ${input.sessionId} has no bound execution target matching agent "${input.expectedAgent}".`,
-        };
-      }
-    } else if (input.expectedAgent !== boundAgent.id && input.expectedAgent !== boundAgent.name) {
+      return {
+        ok: false,
+        reason: "native_surface_agent_context_mismatch",
+        message: `Session ${input.sessionId} has no bound execution target matching agent "${input.expectedAgent}".`,
+      };
+    }
+    if (input.expectedAgent !== boundAgent.id && input.expectedAgent !== boundAgent.name) {
       return {
         ok: false,
         reason: "native_surface_agent_context_mismatch",
@@ -176,7 +208,7 @@ export function registerNativeSurfaceTools(
         reason: z.string().optional(),
         presentation: z.record(z.string(), z.unknown()).optional(),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true },
     },
     async ({ hostAction, workSessionId, workspaceId, clientMutationId }) => {
       const execute = async () => {
@@ -246,7 +278,7 @@ export function registerNativeSurfaceTools(
         switch (command.kind) {
           case "agent_prompt": {
             const bridge = config.bridge;
-            if (!bridge || !bridge.agentMessages) {
+            if (!bridge) {
               return {
                 content: [{ type: "text" as const, text: "Agent-prompt authority is unavailable." }],
                 structuredContent: { status: "rejected", kind: command.kind, authority: "kontrol" as const, reason: "unavailable" },
@@ -255,11 +287,13 @@ export function registerNativeSurfaceTools(
             }
             const access = requireWorkSessionMutation(bridge, command.sessionId);
             if (access) return access;
+            // Strict execution-target resolution with ZERO fallback: uncommitted
+            // or mismatched handoffs fail closed immediately.
             const scope = validateSessionWorkspaceAndAgent(bridge, {
               sessionId: command.sessionId,
               callerWorkspaceId: command.workspaceId,
               expectedAgent: command.expectedAgent,
-              requireAgentTarget: true,
+              requireStrictExecutionTarget: true,
             });
             if (!scope.ok) {
               return {
@@ -283,47 +317,16 @@ export function registerNativeSurfaceTools(
               };
             }
 
-            // 1. If the worker has an open gating question/blocker with an active
-            //    wait, route the untargeted prompt directly into that exact wait.
-            const openMessages = bridge.agentMessages.list(command.sessionId, { openOnly: true });
-            const activeWaits = openMessages
-              .map((m) => ({ message: m, wait: bridge.agentMessages!.getActiveWaitForMessage(m.id) }))
-              .filter((entry) => Boolean(entry.wait));
-            if (activeWaits.length === 1) {
-              const target = activeWaits[0]!;
-              const res = await resolveAgentMessageAuthority(bridge, {
-                sessionId: command.sessionId,
-                messageId: target.message.id,
-                reply: command.text,
-              });
-              const isErr = "isError" in res && res.isError === true;
-              const sc = (res as { structuredContent?: Record<string, unknown> }).structuredContent ?? {};
-              return {
-                content: res.content,
-                structuredContent: {
-                  status: typeof sc.status === "string" ? sc.status : (isErr ? "rejected" : "pending_delivery"),
-                  kind: command.kind,
-                  authority: "kontrol" as const,
-                  sessionId: command.sessionId,
-                  messageId: target.message.id,
-                  ...(typeof sc.replyId === "string" ? { replyId: sc.replyId } : {}),
-                },
-                ...(isErr ? { isError: true } : {}),
-              };
-            }
-
-            // 2. Otherwise require explicit interactive prompt/resume capability
-            //    (`native-reviewer-prompt` or `native-reply-resume`) on the exact
-            //    bound execution target; fail closed if the worker cannot receive
-            //    or resume interactive prompts (never silently fall back to a note).
-            const supportsPrompt =
-              scope.boundAgent.capabilities.includes("native-reviewer-prompt")
-              || scope.boundAgent.capabilities.includes("native-reply-resume");
-            if (!supportsPrompt) {
+            // Unsolicited reviewer prompts require an adapter that genuinely
+            // advertises and implements `native-reviewer-prompt`. Do NOT reuse
+            // `agent_message_replies`, do NOT conflate `native-reply-resume`,
+            // and do NOT guess that an untargeted prompt answers an open question
+            // without an explicit `messageId`.
+            if (!scope.boundAgent.capabilities.includes("native-reviewer-prompt")) {
               return {
                 content: [{
                   type: "text" as const,
-                  text: `Worker "${scope.boundAgent.name}" (${scope.boundAgent.id}) is not actively awaiting a reply and does not advertise native-reviewer-prompt or native-reply-resume. Use kontrol.reviewer.note to record a passive note.`,
+                  text: `Worker "${scope.boundAgent.name}" (${scope.boundAgent.id}) does not advertise native-reviewer-prompt. To answer a worker question pass messageId; to record a passive note use kontrol.reviewer.note.`,
                 }],
                 structuredContent: {
                   status: "rejected",
@@ -336,66 +339,21 @@ export function registerNativeSurfaceTools(
               };
             }
 
-            const run = scope.run;
-            const boundAgent = scope.boundAgent;
-            const commit = () => {
-              const promptMsg = bridge.agentMessages!.post({
-                workSessionId: command.sessionId,
-                runId: run.runId,
-                kind: "clarification_request",
-                author: "reviewer",
-                title: "Native TUI prompt",
-                body: command.text,
-              });
-              bridge.agentMessages!.waitForReply({
-                messageId: promptMsg.id,
-                workSessionId: command.sessionId,
-                runId: run.runId,
-                attempt: run.attemptNumber ?? 1,
-                expectsReply: true,
-                resumeOnReply: boundAgent.capabilities.includes("native-reply-resume"),
-              });
-              const accepted = bridge.agentMessages!.acceptReply({
-                messageId: promptMsg.id,
-                workSessionId: command.sessionId,
-                body: command.text,
-                reviewerPrincipalId: bridge.principalId ?? `role:${bridge.principalRole ?? "reviewer"}`,
-              }).reply;
-              const event = bridge.eventStore.appendEvent({
-                type: "agent.message.reply_accepted",
-                sessionId: command.sessionId,
-                payload: {
-                  messageId: promptMsg.id,
-                  replyId: accepted.id,
-                  replyRevision: accepted.replyRevision,
-                  status: accepted.status,
-                  replyBody: accepted.body,
-                  deliveryAttemptNumber: run.attemptNumber ?? 1,
-                  destinationAgentId: boundAgent.id,
-                  destinationAgentName: boundAgent.name,
-                  replyToKind: "native_surface_prompt",
-                },
-              }, { publish: false });
-              bridge.dispatchOutbox?.enqueue({
-                eventType: "agent.reply.ready",
-                aggregateId: accepted.id,
-                aggregateRevision: accepted.replyRevision,
-                payload: { replyId: accepted.id, messageId: promptMsg.id, workSessionId: command.sessionId },
-              });
-              return { promptMsg, accepted, event };
-            };
-            const committed = bridge.db ? bridge.db.sqlite.transaction(commit)() : commit();
-            bridge.eventStore.publishEvents([committed.event]);
+            // Fail closed until an exact-session adapter prompt endpoint is wired
+            // and qualified — never report a prompt delivered without real delivery.
             return {
-              content: [{ type: "text" as const, text: `Dispatched prompt ${committed.accepted.id} to worker ${boundAgent.name} (${boundAgent.id}).` }],
+              content: [{
+                type: "text" as const,
+                text: `Exact-session live reviewer prompt transport is not yet wired for worker "${scope.boundAgent.name}" (${scope.boundAgent.id}). Use messageId to reply to an open clarification or kontrol.reviewer.note for a passive note.`,
+              }],
               structuredContent: {
-                status: committed.accepted.status,
+                status: "rejected",
                 kind: command.kind,
                 authority: "kontrol" as const,
                 sessionId: command.sessionId,
-                messageId: committed.promptMsg.id,
-                replyId: committed.accepted.id,
+                reason: "worker_not_promptable",
               },
+              isError: true,
             };
           }
 
@@ -654,11 +612,16 @@ export function registerNativeSurfaceTools(
       };
 
       const ownerScope = config.bridge ? liveOwnerContextId(config.bridge) : config.policy?.ownerContextId;
+      const derivedRequestMutationId =
+        clientMutationId
+        ?? (hostAction.requestId !== undefined && hostAction.requestId !== null
+          ? `native-host:${workSessionId ?? hostAction.sessionId ?? hostAction.session_id ?? workspaceId ?? "global"}:${hostAction.action}:${String(hostAction.requestId)}`.slice(0, 200)
+          : undefined);
       return runWithMutationReceipt({
         store: mutationReceipts,
         principalId: [mutationPrincipalId(principalId, principalRole), ownerScope].filter(Boolean).join("|owner:"),
         operation: NATIVE_SURFACE_DISPATCH_TOOL,
-        clientMutationId,
+        clientMutationId: derivedRequestMutationId,
         request: { hostAction, workSessionId, workspaceId },
         execute,
       });

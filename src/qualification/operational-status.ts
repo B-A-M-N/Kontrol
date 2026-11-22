@@ -67,6 +67,7 @@ export interface EvaluateOperationalQualificationInput {
   requireAgentMessageReceipt?: boolean;
   requirePersistentReviewLoop?: boolean;
   configuredProfileId?: string;
+  webuiProvider?: string;
   workspaceSessionId?: string;
   targetAgentName?: string;
   handoffFrom?: string;
@@ -196,6 +197,7 @@ export function evaluateOperationalQualification(
       return readCurrentWebUiSubjectMaterial(input.db.sqlite, {
         buildId,
         toolSurfaceVersion,
+        provider: input.webuiProvider,
         configuredProfileId: input.configuredProfileId,
         workspaceSessionId: targetWs,
       });

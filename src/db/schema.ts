@@ -1334,6 +1334,26 @@ export const reviewBrowserProfiles = sqliteTable("review_browser_profiles", {
 ]);
 
 /**
+ * Provider-scoped browser authentication state for a persistent Chromium profile.
+ * One Chromium profile can sign into multiple WebUI providers (chatgpt, gemini,
+ * claude) with independent auth revisions and account identities.
+ */
+export const reviewBrowserProviderAuth = sqliteTable("review_browser_provider_auth", {
+  profileId: text("profile_id").notNull().references(() => reviewBrowserProfiles.id, { onDelete: "cascade" }),
+  provider: text("provider").notNull(),
+  authState: text("auth_state").notNull().default("unknown"),
+  authRevision: integer("auth_revision").notNull().default(1),
+  accountIdentitySha256: text("account_identity_sha256"),
+  accountIdentityAssurance: text("account_identity_assurance").notNull().default("unverified"),
+  lastVerifiedAt: text("last_verified_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.profileId, table.provider] }),
+  index("review_browser_provider_auth_provider_idx").on(table.provider, table.authState),
+]);
+
+/**
  * Durable 1:1/profile binding between a local Kontrol workspace_projects row
  * and a remote WebUI Project (e.g. ChatGPT Project with Project-only memory).
  */

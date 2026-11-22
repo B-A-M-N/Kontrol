@@ -18,7 +18,7 @@ export function subjectFingerprint(kind: QualificationKind, subject: Qualificati
 }
 
 export const WEBUI_SUBJECT_KEYS = [
-  "buildId", "toolSurfaceVersion", "browserProfileId", "browserAuthRevision",
+  "buildId", "toolSurfaceVersion", "provider", "browserProfileId", "browserAuthRevision",
   "webuiProjectBindingId", "webuiProjectBindingRevision", "managedContextSha256",
 ] as const;
 
@@ -37,6 +37,7 @@ export interface QualificationIdentity {
 export interface WebUiSubjectMaterial {
   buildId: string;
   toolSurfaceVersion: string;
+  provider?: string;
   browserProfileId?: string;
   browserAuthRevision?: string;
   webuiProjectBindingId?: string;
@@ -48,6 +49,7 @@ export function deriveWebUiSubjectFingerprint(material: WebUiSubjectMaterial): s
   return subjectFingerprint("webui_round_trip", {
     buildId: material.buildId,
     toolSurfaceVersion: material.toolSurfaceVersion,
+    provider: material.provider?.trim().toLowerCase() || "chatgpt",
     browserProfileId: material.browserProfileId,
     browserAuthRevision: material.browserAuthRevision,
     webuiProjectBindingId: material.webuiProjectBindingId,
@@ -160,10 +162,12 @@ export function readCurrentWebUiSubjectMaterial(
   input: {
     buildId: string;
     toolSurfaceVersion: string;
+    provider?: string;
     configuredProfileId?: string;
     workspaceSessionId?: string;
   },
 ): WebUiSubjectMaterial {
+  const provider = input.provider?.trim().toLowerCase() || "chatgpt";
   let browserProfileId = input.configuredProfileId;
   let browserAuthRevision: string | undefined;
   try {
@@ -173,6 +177,20 @@ export function readCurrentWebUiSubjectMaterial(
     if (profile) {
       browserProfileId = profile.id;
       browserAuthRevision = String(profile.auth_revision ?? 1);
+      try {
+        const providerAuth = sqlite.prepare(
+          "select auth_revision from review_browser_provider_auth where profile_id = ? and provider = ? limit 1",
+        ).get(browserProfileId, provider) as { auth_revision?: number } | undefined;
+        if (providerAuth && typeof providerAuth.auth_revision === "number") {
+          browserAuthRevision = String(providerAuth.auth_revision);
+        } else if (provider !== "chatgpt") {
+          // Non-chatgpt provider has no authenticated revision yet on this profile;
+          // never inherit ChatGPT's legacy auth_revision for another provider.
+          browserAuthRevision = undefined;
+        }
+      } catch {
+        // review_browser_provider_auth may not exist in older/minimal test fixtures.
+      }
     }
   } catch {
     // Table may not exist in minimal test fixtures.
@@ -193,22 +211,22 @@ export function readCurrentWebUiSubjectMaterial(
       ? sqlite.prepare(`
           select id, revision, context_policy_sha256
             from webui_project_bindings
-           where workspace_project_id = ? and browser_profile_id = ? and status not in ('detached', 'superseded')
+           where workspace_project_id = ? and browser_profile_id = ? and provider = ? and status not in ('detached', 'superseded')
            order by updated_at desc limit 1
-        `).get(workspaceProjectId, browserProfileId) as { id: string; revision?: number; context_policy_sha256?: string } | undefined
+        `).get(workspaceProjectId, browserProfileId, provider) as { id: string; revision?: number; context_policy_sha256?: string } | undefined
       : browserProfileId
         ? sqlite.prepare(`
             select id, revision, context_policy_sha256
               from webui_project_bindings
-             where browser_profile_id = ? and status not in ('detached', 'superseded')
+             where browser_profile_id = ? and provider = ? and status not in ('detached', 'superseded')
              order by updated_at desc limit 1
-          `).get(browserProfileId) as { id: string; revision?: number; context_policy_sha256?: string } | undefined
+          `).get(browserProfileId, provider) as { id: string; revision?: number; context_policy_sha256?: string } | undefined
         : sqlite.prepare(`
             select id, revision, context_policy_sha256
               from webui_project_bindings
-             where status not in ('detached', 'superseded')
+             where provider = ? and status not in ('detached', 'superseded')
              order by updated_at desc limit 1
-          `).get() as { id: string; revision?: number; context_policy_sha256?: string } | undefined;
+          `).get(provider) as { id: string; revision?: number; context_policy_sha256?: string } | undefined;
     if (binding) {
       webuiProjectBindingId = binding.id;
       webuiProjectBindingRevision = String(binding.revision ?? 1);
@@ -221,6 +239,7 @@ export function readCurrentWebUiSubjectMaterial(
   return {
     buildId: input.buildId,
     toolSurfaceVersion: input.toolSurfaceVersion,
+    provider,
     browserProfileId,
     browserAuthRevision,
     webuiProjectBindingId,

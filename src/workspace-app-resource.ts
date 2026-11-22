@@ -513,13 +513,11 @@ export function projectAppSurface(options?: {
   canonicalResource?: CanonicalAppResource;
   visibility?: readonly ("model" | "app")[];
   includeOpenAiCompatibility?: boolean;
-  transportNamespace?: string;
+  /** Optional edge URI rewriter owned by a gateway/proxy projection. */
+  rewriteUri?: (canonicalUri: string) => string;
 }): AppSurfaceProjection {
   const canonical = options?.canonicalResource ?? canonicalWorkspaceAppResource();
-  const ns = options?.transportNamespace?.trim();
-  const resourceUri = ns
-    ? canonical.uri.replace(/^ui:\/\//, `ui://${ns}+`)
-    : canonical.uri;
+  const resourceUri = options?.rewriteUri ? options.rewriteUri(canonical.uri) : canonical.uri;
   const visibility = options?.visibility ?? ["model"];
   const metadata: Record<string, unknown> = {
     ui: Object.freeze({ resourceUri, visibility: [...visibility] }),
@@ -532,14 +530,16 @@ export function projectAppSurface(options?: {
   };
 }
 
+/** Delegates to `projectAppSurface()` so all Workspace App metadata derives
+ * from one canonical constructor. */
 export function workspaceAppToolMeta(visibility: readonly ("model" | "app")[] = ["model", "app"]) {
   const key = visibility.join(",");
   const cached = workspaceAppToolMetadata.get(key);
   if (cached) return cached;
-  const metadata = Object.freeze({
-    ui: Object.freeze({ resourceUri: WORKSPACE_APP_URI, visibility: [...visibility] }),
-    ...(visibility.includes("app") ? { "openai/widgetAccessible": true } : {}),
-  });
+  const metadata = projectAppSurface({
+    visibility,
+    includeOpenAiCompatibility: false,
+  }).metadata;
   workspaceAppToolMetadata.set(key, metadata);
   return metadata;
 }

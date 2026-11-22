@@ -2,7 +2,7 @@ import { chmod, lstat, mkdir, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { and, eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
-import { reviewBrowserProfiles } from "../db/schema.js";
+import { reviewBrowserProfiles, reviewBrowserProviderAuth } from "../db/schema.js";
 
 export type ReviewerBrowserMode = "headed" | "headless";
 export type ReviewerBrowserProfileStatus = "stopped" | "starting" | "login_required" | "ready" | "busy" | "recovering" | "blocked";
@@ -68,11 +68,31 @@ function fromRow(row: typeof reviewBrowserProfiles.$inferSelect): ReviewerBrowse
   };
 }
 
+export interface ReviewerBrowserProviderAuth {
+  profileId: string;
+  provider: string;
+  authState: ReviewerBrowserAuthState;
+  authRevision: number;
+  accountIdentitySha256?: string;
+  accountIdentityAssurance: "verified" | "unverified";
+  lastVerifiedAt?: string;
+}
+
 export interface ReviewerBrowserProfileStore {
   create(input: { id: string; ownerPrincipalId: string; mode?: ReviewerBrowserMode }): ReviewerBrowserProfile;
   get(profileId: string): ReviewerBrowserProfile | undefined;
   listForOwner(ownerPrincipalId: string): ReviewerBrowserProfile[];
   profileDirectory(profileId: string): Promise<string>;
+  getProviderAuth(profileId: string, provider: string): ReviewerBrowserProviderAuth | undefined;
+  upsertProviderAuth(input: {
+    profileId: string;
+    provider: string;
+    authState: ReviewerBrowserAuthState;
+    incrementRevision?: boolean;
+    accountIdentitySha256?: string | null;
+    accountIdentityAssurance?: "verified" | "unverified";
+    verified?: boolean;
+  }): ReviewerBrowserProviderAuth;
   transition(input: {
     profileId: string; expectedGeneration: number; status: ReviewerBrowserProfileStatus;
     mode?: ReviewerBrowserMode; authState?: ReviewerBrowserAuthState; verified?: boolean; browserReady?: boolean;
@@ -81,7 +101,7 @@ export interface ReviewerBrowserProfileStore {
     browserLaunch?: { product: string; remoteDebuggingEnabled: boolean; diagnostic?: string };
   }): ReviewerBrowserProfile;
   /** P1.3: Atomically increment authRevision and commit authenticated state under one generation CAS. */
-  completeAuthentication(input: { profileId: string; expectedGeneration: number }): ReviewerBrowserProfile;
+  completeAuthentication(input: { profileId: string; expectedGeneration: number; provider?: string }): ReviewerBrowserProfile;
   /** Persist verified opaque account identity under generation + authRevision CAS. */
   recordAccountIdentity(input: {
     profileId: string;
@@ -89,6 +109,7 @@ export interface ReviewerBrowserProfileStore {
     expectedAuthRevision: number;
     accountIdentitySha256?: string;
     assurance: "verified" | "unverified";
+    provider?: string;
   }): ReviewerBrowserProfile;
 }
 
@@ -96,6 +117,51 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
   const profileRoot = join(resolve(stateDir), "reviewer-browser", "profiles");
   const assertId = (value: string) => {
     if (!PROFILE_ID.test(value)) throw new Error("Reviewer browser profile IDs must be lowercase names using letters, digits, and hyphens.");
+  };
+  const fromProviderAuthRow = (row: typeof reviewBrowserProviderAuth.$inferSelect): ReviewerBrowserProviderAuth => ({
+    profileId: row.profileId,
+    provider: row.provider,
+    authState: row.authState as ReviewerBrowserAuthState,
+    authRevision: row.authRevision,
+    accountIdentitySha256: row.accountIdentitySha256 ?? undefined,
+    accountIdentityAssurance: row.accountIdentityAssurance === "verified" ? "verified" : "unverified",
+    lastVerifiedAt: row.lastVerifiedAt ?? undefined,
+  });
+  const syncProviderAuth = (input: {
+    profileId: string;
+    provider: string;
+    authState: ReviewerBrowserAuthState;
+    authRevision: number;
+    accountIdentitySha256?: string | null;
+    accountIdentityAssurance?: "verified" | "unverified";
+    lastVerifiedAt?: string | null;
+    now: string;
+  }) => {
+    const existing = database.db.select().from(reviewBrowserProviderAuth)
+      .where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, input.provider)))
+      .get();
+    if (existing) {
+      database.db.update(reviewBrowserProviderAuth).set({
+        authState: input.authState,
+        authRevision: input.authRevision,
+        ...(input.accountIdentitySha256 !== undefined ? { accountIdentitySha256: input.accountIdentitySha256 } : {}),
+        ...(input.accountIdentityAssurance !== undefined ? { accountIdentityAssurance: input.accountIdentityAssurance } : {}),
+        ...(input.lastVerifiedAt !== undefined ? { lastVerifiedAt: input.lastVerifiedAt } : {}),
+        updatedAt: input.now,
+      }).where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, input.provider))).run();
+    } else {
+      database.db.insert(reviewBrowserProviderAuth).values({
+        profileId: input.profileId,
+        provider: input.provider,
+        authState: input.authState,
+        authRevision: input.authRevision,
+        accountIdentitySha256: input.accountIdentitySha256 ?? null,
+        accountIdentityAssurance: input.accountIdentityAssurance ?? "unverified",
+        lastVerifiedAt: input.lastVerifiedAt ?? null,
+        createdAt: input.now,
+        updatedAt: input.now,
+      }).run();
+    }
   };
   return {
     create(input) {
@@ -118,6 +184,16 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
         createdAt: now,
         updatedAt: now,
       }).run();
+      syncProviderAuth({
+        profileId: input.id,
+        provider: "chatgpt",
+        authState: "unknown",
+        authRevision: 1,
+        accountIdentitySha256: null,
+        accountIdentityAssurance: "unverified",
+        lastVerifiedAt: null,
+        now,
+      });
       return fromRow(database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, input.id)).get()!);
     },
     get(profileId) {
@@ -127,6 +203,56 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
     },
     listForOwner(ownerPrincipalId) {
       return database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.ownerPrincipalId, ownerPrincipalId)).all().map(fromRow);
+    },
+    getProviderAuth(profileId, provider) {
+      assertId(profileId);
+      const normProvider = provider.trim().toLowerCase();
+      if (!normProvider) return undefined;
+      const row = database.db.select().from(reviewBrowserProviderAuth)
+        .where(and(eq(reviewBrowserProviderAuth.profileId, profileId), eq(reviewBrowserProviderAuth.provider, normProvider)))
+        .get();
+      if (row) return fromProviderAuthRow(row);
+      if (normProvider === "chatgpt") {
+        const legacy = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, profileId)).get();
+        if (legacy) {
+          return {
+            profileId: legacy.id,
+            provider: "chatgpt",
+            authState: legacy.authState as ReviewerBrowserAuthState,
+            authRevision: legacy.authRevision,
+            accountIdentitySha256: legacy.accountIdentitySha256 ?? undefined,
+            accountIdentityAssurance: legacy.accountIdentityAssurance === "verified" ? "verified" : "unverified",
+            lastVerifiedAt: legacy.lastVerifiedAt ?? undefined,
+          };
+        }
+      }
+      return undefined;
+    },
+    upsertProviderAuth(input) {
+      assertId(input.profileId);
+      const normProvider = input.provider.trim().toLowerCase();
+      if (!normProvider) throw new Error("Provider name is required.");
+      const now = new Date().toISOString();
+      const existing = database.db.select().from(reviewBrowserProviderAuth)
+        .where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, normProvider)))
+        .get();
+      const nextRevision = existing
+        ? (input.incrementRevision ? existing.authRevision + 1 : existing.authRevision)
+        : 1;
+      syncProviderAuth({
+        profileId: input.profileId,
+        provider: normProvider,
+        authState: input.authState,
+        authRevision: nextRevision,
+        accountIdentitySha256: input.accountIdentitySha256,
+        accountIdentityAssurance: input.accountIdentityAssurance,
+        lastVerifiedAt: input.verified ? now : (existing?.lastVerifiedAt ?? null),
+        now,
+      });
+      const updated = database.db.select().from(reviewBrowserProviderAuth)
+        .where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, normProvider)))
+        .get()!;
+      return fromProviderAuthRow(updated);
     },
     async profileDirectory(profileId) {
       assertId(profileId);
@@ -169,7 +295,18 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
         updatedAt: now,
       }).where(and(eq(reviewBrowserProfiles.id, current.id), eq(reviewBrowserProfiles.generation, current.generation))).run();
       if (updated.changes !== 1) throw new Error("Reviewer browser profile transition lost its compare-and-swap.");
-      return fromRow(database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, current.id)).get()!);
+      const nextProfile = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, current.id)).get()!;
+      if (input.authState !== undefined || input.verified) {
+        syncProviderAuth({
+          profileId: current.id,
+          provider: "chatgpt",
+          authState: nextProfile.authState as ReviewerBrowserAuthState,
+          authRevision: nextProfile.authRevision,
+          lastVerifiedAt: nextProfile.lastVerifiedAt,
+          now,
+        });
+      }
+      return fromRow(nextProfile);
     },
     completeAuthentication(input) {
       const current = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, input.profileId)).get();
@@ -177,8 +314,9 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
         throw new Error("Reviewer browser profile generation changed concurrently during authentication completion.");
       }
       const now = new Date().toISOString();
+      const nextAuthRevision = current.authRevision + 1;
       const updated = database.db.update(reviewBrowserProfiles).set({
-        authRevision: current.authRevision + 1,
+        authRevision: nextAuthRevision,
         status: "ready",
         authState: "authenticated",
         accountIdentitySha256: null,
@@ -196,6 +334,16 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
       if (updated.changes !== 1) {
         throw new Error("Reviewer browser profile completeAuthentication lost its compare-and-swap.");
       }
+      syncProviderAuth({
+        profileId: current.id,
+        provider: input.provider?.trim().toLowerCase() || "chatgpt",
+        authState: "authenticated",
+        authRevision: nextAuthRevision,
+        accountIdentitySha256: null,
+        accountIdentityAssurance: "unverified",
+        lastVerifiedAt: now,
+        now,
+      });
       return fromRow(database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, current.id)).get()!);
     },
     recordAccountIdentity(input) {
@@ -220,6 +368,16 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
       if (updated.changes !== 1) {
         throw new Error("Reviewer browser profile recordAccountIdentity lost its compare-and-swap.");
       }
+      syncProviderAuth({
+        profileId: current.id,
+        provider: input.provider?.trim().toLowerCase() || "chatgpt",
+        authState: current.authState as ReviewerBrowserAuthState,
+        authRevision: current.authRevision,
+        accountIdentitySha256: sha,
+        accountIdentityAssurance: assurance,
+        lastVerifiedAt: current.lastVerifiedAt,
+        now,
+      });
       return fromRow(database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, current.id)).get()!);
     },
   };

@@ -214,6 +214,52 @@ try {
   });
   assert.equal(staleStatus.qualified, false);
   assert.equal(staleStatus.items.find((i) => i.kind === "webui_round_trip")?.state, "stale");
+
+  // 5. P1 #7/#8: Provider-scoped WebUI subject fingerprint and review_browser_provider_auth
+  //    ensure ChatGPT and Gemini never share receipts or auth revisions on one Chromium profile.
+  const nowIso = new Date().toISOString();
+  db.sqlite.prepare(`
+    insert into review_browser_profiles (id, owner_principal_id, browser_engine, mode, status, auth_state, auth_revision, generation, created_at, updated_at)
+    values ('prof-multi', 'owner-1', 'chromium', 'headed', 'ready', 'authenticated', 2, 1, ?, ?)
+  `).run(nowIso, nowIso);
+  db.sqlite.prepare(`
+    insert into review_browser_provider_auth (profile_id, provider, auth_state, auth_revision, account_identity_assurance, created_at, updated_at)
+    values ('prof-multi', 'chatgpt', 'authenticated', 2, 'verified', ?, ?),
+           ('prof-multi', 'gemini', 'authenticated', 7, 'verified', ?, ?)
+  `).run(nowIso, nowIso, nowIso, nowIso);
+  const chatgptSubject = readCurrentWebUiSubjectMaterial(db.sqlite, {
+    buildId: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+    configuredProfileId: "prof-multi",
+    provider: "chatgpt",
+  });
+  const geminiSubject = readCurrentWebUiSubjectMaterial(db.sqlite, {
+    buildId: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+    configuredProfileId: "prof-multi",
+    provider: "gemini",
+  });
+  assert.equal(chatgptSubject.provider, "chatgpt");
+  assert.equal(chatgptSubject.browserAuthRevision, "2");
+  assert.equal(geminiSubject.provider, "gemini");
+  assert.equal(geminiSubject.browserAuthRevision, "7");
+  assert.notEqual(
+    deriveWebUiSubjectFingerprint(chatgptSubject),
+    deriveWebUiSubjectFingerprint(geminiSubject),
+    "ChatGPT and Gemini must produce distinct WebUI qualification subject fingerprints",
+  );
+  const geminiStatus = evaluateOperationalQualification({
+    db,
+    buildIdentity: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+    configuredProfileId: "prof-multi",
+    webuiProvider: "gemini",
+  });
+  assert.equal(
+    geminiStatus.items.find((i) => i.kind === "webui_round_trip")?.state,
+    "stale",
+    "a ChatGPT WebUI receipt must never qualify Gemini",
+  );
 } finally {
   db.close();
   rmSync(dir, { recursive: true, force: true });

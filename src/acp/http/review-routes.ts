@@ -108,12 +108,16 @@ export function registerReviewRoutes(
 
     const decisionFor = (a: NonNullable<ReturnType<ApprovalRequestManager["get"]>>) => {
       const resolution = a.resolution ?? {};
-      const decision = a.status === "approved" ? "approve" : a.status === "denied" ? "deny" : null;
+      const decision = a.status === "approved"
+        ? "approve"
+        : a.status === "denied"
+          ? (resolution.effect === "changes_requested" ? "changes_requested" : "deny")
+          : null;
       return {
         approval_id: a.approvalId,
         status: a.status,
         decision,
-        option_id: stringPayload(resolution.optionId),
+        option_id: stringPayload(resolution.optionId) ?? null,
         reason: stringPayload(resolution.reason),
       };
     };
@@ -128,29 +132,32 @@ export function registerReviewRoutes(
     const resolution = eventStore
       ? await eventStore.waitForEvent(
           eventSessionId,
-          "approval.resolved",
-          (e: { payload?: Record<string, unknown> }) => e.payload?.approvalId === approval.approvalId,
+          undefined,
+          (e: { type?: string; payload?: Record<string, unknown> }) =>
+            (e.type === "approval.resolved" || e.type === "approval.cancelled")
+            && e.payload?.approvalId === approval.approvalId,
           APPROVAL_WAIT_TIMEOUT_MS,
         )
       : null;
 
-    if (resolution) {
-      const rp = resolution.payload ?? {};
-      res.json({
-        approval_id: approval.approvalId,
-        status: stringPayload(rp.status) ?? (rp.decision === "approve" ? "approved" : "denied"),
-        decision: stringPayload(rp.decision) ?? "deny",
-        option_id: stringPayload(rp.optionId),
-        reason: stringPayload(rp.reason),
-      });
-      return;
-    }
-
-    // Re-check the store in case it resolved outside the event stream, then
-    // (still pending) tell the caller to keep parking. Never fail-closed.
+    // Treat the event as a wake signal and always prefer the durable row so
+    // approved / denied / cancelled states come from one authoritative store.
     const latest = approvalRequests.get(approval.approvalId);
     if (latest && latest.status !== "pending") {
       res.json(decisionFor(latest));
+      return;
+    }
+
+    if (resolution) {
+      const rp = resolution.payload ?? {};
+      const isCancelled = resolution.type === "approval.cancelled" || rp.status === "cancelled";
+      res.json({
+        approval_id: approval.approvalId,
+        status: isCancelled ? "cancelled" : (stringPayload(rp.status) ?? (rp.decision === "approve" ? "approved" : "denied")),
+        decision: isCancelled ? null : (stringPayload(rp.decision) ?? "deny"),
+        option_id: isCancelled ? null : (stringPayload(rp.optionId) ?? null),
+        reason: stringPayload(rp.reason),
+      });
       return;
     }
     res.json({

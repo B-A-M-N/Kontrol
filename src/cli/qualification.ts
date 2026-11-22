@@ -81,10 +81,15 @@ function recomputeSubjectFingerprintIfBound(raw: Record<string, unknown>, kind: 
       hostActionSchemaVersion: HOST_ACTION_SCHEMA_VERSION,
     });
   }
-  if (kind === "webui_round_trip" && raw.browserProfileId) {
+  if ((kind === "webui_round_trip" || kind === "persistent_review_loop") && raw.browserProfileId) {
     return deriveWebUiSubjectFingerprint({
       buildId,
       toolSurfaceVersion,
+      provider: typeof raw.provider === "string"
+        ? raw.provider
+        : typeof evidence.provider === "string"
+          ? evidence.provider
+          : "chatgpt",
       browserProfileId: String(raw.browserProfileId),
       browserAuthRevision: raw.browserAuthRevision ? String(raw.browserAuthRevision) : undefined,
       webuiProjectBindingId: raw.webuiProjectBindingId ? String(raw.webuiProjectBindingId) : undefined,
@@ -961,13 +966,34 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
       throw new Error(`Reply ${replyId} acknowledged_attempt (${replyRow.acknowledged_attempt}) does not match authoritative attempt (${authoritativeRun?.attempt_number})`);
     }
 
-    // Optional Phase 2: sleeping-worker `native-reply-resume` qualification.
-    // Exercises attempt 1 posting a clarification with resumeOnReply=true and
-    // exiting, reviewer replying, ReplyDispatcher resuming attempt 2 via
-    // reply_<id>_rev_<n>_run_<id>_attempt_<n>, and worker acknowledging it
-    // without duplicate attempts.
+    // Determine whether the target worker advertises `native-reply-resume`.
+    // When it does, Phase 2 (sleeping-worker resume) is MANDATORY — never opt-in.
+    let targetAdvertisesSleepingResume = Array.isArray(execution?.capabilities)
+      && (execution.capabilities as unknown[]).includes("native-reply-resume");
+    if (!targetAdvertisesSleepingResume) {
+      const dbCaps = openDatabase(config.stateDir);
+      try {
+        const regRow = typeof execution?.agentId === "string"
+          ? (dbCaps.sqlite.prepare("select capabilities_json from agent_registry where id = ? limit 1").get(execution.agentId) as { capabilities_json?: string | null } | undefined)
+          : (dbCaps.sqlite.prepare("select capabilities_json from agent_registry where name = ? and role = 'agent' limit 1").get(agentName) as { capabilities_json?: string | null } | undefined);
+        if (regRow?.capabilities_json) {
+          const parsedCaps = JSON.parse(regRow.capabilities_json) as unknown;
+          if (Array.isArray(parsedCaps) && parsedCaps.includes("native-reply-resume")) {
+            targetAdvertisesSleepingResume = true;
+          }
+        }
+      } catch {
+        // Ignore malformed capability JSON; explicit --with-sleeping-resume still runs.
+      } finally {
+        dbCaps.close();
+      }
+    }
+
+    // Phase 2: sleeping-worker `native-reply-resume` qualification.
+    // Runs automatically whenever the target worker advertises `native-reply-resume`
+    // (or when explicitly requested via `--with-sleeping-resume`).
     let sleepingResumeEvidence: Record<string, unknown> | undefined;
-    if (args.includes("--with-sleeping-resume")) {
+    if (targetAdvertisesSleepingResume || args.includes("--with-sleeping-resume")) {
       const sleepDispatched = await callMcpTool(client, "submit_to_coding_agent", {
         task: "Post a clarification question with `kontrol worker ask --resume-on-reply --body \"Which region for sleeping resume?\"`, then exit cleanly without blocking on await-reply so ReplyDispatcher resumes you on attempt 2. When resumed on attempt 2, acknowledge the reply via `kontrol worker ack` and complete.",
         workspaceId,
@@ -1034,7 +1060,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
         } | undefined;
         const attempts = srRow?.delivery_run_id
           ? (dbSleep.sqlite.prepare(
-              "select attempt_number, agent_id, dispatch_idempotency_key from acp_dispatch_attempts where run_id = ? order by attempt_number asc",
+              "select attempt_number, agent_id, dispatch_idempotency_key from acp_run_dispatch_attempts where run_id = ? order by attempt_number asc",
             ).all(srRow.delivery_run_id) as Array<{ attempt_number: number; agent_id?: string | null; dispatch_idempotency_key?: string | null }>)
           : [];
         const matchingKeyCount = attempts.filter((a) => a.dispatch_idempotency_key === srRow?.delivery_dispatch_idempotency_key).length;
@@ -1105,6 +1131,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
         acknowledgedRunId: replyRow.acknowledged_run_id,
         acknowledgedAttempt: replyRow.acknowledged_attempt,
         ...(replyRow.acknowledged_actor_id ? { acknowledgedActorId: replyRow.acknowledged_actor_id } : {}),
+        requiresSleepingResume: targetAdvertisesSleepingResume,
         ...(sleepingResumeEvidence ? { sleepingResume: sleepingResumeEvidence } : {}),
         execution,
       },
@@ -1215,6 +1242,61 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     if ("nativeSurfaceActions" in eventsB) throw new Error("Non-native client B unexpectedly received nativeSurfaceActions");
     const authoritativeAgentId = typeof execution?.agentId === "string" ? execution.agentId : "";
     if (!authoritativeAgentId) throw new Error("Live execution is missing authoritative agentId");
+    const authoritativeRunId = typeof execution?.runId === "string" && execution.runId.trim().length > 0
+      ? execution.runId.trim()
+      : undefined;
+    const authoritativeAction = actionsA.find((a) => {
+      const payload = (a.payload ?? {}) as Record<string, unknown>;
+      const actionAgentId = typeof payload.agentId === "string" ? payload.agentId : undefined;
+      const actionRunId = typeof payload.runId === "string" ? payload.runId : undefined;
+      if (actionAgentId !== authoritativeAgentId && a.agent !== authoritativeAgentId) return false;
+      if (authoritativeRunId && actionRunId && actionRunId !== authoritativeRunId) return false;
+      return true;
+    });
+    if (!authoritativeAction) {
+      throw new Error(
+        `No projected nativeSurfaceAction matched authoritative agentId=${authoritativeAgentId}${authoritativeRunId ? ` runId=${authoritativeRunId}` : ""}`,
+      );
+    }
+
+    // 2b. Verify live terminal-control sanitization across the real server path:
+    //     post a reviewer note containing ANSI SGR, OSC 52, and C1 CSI bytes,
+    //     then assert the projected chat.append contains the clean text and zero
+    //     raw control/OSC payloads.
+    const sanitizeSentinel = `ns-sanitize-${Date.now()}`;
+    const rawControlNote = `\u001b[31m${sanitizeSentinel}\u001b[0m \u001b]52;c;ZGF0YQ==\u0007 \u009b2J clean`;
+    const lastCursorBeforeNote = typeof eventsA.lastSeq === "number" ? eventsA.lastSeq : 0;
+    await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
+      hostAction: {
+        action: "kontrol.reviewer.note",
+        text: rawControlNote,
+      },
+      workSessionId,
+      workspaceId,
+      clientMutationId: `qualify-ns-sanitize-${Date.now()}`,
+    });
+    const noteEvents = await callMcpTool(clientA, "await_work_session_events", {
+      sessionId: workSessionId,
+      afterSeq: lastCursorBeforeNote,
+      timeoutMs: 2_000,
+    });
+    const noteActions = (noteEvents.nativeSurfaceActions as NativeSurfaceAction[] | undefined) ?? [];
+    const projectedNote = noteActions.find(
+      (a) => a.action === "chat.append" && typeof a.payload.text === "string" && a.payload.text.includes(sanitizeSentinel),
+    );
+    if (!projectedNote || typeof projectedNote.payload.text !== "string") {
+      throw new Error("Sanitization probe reviewer note was not projected as chat.append");
+    }
+    const sanitizedText = projectedNote.payload.text;
+    if (
+      sanitizedText.includes("\u001b")
+      || sanitizedText.includes("\u0007")
+      || sanitizedText.includes("\u009b")
+      || sanitizedText.includes("52;c;ZGF0YQ==")
+      || !sanitizedText.includes("clean")
+    ) {
+      throw new Error(`Projected nativeSurfaceAction failed terminal sanitization check: ${JSON.stringify(sanitizedText)}`);
+    }
 
     // 3. Exercise real policy approval lifecycle through dispatch_native_surface_host_action
     const askRes = await clientA.callTool({
@@ -1277,6 +1359,12 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       workspaceId,
       clientMutationId: `qualify-ns-approve-${Date.now()}`,
     });
+    const approvalStatusAfter = await callMcpTool(clientA, "get_approval_status", { approvalId });
+    if (approvalStatusAfter.status !== "approved") {
+      throw new Error(
+        `Approval ${approvalId} did not commit to approved status after tui.select_permission (status=${String(approvalStatusAfter.status ?? "missing")})`,
+      );
+    }
 
     // 4. Reply to worker question via dispatch_native_surface_host_action and verify durable worker ack
     const replyRes = await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
@@ -1452,6 +1540,7 @@ export async function runQualifyStatus(
       deploymentProfile: flagValue(args, "--profile") ?? env.KONTROL_DEPLOYMENT_PROFILE,
       requireAgentMessageReceipt: env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
       configuredProfileId: config.webuiBrowserProfileId,
+      webuiProvider: flagValue(args, "--provider") ?? env.KONTROL_WEBUI_PROVIDER,
       workspaceSessionId: flagValue(args, "--workspace-session") ?? env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID,
       targetAgentName: flagValue(args, "--agent") ?? env.KONTROL_QUALIFY_AGENT,
       handoffFrom: flagValue(args, "--from") ?? env.KONTROL_QUALIFY_HANDOFF_FROM,

@@ -765,6 +765,9 @@ export interface NativeSurfaceMessageView {
   agent: string;
   agentId?: string;
   runId?: string;
+  firstSeq: number;
+  lastSeq: number;
+  /** Compatibility alias equal to `lastSeq`. */
   seq: number;
 }
 
@@ -848,6 +851,10 @@ export class NativeSurfaceReducer {
           && last.runId === runId
         ) {
           last.text += text;
+          if (action.seq > last.lastSeq) {
+            last.lastSeq = action.seq;
+            last.seq = action.seq;
+          }
         } else {
           this.state.messages.push({
             role,
@@ -856,6 +863,8 @@ export class NativeSurfaceReducer {
             agent: action.agent,
             ...(agentId ? { agentId } : {}),
             ...(runId ? { runId } : {}),
+            firstSeq: action.seq,
+            lastSeq: action.seq,
             seq: action.seq,
           });
         }

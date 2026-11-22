@@ -197,6 +197,15 @@ export function validateQualificationReceiptEvidence(
     if (typeof evidence.deliveryAttemptNumber === "number" && evidence.deliveryAttemptNumber !== ackAttempt) {
       throw new Error("agent_message_round_trip deliveryAttemptNumber must match acknowledgedAttempt");
     }
+    const execCaps = Array.isArray((evidence.execution as Record<string, unknown> | undefined)?.capabilities)
+      ? ((evidence.execution as Record<string, unknown>).capabilities as unknown[])
+      : [];
+    const requiresSleepingResume = evidence.requiresSleepingResume === true || execCaps.includes("native-reply-resume");
+    if (requiresSleepingResume && evidence.sleepingResume === undefined) {
+      throw new Error(
+        "agent_message_round_trip requires sleepingResume evidence when the target worker declares native-reply-resume",
+      );
+    }
     if (evidence.sleepingResume !== undefined) {
       const sr = evidence.sleepingResume as Record<string, unknown>;
       if (!sr || typeof sr !== "object" || Array.isArray(sr)) {

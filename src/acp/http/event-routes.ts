@@ -394,13 +394,17 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
       // approvalId immediately after create() but BEFORE we await, and the
       // subscription is installed first so a fast human decision can never
       // resolve in the gap between create and wait (lost-wakeup safe).
+      // Wake on BOTH approval.resolved AND approval.cancelled, then reread the
+      // authoritative durable row so cancellation never sleeps until timeout.
       const approvalIdRef: { id?: string } = {};
       const resolutionPromise = wantsDecision
         ? eventStore.waitForEvent(
             eventSessionId,
-            "approval.resolved",
-            (e: { payload?: Record<string, unknown> }) =>
-              approvalIdRef.id !== undefined && e.payload?.approvalId === approvalIdRef.id,
+            undefined,
+            (e: { type?: string; payload?: Record<string, unknown> }) =>
+              (e.type === "approval.resolved" || e.type === "approval.cancelled")
+              && approvalIdRef.id !== undefined
+              && e.payload?.approvalId === approvalIdRef.id,
             APPROVAL_WAIT_TIMEOUT_MS,
           )
         : undefined;
@@ -438,6 +442,23 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
       }
 
       const resolution = await resolutionPromise;
+      const latest = approvalRequests.get(request.approvalId);
+      if (latest && latest.status !== "pending") {
+        const resRecord = latest.resolution ?? {};
+        const decision = latest.status === "approved"
+          ? "approve"
+          : latest.status === "denied"
+            ? (resRecord.effect === "changes_requested" ? "changes_requested" : "deny")
+            : null;
+        res.status(200).json({
+          approval_id: request.approvalId,
+          status: latest.status,
+          decision,
+          option_id: stringPayload(resRecord.optionId) ?? null,
+          reason: stringPayload(resRecord.reason),
+        });
+        return;
+      }
       if (!resolution) {
         // The long-poll window elapsed WITHOUT a human decision. This is NOT a
         // denial — people step away, and (like the CLI coding agents) the tool
@@ -454,11 +475,12 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
         return;
       }
       const rp = resolution.payload ?? {};
+      const isCancelled = resolution.type === "approval.cancelled" || rp.status === "cancelled";
       res.status(200).json({
         approval_id: request.approvalId,
-        status: stringPayload(rp.status) ?? (rp.decision === "approve" ? "approved" : "denied"),
-        decision: stringPayload(rp.decision) ?? "deny",
-        option_id: stringPayload(rp.optionId),
+        status: isCancelled ? "cancelled" : (stringPayload(rp.status) ?? (rp.decision === "approve" ? "approved" : "denied")),
+        decision: isCancelled ? null : (stringPayload(rp.decision) ?? "deny"),
+        option_id: isCancelled ? null : (stringPayload(rp.optionId) ?? null),
         reason: stringPayload(rp.reason),
       });
       return;

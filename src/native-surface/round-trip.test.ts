@@ -240,6 +240,16 @@ try {
     status: "running",
   });
   const runId = run.runId;
+  registry.beginDispatchAttempt({
+    key: `dispatch_${runId}_attempt_1`,
+    runId,
+    agentId,
+    attemptNumber: 1,
+  });
+  registry.updateDispatchAttempt(`dispatch_${runId}_attempt_1`, {
+    status: "accepted",
+    remoteRunId: `remote_${runId}`,
+  });
   registry.close();
 
   const adapterRes = await fetch(`${baseUrl}/acp/runs/${encodeURIComponent(runId)}/events`, {
@@ -539,8 +549,10 @@ try {
   assert.equal(cancelledApproval?.optionId, undefined);
   assert.equal(cancelledApproval?.effect, undefined);
 
-  // 4g. Worker posts clarification message; TUI replies via tui.submit_prompt
-  //     (with messageId); worker acknowledges exact reply; tui.cancel_turn fails closed!
+  // 4g. Worker posts clarification message; untargeted tui.submit_prompt MUST fail
+  //     closed with worker_not_promptable (never silently answering open questions or
+  //     abusing agent_message_replies); targeted tui.submit_prompt (with messageId)
+  //     succeeds; worker acknowledges exact reply; tui.cancel_turn fails closed!
   const msgManager = createAgentMessageManager(dbHandle);
   const agentMsg = msgManager.post({
     workSessionId,
@@ -551,6 +563,201 @@ try {
     body: "Should we use SQLite?",
   });
   const agentMsgId = agentMsg.id;
+
+  // Adversarial P0 #1: untargeted prompt without messageId MUST NOT match open question
+  // and MUST NOT fabricate synthetic clarification_request / reply rows.
+  const untargetedPromptRes = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "tui.submit_prompt",
+        agent: "hermes-live",
+        text: "Untargeted unsolicited prompt",
+      },
+      workSessionId,
+      workspaceId,
+    },
+  });
+  assert.equal(untargetedPromptRes.payload?.result?.isError, true, "untargeted tui.submit_prompt must fail closed");
+  assert.equal(
+    untargetedPromptRes.payload?.result?.structuredContent?.reason,
+    "worker_not_promptable",
+    "untargeted tui.submit_prompt must fail with worker_not_promptable",
+  );
+  // Verify the open question was NOT silently answered by the untargeted prompt
+  assert.equal(
+    (dbHandle.sqlite.prepare("select count(*) as cnt from agent_message_replies where message_id = ?").get(agentMsgId) as { cnt?: number } | undefined)?.cnt,
+    0,
+    "untargeted prompt must never write a reply row for an open clarification message",
+  );
+
+  // Adversarial P1 #9: upstream hostAction.requestId derives mutation idempotency when
+  // outer clientMutationId is omitted, and rejects conflicting replay content!
+  const reqIdNote1 = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "kontrol.reviewer.note",
+        requestId: "req-note-idem-1",
+        text: "Idempotent note via requestId",
+      },
+      workSessionId,
+      workspaceId,
+    },
+  });
+  assert.notEqual(reqIdNote1.payload?.result?.isError, true, `requestId note 1 failed: ${JSON.stringify(reqIdNote1.payload)}`);
+  const reqIdNote1MsgId = reqIdNote1.payload?.result?.structuredContent?.messageId as string;
+  assert.ok(reqIdNote1MsgId);
+  const reqIdNoteReplay = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "kontrol.reviewer.note",
+        requestId: "req-note-idem-1",
+        text: "Idempotent note via requestId",
+      },
+      workSessionId,
+      workspaceId,
+    },
+  });
+  assert.notEqual(reqIdNoteReplay.payload?.result?.isError, true);
+  assert.equal(
+    reqIdNoteReplay.payload?.result?.structuredContent?.messageId,
+    reqIdNote1MsgId,
+    "identical hostAction.requestId replay must return the cached receipt",
+  );
+  const reqIdNoteConflict = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "kontrol.reviewer.note",
+        requestId: "req-note-idem-1",
+        text: "DIFFERENT note text under same requestId",
+      },
+      workSessionId,
+      workspaceId,
+    },
+  });
+  assert.equal(reqIdNoteConflict.payload?.result?.isError, true, "reusing hostAction.requestId with different payload must fail");
+
+  // Adversarial P1 #3: generic ACP permission long-poll (POST /acp/runs/:id/events with
+  // approval_requested AND GET /acp/approvals/:id/decision) MUST wake IMMEDIATELY on
+  // cancel_permission with { status: "cancelled", decision: null, option_id: null }!
+  const acpPermPromise = fetch(`${baseUrl}/acp/runs/${encodeURIComponent(runId)}/events`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${agentSecret}`,
+      "x-kontrol-agent-id": agentId,
+      "x-kontrol-agent-credential": agentCredential,
+    },
+    body: JSON.stringify({
+      type: "approval_requested",
+      work_session_id: workSessionId,
+      attempt_number: 1,
+      payload: {
+        approval_id: "apr_acp_cancel_wakeup",
+        tool_name: "bash",
+        summary: "Run long-poll cancel wakeup test",
+        command: "echo wake-me",
+        options: [
+          { option_id: "allow_once", name: "Allow once", kind: "allow_once" },
+          { option_id: "reject_once", name: "Reject", kind: "reject_once" },
+        ],
+      },
+    }),
+  });
+  // Wait for the approval_requested row to appear, then present/ack/cancel via native surface!
+  let acpCancelApprovalId: string | undefined;
+  let acpCancelPres: { workspaceId?: string; reviewerContextId?: string; deliveryCorrelationId?: string } | undefined;
+  for (let i = 0; i < 30; i++) {
+    const poll = await modernRpc("tui-instance-A", "tools/call", {
+      name: "await_work_session_events",
+      arguments: { sessionId: workSessionId, afterSeq: 0, timeoutMs: 1000 },
+    });
+    const open = ((poll.payload?.result?.structuredContent?.nativeSurfaceActions ?? []) as NativeSurfaceAction[])
+      .find((a) => a.action === "approval.open" && a.payload.command === "echo wake-me");
+    if (open && typeof open.payload.approvalId === "string") {
+      acpCancelApprovalId = open.payload.approvalId;
+      acpCancelPres = open.payload.presentation as typeof acpCancelPres;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(acpCancelApprovalId, "ACP approval_requested must project as approval.open");
+  assert.ok(acpCancelPres?.workspaceId && acpCancelPres.reviewerContextId && acpCancelPres.deliveryCorrelationId);
+  const acpPresented = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "kontrol.approval.present",
+        approvalId: acpCancelApprovalId,
+        workspaceId: acpCancelPres.workspaceId,
+        reviewerContextId: acpCancelPres.reviewerContextId,
+        uiGeneration: "tui-gen-acp-cancel",
+        deliveryCorrelationId: acpCancelPres.deliveryCorrelationId,
+      },
+      workspaceId,
+    },
+  });
+  const acpPresCorrId = acpPresented.payload?.result?.structuredContent?.presentation?.presentationCorrelationId as string;
+  assert.ok(acpPresCorrId);
+  await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "kontrol.approval.acknowledge",
+        approvalId: acpCancelApprovalId,
+        workspaceId: acpCancelPres.workspaceId,
+        reviewerContextId: acpCancelPres.reviewerContextId,
+        uiGeneration: "tui-gen-acp-cancel",
+        deliveryCorrelationId: acpCancelPres.deliveryCorrelationId,
+        presentationCorrelationId: acpPresCorrId,
+      },
+      workspaceId,
+    },
+  });
+  const decisionPollPromise = fetch(`${baseUrl}/acp/approvals/${encodeURIComponent(acpCancelApprovalId)}/decision?wait_ms=30000`, {
+    method: "GET",
+    headers: {
+      authorization: `Bearer ${agentSecret}`,
+      "x-kontrol-agent-id": agentId,
+      "x-kontrol-agent-credential": agentCredential,
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  const acpCancelStartedAt = Date.now();
+  const acpCancelRes = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "cancel_permission",
+        agent: "hermes-live",
+        permissionId: acpCancelApprovalId,
+        workspaceId: acpCancelPres.workspaceId,
+        uiGeneration: "tui-gen-acp-cancel",
+        deliveryCorrelationId: acpCancelPres.deliveryCorrelationId,
+        presentationCorrelationId: acpPresCorrId,
+        reason: "Reviewer cancelled ACP permission",
+      },
+      workSessionId,
+      workspaceId,
+    },
+  });
+  assert.notEqual(acpCancelRes.payload?.result?.isError, true, `ACP cancel_permission failed: ${JSON.stringify(acpCancelRes.payload)}`);
+  const [acpEventHttpRes, acpDecisionHttpRes] = await Promise.all([acpPermPromise, decisionPollPromise]);
+  const wakeupElapsedMs = Date.now() - acpCancelStartedAt;
+  assert.ok(wakeupElapsedMs < 5_000, `ACP long-poll cancellation wakeup took too long: ${wakeupElapsedMs}ms`);
+  assert.equal(acpEventHttpRes.status, 200);
+  const acpEventBody = await acpEventHttpRes.json() as Record<string, unknown>;
+  assert.equal(acpEventBody.status, "cancelled");
+  assert.equal(acpEventBody.decision, null);
+  assert.equal(acpEventBody.option_id, null);
+  assert.equal(acpDecisionHttpRes.status, 200);
+  const acpDecisionBody = await acpDecisionHttpRes.json() as Record<string, unknown>;
+  assert.equal(acpDecisionBody.status, "cancelled");
+  assert.equal(acpDecisionBody.decision, null);
+  assert.equal(acpDecisionBody.option_id, null);
 
   const replyRes = await modernRpc("tui-instance-A", "tools/call", {
     name: NATIVE_SURFACE_DISPATCH_TOOL,
@@ -578,6 +785,46 @@ try {
   });
   assert.equal(ackedReply.reply.status, "acknowledged");
   assert.ok(ackedReply.reply.acknowledgedAt);
+
+  // Adversarial P0 #2: uncommitted session.handoff MUST fail closed with handoff_uncommitted
+  // even when caller supplies the previous agent name (no fallback masking handoff fences!).
+  dbHandle.sqlite.prepare(
+    "insert into event_log (id, session_id, type, payload, created_at) values (?, ?, ?, ?, ?)",
+  ).run(
+    "evt_uncommitted_handoff_1",
+    workSessionId,
+    "session.handoff",
+    JSON.stringify({
+      runId,
+      transferId: "xfer-uncommitted-1",
+      fromAgent: "hermes-live",
+      toAgent: "dest-agent",
+      sourceAgentId: agentId,
+      destinationAgentId: "agent-dest-uncommitted",
+    }),
+    new Date().toISOString(),
+  );
+  const uncommittedHandoffRes = await modernRpc("tui-instance-A", "tools/call", {
+    name: NATIVE_SURFACE_DISPATCH_TOOL,
+    arguments: {
+      hostAction: {
+        action: "tui.submit_prompt",
+        agent: "hermes-live",
+        text: "Attempt to bypass uncommitted handoff",
+        messageId: agentMsgId,
+      },
+      workSessionId,
+      workspaceId,
+    },
+  });
+  assert.equal(uncommittedHandoffRes.payload?.result?.isError, true, "uncommitted handoff must block dispatch");
+  assert.equal(
+    uncommittedHandoffRes.payload?.result?.structuredContent?.reason,
+    "handoff_uncommitted",
+    `expected handoff_uncommitted, got: ${JSON.stringify(uncommittedHandoffRes.payload?.result?.structuredContent)}`,
+  );
+  // Clean up synthetic uncommitted handoff event so subsequent replay checks remain clean
+  dbHandle.sqlite.prepare("delete from event_log where id = ?").run("evt_uncommitted_handoff_1");
 
   const cancelRes = await modernRpc("tui-instance-A", "tools/call", {
     name: NATIVE_SURFACE_DISPATCH_TOOL,

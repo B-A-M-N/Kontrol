@@ -159,6 +159,7 @@ const migrations: Migration[] = [
   { version: 134, name: "execution-identity-source", up: migrateExecutionIdentitySource },
   { version: 135, name: "qualification-receipt-assurance-class", up: migrateQualificationReceiptAssuranceClass },
   { version: 136, name: "corrective-qualification-receipt-assurance", up: migrateCorrectiveQualificationReceiptAssurance },
+  { version: 137, name: "review-browser-provider-auth", up: migrateReviewBrowserProviderAuth },
 ];
 
 function migrateWorkspaceGoals(sqlite: Database.Database): void {
@@ -3036,4 +3037,45 @@ function migrateWebUiProjectTurnPolicyAndRoutePurpose(sqlite: Database.Database)
   addColumnIfMissing(sqlite, "webui_project_bindings", "account_identity_assurance", "text not null default 'unverified'");
   addColumnIfMissing(sqlite, "webui_project_bindings", "provisioning_holder_id", "text");
   addColumnIfMissing(sqlite, "webui_project_bindings", "provisioning_lease_expires_at", "text");
+}
+
+function migrateReviewBrowserProviderAuth(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists review_browser_provider_auth (
+      profile_id text not null references review_browser_profiles(id) on delete cascade,
+      provider text not null,
+      auth_state text not null default 'unknown',
+      auth_revision integer not null default 1,
+      account_identity_sha256 text,
+      account_identity_assurance text not null default 'unverified',
+      last_verified_at text,
+      created_at text not null,
+      updated_at text not null,
+      primary key (profile_id, provider)
+    );
+    create index if not exists review_browser_provider_auth_provider_idx
+      on review_browser_provider_auth(provider, auth_state);
+    insert or ignore into review_browser_provider_auth (
+      profile_id,
+      provider,
+      auth_state,
+      auth_revision,
+      account_identity_sha256,
+      account_identity_assurance,
+      last_verified_at,
+      created_at,
+      updated_at
+    )
+    select
+      id,
+      'chatgpt',
+      auth_state,
+      auth_revision,
+      account_identity_sha256,
+      account_identity_assurance,
+      last_verified_at,
+      created_at,
+      updated_at
+    from review_browser_profiles;
+  `);
 }

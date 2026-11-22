@@ -250,6 +250,63 @@ const validMsgReceipt = store.record({
 assert.equal(validMsgReceipt.status, "passed");
 assert.ok(store.hasCurrent({ kind: "agent_message_round_trip", buildId, subjectFingerprint: subject }));
 
+// 3c. P1 #5 regression: when the target worker advertises `native-reply-resume`
+// (or requiresSleepingResume=true), sleepingResume evidence is MANDATORY!
+assert.throws(
+  () => store.record({
+    kind: "agent_message_round_trip",
+    buildId,
+    serverVersion: "1.0.4",
+    toolSurfaceVersion: "surface-v1",
+    subjectFingerprint: subject,
+    status: "passed",
+    evidence: {
+      messageId: "msg-sr-1",
+      replyId: "rep-sr-1",
+      replyAcknowledged: true,
+      postedAt: "2026-11-22T10:00:00.000Z",
+      replyCommittedAt: "2026-11-22T10:00:01.000Z",
+      acknowledgedAt: "2026-11-22T10:00:02.000Z",
+      acknowledgedRunId: "run-sr-1",
+      acknowledgedAttempt: 1,
+      execution: { capabilities: ["native-reply-resume"] },
+    },
+  }),
+  /sleepingResume evidence/,
+  "agent_message_round_trip must reject missing sleepingResume when worker declares native-reply-resume",
+);
+const validSleepingResumeReceipt = store.record({
+  kind: "agent_message_round_trip",
+  buildId,
+  serverVersion: "1.0.4",
+  toolSurfaceVersion: "surface-v1",
+  subjectFingerprint: subject,
+  status: "passed",
+  evidence: {
+    messageId: "msg-sr-2",
+    replyId: "rep-sr-2",
+    replyAcknowledged: true,
+    postedAt: "2026-11-22T10:00:00.000Z",
+    replyCommittedAt: "2026-11-22T10:00:01.000Z",
+    acknowledgedAt: "2026-11-22T10:00:02.000Z",
+    acknowledgedRunId: "run-sr-2",
+    acknowledgedAttempt: 1,
+    requiresSleepingResume: true,
+    execution: { capabilities: ["native-reply-resume"] },
+    sleepingResume: {
+      originalAttempt: 1,
+      resumedAttempt: 2,
+      deliveryDispatchIdempotencyKey: "reply_sr_2_rev_1_run_2_attempt_2",
+      deliveryRunId: "run-sr-2",
+      destinationAgentId: "agent-hermes",
+      acknowledgedRunId: "run-sr-2",
+      acknowledgedAttempt: 2,
+      noDuplicateAttempt: true,
+    },
+  },
+});
+assert.equal(validSleepingResumeReceipt.status, "passed");
+
 sqlite.close();
 
 // 4. Migration 134 -> 135 -> 136 regression: preexisting receipts MUST become

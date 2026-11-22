@@ -38,6 +38,7 @@ export interface ReviewerJobClaim {
   webuiProjectBindingId?: string;
   webuiProjectBinding?: {
     id: string;
+    provider: string;
     workspaceProjectId?: string;
     revision?: number;
     webuiProjectKey?: string;
@@ -648,6 +649,7 @@ export function createReviewerJobStore(
             webuiProjectBindingId: projectBinding.id,
             webuiProjectBinding: {
               id: projectBinding.id,
+              provider: projectBinding.provider,
               workspaceProjectId: projectBinding.workspaceProjectId,
               revision: projectBinding.revision,
               webuiProjectKey: projectBinding.webuiProjectKey ?? undefined,

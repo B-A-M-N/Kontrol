@@ -905,6 +905,86 @@ try {
     assert.equal(secondBaseline, true, "separate conversation entered while the first conversation's baseline was held");
     await dispatcher.stopAndDrain();
   }
+
+  // Multi-provider driver contract & provider-scoped browser auth (P1 #6/#7/#8)
+  {
+    const { createDefaultWebUiProviderRegistry } = await import("./chatgpt-provider-driver.js");
+    const registry = createDefaultWebUiProviderRegistry();
+    assert.deepEqual(registry.listProviders(), ["chatgpt"]);
+    assert.throws(() => registry.require("gemini"), /Unsupported WebUI browser provider/);
+    const chatgptDriver = registry.require("chatgpt");
+    const fakeCdp = {
+      async send(method: string) {
+        if (method === "Runtime.evaluate") {
+          return {
+            result: {
+              value: {
+                url: "https://chatgpt.com/g/g-p-proj123456/project",
+                title: "Kontrol Project",
+                loginWall: false,
+                hasProjectSurface: true,
+                memoryMode: "project_only",
+                sharingStatus: "private",
+                safeAccountId: "acct_12345",
+              },
+            },
+          };
+        }
+        return {};
+      },
+    } as any;
+    const obs = await chatgptDriver.inspectCurrentProject({
+      context: {
+        profileId: "prof-1",
+        browserGeneration: 3,
+        cdp: fakeCdp,
+        targetId: "tab-1",
+        sessionId: "sess-1",
+      },
+      authRevision: 5,
+    });
+    assert.equal(obs.provider, "chatgpt");
+    assert.equal(obs.verified, true);
+    assert.equal(obs.projectId, "g-p-proj123456");
+    assert.equal(obs.memoryMode, "project_only");
+    assert.equal(obs.sharingStatus, "private");
+    assert.equal(obs.accountIdentityAssurance, "verified");
+    assert.equal(obs.authRevision, 5);
+    assert.ok(obs.projectFingerprint && obs.projectFingerprint.length === 64);
+
+    // Provider-scoped auth table tracks independent revisions per provider on one profile
+    const providerAuthDb = openDatabase(join(root, "provider-auth-state"));
+    try {
+      const store = createReviewerBrowserProfileStore(providerAuthDb, join(root, "provider-auth-state"));
+      store.create({ id: "prof-multi", ownerPrincipalId: "reviewer-1" });
+      store.transition({ profileId: "prof-multi", expectedGeneration: 0, status: "starting" });
+      store.completeAuthentication({ profileId: "prof-multi", expectedGeneration: 1 });
+      assert.equal(store.getProviderAuth("prof-multi", "chatgpt")?.authRevision, 2);
+      assert.equal(store.getProviderAuth("prof-multi", "chatgpt")?.authState, "authenticated");
+      assert.equal(store.getProviderAuth("prof-multi", "gemini"), undefined);
+      store.upsertProviderAuth({
+        profileId: "prof-multi",
+        provider: "gemini",
+        authState: "authenticated",
+        verified: true,
+        accountIdentitySha256: "d".repeat(64),
+        accountIdentityAssurance: "verified",
+      });
+      assert.equal(store.getProviderAuth("prof-multi", "gemini")?.authRevision, 1);
+      assert.equal(store.getProviderAuth("prof-multi", "gemini")?.accountIdentityAssurance, "verified");
+      store.upsertProviderAuth({
+        profileId: "prof-multi",
+        provider: "gemini",
+        authState: "authenticated",
+        incrementRevision: true,
+        verified: true,
+      });
+      assert.equal(store.getProviderAuth("prof-multi", "gemini")?.authRevision, 2);
+      assert.equal(store.getProviderAuth("prof-multi", "chatgpt")?.authRevision, 2);
+    } finally {
+      providerAuthDb.close();
+    }
+  }
 } finally {
   await rm(root, { recursive: true, force: true });
 }

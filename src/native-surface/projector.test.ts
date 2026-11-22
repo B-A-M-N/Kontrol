@@ -558,6 +558,29 @@ function makeEvent(overrides: Partial<KontrolSurfaceSourceEvent>): KontrolSurfac
     cap,
   );
   assert.deepEqual(filtered.map((a) => a.action), ["chat.append"]);
+
+  // Merged streaming chunks preserve firstSeq and advance lastSeq (and seq)
+  const chunkStore = new NativeSurfaceStore();
+  chunkStore.applyMany([
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 10, id: "c1", type: "agent.run.output_delta", payload: { text: "Hello " } })),
+    ...projectKontrolEventToNativeSurface(makeEvent({ seq: 11, id: "c2", type: "agent.run.output_delta", payload: { text: "world" } })),
+  ]);
+  const chunkView = chunkStore.getSession("ws_123")!;
+  assert.equal(chunkView.messages.length, 1);
+  assert.equal(chunkView.messages[0].text, "Hello world");
+  assert.equal(chunkView.messages[0].firstSeq, 10);
+  assert.equal(chunkView.messages[0].lastSeq, 11);
+  assert.equal(chunkView.messages[0].seq, 11);
+
+  // projectAppSurface uses rewriteUri callback (never raw namespace string concat)
+  const { projectAppSurface, WORKSPACE_APP_URI } = await import("../workspace-app-resource.js");
+  const expectedProjected = WORKSPACE_APP_URI.replace("ui://kontrol/", "ui://gateway/kontrol/");
+  const rewritten = projectAppSurface({
+    rewriteUri: (uri) => uri.replace("ui://kontrol/", "ui://gateway/kontrol/"),
+  });
+  assert.equal(rewritten.resourceUri, expectedProjected);
+  assert.equal((rewritten.metadata.ui as Record<string, unknown>).resourceUri, expectedProjected);
+  assert.equal(rewritten.metadata["openai/outputTemplate"], expectedProjected);
 }
 
 console.log("native-surface projector.test.ts: all assertions passed");
