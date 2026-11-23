@@ -84,6 +84,8 @@ try {
       PATH: process.env.PATH,
       HOME: root,
       KONTROL_CONFIG_DIR: cfgDir,
+      CONTROL_PLANE_API_KEY: "cp-key-for-tunnel-client",
+      CONTROL_PLANE_ORGANIZATION_ID: "org-test",
       KONTROL_TUNNEL_REVIEWER_SECRET: "human-secret-must-not-leak",
       KONTROL_ACP_REVIEWER_SECRET: "acp-rev-must-not-leak",
       KONTROL_ACP_AGENT_SECRET: "acp-agent-must-not-leak",
@@ -92,6 +94,8 @@ try {
       KONTROL_DIAGNOSTICS_SECRET: "diag-must-not-leak",
     });
     assert.ok((childEnv.KONTROL_WEBUI_REVIEWER_SECRET?.length ?? 0) >= 32);
+    assert.equal(childEnv.CONTROL_PLANE_API_KEY, "cp-key-for-tunnel-client");
+    assert.equal(childEnv.CONTROL_PLANE_ORGANIZATION_ID, "org-test");
     assert.equal(childEnv.KONTROL_TUNNEL_REVIEWER_SECRET, undefined);
     assert.equal(childEnv.KONTROL_ACP_REVIEWER_SECRET, undefined);
     assert.equal(childEnv.KONTROL_ACP_AGENT_SECRET, undefined);

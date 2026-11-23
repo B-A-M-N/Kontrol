@@ -55,6 +55,9 @@ const WEBUI_TUNNEL_PASSTHROUGH_ENV = [
   "http_proxy",
   "https_proxy",
   "no_proxy",
+  // OpenAI Secure MCP Tunnel control-plane client credentials (never Kontrol human/ACP/OAuth secrets).
+  "CONTROL_PLANE_API_KEY",
+  "CONTROL_PLANE_ORGANIZATION_ID",
 ] as const;
 
 /**
