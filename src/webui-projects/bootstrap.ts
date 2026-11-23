@@ -131,6 +131,7 @@ export function createWebUiReviewBootstrap(
         mode: plan.conversationMode,
         purpose,
         maxReviewRounds,
+        settlementMode: options?.settlementMode ?? "reviewer_only",
         deliveryTransport: "native_cdp",
         browserProfileId: plan.browserProfileId,
         webuiProjectBindingId: plan.webuiProjectBindingId,

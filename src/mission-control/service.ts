@@ -191,7 +191,10 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
         missionLedger.createWorkOrder(mission.id, created.id, input.workOrder ?? { objectiveForThisTurn: input.objective });
         if (effectiveDecisionMode === "webui_guarded" && ports.webuiReviewBootstrap && webuiPlan !== undefined) {
           try {
-            await ports.webuiReviewBootstrap.attachToWorkSession(created.id, webuiPlan);
+            await ports.webuiReviewBootstrap.attachToWorkSession(created.id, webuiPlan, {
+              purpose: "supervisor_transport",
+              settlementMode: "reviewer_only",
+            });
           } catch (bootstrapError) {
             const msg = errorText(bootstrapError);
             eventStore.appendEvent({

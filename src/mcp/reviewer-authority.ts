@@ -82,6 +82,21 @@ export function resolveReviewerAuthority(config: ReviewerAuthorityConfig): Revie
   const correlation = ctx?.approvalCorrelationId?.trim();
   const globalAllowed = Boolean(config.globalRecoveryAllowed || ctx?.globalRecoveryCapability);
 
+  // A presented scoped/review-thread context always narrows authority. An
+  // explicit global recovery grant wins over the generic transport owner only
+  // when no scoped capability was presented for this request.
+  const scopedContextPresented = ctx?.reviewerContextScope === "scoped"
+    || ctx?.reviewerContextScope === "review_thread"
+    || (ctx?.reviewerContextScope !== "global_recovery"
+      && Boolean(trustedOwner || correlation || ctx?.reviewerContextId?.trim()));
+  if (globalAllowed && !principal && !scopedContextPresented) {
+    return { kind: "none", reason: "reviewer_identity_unavailable" };
+  }
+  if (globalAllowed && Boolean(principal) && !scopedContextPresented
+    && (ctx?.reviewerContextScope === "global_recovery" || !ctx?.reviewerContextScope)) {
+    return { kind: "global_recovery", principalId: principal, ownerContextId: undefined };
+  }
+
   // Legacy stateful transport: the persistent server-issued session id is the
   // scope. A stateful reviewer with no trusted scoped context and explicit
   // global capability (or legacy local stateful transport) keeps its
@@ -94,12 +109,6 @@ export function resolveReviewerAuthority(config: ReviewerAuthorityConfig): Revie
       mcpSessionId: transport,
       ownerContextId,
     };
-  }
-
-  // Explicit global-recovery capability (when issued as global_recovery scope)
-  // grants global_recovery authority rather than narrowing to a single context.
-  if (globalAllowed && ctx?.reviewerContextScope === "global_recovery") {
-    return { kind: "global_recovery", principalId: principal, ownerContextId: undefined };
   }
 
   // Modern stateless transport: scope ONLY by a server-issued trusted review
@@ -124,7 +133,7 @@ export function resolveReviewerAuthority(config: ReviewerAuthorityConfig): Revie
 
   // No scoped identity. Global recovery is allowed ONLY via an explicit
   // global-recovery capability (never inferred from missing context).
-  if (globalAllowed) {
+  if (globalAllowed && !scopedContextPresented) {
     return { kind: "global_recovery", principalId: principal, ownerContextId: undefined };
   }
   return { kind: "none", reason: "review_context_missing" };

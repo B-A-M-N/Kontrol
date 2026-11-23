@@ -29,6 +29,29 @@ try {
   });
   assert.equal(configured.status, "active");
   assert.equal(configured.completedReviewRounds, 0);
+  assert.equal(configured.settlementMode, "reviewer_only", "existing routes default to reviewer-only settlement");
+  db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values ('wsess-client-route', 'ws-route', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run();
+  const clientSettlementRoute = routes.configure({
+    workSessionId: "wsess-client-route", ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+    enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+    purpose: "review_loop", deliveryTransport: "native_cdp", browserProfileId: "chatgpt-reviewer",
+    webuiProvider: "chatgpt",
+    settlementMode: "delivery_scoped_client",
+  });
+  assert.equal(clientSettlementRoute.settlementMode, "delivery_scoped_client", "client capability issuance requires an explicit route opt-in");
+  for (const [workSessionId, invalid] of [
+    ["wsess-client-route-mcp", { deliveryTransport: "mcp_app" }],
+    ["wsess-client-route-supervisor", { purpose: "supervisor_transport" }],
+    ["wsess-client-route-gemini", { webuiProvider: "gemini" }],
+  ] as const) {
+    db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values (?, 'ws-route', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run(workSessionId);
+    assert.throws(() => routes.configure({
+      workSessionId, ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+      enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+      purpose: "review_loop", deliveryTransport: "native_cdp", browserProfileId: "chatgpt-reviewer",
+      settlementMode: "delivery_scoped_client", ...invalid,
+    }), /delivery_scoped_client settlement requires native_cdp delivery, review_loop purpose, and the ChatGPT WebUI provider/i);
+  }
 
   const h1 = routes.createHandoff({
     routeId: configured.id,

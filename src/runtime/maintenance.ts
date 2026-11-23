@@ -30,6 +30,7 @@ export interface MaintenanceDeps {
   approvalRequests: {
     expirePending(reason: undefined, pageSize: number): Array<{ approvalId: string; workSessionId?: string }>;
   };
+  onApprovalExpired?: (approvalId: string) => void;
   eventStore: {
     appendEvent(event: { type: string; sessionId: string; payload: Record<string, unknown> }, opts?: { publish?: boolean }): unknown;
     compactSessionEvents(sessionId: string, opts: { retentionDays: number; maxRows: number }): number;
@@ -45,7 +46,7 @@ export interface MaintenanceDeps {
 }
 
 export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
-  const { config, db, workSessions, approvalRequests, eventStore, mutationReceipts, reviewCheckpoints, managedWorktreeGc, pruneDeploymentBackups } = deps;
+  const { config, db, workSessions, approvalRequests, eventStore, mutationReceipts, reviewCheckpoints, managedWorktreeGc, pruneDeploymentBackups, onApprovalExpired } = deps;
   const reportMaintenanceFailure = (scope: string, error: unknown, fields: Record<string, unknown> = {}) => {
     const detail = error instanceof Error ? error.message : String(error);
     logEvent(config.logging, "error", "maintenance_failure", { scope, detail, ...fields });
@@ -220,6 +221,7 @@ export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
         if (!approvalExpiryDone) {
           const expiredApprovals = approvalRequests.expirePending(undefined, MAINTENANCE_PAGE_SIZE);
           for (const approval of expiredApprovals) {
+            onApprovalExpired?.(approval.approvalId);
             const session = approval.workSessionId ? workSessions.get(approval.workSessionId) : undefined;
             if (!session) continue;
             try {

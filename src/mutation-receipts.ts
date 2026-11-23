@@ -15,6 +15,14 @@ export interface MutationReceiptStore {
     request: unknown;
     result: unknown;
   }): void;
+  /** Remove a receipt only when a handler explicitly proves that validation
+   * rejected the request before any authoritative mutation began. */
+  abandon(input: {
+    principalId: string;
+    operation: string;
+    clientMutationId: string;
+    request: unknown;
+  }): void;
   /**
    * Reconcile durable receipts without guessing the outcome of a pending
    * mutation. Completed receipts are retained for a bounded period; pending
@@ -52,6 +60,25 @@ function receiptKey(input: { principalId: string; operation: string; clientMutat
   return `${input.principalId}\u0000${input.operation}\u0000${input.clientMutationId}`;
 }
 
+const retryableMutationResultSymbol = Symbol("kontrol.retryable-mutation-validation-result");
+
+/** Mark a returned pre-commit validation rejection as safe to retry after the
+ * caller corrects its input. Thrown errors remain ambiguous and are retained. */
+export function retryableMutationValidationResult<T extends object>(result: T): T {
+  Object.defineProperty(result, retryableMutationResultSymbol, { value: true, configurable: true });
+  return result;
+}
+
+function isRetryableMutationValidationResult(value: unknown): value is object {
+  return Boolean(value && typeof value === "object" && (value as Record<symbol, unknown>)[retryableMutationResultSymbol] === true);
+}
+
+function unmarkRetryableMutationValidationResult<T>(value: T): T {
+  if (!isRetryableMutationValidationResult(value)) return value;
+  delete (value as object & Record<symbol, unknown>)[retryableMutationResultSymbol];
+  return value;
+}
+
 export function createMutationReceiptStore(database: DatabaseHandle): MutationReceiptStore {
   const beginStatement = database.sqlite.prepare(`
     insert or ignore into client_mutation_receipts
@@ -66,6 +93,11 @@ export function createMutationReceiptStore(database: DatabaseHandle): MutationRe
   const completeStatement = database.sqlite.prepare(`
     update client_mutation_receipts
        set status = 'completed', result_json = ?, updated_at = ?
+     where principal_id = ? and operation = ? and client_mutation_id = ?
+       and request_hash = ? and status = 'pending'
+  `);
+  const abandonStatement = database.sqlite.prepare(`
+    delete from client_mutation_receipts
      where principal_id = ? and operation = ? and client_mutation_id = ?
        and request_hash = ? and status = 'pending'
   `);
@@ -132,6 +164,11 @@ export function createMutationReceiptStore(database: DatabaseHandle): MutationRe
       const result = completeStatement.run(serialized, now, input.principalId, input.operation, input.clientMutationId, hash);
       if (result.changes !== 1) throw new Error("Mutation receipt could not be finalized; operation outcome is unknown.");
     },
+    abandon(input) {
+      const hash = requestHash(input.operation, input.request);
+      const result = abandonStatement.run(input.principalId, input.operation, input.clientMutationId, hash);
+      if (result.changes !== 1) throw new Error("Mutation receipt could not be safely abandoned; operation outcome is unknown.");
+    },
     reconcile(input = {}) {
       const retentionMs = input.retentionMs ?? 30 * 24 * 60 * 60 * 1000;
       const limit = Math.max(1, Math.min(500, Math.trunc(input.limit ?? 100)));
@@ -175,7 +212,7 @@ export async function runWithMutationReceipt<T>(input: {
   request: unknown;
   execute: () => Promise<T> | T;
 }): Promise<T> {
-  if (!input.store || !input.clientMutationId) return input.execute();
+  if (!input.store || !input.clientMutationId) return unmarkRetryableMutationValidationResult(await input.execute());
   const decision = input.store.begin(input);
   if (decision.kind === "disabled") return input.execute();
   if (decision.kind === "replay") return decision.result as T;
@@ -189,6 +226,22 @@ export async function runWithMutationReceipt<T>(input: {
       content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
       isError: true,
     } as T;
+  }
+  if (isRetryableMutationValidationResult(result)) {
+    try {
+      input.store.abandon({
+        principalId: input.principalId,
+        operation: input.operation,
+        clientMutationId: input.clientMutationId,
+        request: input.request,
+      });
+    } catch {
+      return {
+        content: [{ type: "text", text: "Validation failed, but its pending mutation receipt could not be safely released. Reconcile authoritative state before retrying." }],
+        isError: true,
+      } as T;
+    }
+    return unmarkRetryableMutationValidationResult(result);
   }
   try {
     input.store.complete({
@@ -204,7 +257,7 @@ export async function runWithMutationReceipt<T>(input: {
       isError: true,
     } as T;
   }
-  return result;
+  return unmarkRetryableMutationValidationResult(result);
 }
 
 export function mutationPrincipalId(principalId: string | undefined, role: string | undefined): string {

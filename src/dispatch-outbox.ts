@@ -78,6 +78,12 @@ export interface DispatchOutbox {
   listByAggregate(aggregateId: string): DispatchOutboxEvent[];
 
   listPending(limit?: number, eventTypes?: string[]): DispatchOutboxEvent[];
+  listByStatusPage(input: {
+    status: OutboxStatus;
+    eventTypes?: string[];
+    limit?: number;
+    after?: { createdAt: string; id: string };
+  }): { events: DispatchOutboxEvent[]; nextAfter?: { createdAt: string; id: string }; hasMore: boolean };
 
   hasActive(eventType: string, aggregateId: string): boolean;
   hasLogical(eventType: string, aggregateId: string, aggregateRevision?: number): boolean;
@@ -387,6 +393,31 @@ export function createDispatchOutbox(
       .map(rowToEvent);
   }
 
+  function listByStatusPage(input: {
+    status: OutboxStatus;
+    eventTypes?: string[];
+    limit?: number;
+    after?: { createdAt: string; id: string };
+  }): { events: DispatchOutboxEvent[]; nextAfter?: { createdAt: string; id: string }; hasMore: boolean } {
+    const limit = Math.max(1, Math.min(500, Math.trunc(input.limit ?? 100)));
+    const rows = database.db.select().from(dispatchOutbox).where(and(
+      eq(dispatchOutbox.status, input.status),
+      ...(input.eventTypes?.length ? [inArray(dispatchOutbox.eventType, input.eventTypes)] : []),
+      ...(input.after ? [or(
+        gt(dispatchOutbox.createdAt, input.after.createdAt),
+        and(eq(dispatchOutbox.createdAt, input.after.createdAt), gt(dispatchOutbox.id, input.after.id)),
+      )!] : []),
+    )).orderBy(asc(dispatchOutbox.createdAt), asc(dispatchOutbox.id)).limit(limit + 1).all();
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit).map(rowToEvent);
+    const last = page.at(-1);
+    return {
+      events: page,
+      ...(hasMore && last ? { nextAfter: { createdAt: last.createdAt, id: last.id } } : {}),
+      hasMore,
+    };
+  }
+
   function hasActive(eventType: string, aggregateId: string): boolean {
     const row = database.db
       .select({ id: dispatchOutbox.id })
@@ -462,6 +493,7 @@ export function createDispatchOutbox(
     get,
     listByAggregate,
     listPending,
+    listByStatusPage,
     hasActive,
     hasLogical,
     redriveDeadLetter,

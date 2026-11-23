@@ -189,9 +189,9 @@ try {
   const order: string[] = [];
   const wrappedBootstrap = {
     preflight: bootstrap.preflight,
-    async attachToWorkSession(workSessionId: string, plan: Parameters<typeof bootstrap.attachToWorkSession>[1]) {
+    async attachToWorkSession(workSessionId: string, plan: Parameters<typeof bootstrap.attachToWorkSession>[1], options?: Parameters<typeof bootstrap.attachToWorkSession>[2]) {
       order.push("bootstrap_attach");
-      return bootstrap.attachToWorkSession(workSessionId, plan);
+      return bootstrap.attachToWorkSession(workSessionId, plan, options);
     },
   };
 
@@ -222,10 +222,36 @@ try {
   const route = reviewRoutes.getRouteBySession(started.workSessionId)!;
   assert.equal(route.mode, "isolated_review", "webuiConversationMode defaults to isolated_review");
   assert.equal(route.deliveryTransport, "native_cdp");
+  assert.equal(route.settlementMode, "reviewer_only", "supervisor transport stays reviewer-only even when the bootstrap wrapper forwards options");
   assert.ok(route.webuiProjectBindingId);
   const thread = reviewThreads.getForRoute(route.id, route.routeEpoch)!;
   assert.equal(thread.reviewerPrincipalId, "webui-reviewer");
   assert.ok(thread.reviewerContextId);
+
+  const ordinarySession = workSessions.create({
+    workspaceSessionId: wsA.workspace.id,
+    submittedBy: "ordinary-chatgpt-review",
+    title: "Ordinary ChatGPT review route",
+    ownerContextId: "ctx-op",
+    principalId: "operator-1",
+  });
+  const ordinaryPlan = await bootstrap.preflight({
+    workspaceSessionId: wsA.workspace.id,
+    operatorPrincipalId: "operator-1",
+    ownerContextId: "ctx-op",
+    conversationMode: "isolated_review",
+  });
+  assert.equal(ordinaryPlan.ok, true, "ordinary ChatGPT review has a qualified native browser route plan");
+  await bootstrap.attachToWorkSession(ordinarySession.id, ordinaryPlan.plan, {
+    purpose: "review_loop",
+    maxReviewRounds: 5,
+    settlementMode: "delivery_scoped_client",
+  });
+  const ordinaryRoute = reviewRoutes.getRouteBySession(ordinarySession.id)!;
+  assert.equal(ordinaryRoute.settlementMode, "delivery_scoped_client");
+  assert.equal(ordinaryRoute.deliveryTransport, "native_cdp");
+  assert.equal(ordinaryRoute.purpose, "review_loop");
+  assert.equal(ordinaryRoute.webuiProvider, "chatgpt");
 
   // Queue a supervisor decision, claim it, verify binding revision persisted on turn & same-project cross-worktree fenced!
   const msg = reviewThreads.queueSupervisorDecision({

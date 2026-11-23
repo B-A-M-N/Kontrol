@@ -91,6 +91,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
         enabled: z.boolean(),
         mode: z.enum(["pinned_conversation", "isolated_review", "persistent_project_thread"]).default("isolated_review"),
         deliveryTransport: z.enum(["mcp_app", "native_cdp", "manual"]).optional(),
+        settlementMode: z.enum(["reviewer_only", "delivery_scoped_client"]).optional().describe("Whether review-browser feedback requires reviewer authority or may use the exact per-delivery AgentGateway client capability."),
         browserProfileId: z.string().optional(),
         maxReviewRounds: z.number().int().min(1).max(10).default(3),
         pinnedConversationId: z.string().optional(),
@@ -106,6 +107,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
         revision: z.number(),
         routeEpoch: z.number(),
         deliveryTransport: z.string(),
+        settlementMode: z.string(),
         completedReviewRounds: z.number(),
         admittedReviewRounds: z.number(),
         maxReviewRounds: z.number(),
@@ -118,7 +120,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ workSessionId, enabled, mode, deliveryTransport, browserProfileId, maxReviewRounds, pinnedConversationId, skillId, skillVersion, skillConfigSha256, expectedRevision }) => {
+    async ({ workSessionId, enabled, mode, deliveryTransport, settlementMode, browserProfileId, maxReviewRounds, pinnedConversationId, skillId, skillVersion, skillConfigSha256, expectedRevision }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "configure_review_loop");
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
@@ -141,6 +143,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
           maxReviewRounds,
           pinnedConversationId,
           deliveryTransport,
+          settlementMode,
           browserProfileId,
           skillId,
           skillVersion,
@@ -150,7 +153,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
         config.eventStore.appendEvent({
           type: "review.route.configured",
           sessionId: workSessionId,
-          payload: { routeId: route.id, status: route.status, mode: route.mode, deliveryTransport: route.deliveryTransport, maxReviewRounds: route.maxReviewRounds, skillId: route.skillId, skillVersion: route.skillVersion, skillConfigSha256: route.skillConfigSha256, revision: route.revision, routeEpoch: route.routeEpoch },
+          payload: { routeId: route.id, status: route.status, mode: route.mode, deliveryTransport: route.deliveryTransport, settlementMode: route.settlementMode, maxReviewRounds: route.maxReviewRounds, skillId: route.skillId, skillVersion: route.skillVersion, skillConfigSha256: route.skillConfigSha256, revision: route.revision, routeEpoch: route.routeEpoch },
         });
         // C05: warn once, when enabling a multi-round pinned review — the
         // configuration where repeated handoffs accumulate the most drift risk.
@@ -172,6 +175,7 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
             revision: route.revision,
             routeEpoch: route.routeEpoch,
             deliveryTransport: route.deliveryTransport,
+            settlementMode: route.settlementMode,
             completedReviewRounds: route.completedReviewRounds,
             admittedReviewRounds: route.admittedReviewRounds,
             maxReviewRounds: route.maxReviewRounds,
@@ -991,6 +995,11 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
         routeEpoch: z.number().optional(),
         revision: z.number().optional(),
         pinnedConversationId: z.string().optional(),
+        deliveryTransport: z.string().optional(),
+        settlementMode: z.string().optional(),
+        webuiProvider: z.string().optional(),
+        browserProfileId: z.string().optional(),
+        webuiProjectBindingId: z.string().optional(),
       },
       _meta: {},
       annotations: { readOnlyHint: true },
@@ -1022,6 +1031,11 @@ export function registerHandoffTools(server: McpServer, config: BridgeConfig): v
           routeEpoch: route.routeEpoch,
           revision: route.revision,
           pinnedConversationId: route.pinnedConversationId,
+          deliveryTransport: route.deliveryTransport,
+          settlementMode: route.settlementMode,
+          webuiProvider: route.webuiProvider,
+          browserProfileId: route.browserProfileId,
+          webuiProjectBindingId: route.webuiProjectBindingId,
         },
       };
     },

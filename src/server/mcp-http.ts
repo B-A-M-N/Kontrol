@@ -1285,6 +1285,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               observedAt: discovery.observedAt,
             });
           },
+          deps.onApprovalAttentionTarget,
         );
         sessionMcpServer = server;
         const initializedHandler = server.server.oninitialized;

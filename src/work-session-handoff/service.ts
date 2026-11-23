@@ -96,21 +96,6 @@ export async function prepareWorkSessionHandoff(
     }
   }
 
-  // If the current review round's continuation has already been claimed,
-  // delivered, or dispatched before this standalone handoff arrived, refuse
-  // with `handoff_too_late` rather than writing a `requested` transfer that
-  // can never govern that continuation.
-  if (session.status !== "awaiting_review" && deps.continuationManager) {
-    const continuations = deps.continuationManager.listForSession(sessionId);
-    const latestCont = continuations[continuations.length - 1];
-    if (latestCont && latestCont.status !== "pending") {
-      return fail(
-        "handoff_too_late",
-        `Cannot hand off session ${sessionId}: continuation ${latestCont.id} for review epoch ${latestCont.reviewEpoch} has already advanced to ${latestCont.status}. Pass handoff directly inside provide_review_feedback(changes_requested) for atomic reassignment.`,
-      );
-    }
-  }
-
   const alive = deps.agentRegistry.listAlive();
   const peers = request.toAgentId ? alive.filter((a) => a.id === request.toAgentId) : alive;
   const selection = await selectHealthyAgent(peers, {
@@ -142,6 +127,19 @@ export async function prepareWorkSessionHandoff(
         status: "unchanged",
       },
     };
+  }
+
+  // An unchanged request is not a reassignment and stays valid even if the
+  // current continuation has advanced. Apply the fence only to real transfers.
+  if (session.status !== "awaiting_review" && deps.continuationManager) {
+    const continuations = deps.continuationManager.listForSession(sessionId);
+    const latestCont = continuations[continuations.length - 1];
+    if (latestCont && latestCont.status !== "pending") {
+      return fail(
+        "handoff_too_late",
+        `Cannot hand off session ${sessionId}: continuation ${latestCont.id} for review epoch ${latestCont.reviewEpoch} has already advanced to ${latestCont.status}. Pass handoff directly inside provide_review_feedback(changes_requested) for atomic reassignment.`,
+      );
+    }
   }
 
   const latestRequest = deps.eventStore.getLatestEventForSession(sessionId, "session.handoff");

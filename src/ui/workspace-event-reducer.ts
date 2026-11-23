@@ -65,6 +65,7 @@ export async function deliverQueuedReviewMessages(): Promise<void> {
 export function workspaceEventTargetSessionId(event: AgentActivityEvent): string {
   const isApprovalEvent = event.type === "policy.approval_requested"
     || event.type === "approval.requested"
+    || event.type === "reviewer.approval_attention.ready"
     || event.type === "policy.approval.provided"
     || event.type === "approval.resolved";
   const eventWorkSessionId = typeof event.payload?.workSessionId === "string"
@@ -246,6 +247,10 @@ export function reduceWorkSessionEvent(sessionId: string, event: AgentActivityEv
     view.status = terminalOutcome?.status ?? "cancelled";
   } else if (terminalOutcome) {
     view.status = terminalOutcome.status;
+  } else if (event.type === "reviewer.approval_attention.ready") {
+    // Attention is a non-authoritative wake-up only. Rehydrate the actual
+    // approval card through the reviewer-gated Approval Center tools.
+    host.render();
   } else if (event.type === "policy.approval_requested" || event.type === "approval.requested") {
     const approvalId = String(event.payload?.approvalId ?? "");
     if (approvalId) {

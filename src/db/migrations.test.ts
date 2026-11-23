@@ -67,6 +67,12 @@ try {
   assert.ok(browserTurnColumns.includes("generation_started_at") && browserTurnColumns.includes("generation_started_observation_id")
     && browserTurnColumns.includes("generation_finished_observation_id"), "browser turns persist bounded generation observation identity and timestamps");
   assert.ok(browserTurnColumns.includes("binding_revision"), "browser turns persist the exact conversation-binding revision they claimed");
+  assert.ok(browserTurnColumns.includes("settlement_capability_sha256")
+    && browserTurnColumns.includes("settlement_principal_id")
+    && browserTurnColumns.includes("settlement_claimed_at"),
+  "browser turns persist only hashed delivery capability plus its authenticated principal claim");
+  const reviewRouteColumns = (sqlite.prepare("pragma table_info(review_routes)").all() as Array<{ name: string }>).map((column) => column.name);
+  assert.ok(reviewRouteColumns.includes("settlement_mode"), "review routes explicitly select reviewer-only or delivery-scoped client settlement");
   assert.ok(
     (sqlite.prepare("pragma table_info(review_browser_turn_resolutions)").all() as Array<{ name: string }>)
       .some((column) => column.name === "evidence_sha256"),

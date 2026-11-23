@@ -27,7 +27,8 @@ import { createAgentMessageManager } from "./agent-messages.js";
 import { registerPolicyTools } from "./policy-tools.js";
 import { authorizeWorkSessionAction } from "./work-session-action-guard.js";
 import { compactMissionPacket, projectMissionExecutionContract, renderMissionPrompt } from "./bridge/shared.js";
-import { supervisedMissionOptionsSchema } from "./bridge/context.js";
+import { resolveSupervisorActorKind, supervisedMissionOptionsSchema } from "./bridge/context.js";
+import { evaluateSupervisorMutationAuthority } from "./supervisor/action-authority.js";
 import { getPeerJobStore, setPeerJobStoreSingleton } from "./peer/jobs/store.js";
 import { scheduledPeerContinuationJobId } from "./scheduling/scheduled-job-dispatch.js";
 import { openPeerJobStore } from "./peer/jobs/store.js";
@@ -47,6 +48,14 @@ assert.equal(supervisedMissionOptionsSchema.safeParse({
 assert.equal(supervisedMissionOptionsSchema.safeParse({
   completionClaim: "real_world_outcome", outcomeExpectedBehavior: "The change is visible to users.",
 }).success, true, "real-world completion may derive outcome_verified from its explicit claim");
+const deliveryClientActor = resolveSupervisorActorKind({
+  principalRole: "client",
+  connectionContext: { authenticatedPrincipalId: "delivery-client", authenticatedRole: "client" },
+}, true);
+assert.equal(deliveryClientActor, "webui_automation", "delivery-scoped clients use the automated reviewer actor profile");
+const guardedDecisionRun = { id: "guarded-run", workSessionId: "guarded-session", status: "awaiting_review", decisionMode: "webui_guarded" } as any;
+assert.equal(evaluateSupervisorMutationAuthority({ run: guardedDecisionRun, session: undefined, actorKind: deliveryClientActor, mutation: "approve" }).allowed, false,
+  "delivery-scoped clients inherit webui_guarded phase restrictions instead of owner authority");
 
 const root = await mkdtemp(join(tmpdir(), "kontrol-bridge-flow-"));
 const VERIFY_WS = "ws-verification-test";
@@ -532,6 +541,42 @@ try {
   const callOwnerB = (name: string, args: any) => reviewerOwnerBServer.handlers.get(name)!(args);
   const callTransportA = (name: string, args: any) => reviewerTransportAServer.handlers.get(name)!(args);
   const callTransportB = (name: string, args: any) => reviewerTransportBServer.handlers.get(name)!(args);
+  const reviewerGlobalTransportServer = fakeServer();
+  registerBridgeTools(reviewerGlobalTransportServer as any, {
+    ...config,
+    principalRole: "reviewer",
+    connectionContext: {
+      authenticatedPrincipalId: "global-reviewer-with-transport",
+      globalRecoveryCapability: true,
+      transportSessionId: "global-reviewer-transport",
+    },
+  });
+  const callGlobalTransportReviewer = (name: string, args: any) => reviewerGlobalTransportServer.handlers.get(name)!(args);
+  const approvalAttentionCursor = workSessions.getWorkspaceEventCursor(WS);
+  eventStore.appendEvent({
+    type: "reviewer.approval_attention.ready",
+    sessionId: WS,
+    workspaceSessionId: WS,
+    payload: {
+      approvalId: "direct-approval-attention-owner-a",
+      workspaceSessionId: WS,
+      origin: "direct_mcp",
+      title: "Waiting approval",
+      tool: "bash",
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    },
+  }, { publish: true });
+  const scopedApprovalAttention = await callOwnerB("await_workspace_events", {
+    workspaceId: WS, afterSeq: approvalAttentionCursor, timeoutMs: 1000,
+  });
+  assert.equal(scopedApprovalAttention.structuredContent.events.length, 0,
+    "scoped reviewers do not receive workspace-level approval attention owned by another context");
+  const globalApprovalAttention = await callGlobalTransportReviewer("await_workspace_events", {
+    workspaceId: WS, afterSeq: approvalAttentionCursor, timeoutMs: 1000,
+  });
+  assert.deepEqual(globalApprovalAttention.structuredContent.events.map((event: { type: string }) => event.type), ["reviewer.approval_attention.ready"],
+    "the authenticated global-recovery reviewer receives the non-authoritative attention even with a transport owner ID");
   const createIsolatedReviewerContext = (conversationId: string) => {
     const isolatedServer = fakeServer();
     const mcpSessionId = `review-session-${conversationId}`;
@@ -772,7 +817,11 @@ try {
 
   // ── Scenario 1a: explicit handoff preserves origin and binds a fresh destination context ──
   {
-    const sessionId = createSession();
+    const sessionId = workSessions.create({
+      workspaceSessionId: WS,
+      submittedBy: "webui",
+      completionPolicy: "webui_approval_required",
+    }).id;
     await callReviewer("configure_review_loop", {
       workSessionId: sessionId,
       enabled: true,
@@ -872,11 +921,11 @@ try {
     assert.equal(agentRegistry.getLatestDispatchAttemptForRun(runId)?.agentId, destination.id,
       "the destination identity is stored on the new immutable attempt");
     const completedDeadline = Date.now() + 5_000;
-    while (agentRegistry.getRun(runId)?.status !== "completed" && Date.now() < completedDeadline) {
+    while (agentRegistry.getRun(runId)?.status !== "awaiting_review" && Date.now() < completedDeadline) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    assert.equal(agentRegistry.getRun(runId)?.status, "completed",
-      "the real stdio adapter's authoritative ACP end_turn settles the destination attempt");
+    assert.equal(agentRegistry.getRun(runId)?.status, "awaiting_review",
+      "the real stdio adapter's authoritative ACP end_turn captures the next review barrier");
     const handoffStates = eventStore.getEventsForSession(sessionId)
       .filter((event) => event.type === "session.handoff.state")
       .map((event) => (event.payload as Record<string, unknown>).state);
@@ -891,12 +940,9 @@ try {
     assert.equal(eventStore.getEventsForSession(sessionId).filter((event) => event.type === "session.handoff").length, 1,
       "a same-destination request does not create a spurious second transfer");
 
-    const secondCheckpoint = await callWorker("submit_for_review", {
-      sessionId,
-      message: "Destination implemented the requested edge case.",
-    });
-    assert.ok(!secondCheckpoint.isError, "the transferred destination can submit a second checkpoint to the original work session");
     const secondSubmission = workSessions.get(sessionId)!.latestSubmission!;
+    assert.notEqual(secondSubmission.id, initialCheckpoint.structuredContent.submissionId,
+      "the destination end_turn creates a distinct second review checkpoint");
     const secondReviewHandoff = reviewRoutes.getHandoffBySubmission(sessionId, secondSubmission.id, secondSubmission.reviewEpoch)!;
     assert.ok(secondReviewHandoff, "the second destination checkpoint creates its own immutable review handoff");
     assert.equal(reviewRoutes.getRouteBySession(sessionId)?.id, reviewRoute.id, "round two remains bound to the original reviewer route");

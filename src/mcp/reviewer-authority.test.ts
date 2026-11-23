@@ -88,6 +88,45 @@ const base = { principalRole: "reviewer" as const };
 }
 
 {
+  // A tunnel reviewer's real stateful transport does not narrow an explicitly
+  // authenticated global-recovery authority to the manufactured transport owner.
+  const authority = resolveReviewerAuthority({
+    ...base,
+    connectionContext: {
+      authenticatedPrincipalId: "tunnel-reviewer",
+      authenticatedRole: "reviewer",
+      authSource: "reviewer_token",
+      transportSessionId: "mcp-realistic",
+      globalRecoveryCapability: true,
+      trustedOwnerContextId: "v2:principal:tunnel-reviewer|ctx:global-context-record",
+      reviewerContextId: "global-context-record",
+      reviewerContextScope: "global_recovery",
+    },
+  });
+  assert.equal(authority.kind, "global_recovery");
+  assert.equal(authority.ownerContextId, undefined, "owner A and B remain visible through the global recovery surface");
+}
+
+{
+  // A scoped capability presented on the same stateful transport remains
+  // scoped, even if the underlying reviewer also has a recovery credential.
+  const authority = resolveReviewerAuthority({
+    ...base,
+    connectionContext: {
+      authenticatedPrincipalId: "tunnel-reviewer",
+      authenticatedRole: "reviewer",
+      authSource: "reviewer_token",
+      transportSessionId: "mcp-realistic",
+      trustedOwnerContextId: "owner-context-a",
+      reviewerContextScope: "scoped",
+      globalRecoveryCapability: true,
+    },
+  });
+  assert.equal(authority.kind, "stateful");
+  assert.equal(authority.ownerContextId, "owner-context-a");
+}
+
+{
   // Revoked or expired reviewer-context capability fails closed even if
   // globalRecoveryCapability would otherwise apply.
   const revoked = resolveReviewerAuthority({

@@ -366,6 +366,101 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   assert.doesNotMatch(denied?.content?.[0]?.text ?? "", /different role/);
 }
 
+// Approval enumeration follows the resolved owner authority. A missing owner
+// is never silently treated as global recovery; only that explicit authority
+// can list approvals from multiple reviewer contexts.
+{
+  const ownerA = "v2:context:approval-owner-a";
+  const ownerB = "v2:context:approval-owner-b";
+  policyEngine.addPending(pendingPolicyApproval("approval-owner-a", workspaceOne.id, SERVER_OPTIONS, ownerA));
+  policyEngine.addPending(pendingPolicyApproval("approval-owner-b", workspaceOne.id, SERVER_OPTIONS, ownerB));
+  const makeScoped = (owner: string, principal: string, role: "reviewer" | "worker" | "client" = "reviewer", global = false, requirePresentation = false) => {
+    const scoped = fakeServer();
+    registerPolicyTools(scoped as any, {
+      requireApprovalPresentation: requirePresentation, eventStore, policyEngine, approvalRequests,
+      principalRole: role, principalId: principal,
+      connectionContext: {
+        authenticatedPrincipalId: principal,
+        trustedOwnerContextId: global ? `v2:principal:${principal}|ctx:global-context` : owner,
+        mcpSessionId: `approval-list-${principal}`,
+        ...(global ? { globalRecoveryCapability: true, reviewerContextScope: "global_recovery" } : {}),
+      } as any,
+    });
+    return scoped;
+  };
+  const listedA = await makeScoped(ownerA, "approval-principal-a").handlers.get("list_pending_approvals")!({});
+  const listedB = await makeScoped(ownerB, "approval-principal-b").handlers.get("list_pending_approvals")!({});
+  const idsA = new Set((listedA.structuredContent?.approvals ?? []).map((approval: any) => approval.approvalId));
+  const idsB = new Set((listedB.structuredContent?.approvals ?? []).map((approval: any) => approval.approvalId));
+  assert.ok(idsA.has("approval-owner-a") && !idsA.has("approval-owner-b"), "reviewer A sees only owner A approvals");
+  assert.ok(idsB.has("approval-owner-b") && !idsB.has("approval-owner-a"), "reviewer B sees only owner B approvals");
+  const recovered = await makeScoped("", "global-human", "reviewer", true).handlers.get("list_pending_approvals")!({});
+  const recoveredIds = new Set((recovered.structuredContent?.approvals ?? []).map((approval: any) => approval.approvalId));
+  assert.ok(recoveredIds.has("approval-owner-a") && recoveredIds.has("approval-owner-b"), `explicit global recovery sees both contexts: ${JSON.stringify([...recoveredIds])}`);
+  const globalApprover = makeScoped("", "global-human", "reviewer", true);
+  for (const approvalId of ["approval-owner-a", "approval-owner-b"]) {
+    const decision = await globalApprover.handlers.get("provide_policy_approval")!({ approvalId, decision: "approve" });
+    assert.notEqual(decision?.isError, true, `stateful global recovery can decide ${approvalId}: ${JSON.stringify(decision?.content)}`);
+  }
+  const presentedId = "approval-owner-a-global-presented";
+  const presentationApproval = pendingPolicyApproval(presentedId, workspaceOne.id, SERVER_OPTIONS, ownerA);
+  approvalRequests.create({
+    approvalId: presentedId,
+    kind: "tool",
+    workspaceSessionId: workspaceOne.id,
+    ownerContextId: ownerA,
+    principalId: PRINCIPAL,
+    title: "Owner A operation",
+    tool: presentationApproval.tool,
+    approvalKey: presentationApproval.approvalKey,
+    waiterKey: presentationApproval.waiterKey,
+    origin: "direct_mcp",
+    options: SERVER_OPTIONS,
+  });
+  policyEngine.addPending(presentationApproval);
+  const statefulGlobal = makeScoped("", "stateful-global-human", "reviewer", true, true);
+  const statefulGlobalCenter = await statefulGlobal.handlers.get("open_approval_center")!({ workspaceId: workspaceOne.id });
+  const presentedCard = statefulGlobalCenter.structuredContent.approvals.find((approval: any) => approval.approvalId === presentedId);
+  assert.ok(presentedCard, "stateful global recovery opens the center and sees owner A's direct approval");
+  const presentationBase = {
+    approvalId: presentedId,
+    workspaceId: workspaceOne.id,
+    reviewerContextId: presentedCard.presentation.reviewerContextId,
+    uiGeneration: "global-ui-generation",
+    deliveryCorrelationId: presentedCard.presentation.deliveryCorrelationId,
+  };
+  const globalPresented = await statefulGlobal.handlers.get("report_approval_presentation")!(presentationBase);
+  assert.notEqual(globalPresented.isError, true, `stateful global reviewer reports exact card presentation: ${JSON.stringify(globalPresented)}`);
+  const presentationCorrelationId = globalPresented.structuredContent.presentation.presentationCorrelationId;
+  const globalAcknowledged = await statefulGlobal.handlers.get("acknowledge_approval_presentation")!({
+    ...presentationBase, presentationCorrelationId,
+  });
+  assert.notEqual(globalAcknowledged.isError, true, "stateful global reviewer acknowledges exact presentation");
+
+  const scopedReuse = await makeScoped(ownerB, "stateful-scoped-human").handlers.get("provide_policy_approval")!({
+    approvalId: presentedId,
+    decision: "approve",
+    workspaceId: workspaceOne.id,
+    uiGeneration: "global-ui-generation",
+    deliveryCorrelationId: presentedCard.presentation.deliveryCorrelationId,
+    presentationCorrelationId,
+  });
+  assert.equal(scopedReuse.isError, true, "scoped stateful reviewer cannot reuse the global reviewer's acknowledged presentation");
+  const globallyApproved = await statefulGlobal.handlers.get("provide_policy_approval")!({
+    approvalId: presentedId,
+    decision: "approve",
+    workspaceId: workspaceOne.id,
+    uiGeneration: "global-ui-generation",
+    deliveryCorrelationId: presentedCard.presentation.deliveryCorrelationId,
+    presentationCorrelationId,
+  });
+  assert.notEqual(globallyApproved.isError, true, `stateful global reviewer decides the acknowledged owner-A approval: ${JSON.stringify(globallyApproved.content)}`);
+  assert.equal((await makeScoped(ownerA, "worker-a", "worker", true).handlers.get("list_pending_approvals")!({})).isError, true,
+    "worker still cannot list approvals even when a context object carries a recovery flag");
+  assert.equal((await makeScoped(ownerA, "client-a", "client", true).handlers.get("list_pending_approvals")!({})).isError, true,
+    "client still cannot list approvals even when a context object carries a recovery flag");
+}
+
 // P2: the effective-policy inspector explains WHY an operation is allowed,
 // denied, or needs approval — without approving, denying, or mutating.
 {

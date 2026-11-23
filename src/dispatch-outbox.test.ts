@@ -49,6 +49,10 @@ try {
     assert.equal(outbox.markSuspended(claimOf(claim), "review_browser_auth_suspended:auth_blocked"), true);
     assert.equal(outbox.listPending(10, ["reviewer.browser_turn.ready"]).length, 0);
     assert.equal(outbox.get(event.id)?.status, "suspended");
+    const suspendedPage = outbox.listByStatusPage({ status: "suspended", eventTypes: ["reviewer.browser_turn.ready"], limit: 10 });
+    assert.deepEqual(suspendedPage.events.map((row) => row.id), [event.id],
+      "bounded status-page recovery can inspect only suspended rows of the requested event type");
+    assert.equal(suspendedPage.hasMore, false);
     assert.equal(outbox.hasActive(event.eventType, event.aggregateId), true, "suspended work remains a durable active logical event");
     assert.equal(outbox.resumeSuspended(event.eventType, "profileId", "profile-b"), 0);
     assert.equal(outbox.resumeSuspended(event.eventType, "profileId", "profile-a", "review_browser_auth_suspended:"), 1);

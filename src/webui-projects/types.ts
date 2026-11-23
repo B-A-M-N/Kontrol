@@ -129,6 +129,7 @@ export interface WebUiReviewBootstrapPlan {
 export interface WebUiReviewBootstrapAttachOptions {
   purpose?: "review_loop" | "supervisor_transport";
   maxReviewRounds?: number;
+  settlementMode?: "reviewer_only" | "delivery_scoped_client";
   skillId?: string;
   skillVersion?: string;
   skillConfigSha256?: string;

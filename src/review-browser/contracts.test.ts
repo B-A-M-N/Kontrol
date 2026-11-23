@@ -15,6 +15,7 @@ import { BrowserReadinessError, ChatGptPageDriver, type TurnBaseline } from "./c
 import type { BoundReviewerTarget } from "./target-binding.js";
 import { acquireReviewerProfileLock, chromeArguments, inspectChromeProfileOwner, isOfficialChromeInstallPath } from "./chrome-process.js";
 import { createReviewerTurnDispatcher } from "./turn-dispatcher.js";
+import { authorizeWebUiClientDelivery } from "./turn-authority.js";
 
 const root = await mkdtemp(join(tmpdir(), "kontrol-review-browser-test-"));
 try {
@@ -320,6 +321,91 @@ try {
       assert.equal(health.cdpConnection, "connected");
       assert.deepEqual(health.bindings, { bound: 0, recoveryRequired: 1, other: 0 });
       assert.deepEqual(health.dispatch, { queued: 0, active: 1, uncertain: 0, blocked: 0 });
+
+      // Delivery-scoped AgentGateway client authority: exact browser identity,
+      // high-entropy capability, and first-valid-principal claim are all
+      // required. Negative probes run before the valid claim.
+      const capNow = new Date().toISOString();
+      controllerDb.sqlite.prepare("insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values (?, '/tmp', 'active', 'checkout', 'false', ?, ?)")
+        .run("ws-capability", capNow, capNow);
+      controllerDb.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values (?, 'ws-capability', 'owner', 'awaiting_review', ?, ?)")
+        .run("session-capability", capNow, capNow);
+      const capRoute = routes.configure({
+        workSessionId: "session-capability", ownerPrincipalId: "reviewer-1", ownerContextId: "owner-context",
+        enabled: true, mode: "pinned_conversation", maxReviewRounds: 2,
+        deliveryTransport: "native_cdp", browserProfileId: "controller-test",
+        settlementMode: "delivery_scoped_client",
+      });
+      const capActivation = threads.createActivation({ routeId: capRoute.id, ownerPrincipalId: "reviewer-1", reviewerPrincipalId: "reviewer-1" });
+      const capThread = threads.activate({ activationSecret: capActivation.activationSecret, principalId: "reviewer-1", contextId: "review-context-cap" });
+      const capProfile = controller.profiles.get("controller-test")!;
+      const capability = Buffer.alloc(32, 7).toString("base64url");
+      const capabilitySha256 = createHash("sha256").update(capability).digest("hex");
+      controllerDb.sqlite.prepare(`insert into review_handoffs
+        (id, route_id, work_session_id, submission_id, review_epoch, snapshot_kind, snapshot_ref, diff_sha256, route_epoch,
+         round_number, status, revision, created_at)
+        values ('handoff-cap', ?, 'session-capability', 'submission-cap', 3, 'filesystem', 'snapshot-cap', ?, ?, 1, 'ready', 1, ?)`)
+        .run(capRoute.id, "e".repeat(64), capRoute.routeEpoch, capNow);
+      controllerDb.sqlite.prepare(`insert into review_thread_messages
+        (id, thread_id, route_epoch, work_session_id, handoff_id, submission_id, review_epoch, round_number, kind,
+         payload_json, payload_sha256, status, revision, created_at, updated_at)
+        values ('message-cap', ?, ?, 'session-capability', 'handoff-cap', 'submission-cap', 3, 1, 'review', ?, ?, 'presenting', 1, ?, ?)`)
+        .run(capThread.id, capRoute.routeEpoch, JSON.stringify({ version: 1 }), "f".repeat(64), capNow, capNow);
+      controllerDb.sqlite.prepare(`insert into review_browser_turns
+        (id, review_message_id, review_thread_id, route_epoch, profile_id, conversation_policy, attempt_number,
+         browser_generation, state, settlement_capability_sha256, prompt_sha256, created_at)
+        values ('delivery-cap', 'message-cap', ?, ?, 'controller-test', 'pinned', 1, ?, 'awaiting_feedback', ?, ?, ?)`)
+        .run(capThread.id, capRoute.routeEpoch, capProfile.generation, capabilitySha256, "a".repeat(64), capNow);
+      const baseCapabilityInput = {
+        database: controllerDb, settlementCapability: capability, authenticatedPrincipalId: "agentgateway-client-a",
+        workSessionId: "session-capability", submissionId: "submission-cap", reviewEpoch: 3,
+        diffSha256: "e".repeat(64), handoffId: "handoff-cap", routeEpoch: capRoute.routeEpoch,
+      };
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "wrong-delivery" }).ok, false,
+        "a capability cannot authorize a different delivery ID");
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", settlementCapability: Buffer.alloc(32, 8).toString("base64url") }).ok, false,
+        "a guessed delivery ID without its capability is denied");
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", settlementCapability: `${capability}x` }).ok, false,
+        "capability parsing rejects non-canonical and overlong values");
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", authenticatedPrincipalId: "" }).ok, false,
+        "an unauthenticated caller cannot claim the delivery");
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", workSessionId: "other-session" }).ok, false,
+        "cross-session delivery use is denied");
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", submissionId: "other-submission" }).ok, false,
+        "cross-submission delivery use is denied");
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", reviewEpoch: 4 }).ok, false,
+        "stale review epochs are denied");
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", diffSha256: "0".repeat(64) }).ok, false,
+        "mismatched diff hashes are denied");
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", handoffId: "other-handoff" }).ok, false,
+        "mismatched handoffs are denied");
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", routeEpoch: capRoute.routeEpoch + 1 }).ok, false,
+        "stale route epochs are denied");
+      const concurrentPrincipalClaims = await Promise.all([
+        Promise.resolve().then(() => authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", authenticatedPrincipalId: "agentgateway-client-a" })),
+        Promise.resolve().then(() => authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", authenticatedPrincipalId: "agentgateway-client-b" })),
+      ]);
+      const winningPrincipal = concurrentPrincipalClaims.find((claim) => claim.ok);
+      assert.ok(winningPrincipal, `one authenticated principal holding the exact delivery capability claims it: ${JSON.stringify(concurrentPrincipalClaims)}`);
+      const winningPrincipalId = concurrentPrincipalClaims[0]!.ok ? "agentgateway-client-a" : "agentgateway-client-b";
+      const losingPrincipalId = winningPrincipalId === "agentgateway-client-a" ? "agentgateway-client-b" : "agentgateway-client-a";
+      assert.equal(concurrentPrincipalClaims.filter((claim) => claim.ok).length, 1,
+        "concurrent principals racing the same browser delivery produce exactly one settlement owner");
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", authenticatedPrincipalId: winningPrincipalId }).ok, true,
+        "same-principal delivery retries are idempotently authorized");
+      assert.equal(authorizeWebUiClientDelivery({ ...baseCapabilityInput, deliveryId: "delivery-cap", authenticatedPrincipalId: losingPrincipalId }).ok, false,
+        "a second authenticated principal cannot replay a claimed delivery");
+      const persistedCapability = controllerDb.sqlite.prepare("select settlement_capability_sha256, settlement_principal_id, settlement_claimed_at from review_browser_turns where id = 'delivery-cap'").get() as { settlement_capability_sha256: string; settlement_principal_id: string; settlement_claimed_at: string };
+      assert.equal(persistedCapability.settlement_capability_sha256, capabilitySha256, "only the capability hash is durable");
+      assert.equal(persistedCapability.settlement_principal_id, winningPrincipalId);
+      assert.ok(persistedCapability.settlement_claimed_at);
+      assert.equal(JSON.stringify(persistedCapability).includes(capability), false, "the raw capability is never persisted on the attempt");
+      assert.throws(() => controllerDb.sqlite.prepare(`insert into review_browser_turns
+        (id, review_message_id, review_thread_id, route_epoch, profile_id, conversation_policy, attempt_number,
+         browser_generation, state, settlement_capability_sha256, prompt_sha256, created_at)
+        values ('delivery-cap-2', 'message-cap', ?, ?, 'controller-test', 'pinned', 2, ?, 'awaiting_feedback', ?, ?, ?)`)
+        .run(capThread.id, capRoute.routeEpoch, capProfile.generation, capabilitySha256, "b".repeat(64), new Date(Date.now() + 1).toISOString()),
+      "the durable browser-turn active-attempt fence rejects concurrent turns on one review thread");
       await controller.close();
       assert.ok(controlledCloseCalls >= 2, "controller shutdown closes the owned CDP browser instead of detaching and leaving its endpoint running");
     } finally { controllerDb.close(); }

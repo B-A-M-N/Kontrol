@@ -238,6 +238,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
           mode: "isolated_review",
           purpose: protocol === "kontrol.webui-supervisor-decision.v1" ? "supervisor_transport" : "review_loop",
           deliveryTransport: "native_cdp",
+          settlementMode: protocol === "kontrol.review-browser-prompt.v1" ? "delivery_scoped_client" : "reviewer_only",
           browserProfileId: resolvedProfile.profileId,
           ...(verifiedBindingId ? {
             webuiProjectBindingId: verifiedBindingId,

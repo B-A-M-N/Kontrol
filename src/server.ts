@@ -106,6 +106,7 @@ import { createPolicyEnforcer, type PolicyInvocation, type PolicyEnforcer, type 
 import { authorizeWorkSessionAction } from "./work-session-action-guard.js";
 import { verifyWorkerToken, type WorkerTokenClaims } from "./acp-worker-token.mjs";
 import { createApprovalRequestManager } from "./approval-requests.js";
+import { createApprovalAttentionDispatcher } from "./approval-attention/dispatcher.js";
 import { createMissionLedger } from "./mission-ledger.js";
 import { createAgentMessageManager } from "./agent-messages.js";
 import { createMutationReceiptStore, type MutationReceiptStore } from "./mutation-receipts.js";
@@ -557,6 +558,8 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     chromePath: config.reviewBrowserChromePath,
     attachUserDataDir: config.reviewBrowserAttachUserDataDir,
   });
+  let approvalAttentionDispatcher: ReturnType<typeof createApprovalAttentionDispatcher> | undefined;
+  let approvalRequestsForAttention: ReturnType<typeof createApprovalRequestManager> | undefined;
   // Route pending human approvals on active work-session review threads as
   // non-authoritative `human_approval_notice` packets so the human host knows
   // approval is pending in the Approval Center. Never grants approval authority.
@@ -567,6 +570,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       const payload = (event.payload ?? {}) as Record<string, unknown>;
       const approvalId = typeof payload.approvalId === "string" ? payload.approvalId : undefined;
       if (approvalId) {
+        approvalAttentionDispatcher?.settle(approvalId);
         try {
           const freshTargets = reviewBrowserJobs.settleForHumanApprovalNotice({ approvalId });
           for (const target of freshTargets) {
@@ -578,6 +582,11 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       }
       return;
     }
+    if (event.type === "recovery.approval.expired") {
+      const payload = (event.payload ?? {}) as Record<string, unknown>;
+      if (typeof payload.approvalId === "string") approvalAttentionDispatcher?.settle(payload.approvalId);
+      return;
+    }
     if (event.type !== "policy.approval_requested" && event.type !== "approval.requested") return;
     const payload = (event.payload ?? {}) as Record<string, unknown>;
     const approvalId = typeof payload.approvalId === "string" ? payload.approvalId : undefined;
@@ -587,7 +596,11 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     const workspaceSessionId = typeof payload.workspaceSessionId === "string"
       ? payload.workspaceSessionId
       : typeof payload.workspaceId === "string" ? payload.workspaceId : undefined;
-    if (!approvalId || !workSessionId || !workspaceSessionId) return;
+    if (!approvalId || !workspaceSessionId) return;
+    if (!workSessionId) {
+      approvalAttentionDispatcher?.enqueue(approvalRequestsForAttention?.get(approvalId));
+      return;
+    }
     try {
       const route = reviewRoutes.getRouteBySession(workSessionId);
       if (!route || route.status !== "active") return;
@@ -803,6 +816,9 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     directReattachGraceMs: config.policyDirectApprovalReattachGraceMs,
     directToolApprovalTtlMs: config.policyDirectApprovalTtlMs,
   });
+  approvalRequestsForAttention = approvalRequests;
+  approvalAttentionDispatcher = createApprovalAttentionDispatcher({ outbox: dispatchOutbox, approvals: approvalRequests, events: eventStore });
+  approvalAttentionDispatcher.reconcile();
   // P1 #23: Periodic maintenance loop (event compaction, approval expiry,
   // mutation-receipt reconciliation, snapshot GC, pin pruning) lives in
   // runtime/maintenance.ts; createServer wires it with the shared managers.
@@ -811,6 +827,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     db,
     workSessions,
     approvalRequests,
+    onApprovalExpired: (approvalId) => approvalAttentionDispatcher?.settle(approvalId),
     eventStore,
     mutationReceipts,
     reviewCheckpoints,
@@ -843,6 +860,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     db,
     startupRecovery,
     approvalRequests,
+    onApprovalExpired: (approvalId) => approvalAttentionDispatcher?.settle(approvalId),
     workSessions,
     eventStore,
     continuationManager,
@@ -1109,6 +1127,8 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       dispatchOutbox.resumeSuspendedByReason("reviewer.browser_turn.ready", "webui_tool_surface_unavailable");
       void reviewerTurnDispatcher.drainOnce();
     },
+    onApprovalAttentionTarget: (workspaceSessionId: string, available: boolean) =>
+      approvalAttentionDispatcher?.setTargetAvailable(workspaceSessionId, available),
     onWebUiModernCatalogEvent: (event: {
       kind: "discovered_current" | "handshake_accepted" | "handshake_rejected";
       serverVersion: string;
@@ -1156,6 +1176,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       connectionContext: ConnectionContext,
       onToolCatalogHandshake?: Parameters<typeof createMcpServer>[26],
       onToolCatalogDiscovered?: Parameters<typeof createMcpServer>[35],
+      onApprovalAttentionTarget?: Parameters<typeof createMcpServer>[36],
     ) => createMcpServer(
       config,
       workspaces,
@@ -1198,6 +1219,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       webuiProjectService,
       webuiReviewBootstrap,
       onToolCatalogDiscovered,
+      onApprovalAttentionTarget,
     ),
     mutationReceipts,
     workspaces,
@@ -1535,6 +1557,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     integrity,
     reviewBrowserController,
     reviewerTurnDispatcher,
+    approvalAttentionDispatcher,
   });
   return {
     app,

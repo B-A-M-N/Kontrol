@@ -9,6 +9,8 @@ import { mutationPrincipalId, runWithMutationReceipt } from "../mutation-receipt
 import type { BridgeConfig } from "./context.js";
 import { isAutomatedWebUiReviewer } from "./context.js";
 import { liveOwnerContextId } from "./shared.js";
+import { authorizeWebUiClientDelivery } from "../review-browser/turn-authority.js";
+import type { DurableTurnEnvelope } from "../review-browser/turn-authority.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/server";
 
@@ -51,21 +53,65 @@ export function registerMutationAppTool(
   name: string,
   definition: unknown,
   config: BridgeConfig,
-  handler: (input: any) => Promise<unknown> | unknown,
+  handler: (input: any, authority?: { kind: "delivery_scoped_webui"; principalId: string; deliveryId: string; envelope: DurableTurnEnvelope }) => Promise<unknown> | unknown,
 ): void {
   registerAppTool(server, name as any, definition as any, (async (input: any) => {
     const autoDenied = assertWebUiAutomationMutationAllowed(config, name);
     if (autoDenied) return autoDenied;
     const { clientMutationId, ...request } = input as { clientMutationId?: string } & Record<string, unknown>;
+    const deliveryId = typeof input?.deliveryId === "string" ? input.deliveryId : undefined;
+    const authenticatedPrincipalId = config.connectionContext?.authenticatedPrincipalId;
+    const deliveryScopedClient = name === "provide_review_feedback"
+      && config.principalRole === "client"
+      && typeof input?.settlementCapability === "string"
+      && Boolean(deliveryId && authenticatedPrincipalId);
+    let deliveryAuthority: { kind: "delivery_scoped_webui"; principalId: string; deliveryId: string; envelope: DurableTurnEnvelope } | undefined;
+    if (deliveryScopedClient) {
+      if (!config.db || typeof input.sessionId !== "string" || typeof input.submissionId !== "string"
+        || typeof input.reviewEpoch !== "number" || typeof input.diffSha256 !== "string"
+        || typeof input.handoffId !== "string" || typeof input.routeEpoch !== "number") {
+        return {
+          content: [{ type: "text" as const, text: "Delivery-scoped feedback requires the exact session, submission, review epoch, diff hash, handoff, route epoch, and settlement capability." }],
+          isError: true as const,
+        };
+      }
+      const authorization = authorizeWebUiClientDelivery({
+        database: config.db,
+        deliveryId,
+        settlementCapability: input.settlementCapability,
+        authenticatedPrincipalId,
+        workSessionId: input.sessionId,
+        submissionId: input.submissionId,
+        reviewEpoch: input.reviewEpoch,
+        diffSha256: input.diffSha256,
+        handoffId: input.handoffId,
+        routeEpoch: input.routeEpoch,
+        allowAlreadySettled: true,
+      });
+      if (!authorization.ok) {
+        return { content: [{ type: "text" as const, text: `Delivery authorization failed (${authorization.code}): ${authorization.message}` }], isError: true as const };
+      }
+      deliveryAuthority = {
+        kind: "delivery_scoped_webui",
+        principalId: authenticatedPrincipalId!,
+        deliveryId: deliveryId!,
+        envelope: authorization.envelope,
+      };
+    }
     return runWithMutationReceipt({
       store: config.mutationReceipts,
-      principalId: [mutationPrincipalId(config.principalId, config.principalRole), liveOwnerContextId(config)].filter(Boolean).join("|owner:"),
+      principalId: deliveryScopedClient
+        ? `authenticated-client:${authenticatedPrincipalId}`
+        : [mutationPrincipalId(config.principalId, config.principalRole), liveOwnerContextId(config)].filter(Boolean).join("|owner:"),
       operation: name,
-      clientMutationId,
+      // The same authenticated principal can safely retry a delivery after a
+      // connector reconnect; changed verdict/content conflicts at this stable
+      // per-delivery receipt key and can never create a second continuation.
+      clientMutationId: deliveryScopedClient ? `delivery-settlement:${deliveryId}` : clientMutationId,
       request,
       execute: async () => {
         try {
-          return await handler(input);
+          return await handler(input, deliveryAuthority);
         } catch (error) {
           return {
             content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }],

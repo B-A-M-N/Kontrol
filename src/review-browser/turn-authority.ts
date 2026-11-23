@@ -17,6 +17,7 @@
  *   - allowed attempt state (`prompt_accepted`, `model_generating`, `generation_finished`,
  *     `awaiting_feedback`, `uncertain`)
  */
+import { createHash, timingSafeEqual } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import {
@@ -25,6 +26,7 @@ import {
   reviewRoutes,
   reviewThreadMessages,
   reviewThreads,
+  reviewHandoffs,
   workSessions,
 } from "../db/schema.js";
 import type { WebUiTurnProtocol } from "../review-thread/reviewer-job-store.js";
@@ -121,7 +123,6 @@ export function validateDurableTurnEnvelope(input: {
       message: `Review route for delivery ${attemptId} is inactive, mismatched, or not native_cdp.`,
     };
   }
-
   // Strict exact reviewer principal matching — NO alias fallbacks.
   if (!thread.reviewerPrincipalId) {
     return {
@@ -245,6 +246,135 @@ export function validateDurableTurnEnvelope(input: {
       state: attempt.state,
     },
   };
+}
+
+/**
+ * Narrow AgentGateway-client authority for one immutable browser-delivered
+ * review handoff. This is deliberately separate from
+ * validateDurableTurnEnvelope(): reviewer connections keep their strict
+ * principal binding, while a client must prove possession of the random
+ * capability delivered in this exact turn and is then atomically bound to it.
+ */
+export function authorizeWebUiClientDelivery(input: {
+  database: DatabaseHandle;
+  deliveryId?: string;
+  settlementCapability?: string;
+  authenticatedPrincipalId?: string;
+  workSessionId: string;
+  submissionId: string;
+  reviewEpoch: number;
+  diffSha256: string;
+  handoffId: string;
+  routeEpoch: number;
+  allowAlreadySettled?: boolean;
+}): DurableTurnEnvelopeResult {
+  return input.database.sqlite.transaction((): DurableTurnEnvelopeResult => {
+  const deliveryId = input.deliveryId?.trim();
+  const principal = input.authenticatedPrincipalId?.trim();
+  const capability = input.settlementCapability;
+  if (!deliveryId || !capability) {
+    return { ok: false, code: "missing_delivery_capability", message: "Client settlement requires the exact deliveryId and its opaque settlement capability." };
+  }
+  if (!principal) {
+    return { ok: false, code: "missing_authenticated_principal", message: "Client settlement requires an authenticated principal." };
+  }
+  if (!/^[A-Za-z0-9_-]{43}$/.test(capability)
+    || Buffer.from(capability, "base64url").length !== 32
+    || Buffer.from(capability, "base64url").toString("base64url") !== capability) {
+    return { ok: false, code: "invalid_delivery_capability", message: "The delivery settlement capability is invalid." };
+  }
+
+  const attempt = input.database.db.select().from(reviewBrowserTurns)
+    .where(eq(reviewBrowserTurns.id, deliveryId)).get();
+  if (!attempt?.settlementCapabilitySha256 || !attempt.settlementCapabilitySha256) {
+    return { ok: false, code: "delivery_capability_unavailable", message: "This browser delivery has no client settlement capability." };
+  }
+  const thread = input.database.db.select().from(reviewThreads)
+    .where(eq(reviewThreads.id, attempt.reviewThreadId)).get();
+  if (!thread?.reviewerPrincipalId) {
+    return { ok: false, code: "unbound_reviewer_principal", message: "The browser delivery is not bound to an active reviewer thread." };
+  }
+
+  // Reuse every existing route/profile/generation/project/state check, passing
+  // the server-bound browser reviewer principal (never the caller principal).
+  const checked = validateDurableTurnEnvelope({
+    database: input.database,
+    deliveryId,
+    authenticatedPrincipalId: thread.reviewerPrincipalId,
+    allowAlreadySettled: input.allowAlreadySettled === true,
+  });
+  if (!checked.ok) return checked;
+  const envelope = checked.envelope;
+  const route = input.database.db.select().from(reviewRoutes)
+    .where(eq(reviewRoutes.id, envelope.routeId)).get();
+  if (route?.settlementMode !== "delivery_scoped_client") {
+    return { ok: false, code: "delivery_client_settlement_disabled", message: "This review route is configured for reviewer-only settlement." };
+  }
+  if (envelope.messageKind !== "review_handoff"
+    || envelope.workSessionId !== input.workSessionId
+    || envelope.resourceId !== input.handoffId
+    || envelope.routeEpoch !== input.routeEpoch) {
+    return { ok: false, code: "delivery_binding_mismatch", message: "The delivery does not match the exact review work session, handoff, or route epoch." };
+  }
+  const message = input.database.db.select().from(reviewThreadMessages)
+    .where(eq(reviewThreadMessages.id, envelope.messageId)).get();
+  const handoff = input.database.db.select().from(reviewHandoffs)
+    .where(eq(reviewHandoffs.id, input.handoffId)).get();
+  const activeAttempt = input.database.sqlite.prepare(`
+    select id
+      from review_browser_turns
+     where review_message_id = ?
+     order by attempt_number desc, created_at desc, id desc
+     limit 1
+  `).get(envelope.messageId) as { id: string } | undefined;
+  if (!activeAttempt || activeAttempt.id !== deliveryId) {
+    return { ok: false, code: "stale_delivery_attempt", message: "Only the latest browser attempt for this immutable review delivery can be settled." };
+  }
+  if (!message || message.workSessionId !== input.workSessionId
+    || message.submissionId !== input.submissionId
+    || message.reviewEpoch !== input.reviewEpoch
+    || message.routeEpoch !== input.routeEpoch
+    || !handoff || handoff.workSessionId !== input.workSessionId
+    || handoff.submissionId !== input.submissionId
+    || handoff.reviewEpoch !== input.reviewEpoch
+    || handoff.diffSha256 !== input.diffSha256
+    || handoff.routeEpoch !== input.routeEpoch
+    || (!(["ready", "awaiting_attachment", "claimed"].includes(handoff.status)
+      || (input.allowAlreadySettled === true
+        && attempt.settlementPrincipalId === principal
+        && handoff.status === "feedback_committed")))) {
+    return { ok: false, code: "review_binding_mismatch", message: "The delivery does not match the exact active submission, review epoch, diff, and handoff." };
+  }
+  const capabilitySha256 = createHash("sha256").update(capability, "utf8").digest("hex");
+  const expectedCapabilityHash = Buffer.from(attempt.settlementCapabilitySha256, "hex");
+  const actualCapabilityHash = Buffer.from(capabilitySha256, "hex");
+  if (expectedCapabilityHash.length !== actualCapabilityHash.length
+    || !timingSafeEqual(actualCapabilityHash, expectedCapabilityHash)) {
+    return { ok: false, code: "invalid_delivery_capability", message: "The delivery settlement capability is invalid." };
+  }
+
+  if (attempt.state === "settled" || attempt.state === "feedback_committed") {
+    if (input.allowAlreadySettled !== true || attempt.settlementPrincipalId !== principal) {
+      return { ok: false, code: "delivery_already_settled", message: "This delivery is already settled and cannot be claimed or replayed by this principal." };
+    }
+    return checked;
+  }
+
+  const now = new Date().toISOString();
+  const claimed = input.database.sqlite.prepare(`
+    update review_browser_turns
+       set settlement_principal_id = coalesce(settlement_principal_id, ?),
+           settlement_claimed_at = coalesce(settlement_claimed_at, ?)
+     where id = ?
+       and settlement_capability_sha256 = ?
+       and (settlement_principal_id is null or settlement_principal_id = ?)
+       and state in ('prompt_accepted', 'model_generating', 'generation_finished', 'awaiting_feedback', 'uncertain')
+  `).run(principal, now, deliveryId, capabilitySha256, principal);
+  if (claimed.changes !== 1) {
+    return { ok: false, code: "delivery_claim_conflict", message: "This review delivery is already bound to another principal or is no longer active." };
+  }
+  return checked;
+  })();
 }
 
 export interface AuthorizeWebUiTurnInput {

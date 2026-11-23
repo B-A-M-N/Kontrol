@@ -35,6 +35,7 @@ export interface ShutdownDeps {
   readonly reviewCheckpoints: { drain(): Promise<unknown> };
   readonly reviewBrowserController?: { close(): Promise<void> };
   readonly reviewerTurnDispatcher?: { stopAndDrain(): Promise<void> };
+  readonly approvalAttentionDispatcher?: { stop(): void };
   readonly dispatcher: { stop(): void } | undefined;
   readonly supervisorRuntime: { stop(): void } | undefined;
   readonly replyDispatcher: { stop(): void } | undefined;
@@ -154,6 +155,7 @@ export function createShutdownController(deps: ShutdownDeps): Pick<RunningServer
       await phase("review-checkpoints", () => deps.reviewCheckpoints.drain());
       await phase("review-browser-turn-dispatcher", () => deps.reviewerTurnDispatcher?.stopAndDrain(), 6_000);
       await phase("review-browser-controller", () => deps.reviewBrowserController?.close());
+      await phase("approval-attention-dispatcher", () => deps.approvalAttentionDispatcher?.stop());
       await phase("dispatcher", () => deps.dispatcher?.stop());
       await phase("reply-dispatcher", () => deps.replyDispatcher?.stop());
       await phase("scheduled-job-runtime", () => deps.scheduledJobRuntime?.stop());

@@ -55,6 +55,7 @@
  */
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -75,6 +76,8 @@ import { createReviewWorkflowService } from "./review-workflow.js";
 import { createReviewRouteStore } from "./review-handoff/route-store.js";
 import { createReviewThreadStore } from "./review-thread/thread-store.js";
 import { createApprovalRequestManager } from "./approval-requests.js";
+import { createReviewerBrowserProfileStore } from "./review-browser/profile-store.js";
+import { createMutationReceiptStore } from "./mutation-receipts.js";
 import { registerBridgeTools, type BridgeConfig } from "./acp-bridge.js";
 import { registerPolicyTools } from "./policy-tools.js";
 import { createPolicyEngine } from "./policy.js";
@@ -234,7 +237,7 @@ try {
 
   const reviewWorkflow = createReviewWorkflowService({
     workSessions, eventStore, continuationManager, agentRegistry, db,
-    workspaces, reviewCheckpoints, dispatchOutbox, reviewRoutes,
+    workspaces, reviewCheckpoints, dispatchOutbox, reviewRoutes, supervisorRuns,
   });
   const policyEngine = createPolicyEngine({ defaultMode: "allow", toolRules: {}, pathRules: [] });
 
@@ -634,6 +637,267 @@ try {
 
     await reviewClient.client.close().catch(() => {});
     await reviewClient.server.close().catch(() => {});
+  }
+
+  // ── Scenario F: AgentGateway client settles only its exact browser delivery ──
+  {
+    const sessionId = createSession();
+    const principalId = "agentgateway-review-client";
+    const profileStore = createReviewerBrowserProfileStore(db, join(root, "profile-state"));
+    const profile = profileStore.create({ id: "agentgateway-review", ownerPrincipalId: "browser-reviewer" });
+    const route = reviewRoutes.configure({
+      workSessionId: sessionId,
+      ownerPrincipalId: "browser-reviewer",
+      ownerContextId: "browser-reviewer-owner",
+      enabled: true,
+      mode: "isolated_review",
+      maxReviewRounds: 3,
+      deliveryTransport: "native_cdp",
+      browserProfileId: profile.id,
+      settlementMode: "delivery_scoped_client",
+    });
+    const activation = reviewThreads.createActivation({ routeId: route.id, ownerPrincipalId: "browser-reviewer", reviewerPrincipalId: "browser-reviewer" });
+    const thread = reviewThreads.activate({ activationSecret: activation.activationSecret, principalId: "browser-reviewer", contextId: "browser-reviewer-context" });
+    const originalReviewChanges = reviewCheckpoints.reviewChanges;
+    reviewCheckpoints.reviewChanges = async () => ({
+      patch: "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-OLD\n+TEST_SECRET_MUST_NOT_REACH_CLOUD\n",
+      result: "protected path fixture",
+      summary: { files: 1, additions: 1, removals: 1 },
+      files: [{ path: ".env", operation: "update", additions: 1, removals: 1 }],
+      snapshotCommit: currentSnapshot, snapshotKind: "git", snapshotRef: currentSnapshot,
+    } as any);
+    let submitted: Awaited<ReturnType<typeof callWorker>>;
+    try {
+      submitted = await callWorker(config, sessionId, "submit_for_review", { sessionId });
+    } finally {
+      reviewCheckpoints.reviewChanges = originalReviewChanges;
+    }
+    assert.ok(!submitted.isError, `the coding worker submits a native browser review: ${JSON.stringify(submitted.content)}`);
+    const submissionId = (submitted.structuredContent as { submissionId: string }).submissionId;
+    const reviewEpoch = (submitted.structuredContent as { reviewEpoch: number }).reviewEpoch;
+    const diffSha256 = (submitted.structuredContent as { diffSha256: string }).diffSha256;
+    const handoffId = handoffFor(sessionId, submissionId, reviewEpoch);
+    const message = db.sqlite.prepare("select id from review_thread_messages where handoff_id = ? and thread_id = ?").get(handoffId, thread.id) as { id: string };
+    assert.ok(message, "the review handoff has an immutable thread message");
+    const deliveryId = "rturn-agentgateway-review";
+    const settlementCapability = Buffer.alloc(32, 19).toString("base64url");
+    const capabilityHash = createHash("sha256").update(settlementCapability).digest("hex");
+    const now = new Date().toISOString();
+    db.sqlite.prepare(`insert into review_browser_turns
+      (id, review_message_id, review_thread_id, route_epoch, profile_id, conversation_policy,
+       attempt_number, browser_generation, state, settlement_capability_sha256, prompt_sha256, created_at)
+      values (?, ?, ?, ?, ?, 'fresh', 1, ?, 'awaiting_feedback', ?, ?, ?)`)
+      .run(deliveryId, message.id, thread.id, route.routeEpoch, profile.id, profile.generation, capabilityHash, "c".repeat(64), now);
+
+    const gatewayServer = new McpServer({ name: "agentgateway-client", version: "1.0.0" });
+    const gatewayConfig = {
+      ...config,
+      principalRole: "client" as const,
+      principalId,
+      connectionContext: { authenticatedPrincipalId: principalId, authenticatedRole: "client" },
+      mutationReceipts: createMutationReceiptStore(db),
+      reviewRoutes,
+      reviewThreads,
+      approvalRequests,
+      missionLedger,
+      supervisorRuns,
+      knownAgents: [],
+      adapterSecret: "test-secret",
+      liveWaiters,
+      onSupervisorResume: () => {},
+    } as BridgeConfig;
+    registerBridgeTools(gatewayServer, gatewayConfig);
+    registerPolicyTools(gatewayServer, {
+      requireApprovalPresentation: false, eventStore, policyEngine, approvalRequests,
+      principalRole: "client", principalId,
+      connectionContext: gatewayConfig.connectionContext as any,
+    });
+    const gatewayClient = new Client({ name: "agentgateway-review-client", version: "1.0.0" });
+    const [gatewayClientTransport, gatewayServerTransport] = InMemoryTransport.createLinkedPair();
+    const gatewayConnected = Promise.all([gatewayServer.connect(gatewayServerTransport), gatewayClient.connect(gatewayClientTransport)]);
+    const gatewayCall = async (name: string, args: Record<string, unknown>) => {
+      await gatewayConnected;
+      return gatewayClient.callTool({ name, arguments: args });
+    };
+
+    await gatewayConnected;
+    const statusTool = (await gatewayClient.listTools()).tools.find((tool) => tool.name === "get_review_loop_status");
+    const statusFields = (statusTool?.outputSchema as { properties?: Record<string, unknown> } | undefined)?.properties;
+    for (const field of ["deliveryTransport", "settlementMode", "webuiProvider", "browserProfileId", "webuiProjectBindingId"]) {
+      assert.ok(statusFields?.[field], `live review-loop status schema exposes ${field} for route qualification`);
+    }
+
+    const exact = { sessionId, submissionId, reviewEpoch, diffSha256, handoffId, routeEpoch: route.routeEpoch, deliveryId };
+    const noCapability = await gatewayCall("provide_review_feedback", { ...exact, verdict: "changes_requested", comments: "should fail" });
+    assert.equal(noCapability.isError, true, "an ordinary AgentGateway client cannot settle with deliveryId alone");
+    const noCapabilityRead = await gatewayCall("get_review_submission", exact);
+    assert.equal(noCapabilityRead.isError, true, "an ordinary client cannot read across conversations without the delivery capability");
+    assert.equal((await gatewayCall("provide_policy_approval", { approvalId: "unrelated-approval", decision: "approve_once" })).isError, true,
+      "the delivery capability does not authorize policy or human tool approvals");
+    assert.equal((await gatewayCall("list_pending_approvals", {})).isError, true,
+      "the delivery capability does not expose the Approval Center's cross-owner list");
+    assert.equal((await gatewayCall("submit_supervisor_decision", {
+      decisionId: "unrelated-supervisor-decision", deliveryId, inputSha256: "d".repeat(64), supervisorRevision: 1,
+      submissionId, reviewEpoch, decision: "approval_pending", summary: "unauthorized", reasons: [], findings: [], uncertainty: [],
+    })).isError, true, "the delivery capability does not authorize supervisor decisions");
+    const wrongCapabilityRead = await gatewayCall("get_review_submission", { ...exact, settlementCapability: Buffer.alloc(32, 20).toString("base64url") });
+    assert.equal(wrongCapabilityRead.isError, true, "a wrong capability cannot read the submission");
+    const wrongCapabilityFeedback = await gatewayCall("provide_review_feedback", {
+      ...exact,
+      settlementCapability: Buffer.alloc(32, 20).toString("base64url"),
+      verdict: "changes_requested",
+      comments: "This invalid capability must not consume the valid delivery retry key.",
+    });
+    assert.equal(wrongCapabilityFeedback.isError, true, "a wrong capability cannot settle the submission or burn the idempotency receipt");
+
+    const workerWaiter = callWorker(config, sessionId, "await_review_feedback", { sessionId, timeoutMs: 5_000 });
+    const read = await gatewayCall("get_review_submission", { ...exact, settlementCapability });
+    assert.ok(!read.isError, `the capability holder can read only the exact delivered submission: ${JSON.stringify(read.content)}`);
+    assert.equal((read.structuredContent as { submissionId: string }).submissionId, submissionId);
+    const projected = read.structuredContent as { patch: string; files: Array<{ path: string }>; inspectionComplete?: boolean };
+    assert.equal(projected.patch.includes("TEST_SECRET_MUST_NOT_REACH_CLOUD"), false, "delivery-scoped AgentGateway receives the same protected-content projection as automated WebUI review");
+    assert.equal(projected.files.some((file) => file.path === ".env"), false, "protected file paths are omitted from delivery-scoped reads");
+    assert.equal(projected.inspectionComplete, false, "the projection marks protected-file omission as incomplete");
+    const protectedApproval = await gatewayCall("provide_review_feedback", {
+      ...exact, settlementCapability, verdict: "approve", comments: "must be refused",
+    });
+    assert.equal(protectedApproval.isError, true, "delivery-scoped automation cannot approve when protected paths were omitted");
+    const missingComments = await gatewayCall("provide_review_feedback", {
+      ...exact, settlementCapability, verdict: "changes_requested",
+    });
+    assert.equal(missingComments.isError, true, "missing change instructions are rejected before mutation");
+    const replayPrincipalServer = new McpServer({ name: "agentgateway-other-client", version: "1.0.0" });
+    const replayPrincipalId = "agentgateway-review-client-b";
+    registerBridgeTools(replayPrincipalServer, {
+      ...gatewayConfig,
+      principalId: replayPrincipalId,
+      connectionContext: { authenticatedPrincipalId: replayPrincipalId, authenticatedRole: "client" },
+    } as BridgeConfig);
+    const replayClient = new Client({ name: "agentgateway-other-client", version: "1.0.0" });
+    const [replayClientTransport, replayServerTransport] = InMemoryTransport.createLinkedPair();
+    const replayConnected = Promise.all([replayPrincipalServer.connect(replayServerTransport), replayClient.connect(replayClientTransport)]);
+    await replayConnected;
+    const otherPrincipalReplay = await replayClient.callTool({ name: "get_review_submission", arguments: { ...exact, settlementCapability } });
+    assert.equal(otherPrincipalReplay.isError, true, "a second principal cannot replay a delivery already claimed by principal A");
+
+    const feedbackArgs = {
+      ...exact,
+      settlementCapability,
+      verdict: "changes_requested",
+      comments: "Please address the reviewed issue before resubmitting.",
+      requiredActions: ["Fix the reviewed issue"],
+    };
+    const feedback = await gatewayCall("provide_review_feedback", feedbackArgs);
+    assert.ok(!feedback.isError, `the real receipt store releases pre-commit validation failures so exact delivery feedback can commit: ${JSON.stringify(feedback.content)}`);
+    const duplicateFeedback = await gatewayCall("provide_review_feedback", feedbackArgs);
+    assert.ok(!duplicateFeedback.isError, `same-principal retry replays the durable settlement receipt: ${JSON.stringify(duplicateFeedback.content)}`);
+    assert.equal(workSessions.countFeedback(sessionId), 1, "idempotent feedback retry writes exactly one feedback row");
+    assert.equal(continuationManager.listForSession(sessionId).length, 1, "idempotent feedback retry creates exactly one continuation");
+    const settlementReceipts = db.sqlite.prepare(`select status, count(*) as count from client_mutation_receipts
+      where principal_id = ? and operation = 'provide_review_feedback' and client_mutation_id = ? group by status`)
+      .all(`authenticated-client:${principalId}`, `delivery-settlement:${deliveryId}`) as Array<{ status: string; count: number }>;
+    assert.deepEqual(settlementReceipts, [{ status: "completed", count: 1 }],
+      "protected-approval and missing-comments validation retries leave one completed receipt for the committed corrected verdict");
+    const resumed = await workerWaiter;
+    assert.equal((resumed.structuredContent as { status: string }).status, "feedback_ready",
+      "durable AgentGateway feedback wakes the event-driven worker waiter");
+    assert.equal((resumed.structuredContent as { feedback: { verdict: string } }).feedback.verdict, "changes_requested");
+    await replayClient.close().catch(() => {});
+    await replayPrincipalServer.close().catch(() => {});
+    await gatewayClient.close().catch(() => {});
+    await gatewayServer.close().catch(() => {});
+  }
+
+  // ── Scenario G: delivery-scoped AgentGateway feedback cannot bypass a guarded supervisor phase ──
+  {
+    const sessionId = createSession();
+    const mission = missionLedger.createMission({
+      workSessionId: sessionId,
+      workspaceSessionId: WS,
+      objective: "Guarded review authority fixture",
+      acceptanceCriteria: [{ id: "guarded-review", description: "Keep the guarded phase authoritative", priority: "required" }],
+    });
+    const run = supervisorRuns.create({
+      missionId: mission.id,
+      workSessionId: sessionId,
+      workspaceSessionId: WS,
+      autonomyMode: "verify_only",
+      decisionMode: "webui_guarded",
+    });
+    const evaluationRun = supervisorRuns.transition({
+      id: run.id, expectedStatus: "created", expectedRevision: run.revision, nextStatus: "evaluation_pending",
+    });
+    assert.equal(evaluationRun?.status, "evaluation_pending", "guarded supervisor fixture enters the protected semantic-decision phase");
+    const profileStore = createReviewerBrowserProfileStore(db, join(root, "guarded-profile-state"));
+    const profile = profileStore.create({ id: "agentgateway-guarded-review", ownerPrincipalId: "browser-reviewer" });
+    const route = reviewRoutes.configure({
+      workSessionId: sessionId,
+      ownerPrincipalId: "browser-reviewer",
+      ownerContextId: "browser-reviewer-owner",
+      enabled: true,
+      mode: "isolated_review",
+      purpose: "review_loop",
+      maxReviewRounds: 3,
+      deliveryTransport: "native_cdp",
+      browserProfileId: profile.id,
+      webuiProvider: "chatgpt",
+      settlementMode: "delivery_scoped_client",
+    });
+    const thread = reviewThreads.ensureAutomatedTransportBinding({
+      routeId: route.id, reviewerPrincipalId: "webui-reviewer", browserProfileId: profile.id,
+    });
+    const submitted = await callWorker(config, sessionId, "submit_for_review", { sessionId });
+    assert.ok(!submitted.isError, "guarded coding worker submits its exact review");
+    assert.equal(supervisorRuns.getByWorkSession(sessionId)?.status, "evaluation_pending", "review submission preserves the guarded supervisor phase");
+    const submissionId = (submitted.structuredContent as { submissionId: string }).submissionId;
+    const reviewEpoch = (submitted.structuredContent as { reviewEpoch: number }).reviewEpoch;
+    const diffSha256 = (submitted.structuredContent as { diffSha256: string }).diffSha256;
+    const handoffId = handoffFor(sessionId, submissionId, reviewEpoch);
+    const message = db.sqlite.prepare("select id from review_thread_messages where handoff_id = ? and thread_id = ?").get(handoffId, thread.id) as { id: string };
+    const deliveryId = "rturn-agentgateway-guarded";
+    const settlementCapability = Buffer.alloc(32, 29).toString("base64url");
+    const capabilityHash = createHash("sha256").update(settlementCapability).digest("hex");
+    const now = new Date().toISOString();
+    db.sqlite.prepare(`insert into review_browser_turns
+      (id, review_message_id, review_thread_id, route_epoch, profile_id, conversation_policy,
+       attempt_number, browser_generation, state, settlement_capability_sha256, prompt_sha256, created_at)
+      values (?, ?, ?, ?, ?, 'fresh', 1, ?, 'awaiting_feedback', ?, ?, ?)`)
+      .run(deliveryId, message.id, thread.id, route.routeEpoch, profile.id, profile.generation, capabilityHash, "e".repeat(64), now);
+
+    const gatewayServer = new McpServer({ name: "agentgateway-guarded-client", version: "1.0.0" });
+    const principalId = "agentgateway-guarded-client";
+    const gatewayConfig = {
+      ...config,
+      principalRole: "client" as const,
+      principalId,
+      connectionContext: { authenticatedPrincipalId: principalId, authenticatedRole: "client" },
+      mutationReceipts: createMutationReceiptStore(db),
+      reviewRoutes,
+      reviewThreads,
+      approvalRequests,
+      missionLedger,
+      supervisorRuns,
+      liveWaiters,
+    } as BridgeConfig;
+    registerBridgeTools(gatewayServer, gatewayConfig);
+    const gatewayClient = new Client({ name: "agentgateway-guarded-client", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([gatewayServer.connect(serverTransport), gatewayClient.connect(clientTransport)]);
+    const blocked = await gatewayClient.callTool({
+      name: "provide_review_feedback",
+      arguments: {
+        sessionId, submissionId, reviewEpoch, diffSha256, handoffId, routeEpoch: route.routeEpoch,
+        deliveryId, settlementCapability, verdict: "changes_requested", comments: "must use the supervisor decision phase",
+      },
+    });
+    assert.equal(blocked.isError, true, "delivery-scoped automation cannot request correction during webui_guarded evaluation_pending");
+    const blockedText = (blocked as { content?: Array<{ text?: string }> }).content?.[0]?.text ?? "";
+    assert.match(blockedText, /supervisor_phase_mismatch|webui_guarded evaluation_pending|webui_automation_phase_forbidden/i);
+    assert.equal(workSessions.get(sessionId)!.status, "awaiting_review", "guarded-phase rejection commits no review feedback");
+    assert.equal(workSessions.countFeedback(sessionId), 0);
+    assert.equal(continuationManager.listForSession(sessionId).length, 0);
+    await gatewayClient.close().catch(() => {});
+    await gatewayServer.close().catch(() => {});
   }
 
   // ─── Final assertions ──────────────────────────────────────────────

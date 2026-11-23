@@ -705,7 +705,9 @@ export async function watchWorkspaceEvents(workspaceId: string, initialSeq: numb
       if (!content) continue;
       for (const event of content.events) {
         const targetSessionId = workspaceEventTargetSessionId(event);
-        const isApprovalRequested = event.type === "policy.approval_requested" || event.type === "approval.requested";
+        const isApprovalRequested = event.type === "policy.approval_requested"
+          || event.type === "approval.requested"
+          || event.type === "reviewer.approval_attention.ready";
         if (!workSessionViews.has(targetSessionId)) {
           ensureWorkSessionView(targetSessionId, event.workspaceSessionId ?? workspaceId, "");
           reduceWorkSessionEvent(targetSessionId, event);

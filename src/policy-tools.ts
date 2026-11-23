@@ -81,12 +81,10 @@ function resolvePolicyReviewerAuthority(config: PolicyToolConfig): ReviewerAutho
   });
 }
 
-function isGlobalRecoveryAuthority(config: PolicyToolConfig, authority: ReviewerAuthority): boolean {
-  if (authority.kind === "global_recovery") return true;
-  if (authority.kind === "stateful" && authority.ownerContextId === undefined) {
-    return Boolean(config.globalRecoveryAllowed || config.connectionContext?.globalRecoveryCapability);
-  }
-  return false;
+function isGlobalRecoveryAuthority(authority: ReviewerAuthority): boolean {
+  // The central resolver already accounts for explicit global grants. A
+  // stateful session with no owner is not itself proof of global authority.
+  return authority.kind === "global_recovery";
 }
 
 /**
@@ -187,7 +185,7 @@ function approvalOwnedByAnotherContext(
   approvalOwnerContextId?: string,
 ): boolean {
   if (!approvalOwnerContextId) return false;
-  if (isGlobalRecoveryAuthority(config, authority)) return false;
+  if (isGlobalRecoveryAuthority(authority)) return false;
   const reviewerOwner = authority.kind === "none" ? undefined : authority.ownerContextId;
   return !reviewerOwner || approvalOwnerContextId !== reviewerOwner;
 }
@@ -206,7 +204,7 @@ function grantAuthorizedForAuthority(
   grant: { principalId: string; scope: string; scopeId: string },
 ): boolean {
   if (authority.kind === "none") return false;
-  if (isGlobalRecoveryAuthority(config, authority)) return true;
+  if (isGlobalRecoveryAuthority(authority)) return true;
   const scopedOwner = authority.ownerContextId;
   if (!scopedOwner) return false;
   if (grant.principalId === scopedOwner) return true;
@@ -428,17 +426,19 @@ function genericApprovalToCard(a: ApprovalRequest) {
 }
 
 function listAllApprovals(config: PolicyToolConfig, workspaceId?: string) {
-  const owner = reviewerOwnerContextId(config);
+  const authority = resolvePolicyReviewerAuthority(config);
   const all = [
     ...config.policyEngine.getPendingApprovals(workspaceId).map(policyApprovalToCard),
     ...(config.approvalRequests?.listPending(workspaceId)
       .filter((request) => request.kind !== "tool")
       .map(genericApprovalToCard) ?? []),
   ];
-  const scoped = owner ? all.filter((approval) => {
+  const globallyAuthorized = isGlobalRecoveryAuthority(authority);
+  const owner = authority.kind === "none" ? undefined : authority.ownerContextId;
+  const scoped = globallyAuthorized ? all : owner ? all.filter((approval) => {
     const candidate = approval as { ownerContextId?: string };
     return candidate.ownerContextId === owner;
-  }) : all;
+  }) : [];
   return scoped.map((approval) => ({
     ...approval,
     presentation: approvalPresentationProjection(config, approval.approvalId),

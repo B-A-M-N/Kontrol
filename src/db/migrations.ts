@@ -161,7 +161,13 @@ const migrations: Migration[] = [
   { version: 136, name: "corrective-qualification-receipt-assurance", up: migrateCorrectiveQualificationReceiptAssurance },
   { version: 137, name: "review-browser-provider-auth", up: migrateReviewBrowserProviderAuth },
   { version: 138, name: "review-route-webui-provider", up: migrateReviewRouteWebuiProvider },
+  { version: 139, name: "review-browser-delivery-settlement-capability", up: migrateReviewBrowserSettlementCapability },
+  { version: 140, name: "explicit-review-delivery-settlement-mode", up: migrateReviewSettlementMode },
 ];
+
+function migrateReviewSettlementMode(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "review_routes", "settlement_mode", "text not null default 'reviewer_only'");
+}
 
 function migrateWorkspaceGoals(sqlite: Database.Database): void {
   sqlite.exec(`
@@ -222,6 +228,15 @@ function migrateReviewBrowserBindingRevisionFence(sqlite: Database.Database): vo
   // exact conversation binding they observed. Leave their revision NULL so
   // transition/retry checks fail closed until the attempt is reconciled.
   addColumnIfMissing(sqlite, "review_browser_turns", "binding_revision", "integer");
+}
+
+function migrateReviewBrowserSettlementCapability(sqlite: Database.Database): void {
+  // Legacy attempts have no delivery capability and therefore remain
+  // ineligible for client-scoped settlement. Strict reviewer authorization
+  // continues to use the existing turn envelope.
+  addColumnIfMissing(sqlite, "review_browser_turns", "settlement_capability_sha256", "text");
+  addColumnIfMissing(sqlite, "review_browser_turns", "settlement_principal_id", "text");
+  addColumnIfMissing(sqlite, "review_browser_turns", "settlement_claimed_at", "text");
 }
 
 function migrateAcpRunExactInputTask(sqlite: Database.Database): void {

@@ -127,9 +127,11 @@ export interface McpHttpDeps {
       webuiAutomation: boolean;
       observedAt: string;
     }) => void,
+    onApprovalAttentionTarget?: (workspaceSessionId: string, available: boolean) => void,
   ): McpServer;
   supervisorWake(workSessionId: string): void;
   onScheduledJobCreated?: () => void;
+  onApprovalAttentionTarget?: (workspaceSessionId: string, available: boolean) => void;
   mutationReceipts: MutationReceiptStore;
   goalStore?: import("../goal-store.js").GoalStore;
   workspaces: import("../workspaces.js").WorkspaceRegistry;

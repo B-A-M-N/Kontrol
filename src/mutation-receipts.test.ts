@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "./db/client.js";
-import { createMutationReceiptStore, runWithMutationReceipt, type MutationReceiptStore } from "./mutation-receipts.js";
+import { createMutationReceiptStore, retryableMutationValidationResult, runWithMutationReceipt, type MutationReceiptStore } from "./mutation-receipts.js";
 
 const stateDir = mkdtempSync(join(tmpdir(), "kontrol-mutation-receipts-"));
 let database = openDatabase(stateDir);
@@ -124,6 +124,37 @@ try {
   assert.deepEqual(failedReplay, failed);
   assert.equal(failedExecutions, 1);
 
+  let validationExecutions = 0;
+  const validationFailure = await runWithMutationReceipt({
+    store,
+    principalId: "conversation:test",
+    operation: "retryable_validation",
+    clientMutationId: "mutation-validation",
+    request: { verdict: "approve" },
+    execute: async () => {
+      validationExecutions += 1;
+      return retryableMutationValidationResult({
+        content: [{ type: "text" as const, text: "approval refused before mutation" }],
+        isError: true as const,
+      });
+    },
+  });
+  assert.equal((validationFailure as { isError?: boolean }).isError, true);
+  const correctedAfterValidation = await runWithMutationReceipt({
+    store,
+    principalId: "conversation:test",
+    operation: "retryable_validation",
+    clientMutationId: "mutation-validation",
+    request: { verdict: "changes_requested", comments: "corrected instructions" },
+    execute: async () => {
+      validationExecutions += 1;
+      return { content: [{ type: "text" as const, text: "committed correction" }] };
+    },
+  });
+  assert.equal((correctedAfterValidation as { isError?: boolean }).isError, undefined,
+    "an explicitly marked pre-mutation validation rejection releases its receipt for corrected input");
+  assert.equal(validationExecutions, 2);
+
   await runWithMutationReceipt({
     store,
     principalId: "conversation:test",
@@ -151,6 +182,7 @@ try {
   const finalizationFailureStore: MutationReceiptStore = {
     begin: () => ({ kind: "new" }),
     complete: () => { throw new Error("database unavailable"); },
+    abandon: () => {},
     reconcile: () => ({ deletedCompleted: 0, pendingSample: [], pendingHasMore: false }),
   };
   const finalizationFailure = await runWithMutationReceipt({

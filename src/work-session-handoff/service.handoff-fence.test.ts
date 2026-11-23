@@ -34,15 +34,16 @@ function startHealthyAgent(): Promise<{ url: string; server: Server }> {
 
 const { url, server } = await startHealthyAgent();
 try {
-  const events: Array<{ type: string; payload: Record<string, unknown>; createdAt: string }> = [];
+  const events: Array<{ type: string; sessionId?: string; payload: Record<string, unknown>; createdAt: string }> = [];
   const store = {
-    appendEvent: (event: { type: string; payload: Record<string, unknown> }) => {
+    appendEvent: (event: { type: string; sessionId?: string; payload: Record<string, unknown> }) => {
       events.push({ ...event, createdAt: new Date().toISOString() });
       return event as never;
     },
-    getLatestEventForSession: (_sessionId: string, type: string, match?: { field: string; value: string }) => {
+    getLatestEventForSession: (sessionId: string, type: string, match?: { field: string; value: string }) => {
       for (let i = events.length - 1; i >= 0; i -= 1) {
         const event = events[i];
+        if (event.sessionId !== sessionId) continue;
         if (event.type !== type) continue;
         if (match && event.payload[match.field] !== match.value) continue;
         return event as never;
@@ -85,6 +86,7 @@ try {
   // A settled transfer permits a fresh request.
   store.appendEvent({
     type: "session.handoff.state",
+    sessionId: "session-1",
     payload: { transferId, state: "committed", toAgent: "hermes" },
   });
   const afterCommit = await service.requestHandoff({ sessionId: "session-1", toAgent: "hermes", idempotencyKey: "op-3" });
@@ -120,6 +122,52 @@ try {
   assert.equal(tooLate.ok, false);
   assert.equal(tooLate.ok ? "" : tooLate.code, "handoff_too_late");
   assert.match(tooLate.ok ? "" : tooLate.message, /already advanced to claimed/);
+
+  const advancedSameExecutorService = createWorkSessionHandoffService({
+    workSessions: {
+      get: () => ({ id: "session-same-advanced", title: "same executor", status: "changes_requested" }) as never,
+      getLatestSubmission: () => undefined as never,
+      getLatestFeedback: () => undefined as never,
+    },
+    agentRegistry: {
+      listAlive: () => [{ id: "agent-hermes", name: "hermes", role: "agent", url }] as never,
+      get: (id: string) => ({ id, name: "hermes" }) as never,
+      getRunByWorkSessionId: () => ({ runId: "run-same-advanced", agentId: "agent-hermes", agentName: "hermes" }) as never,
+      getLatestDispatchAttemptForRun: () => ({ agentId: "agent-hermes" }) as never,
+    },
+    continuationManager: {
+      listForSession: () => [{ id: "cont-advanced", status: "claimed", reviewEpoch: 1 }] as never,
+    },
+    eventStore: store as never,
+  });
+  const unchanged = await advancedSameExecutorService.requestHandoff({
+    sessionId: "session-same-advanced", toAgent: "hermes",
+  });
+  assert.equal(unchanged.ok, true, JSON.stringify(unchanged));
+  assert.equal(unchanged.ok && unchanged.status, "unchanged", "same executor is unchanged even after continuation advancement");
+
+  const pendingContinuationService = createWorkSessionHandoffService({
+    workSessions: {
+      get: () => ({ id: "session-pending-transfer", title: "pending continuation", status: "changes_requested" }) as never,
+      getLatestSubmission: () => undefined as never,
+      getLatestFeedback: () => undefined as never,
+    },
+    agentRegistry: {
+      listAlive: () => [{ id: "agent-hermes", name: "hermes", role: "agent", url }] as never,
+      get: (id: string) => ({ id, name: "hermes" }) as never,
+      getRunByWorkSessionId: () => ({ runId: "run-pending-transfer", agentId: "agent-muse", agentName: "muse" }) as never,
+      getLatestDispatchAttemptForRun: () => ({ agentId: "agent-muse" }) as never,
+    },
+    continuationManager: {
+      listForSession: () => [{ id: "cont-pending", status: "pending", reviewEpoch: 1 }] as never,
+    },
+    eventStore: store as never,
+  });
+  const requested = await pendingContinuationService.requestHandoff({
+    sessionId: "session-pending-transfer", toAgent: "hermes",
+  });
+  assert.equal(requested.ok, true, JSON.stringify(requested));
+  assert.equal(requested.ok && requested.status, "requested", "a different executor can be selected while the continuation is pending");
 } finally {
   server.close();
 }

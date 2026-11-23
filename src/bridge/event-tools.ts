@@ -196,11 +196,24 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
         // event-store query below validates it by returning an empty stream.
       }
       const owner = liveOwnerContextId(config);
+      const authenticatedGlobalRecovery = config.principalRole === "reviewer"
+        && config.connectionContext?.globalRecoveryCapability === true;
+      if (authenticatedGlobalRecovery) config.onApprovalAttentionTarget?.(workspaceId, true);
       // The cursor is over the inspected workspace stream, not the filtered
       // response. Advancing only past visible events makes foreign-owner
       // events refetched forever on the next poll.
-      const rawEvents = await config.eventStore.waitForWorkspaceEventsAfter(workspaceId, afterSeq, timeoutMs, currentMcpRequestSignal());
+      let rawEvents;
+      try {
+        rawEvents = await config.eventStore.waitForWorkspaceEventsAfter(workspaceId, afterSeq, timeoutMs, currentMcpRequestSignal());
+      } finally {
+        if (authenticatedGlobalRecovery) config.onApprovalAttentionTarget?.(workspaceId, false);
+      }
       const events = rawEvents.filter((event) => {
+        // Workspace-level direct-MCP attention has no work-session owner by
+        // design. Expose only this non-authoritative wake-up to an explicitly
+        // global-recovery reviewer; approval contents and decisions still go
+        // through the owner-scoped Approval Center tools and presentation gate.
+        if (authenticatedGlobalRecovery && event.type === "reviewer.approval_attention.ready") return true;
         if (!owner) return true;
         const session = event.sessionId ? config.workSessions.get(event.sessionId) : undefined;
         const payloadOwner = typeof event.payload.ownerContextId === "string" ? event.payload.ownerContextId : undefined;

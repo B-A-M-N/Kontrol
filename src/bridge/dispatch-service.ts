@@ -332,6 +332,7 @@ export async function dispatchToRegisteredAgent(
         await config.webuiReviewBootstrap.attachToWorkSession(wsId, ordinaryReviewPlan, {
           purpose: "review_loop",
           maxReviewRounds: input.review?.maxRounds ?? 5,
+          settlementMode: "delivery_scoped_client",
         });
       } catch (error) {
         config.workSessions.updateStatus(wsId, "cancelled");

@@ -223,6 +223,7 @@ export function createMcpServer(
     webuiAutomation: boolean;
     observedAt: string;
   }) => void,
+  onApprovalAttentionTarget?: (workspaceSessionId: string, available: boolean) => void,
 ): McpServer {
   // note: parameters remain in declared order; scheduledJobs precedes reviewRoutes.
   const serverConstructionStartedAt = performance.now();
@@ -486,6 +487,10 @@ export function createMcpServer(
       reconcileScheduledJob,
       reviewRoutes,
       reviewBrowserController,
+      onApprovalAttentionTarget: connectionContext?.authenticatedRole === "reviewer"
+        && connectionContext.globalRecoveryCapability === true
+        ? onApprovalAttentionTarget
+        : undefined,
       reviewThreads,
       reviewBrowserJobs,
       qualificationEvidence,

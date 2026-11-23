@@ -144,6 +144,8 @@ export interface BridgeConfig {
   reviewThreads?: import("../review-thread/thread-store.js").ReviewThreadStore;
   reviewBrowserJobs?: import("../review-thread/reviewer-job-store.js").ReviewerJobStore;
   reviewBrowserController?: import("../review-browser/browser-controller.js").ReviewerBrowserController;
+  /** Presence signal from the authenticated global-recovery Approval Center. */
+  onApprovalAttentionTarget?: (workspaceSessionId: string, available: boolean) => void;
   /** Durable, content-addressed external-host qualification evidence. */
   qualificationEvidence?: McpQualificationEvidenceJournal;
   /** Immutable MCP tool-surface version observed by this server process. */
@@ -371,9 +373,13 @@ export async function supervisorPacket(config: BridgeConfig, workSessionId: stri
  * P0-1: Derived strictly from server-authenticated connection state, never from
  * conversation IDs, clientInfo, browser DOM, or model name.
  */
-export function isAutomatedWebUiReviewer(config: Pick<BridgeConfig, "connectionContext">): boolean {
+export function isAutomatedWebUiReviewer(
+  config: Pick<BridgeConfig, "connectionContext">,
+  deliveryScopedClient = false,
+): boolean {
   return config.connectionContext?.webuiAutomation === true
-    || config.connectionContext?.authSource === "webui_reviewer_token";
+    || config.connectionContext?.authSource === "webui_reviewer_token"
+    || deliveryScopedClient;
 }
 
 /**
@@ -399,10 +405,11 @@ export function requireNonAutomatedReviewer(
  */
 export function resolveSupervisorActorKind(
   config: Pick<BridgeConfig, "connectionContext" | "principalRole">,
+  deliveryScopedClient = false,
 ): import("../supervisor/action-authority.js").SupervisorActorKind {
   const role = config.connectionContext?.authenticatedRole ?? config.principalRole;
   if (role === "worker") return "worker";
-  if (isAutomatedWebUiReviewer(config)) return "webui_automation";
+  if (isAutomatedWebUiReviewer(config, deliveryScopedClient)) return "webui_automation";
   if (role === "reviewer") return "authenticated_human_reviewer";
   return "owner";
 }

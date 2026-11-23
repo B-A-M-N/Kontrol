@@ -53,6 +53,7 @@ export interface StartupRecoveryDeps {
   readonly db: DatabaseHandle;
   readonly startupRecovery: StartupRecoveryCounters;
   readonly approvalRequests: ApprovalRequestManager;
+  readonly onApprovalExpired?: (approvalId: string) => void;
   readonly workSessions: WorkSessionManager;
   readonly eventStore: EventStore;
   readonly continuationManager: ContinuationManager;
@@ -150,6 +151,7 @@ export function createStartupReconciliation(deps: StartupRecoveryDeps): StartupR
     const pageStartedAt = performance.now();
     const expired = approvalRequests.expirePending(undefined, 100);
     for (const approval of expired) {
+      deps.onApprovalExpired?.(approval.approvalId);
       const session = approval.workSessionId ? workSessions.get(approval.workSessionId) : undefined;
       startupRecovery.expiredApprovals++;
       if (session) {

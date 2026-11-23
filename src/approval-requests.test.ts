@@ -5,6 +5,9 @@ import { join } from "node:path";
 import { openDatabase } from "./db/client.js";
 import { createApprovalRequestManager } from "./approval-requests.js";
 import { SqliteWorkspaceStore } from "./workspace-store.js";
+import { createEventStore } from "./event-log.js";
+import { createDispatchOutbox } from "./dispatch-outbox.js";
+import { createApprovalAttentionDispatcher, APPROVAL_ATTENTION_EVENT } from "./approval-attention/dispatcher.js";
 
 const root = mkdtempSync(join(tmpdir(), "kontrol-approval-pages-"));
 const database = openDatabase(root);
@@ -135,6 +138,102 @@ try {
     assert.ok((detachedSurvivor?.reattachDeadline ?? "") <= new Date().toISOString(),
       "the detached row is classifiable as an abandoned operation");
   } finally {
+    approvals.close();
+    workspaceStore.close();
+    database.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// Workspace-level direct-MCP attention is durable, idempotent, and carries no
+// decision authority. The workspace event is committed even when no reviewer
+// is listening; event commitment is distinct from UI presentation/acknowledgment.
+{
+  const root = mkdtempSync(join(tmpdir(), "kontrol-approval-attention-"));
+  const database = openDatabase(root);
+  const workspaceStore = new SqliteWorkspaceStore(database);
+  const workspace = workspaceStore.createSession({ id: "ws-approval-attention", root: "/tmp/approval-attention" });
+  const approvals = createApprovalRequestManager(database);
+  const events = createEventStore(database);
+  const outbox = createDispatchOutbox(database);
+  let dispatcher = createApprovalAttentionDispatcher({ outbox, approvals, events });
+  try {
+    const request = approvals.create({
+      kind: "tool", workspaceSessionId: workspace.id, origin: "direct_mcp",
+      title: "Run bash", tool: "bash", ownerContextId: "requester-context",
+    });
+    dispatcher.enqueue(request);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(outbox.listPending(10, [APPROVAL_ATTENTION_EVENT]).length, 0,
+      "outbox commits workspace attention without requiring an active listener");
+    assert.equal(outbox.listByAggregate(request.approvalId).at(-1)?.status, "suspended",
+      "the outbox records committed attention separately from approval resolution");
+    const committedOffline = events.getWorkspaceEventsAfter(workspace.id, 0).filter((event) => event.type === APPROVAL_ATTENTION_EVENT);
+    assert.equal(committedOffline.length, 1, "the durable workspace event exists while no UI listener is mounted");
+    assert.equal(committedOffline[0]!.payload.attentionState, "attention_event_committed",
+      "event commitment is explicit and does not claim UI presentation");
+
+    dispatcher.stop();
+    dispatcher = createApprovalAttentionDispatcher({ outbox, approvals, events });
+    dispatcher.reconcile();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(events.getWorkspaceEventsAfter(workspace.id, 0).filter((event) => event.type === APPROVAL_ATTENTION_EVENT).length, 1,
+      "startup reconciliation preserves one committed event across dispatcher restart");
+
+    dispatcher.setTargetAvailable(workspace.id, true);
+    dispatcher.setTargetAvailable(workspace.id, true);
+    dispatcher.setTargetAvailable(workspace.id, false);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const delivered = events.getWorkspaceEventsAfter(workspace.id, 0).filter((event) => event.type === APPROVAL_ATTENTION_EVENT);
+    assert.equal(delivered.length, 1, "listener arrival does not duplicate the committed workspace event");
+    assert.deepEqual(Object.keys(delivered[0]!.payload).sort(), ["approvalId", "attentionState", "createdAt", "expiresAt", "origin", "title", "tool", "workspaceSessionId"].sort(),
+      "attention contains only safe presentation identifiers and labels");
+    assert.equal(delivered[0]!.workspaceSessionId, workspace.id);
+    assert.equal(delivered[0]!.payload.origin, "direct_mcp");
+    assert.equal(Object.hasOwn(delivered[0]!.payload, "decision"), false, "attention has no approval decision");
+    assert.equal(Object.hasOwn(delivered[0]!.payload, "grant"), false, "attention has no policy grant");
+    dispatcher.enqueue(request);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(events.getWorkspaceEventsAfter(workspace.id, 0).filter((event) => event.type === APPROVAL_ATTENTION_EVENT).length, 1,
+      "duplicate event delivery does not duplicate the attention event");
+
+    approvals.resolve(request.approvalId, { status: "denied", reason: "reviewed", reviewerId: "human-reviewer" });
+    dispatcher.settle(request.approvalId);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(outbox.listByAggregate(request.approvalId).at(-1)?.status, "completed",
+      "approval resolution terminalizes the durable attention record");
+
+    const resolvedWhileOffline = approvals.create({
+      kind: "tool", workspaceSessionId: workspace.id, origin: "direct_mcp",
+      title: "Resolved while offline", tool: "bash", ownerContextId: "requester-context",
+    });
+    dispatcher.enqueue(resolvedWhileOffline);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(outbox.listByAggregate(resolvedWhileOffline.approvalId).at(-1)?.status, "suspended");
+    dispatcher.stop();
+    approvals.resolve(resolvedWhileOffline.approvalId, { status: "denied", reason: "reviewed offline", reviewerId: "human-reviewer" });
+    dispatcher = createApprovalAttentionDispatcher({ outbox, approvals, events });
+    dispatcher.reconcile();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(outbox.listByAggregate(resolvedWhileOffline.approvalId).at(-1)?.status, "completed",
+      "startup reconciliation completes attention when the approval resolved while the dispatcher was offline");
+
+    const expiredRequest = approvals.create({
+      kind: "tool", workspaceSessionId: workspace.id, origin: "direct_mcp",
+      title: "Expired approval", tool: "bash", ownerContextId: "requester-context",
+      expiresAt: new Date(Date.now() - 1_000).toISOString(),
+    });
+    dispatcher.enqueue(expiredRequest);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    approvals.expirePending();
+    dispatcher.settle(expiredRequest.approvalId);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(outbox.listByAggregate(expiredRequest.approvalId).at(-1)?.status, "completed",
+      "approval expiry terminalizes the durable attention record");
+  } finally {
+    dispatcher.stop();
+    outbox.close();
+    events.close();
     approvals.close();
     workspaceStore.close();
     database.close();
