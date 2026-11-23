@@ -781,6 +781,30 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
   }
 }
 
+async function claimPendingReviewHandoffIfPresent(
+  client: Client,
+  stateDir: string,
+  workSessionId: string,
+  submissionId: string,
+  reviewEpoch: number,
+): Promise<void> {
+  const db = openDatabase(stateDir);
+  let handoff: { id: string; revision: number; status: string } | undefined;
+  try {
+    handoff = db.sqlite.prepare(
+      "select id, revision, status from review_handoffs where work_session_id = ? and submission_id = ? and review_epoch = ? order by created_at desc limit 1",
+    ).get(workSessionId, submissionId, reviewEpoch) as { id: string; revision: number; status: string } | undefined;
+  } finally {
+    db.close();
+  }
+  if (handoff && ["ready", "queued", "awaiting_attachment"].includes(handoff.status)) {
+    await callMcpTool(client, "claim_review_handoff", {
+      handoffId: handoff.id,
+      expectedRevision: handoff.revision,
+    });
+  }
+}
+
 /**
  * Live `kontrol qualify handoff`:
  * Exercises two actual registered agents (from -> submission -> Request Changes
@@ -871,6 +895,14 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
       );
     }
 
+    // Claim the durable review handoff created by the active review route before submitting feedback.
+    await claimPendingReviewHandoffIfPresent(
+      client,
+      config.stateDir,
+      workSessionId,
+      String(first.sub.submissionId),
+      Number(first.sub.reviewEpoch ?? 1),
+    );
     // Atomically request changes and hand off to destination agent in one transaction
     // so ContinuationDispatcher cannot claim/dispatch the continuation back to source.
     await callMcpTool(client, "provide_review_feedback", {
@@ -896,6 +928,13 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
     if (handoffTransfer?.state !== "committed") {
       throw new Error(`Handoff transfer must reach committed state (observed: ${String(handoffTransfer?.state ?? "missing")})`);
     }
+    await claimPendingReviewHandoffIfPresent(
+      client,
+      config.stateDir,
+      workSessionId,
+      String(second.sub.submissionId),
+      Number(second.sub.reviewEpoch ?? 2),
+    ).catch(() => undefined);
     await callMcpTool(client, "provide_review_feedback", {
       sessionId: workSessionId,
       submissionId: String(second.sub.submissionId),
@@ -2239,12 +2278,14 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
     const review1 = await callMcpTool(client, "get_review_submission", { sessionId: workSessionId });
     const firstSubmissionId = String(review1.submissionId ?? submission1.submissionId ?? "");
     if (!firstSubmissionId) throw new Error("Submission #1 is missing submissionId");
+    const firstEpoch = Number(review1.reviewEpoch ?? submission1.reviewEpoch ?? 1);
+    await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, firstSubmissionId, firstEpoch);
 
     await callMcpTool(client, "provide_review_feedback", {
       sessionId: workSessionId,
       submissionId: firstSubmissionId,
       diffSha256: String(review1.diffSha256 ?? submission1.diffSha256 ?? ""),
-      reviewEpoch: Number(review1.reviewEpoch ?? submission1.reviewEpoch ?? 1),
+      reviewEpoch: firstEpoch,
       verdict: "changes_requested",
       comments: "Fix add(a, b) in math.js so it returns a + b and the supplied test passes. Run npm test and finish your turn.",
       allowedNextActions: ["read_files", "edit_files", "run_commands", "resubmit", "await_feedback", "cancel"],
@@ -2280,11 +2321,14 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       throw new Error(`Fixture npm test did not pass:\n${testOutput}`);
     }
 
+    const secondReviewSubId = String(review2.submissionId ?? secondSubmissionId);
+    const secondEpoch = Number(review2.reviewEpoch ?? second.sub.reviewEpoch ?? 2);
+    await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, secondReviewSubId, secondEpoch);
     await callMcpTool(client, "provide_review_feedback", {
       sessionId: workSessionId,
-      submissionId: String(review2.submissionId ?? secondSubmissionId),
+      submissionId: secondReviewSubId,
       diffSha256: String(review2.diffSha256 ?? second.sub.diffSha256 ?? ""),
-      reviewEpoch: Number(review2.reviewEpoch ?? second.sub.reviewEpoch ?? 2),
+      reviewEpoch: secondEpoch,
       verdict: "approve",
       clientMutationId: `qualify-reviewed-approve-${Date.now()}`,
     });
