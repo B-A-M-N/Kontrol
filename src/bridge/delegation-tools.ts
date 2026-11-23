@@ -33,11 +33,12 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         workflowMode: z.enum(["direct", "kontrol_enforced"]).optional().describe("Workflow enforcement mode. Defaults to kontrol_enforced when completionPolicy is webui_approval_required."),
         taskKind: z.enum(["implementation", "audit"]).optional().describe("Explicit reviewer-controlled work-session task classification ('implementation' or 'audit'). When omitted, Kontrol classifies from the task prompt heuristic."),
         review: z.object({
-          transport: z.enum(["mcp_app", "native_cdp"]).optional(),
+          transport: z.enum(["mcp_app", "native_cdp", "manual"]).optional(),
+          provider: z.string().min(1).optional(),
           conversationMode: z.enum(["isolated_review", "persistent_project_thread", "pinned_conversation"]).optional(),
           maxRounds: z.number().int().min(1).max(10).optional(),
           pinnedTargetId: z.string().min(1).optional(),
-        }).optional().describe("Optional closed-loop review transport contract. When transport is native_cdp, Kontrol bootstraps the WebUI Project, review route, and review thread before dispatching the worker."),
+        }).optional().describe("Optional closed-loop review transport contract. Supports native_cdp (automated WebUI browser), mcp_app (interactive current human conversation), or manual. When omitted on kontrol_enforced reviewed work, Kontrol resolves an existing verified WebUI Project or binds an interactive mcp_app route before worker dispatch."),
         missionContract: supervisedMissionOptionsSchema.extend({
           objective: z.string(),
           workOrder: workOrderSchema.optional(),
@@ -57,6 +58,12 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         reason: z.string().optional(),
         agentName: z.string().optional(),
         agentId: z.string().optional(),
+        reviewRouteId: z.string().optional(),
+        reviewDeliveryTransport: z.string().optional(),
+        reviewThreadId: z.string().optional(),
+        webuiProvider: z.string().optional(),
+        webuiProjectBindingId: z.string().optional(),
+        webuiProjectBindingRevision: z.number().optional(),
       },
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false },
@@ -110,7 +117,22 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
       }
       return {
         content: [{ type: "text" as const, text: result.output || "(no output)" }],
-        structuredContent: { runId: result.runId, remoteRunId: result.remoteRunId, workSessionId: result.workSessionId, workspaceSessionId: result.workspaceSessionId, status: result.status, output: result.output, agentName: result.agentName, agentId: result.agentId },
+        structuredContent: {
+          runId: result.runId,
+          remoteRunId: result.remoteRunId,
+          workSessionId: result.workSessionId,
+          workspaceSessionId: result.workspaceSessionId,
+          status: result.status,
+          output: result.output,
+          agentName: result.agentName,
+          agentId: result.agentId,
+          ...(result.reviewRouteId ? { reviewRouteId: result.reviewRouteId } : {}),
+          ...(result.reviewDeliveryTransport ? { reviewDeliveryTransport: result.reviewDeliveryTransport } : {}),
+          ...(result.reviewThreadId ? { reviewThreadId: result.reviewThreadId } : {}),
+          ...(result.webuiProvider ? { webuiProvider: result.webuiProvider } : {}),
+          ...(result.webuiProjectBindingId ? { webuiProjectBindingId: result.webuiProjectBindingId } : {}),
+          ...(result.webuiProjectBindingRevision !== undefined ? { webuiProjectBindingRevision: result.webuiProjectBindingRevision } : {}),
+        },
       };
     },
   );

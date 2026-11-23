@@ -77,9 +77,10 @@ export interface McpHttpDeps {
   readonly recordUnknownSessionRequest?: (sessionId: string) => void;
   readonly recordFreshInitialization?: (reconnected: boolean, durationMs?: number) => void;
   readonly recordMcpConnectionEvent?: (event: { kind: string; sessionId?: string; requestId?: string; operationId?: string; requestKind?: string; toolName?: string; failureClass?: string; durationMs?: number }) => void;
-  readonly onWebUiToolSurfaceQualified?: () => void;
+  readonly onWebUiToolSurfaceQualified?: (provider?: string) => void;
   readonly onWebUiModernCatalogEvent?: (event: {
     kind: "discovered_current" | "handshake_accepted" | "handshake_rejected";
+    provider?: string;
     serverVersion: string;
     serverCatalogSha256?: string;
     toolCount?: number;

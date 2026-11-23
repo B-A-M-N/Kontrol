@@ -16,6 +16,8 @@ export interface ConnectionContext {
   authenticatedPrincipalId?: string;
   /** True ONLY when authenticated via the narrow automated WebUI reviewer credential. */
   webuiAutomation?: boolean;
+  /** Provider/host scope bound to an authenticated `webui_reviewer_token` connection (e.g. "chatgpt", "gemini"). */
+  webuiProvider?: string;
   /**
    * Server-issued or server-validated durable owner context ID.
    * Never derived from client-supplied conversation headers.

@@ -322,6 +322,17 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
 
         // Update physical browser profile status and clear manual-auth handoff owner;
         // ONLY mirror legacy global authRevision/account fields when provider === "chatgpt".
+        // For non-ChatGPT providers, never leave the physical profile stuck in
+        // manual_auth_in_progress/handoff_pending — restore legacy authState from
+        // ChatGPT's provider row (or "unknown") without contaminating ChatGPT auth.
+        const chatgptRow = normProvider === "chatgpt"
+          ? undefined
+          : database.db.select().from(reviewBrowserProviderAuth)
+              .where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, "chatgpt")))
+              .get();
+        const restoredLegacyAuthState = ["manual_auth_in_progress", "handoff_pending"].includes(current.authState)
+          ? ((chatgptRow?.authState as ReviewerBrowserAuthState | undefined) ?? "unknown")
+          : (current.authState as ReviewerBrowserAuthState);
         const updatedProfile = database.db.update(reviewBrowserProfiles).set({
           status: "ready",
           ...(normProvider === "chatgpt" ? {
@@ -329,8 +340,10 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
             authRevision: providerRowAfter.authRevision,
             accountIdentitySha256: null,
             accountIdentityAssurance: "unverified",
-          } : {}),
-          lastVerifiedAt: now,
+            lastVerifiedAt: now,
+          } : {
+            authState: restoredLegacyAuthState,
+          }),
           manualAuthPid: null,
           manualAuthProcessStartIdentity: null,
           manualAuthBootIdentity: null,
@@ -424,6 +437,20 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
         lastVerifiedAt: input.verified ? now : (existing?.lastVerifiedAt ?? null),
         now,
       });
+      if (normProvider === "chatgpt") {
+        // Mirror ChatGPT authState/lastVerifiedAt onto legacy profile columns for
+        // backward-compatible ChatGPT readers without altering physical browser status
+        // or touching any other provider's auth row.
+        const currentProfile = database.db.select().from(reviewBrowserProfiles)
+          .where(eq(reviewBrowserProfiles.id, input.profileId)).get();
+        if (currentProfile && !["manual_auth_in_progress", "handoff_pending"].includes(currentProfile.authState)) {
+          database.db.update(reviewBrowserProfiles).set({
+            authState: input.authState,
+            ...(input.verified ? { lastVerifiedAt: now } : {}),
+            updatedAt: now,
+          }).where(eq(reviewBrowserProfiles.id, input.profileId)).run();
+        }
+      }
       const updated = database.db.select().from(reviewBrowserProviderAuth)
         .where(and(eq(reviewBrowserProviderAuth.profileId, input.profileId), eq(reviewBrowserProviderAuth.provider, normProvider)))
         .get()!;
@@ -471,7 +498,10 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
       }).where(and(eq(reviewBrowserProfiles.id, current.id), eq(reviewBrowserProfiles.generation, current.generation))).run();
       if (updated.changes !== 1) throw new Error("Reviewer browser profile transition lost its compare-and-swap.");
       const nextProfile = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, current.id)).get()!;
-      if (input.authState !== undefined || input.verified) {
+      // Only mirror legacy ChatGPT provider auth on explicit non-handoff auth transitions
+      // (physical manual-auth handoff states belong to the physical browser, not ChatGPT).
+      const isPhysicalHandoffState = input.authState === "manual_auth_in_progress" || input.authState === "handoff_pending";
+      if ((input.authState !== undefined && !isPhysicalHandoffState) || input.verified) {
         syncProviderAuth({
           profileId: current.id,
           provider: "chatgpt",

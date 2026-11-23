@@ -180,6 +180,10 @@ import {
   setServerToolHost,
 } from "./server-tool-call.js";
 import { classifyMcpFailure, isMcpReconnectFailure } from "./mcp-failure.js";
+import {
+  handleApprovalRequiredToolResult,
+  isMinimalConditionalExecutionCard,
+} from "./features/approvals/approval-surface-controller.js";
 
 let app: App | null = null;
 let disposeAppEventListeners: (() => void) | undefined;
@@ -610,34 +614,24 @@ async function bootInternal(): Promise<void> {
       activateWorkspace(resultWorkspaceId);
     }
 
-    // P0.2: merge a policy-blocked approval_required result into the workspace
-    // approval center immediately, using the data already on the card, rather
-    // than waiting for watcher event replay or the next rehydration to
-    // reconcile with list_pending_approvals.
-    if (structured.status === "approval_required" && resultWorkspaceId) {
-      const approvalId = (structured as { approvalId?: string }).approvalId;
-      if (typeof approvalId === "string" && approvalId.length > 0) {
-        const centerId = approvalCenterId(resultWorkspaceId);
-        const center = ensureWorkSessionView(centerId, resultWorkspaceId, "");
-        mergePendingApproval(center, {
-          approvalId,
-          workspaceId: resultWorkspaceId,
-          workspaceSessionId: resultWorkspaceId,
-          kind: (structured as { kind?: string }).kind,
-          title: (structured as { title?: string }).title,
-          tool: tool,
-          path: structured.path,
-          command: (structured as { command?: string }).command,
-          origin: "direct_mcp",
-        }, resultWorkspaceId);
-        surfaceNewDirectApproval(resultWorkspaceId, approvalId);
-        // C.3/C.4: the tool result is a PARTIAL record — the authoritative
-        // options, expiry, and lifecycle live in the durable row. Rehydrate
-        // them promptly for this workspace alone, without waiting for (or
-        // depending on) unrelated session-history hydration.
-        void rehydrateWorkspaceApprovals(resultWorkspaceId);
+    // Conditional-approval surface controller: ingest policy-blocked
+    // approval_required results directly into the workspace approval center
+    // and rehydrate authoritative options/lifecycle immediately.
+    const approvalMount = handleApprovalRequiredToolResult(tool, structured, resultWorkspaceId, {
+      surfaceNewDirectApproval,
+      rehydrateWorkspaceApprovals: (wsId) => { void rehydrateWorkspaceApprovals(wsId); },
+      getSelectedWorkSessionId: () => selectedWorkSessionId,
+    });
+    if (approvalMount.handled) {
+      if (approvalMount.mountedDirectApproval) {
+        lastToolCard = { ...structured, tool };
+        expanded = false;
+        reviewFilesExpanded = false;
+        errorMessage = null;
         scheduleRender();
+        return;
       }
+      scheduleRender();
     }
 
     // Agent run (submit_to_coding_agent) and review (submit_for_review) cards
@@ -1108,9 +1102,18 @@ function renderNowInternal(): void {
     return;
   }
 
+  const isConditionalExecutionSuccess = isMinimalConditionalExecutionCard(card);
+
   const expandable = isExpandableCard(card);
   const main = element("main", { className: "shell" });
-  const section = element("section", { className: `tool-card ${display.tone}` });
+  const section = element("section", {
+    className: isConditionalExecutionSuccess
+      ? `tool-card ${display.tone} tool-card-minimal`
+      : `tool-card ${display.tone}`,
+  });
+  if (isConditionalExecutionSuccess) {
+    section.dataset.rendererMode = "conditional_approval_minimal";
+  }
   const button = element("button", {
     className: "tool-header",
     type: "button",

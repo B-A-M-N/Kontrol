@@ -395,6 +395,17 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
   }
 
   const label = conversationId(req);
+  const webuiProvider = (() => {
+    if (!verifiedWebUiReviewer) return undefined;
+    const explicit = req.header("x-kontrol-webui-provider")?.trim().toLowerCase();
+    if (explicit && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(explicit)) return explicit;
+    if (clientPlatformHint) {
+      if (/\bgemini\b|google[-_ ]?gemini/i.test(clientPlatformHint)) return "gemini";
+      if (/\bchatgpt\b|\bopenai\b/i.test(clientPlatformHint)) return "chatgpt";
+      if (/\bclaude\b|\banthropic\b/i.test(clientPlatformHint)) return "claude";
+    }
+    return "chatgpt";
+  })();
   const context: ConnectionContext = {
     authenticatedRole: workerClaims
       ? "worker"
@@ -414,7 +425,7 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
               ? "oauth"
               : "anonymous",
     authenticatedPrincipalId,
-    ...(verifiedWebUiReviewer ? { webuiAutomation: true } : {}),
+    ...(verifiedWebUiReviewer ? { webuiAutomation: true, webuiProvider } : {}),
     ...(trustedOwnerContextId ? { trustedOwnerContextId } : {}),
     ...(reviewerContextId ? { reviewerContextId } : {}),
     ...(reviewerContextScope ? { reviewerContextScope } : {}),

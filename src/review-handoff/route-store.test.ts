@@ -99,7 +99,7 @@ try {
   const nativeOnlyProviders = new WebUiProviderRegistry();
   nativeOnlyProviders.register({
     provider: "gemini",
-    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: false, supportsProjectPolicy: false },
+    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: false, supportsProjectPolicy: false, supportsPinnedConversationBinding: false },
   } as unknown as WebUiProviderDriver);
   db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values ('wsess-route-update-gemini-native-only', 'ws-route', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run();
   const nativeOnlyRoutes = createReviewRouteStore(db, { providers: nativeOnlyProviders });
@@ -116,7 +116,7 @@ try {
   const futureProviders = new WebUiProviderRegistry();
   futureProviders.register({
     provider: "gemini",
-    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: true, supportsProjectPolicy: true },
+    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: true, supportsProjectPolicy: true, supportsPinnedConversationBinding: true },
   } as WebUiProviderDriver);
   db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values ('wsess-route-update-gemini-capable', 'ws-route', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run();
   const futureGeminiRoutes = createReviewRouteStore(db, { providers: futureProviders });

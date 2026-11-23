@@ -11,6 +11,8 @@ import { createAgentRegistryManager } from "./acp-registry.js";
 import { registerBridgeTools, type BridgeConfig } from "./acp-bridge.js";
 import { openDatabase, databasePath } from "./db/client.js";
 import { createReviewWorkflowService } from "./review-workflow.js";
+import { createReviewRouteStore } from "./review-handoff/route-store.js";
+import { createReviewThreadStore } from "./review-thread/thread-store.js";
 import { authorizeWorkSessionAction } from "./work-session-action-guard.js";
 import { ProcessSessionManager } from "./process-sessions.js";
 
@@ -161,6 +163,8 @@ const config: BridgeConfig = {
   eventStore,
   continuationManager,
   reviewWorkflow,
+  reviewRoutes: createReviewRouteStore(db),
+  reviewThreads: createReviewThreadStore(db),
   knownAgents: [],
   adapterSecret: "test-secret",
   principalRole: "client",

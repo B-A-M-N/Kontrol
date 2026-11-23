@@ -129,7 +129,7 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
           workspaceSessionId: input.workspaceSessionId,
           operatorPrincipalId: caller.principalId ?? "",
           ownerContextId: caller.ownerContextId ?? caller.principalId,
-          conversationMode: input.webuiConversationMode ?? "isolated_review",
+          conversationMode: input.webuiConversationMode ?? "persistent_project_thread",
           pinnedTargetId: input.pinnedTargetId,
         });
         if (!webuiCheck.ok) {

@@ -1016,11 +1016,13 @@ try {
       supportsNativeReviewDelivery: true,
       supportsDeliveryScopedClientSettlement: true,
       supportsProjectPolicy: true,
+      supportsPinnedConversationBinding: true,
     });
     assert.deepEqual(registry.getCapabilities("gemini"), {
       supportsNativeReviewDelivery: true,
       supportsDeliveryScopedClientSettlement: true,
       supportsProjectPolicy: false,
+      supportsPinnedConversationBinding: false,
     });
     assert.equal(registry.require("gemini").authenticationStartUrl(), "https://gemini.google.com/app");
     const geminiDriver = registry.require("gemini");
@@ -1041,7 +1043,8 @@ try {
           }
           if (expression.includes("return {status:'prepared'}")) return { result: { value: { status: "prepared" } } };
           if (expression.includes("prompt_entry_unconfirmed")) return { result: { value: { status: "sent" } } };
-          if (expression.includes("bodyHasPrompt")) return { result: { value: { url: "https://gemini.google.com/app/gemini1234", users: 1, bodyHasPrompt: true } } };
+          if (expression.includes("lastUserText")) return { result: { value: { url: "https://gemini.google.com/app/gemini1234", users: 1, lastUserText: "review this exact packet" } } };
+          if (expression.includes("users:document.querySelectorAll")) return { result: { value: { users: 0 } } };
           if (expression.includes("assistants:responses.length")) return { result: { value: { generating: false, users: 1, assistants: 1, text: "review response" } } };
           return { result: { value: {} } };
         },

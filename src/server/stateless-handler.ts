@@ -235,6 +235,7 @@ export async function handleModernMcpHttpRequest(
           if (isWebUiReviewer) {
             deps.onWebUiModernCatalogEvent?.({
               kind: handshake.status === "accepted" ? "handshake_accepted" : "handshake_rejected",
+              provider: connectionContext.webuiProvider || "chatgpt",
               serverVersion: handshake.serverVersion,
               serverCatalogSha256: handshake.serverCatalogSha256,
               toolCount: handshake.toolCount,
@@ -261,6 +262,7 @@ export async function handleModernMcpHttpRequest(
           if (isWebUiReviewer && discovery.webuiAutomation) {
             deps.onWebUiModernCatalogEvent?.({
               kind: "discovered_current",
+              provider: connectionContext.webuiProvider || "chatgpt",
               serverVersion: discovery.serverVersion,
               serverCatalogSha256: discovery.serverCatalogSha256,
               toolCount: discovery.toolCount,

@@ -557,6 +557,34 @@ export function workspaceAppRenderToolMeta() {
   };
 }
 
+/**
+ * Metadata for policy-gated execution tools (`bash`, `exec_command`, `write`,
+ * `edit`, `apply_patch`) whose effective policy can return `approval_required`.
+ *
+ * Advertises the canonical modern Workspace App URI directly on the execution
+ * tool descriptor so hosts (including ChatGPT) can mount the approval card on
+ * the blocked tool result itself without depending on the model issuing a
+ * follow-up `open_approval_center` call. The Workspace App inspects
+ * `structuredContent.status` and stays minimal/nonintrusive on ordinary
+ * successful executions while immediately hydrating and presenting actionable
+ * approve/deny controls on `approval_required`.
+ */
+export function workspaceAppConditionalApprovalMeta() {
+  const projected = projectAppSurface({
+    visibility: ["model", "app"],
+    includeOpenAiCompatibility: true,
+  }).metadata;
+  return Object.freeze({
+    ...projected,
+    "kontrol/rendererMode": "conditional_approval",
+  }) as {
+    ui: { resourceUri: string; visibility: ("model" | "app")[] };
+    "openai/widgetAccessible": true;
+    "openai/outputTemplate": string;
+    "kontrol/rendererMode": "conditional_approval";
+  };
+}
+
 /** Metadata for tools the Workspace App may call without mounting the app as their renderer. */
 export function workspaceAppCallableToolMeta() {
   return workspaceAppCallableMetadata;

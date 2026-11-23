@@ -11,15 +11,38 @@ import {
   writeFileSync,
 } from "node:fs";
 import { createConnection } from "node:net";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { isSameArtifactTrack } from "./deployment/active-generation.js";
+import {
+  loadRollbackCapsule,
+  rollbackCapsuleDir,
+  rollbackCapsuleManifestPath,
+  safeDeploymentSegment,
+  writeFileAtomic,
+  writeRollbackCapsule,
+  type LoadedRollbackCapsule,
+  type RollbackCapsuleReference,
+} from "./deployment/rollback-capsule.js";
+import {
+  assertNotInKontrolServiceCgroup,
+  detectKontrolServiceCgroup,
+  launchExternalDeploymentWorker,
+} from "./deployment/worker-launcher.js";
+import {
+  TUNNEL_CORE_WAIT_TIMEOUT_MS,
+  componentServiceName,
+  readServiceComponents,
+  renderComponentServiceUnit,
+  renderKontrolTargetUnit,
+  renderServiceComponentUnit,
+  renderUserServiceUnit,
+} from "./deployment/unit-renderer.js";
 import { loadKontrolFiles, type KontrolServiceComponent } from "./user-config.js";
 import {
-  SCHEMA_INCOMPATIBLE_EXIT_CODE,
   aggregateLifecycleStatus,
   buildLifecycleManifest,
   preflightArtifactCompatibility,
@@ -29,6 +52,20 @@ import { loadPolicyConfig, policyCanAsk } from "./policy.js";
 import { acquireDeploymentLock, releaseDeploymentLock, type DeploymentLockHandle } from "./deployment-lock.js";
 import { markMigrationRollbackWindowComplete, restoreDeploymentDatabaseBackup } from "./db/deployment-backup.js";
 import { assertArtifactContent } from "./release-integrity.js";
+
+export {
+  loadRollbackCapsule,
+  rollbackCapsuleDir,
+  rollbackCapsuleManifestPath,
+  detectKontrolServiceCgroup,
+  TUNNEL_CORE_WAIT_TIMEOUT_MS,
+  componentServiceName,
+  readServiceComponents,
+  renderComponentServiceUnit,
+  renderKontrolTargetUnit,
+  renderServiceComponentUnit,
+  renderUserServiceUnit,
+};
 
 export interface ServiceBuild {
   artifactPath: string;
@@ -58,6 +95,23 @@ export interface ServicePaths {
   serviceName: string;
 }
 
+export type UpgradeCrashCheckpoint =
+  | "after_prepared"
+  | "after_stop"
+  | "after_activate_before_ready"
+  | "after_ready_before_commit";
+
+export interface ExternalDeploymentWorkerLaunch {
+  unitName: string;
+  deploymentId: string;
+  operation: "upgrade" | "recover-deployment";
+  command: string[];
+  args: string[];
+  workingDirectory: string;
+  environmentFile?: string;
+  setEnv: Record<string, string>;
+}
+
 export interface ServiceCommandDependencies {
   /** Test seam for selecting an immutable checkout or installed candidate. */
   currentArtifactPath?: () => string;
@@ -77,16 +131,40 @@ export interface ServiceCommandDependencies {
   probeTunnelChannel?: (healthPort: number) => Promise<TunnelChannelState>;
   /** Test seam for persistent enablement probes (member reconciliation). */
   probeUnitEnabled?: (unit: string) => boolean | null;
+  /** Test seam for reading /proc/self/cgroup (Kontrol service cgroup fence). */
+  readSelfCgroup?: () => string | undefined;
+  /** Test seam for launching an external transient systemd deployment worker. */
+  launchDeploymentWorker?: (options: ExternalDeploymentWorkerLaunch) => void;
+  /** Test seam for deterministic crash injection at upgrade checkpoints. */
+  onUpgradeCheckpoint?: (checkpoint: UpgradeCrashCheckpoint, context: { deploymentId: string }) => void;
+}
+
+export interface DeploymentRecoveryResult {
+  deploymentId: string;
+  resumedFromStage: DeploymentRecord["stage"];
+  outcome: "committed" | "rolled_back";
+  activeBuildId: string;
+  legacyWithoutRollbackCapsule: boolean;
+  legacyRollbackUsed: boolean;
+  limitation?: string;
 }
 
 interface DeploymentRecord {
   deploymentId: string;
-  operation: "install" | "start" | "stop" | "restart" | "upgrade" | "uninstall" | "recover-tunnel";
+  operation: "install" | "start" | "stop" | "restart" | "upgrade" | "uninstall" | "recover-tunnel" | "recover-deployment";
   stage: "prepare" | "prepared" | "stop" | "activate" | "rollback" | "commit" | "rollback_failed" | "failed";
   /** Disambiguates a candidate commit from a rollback-restored commit. */
   outcome?: "committed" | "rolled_back";
   previous?: InstalledServiceState;
   candidate?: InstalledServiceState;
+  rollbackCapsule?: RollbackCapsuleReference;
+  recovery?: {
+    recoveredAt: string;
+    resumedFromStage: DeploymentRecord["stage"];
+    legacyWithoutRollbackCapsule: boolean;
+    legacyRollbackUsed?: boolean;
+    limitation?: string;
+  };
   databaseRestore?: unknown;
   memberRestore?: MemberEnablementRestore;
   error?: string;
@@ -279,9 +357,9 @@ function snapshotFile(path: string): string | null {
 }
 
 /** Restore a file snapshot; files absent at snapshot time are removed. */
-function restoreFileSnapshot(path: string, snapshot: string | null): void {
+function restoreFileSnapshot(path: string, snapshot: string | null, mode = 0o600): void {
   if (snapshot === null) rmSync(path, { force: true });
-  else writeFileSync(path, snapshot);
+  else writeFileAtomic(path, snapshot, mode);
 }
 
 /** Byte snapshot of every installed unit file plus the installed state. */
@@ -309,10 +387,10 @@ function snapshotUnitFiles(paths: ServicePaths): Map<string, string | null> {
 }
 
 /** Restore a byte snapshot; files absent at snapshot time are removed. */
-function restoreUnitFiles(snapshot: Map<string, string | null>): void {
+function restoreUnitFiles(snapshot: Map<string, string | null>, statePath?: string): void {
   for (const [path, content] of snapshot) {
     if (content === null) rmSync(path, { force: true });
-    else writeFileSync(path, content);
+    else writeFileAtomic(path, content, path === statePath ? 0o600 : 0o644);
   }
 }
 
@@ -531,39 +609,6 @@ function copyRelease(paths: ServicePaths, build: ServiceBuild): InstalledService
   };
 }
 
-function systemdQuote(value: string): string {
-  if (/[\r\n]/.test(value)) throw new Error("systemd values cannot contain newlines");
-  return `"${value.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("\t", "\\t")}"`;
-}
-
-// ── P1.9: auxiliary component units + kontrol.target ────
-// The core unit owns only the MCP core. When the operator configures adapters
-// or the tunnel via config.json `serviceComponents`, `kontrol service install`
-// also emits one unit per component (kontrol-<name>.service) and a
-// kontrol.target that groups them, each with an independent restart policy and
-// journal identity. With no components configured the documented core-only
-// production scope is unchanged.
-
-/** Deterministic systemd unit name for an auxiliary component. */
-export function componentServiceName(name: string): string {
-  if (!/^[a-z0-9][a-z0-9-]{0,38}$/.test(name)) {
-    throw new Error(`Invalid service component name: ${JSON.stringify(name)}. Use lowercase letters, digits, and dashes (max 39 chars).`);
-  }
-  return `kontrol-${name}.service`;
-}
-
-// ── Tunnel reviewer-auth wiring ───
-// scripts/kontrol-tunnel.sh asserts reviewer authority with `--mcp.extra-headers
-// "X-Kontrol-Tunnel-Reviewer: env:KONTROL_TUNNEL_REVIEWER_SECRET"`, resolving
-// KONTROL_TUNNEL_REVIEWER_SECRET from the dedicated variable, the legacy
-// KONTROL_ACP_REVIEWER_SECRET, or the 0600 auth file. Systemd tunnel
-// components must carry the same assertion: without it the tunnel's MCP
-// sessions arrive as unauthenticated `client` and reviewer-only tools
-// (approval center, session surface) are denied. The secret VALUE never
-// enters the unit file or command line — tunnel-client resolves the `env:`
-// reference from its own environment (the service EnvironmentFile) at
-// Tunnel reviewer-assertion authority lives in its own module
-// (service-tunnel-reviewer.ts); re-exported here for compatibility.
 export {
   TUNNEL_REVIEWER_HEADER_NAME,
   TUNNEL_REVIEWER_SECRET_ENV,
@@ -580,258 +625,7 @@ export type { TunnelReviewerCredentialSource, TunnelReviewerHeaderState } from "
 import {
   materializeTunnelReviewerSecret,
   requireTunnelReviewerWiring,
-  withTunnelReviewerAuth,
-  withWebUiTunnelAuth,
-  WEBUI_TUNNEL_UNSET_ENV,
 } from "./service-tunnel-reviewer.js";
-function validateServiceComponents(components: unknown): KontrolServiceComponent[] {
-  if (components === undefined) return [];
-  if (!Array.isArray(components)) throw new Error("serviceComponents must be an array.");
-  const seen = new Set<string>();
-  return components.map((raw) => {
-    if (!raw || typeof raw !== "object") throw new Error("serviceComponents entries must be objects.");
-    const entry = raw as Partial<KontrolServiceComponent>;
-    if (entry.kind !== "adapter" && entry.kind !== "tunnel") {
-      throw new Error(`serviceComponents[].kind must be "adapter" or "tunnel".`);
-    }
-    const name = entry.name;
-    componentServiceName(name ?? "");
-    if (seen.has(name!)) throw new Error(`Duplicate service component name: ${name}`);
-    seen.add(name!);
-    if (!Array.isArray(entry.command) || entry.command.length === 0 || entry.command.some((part) => typeof part !== "string" || !part)) {
-      throw new Error(`serviceComponents[${name}].command must be a nonempty array of argv strings.`);
-    }
-    if (entry.command[0].includes("/") || entry.command[0] === "sudo" || entry.command[0] === "sh" || entry.command[0] === "bash") {
-      throw new Error(`serviceComponents[${name}].command must start with a plain executable name resolved from PATH (no shell wrappers, no absolute paths).`);
-    }
-    if (entry.port !== undefined && (!Number.isInteger(entry.port) || entry.port < 1 || entry.port > 65535)) {
-      throw new Error(`serviceComponents[${name}].port must be a TCP port number.`);
-    }
-    if (entry.required !== undefined && typeof entry.required !== "boolean") {
-      throw new Error(`serviceComponents[${name}].required must be a boolean.`);
-    }
-    if (entry.authority !== undefined && entry.authority !== "human" && entry.authority !== "webui") {
-      throw new Error(`serviceComponents[${name}].authority must be "human" or "webui".`);
-    }
-    let validatedEnv: Record<string, string> | undefined;
-    if (entry.env !== undefined) {
-      if (!entry.env || typeof entry.env !== "object" || Array.isArray(entry.env)) {
-        throw new Error(`serviceComponents[${name}].env must be a string map.`);
-      }
-      validatedEnv = {};
-      for (const [k, v] of Object.entries(entry.env)) {
-        if (!/^[A-Z][A-Z0-9_]{0,127}$/.test(k)) {
-          throw new Error(`serviceComponents[${name}].env key ${JSON.stringify(k)} must be an uppercase environment variable name.`);
-        }
-        if (/(SECRET|TOKEN|PASSWORD|API_?KEY|CREDENTIAL|COOKIE|AUTH)/i.test(k)) {
-          throw new Error(`serviceComponents[${name}].env refuses secret-shaped key ${JSON.stringify(k)}; place secrets in the 0600 EnvironmentFile instead.`);
-        }
-        if (typeof v !== "string" || /[\r\n]/.test(v)) {
-          throw new Error(`serviceComponents[${name}].env[${k}] must be a single-line string.`);
-        }
-        validatedEnv[k] = v;
-      }
-    }
-    return {
-      name: name!,
-      kind: entry.kind,
-      ...(entry.authority !== undefined ? { authority: entry.authority } : {}),
-      command: entry.command,
-      ...(entry.port !== undefined ? { port: entry.port } : {}),
-      ...(entry.required !== undefined ? { required: entry.required } : {}),
-      ...(validatedEnv && Object.keys(validatedEnv).length > 0 ? { env: validatedEnv } : {}),
-    };
-  });
-}
-
-/** Read the operator-configured auxiliary components (validated). */
-export function readServiceComponents(env: NodeJS.ProcessEnv = process.env): KontrolServiceComponent[] {
-  const files = loadKontrolFiles(env);
-  return validateServiceComponents(files.config.serviceComponents);
-}
-
-/**
- * Render one auxiliary component unit. Tunnel components always carry the
- * reviewer-assertion header (auto-appended when absent, never duplicated);
- * adapter commands pass through verbatim.
- */
-export function renderServiceComponentUnit(component: KontrolServiceComponent, options: {
-  artifactPath: string;
-  buildId: string;
-  environmentFile: string;
-  workingDirectory: string;
-}): string {
-  const isWebUiTunnel = component.kind === "tunnel" && component.authority === "webui";
-  const command = component.kind === "tunnel"
-    ? (isWebUiTunnel ? withWebUiTunnelAuth(component.command) : withTunnelReviewerAuth(component.command))
-    : component.command;
-  return renderComponentServiceUnit({
-    serviceName: componentServiceName(component.name),
-    kind: component.kind,
-    authority: component.authority,
-    description: component.kind === "tunnel"
-      ? (isWebUiTunnel
-        ? `Kontrol Supervisor Narrow WebUI Tunnel (${component.name})`
-        : `Kontrol Secure MCP Tunnel (${component.name})`)
-      : `Kontrol ACP adapter (${component.name})`,
-    command,
-    artifactPath: options.artifactPath,
-    buildId: options.buildId,
-    environmentFile: options.environmentFile,
-    workingDirectory: options.workingDirectory,
-    ...(component.env ? { env: component.env } : {}),
-  });
-}
-
-export function renderComponentServiceUnit(options: {
-  serviceName: string;
-  description: string;
-  command: string[];
-  kind: "adapter" | "tunnel";
-  authority?: "human" | "webui";
-  artifactPath: string;
-  buildId: string;
-  environmentFile: string;
-  workingDirectory: string;
-  env?: Record<string, string>;
-}): string {
-  const execArgs = options.command.map((part) => {
-    // "@ARTIFACT" (as its own argv element or a prefix) stands in for the
-    // installed immutable release directory.
-    const substituted = part.replaceAll("@ARTIFACT", options.artifactPath);
-    return /[\s"]/.test(substituted) ? systemdQuote(substituted) : substituted;
-  }).join(" ");
-  const artifactCli = join(options.artifactPath, "cli.js");
-  // Tunnel-only startup gate: After= orders the tunnel after the core unit,
-  // but ordering is not readiness — without this gate a slow or restarting
-  // core makes the tunnel's single initial MCP probe fail, permanently
-  // disabling its channel (tunnel-client never re-probes). The gate fails
-  // closed within a finite timeout so systemd records a failed start and
-  // retries under the unit's existing burst limits instead of running a
-  // permanently degraded tunnel. Adapters manage their own startup and are
-  // intentionally not gated here.
-  const startupGate = options.kind === "tunnel"
-    ? [`ExecStartPre=/usr/bin/env node ${systemdQuote(artifactCli)} service wait-core-ready --timeout-ms ${TUNNEL_CORE_WAIT_TIMEOUT_MS}`]
-    : [];
-  return [
-    "[Unit]",
-    `Description=${options.description}`,
-    "PartOf=kontrol.target",
-    "After=kontrol-core.service",
-    "StartLimitIntervalSec=60",
-    "StartLimitBurst=5",
-    "",
-    "[Service]",
-    "Type=simple",
-    // Bare paths: systemd 249 on the supported host rejects quoted
-    // WorkingDirectory and EnvironmentFile paths as "not absolute"
-    // (EnvironmentFile is silently ignored when quoted, so the service
-    // then starts without its environment). Environment= assignments and
-    // ExecStart arguments are not path directives and stay quoted.
-    `WorkingDirectory=${options.workingDirectory}`,
-    `EnvironmentFile=${options.environmentFile}`,
-    ...(options.kind === "tunnel" && options.authority === "webui"
-      ? [`UnsetEnvironment=${WEBUI_TUNNEL_UNSET_ENV.join(" ")}`]
-      : []),
-    `Environment=${systemdQuote(`KONTROL_LAUNCHER=systemd`)}`,
-    `Environment=${systemdQuote(`KONTROL_EXPECTED_BUILD_ID=${options.buildId}`)}`,
-    `Environment=${systemdQuote(`KONTROL_ARTIFACT_PATH=${options.artifactPath}`)}`,
-    `Environment=${systemdQuote(`KONTROL_LAUNCH_GENERATION_ID=${options.buildId}`)}`,
-    ...Object.entries(options.env ?? {})
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([k, v]) => `Environment=${systemdQuote(`${k}=${v.replaceAll("@ARTIFACT", options.artifactPath)}`)}`),
-    ...startupGate,
-    `ExecStart=/usr/bin/env ${execArgs}`,
-    "Restart=on-failure",
-    "RestartSec=5",
-    "KillMode=control-group",
-    "",
-    "[Install]",
-    "WantedBy=kontrol.target",
-    "",
-  ].join("\n");
-}
-
-/**
- * Render the aggregate target from the single lifecycle component manifest.
- * Every member starts with the target (Wants) and stops with it (each
- * member carries PartOf=kontrol.target); the core is additionally Required
- * so a dead core fails the aggregate instead of reporting a healthy stack.
- * The core also carries PartOf=kontrol.target so stopping the target drains
- * the whole stack, which the lifecycle stop verification requires (a target
- * stop alone never stops a Wants-only unit). Shutdown propagation relies on
- * PartOf, not on BindsTo here, so an auxiliary failure degrades the stack
- * without killing the core.
- */
-export function renderKontrolTargetUnit(memberUnits: string[], coreUnit: string): string {
-  const wanted = [...new Set([coreUnit, ...memberUnits])];
-  return [
-    "[Unit]",
-    "Description=Kontrol control plane (core + configured adapters/tunnel)",
-    `Wants=${wanted.join(" ")}`,
-    `Requires=${coreUnit}`,
-    "",
-    "[Install]",
-    "WantedBy=default.target",
-    "",
-  ].join("\n");
-}
-
-export function renderUserServiceUnit(options: {
-  serviceName: string;
-  artifactPath: string;
-  buildId: string;
-  schemaVersion: number;
-  maxReadableSchemaVersion: number;
-  deploymentId: string;
-  stateDir: string;
-  environmentFile: string;
-  workingDirectory: string;
-}): string {
-  const artifactCli = join(options.artifactPath, "cli.js");
-  return [
-    "[Unit]",
-    "Description=Kontrol local MCP core",
-    "PartOf=kontrol.target",
-    // No After=default.target: default.target wants this aggregate target,
-    // which wants/requires this core, so ordering the core after
-    // default.target creates a boot-time cycle that makes systemd drop
-    // kontrol.target (verified live on systemd 249).
-    "StartLimitIntervalSec=60",
-    "StartLimitBurst=5",
-    "",
-    "[Service]",
-    "Type=simple",
-    // Bare paths: systemd 249 on the supported host rejects quoted
-    // WorkingDirectory and EnvironmentFile paths as "not absolute"
-    // (EnvironmentFile is silently ignored when quoted, so the service
-    // then starts without its environment). Environment= assignments and
-    // ExecStart arguments are not path directives and stay quoted.
-    `WorkingDirectory=${options.workingDirectory}`,
-    `EnvironmentFile=${options.environmentFile}`,
-    `Environment=${systemdQuote("KONTROL_LAUNCHER=systemd")}`,
-    `Environment=${systemdQuote(`KONTROL_EXPECTED_BUILD_ID=${options.buildId}`)}`,
-    `Environment=${systemdQuote(`KONTROL_EXPECTED_SCHEMA_VERSION=${options.schemaVersion}`)}`,
-    `Environment=${systemdQuote(`KONTROL_EXPECTED_MAX_SCHEMA_VERSION=${options.maxReadableSchemaVersion}`)}`,
-    `Environment=${systemdQuote(`KONTROL_DEPLOYMENT_ID=${options.deploymentId}`)}`,
-    `Environment=${systemdQuote(`KONTROL_ARTIFACT_PATH=${options.artifactPath}`)}`,
-    `Environment=${systemdQuote(`KONTROL_STATE_DIR=${options.stateDir}`)}`,
-    `ExecStart=/usr/bin/env node ${systemdQuote(artifactCli)} serve`,
-    "Restart=on-failure",
-    // Permanent configuration failures (schema/build incompatibility exits
-    // 78 via the CLI classifier) must not be retried: retrying burns the
-    // start budget and masks the operator action required.
-    `RestartPreventExitStatus=${SCHEMA_INCOMPATIBLE_EXIT_CODE}`,
-    "RestartSec=5",
-    "KillMode=control-group",
-    "Nice=0",
-    "CPUWeight=100",
-    "",
-    "[Install]",
-    "WantedBy=default.target",
-    "",
-  ].join("\n");
-}
 
 function writeUnit(paths: ServicePaths, state: InstalledServiceState, components: KontrolServiceComponent[] = []): void {
   writeJsonAtomic(paths.statePath, state);
@@ -932,6 +726,22 @@ async function waitForReady(paths: ServicePaths, expected: InstalledServiceState
   throw new Error(`Kontrol build ${expected.buildId} did not become ready as the exact installed artifact`);
 }
 
+/**
+ * Test-only error thrown by `dependencies.onUpgradeCheckpoint` to simulate an
+ * abrupt process death (e.g. SIGKILL / cgroup termination) without running
+ * rollback handlers or clean lock release.
+ */
+export class DeploymentCrashInjectionError extends Error {
+  readonly checkpoint: UpgradeCrashCheckpoint;
+  readonly staleLockPid?: number;
+  constructor(checkpoint: UpgradeCrashCheckpoint, options: { staleLockPid?: number } = {}) {
+    super(`Simulated deployment worker crash at checkpoint ${checkpoint}`);
+    this.name = "DeploymentCrashInjectionError";
+    this.checkpoint = checkpoint;
+    this.staleLockPid = options.staleLockPid;
+  }
+}
+
 async function withDeploymentLock<T>(
   paths: ServicePaths,
   operation: DeploymentRecord["operation"],
@@ -942,10 +752,27 @@ async function withDeploymentLock<T>(
     ? explicitDeploymentId
     : `systemd-${operation}-${Date.now()}-${process.pid}-${randomUUID()}`;
   const lock = await acquireDeploymentLock(paths.stateDir, { operation: `systemd-${operation}`, deploymentId, pid: process.pid });
+  let simulatedCrash: DeploymentCrashInjectionError | undefined;
   try {
     return await action(lock, deploymentId);
+  } catch (error) {
+    if (error instanceof DeploymentCrashInjectionError) {
+      simulatedCrash = error;
+    }
+    throw error;
   } finally {
-    await releaseDeploymentLock(paths.stateDir, lock.record.token);
+    if (simulatedCrash) {
+      // Simulate a dead worker leaving behind a stale lock file on disk.
+      if (simulatedCrash.staleLockPid !== undefined) {
+        writeFileAtomic(
+          lock.path,
+          `${JSON.stringify({ ...lock.record, pid: simulatedCrash.staleLockPid, processStartToken: "started:simulated-crash" }, null, 2)}\n`,
+          0o600,
+        );
+      }
+    } else {
+      await releaseDeploymentLock(paths.stateDir, lock.record.token);
+    }
   }
 }
 
@@ -1411,7 +1238,7 @@ export const DEFAULT_TUNNEL_HEALTH_PORT = 8080;
  * (migrations, cold start) while fitting inside systemd's default 90s
  * start timeout so an overrun fails closed instead of hanging the stack.
  */
-export const TUNNEL_CORE_WAIT_TIMEOUT_MS = 60_000;
+// TUNNEL_CORE_WAIT_TIMEOUT_MS is imported and re-exported from ./deployment/unit-renderer.js.
 
 /**
  * Readiness probe port from the installed service environment, never from
@@ -1612,6 +1439,224 @@ function manifestFromUnitSnapshot(paths: ServicePaths, unitSnapshot: Map<string,
   return specs;
 }
 
+function verifyCandidateForForwardRecovery(input: {
+  paths: ServicePaths;
+  record: DeploymentRecord;
+  upgradeComponents: KontrolServiceComponent[];
+  requireMutatedManifests: boolean;
+}): { candidate: InstalledServiceState; previous: InstalledServiceState } {
+  const candidate = input.record.candidate;
+  const previous = input.record.previous;
+  if (!candidate || !candidate.buildId || !candidate.artifactPath || !candidate.contentSha256) {
+    throw new Error(`Deployment journal ${input.record.deploymentId} has incomplete candidate identity; refusing recovery.`);
+  }
+  if (!previous || !previous.buildId || !previous.artifactPath || !previous.contentSha256) {
+    throw new Error(`Deployment journal ${input.record.deploymentId} has incomplete previous identity; refusing recovery.`);
+  }
+  if (!existsSync(candidate.artifactPath)) {
+    throw new Error(`Candidate artifact directory is missing at ${candidate.artifactPath}; refusing forward recovery.`);
+  }
+  assertArtifactContent(candidate.artifactPath);
+  const verifiedBuild = readServiceBuild(candidate.artifactPath);
+  if (
+    verifiedBuild.buildId !== candidate.buildId
+    || verifiedBuild.contentSha256 !== candidate.contentSha256
+    || verifiedBuild.schemaVersion !== candidate.schemaVersion
+    || verifiedBuild.maxReadableSchemaVersion !== candidate.maxReadableSchemaVersion
+  ) {
+    throw new Error(
+      `Candidate artifact at ${candidate.artifactPath} does not match journal identity `
+      + `(expected build=${candidate.buildId} sha=${candidate.contentSha256} schema=${candidate.schemaVersion}/${candidate.maxReadableSchemaVersion}, `
+      + `actual build=${verifiedBuild.buildId} sha=${verifiedBuild.contentSha256} schema=${verifiedBuild.schemaVersion}/${verifiedBuild.maxReadableSchemaVersion})`,
+    );
+  }
+  preflightCandidateAgainstLiveDatabase(input.paths, candidate);
+  requireServiceEnvironmentFile(input.paths);
+
+  if (input.requireMutatedManifests) {
+    const installed = readInstalledState(input.paths);
+    if (!installed) {
+      throw new Error(`Installed service manifest ${input.paths.statePath} is missing; refusing forward recovery at stage ${input.record.stage}.`);
+    }
+    if (
+      installed.buildId !== candidate.buildId
+      || installed.artifactPath !== candidate.artifactPath
+      || installed.contentSha256 !== candidate.contentSha256
+    ) {
+      throw new Error(
+        `Installed service.json (${installed.buildId} at ${installed.artifactPath}) does not match journal candidate (${candidate.buildId} at ${candidate.artifactPath}).`,
+      );
+    }
+    if (!existsSync(input.paths.unitPath)) {
+      throw new Error(`Core systemd unit file is missing at ${input.paths.unitPath}; refusing forward recovery.`);
+    }
+    const coreUnit = readFileSync(input.paths.unitPath, "utf8");
+    const expectedCli = join(candidate.artifactPath, "cli.js");
+    if (
+      !coreUnit.includes(`KONTROL_EXPECTED_BUILD_ID=${candidate.buildId}`)
+      || !coreUnit.includes(`KONTROL_ARTIFACT_PATH=${candidate.artifactPath}`)
+      || !coreUnit.includes(expectedCli)
+    ) {
+      throw new Error(
+        `Core unit file ${input.paths.unitPath} does not point to candidate build ${candidate.buildId} (${candidate.artifactPath}).`,
+      );
+    }
+    const configRoot = dirname(input.paths.unitPath);
+    if (!existsSync(join(configRoot, "kontrol.target"))) {
+      throw new Error(`Aggregate target unit is missing at ${join(configRoot, "kontrol.target")}; refusing forward recovery.`);
+    }
+    for (const component of input.upgradeComponents) {
+      const unitPath = join(configRoot, componentServiceName(component.name));
+      if (!existsSync(unitPath)) {
+        throw new Error(`Configured component unit ${unitPath} is missing; refusing forward recovery.`);
+      }
+      const unitText = readFileSync(unitPath, "utf8");
+      if (
+        !unitText.includes(`KONTROL_EXPECTED_BUILD_ID=${candidate.buildId}`)
+        || !unitText.includes(`KONTROL_ARTIFACT_PATH=${candidate.artifactPath}`)
+      ) {
+        throw new Error(`Component unit ${unitPath} does not match candidate build ${candidate.buildId} (${candidate.artifactPath}).`);
+      }
+    }
+  }
+
+  return { candidate, previous };
+}
+
+async function executeRollbackFromCapsule(input: {
+  paths: ServicePaths;
+  record: DeploymentRecord;
+  capsule: LoadedRollbackCapsule;
+  nextMembers: string[];
+  stopManifest: { name: string; systemdUnit: string; required: boolean }[];
+  dependencies: ServiceCommandDependencies;
+  causeReason: string;
+  recoveryMeta?: DeploymentRecord["recovery"];
+}): Promise<DeploymentRecord> {
+  const { paths, capsule, dependencies } = input;
+  let record = updateDeploymentRecord(paths, input.record, {
+    stage: "rollback",
+    error: input.causeReason,
+    ...(input.recoveryMeta ? { recovery: input.recoveryMeta } : {}),
+  });
+  try {
+    // Do not touch the live database until systemd confirms that the
+    // candidate stack is stopped and no longer owns the runtime lock.
+    systemctl(paths, ["stop", "kontrol.target"], dependencies);
+    await verifyStackStopped(input.stopManifest, dependencies);
+    const databaseRestore = restoreDeploymentDatabaseBackup({
+      stateDir: paths.stateDir,
+      deploymentId: record.deploymentId,
+      maxReadableSchemaVersion: capsule.previous.maxReadableSchemaVersion,
+      expectedOriginalSchemaVersion: capsule.preMutationLiveSchema ?? capsule.previous.schemaVersion,
+      preMutationSchemaVersion: capsule.preMutationLiveSchema,
+    });
+    record = updateDeploymentRecord(paths, record, { databaseRestore });
+    restoreUnitFiles(capsule.unitSnapshot, paths.statePath);
+    removeUnitsAddedSince(capsule.unitSnapshot, dirname(paths.unitPath));
+    restoreFileSnapshot(paths.environmentFile, capsule.environmentSnapshot, 0o600);
+    // Restore prior membership and enablement: candidate-added members
+    // are disabled, restored members regain their exact prior state.
+    // Anything unresolvable is recorded in the journal, never silent.
+    const memberRestore = restoreMemberEnablement(
+      paths,
+      capsule.previousMembers,
+      capsule.previousEnablement,
+      input.nextMembers,
+      dependencies,
+    );
+    record = updateDeploymentRecord(paths, record, { memberRestore });
+    systemctl(paths, ["daemon-reload"], dependencies);
+    systemctl(paths, ["enable", "--now", "kontrol.target"], dependencies);
+    await (dependencies.waitForReady?.(paths, capsule.previous) ?? waitForReady(paths, capsule.previous));
+    verifyAuxiliariesActive(manifestFromUnitSnapshot(paths, capsule.unitSnapshot), dependencies);
+    try { installProductionCliLauncher(paths); } catch { /* best-effort */ }
+    record = updateDeploymentRecord(paths, record, { stage: "commit", outcome: "rolled_back" });
+    return record;
+  } catch (rollbackError) {
+    const rollbackReason = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+    updateDeploymentRecord(paths, record, { stage: "rollback_failed", error: `${input.causeReason}; rollback: ${rollbackReason}` });
+    throw new Error(`Candidate ${record.candidate?.buildId ?? "unknown"} failed readiness and rollback was not verified: ${rollbackReason}`);
+  }
+}
+
+/**
+ * Deliberately verified legacy rollback path used ONLY when recovering a
+ * legacy interrupted deployment that predates durable rollback capsules.
+ * Never pretends byte-exact unit/environment rollback exists: verifies the
+ * recorded previous release artifact integrity, restores database backup if
+ * required, re-renders units for the previous build, verifies exact readiness,
+ * and records the legacy limitation explicitly in the journal.
+ */
+async function executeLegacyRollbackWithoutCapsule(input: {
+  paths: ServicePaths;
+  record: DeploymentRecord;
+  previous: InstalledServiceState;
+  stopManifest: { name: string; systemdUnit: string; required: boolean }[];
+  dependencies: ServiceCommandDependencies;
+  env: NodeJS.ProcessEnv;
+  causeReason: string;
+  resumedFromStage: DeploymentRecord["stage"];
+}): Promise<{ record: DeploymentRecord; limitation: string }> {
+  const { paths, previous, dependencies } = input;
+  const limitation = "Legacy deployment transaction predates durable rollback capsules; byte-exact prior unit/environment/enablement snapshots were unavailable, so Kontrol executed a verified artifact-reconstructed rollback to the recorded previous release.";
+  const recoveryMeta: NonNullable<DeploymentRecord["recovery"]> = {
+    recoveredAt: new Date().toISOString(),
+    resumedFromStage: input.resumedFromStage,
+    legacyWithoutRollbackCapsule: true,
+    legacyRollbackUsed: true,
+    limitation,
+  };
+  let record = updateDeploymentRecord(paths, input.record, {
+    stage: "rollback",
+    error: `${input.causeReason} (${limitation})`,
+    recovery: recoveryMeta,
+  });
+  try {
+    if (!existsSync(previous.artifactPath)) {
+      throw new Error(`Previous release artifact is missing at ${previous.artifactPath}; cannot execute legacy rollback.`);
+    }
+    assertArtifactContent(previous.artifactPath);
+    const verifiedPrev = readServiceBuild(previous.artifactPath);
+    if (verifiedPrev.buildId !== previous.buildId || verifiedPrev.contentSha256 !== previous.contentSha256) {
+      throw new Error(`Previous release artifact integrity mismatch at ${previous.artifactPath}.`);
+    }
+    systemctl(paths, ["stop", "kontrol.target"], dependencies);
+    await verifyStackStopped(input.stopManifest, dependencies);
+    const databaseRestore = restoreDeploymentDatabaseBackup({
+      stateDir: paths.stateDir,
+      deploymentId: record.deploymentId,
+      maxReadableSchemaVersion: previous.maxReadableSchemaVersion,
+      expectedOriginalSchemaVersion: previous.schemaVersion,
+      preMutationSchemaVersion: previous.schemaVersion,
+    });
+    record = updateDeploymentRecord(paths, record, { databaseRestore });
+    const previousComponents = previous.serviceComponents ?? readServiceComponents(input.env);
+    const previousManifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, components: previousComponents });
+    const previousMembers = previousManifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
+    const candidateMembers = input.stopManifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
+    const addedByCandidate = candidateMembers.filter((unit) => !previousMembers.includes(unit));
+    writeUnit(paths, previous, previousComponents);
+    systemctl(paths, ["daemon-reload"], dependencies);
+    for (const unit of addedByCandidate) disableManagedUnit(paths, unit, dependencies);
+    if (previousMembers.length > 0) systemctl(paths, ["enable", ...previousMembers], dependencies);
+    systemctl(paths, ["enable", "--now", "kontrol.target"], dependencies);
+    await (dependencies.waitForReady?.(paths, previous) ?? waitForReady(paths, previous));
+    verifyAuxiliariesActive(previousManifest, dependencies);
+    try { installProductionCliLauncher(paths); } catch { /* best-effort */ }
+    record = updateDeploymentRecord(paths, record, { stage: "commit", outcome: "rolled_back" });
+    return { record, limitation };
+  } catch (rollbackError) {
+    const rollbackReason = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+    updateDeploymentRecord(paths, record, {
+      stage: "rollback_failed",
+      error: `${input.causeReason}; legacy rollback failed: ${rollbackReason}`,
+      recovery: recoveryMeta,
+    });
+    throw new Error(`Candidate ${record.candidate?.buildId ?? "unknown"} failed readiness and legacy rollback without rollback capsule failed: ${rollbackReason}`);
+  }
+}
+
 async function upgrade(
   paths: ServicePaths,
   dependencies: ServiceCommandDependencies,
@@ -1619,6 +1664,7 @@ async function upgrade(
   options: { transactionId?: string } = {},
 ): Promise<void> {
   requireSystemd(dependencies);
+  assertNotInKontrolServiceCgroup(paths, "upgrade", dependencies);
   const previous = readInstalledState(paths);
   if (!previous) throw new Error(`No installed Kontrol service at ${paths.statePath}; run \`kontrol service install\` first.`);
   await withDeploymentLock(paths, "upgrade", async (_lock, deploymentId) => {
@@ -1634,27 +1680,45 @@ async function upgrade(
     const preMutationInspection = inspectLiveDatabase(paths.stateDir);
     const preMutationLiveSchema = preMutationInspection.status === "ok" ? preMutationInspection.schemaVersion : undefined;
     // Snapshots before mutation: unit files, installed state, the
-    // environment file, and member enablement are all restored on failure.
+    // environment file, and member enablement are durably persisted into a
+    // deployment-scoped, integrity-checked rollback capsule before any byte
+    // changes so an independent recovery worker can execute the exact same
+    // rollback if this worker crashes.
     const unitSnapshot = snapshotUnitFiles(paths);
     const environmentSnapshot = snapshotFile(paths.environmentFile);
     const previousMembers = previousMemberUnits(unitSnapshot, paths.serviceName);
     const previousEnablement = snapshotMemberEnablement(previousMembers, dependencies);
+    const rollbackCapsuleRef = writeRollbackCapsule({
+      paths,
+      deploymentId,
+      previous,
+      preMutationLiveSchema,
+      unitSnapshot,
+      environmentSnapshot,
+      previousMembers,
+      previousEnablement,
+    });
+    const loadedCapsule = loadRollbackCapsule(paths, deploymentId, rollbackCapsuleRef.manifestSha256);
     let candidate: InstalledServiceState;
     try {
       materializeTunnelReviewerSecret(upgradeComponents, env, paths.environmentFile);
       requireServiceEnvironmentFile(paths);
       candidate = { ...copyRelease(paths, build), deploymentId, serviceComponents: upgradeComponents };
     } catch (error) {
-      restoreFileSnapshot(paths.environmentFile, environmentSnapshot);
+      restoreFileSnapshot(paths.environmentFile, environmentSnapshot, 0o600);
       throw error;
     }
     const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, components: upgradeComponents });
     const members = manifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
     const removedMembers = previousMembers.filter((unit) => !members.includes(unit));
-    let record = makeRecord(deploymentId, "upgrade", previous, candidate);
+    let record: DeploymentRecord = {
+      ...makeRecord(deploymentId, "upgrade", previous, candidate),
+      rollbackCapsule: rollbackCapsuleRef,
+    };
     writeDeploymentRecord(paths, record);
     record = updateDeploymentRecord(paths, record, { stage: "prepared" });
     console.log(`[kontrol] deployment transaction started: ${deploymentId} (${deploymentRecordPath(paths, deploymentId)})`);
+    dependencies.onUpgradeCheckpoint?.("after_prepared", { deploymentId });
     try {
       // Reconcile the full configured stack: obsolete members are stopped
       // while systemd still knows them, then added components gain units,
@@ -1670,10 +1734,13 @@ async function upgrade(
       await verifyStackStopped(manifest, dependencies);
       // No obsolete managed member may survive: removal ends stopped.
       verifyNoObsoleteSurvivors(removedMembers, dependencies);
+      dependencies.onUpgradeCheckpoint?.("after_stop", { deploymentId });
       record = updateDeploymentRecord(paths, record, { stage: "activate" });
       systemctl(paths, ["enable", "--now", "kontrol.target"], dependencies);
+      dependencies.onUpgradeCheckpoint?.("after_activate_before_ready", { deploymentId });
       await (dependencies.waitForReady?.(paths, candidate) ?? waitForReady(paths, candidate));
       verifyAuxiliariesActive(manifest, dependencies);
+      dependencies.onUpgradeCheckpoint?.("after_ready_before_commit", { deploymentId });
       // The rollback window ends only after the candidate is ready, the
       // deployment transaction has durably committed, and the live schema
       // still matches it. Rollback authority is preserved through every
@@ -1690,42 +1757,243 @@ async function upgrade(
       }
       return;
     } catch (error) {
+      if (error instanceof DeploymentCrashInjectionError) throw error;
       const reason = error instanceof Error ? error.message : String(error);
-      record = updateDeploymentRecord(paths, record, { stage: "rollback", error: reason });
-      try {
-        // Do not touch the live database until systemd confirms that the
-        // candidate stack is stopped and no longer owns the runtime lock.
-        systemctl(paths, ["stop", "kontrol.target"], dependencies);
-        await verifyStackStopped(manifest, dependencies);
-        const databaseRestore = restoreDeploymentDatabaseBackup({
-          stateDir: paths.stateDir,
-          deploymentId,
-          maxReadableSchemaVersion: previous.maxReadableSchemaVersion,
-          expectedOriginalSchemaVersion: preMutationLiveSchema ?? previous.schemaVersion,
-          preMutationSchemaVersion: preMutationLiveSchema,
-        });
-        record = updateDeploymentRecord(paths, record, { databaseRestore });
-        restoreUnitFiles(unitSnapshot);
-        removeUnitsAddedSince(unitSnapshot, dirname(paths.unitPath));
-        restoreFileSnapshot(paths.environmentFile, environmentSnapshot);
-        // Restore prior membership and enablement: candidate-added members
-        // are disabled, restored members regain their exact prior state.
-        // Anything unresolvable is recorded in the journal, never silent.
-        const memberRestore = restoreMemberEnablement(paths, previousMembers, previousEnablement, members, dependencies);
-        record = updateDeploymentRecord(paths, record, { memberRestore });
-        systemctl(paths, ["daemon-reload"], dependencies);
-        systemctl(paths, ["enable", "--now", "kontrol.target"], dependencies);
-        await (dependencies.waitForReady?.(paths, previous) ?? waitForReady(paths, previous));
-        verifyAuxiliariesActive(manifestFromUnitSnapshot(paths, unitSnapshot), dependencies);
-        updateDeploymentRecord(paths, record, { stage: "commit", outcome: "rolled_back" });
-      } catch (rollbackError) {
-        const rollbackReason = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
-        updateDeploymentRecord(paths, record, { stage: "rollback_failed", error: `${reason}; rollback: ${rollbackReason}` });
-        throw new Error(`Candidate ${candidate.buildId} failed readiness and rollback was not verified: ${rollbackReason}`);
-      }
+      await executeRollbackFromCapsule({
+        paths,
+        record,
+        capsule: loadedCapsule,
+        nextMembers: members,
+        stopManifest: manifest,
+        dependencies,
+        causeReason: reason,
+      });
       throw new Error(`Candidate ${candidate.buildId} failed readiness; previous build ${previous.buildId} and database were restored (cause: ${reason}).`);
     }
   }, options.transactionId);
+}
+
+/**
+ * Resume or roll back an interrupted non-terminal deployment transaction from
+ * durable state (`deployment.<deploymentId>.json` + rollback capsule if
+ * present). Acquires a fresh deployment lock for the SAME deployment ID and
+ * never repairs a broken deployment by mutating journal JSON alone.
+ */
+export async function recoverDeployment(
+  paths: ServicePaths,
+  deploymentId: string,
+  dependencies: ServiceCommandDependencies = {},
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<DeploymentRecoveryResult> {
+  requireSystemd(dependencies);
+  assertNotInKontrolServiceCgroup(paths, "recover-deployment", dependencies);
+  const safeId = safeDeploymentSegment(deploymentId);
+  const recordPath = deploymentRecordPath(paths, safeId);
+  if (!existsSync(recordPath)) {
+    throw new Error(`Deployment transaction journal not found: ${recordPath}`);
+  }
+  return withDeploymentLock(paths, "recover-deployment", async () => {
+    const initial = readJson<DeploymentRecord>(recordPath);
+    if (!initial || initial.deploymentId !== safeId) {
+      throw new Error(`Deployment journal ${recordPath} is unreadable or does not match deployment ID ${safeId}.`);
+    }
+    if (initial.operation !== "upgrade") {
+      throw new Error(`Deployment recovery only supports upgrade transactions (got operation=${initial.operation}).`);
+    }
+    if (initial.stage === "commit" || initial.stage === "failed" || initial.stage === "rollback_failed") {
+      throw new Error(`Deployment ${safeId} is already in terminal stage "${initial.stage}"; refusing recovery.`);
+    }
+
+    const resumedFromStage = initial.stage;
+    const capsuleManifestExists = existsSync(rollbackCapsuleManifestPath(paths, safeId));
+    let capsule: LoadedRollbackCapsule | undefined;
+    let legacyWithoutRollbackCapsule = false;
+    if (initial.rollbackCapsule || capsuleManifestExists) {
+      capsule = loadRollbackCapsule(paths, safeId, initial.rollbackCapsule?.manifestSha256);
+    } else {
+      legacyWithoutRollbackCapsule = true;
+    }
+
+    const upgradeComponents = initial.candidate?.serviceComponents ?? readServiceComponents(env);
+    const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, components: upgradeComponents });
+    const members = manifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
+    let record = initial;
+
+    // If the original worker died during rollback, finish rolling back to previous.
+    if (resumedFromStage === "rollback") {
+      const causeReason = record.error ?? `resumed interrupted rollback for deployment ${safeId}`;
+      if (capsule) {
+        await executeRollbackFromCapsule({
+          paths,
+          record,
+          capsule,
+          nextMembers: members,
+          stopManifest: manifest,
+          dependencies,
+          causeReason,
+          recoveryMeta: {
+            recoveredAt: new Date().toISOString(),
+            resumedFromStage,
+            legacyWithoutRollbackCapsule: false,
+          },
+        });
+        return {
+          deploymentId: safeId,
+          resumedFromStage,
+          outcome: "rolled_back",
+          activeBuildId: capsule.previous.buildId,
+          legacyWithoutRollbackCapsule: false,
+          legacyRollbackUsed: false,
+        };
+      }
+      if (!record.previous) {
+        throw new Error(`Legacy deployment ${safeId} in rollback stage has no previous build record; manual intervention required.`);
+      }
+      const legacy = await executeLegacyRollbackWithoutCapsule({
+        paths,
+        record,
+        previous: record.previous,
+        stopManifest: manifest,
+        dependencies,
+        env,
+        causeReason,
+        resumedFromStage,
+      });
+      return {
+        deploymentId: safeId,
+        resumedFromStage,
+        outcome: "rolled_back",
+        activeBuildId: record.previous.buildId,
+        legacyWithoutRollbackCapsule: true,
+        legacyRollbackUsed: true,
+        limitation: legacy.limitation,
+      };
+    }
+
+    const requireMutatedManifests = resumedFromStage === "stop" || resumedFromStage === "activate";
+    const { candidate, previous } = verifyCandidateForForwardRecovery({
+      paths,
+      record,
+      upgradeComponents,
+      requireMutatedManifests,
+    });
+
+    try {
+      if (resumedFromStage === "prepare" || resumedFromStage === "prepared") {
+        const installed = readInstalledState(paths);
+        const alreadyMutatedToCandidate = installed?.buildId === candidate.buildId
+          && installed.artifactPath === candidate.artifactPath
+          && installed.contentSha256 === candidate.contentSha256;
+        const previousMembers = capsule?.previousMembers ?? previousMemberUnits(snapshotUnitFiles(paths), paths.serviceName);
+        const removedMembers = previousMembers.filter((unit) => !members.includes(unit));
+        if (!alreadyMutatedToCandidate) {
+          stopRemovedMembers(paths, removedMembers, dependencies);
+          writeUnit(paths, candidate, upgradeComponents);
+          systemctl(paths, ["daemon-reload"], dependencies);
+          disableRemovedMembers(paths, removedMembers, dependencies);
+          if (members.length > 0) systemctl(paths, ["enable", ...members], dependencies);
+        }
+        record = updateDeploymentRecord(paths, record, { stage: "stop" });
+        systemctl(paths, ["stop", "kontrol.target"], dependencies);
+        await verifyStackStopped(manifest, dependencies);
+        verifyNoObsoleteSurvivors(removedMembers, dependencies);
+      } else if (resumedFromStage === "stop") {
+        // Re-assert stopped stack cleanly (idempotent if already dead).
+        systemctl(paths, ["stop", "kontrol.target"], dependencies);
+        await verifyStackStopped(manifest, dependencies);
+        if (capsule) {
+          const removedMembers = capsule.previousMembers.filter((unit) => !members.includes(unit));
+          verifyNoObsoleteSurvivors(removedMembers, dependencies);
+        }
+      }
+
+      if (record.stage !== "activate") {
+        record = updateDeploymentRecord(paths, record, { stage: "activate" });
+      }
+      // If we crashed after readiness before journal commit, avoid unnecessary restart
+      // when candidate core and auxiliaries are already active and ready.
+      const alreadyActiveAndReady = resumedFromStage === "activate"
+        && probeUnitActive(paths.serviceName, dependencies)
+        && (dependencies.waitForReady
+          ? await dependencies.waitForReady(paths, candidate).then(() => true, () => false)
+          : await probeCoreReady(paths, candidate));
+      if (!alreadyActiveAndReady) {
+        if (members.length > 0) systemctl(paths, ["enable", ...members], dependencies);
+        systemctl(paths, ["enable", "--now", "kontrol.target"], dependencies);
+        await (dependencies.waitForReady?.(paths, candidate) ?? waitForReady(paths, candidate));
+      }
+      verifyAuxiliariesActive(manifest, dependencies);
+      try { installProductionCliLauncher(paths); } catch { /* best-effort */ }
+      try { retireStaleTmuxGeneration(paths.stateDir, candidate); } catch { /* best-effort */ }
+      updateDeploymentRecord(paths, record, {
+        stage: "commit",
+        outcome: "committed",
+        recovery: {
+          recoveredAt: new Date().toISOString(),
+          resumedFromStage,
+          legacyWithoutRollbackCapsule,
+        },
+      });
+      try {
+        markMigrationRollbackWindowComplete(paths.stateDir, safeId);
+      } catch {
+        // Fail-retain: an unverifiable window keeps its backup protected.
+      }
+      return {
+        deploymentId: safeId,
+        resumedFromStage,
+        outcome: "committed",
+        activeBuildId: candidate.buildId,
+        legacyWithoutRollbackCapsule,
+        legacyRollbackUsed: false,
+      };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (capsule) {
+        await executeRollbackFromCapsule({
+          paths,
+          record,
+          capsule,
+          nextMembers: members,
+          stopManifest: manifest,
+          dependencies,
+          causeReason: reason,
+          recoveryMeta: {
+            recoveredAt: new Date().toISOString(),
+            resumedFromStage,
+            legacyWithoutRollbackCapsule: false,
+          },
+        });
+        return {
+          deploymentId: safeId,
+          resumedFromStage,
+          outcome: "rolled_back",
+          activeBuildId: capsule.previous.buildId,
+          legacyWithoutRollbackCapsule: false,
+          legacyRollbackUsed: false,
+        };
+      }
+      const legacy = await executeLegacyRollbackWithoutCapsule({
+        paths,
+        record,
+        previous,
+        stopManifest: manifest,
+        dependencies,
+        env,
+        causeReason: reason,
+        resumedFromStage,
+      });
+      return {
+        deploymentId: safeId,
+        resumedFromStage,
+        outcome: "rolled_back",
+        activeBuildId: previous.buildId,
+        legacyWithoutRollbackCapsule: true,
+        legacyRollbackUsed: true,
+        limitation: legacy.limitation,
+      };
+    }
+  }, safeId);
 }
 
 async function uninstall(paths: ServicePaths, dependencies: ServiceCommandDependencies): Promise<void> {
@@ -2186,27 +2454,77 @@ export async function runServiceCommand(args: string[], env: NodeJS.ProcessEnv =
       requireSystemd(dependencies);
       const txId = transactionId || `systemd-upgrade-${Date.now()}-${process.pid}-${randomUUID()}`;
       const cliEntry = join(dependencies.currentArtifactPath?.() ?? compiledArtifactPath(), "cli.js");
-      const child = spawn(process.execPath, [cliEntry, "service", "upgrade", "--transaction-id", txId], {
-        detached: true,
-        stdio: "ignore",
+      const launched = launchExternalDeploymentWorker({
+        paths,
+        deploymentId: txId,
+        operation: "upgrade",
+        cliEntry,
+        workerArgs: ["upgrade", "--transaction-id", txId, "--deployment-worker"],
         env,
+        dependencies,
       });
-      child.unref();
       const recordPath = deploymentRecordPath(paths, txId);
-      const deadline = Date.now() + 5_000;
-      while (Date.now() < deadline && !existsSync(recordPath)) {
-        await new Promise((r) => setTimeout(r, 100));
+      if (!dependencies.launchDeploymentWorker) {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline && !existsSync(recordPath)) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
       }
       console.log(JSON.stringify({
         deploymentId: txId,
+        unitName: launched.unitName,
         recordPath,
         detached: true,
+        externalSystemdUnit: true,
         recordCreated: existsSync(recordPath),
         reconcileCommand: `kontrol service transaction ${txId} --json`,
       }, null, 2));
       return;
     }
     return upgrade(paths, dependencies, env, { transactionId });
+  }
+  if (command === "recover-deployment") {
+    const detach = args.includes("--detach");
+    const jsonFlag = args.includes("--json");
+    const txId = args.slice(1).find((a) => !a.startsWith("--"));
+    if (!txId) {
+      throw new Error("Usage: kontrol service recover-deployment <deploymentId> [--detach] [--json]");
+    }
+    const safeId = safeDeploymentSegment(txId);
+    if (detach) {
+      requireSystemd(dependencies);
+      const cliEntry = join(dependencies.currentArtifactPath?.() ?? compiledArtifactPath(), "cli.js");
+      const launched = launchExternalDeploymentWorker({
+        paths,
+        deploymentId: safeId,
+        operation: "recover-deployment",
+        cliEntry,
+        workerArgs: ["recover-deployment", safeId, "--deployment-worker"],
+        env,
+        dependencies,
+      });
+      console.log(JSON.stringify({
+        deploymentId: safeId,
+        unitName: launched.unitName,
+        recordPath: deploymentRecordPath(paths, safeId),
+        detached: true,
+        externalSystemdUnit: true,
+        reconcileCommand: `kontrol service transaction ${safeId} --json`,
+      }, null, 2));
+      return;
+    }
+    const result = await recoverDeployment(paths, safeId, dependencies, env);
+    if (jsonFlag) {
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      console.log(`deployment recovery:    ${result.deploymentId}`);
+      console.log(`resumed from stage:     ${result.resumedFromStage}`);
+      console.log(`outcome:                ${result.outcome}`);
+      console.log(`active build:           ${result.activeBuildId}`);
+      console.log(`rollback capsule:       ${result.legacyWithoutRollbackCapsule ? "absent (legacy transaction)" : "verified"}`);
+      if (result.limitation) console.log(`limitation:             ${result.limitation}`);
+    }
+    return;
   }
   if (command === "recover-tunnel") {
     if (args.length > 1) throw new Error("Usage: kontrol service recover-tunnel");
@@ -2215,7 +2533,7 @@ export async function runServiceCommand(args: string[], env: NodeJS.ProcessEnv =
     console.log([`tunnel recovery: ${result.outcome}`, `reason: ${result.reason}`].join("\n"));
     return;
   }
-  if (args.length > 1) throw new Error(`Usage: kontrol service ${command ?? "install|start|stop|restart|upgrade|transaction|status|logs|uninstall|wait-core-ready|recover-tunnel"}`);
+  if (args.length > 1) throw new Error(`Usage: kontrol service ${command ?? "install|start|stop|restart|upgrade|recover-deployment|transaction|status|logs|uninstall|wait-core-ready|recover-tunnel"}`);
   if (command === "install") return install(paths, dependencies, env);
   if (command === "start") return activate(paths, "start", dependencies, env);
   if (command === "stop") return activate(paths, "stop", dependencies, env);
@@ -2253,5 +2571,5 @@ export async function runServiceCommand(args: string[], env: NodeJS.ProcessEnv =
     if (result.status !== 0) throw new Error(`journalctl --user -f -u ${units.join(" -u ")} failed with status ${result.status ?? "unknown"}`);
     return;
   }
-  throw new Error("Usage: kontrol service unit|install|start|stop|restart|upgrade|status|logs|uninstall|wait-core-ready|recover-tunnel");
+  throw new Error("Usage: kontrol service unit|install|start|stop|restart|upgrade|recover-deployment|transaction|status|logs|uninstall|wait-core-ready|recover-tunnel");
 }

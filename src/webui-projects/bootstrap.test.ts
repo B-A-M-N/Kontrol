@@ -50,6 +50,8 @@ try {
   const stateDir = join(root, "state");
   const db = openDatabase(stateDir);
   const config = loadConfig({
+    KONTROL_CONFIG_DIR: join(root, "config"),
+    KONTROL_AUTH_MODE: "tunnel",
     KONTROL_ALLOWED_ROOTS: root,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_ACP_ENABLED: "true",
@@ -184,6 +186,7 @@ try {
     webuiProjectService: projectService,
     reviewRoutes,
     reviewThreads,
+    allowAutoCreateProject: true,
   });
 
   const order: string[] = [];
@@ -220,7 +223,7 @@ try {
   assert.deepEqual(order, ["bootstrap_attach", "worker_dispatch"], "bootstrap attaches BEFORE worker dispatch");
 
   const route = reviewRoutes.getRouteBySession(started.workSessionId)!;
-  assert.equal(route.mode, "isolated_review", "webuiConversationMode defaults to isolated_review");
+  assert.equal(route.mode, "persistent_project_thread", "webuiConversationMode defaults to persistent_project_thread for bound WebUI projects");
   assert.equal(route.deliveryTransport, "native_cdp");
   assert.equal(route.settlementMode, "reviewer_only", "supervisor transport stays reviewer-only even when the bootstrap wrapper forwards options");
   assert.ok(route.webuiProjectBindingId);
@@ -471,11 +474,15 @@ try {
   assert.ok(loadKontrolFiles({ KONTROL_CONFIG_DIR: setupCfgDir }).auth.webuiReviewerSecret);
 
   assert.throws(() => loadConfig({
+    KONTROL_CONFIG_DIR: join(root, "config"),
+    KONTROL_AUTH_MODE: "tunnel",
     KONTROL_ALLOWED_ROOTS: root,
     KONTROL_POLICY_MODE: "allow",
     KONTROL_WEBUI_REVIEWER_SECRET: "too-short",
   }), /at least 32 characters/i);
   assert.throws(() => loadConfig({
+    KONTROL_CONFIG_DIR: join(root, "config"),
+    KONTROL_AUTH_MODE: "tunnel",
     KONTROL_ALLOWED_ROOTS: root,
     KONTROL_POLICY_MODE: "allow",
     KONTROL_WEBUI_REVIEWER_SECRET: `${"a".repeat(32)}\n`,

@@ -48,7 +48,8 @@ function usage(): never {
     + " | kontrol qualify cancellation [--workspace <path>] [--agent <name>]"
     + " | kontrol qualify handoff [--workspace <path>] --from <agentA> --to <agentB>"
     + " | kontrol qualify agent-message [--workspace <path>] [--agent <name>] [--with-sleeping-resume]"
-    + " | kontrol qualify native-surface [--workspace <path>] [--agent <name>]",
+    + " | kontrol qualify native-surface [--workspace <path>] [--agent <name>]"
+    + " | kontrol qualify persistent-review-loop [--workspace <path>] [--agent <name>] [--provider <chatgpt|gemini>]",
   );
   process.exit(2);
 }
@@ -284,15 +285,19 @@ async function callMcpTool(client: Client, name: string, args: Record<string, un
 /** Query the running server's authoritative build/surface/app identity and
  * assert KONTROL_EXPECTED_BUILD_ID matches when set (never trust caller env
  * as the source of build identity). */
-async function fetchLiveServerIdentity(client: Client, workspaceId?: string): Promise<{
+async function fetchLiveServerIdentity(client: Client, workspaceId?: string, provider?: string): Promise<{
   buildId: string;
   serverVersion: string;
   toolSurfaceVersion: string;
   workspaceAppBuildId?: string;
   approvalSubjectFingerprint: string;
+  webuiSubjectFingerprint: string;
   webuiSubject: Record<string, unknown>;
 }> {
-  const id = await callMcpTool(client, "get_runtime_qualification_identity", workspaceId ? { workspaceId } : {});
+  const id = await callMcpTool(client, "get_runtime_qualification_identity", {
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(provider ? { provider } : {}),
+  });
   const buildId = String(id.buildId ?? "");
   const serverVersion = String(id.serverVersion ?? "");
   const toolSurfaceVersion = String(id.toolSurfaceVersion ?? "");
@@ -309,6 +314,7 @@ async function fetchLiveServerIdentity(client: Client, workspaceId?: string): Pr
     toolSurfaceVersion,
     workspaceAppBuildId: typeof id.workspaceAppBuildId === "string" ? id.workspaceAppBuildId : undefined,
     approvalSubjectFingerprint: String(id.approvalSubjectFingerprint ?? ""),
+    webuiSubjectFingerprint: String(id.webuiSubjectFingerprint ?? ""),
     webuiSubject: (id.webuiSubject && typeof id.webuiSubject === "object" ? id.webuiSubject : {}) as Record<string, unknown>,
   };
 }
@@ -422,6 +428,34 @@ export async function runQualifyHumanControls(args: string[]): Promise<Record<st
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
     if (!workspaceId) throw new Error("open_workspace returned no workspaceId");
     const serverId = await fetchLiveServerIdentity(client, workspaceId);
+
+    // Gate 1: verify policy-gated execution tool (`bash`) advertises conditional
+    // Workspace App renderer metadata backed by the canonical Workspace App URI
+    // before invoking the blocked mutation.
+    const listedTools = await client.listTools();
+    const bashDescriptor = listedTools.tools.find((t) => t.name === "bash") as { _meta?: Record<string, unknown> } | undefined;
+    const approvalCenterDescriptor = listedTools.tools.find((t) => t.name === "open_approval_center") as { _meta?: Record<string, unknown> } | undefined;
+    const bashUi = bashDescriptor?._meta?.ui as { resourceUri?: string; visibility?: string[] } | undefined;
+    const approvalCenterUi = approvalCenterDescriptor?._meta?.ui as { resourceUri?: string } | undefined;
+    const bashOutputTemplate = bashDescriptor?._meta?.["openai/outputTemplate"];
+    const bashRendererMode = bashDescriptor?._meta?.["kontrol/rendererMode"];
+    if (
+      !bashUi?.resourceUri
+      || !bashUi.resourceUri.startsWith("ui://kontrol/workspace-app-")
+      || bashOutputTemplate !== bashUi.resourceUri
+      || bashRendererMode !== "conditional_approval"
+      || (approvalCenterUi?.resourceUri && bashUi.resourceUri !== approvalCenterUi.resourceUri)
+    ) {
+      throw new Error(
+        `Gate 1 failed: bash tool descriptor does not advertise canonical conditional-approval Workspace App metadata. Got _meta=${JSON.stringify(bashDescriptor?._meta)}`,
+      );
+    }
+    const conditionalApprovalRenderer = {
+      bashResourceUri: bashUi.resourceUri,
+      openAiOutputTemplate: bashOutputTemplate,
+      rendererMode: bashRendererMode,
+      matchesCanonicalWorkspaceApp: !approvalCenterUi?.resourceUri || bashUi.resourceUri === approvalCenterUi.resourceUri,
+    };
 
     const runPhase = async (phase: "approveOnce" | "deny", expectedEffect: "approve" | "deny") => {
       const marker = `kontrol-human-control-${phase}-${Date.now()}`;
@@ -557,6 +591,7 @@ export async function runQualifyHumanControls(args: string[]): Promise<Record<st
         : undefined,
       evidence: {
         workspaceAppBuildId: serverId.workspaceAppBuildId,
+        conditionalApprovalRenderer,
         approveOnce,
         deny,
         webuiAutomation: false,
@@ -2491,6 +2526,160 @@ export async function runQualifyStatus(
   }
 }
 
+/**
+ * Live Gate 2 — `kontrol qualify persistent-review-loop`:
+ * Proves the composed associated-project workflow with ZERO hand-written
+ * binding IDs:
+ *   open_workspace -> canonical resolver finds existing verified WebUI Project ->
+ *   submit_to_coding_agent attaches native_cdp + persistent_project_thread ->
+ *   Round 1 submission -> browser turn -> delivery-scoped changes_requested ->
+ *   1 durable continuation -> worker resumes -> Round 2 resubmission ->
+ *   Round 2 persistent_project_thread browser turn -> approve.
+ *
+ * Records exact buildId, provider, bindingRevision, reviewThreadId, routeEpoch,
+ * deliveryIds, and continuationId into a `persistent_review_loop` receipt.
+ */
+export async function runQualifyPersistentReviewLoop(args: string[]): Promise<Record<string, unknown>> {
+  const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? process.cwd());
+  const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT;
+  const requestedProvider = (flagValue(args, "--provider") ?? process.env.KONTROL_WEBUI_PROVIDER ?? "chatgpt").trim().toLowerCase();
+  const timeoutMs = Number(flagValue(args, "--timeout-ms") ?? 600_000);
+  const { client, config } = await connectReviewerMcp();
+
+  try {
+    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
+    if (!workspaceId) throw new Error("open_workspace returned no workspaceId");
+    const serverId = await fetchLiveServerIdentity(client, workspaceId, requestedProvider);
+
+    const markerFile = `.kontrol-qualify-loop-${Date.now()}.txt`;
+    const task = [
+      `Create or update the disposable qualification file "${markerFile}" in the workspace root.`,
+      `On Round 1, write the exact line "round-1" to "${markerFile}" and call submit_for_review.`,
+      `When review feedback requests changes, update "${markerFile}" as requested and call submit_for_review again.`,
+    ].join(" ");
+
+    // Ordinary Kontrol delegation with NO hand-written binding IDs: the canonical
+    // resolver must automatically find the workspace's existing verified WebUI
+    // project binding and attach native_cdp + persistent_project_thread.
+    const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
+      task,
+      workspaceId,
+      dispatchIntent: "required_delegate",
+      ...(agentName ? { agentName } : {}),
+      ...(requestedProvider ? { review: { provider: requestedProvider } } : {}),
+    });
+    const workSessionId = String(dispatched.workSessionId ?? "");
+    if (!workSessionId) {
+      throw new Error(`submit_to_coding_agent returned no workSessionId: ${JSON.stringify(dispatched)}`);
+    }
+    if (dispatched.reviewDeliveryTransport !== "native_cdp" || !dispatched.webuiProjectBindingId || !dispatched.reviewThreadId) {
+      throw new Error(
+        `Gate 2 failed: ordinary delegation did not automatically resolve an existing verified WebUI Project binding. `
+        + `Got transport=${String(dispatched.reviewDeliveryTransport)} binding=${String(dispatched.webuiProjectBindingId)} thread=${String(dispatched.reviewThreadId)}`,
+      );
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    const db = openDatabase(config.stateDir);
+    try {
+      while (Date.now() < deadline) {
+        const wsRow = db.sqlite.prepare("select status from work_sessions where id = ?").get(workSessionId) as { status?: string } | undefined;
+        if (wsRow?.status === "approved") break;
+        if (wsRow?.status && ["rejected", "cancelled", "failed", "failed_protocol"].includes(wsRow.status)) {
+          throw new Error(`Persistent review loop work session ${workSessionId} terminated with status=${wsRow.status}`);
+        }
+        await sleep(2_000);
+      }
+
+      const wsFinal = db.sqlite.prepare("select status from work_sessions where id = ?").get(workSessionId) as { status?: string } | undefined;
+      if (wsFinal?.status !== "approved") {
+        throw new Error(`Timed out waiting for persistent review loop approval on ${workSessionId} (current status=${wsFinal?.status ?? "missing"})`);
+      }
+
+      const routeRow = db.sqlite.prepare(`
+        select id, mode, route_epoch as routeEpoch, completed_review_rounds as completedRounds,
+               webui_provider as webuiProvider, browser_profile_id as browserProfileId,
+               webui_project_binding_id as bindingId, webui_project_binding_revision as bindingRevision
+          from review_routes where work_session_id = ? limit 1
+      `).get(workSessionId) as Record<string, unknown> | undefined;
+      if (!routeRow || routeRow.mode !== "persistent_project_thread") {
+        throw new Error(`Expected persistent_project_thread route for ${workSessionId}, got ${JSON.stringify(routeRow)}`);
+      }
+      const threadRow = db.sqlite.prepare(`
+        select id, conversation_key as conversationKey, conversation_fingerprint as conversationFingerprint
+          from review_threads where route_id = ? and route_epoch = ? limit 1
+      `).get(routeRow.id, routeRow.routeEpoch) as Record<string, unknown> | undefined;
+      const submissions = db.sqlite.prepare(`
+        select id from work_session_submissions where session_id = ? order by submitted_at asc
+      `).all(workSessionId) as Array<{ id: string }>;
+      const turns = db.sqlite.prepare(`
+        select id from review_browser_turns where review_thread_id = ? order by created_at asc
+      `).all(threadRow?.id ?? "") as Array<{ id: string }>;
+      const continuations = db.sqlite.prepare(`
+        select id from continuations where session_id = ? order by created_at asc
+      `).all(workSessionId) as Array<{ id: string }>;
+      const wsProjectRow = db.sqlite.prepare("select project_id as projectId from workspace_sessions where id = ? limit 1")
+        .get(workspaceId) as { projectId?: string } | undefined;
+      const runs = db.sqlite.prepare("select agent_id as agentId, agent_name as agentName from acp_runs where work_session_id = ?")
+        .all(workSessionId) as Array<{ agentId?: string; agentName?: string }>;
+
+      if (submissions.length < 2 || turns.length < 2 || continuations.length < 1) {
+        throw new Error(
+          `Gate 2 incomplete: expected >=2 submissions, >=2 browser turns, >=1 continuation; got submissions=${submissions.length}, turns=${turns.length}, continuations=${continuations.length}`,
+        );
+      }
+
+      const receiptPath = join(config.stateDir, "qualification", "persistent-review-loop-receipt.json");
+      mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
+      const payload = {
+        kind: "persistent_review_loop" as const,
+        buildId: serverId.buildId,
+        serverVersion: serverId.serverVersion,
+        toolSurfaceVersion: serverId.toolSurfaceVersion,
+        subjectFingerprint: serverId.webuiSubjectFingerprint,
+        status: "passed" as const,
+        workspaceSessionId: workspaceId,
+        provider: String(routeRow.webuiProvider ?? requestedProvider),
+        browserProfileId: typeof routeRow.browserProfileId === "string" ? routeRow.browserProfileId : undefined,
+        browserAuthRevision: typeof serverId.webuiSubject.browserAuthRevision === "string"
+          ? serverId.webuiSubject.browserAuthRevision
+          : undefined,
+        webuiProjectBindingId: String(routeRow.bindingId ?? dispatched.webuiProjectBindingId),
+        webuiProjectBindingRevision: Number(routeRow.bindingRevision ?? dispatched.webuiProjectBindingRevision),
+        evidence: {
+          buildId: serverId.buildId,
+          provider: String(routeRow.webuiProvider ?? requestedProvider),
+          workspaceProjectId: String(wsProjectRow?.projectId ?? ""),
+          webuiProjectBindingId: String(routeRow.bindingId ?? dispatched.webuiProjectBindingId),
+          bindingRevision: Number(routeRow.bindingRevision ?? dispatched.webuiProjectBindingRevision),
+          reviewThreadId: String(threadRow?.id ?? dispatched.reviewThreadId),
+          routeEpoch: Number(routeRow.routeEpoch ?? 1),
+          conversationKey: String(threadRow?.conversationKey ?? ""),
+          conversationFingerprint: String(threadRow?.conversationFingerprint ?? ""),
+          firstSubmissionId: submissions[0]!.id,
+          secondSubmissionId: submissions[1]!.id,
+          firstAttemptId: turns[0]!.id,
+          secondAttemptId: turns[1]!.id,
+          deliveryIds: turns.map((t) => t.id),
+          continuationId: continuations[0]!.id,
+          completedRounds: Number(routeRow.completedRounds ?? 2),
+          workerExecutionIdentities: runs.map((r) => ({ agentId: r.agentId, agentName: r.agentName })),
+          managedContextSha256: typeof serverId.webuiSubject.managedContextSha256 === "string"
+            ? serverId.webuiSubject.managedContextSha256
+            : undefined,
+        },
+      };
+      writeFileSync(receiptPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      return importQualificationReceipt(receiptPath, { strict: true });
+    } finally {
+      db.close();
+    }
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
 export async function runQualificationCommand(args: string[]): Promise<void> {
   const [sub, value] = args;
   if (sub === "status") {
@@ -2544,6 +2733,10 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
   }
   if (sub === "native-surface") {
     console.log(JSON.stringify(await runQualifyNativeSurface(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "persistent-review-loop") {
+    console.log(JSON.stringify(await runQualifyPersistentReviewLoop(args.slice(1)), null, 2));
     return;
   }
   usage();

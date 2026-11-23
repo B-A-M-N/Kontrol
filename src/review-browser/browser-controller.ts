@@ -4,13 +4,13 @@ import type { DatabaseHandle } from "../db/client.js";
 import { reviewRoutes, reviewThreads, reviewBrowserTurns, reviewThreadMessages, webuiProjectBindings } from "../db/schema.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import { attachExistingOfficialChrome, inspectChromeProfileOwner, inspectOwnedProcess, launchManualAuthenticationChrome, launchOrReconnectChrome, type ManualChromeAuthentication, type OwnedChrome } from "./chrome-process.js";
-import { BrowserReadinessError, ChatGptPageDriver } from "./chatgpt-page-driver.js";
+import { BrowserReadinessError } from "./chatgpt-page-driver.js";
 import { createChatGptProjectDriver } from "./chatgpt-project-driver.js";
 import { createDefaultWebUiProviderRegistry } from "./provider-registry.js";
-import type { ProviderBrowserContext, ProviderTurnHandle, WebUiProviderRegistry } from "./provider-driver.js";
+import type { ProviderBrowserContext, ProviderTurnHandle, WebUiBrowserProviderId, WebUiProviderRegistry } from "./provider-driver.js";
 import type { BrowserReadiness } from "./chatgpt-page-driver.js";
-import { createReviewerBrowserProfileStore, type ReviewerBrowserMode, type ReviewerBrowserProfile, type ReviewerBrowserProfileStore } from "./profile-store.js";
-import { bindReviewerTarget, discoverReviewerTargets, canonicalReviewerConversation, reviewerConversationFingerprint, ReviewerTargetError, type BoundReviewerTarget, type ReviewerTabBinding } from "./target-binding.js";
+import { createReviewerBrowserProfileStore, type ReviewerBrowserAuthState, type ReviewerBrowserMode, type ReviewerBrowserProfile, type ReviewerBrowserProfileStore } from "./profile-store.js";
+import { discoverReviewerTargets, ReviewerTargetError, type BoundReviewerTarget, type ReviewerTabBinding } from "./target-binding.js";
 import type { ObservedWebUiProject, ObservedWebUiProjectPolicy, WebUiProjectBrowserAdapter } from "../webui-projects/service.js";
 import { extractManagedProjectContextBlock } from "../webui-projects/context-policy.js";
 import type { WebUiProjectBinding } from "../webui-projects/types.js";
@@ -41,8 +41,8 @@ export interface ReviewerBrowserController {
   stopProfile(profileId: string): Promise<ReviewerBrowserProfile>;
   switchMode(profileId: string, mode: ReviewerBrowserMode): Promise<ReviewerBrowserProfile>;
   openLoginPage(profileId: string): Promise<{ targetId: string; sessionId: string }>;
-  beginManualAuthentication(profileId: string): Promise<{ profileId: string; generation: number; browserPid?: number; browserProduct: string; remoteDebuggingEnabled: false; browserLaunchDiagnostic: string }>;
-  completeManualAuthentication(profileId: string): Promise<{ status: "authenticated" | "auth_required" | "auth_blocked"; reason?: string; targets: Array<{ targetId: string; url: string; title: string }> }>;
+  beginManualAuthentication(profileId: string, options?: { provider?: WebUiBrowserProviderId }): Promise<{ profileId: string; generation: number; browserPid?: number; browserProduct: string; remoteDebuggingEnabled: false; browserLaunchDiagnostic: string }>;
+  completeManualAuthentication(profileId: string, options?: { provider?: WebUiBrowserProviderId }): Promise<{ status: "authenticated" | "auth_required" | "auth_blocked"; reason?: string; targets: Array<{ targetId: string; url: string; title: string }> }>;
   bindConversation(input: { profileId: string; reviewThreadId: string; targetId: string; principalId: string }): Promise<ReviewerTabBinding>;
   requireBindingRecovery(reviewThreadId: string, reason: string): void;
   restoreThread(reviewThreadId: string): Promise<ProviderTurnHandle & { readiness?: { status: "ready" | "generation_active" } }>;
@@ -101,8 +101,37 @@ export function createReviewerBrowserController(input: {
   const providers = input.providers ?? createDefaultWebUiProviderRegistry();
   const processes = new Map<string, OwnedChrome>();
   const manualProcesses = new Map<string, ManualChromeAuthentication>();
+  const manualAuthProviders = new Map<string, WebUiBrowserProviderId>();
   const bindings = new Map<string, BoundReviewerTarget>();
   const profileFlights = new Map<string, { operation: string; promise: Promise<unknown> }>();
+
+  function matchesProviderOrigin(targetUrl: string, startUrl: string): boolean {
+    try {
+      const target = new URL(targetUrl);
+      const expected = new URL(startUrl);
+      if (target.protocol !== expected.protocol) return false;
+      const targetHost = target.hostname.toLowerCase();
+      const expectedHost = expected.hostname.toLowerCase();
+      return targetHost === expectedHost || targetHost.endsWith(`.${expectedHost}`);
+    } catch {
+      return false;
+    }
+  }
+
+  function recordProviderAuthObservation(
+    profileId: string,
+    provider: WebUiBrowserProviderId,
+    authState: ReviewerBrowserAuthState,
+    verified = false,
+  ): void {
+    profiles.upsertProviderAuth({
+      profileId,
+      provider,
+      authState,
+      incrementRevision: false,
+      verified,
+    });
+  }
   const launchControlled = input.launchControlled ?? launchOrReconnectChrome;
   const launchManual = input.launchManualAuthentication ?? launchManualAuthenticationChrome;
   const attachExisting = input.attachExisting ?? attachExistingOfficialChrome;
@@ -132,7 +161,7 @@ export function createReviewerBrowserController(input: {
       if (current.mode === requestedMode) return current;
       return switchModeOnce(profileId, requestedMode);
     }
-    const starting = profiles.transition({ profileId, expectedGeneration: current.generation, status: "starting", mode: requestedMode, authState: "unknown" });
+    const starting = profiles.transition({ profileId, expectedGeneration: current.generation, status: "starting", mode: requestedMode });
     try {
       const chrome = attachUserDataDir
         ? await attachExisting({
@@ -149,7 +178,7 @@ export function createReviewerBrowserController(input: {
       processes.set(profileId, chrome);
       const ready = profiles.transition({
         profileId, expectedGeneration: starting.generation, status: "ready", mode: requestedMode,
-        authState: "unknown", browserReady: true,
+        browserReady: true,
         browserLaunch: {
           product: chrome.launchDiagnostics.product,
           remoteDebuggingEnabled: chrome.launchDiagnostics.remoteDebuggingEnabled,
@@ -251,7 +280,9 @@ export function createReviewerBrowserController(input: {
     throw new ManualAuthenticationRequiredError();
   }
 
-  async function beginManualAuthenticationOnce(profileId: string): Promise<{ profileId: string; generation: number; browserPid?: number; browserProduct: string; remoteDebuggingEnabled: false; browserLaunchDiagnostic: string }> {
+  async function beginManualAuthenticationOnce(profileId: string, options?: { provider?: WebUiBrowserProviderId }): Promise<{ profileId: string; generation: number; browserPid?: number; browserProduct: string; remoteDebuggingEnabled: false; browserLaunchDiagnostic: string }> {
+    const normProvider = (options?.provider?.trim().toLowerCase() || "chatgpt") as WebUiBrowserProviderId;
+    const authDriver = providers.require(normProvider);
     let profile = profiles.get(profileId);
     if (!profile) throw new Error("Reviewer browser profile is not registered.");
     if (attachUserDataDir) {
@@ -269,10 +300,15 @@ export function createReviewerBrowserController(input: {
     }
     const current = profiles.get(profileId)!;
     const starting = profiles.transition({ profileId, expectedGeneration: current.generation, status: "starting", mode: "headed", authState: "manual_auth_in_progress", clearManualAuthOwner: true });
+    manualAuthProviders.set(profileId, normProvider);
     try {
       const profileDirectory = await profiles.profileDirectory(profileId);
       const manual = await launchManual({
-        profileDirectory, generation: starting.generation, chromePath: input.chromePath, environment: input.environment,
+        profileDirectory,
+        generation: starting.generation,
+        chromePath: input.chromePath,
+        environment: input.environment,
+        startUrl: authDriver.authenticationStartUrl(),
       });
       manualProcesses.set(profileId, manual);
       const launchDiagnostic = manual.launchDiagnostic();
@@ -292,17 +328,30 @@ export function createReviewerBrowserController(input: {
         browserLaunchDiagnostic: launchDiagnostic,
       };
     } catch (error) {
+      manualAuthProviders.delete(profileId);
       const latest = profiles.get(profileId);
-      if (latest?.generation === starting.generation) profiles.transition({ profileId, expectedGeneration: starting.generation, status: "blocked", authState: "auth_blocked" });
+      if (latest?.generation === starting.generation) {
+        recordProviderAuthObservation(profileId, normProvider, "auth_blocked", false);
+        const restoredLegacy = normProvider === "chatgpt"
+          ? "auth_blocked"
+          : (profiles.getProviderAuth(profileId, "chatgpt")?.authState ?? "unknown");
+        profiles.transition({
+          profileId, expectedGeneration: starting.generation,
+          status: normProvider === "chatgpt" ? "blocked" : "stopped",
+          authState: restoredLegacy,
+        });
+      }
       throw error;
     }
   }
 
-  function beginManualAuthentication(profileId: string): Promise<{ profileId: string; generation: number; browserPid?: number; browserProduct: string; remoteDebuggingEnabled: false; browserLaunchDiagnostic: string }> {
-    return runProfileFlight(profileId, "manual-auth:start", () => beginManualAuthenticationOnce(profileId));
+  function beginManualAuthentication(profileId: string, options?: { provider?: WebUiBrowserProviderId }): Promise<{ profileId: string; generation: number; browserPid?: number; browserProduct: string; remoteDebuggingEnabled: false; browserLaunchDiagnostic: string }> {
+    return runProfileFlight(profileId, "manual-auth:start", () => beginManualAuthenticationOnce(profileId, options));
   }
 
-  async function completeManualAuthenticationOnce(profileId: string): Promise<{ status: "authenticated" | "auth_required" | "auth_blocked"; reason?: string; targets: Array<{ targetId: string; url: string; title: string }> }> {
+  async function completeManualAuthenticationOnce(profileId: string, options?: { provider?: WebUiBrowserProviderId }): Promise<{ status: "authenticated" | "auth_required" | "auth_blocked"; reason?: string; targets: Array<{ targetId: string; url: string; title: string }> }> {
+    const normProvider = (options?.provider?.trim().toLowerCase() || manualAuthProviders.get(profileId) || "chatgpt") as WebUiBrowserProviderId;
+    const authDriver = providers.require(normProvider);
     const manual = manualProcesses.get(profileId);
     let profile = profiles.get(profileId);
     if (!profile) throw new Error("Reviewer browser profile is not registered.");
@@ -389,9 +438,9 @@ export function createReviewerBrowserController(input: {
           diagnostic: chrome.launchDiagnostics.stderr,
         },
       });
-      const authDriver = providers.require("chatgpt");
+      const startUrl = authDriver.authenticationStartUrl();
       let listed = await chrome.cdp.send<{ targetInfos?: Array<{ targetId: string; type: string; url: string; title?: string }> }>("Target.getTargets");
-      let candidates = (listed.targetInfos ?? []).filter((target) => target.type === "page" && /^https:\/\/([a-z0-9-]+\.)?chatgpt\.com\//i.test(target.url));
+      let candidates = (listed.targetInfos ?? []).filter((target) => target.type === "page" && matchesProviderOrigin(target.url, startUrl));
       let identityProviderRedirect = false;
       let navigationUnconfirmed = false;
       let diagnosticTargetId: string | undefined;
@@ -401,10 +450,10 @@ export function createReviewerBrowserController(input: {
         // browser so we never steal focus or pop a window) and inspect its
         // actual destination; never automate credentials or follow an IdP challenge.
         const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", {
-          url: authDriver.authenticationStartUrl(),
+          url: startUrl,
           ...(chrome.attachedExternal ? { background: true } : {}),
         });
-        if (!created.targetId) throw new Error("Could not open a diagnostic ChatGPT tab after browser handoff.");
+        if (!created.targetId) throw new Error(`Could not open a diagnostic ${normProvider} tab after browser handoff.`);
         diagnosticTargetId = created.targetId;
         const deadline = Date.now() + 10_000;
         let diagnostic: { targetId: string; type: string; url: string; title?: string } | undefined;
@@ -423,8 +472,10 @@ export function createReviewerBrowserController(input: {
         if (!diagnostic || diagnostic.url === "about:blank" || diagnostic.url.startsWith("chrome://newtab")) navigationUnconfirmed = true;
         else {
           try { new URL(diagnostic.url); } catch { navigationUnconfirmed = true; }
-          if (/^https:\/\/accounts\.google\.com\//i.test(diagnostic.url)) identityProviderRedirect = true;
-          candidates = [diagnostic].filter((target) => /^https:\/\/([a-z0-9-]+\.)?chatgpt\.com\//i.test(target.url));
+          if (/^https:\/\/accounts\.google\.com\//i.test(diagnostic.url) && normProvider === "chatgpt") {
+            identityProviderRedirect = true;
+          }
+          candidates = [diagnostic].filter((target) => matchesProviderOrigin(target.url, startUrl));
         }
       }
       let authenticated = false;
@@ -449,7 +500,7 @@ export function createReviewerBrowserController(input: {
           });
           if (authObs.identityProviderRedirect) identityProviderRedirect = true;
           if (authObs.navigationUnconfirmed) navigationUnconfirmed = true;
-          if (authObs.state === "verification_required") blocked = true;
+          if (authObs.state === "verification_required" || authObs.state === "auth_blocked") blocked = true;
           if (authObs.unsupportedBrowser) { blocked = true; unsupportedBrowser = true; }
           if (authObs.state === "authenticated") {
             authenticated = true;
@@ -457,7 +508,7 @@ export function createReviewerBrowserController(input: {
               observedAccountSha = authObs.accountIdentitySha256;
             }
           }
-        } catch { /* classify from another visible ChatGPT tab if one exists */ }
+        } catch { /* classify from another visible provider tab if one exists */ }
         finally { if (sessionId) await chrome.cdp.send("Target.detachFromTarget", { sessionId }).catch(() => undefined); }
       }
       if (diagnosticTargetId && chrome.attachedExternal) {
@@ -466,18 +517,19 @@ export function createReviewerBrowserController(input: {
       const targets = candidates
         .filter((candidate) => !(diagnosticTargetId && chrome.attachedExternal && candidate.targetId === diagnosticTargetId))
         .map(({ targetId, url, title }) => ({ targetId, url: url.slice(0, 500), title: (title ?? "").slice(0, 160) }));
+      manualAuthProviders.delete(profileId);
       if (authenticated) {
-        // P1.3 / P1 #3: Atomically increment provider-scoped auth_revision and commit authenticated state under generation CAS.
+        // Atomically increment provider-scoped auth_revision and commit authenticated state under generation CAS.
         const authedProvider = profiles.completeProviderAuthentication({
           profileId,
-          provider: "chatgpt",
+          provider: normProvider,
           expectedBrowserGeneration: profile.generation,
         });
         if (observedAccountSha) {
           try {
             profiles.recordProviderAccountIdentity({
               profileId,
-              provider: "chatgpt",
+              provider: normProvider,
               expectedBrowserGeneration: profile.generation,
               expectedProviderAuthRevision: authedProvider.authRevision,
               accountIdentitySha256: observedAccountSha,
@@ -492,19 +544,49 @@ export function createReviewerBrowserController(input: {
         ? unsupportedBrowser ? "identity_provider_unsupported_browser_after_handoff" : "verification_required_after_browser_handoff"
         : identityProviderRedirect ? "identity_provider_rejected_after_handoff"
           : navigationUnconfirmed ? "navigation_unconfirmed_after_browser_handoff"
-            : candidates.length ? "chatgpt_session_not_authenticated_after_browser_handoff" : "no_chatgpt_tab_after_browser_handoff";
+            : candidates.length ? `${normProvider}_session_not_authenticated_after_browser_handoff` : `no_${normProvider}_tab_after_browser_handoff`;
       const authBlocked = blocked || identityProviderRedirect;
-      profiles.transition({ profileId, expectedGeneration: profile.generation, status: authBlocked ? "blocked" : "login_required", authState: authBlocked ? "auth_blocked" : "manual_auth_required", clearManualAuthOwner: true });
+      const nextProviderAuthState: ReviewerBrowserAuthState = authBlocked ? "auth_blocked" : "manual_auth_required";
+      recordProviderAuthObservation(profileId, normProvider, nextProviderAuthState, false);
+      if (normProvider === "chatgpt") {
+        profiles.transition({
+          profileId, expectedGeneration: profile.generation,
+          status: authBlocked ? "blocked" : "login_required",
+          authState: nextProviderAuthState,
+          clearManualAuthOwner: true,
+        });
+      } else {
+        // Keep physical browser ready and preserve ChatGPT's provider auth row untouched.
+        const chatgptAuthState = profiles.getProviderAuth(profileId, "chatgpt")?.authState ?? "unknown";
+        profiles.transition({
+          profileId, expectedGeneration: profile.generation,
+          status: "ready",
+          authState: chatgptAuthState,
+          clearManualAuthOwner: true,
+        });
+      }
       return { status: authBlocked ? "auth_blocked" : "auth_required", reason, targets };
     } catch (error) {
+      manualAuthProviders.delete(profileId);
       const latest = profiles.get(profileId);
-      if (latest) profiles.transition({ profileId, expectedGeneration: latest.generation, status: "blocked", authState: "auth_blocked", clearManualAuthOwner: true });
+      recordProviderAuthObservation(profileId, normProvider, "auth_blocked", false);
+      if (latest) {
+        const legacyAuthState = normProvider === "chatgpt"
+          ? "auth_blocked"
+          : (profiles.getProviderAuth(profileId, "chatgpt")?.authState ?? "unknown");
+        profiles.transition({
+          profileId, expectedGeneration: latest.generation,
+          status: normProvider === "chatgpt" ? "blocked" : (processes.has(profileId) ? "ready" : "stopped"),
+          authState: legacyAuthState,
+          clearManualAuthOwner: true,
+        });
+      }
       return { status: "auth_blocked", reason: error instanceof Error ? error.message.slice(0, 240) : "controlled_browser_start_failed", targets: [] };
     }
   }
 
-  function completeManualAuthentication(profileId: string): Promise<{ status: "authenticated" | "auth_required" | "auth_blocked"; reason?: string; targets: Array<{ targetId: string; url: string; title: string }> }> {
-    return runProfileFlight(profileId, "manual-auth:complete", () => completeManualAuthenticationOnce(profileId));
+  function completeManualAuthentication(profileId: string, options?: { provider?: WebUiBrowserProviderId }): Promise<{ status: "authenticated" | "auth_required" | "auth_blocked"; reason?: string; targets: Array<{ targetId: string; url: string; title: string }> }> {
+    return runProfileFlight(profileId, "manual-auth:complete", () => completeManualAuthenticationOnce(profileId, options));
   }
 
   async function bindConversation(bindingInput: { profileId: string; reviewThreadId: string; targetId: string; principalId: string }): Promise<ReviewerTabBinding> {
@@ -525,9 +607,17 @@ export function createReviewerBrowserController(input: {
     if (route.mode !== "pinned_conversation") {
       throw new Error("Persistent conversation binding is only valid for pinned_conversation routes.");
     }
+    const provider = (route.webuiProvider?.trim().toLowerCase() || "chatgpt") as WebUiBrowserProviderId;
+    const driver = providers.require(provider);
+    if (!driver.capabilities.supportsPinnedConversationBinding) {
+      throw new Error(`WebUI provider "${provider}" does not support pinned conversation binding.`);
+    }
     // P0.22: If route is Project-bound, resolve expectedProjectKey and verify pinned conversation belongs to it.
     let expectedProjectKey: string | undefined;
     if (route.webuiProjectBindingId) {
+      if (!driver.capabilities.supportsProjectPolicy) {
+        throw new Error(`WebUI provider "${provider}" does not support verified WebUI Project policy bindings.`);
+      }
       const projBinding = input.database.db.select().from(webuiProjectBindings)
         .where(eq(webuiProjectBindings.id, route.webuiProjectBindingId)).get();
       if (!projBinding || projBinding.status !== "active" || !projBinding.webuiProjectKey) {
@@ -540,43 +630,103 @@ export function createReviewerBrowserController(input: {
     const prior = thread.conversationBindingStatus;
     if (prior === "bound" && thread.conversationFingerprint) throw new Error("This reviewer thread already owns a conversation; use exact restoration or authorized reattachment.");
     const revision = (thread.conversationBindingRevision ?? 0) + 1;
-    let result: Awaited<ReturnType<typeof bindReviewerTarget>>;
-    try {
-      result = await bindReviewerTarget({
-        cdp: chrome.cdp,
-        profileId: profile.id,
-        reviewThreadId: thread.id,
-        browserGeneration: profile.generation,
-        targetId: bindingInput.targetId,
-        expectedProjectKey,
-        bindingRevision: revision,
-      });
-    } catch (error) {
-      if (error instanceof BrowserReadinessError) throw error;
-      if (error instanceof ReviewerTargetError && error.code === "identity_provider_rejected") {
-        profiles.transition({ profileId: profile.id, expectedGeneration: profile.generation, status: "blocked", authState: "auth_blocked" });
-      }
-      throw error;
+
+    if (!bindingInput.targetId.trim()) throw new ReviewerTargetError("no_target", "An exact reviewer tab target ID is required.");
+    const info = (await discoverReviewerTargets(chrome.cdp)).filter((target) => target.targetId === bindingInput.targetId);
+    if (info.length !== 1) throw new ReviewerTargetError("no_target", "The explicitly selected reviewer tab is no longer available.");
+    if (/^https:\/\/accounts\.google\.com\//i.test(info[0]!.url) && !matchesProviderOrigin(info[0]!.url, driver.authenticationStartUrl())) {
+      recordProviderAuthObservation(profile.id, provider, "auth_blocked", false);
+      throw new ReviewerTargetError("identity_provider_rejected", "The selected tab is on the identity provider; use manual authentication before binding a conversation.");
     }
-    await chrome.cdp.send("Page.enable", {}, result.target.sessionId);
-    await chrome.cdp.send("Runtime.enable", {}, result.target.sessionId);
-    const pageDriver = new ChatGptPageDriver(chrome.cdp, result.target);
-    const readiness = await pageDriver.inspect(result.binding.conversationKey);
-    if (readiness.status !== "ready" && readiness.status !== "generation_active") {
-      if (AUTH_BLOCKED_STATUSES.has(readiness.status)) {
-        profiles.transition({
-          profileId: profile.id, expectedGeneration: profile.generation,
-          status: readiness.status === "login_required" ? "login_required" : "blocked",
-          authState: readiness.status === "login_required" ? "manual_auth_required" : "auth_blocked",
-        });
-      }
-      await chrome.cdp.send("Target.detachFromTarget", { sessionId: result.target.sessionId }).catch(() => undefined);
-      throw new Error(`The selected conversation is not currently authenticated and ready: ${readiness.status}.`);
+    const canonical = driver.canonicalConversationIdentity(info[0]!.url);
+    if (!canonical || canonical.provider !== provider || !canonical.conversationKey || !canonical.conversationFingerprint) {
+      throw new ReviewerTargetError("wrong_conversation", `Reviewer binding requires one canonical ${provider} conversation URL.`);
     }
+    if (expectedProjectKey && canonical.projectId !== expectedProjectKey) {
+      throw new ReviewerTargetError(
+        "project_conversation_mismatch",
+        `Selected conversation belongs to project "${canonical.projectId ?? "none"}", not bound WebUI Project "${expectedProjectKey}".`,
+      );
+    }
+    const attached = await chrome.cdp.send<{ sessionId?: string }>("Target.attachToTarget", { targetId: bindingInput.targetId, flatten: true });
+    if (typeof attached.sessionId !== "string" || !attached.sessionId) {
+      throw new ReviewerTargetError("no_target", "Chromium did not attach a CDP session to the selected tab.");
+    }
+    const attachedSessionId = attached.sessionId;
+    const rechecked = (await discoverReviewerTargets(chrome.cdp)).find((target) => target.targetId === bindingInput.targetId);
+    if (rechecked && /^https:\/\/accounts\.google\.com\//i.test(rechecked.url) && !matchesProviderOrigin(rechecked.url, driver.authenticationStartUrl())) {
+      await chrome.cdp.send("Target.detachFromTarget", { sessionId: attachedSessionId }).catch(() => undefined);
+      recordProviderAuthObservation(profile.id, provider, "auth_blocked", false);
+      throw new ReviewerTargetError("identity_provider_rejected", "The selected tab navigated to the identity provider while Kontrol was attaching.");
+    }
+    const recheckedCanonical = rechecked ? driver.canonicalConversationIdentity(rechecked.url) : undefined;
+    if (!rechecked || !recheckedCanonical || recheckedCanonical.conversationKey !== canonical.conversationKey
+      || recheckedCanonical.conversationFingerprint !== canonical.conversationFingerprint) {
+      await chrome.cdp.send("Target.detachFromTarget", { sessionId: attachedSessionId }).catch(() => undefined);
+      throw new ReviewerTargetError("wrong_conversation", "The reviewer tab navigated while Kontrol was attaching.");
+    }
+    if (expectedProjectKey && recheckedCanonical.projectId !== expectedProjectKey) {
+      await chrome.cdp.send("Target.detachFromTarget", { sessionId: attachedSessionId }).catch(() => undefined);
+      throw new ReviewerTargetError(
+        "project_conversation_mismatch",
+        `The reviewer tab moved to project "${recheckedCanonical.projectId ?? "none"}" while attaching.`,
+      );
+    }
+
+    const boundTarget: BoundReviewerTarget = {
+      targetId: bindingInput.targetId,
+      sessionId: attachedSessionId,
+      conversationUrl: canonical.conversationUrl,
+      conversationKey: canonical.conversationKey,
+      ...(canonical.projectId ? { projectKey: canonical.projectId } : {}),
+      browserGeneration: profile.generation,
+    };
+    const binding: ReviewerTabBinding = {
+      profileId: profile.id,
+      reviewThreadId: thread.id,
+      conversationUrl: canonical.conversationUrl,
+      conversationKey: canonical.conversationKey,
+      ...(canonical.projectId ? { projectKey: canonical.projectId } : {}),
+      browserGeneration: profile.generation,
+      targetId: bindingInput.targetId,
+      cdpSessionId: attachedSessionId,
+      bindingRevision: revision,
+      status: "bound",
+    };
+
+    await chrome.cdp.send("Page.enable", {}, attachedSessionId);
+    await chrome.cdp.send("Runtime.enable", {}, attachedSessionId);
+    const context: ProviderBrowserContext = {
+      profileId: profile.id,
+      browserGeneration: profile.generation,
+      cdp: chrome.cdp,
+      targetId: bindingInput.targetId,
+      sessionId: attachedSessionId,
+    };
+    const restored = await driver.restoreConversation({
+      context,
+      conversationUrl: canonical.conversationUrl,
+      expectedConversationKey: canonical.conversationKey,
+      ...(expectedProjectKey ? { expectedProjectId: expectedProjectKey } : {}),
+    });
+    if (!restored.ok || !restored.observation || restored.observation.conversationKey !== canonical.conversationKey) {
+      const failureReason = restored.reason ?? "wrong_conversation";
+      if (AUTH_BLOCKED_STATUSES.has(failureReason)) {
+        recordProviderAuthObservation(
+          profile.id,
+          provider,
+          failureReason === "login_required" ? "manual_auth_required" : "auth_blocked",
+          false,
+        );
+      }
+      await chrome.cdp.send("Target.detachFromTarget", { sessionId: attachedSessionId }).catch(() => undefined);
+      throw new Error(`The selected conversation is not currently authenticated and ready: ${failureReason}.`);
+    }
+    recordProviderAuthObservation(profile.id, provider, "authenticated", true);
     profile = profiles.transition({
-      profileId: profile.id, expectedGeneration: profile.generation,
-      status: readiness.status === "generation_active" ? "busy" : "ready",
-      authState: "authenticated", verified: true,
+      profileId: profile.id,
+      expectedGeneration: profile.generation,
+      status: restored.generationActive ? "busy" : "ready",
     });
     const committed = input.database.sqlite.transaction(() => {
       // Binding changes are serialized against durable browser-turn claims.
@@ -592,11 +742,11 @@ export function createReviewerBrowserController(input: {
         reviewerBindingId: thread.reviewerBindingId ?? `reviewer_binding_${thread.id}`,
         browserProfileId: profile.id,
         browserGeneration: profile.generation,
-        browserTargetId: result.target.targetId,
-        browserCdpSessionId: result.target.sessionId,
-        conversationUrl: result.binding.conversationUrl,
-        conversationKey: result.binding.conversationKey,
-        conversationFingerprint: reviewerConversationFingerprint(result.binding.conversationKey!, result.binding.projectKey),
+        browserTargetId: boundTarget.targetId,
+        browserCdpSessionId: boundTarget.sessionId,
+        conversationUrl: canonical.conversationUrl,
+        conversationKey: canonical.conversationKey,
+        conversationFingerprint: canonical.conversationFingerprint,
         conversationBindingRevision: revision,
         conversationBindingStatus: "bound",
         conversationBindingAssurance: "browser_observed",
@@ -616,14 +766,14 @@ export function createReviewerBrowserController(input: {
       return "committed" as const;
     })();
     if (committed !== "committed") {
-      await chrome.cdp.send("Target.detachFromTarget", { sessionId: result.target.sessionId }).catch(() => undefined);
+      await chrome.cdp.send("Target.detachFromTarget", { sessionId: boundTarget.sessionId }).catch(() => undefined);
       if (committed === "active_turn") throw new Error("Reviewer conversation binding is fenced by an active browser turn.");
       throw new Error("Reviewer conversation binding lost its thread revision compare-and-swap.");
     }
-    bindings.set(thread.id, result.target);
+    bindings.set(thread.id, boundTarget);
     input.dispatchOutbox?.resumeSuspended(REVIEW_TURN_EVENT, "profileId", profile.id, AUTH_SUSPENSION_PREFIX);
     input.dispatchOutbox?.resumeSuspended(REVIEW_TURN_EVENT, "threadId", thread.id, BINDING_SUSPENSION_PREFIX);
-    return result.binding;
+    return binding;
   }
 
   function requireBindingRecovery(reviewThreadId: string, reason: string): void {
@@ -695,8 +845,8 @@ export function createReviewerBrowserController(input: {
           throw new ReviewerTargetError("navigation_unconfirmed", "The bound provider tab did not restore its conversation before the deadline.");
         }
       }
-      if (selected && /^https:\/\/accounts\.google\.com\//i.test(selected.url)) {
-        profiles.transition({ profileId: profile.id, expectedGeneration: profile.generation, status: "blocked", authState: "auth_blocked" });
+      if (selected && /^https:\/\/accounts\.google\.com\//i.test(selected.url) && !matchesProviderOrigin(selected.url, driver.authenticationStartUrl())) {
+        recordProviderAuthObservation(profile.id, provider, "auth_blocked", false);
         throw new BrowserReadinessError("identity_provider_rejected");
       }
       const selectedIdentity = selected ? driver.canonicalConversationIdentity(selected.url) : undefined;
@@ -729,7 +879,7 @@ export function createReviewerBrowserController(input: {
     } catch (error) {
       if (error instanceof BrowserReadinessError) throw error;
       if (error instanceof ReviewerTargetError && error.code === "identity_provider_rejected") {
-        profiles.transition({ profileId: profile.id, expectedGeneration: profile.generation, status: "blocked", authState: "auth_blocked" });
+        recordProviderAuthObservation(profile.id, provider, "auth_blocked", false);
         throw new BrowserReadinessError("identity_provider_rejected");
       }
       if (error instanceof ReviewerTargetError && ["wrong_conversation", "recovery_required", "target_ambiguous"].includes(error.code)) {
@@ -767,10 +917,10 @@ export function createReviewerBrowserController(input: {
           baseline: await driver.captureTurnBaseline({ context, conversationUrl: expectedIdentity.conversationUrl, expectedConversationKey: key, ...(expectedProjectKey ? { expectedProjectId: expectedProjectKey } : {}) }),
         });
         const readinessStatus = generation.generating ? "generation_active" : "ready";
+        recordProviderAuthObservation(profile.id, provider, "authenticated", true);
         profile = profiles.transition({
           profileId: profile.id, expectedGeneration: profile.generation,
           status: readinessStatus === "generation_active" ? "busy" : "ready",
-          authState: "authenticated", verified: true,
         });
         input.dispatchOutbox?.resumeSuspended(REVIEW_TURN_EVENT, "profileId", profile.id, AUTH_SUSPENSION_PREFIX);
         const observedIdentity = restored.observation;
@@ -794,11 +944,12 @@ export function createReviewerBrowserController(input: {
         }
         return { provider, target, context, driver, readiness };
       } else if (restored.reason && AUTH_BLOCKED_STATUSES.has(restored.reason)) {
-        profiles.transition({
-          profileId: profile.id, expectedGeneration: profile.generation,
-          status: restored.reason === "login_required" ? "login_required" : "blocked",
-          authState: restored.reason === "login_required" ? "manual_auth_required" : "auth_blocked",
-        });
+        recordProviderAuthObservation(
+          profile.id,
+          provider,
+          restored.reason === "login_required" ? "manual_auth_required" : "auth_blocked",
+          false,
+        );
         throw new BrowserReadinessError(restored.reason as BrowserReadiness["status"]);
       } else if (restored.reason === "wrong_conversation") {
         const status = "recovery_required";
@@ -895,6 +1046,10 @@ export function createReviewerBrowserController(input: {
         authentication = await driver.inspectAuthentication({ context });
       }
       if (authentication.state !== "authenticated") {
+        const failedAuthState: ReviewerBrowserAuthState = authentication.state === "verification_required" || authentication.state === "auth_blocked"
+          ? "auth_blocked"
+          : "manual_auth_required";
+        recordProviderAuthObservation(profile.id, provider, failedAuthState, false);
         throw new BrowserReadinessError(authentication.state === "verification_required" ? "verification_required"
           : authentication.state === "auth_blocked" ? "identity_provider_rejected" : "login_required");
       }
@@ -917,21 +1072,28 @@ export function createReviewerBrowserController(input: {
       };
       const verifiedAuthentication = await driver.inspectAuthentication({ context });
       if (verifiedAuthentication.state === "authenticated") {
-        profile = profiles.transition({
-          profileId: profile.id, expectedGeneration: profile.generation,
-          status: "ready", authState: "authenticated", verified: true,
-        });
+        // Provider-scoped auth observation: update ONLY (profileId, provider)
+        // preserving authRevision; keep physical browser status ready without
+        // contaminating any other provider's auth row.
+        recordProviderAuthObservation(profile.id, provider, "authenticated", true);
+        if (profile.status !== "ready") {
+          profile = profiles.transition({
+            profileId: profile.id, expectedGeneration: profile.generation,
+            status: "ready",
+          });
+        }
         input.dispatchOutbox?.resumeSuspended(REVIEW_TURN_EVENT, "profileId", profile.id, AUTH_SUSPENSION_PREFIX);
         committed = true;
         const finalTarget = { ...target, browserGeneration: profile.generation };
         return { provider, target: finalTarget, context: { ...context, browserGeneration: profile.generation }, driver };
       }
-      if (verifiedAuthentication.state === "verification_required" || verifiedAuthentication.state === "login_required") {
-        profiles.transition({
-          profileId: profile.id, expectedGeneration: profile.generation,
-          status: verifiedAuthentication.state === "login_required" ? "login_required" : "blocked",
-          authState: verifiedAuthentication.state === "login_required" ? "manual_auth_required" : "auth_blocked",
-        });
+      if (verifiedAuthentication.state === "verification_required" || verifiedAuthentication.state === "login_required" || verifiedAuthentication.state === "auth_blocked") {
+        recordProviderAuthObservation(
+          profile.id,
+          provider,
+          verifiedAuthentication.state === "login_required" ? "manual_auth_required" : "auth_blocked",
+          false,
+        );
       }
       throw new BrowserReadinessError(verifiedAuthentication.state === "verification_required" ? "verification_required" : "composer_unavailable");
     } finally {

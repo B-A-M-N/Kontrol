@@ -42,7 +42,14 @@ import {
   usesProxyManagedTransport,
   workSessionInstructions,
 } from "./shared.js";
-import type { WebUiConversationMode, WebUiReviewBootstrapPlan } from "../webui-projects/types.js";
+import {
+  prepareReviewRoute,
+  type DispatchReviewOptions,
+} from "./dispatch/review-route-planner.js";
+import {
+  attachReviewRoute,
+  type AttachedReviewRouteSummary,
+} from "./dispatch/review-route-attacher.js";
 
 /**
  * The ONE canonical intent fingerprint (Finding 4 follow-up): task text
@@ -92,12 +99,7 @@ export interface DurableDispatchInput {
   workflowMode?: "direct" | "kontrol_enforced";
   taskKind?: "implementation" | "audit";
   /** Optional closed-loop WebUI review transport configuration for ordinary delegation. */
-  review?: {
-    transport?: "mcp_app" | "native_cdp";
-    conversationMode?: WebUiConversationMode;
-    maxRounds?: number;
-    pinnedTargetId?: string;
-  };
+  review?: DispatchReviewOptions;
   submittedBy?: string;
   /**
    * When true, an existing session is reused without the strict
@@ -139,6 +141,12 @@ export interface DurableDispatchResult {
   workspaceSessionId: string;
   agentName?: string;
   agentId?: string;
+  reviewRouteId?: string;
+  reviewDeliveryTransport?: "mcp_app" | "native_cdp" | "manual";
+  reviewThreadId?: string;
+  webuiProvider?: string;
+  webuiProjectBindingId?: string;
+  webuiProjectBindingRevision?: number;
   output?: string;
   error?: string;
   retryable?: boolean;
@@ -213,27 +221,27 @@ export async function dispatchToRegisteredAgent(
     return { status: "failed", workspaceSessionId, error: text, isError: true, text };
   }
 
-  // --- Optional WebUI Project / native_cdp review-loop preflight BEFORE session/worker creation ---
-  let ordinaryReviewPlan: WebUiReviewBootstrapPlan | undefined;
-  const wantsNativeCdpReview = !input.mission && input.review?.transport === "native_cdp";
-  if (wantsNativeCdpReview) {
-    if (!config.webuiReviewBootstrap) {
-      const text = "Native CDP review transport requested, but WebUiReviewBootstrap is not configured on this server.";
-      return { status: "failed", workspaceSessionId, error: text, isError: true, text };
-    }
-    const preflight = await config.webuiReviewBootstrap.preflight({
+  // --- Mandatory review-route preparation BEFORE session/worker creation ---
+  const reviewRouteRequired =
+    !input.mission
+    && effectiveCompletionPolicy === "webui_approval_required"
+    && effectiveWorkflowMode === "kontrol_enforced";
+  const preparedReviewRoute = await prepareReviewRoute(config, {
+    workspaceSessionId,
+    existingWorkSessionId: input.workSessionId,
+    review: input.review,
+    reviewRouteRequired,
+  });
+  if (!preparedReviewRoute.ok) {
+    return {
+      status: "failed",
       workspaceSessionId,
-      operatorPrincipalId: livePrincipalId(config) ?? config.principalId ?? "owner",
-      ownerContextId: liveOwnerContextId(config) ?? config.principalId,
-      conversationMode: input.review?.conversationMode ?? "persistent_project_thread",
-      ...(input.review?.pinnedTargetId ? { pinnedTargetId: input.review.pinnedTargetId } : {}),
-    });
-    if (!preflight.ok) {
-      const text = `WebUI review preflight failed (${preflight.code}): ${preflight.message}`;
-      return { status: "failed", workspaceSessionId, error: text, isError: true, text };
-    }
-    ordinaryReviewPlan = preflight.plan;
+      error: preparedReviewRoute.message,
+      isError: true,
+      text: preparedReviewRoute.message,
+    };
   }
+  const reviewRoutePlan = preparedReviewRoute.plan;
 
   // --- Mission validation (before any durable resource is stranded) ---
   if (input.mission) {
@@ -308,6 +316,7 @@ export async function dispatchToRegisteredAgent(
       return { status: "failed", workspaceSessionId, error: text, isError: true, text };
     }
   }
+  let attachedReviewRoute: AttachedReviewRouteSummary | undefined;
   if (!wsId) {
     const taskKind = input.taskKind ?? classifyWorkSessionTaskKind(task);
     const taskContract = buildWorkSessionTaskContract(task, {
@@ -327,16 +336,12 @@ export async function dispatchToRegisteredAgent(
     });
     wsId = created.id;
     createdSessionForDispatch = true;
-    if (ordinaryReviewPlan && config.webuiReviewBootstrap) {
+    if (reviewRoutePlan) {
       try {
-        await config.webuiReviewBootstrap.attachToWorkSession(wsId, ordinaryReviewPlan, {
-          purpose: "review_loop",
-          maxReviewRounds: input.review?.maxRounds ?? 5,
-          settlementMode: "delivery_scoped_client",
-        });
+        attachedReviewRoute = await attachReviewRoute(config, wsId, reviewRoutePlan);
       } catch (error) {
         config.workSessions.updateStatus(wsId, "cancelled");
-        const text = `Failed to attach WebUI review route before worker dispatch: ${error instanceof Error ? error.message : String(error)}`;
+        const text = `Failed to attach review route before worker dispatch: ${error instanceof Error ? error.message : String(error)}`;
         return { status: "failed", workspaceSessionId, error: text, isError: true, text };
       }
     }
@@ -392,6 +397,16 @@ export async function dispatchToRegisteredAgent(
       // Even legacy reuse never resurrects a terminal session.
       const text = `Work session ${wsId} is ${existing.status}; dispatch requires a non-terminal session.`;
       return { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text };
+    }
+    // For reused sessions that still need a review route attached (or carry an
+    // existing active route), ensure attachment before worker dispatch.
+    if (reviewRoutePlan && !adoptedViaReservation) {
+      try {
+        attachedReviewRoute = await attachReviewRoute(config, wsId, reviewRoutePlan);
+      } catch (error) {
+        const text = `Failed to attach review route before worker dispatch: ${error instanceof Error ? error.message : String(error)}`;
+        return { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text };
+      }
     }
   }
 
@@ -625,6 +640,7 @@ export async function dispatchToRegisteredAgent(
       workspaceSessionId,
       agentName: selectedAgentName,
       agentId: peer.id,
+      ...attachedReviewRoute,
       output: result.output || "(no output)",
       text: result.output || "(no output)",
     };

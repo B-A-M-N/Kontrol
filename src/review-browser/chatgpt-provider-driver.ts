@@ -111,6 +111,7 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
     supportsNativeReviewDelivery: true,
     supportsDeliveryScopedClientSettlement: true,
     supportsProjectPolicy: true,
+    supportsPinnedConversationBinding: true,
   } as const;
 
   authenticationStartUrl(): string {
@@ -458,7 +459,7 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
     conversationUrl: string;
     expectedConversationKey: string;
     expectedProjectId?: string;
-  }): Promise<{ ok: boolean; reason?: string; observation?: ProviderConversationObservation }> {
+  }): Promise<{ ok: boolean; reason?: string; generationActive?: boolean; observation?: ProviderConversationObservation }> {
     const canonical = canonicalReviewerConversation(input.conversationUrl);
     const target = makeBoundTarget({
       context: input.context,
@@ -473,6 +474,7 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
     }
     return {
       ok: true,
+      generationActive: readiness.status === "generation_active",
       observation: {
         provider: "chatgpt",
         conversationUrl: readiness.conversationUrl,

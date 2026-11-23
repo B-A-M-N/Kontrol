@@ -204,7 +204,7 @@ try {
     const providers = new WebUiProviderRegistry();
     providers.register({
       provider: "chatgpt",
-      capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: true, supportsProjectPolicy: true },
+      capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: true, supportsProjectPolicy: true, supportsPinnedConversationBinding: true },
       authenticationStartUrl: () => "https://chatgpt.com/",
       inspectAuthentication: async () => ({
         provider: "chatgpt",

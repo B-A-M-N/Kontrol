@@ -348,11 +348,11 @@ try {
   const providerRegistry = new WebUiProviderRegistry();
   providerRegistry.register({
     provider: "chatgpt",
-    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: true, supportsProjectPolicy: true },
+    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: true, supportsProjectPolicy: true, supportsPinnedConversationBinding: true },
   } as unknown as WebUiProviderDriver);
   providerRegistry.register({
     provider: "gemini",
-    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: false, supportsProjectPolicy: true },
+    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: false, supportsProjectPolicy: true, supportsPinnedConversationBinding: true },
   } as unknown as WebUiProviderDriver);
   const routeStore = createReviewRouteStore(db, { providers: providerRegistry });
   db.db.insert(workSessions).values({

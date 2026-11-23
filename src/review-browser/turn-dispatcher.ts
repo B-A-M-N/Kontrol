@@ -144,15 +144,27 @@ export function createReviewerTurnDispatcher(input: {
       console.warn("reviewer_browser_outbox_completion_fenced", { eventId, ...(attemptId ? { attemptId } : {}) });
     }
   }
-  function recordAuthenticationBlock(profileId: string, reason: string): void {
+  function recordAuthenticationBlock(profileId: string, reason: string, provider = "chatgpt"): void {
     const current = input.browser.profiles.get(profileId);
     if (!current || !AUTH_FAILURES.has(reason)) return;
+    const normProvider = provider.trim().toLowerCase() || "chatgpt";
+    const nextAuthState = reason === "login_required" ? "manual_auth_required" : "auth_blocked";
     try {
-      input.browser.profiles.transition({
-        profileId, expectedGeneration: current.generation,
-        status: reason === "login_required" ? "login_required" : "blocked",
-        authState: reason === "login_required" ? "manual_auth_required" : "auth_blocked",
-      });
+      if (typeof input.browser.profiles.upsertProviderAuth === "function") {
+        input.browser.profiles.upsertProviderAuth({
+          profileId,
+          provider: normProvider,
+          authState: nextAuthState,
+          incrementRevision: false,
+          verified: false,
+        });
+      } else if (normProvider === "chatgpt") {
+        input.browser.profiles.transition({
+          profileId, expectedGeneration: current.generation,
+          status: reason === "login_required" ? "login_required" : "blocked",
+          authState: nextAuthState,
+        });
+      }
     } catch { /* a concurrent generation transition owns the newer profile state */ }
   }
   function recordBrowserTransportFailure(profileId: string, reason: string): void {
@@ -310,8 +322,18 @@ export function createReviewerTurnDispatcher(input: {
       input.outbox.markFailed(eventClaim, "review_browser_profile_unavailable", LEASE_MS);
       return;
     }
-    if (["manual_auth_required", "manual_auth_in_progress", "handoff_pending", "auth_blocked"].includes(profile.authState)) {
+    const turnProvider = (input.jobs.peekProvider?.(messageId)?.trim().toLowerCase() || "chatgpt");
+    // Physical manual-auth handoff owns the Chromium user-data-dir for all providers.
+    if (["manual_auth_in_progress", "handoff_pending"].includes(profile.authState)) {
       input.outbox.markSuspended(eventClaim, `review_browser_auth_suspended:${profile.authState}`);
+      return;
+    }
+    // Provider-scoped auth block: only suspend this turn when THIS turn's provider is blocked/logged out.
+    const providerAuth = input.browser.profiles.getProviderAuth?.(profileId, turnProvider);
+    const effectiveProviderAuthState = providerAuth?.authState
+      ?? (turnProvider === "chatgpt" ? profile.authState : "unknown");
+    if (["manual_auth_required", "auth_blocked"].includes(effectiveProviderAuthState)) {
+      input.outbox.markSuspended(eventClaim, `review_browser_auth_suspended:${effectiveProviderAuthState}`);
       return;
     }
     try {
@@ -399,7 +421,7 @@ export function createReviewerTurnDispatcher(input: {
         const policyCheck = await verifyAndStampProjectPolicy(turnClaim, profile.generation, "fresh");
         if (!policyCheck.ok) {
           const authBlocked = AUTH_FAILURES.has(policyCheck.errorCode);
-          if (authBlocked) recordAuthenticationBlock(profileId, policyCheck.errorCode);
+          if (authBlocked) recordAuthenticationBlock(profileId, policyCheck.errorCode, turnClaim.webuiProvider ?? turnProvider);
           input.jobs.transition({
             attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId,
             browserGeneration: profile.generation,
@@ -439,7 +461,7 @@ export function createReviewerTurnDispatcher(input: {
         const policyCheck = await verifyAndStampProjectPolicy(turnClaim, profile.generation, "pinned");
         if (!policyCheck.ok) {
           const authBlocked = AUTH_FAILURES.has(policyCheck.errorCode);
-          if (authBlocked) recordAuthenticationBlock(profileId, policyCheck.errorCode);
+          if (authBlocked) recordAuthenticationBlock(profileId, policyCheck.errorCode, turnClaim.webuiProvider ?? turnProvider);
           input.jobs.transition({
             attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId,
             browserGeneration: profile.generation,
@@ -549,18 +571,18 @@ export function createReviewerTurnDispatcher(input: {
           input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: "generation_finished" });
           input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: "awaiting_feedback" });
         } else {
-          if (generation === "blocked") recordAuthenticationBlock(profileId, "session_expired");
+          if (generation === "blocked") recordAuthenticationBlock(profileId, "session_expired", turn.provider);
           input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation,
             nextStatus: "uncertain", errorCode: generation === "blocked" ? "authentication_lost_during_review" : "generation_observation_unavailable" });
         }
       } else if (result.status === "uncertain") {
-        if (AUTH_FAILURES.has(result.reason)) recordAuthenticationBlock(profileId, result.reason);
+        if (AUTH_FAILURES.has(result.reason)) recordAuthenticationBlock(profileId, result.reason, turn.provider);
         input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: "uncertain", errorCode: result.reason });
         markCompleted(eventClaim, event.id, turnClaim.attemptId);
       } else {
         const authBlocked = AUTH_FAILURES.has(result.reason);
         const blocked = authBlocked || ["authentication_handoff_failed", "connector_authorization_required"].includes(result.reason);
-        if (authBlocked) recordAuthenticationBlock(profileId, result.reason);
+        if (authBlocked) recordAuthenticationBlock(profileId, result.reason, turn.provider);
         else recordBrowserTransportFailure(profileId, result.reason);
         input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: blocked ? "blocked_auth" : "blocked_browser", errorCode: result.reason });
         if (authBlocked) input.outbox.markSuspended(eventClaim, `review_browser_auth_suspended:${result.reason}`);
@@ -578,7 +600,7 @@ export function createReviewerTurnDispatcher(input: {
         const readiness = error instanceof BrowserReadinessError ? error.readiness : undefined;
         const authBlocked = readiness !== undefined && AUTH_FAILURES.has(readiness);
         const retryableBrowserFailure = readiness !== undefined && RETRYABLE_BROWSER_FAILURES.has(readiness);
-        if (authBlocked) recordAuthenticationBlock(profileId!, readiness!);
+        if (authBlocked) recordAuthenticationBlock(profileId!, readiness!, turnClaim.webuiProvider ?? turnProvider);
         else if (retryableBrowserFailure) recordBrowserTransportFailure(profileId!, readiness!);
         if (profile) {
           try {
@@ -598,11 +620,16 @@ export function createReviewerTurnDispatcher(input: {
         }
       } else if (latest?.status === "claimed") {
         const latestProfile = input.browser.profiles.get(profileId!);
+        const latestProviderAuth = input.browser.profiles.getProviderAuth?.(profileId!, turnProvider);
+        const latestEffectiveAuth = latestProviderAuth?.authState
+          ?? (turnProvider === "chatgpt" ? latestProfile?.authState : undefined);
         const readiness = error instanceof BrowserReadinessError ? error.readiness : undefined;
         if (readiness !== undefined && AUTH_FAILURES.has(readiness)) {
           input.outbox.markSuspended(eventClaim, `review_browser_auth_suspended:${readiness}`);
-        } else if (latestProfile && ["manual_auth_required", "manual_auth_in_progress", "handoff_pending", "auth_blocked"].includes(latestProfile.authState)) {
+        } else if (latestProfile && ["manual_auth_in_progress", "handoff_pending"].includes(latestProfile.authState)) {
           input.outbox.markSuspended(eventClaim, `review_browser_auth_suspended:${latestProfile.authState}`);
+        } else if (latestEffectiveAuth && ["manual_auth_required", "auth_blocked"].includes(latestEffectiveAuth)) {
+          input.outbox.markSuspended(eventClaim, `review_browser_auth_suspended:${latestEffectiveAuth}`);
         } else if (error instanceof ReviewerTargetError && BINDING_RECOVERY_FAILURES.has(error.code)) {
           input.outbox.markSuspended(eventClaim, `reviewer.browser_binding_suspended:${error.code}`);
         } else if (readiness !== undefined && RETRYABLE_BROWSER_FAILURES.has(readiness)) {

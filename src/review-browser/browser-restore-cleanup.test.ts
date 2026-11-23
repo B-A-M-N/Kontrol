@@ -170,9 +170,12 @@ try {
     assert.equal(s.cdp.attached.size, 0, "not-ready inspect leaks the ephemeral session");
     const thread = s.db.db.select().from(reviewThreads).where(eq(reviewThreads.id, s.threadId)).get()!;
     assert.equal(thread.conversationBindingStatus, "bound", "authentication recovery preserves the exact conversation binding");
-    const profile = createReviewerBrowserProfileStore(s.db, s.stateDir).get("reviewer");
-    assert.equal(profile?.status, "blocked", "the authentication challenge blocks the profile");
-    assert.equal(profile?.authState, "auth_blocked", "the authentication challenge is durably visible for human recovery");
+    const store = createReviewerBrowserProfileStore(s.db, s.stateDir);
+    const profile = store.get("reviewer");
+    const chatgptAuth = store.getProviderAuth("reviewer", "chatgpt");
+    assert.equal(profile?.status, "ready", "physical browser profile remains usable for other providers on a provider auth challenge");
+    assert.equal(chatgptAuth?.authState, "auth_blocked", "the authentication challenge is durably visible on the provider auth row for human recovery");
+    assert.equal(profile?.authState, "auth_blocked", "legacy ChatGPT authState mirrors the provider auth challenge");
   }
 
   // -------------------------------------------------------------------------

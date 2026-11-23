@@ -1058,6 +1058,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 trustedOwnerContextId: connectionContext.trustedOwnerContextId,
                 approvalCorrelationId: connectionContext.reviewerContextId,
                 workSessionId: connectionContext.workSessionId,
+                ...(connectionContext.webuiProvider ? { webuiProvider: connectionContext.webuiProvider } : {}),
                 createdAt: Date.now(),
                 lastTransportActivityAt: Date.now(),
                 lastApplicationActivityAt: Date.now(),
@@ -1209,13 +1210,19 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               rejectionReason: handshake.reason,
               observedAt: handshake.acceptedAt,
             });
-            state.toolCatalogHandshake = { ...handshake, evidenceId: evidence.recordId };
+            state.toolCatalogHandshake = {
+              ...handshake,
+              ...(state.webuiProvider ? { provider: state.webuiProvider } : {}),
+              evidenceId: evidence.recordId,
+            };
             if (
               state.authSource === "webui_reviewer_token"
               && state.authenticatedPrincipalId === "webui-reviewer"
             ) {
+              const eventProvider = state.webuiProvider || "chatgpt";
               deps.onWebUiModernCatalogEvent?.({
                 kind: handshake.status === "accepted" ? "handshake_accepted" : "handshake_rejected",
+                provider: eventProvider,
                 serverVersion: handshake.serverVersion || state.toolSurfaceVersion || "unknown",
                 serverCatalogSha256: handshake.serverCatalogSha256,
                 toolCount: handshake.toolCount,
@@ -1223,7 +1230,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 observedAtMs: Date.now(),
               });
               if (handshake.status === "accepted") {
-                deps.onWebUiToolSurfaceQualified?.();
+                deps.onWebUiToolSurfaceQualified?.(eventProvider);
               }
             }
             logEvent(config.logging, handshake.status === "accepted" ? "info" : "warn", "mcp_tool_catalog_handshake", {
@@ -1249,8 +1256,10 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
             const state = mcpSessions.get(catalogSessionId);
             if (!state) return;
             const observedAtMs = Date.now();
+            const eventProvider = state.webuiProvider || "chatgpt";
             state.toolCatalogDiscovery = {
               status: "discovered_current",
+              ...(state.webuiProvider ? { provider: state.webuiProvider } : {}),
               serverVersion: discovery.serverVersion,
               serverCatalogSha256: discovery.serverCatalogSha256,
               toolCount: discovery.toolCount,
@@ -1266,6 +1275,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
             ) {
               deps.onWebUiModernCatalogEvent?.({
                 kind: "discovered_current",
+                provider: eventProvider,
                 serverVersion: discovery.serverVersion,
                 serverCatalogSha256: discovery.serverCatalogSha256,
                 toolCount: discovery.toolCount,
@@ -1273,7 +1283,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 observedAt: discovery.observedAt,
                 observedAtMs,
               });
-              deps.onWebUiToolSurfaceQualified?.();
+              deps.onWebUiToolSurfaceQualified?.(eventProvider);
             }
             logEvent(config.logging, "info", "mcp_tool_catalog_discovered", {
               sessionIdPrefix: sessionIdPrefix(catalogSessionId),

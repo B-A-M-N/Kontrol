@@ -184,7 +184,7 @@ export function evaluateOperationalQualification(
     registry = createAgentRegistryManager(input.db);
     const aliveWorkers = registry.listAlive().filter((a) => a.role === "agent");
 
-    const resolveWebUiSubject = (candidateWorkspaceSessionId?: string) => {
+    const resolveWebUiSubject = (candidateWorkspaceSessionId?: string, candidateProvider?: string) => {
       let targetWs = input.workspaceSessionId;
       if (!targetWs && candidateWorkspaceSessionId) {
         try {
@@ -194,10 +194,13 @@ export function evaluateOperationalQualification(
           // Table may not exist in minimal test fixtures.
         }
       }
+      const effectiveProvider = input.webuiProvider?.trim().toLowerCase()
+        || candidateProvider?.trim().toLowerCase()
+        || "chatgpt";
       return readCurrentWebUiSubjectMaterial(input.db.sqlite, {
         buildId,
         toolSurfaceVersion,
-        provider: input.webuiProvider,
+        provider: effectiveProvider,
         configuredProfileId: input.configuredProfileId,
         workspaceSessionId: targetWs,
       });
@@ -227,10 +230,20 @@ export function evaluateOperationalQualification(
       const override = input.subjectOverrides?.[kind];
       if (override) return override;
       if (kind === "webui_round_trip") {
-        return deriveWebUiSubjectFingerprint(resolveWebUiSubject(latestReceipt?.workspaceSessionId));
+        return deriveWebUiSubjectFingerprint(
+          resolveWebUiSubject(
+            latestReceipt?.workspaceSessionId,
+            input.webuiProvider ? input.webuiProvider : latestReceipt?.provider,
+          ),
+        );
       }
       if (kind === "persistent_review_loop") {
-        return deriveWebUiSubjectFingerprint(resolveWebUiSubject(latestReceipt?.workspaceSessionId));
+        return deriveWebUiSubjectFingerprint(
+          resolveWebUiSubject(
+            latestReceipt?.workspaceSessionId,
+            input.webuiProvider ? input.webuiProvider : latestReceipt?.provider,
+          ),
+        );
       }
       if (kind === "workspace_app_human_control") {
         return deriveApprovalSubjectFingerprint({
@@ -356,7 +369,14 @@ export function evaluateOperationalQualification(
     const items: OperationalQualificationItem[] = QUALIFICATION_KINDS.map((kind) => {
       const required = requiredSet.has(kind);
       const availableToExecute = isAvailableToExecute(kind);
-      const prior = store.list(kind, 1);
+      const requestedWebUiProvider = input.webuiProvider?.trim().toLowerCase();
+      const allPrior = (kind === "webui_round_trip" || kind === "persistent_review_loop") && requestedWebUiProvider
+        ? store.list(kind, 20)
+        : store.list(kind, 1);
+      const prior = (kind === "webui_round_trip" || kind === "persistent_review_loop") && requestedWebUiProvider
+        ? allPrior.filter((r) => (r.provider ?? "chatgpt").trim().toLowerCase() === requestedWebUiProvider)
+        : allPrior;
+      const priorAnyProvider = allPrior;
       const expectedSubjectFingerprint = expectedSubjectFor(kind, prior[0]);
       const driftReason = crossGenerationDriftFor(kind, prior[0]);
       if (driftReason) {
@@ -388,7 +408,7 @@ export function evaluateOperationalQualification(
         };
       }
 
-      if (prior.length > 0) {
+      if (prior.length > 0 || priorAnyProvider.length > 0) {
         return {
           kind,
           required,

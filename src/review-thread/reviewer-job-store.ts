@@ -34,6 +34,7 @@ export interface ReviewerJobClaim {
   routeEpoch: number; attemptNumber: number; profileId: string; browserGeneration: number;
   leaseToken: string; leaseExpiresAt: string;
   protocol: WebUiTurnProtocol;
+  webuiProvider?: string;
   conversationPolicy: TurnConversationPolicy;
   webuiProjectBindingId?: string;
   webuiProjectBinding?: {
@@ -125,6 +126,7 @@ export interface ReviewerJobStore {
   recordTerminalOutcome(input: TerminalOutcomeInput): TerminalOutcome;
   getTerminalOutcome(input: { reviewThreadId: string }): TerminalOutcomeRecord | undefined;
   peekConversationPolicy?(messageId: string): BrowserConversationPolicyKind | undefined;
+  peekProvider?(messageId: string): string | undefined;
   getSupervisorDecisionDeliveryState?(decisionId: string): SupervisorDecisionDeliveryState;
   claim(input: { messageId: string; profileId: string; browserGeneration: number; leaseMs?: number }): ReviewerJobClaim | undefined;
   transition(input: {
@@ -387,6 +389,14 @@ export function createReviewerJobStore(
       const resolved = browserDispatchPolicy({ mode: route.mode as ReviewRouteMode }, thread);
       return resolved?.kind ?? (route.mode === "pinned_conversation" ? "pinned" : "fresh_ephemeral");
     },
+    peekProvider(messageId) {
+      const message = database.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.id, messageId)).get();
+      if (!message) return undefined;
+      const thread = database.db.select().from(reviewThreads).where(eq(reviewThreads.id, message.threadId)).get();
+      if (!thread) return undefined;
+      const route = database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, thread.routeId)).get();
+      return route?.webuiProvider?.trim().toLowerCase() || "chatgpt";
+    },
     getSupervisorDecisionDeliveryState(decisionId) {
       const message = database.db.select().from(reviewThreadMessages)
         .where(and(eq(reviewThreadMessages.handoffId, decisionId), eq(reviewThreadMessages.kind, "supervisor_decision")))
@@ -424,6 +434,7 @@ export function createReviewerJobStore(
         if (!thread || thread.status !== "active" || thread.routeEpoch !== message.routeEpoch) return undefined;
         const route = database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, thread.routeId)).get();
         if (!route || route.status !== "active" || route.routeEpoch !== message.routeEpoch
+          || route.workSessionId !== thread.workSessionId
           || route.deliveryTransport !== "native_cdp" || route.browserProfileId !== input.profileId
           || thread.browserProfileId !== input.profileId) return undefined;
 
@@ -433,14 +444,24 @@ export function createReviewerJobStore(
           return undefined;
         }
         const conversationPolicy: TurnConversationPolicy = resolvedPolicy;
+        const workSessionRow = database.db.select({ workspaceSessionId: workSessions.workspaceSessionId })
+          .from(workSessions).where(eq(workSessions.id, thread.workSessionId)).get();
+        if (!workSessionRow?.workspaceSessionId) return undefined;
+        const workspaceSessionId = workSessionRow.workspaceSessionId;
+        const workspaceSessionRow = database.db.select({ projectId: workspaceSessions.projectId })
+          .from(workspaceSessions).where(eq(workspaceSessions.id, workspaceSessionId)).get();
+        const workspaceProjectId = workspaceSessionRow?.projectId ?? undefined;
+
         let projectBinding: typeof webuiProjectBindings.$inferSelect | undefined;
         if (route.webuiProjectBindingId) {
-          // P0.7: Enforce full live WebUI Project binding validation at claim time.
+          // Enforce immutable upstream identity chain:
+          // workspaceSessionId -> workspaceProjectId -> webuiProjectBindingId/revision -> workSessionId -> routeId/routeEpoch -> reviewThreadId.
           const validated = validateRouteProjectBinding({
             database,
             bindingId: route.webuiProjectBindingId,
             expectedBindingRevision: route.webuiProjectBindingRevision ?? undefined,
             expectedBrowserProfileId: input.profileId,
+            expectedWorkspaceProjectId: workspaceProjectId,
             workSessionId: thread.workSessionId,
             requireVerifiedIsolation: true,
           });
@@ -448,18 +469,26 @@ export function createReviewerJobStore(
           projectBinding = database.db.select().from(webuiProjectBindings)
             .where(eq(webuiProjectBindings.id, route.webuiProjectBindingId)).get();
           if (!projectBinding) return undefined;
+          if (!workspaceProjectId || projectBinding.workspaceProjectId !== workspaceProjectId) return undefined;
+          if (route.webuiProjectBindingRevision !== null && route.webuiProjectBindingRevision !== undefined
+            && projectBinding.revision !== route.webuiProjectBindingRevision) return undefined;
+          const routeProvider = (route.webuiProvider ?? "chatgpt").trim().toLowerCase();
+          const bindingProvider = (projectBinding.provider ?? "chatgpt").trim().toLowerCase();
+          if (routeProvider !== bindingProvider) return undefined;
         }
-        const workSessionRow = database.db.select({ workspaceSessionId: workSessions.workspaceSessionId })
-          .from(workSessions).where(eq(workSessions.id, thread.workSessionId)).get();
-        const workspaceSessionId = workSessionRow?.workspaceSessionId;
-        const workspaceProjectId = workspaceSessionId
-          ? database.db.select({ projectId: workspaceSessions.projectId })
-              .from(workspaceSessions).where(eq(workspaceSessions.id, workspaceSessionId)).get()?.projectId ?? undefined
-          : undefined;
 
         let consultation: Record<string, unknown> | undefined;
         let supervisorJob: Record<string, unknown> | undefined;
         let humanApprovalNotice: Record<string, unknown> | undefined;
+        let handoffRow: {
+          status?: string;
+          workSessionId?: string;
+          routeId?: string;
+          submissionId?: string;
+          reviewEpoch?: number;
+          snapshotKind?: string;
+          snapshotRef?: string;
+        } | undefined;
         if (message.kind === "agent_message") {
           const source = database.db.select().from(agentMessages).where(eq(agentMessages.id, message.handoffId)).get();
           if (!source || source.workSessionId !== thread.workSessionId || source.status !== "open") return undefined;
@@ -475,9 +504,11 @@ export function createReviewerJobStore(
           if (sha256(message.payloadJson) !== message.payloadSha256 || humanApprovalNotice.version !== 1
             || typeof humanApprovalNotice.approvalId !== "string") return undefined;
         } else {
-          const handoff = database.sqlite.prepare("select status from review_handoffs where id = ? and route_epoch = ?")
-            .get(message.handoffId, route.routeEpoch) as { status?: string } | undefined;
-          if (!handoff || !["ready", "awaiting_attachment"].includes(handoff.status ?? "")) return undefined;
+          handoffRow = database.sqlite.prepare(
+            "select status, work_session_id as workSessionId, route_id as routeId, submission_id as submissionId, review_epoch as reviewEpoch, snapshot_kind as snapshotKind, snapshot_ref as snapshotRef from review_handoffs where id = ? and route_epoch = ?",
+          ).get(message.handoffId, route.routeEpoch) as typeof handoffRow;
+          if (!handoffRow || !["ready", "awaiting_attachment"].includes(handoffRow.status ?? "")) return undefined;
+          if (handoffRow.workSessionId !== thread.workSessionId || handoffRow.routeId !== route.id) return undefined;
         }
         if (database.db.select({ id: reviewBrowserTurns.id }).from(reviewBrowserTurns)
           .where(and(eq(reviewBrowserTurns.reviewThreadId, thread.id), ACTIVE_SQL)).get()) return undefined;
@@ -486,12 +517,26 @@ export function createReviewerJobStore(
         let packet: Record<string, unknown>;
         try { packet = JSON.parse(message.payloadJson) as Record<string, unknown>; } catch { throw new Error("Immutable reviewer packet is corrupt."); }
         if (sha256(message.payloadJson) !== message.payloadSha256 || packet.version !== 1) throw new Error("Immutable reviewer packet hash or version is invalid.");
-        const attemptId = `rturn_${randomUUID()}`;
-        const leaseToken = `rlease_${randomBytes(32).toString("base64url")}`;
-        const leaseExpiresAt = new Date(now.getTime() + leaseMs).toISOString();
         const rawFiles = Array.isArray(packet.submission && (packet.submission as Record<string, unknown>).affectedFiles)
           ? (packet.submission as Record<string, unknown>).affectedFiles as Array<Record<string, unknown>> : [];
         const sourceSubmission = packet.submission && typeof packet.submission === "object" ? packet.submission as Record<string, unknown> : {};
+        if (handoffRow) {
+          if (typeof sourceSubmission.submissionId === "string" && handoffRow.submissionId && sourceSubmission.submissionId !== handoffRow.submissionId) {
+            return undefined;
+          }
+          if (typeof sourceSubmission.reviewEpoch === "number" && handoffRow.reviewEpoch !== undefined && sourceSubmission.reviewEpoch !== handoffRow.reviewEpoch) {
+            return undefined;
+          }
+          const packetSnapshot = sourceSubmission.snapshot && typeof sourceSubmission.snapshot === "object"
+            ? sourceSubmission.snapshot as { kind?: unknown; ref?: unknown }
+            : undefined;
+          if (packetSnapshot?.ref && handoffRow.snapshotRef && String(packetSnapshot.ref) !== handoffRow.snapshotRef) {
+            return undefined;
+          }
+        }
+        const attemptId = `rturn_${randomUUID()}`;
+        const leaseToken = `rlease_${randomBytes(32).toString("base64url")}`;
+        const leaseExpiresAt = new Date(now.getTime() + leaseMs).toISOString();
         // Server-pinned worker identity is read from the already hash-verified
         // packet. The WebUI model never supplies or changes it.
         const pinnedWorkerExecution = packet.workerExecution && typeof packet.workerExecution === "object"
@@ -545,7 +590,9 @@ export function createReviewerJobStore(
         const scopeEnvelope = {
           conversationMode: route.mode,
           conversationPolicy: conversationPolicy.kind,
+          routeId: route.id,
           routeEpoch: message.routeEpoch,
+          reviewThreadId: thread.id,
           roundNumber,
           maxReviewRounds: route.maxReviewRounds,
           ...(workspaceProjectId ? { workspaceProjectId } : {}),
@@ -559,6 +606,22 @@ export function createReviewerJobStore(
           ...(settlementCapability ? { handoffId: message.handoffId, settlementCapability } : {}),
           ...(sourceSubmission.snapshot ? { snapshot: sourceSubmission.snapshot } : {}),
           ...(pinnedWorkerExecution ? { pinnedWorkerExecution } : {}),
+          identityChain: {
+            workspaceSessionId,
+            ...(workspaceProjectId ? { workspaceProjectId } : {}),
+            ...(projectBinding ? {
+              webuiProjectBindingId: projectBinding.id,
+              webuiProjectBindingRevision: projectBinding.revision,
+            } : {}),
+            workSessionId: thread.workSessionId,
+            routeId: route.id,
+            routeEpoch: message.routeEpoch,
+            reviewThreadId: thread.id,
+            deliveryId: attemptId,
+            ...(typeof sourceSubmission.submissionId === "string" ? { submissionId: sourceSubmission.submissionId } : {}),
+            ...(typeof sourceSubmission.reviewEpoch === "number" ? { reviewEpoch: sourceSubmission.reviewEpoch } : {}),
+            ...(sourceSubmission.snapshot ? { snapshot: sourceSubmission.snapshot } : {}),
+          },
           ...(projectBinding ? {
             webuiProjectBindingId: projectBinding.id,
             webuiProjectBindingRevision: projectBinding.revision,
@@ -653,6 +716,7 @@ export function createReviewerJobStore(
           routeId: route.id, routeEpoch: message.routeEpoch, attemptNumber, profileId: input.profileId,
           browserGeneration: input.browserGeneration, leaseToken, leaseExpiresAt,
           protocol,
+          webuiProvider: route.webuiProvider?.trim().toLowerCase() || "chatgpt",
           conversationPolicy,
           ...(projectBinding ? {
             webuiProjectBindingId: projectBinding.id,

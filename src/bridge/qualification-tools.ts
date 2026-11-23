@@ -32,6 +32,7 @@ import {
 } from "../qualification/runtime-qualification.js";
 import { mcpOwnerContextId } from "../mcp/owner-context.js";
 import { validateRouteProjectBinding } from "../webui-projects/validation.js";
+import { resolveReviewContextForWorkspace } from "../webui-projects/resolver.js";
 
 export function registerQualificationTools(server: McpServer, config: BridgeConfig): void {
   const buildMetaPath = join(dirname(fileURLToPath(import.meta.url)), "..", "build-meta.json");
@@ -58,6 +59,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       description: "Return the running Kontrol server's authoritative buildId, serverVersion, toolSurfaceVersion, workspaceAppBuildId, live applied schemaVersion + schemaContractOk, and workspace-scoped WebUI/approval qualification subjects.",
       inputSchema: {
         workspaceId: z.string().optional().describe("Optional workspace session ID to scope the WebUI Project binding subject."),
+        provider: z.string().optional().describe("Optional WebUI provider ID (e.g. 'chatgpt', 'gemini') to scope the WebUI qualification subject."),
       },
       outputSchema: {
         buildId: z.string(),
@@ -75,7 +77,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       _meta: {},
       annotations: { readOnlyHint: true },
     },
-    async ({ workspaceId }: { workspaceId?: string }) => {
+    async ({ workspaceId, provider }: { workspaceId?: string; provider?: string }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "get_runtime_qualification_identity");
       const buildMeta = readBuildIdentity(buildMetaPath);
       const buildId = buildMeta.buildId ?? process.env.KONTROL_BUILD_ID ?? "unknown";
@@ -83,14 +85,16 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       const toolSurfaceVersion = readMcpToolSurface().version;
       const workspaceAppBuildId = buildMeta.workspaceAppBuildId;
       const schemaStatus = readLiveSchemaStatus(buildId);
+      const normalizedProvider = provider?.trim().toLowerCase() || undefined;
       const webuiSubject: WebUiSubjectMaterial = config.db
         ? readCurrentWebUiSubjectMaterial(config.db.sqlite, {
             buildId,
             toolSurfaceVersion,
+            ...(normalizedProvider ? { provider: normalizedProvider } : {}),
             configuredProfileId: config.serverConfig?.webuiBrowserProfileId,
             workspaceSessionId: workspaceId,
           })
-        : { buildId, toolSurfaceVersion };
+        : { buildId, toolSurfaceVersion, ...(normalizedProvider ? { provider: normalizedProvider } : {}) };
       const webuiSubjectFingerprint = deriveWebUiSubjectFingerprint(webuiSubject);
       const approvalSubjectFingerprint = deriveApprovalSubjectFingerprint({
         buildId,
@@ -135,6 +139,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
           "kontrol.webui-supervisor-decision.v1",
         ]),
         profileId: z.string().optional(),
+        provider: z.string().optional(),
         projectBindingId: z.string().optional(),
         projectBindingRevision: z.number().int().positive().optional(),
         timeoutMs: z.number().int().min(1_000).max(300_000).optional().default(120_000),
@@ -145,6 +150,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         routeId: z.string().optional(),
         threadId: z.string().optional(),
         messageId: z.string().optional(),
+        provider: z.string().optional(),
         webuiProjectBindingId: z.string().optional(),
         webuiProjectBindingRevision: z.number().optional(),
         settled: z.boolean(),
@@ -157,6 +163,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       workspaceId,
       protocol,
       profileId,
+      provider,
       projectBindingId,
       projectBindingRevision,
       timeoutMs = 120_000,
@@ -164,6 +171,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       workspaceId: string;
       protocol: "kontrol.webui-agent-message.v1" | "kontrol.review-browser-prompt.v1" | "kontrol.webui-supervisor-decision.v1";
       profileId?: string;
+      provider?: string;
       projectBindingId?: string;
       projectBindingRevision?: number;
       timeoutMs?: number;
@@ -185,16 +193,48 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         };
       }
 
-      const resolvedProfile = config.webuiProjectService?.resolveBrowserProfile(profileId, { requireAuthenticated: true });
+      let effectiveProfileId = profileId;
+      let effectiveProvider = provider?.trim().toLowerCase() || undefined;
+      let verifiedBindingId: string | undefined;
+      let verifiedBindingRevision: number | undefined;
+
+      if (!projectBindingId) {
+        const canonical = resolveReviewContextForWorkspace({
+          database: config.db,
+          workspaceSessionId: workspaceId,
+          requestedProvider: effectiveProvider,
+          requestedTransport: "native_cdp",
+          actingPrincipalId: config.principalId,
+          requireVerifiedIsolation: true,
+          requirePrivateSharing: true,
+        });
+        if (!canonical.ok) {
+          if (canonical.code !== "workspace_session_not_found" && canonical.code !== "workspace_project_missing") {
+            return {
+              content: [{ type: "text" as const, text: `WebUI Project resolution failed (${canonical.code}): ${canonical.message}` }],
+              isError: true,
+            };
+          }
+        } else if (canonical.context.hasExistingVerifiedBinding) {
+          verifiedBindingId = canonical.context.webuiProjectBindingId;
+          verifiedBindingRevision = canonical.context.webuiProjectBindingRevision;
+          effectiveProfileId = effectiveProfileId ?? canonical.context.browserProfileId;
+          effectiveProvider = effectiveProvider ?? canonical.context.provider;
+        }
+      }
+
+      const resolvedProfile = config.webuiProjectService?.resolveBrowserProfile(effectiveProfileId, {
+        requireAuthenticated: true,
+        ...(effectiveProvider ? { provider: effectiveProvider } : {}),
+      });
       if (!resolvedProfile || !resolvedProfile.ok) {
         return {
           content: [{ type: "text" as const, text: `Authenticated browser profile unavailable for qualification: ${resolvedProfile && !resolvedProfile.ok ? resolvedProfile.message : "missing"}` }],
           isError: true,
         };
       }
+      effectiveProvider = effectiveProvider ?? resolvedProfile.provider ?? "chatgpt";
 
-      let verifiedBindingId: string | undefined;
-      let verifiedBindingRevision: number | undefined;
       if (projectBindingId) {
         const wsRow = config.db.sqlite.prepare("select project_id from workspace_sessions where id = ? limit 1")
           .get(workspaceId) as { project_id?: string | null } | undefined;
@@ -214,6 +254,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         }
         verifiedBindingId = bindingCheck.binding.id;
         verifiedBindingRevision = bindingCheck.binding.revision;
+        effectiveProvider = bindingCheck.binding.provider;
       }
 
       const ownerContextId = (config.connectionContext ? mcpOwnerContextId(config.connectionContext) : undefined)
@@ -235,11 +276,12 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
           ownerPrincipalId: config.principalId ?? "reviewer",
           ownerContextId,
           enabled: true,
-          mode: "isolated_review",
+          mode: verifiedBindingId ? "persistent_project_thread" : "isolated_review",
           purpose: protocol === "kontrol.webui-supervisor-decision.v1" ? "supervisor_transport" : "review_loop",
           deliveryTransport: "native_cdp",
           settlementMode: protocol === "kontrol.review-browser-prompt.v1" ? "delivery_scoped_client" : "reviewer_only",
           browserProfileId: resolvedProfile.profileId,
+          webuiProvider: effectiveProvider,
           ...(verifiedBindingId ? {
             webuiProjectBindingId: verifiedBindingId,
             webuiProjectBindingRevision: verifiedBindingRevision,

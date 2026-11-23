@@ -30,6 +30,7 @@ export interface WebUiProviderCapabilities {
   supportsNativeReviewDelivery: boolean;
   supportsDeliveryScopedClientSettlement: boolean;
   supportsProjectPolicy: boolean;
+  supportsPinnedConversationBinding: boolean;
 }
 
 /**
@@ -217,7 +218,7 @@ export interface WebUiProviderDriver {
     conversationUrl: string;
     expectedConversationKey: string;
     expectedProjectId?: string;
-  }): Promise<{ ok: boolean; reason?: string; observation?: ProviderConversationObservation }>;
+  }): Promise<{ ok: boolean; reason?: string; generationActive?: boolean; observation?: ProviderConversationObservation }>;
 
   canonicalConversationIdentity(value: string): ProviderConversationObservation | undefined;
 

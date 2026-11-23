@@ -115,6 +115,7 @@ export type WebUiConversationMode =
 
 export interface WebUiReviewBootstrapPlan {
   workspaceProjectId: string;
+  provider: WebUiProjectProvider;
   browserProfileId: string;
   webuiProjectBindingId: string;
   webuiProjectBindingRevision: number;
@@ -135,13 +136,24 @@ export interface WebUiReviewBootstrapAttachOptions {
   skillConfigSha256?: string;
 }
 
+export interface WebUiReviewBootstrapAttachResult {
+  routeId: string;
+  routeEpoch: number;
+  threadId: string;
+  provider: WebUiProjectProvider;
+  webuiProjectBindingId: string;
+  webuiProjectBindingRevision: number;
+}
+
 export interface WebUiReviewBootstrap {
   preflight(input: {
     workspaceSessionId: string;
     operatorPrincipalId: string;
     ownerContextId?: string;
     conversationMode: WebUiConversationMode;
+    provider?: WebUiProjectProvider;
     pinnedTargetId?: string;
+    allowAutoCreateProject?: boolean;
   }): Promise<
     | { ok: true; plan: WebUiReviewBootstrapPlan }
     | { ok: false; code: string; message: string }
@@ -150,5 +162,5 @@ export interface WebUiReviewBootstrap {
     workSessionId: string,
     plan: WebUiReviewBootstrapPlan,
     options?: WebUiReviewBootstrapAttachOptions,
-  ): Promise<void>;
+  ): Promise<WebUiReviewBootstrapAttachResult>;
 }

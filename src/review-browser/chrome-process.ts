@@ -38,9 +38,9 @@ export interface ChromeProcessOptions {
 
 export type ChromeLaunchPurpose = "manual_authentication" | "controlled_review";
 
-export function chromeArguments(profileDirectory: string, purpose: ChromeLaunchPurpose, mode: ReviewerBrowserMode = "headed"): string[] {
+export function chromeArguments(profileDirectory: string, purpose: ChromeLaunchPurpose, mode: ReviewerBrowserMode = "headed", startUrl?: string): string[] {
   const common = [`--user-data-dir=${profileDirectory}`, "--no-first-run", "--no-default-browser-check"];
-  if (purpose === "manual_authentication") return [...common, "https://chatgpt.com/"];
+  if (purpose === "manual_authentication") return [...common, startUrl?.trim() || "https://chatgpt.com/"];
   return [
     ...common,
     "--remote-debugging-port=0",
@@ -405,7 +405,9 @@ export interface ManualChromeAuthentication {
   close(): Promise<boolean>;
 }
 
-export async function launchManualAuthenticationChrome(options: Pick<ChromeProcessOptions, "profileDirectory" | "generation" | "chromePath" | "startupTimeoutMs" | "environment">): Promise<ManualChromeAuthentication> {
+export async function launchManualAuthenticationChrome(
+  options: Pick<ChromeProcessOptions, "profileDirectory" | "generation" | "chromePath" | "startupTimeoutMs" | "environment"> & { startUrl?: string },
+): Promise<ManualChromeAuthentication> {
   const profileDirectory = resolve(options.profileDirectory);
   const releaseLock = await acquireReviewerProfileLock(profileDirectory, options.generation);
   let child: ChildProcess | undefined;
@@ -417,7 +419,7 @@ export async function launchManualAuthenticationChrome(options: Pick<ChromeProce
     const executable = chromeBinary(options.chromePath, "manual_authentication");
     const environment = options.environment ?? process.env;
     const browserProduct = await verifyOfficialChrome(executable, environment);
-    child = spawn(executable, chromeArguments(profileDirectory, "manual_authentication"), {
+    child = spawn(executable, chromeArguments(profileDirectory, "manual_authentication", "headed", options.startUrl), {
       stdio: ["ignore", "ignore", "pipe"], env: chromeEnvironment(environment), windowsHide: false,
     });
     const launchDiagnostic = captureChromeStderr(child);

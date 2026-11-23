@@ -87,6 +87,22 @@ export interface ReviewThreadStore {
     browserProfileId: string;
     installationId?: string;
   }): ReviewThread;
+  /**
+   * Bind an active interactive review thread for an `mcp_app` (or explicit
+   * interactive) route directly to the calling authenticated reviewer's
+   * server-issued principal and context before worker dispatch.
+   *
+   * Interactive MCP App threads surface reviews inside the active human
+   * conversation and never claim to force an autonomous new model turn.
+   */
+  ensureInteractiveReviewThread(input: {
+    routeId: string;
+    routeEpoch?: number;
+    reviewerPrincipalId: string;
+    reviewerContextId: string;
+    hostKind?: "mcp_app" | "kontrol_ui" | "chatgpt" | "external";
+    installationId?: string;
+  }): ReviewThread;
   setRouteStatus(routeId: string, routeEpoch: number, status: "active" | "paused" | "disabled" | "closed"): void;
   closeForSession(workSessionId: string): void;
   listMessages(threadId: string): Array<typeof reviewThreadMessages.$inferSelect>;
@@ -420,6 +436,65 @@ export function createReviewThreadStore(database: DatabaseHandle, options: { ins
           reviewerContextId: issued.record.ownerContextId,
           hostKind: "chatgpt_browser",
           browserProfileId: input.browserProfileId,
+          status: "active",
+          activatedAt: current.activatedAt ?? now,
+          revision: current.revision + 1,
+        }).where(and(eq(reviewThreads.id, current.id), eq(reviewThreads.revision, current.revision))).run();
+        database.db.update(reviewThreadMessages).set({ status: "queued", revision: sql`${reviewThreadMessages.revision} + 1`, updatedAt: now })
+          .where(and(eq(reviewThreadMessages.threadId, current.id), eq(reviewThreadMessages.status, "awaiting_activation"))).run();
+        return getById(current.id)!;
+      })();
+    },
+    ensureInteractiveReviewThread(input) {
+      if (!input.reviewerPrincipalId.trim() || !input.reviewerContextId.trim()) {
+        throw new Error("Interactive review thread binding requires an authenticated reviewer principal and context.");
+      }
+      const now = new Date().toISOString();
+      return database.sqlite.transaction(() => {
+        const route = database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, input.routeId)).get();
+        const expectedEpoch = input.routeEpoch ?? route?.routeEpoch;
+        if (!route || route.status !== "active" || route.routeEpoch !== expectedEpoch) {
+          throw new Error("Interactive review thread binding requires an active review route for the exact epoch.");
+        }
+        if (route.deliveryTransport !== "mcp_app" && route.deliveryTransport !== "manual") {
+          throw new Error(`Interactive review thread binding does not apply to deliveryTransport="${route.deliveryTransport}".`);
+        }
+        let current = getForRoute(route.id, route.routeEpoch);
+        if (!current) {
+          const id = `rthread_${randomUUID()}`;
+          database.db.insert(reviewThreads).values({
+            id,
+            routeId: route.id,
+            routeEpoch: route.routeEpoch,
+            workSessionId: route.workSessionId,
+            ownerPrincipalId: route.ownerPrincipalId,
+            installationId: input.installationId ?? options.installationId ?? route.installationId ?? null,
+            reviewerPrincipalId: input.reviewerPrincipalId,
+            reviewerContextId: input.reviewerContextId,
+            hostKind: input.hostKind ?? "mcp_app",
+            hostBindingVerified: false,
+            status: "active",
+            maxRounds: route.maxReviewRounds,
+            revision: 1,
+            createdAt: now,
+            activatedAt: now,
+          }).run();
+          return getForRoute(route.id, route.routeEpoch)!;
+        }
+        if (current.status === "closed") {
+          throw new Error(`Review thread ${current.id} is closed and cannot accept interactive binding.`);
+        }
+        if (
+          current.status === "active"
+          && current.reviewerPrincipalId === input.reviewerPrincipalId
+          && current.reviewerContextId === input.reviewerContextId
+        ) {
+          return current;
+        }
+        database.db.update(reviewThreads).set({
+          reviewerPrincipalId: input.reviewerPrincipalId,
+          reviewerContextId: input.reviewerContextId,
+          hostKind: input.hostKind ?? "mcp_app",
           status: "active",
           activatedAt: current.activatedAt ?? now,
           revision: current.revision + 1,

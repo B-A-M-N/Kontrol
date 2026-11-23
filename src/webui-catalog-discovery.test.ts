@@ -247,6 +247,55 @@ try {
   assert.equal(afterValidAck.body.toolSurfaceAssurance, "qualified");
   assert.equal(afterValidAck.body.signals.toolCatalogDiscovered, true);
   assert.equal(afterValidAck.body.signals.toolCatalogAccepted, true);
+  assert.equal(afterValidAck.body.signals.toolCatalogDiscoverySource, "live_session");
+
+  // 6. Restart survival: a fresh server instance booted on the SAME stateDir and
+  //    SAME buildId recovers `discovered_current` (upgraded to `qualified` by the
+  //    recorded chatgpt receipt) from durable discovery without needing a new live
+  //    tools/list call, while keeping `toolCatalogAccepted: false`, leaving Gemini
+  //    at `unknown`, and invalidating back to `unknown` on a different buildId.
+  const sameBuildInstance = createServer({ ...config, expectedBuildId: "testbuild01234567" });
+  const sameBuildServer = sameBuildInstance.app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => sameBuildServer.once("listening", resolve));
+  try {
+    const addr2 = sameBuildServer.address();
+    assert.ok(addr2 && typeof addr2 === "object");
+    const base2 = `http://127.0.0.1:${addr2.port}`;
+    const chatgptRestart = await fetch(`${base2}/internal/webui-readyz?provider=chatgpt`, {
+      headers: { "x-kontrol-webui-reviewer-token": webuiSecret },
+    }).then((r) => r.json() as Promise<any>);
+    assert.equal(chatgptRestart.signals.toolCatalogDiscovered, true, "same-build restart must recover durable catalog discovery");
+    assert.equal(chatgptRestart.signals.toolCatalogDiscoverySource, "durable_record");
+    assert.equal(chatgptRestart.signals.toolCatalogAccepted, false, "durable discovery never claims explicit catalog-ack");
+    assert.equal(chatgptRestart.toolSurfaceAssurance, "qualified", "durable discovery + matching chatgpt receipt stays qualified");
+
+    const geminiRestart = await fetch(`${base2}/internal/webui-readyz?provider=gemini`, {
+      headers: { "x-kontrol-webui-reviewer-token": webuiSecret },
+    }).then((r) => r.json() as Promise<any>);
+    assert.equal(geminiRestart.toolSurfaceAssurance, "unknown", "chatgpt durable discovery must never qualify gemini");
+    assert.equal(geminiRestart.signals.toolCatalogDiscovered, false);
+  } finally {
+    await sameBuildInstance.drain();
+    await new Promise<void>((resolve) => sameBuildServer.close(() => resolve()));
+  }
+
+  const newBuildInstance = createServer({ ...config, expectedBuildId: "differentbuild999" });
+  const newBuildServer = newBuildInstance.app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => newBuildServer.once("listening", resolve));
+  try {
+    const addr3 = newBuildServer.address();
+    assert.ok(addr3 && typeof addr3 === "object");
+    const base3 = `http://127.0.0.1:${addr3.port}`;
+    const afterUpgrade = await fetch(`${base3}/internal/webui-readyz?provider=chatgpt`, {
+      headers: { "x-kontrol-webui-reviewer-token": webuiSecret },
+    }).then((r) => r.json() as Promise<any>);
+    assert.equal(afterUpgrade.toolSurfaceAssurance, "unknown", "different buildId must invalidate prior durable catalog discovery");
+    assert.equal(afterUpgrade.signals.toolCatalogDiscovered, false);
+    assert.equal(afterUpgrade.signals.toolCatalogDiscoverySource, "none");
+  } finally {
+    await newBuildInstance.drain();
+    await new Promise<void>((resolve) => newBuildServer.close(() => resolve()));
+  }
 } finally {
   await instance.close().catch(() => undefined);
   await new Promise<void>((resolve) => server.close(() => resolve()));

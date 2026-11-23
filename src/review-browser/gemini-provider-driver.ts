@@ -25,6 +25,14 @@ function contextFingerprint(key: string): string {
   return createHash("sha256").update(`kontrol-webui-conversation-v1:gemini:${key}`).digest("hex");
 }
 
+function normalizePromptText(value: string): string {
+  return value.replace(/\r\n?/g, "\n").trim();
+}
+
+function promptNormalizedSha256(value: string): string {
+  return createHash("sha256").update(normalizePromptText(value), "utf8").digest("hex");
+}
+
 async function evaluate<T>(context: ProviderBrowserContext, expression: string): Promise<T | undefined> {
   const result = await context.cdp.send<{ result?: { value?: T } }>("Runtime.evaluate", {
     expression, returnByValue: true, awaitPromise: true,
@@ -46,6 +54,7 @@ export class GeminiProviderDriver implements WebUiProviderDriver {
     supportsNativeReviewDelivery: true,
     supportsDeliveryScopedClientSettlement: true,
     supportsProjectPolicy: false,
+    supportsPinnedConversationBinding: false,
   } as const;
   private readonly acceptedAttempts = new Map<string, { promptSha256: string; result: PromptSubmission }>();
 
@@ -97,7 +106,7 @@ export class GeminiProviderDriver implements WebUiProviderDriver {
     const parsed = observed && identity(observed.url);
     if (!parsed || parsed.key !== input.expectedConversationKey) return { ok: false, reason: "wrong_conversation" };
     const observation: ProviderConversationObservation = { provider: "gemini", conversationUrl: parsed.url, conversationKey: parsed.key, conversationFingerprint: contextFingerprint(parsed.key) };
-    return { ok: true, observation };
+    return { ok: true, generationActive: Boolean(observed.generating), observation };
   }
 
   async captureTurnBaseline(input: { context: ProviderBrowserContext; conversationUrl: string; expectedConversationKey: string }): Promise<TurnBaseline> {
@@ -122,12 +131,22 @@ export class GeminiProviderDriver implements WebUiProviderDriver {
 
   private async sendPrompt(context: ProviderBrowserContext, promptText: string, attemptId: string, options: { fresh: boolean; expectedKey?: string; baseline?: TurnBaseline; timeoutMs?: number }): Promise<PromptSubmission> {
     const text = JSON.stringify(promptText);
-    const before = options.baseline?.userMessageCount ?? 0;
     const promptSha256 = createHash("sha256").update(promptText).digest("hex");
+    const expectedNormalizedSha256 = promptNormalizedSha256(promptText);
     const prior = this.acceptedAttempts.get(attemptId);
     if (prior) return prior.promptSha256 === promptSha256
       ? prior.result
       : { status: "rejected", reason: "attempt_id_reused_with_different_prompt" };
+    // Always capture the pre-send user-query count before clicking Send so even
+    // fresh turns require a strictly new user message node to appear.
+    let before = options.baseline?.userMessageCount;
+    if (before === undefined) {
+      const preCounts = await evaluate<{ users: number }>(
+        context,
+        `(() => ({users:document.querySelectorAll('user-query,[data-test-id*="user-query" i]').length}))()`,
+      );
+      before = typeof preCounts?.users === "number" ? preCounts.users : 0;
+    }
     const prepared = await evaluate<{ status: string; reason?: string }>(context, `(() => {
       const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'};
       const selectors=${JSON.stringify(COMPOSERS)}; const inputs=selectors.flatMap(s=>[...document.querySelectorAll(s)]).filter(visible);
@@ -156,10 +175,24 @@ export class GeminiProviderDriver implements WebUiProviderDriver {
     if (!sent || sent.status !== "sent") return { status: "rejected", reason: sent?.reason ?? "browser_transport_failed" };
     const deadline = Date.now() + (options.timeoutMs ?? 10_000);
     while (Date.now() < deadline) {
-      const observed = await evaluate<{ url: string; users: number; bodyHasPrompt: boolean }>(context, `(() => ({url:location.href,users:document.querySelectorAll('user-query,[data-test-id*="user-query" i]').length,bodyHasPrompt:(document.body?.innerText||'').includes(${text})}))()`);
+      // Never use document.body.innerText containment as acceptance evidence.
+      // Require structured user-query node count increase, exact conversation
+      // URL transition, and exact normalized SHA-256 match on the last user query.
+      const observed = await evaluate<{ url: string; users: number; lastUserText: string }>(
+        context,
+        `(() => {
+          const items = [...document.querySelectorAll('user-query,[data-test-id*="user-query" i]')];
+          const last = items.length > 0 ? (items[items.length - 1].innerText || '') : '';
+          return { url: location.href, users: items.length, lastUserText: last };
+        })()`,
+      );
       const parsed = observed && identity(observed.url);
-      if (parsed && (options.fresh ? parsed.key !== "gemini-new" : parsed.key === options.expectedKey)
-        && observed.bodyHasPrompt && (options.fresh || observed.users > before)) {
+      const urlMatches = Boolean(parsed && (options.fresh ? parsed.key !== "gemini-new" : parsed.key === options.expectedKey));
+      const userCountIncreased = typeof observed?.users === "number" && observed.users > before;
+      const lastUserMatches = typeof observed?.lastUserText === "string"
+        && observed.lastUserText.trim().length > 0
+        && promptNormalizedSha256(observed.lastUserText) === expectedNormalizedSha256;
+      if (parsed && urlMatches && userCountIncreased && lastUserMatches) {
         const accepted: PromptSubmission = { status: "accepted", submittedAt: new Date().toISOString(), conversationKey: parsed.key,
           conversationUrl: parsed.url, conversationFingerprint: contextFingerprint(parsed.key) };
         if (this.acceptedAttempts.size >= 256) this.acceptedAttempts.delete(this.acceptedAttempts.keys().next().value!);
@@ -168,7 +201,7 @@ export class GeminiProviderDriver implements WebUiProviderDriver {
       }
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    return { status: "uncertain", reason: "navigation_unconfirmed" };
+    return { status: "uncertain", reason: "prompt_acceptance_not_observed" };
   }
 
   async observeGeneration(input: { context: ProviderBrowserContext; conversationUrl: string; expectedConversationKey: string; expectedProjectId?: string; baseline: TurnBaseline; attemptId?: string }): Promise<ProviderGenerationObservation> {

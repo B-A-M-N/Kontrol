@@ -93,13 +93,29 @@ try {
       assert.equal(showUiMeta?.ui?.resourceUri, appResources.WORKSPACE_APP_URI, "show_workspace_ui must advertise the canonical modern Workspace App resource");
       assert.equal(showUiMeta?.["openai/outputTemplate"], appResources.WORKSPACE_APP_URI,
         "show_workspace_ui must point openai/outputTemplate at the exact same canonical modern Workspace App resource");
-      for (const name of ["read", "grep", "ls", "poll_process", "bash", "exec_command"]) {
+      for (const name of ["read", "grep", "ls", "poll_process"]) {
         const toolMeta = byName.get(name)?._meta as Record<string, unknown> | undefined;
         const ui = toolMeta?.ui as { resourceUri?: string; visibility?: string[] } | undefined;
         assert.equal(Boolean(ui), mode === "full", `${name} app-callable metadata must follow ${mode} mode`);
         assert.equal(ui?.resourceUri, undefined, `${name} must not advertise the Workspace App as its result renderer`);
         assert.equal(toolMeta?.["openai/outputTemplate"], undefined, `${name} must not select a ChatGPT renderer`);
         if (mode === "full") assert.deepEqual(ui?.visibility, ["app"], `${name} must be callable from the app`);
+      }
+      for (const name of ["bash", "exec_command", "write", "edit"]) {
+        const toolMeta = byName.get(name)?._meta as Record<string, unknown> | undefined;
+        const ui = toolMeta?.ui as { resourceUri?: string; visibility?: string[] } | undefined;
+        if (mode === "full") {
+          // mode=full runs with KONTROL_POLICY_MODE=ask, so policy-gated
+          // execution tools advertise conditional-approval renderer metadata.
+          assert.equal(ui?.resourceUri, appResources.WORKSPACE_APP_URI, `${name} must advertise conditional-approval Workspace App URI when policy can ask`);
+          assert.equal(toolMeta?.["openai/outputTemplate"], appResources.WORKSPACE_APP_URI, `${name} openai/outputTemplate must match canonical Workspace App URI`);
+          assert.equal(toolMeta?.["kontrol/rendererMode"], "conditional_approval", `${name} must declare conditional_approval renderer mode`);
+          assert.deepEqual(ui?.visibility, ["model", "app"], `${name} must remain callable from model and app`);
+        } else {
+          // mode=changes here runs with KONTROL_POLICY_MODE=allow, so policy cannot ask.
+          assert.equal(ui?.resourceUri, undefined, `${name} must not advertise renderer when policy cannot ask`);
+          assert.equal(toolMeta?.["openai/outputTemplate"], undefined, `${name} must not advertise outputTemplate when policy cannot ask`);
+        }
       }
       const showChangesMeta = byName.get("show_changes")?._meta as Record<string, unknown> | undefined;
       const showChangesUi = showChangesMeta?.ui as { resourceUri?: string } | undefined;

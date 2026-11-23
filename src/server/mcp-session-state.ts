@@ -38,6 +38,8 @@ export interface McpSessionState {
   /** Stable authenticated principal used to namespace durable owner identity. */
   authenticatedPrincipalId?: string;
   authSource: "oauth" | "reviewer_token" | "webui_reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
+  /** Trusted WebUI host/provider scope for authenticated `webui_reviewer_token` sessions (e.g. "chatgpt", "gemini"). */
+  webuiProvider?: string;
   /**
    * Listener that created this session; sessions never migrate between
    * listeners. REQUIRED (P2-1): the fence in mcp-http.ts compares
@@ -90,6 +92,7 @@ export interface McpSessionState {
   toolSurfaceVersion?: string;
   toolCatalogHandshake?: {
     status: "pending" | "accepted" | "rejected";
+    provider?: string;
     captureId?: string;
     evidenceId?: string;
     serverCatalogSha256?: string;
@@ -101,6 +104,7 @@ export interface McpSessionState {
   /** Standards-compatible MCP tools/list discovery receipt (distinct from host catalog-ack acceptance). */
   toolCatalogDiscovery?: {
     status: "discovered_current";
+    provider?: string;
     serverVersion: string;
     serverCatalogSha256: string;
     toolCount: number;
