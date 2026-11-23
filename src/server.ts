@@ -423,21 +423,22 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   const mcpCapacityRejectionsByWeight = sessionLifecycle.capacityRejectionsByWeight;
 
   const qualificationReceipts = new RuntimeQualificationReceiptStore(db.db);
+  const effectiveBuildId = buildMeta.buildId ?? config.expectedBuildId;
   const currentToolSurfaceVersion = () => readMcpToolSurface().version;
   const currentWebUiSubjectMaterial = () => readCurrentWebUiSubjectMaterial(db.sqlite, {
-    buildId: buildMeta.buildId ?? "unknown",
+    buildId: effectiveBuildId ?? "unknown",
     toolSurfaceVersion: currentToolSurfaceVersion(),
     configuredProfileId: config.webuiBrowserProfileId,
   });
   const currentWebUiSubjectFingerprint = () => {
-    if (!buildMeta.buildId) return undefined;
+    if (!effectiveBuildId) return undefined;
     return deriveWebUiSubjectFingerprint(currentWebUiSubjectMaterial());
   };
   const currentApprovalSubjectFingerprint = () => {
-    if (!buildMeta.buildId) return undefined;
+    if (!effectiveBuildId) return undefined;
     const webuiMat = currentWebUiSubjectMaterial();
     return deriveApprovalSubjectFingerprint({
-      buildId: buildMeta.buildId,
+      buildId: effectiveBuildId,
       toolSurfaceVersion: currentToolSurfaceVersion(),
       workspaceAppBuildId: buildMeta.workspaceAppBuildId,
       browserAuthRevision: webuiMat.browserAuthRevision,
@@ -554,6 +555,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     stateDir: config.stateDir,
     dispatchOutbox,
     chromePath: config.reviewBrowserChromePath,
+    attachUserDataDir: config.reviewBrowserAttachUserDataDir,
   });
   // Route pending human approvals on active work-session review threads as
   // non-authoritative `human_approval_notice` packets so the human host knows
@@ -651,21 +653,143 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     reviewThreads,
     reviewBrowserController,
   });
-  const checkWebUiToolSurfaceAssurance = (): "qualified" | "incompatible" | "unknown" => {
-    const webuiSessions = [...mcpSessions.values()].filter(
-      (s) => s.authSource === "webui_reviewer_token" && s.authenticatedPrincipalId === "webui-reviewer",
+  const WEBUI_CATALOG_DISCOVERY_MAX_AGE_MS = 15 * 60_000;
+  let authoritativeWebUiCatalog: { version: string; sha256: string; toolCount: number } | undefined;
+  let recentModernWebUiCatalog: {
+    discovered?: {
+      status: "discovered_current";
+      serverVersion: string;
+      serverCatalogSha256: string;
+      toolCount: number;
+      requiredProtocolToolsPresent: boolean;
+      observedAt: string;
+      observedAtMs: number;
+    };
+    handshakeStatus?: "accepted" | "rejected";
+    handshakeVersion?: string;
+    handshakeObservedAtMs?: number;
+  } = {};
+
+  const recordWebUiCatalogReference = (version: string, sha256: string, toolCount: number) => {
+    if (!authoritativeWebUiCatalog || authoritativeWebUiCatalog.version !== version) {
+      authoritativeWebUiCatalog = { version, sha256, toolCount };
+    }
+  };
+
+  const hasCurrentWebUiRoundTripReceipt = (currentVersion: string): boolean => {
+    const webuiSubjectFp = currentWebUiSubjectFingerprint();
+    return Boolean(
+      effectiveBuildId
+      && webuiSubjectFp
+      && qualificationReceipts.current({
+        kind: "webui_round_trip",
+        buildId: effectiveBuildId,
+        subjectFingerprint: webuiSubjectFp,
+        toolSurfaceVersion: currentVersion,
+      }),
     );
-    if (webuiSessions.length === 0) return "unknown";
+  };
+
+  const inspectWebUiToolSurfaceStatus = (): {
+    assurance: "qualified" | "discovered_current" | "incompatible" | "unknown";
+    explicitCatalogAccepted: boolean;
+    discoveredCurrent: boolean;
+    qualifiedByReceipt: boolean;
+  } => {
+    const now = Date.now();
     const currentVersion = readMcpServerVersion();
+    const expectedSha = authoritativeWebUiCatalog?.version === currentVersion
+      ? authoritativeWebUiCatalog.sha256
+      : undefined;
+
+    const webuiSessions = [...mcpSessions.values()].filter(
+      (s) => !s.closed && s.authSource === "webui_reviewer_token" && s.authenticatedPrincipalId === "webui-reviewer",
+    );
     const currentSessions = webuiSessions.filter((s) => !s.toolSurfaceVersion || s.toolSurfaceVersion === currentVersion);
     const handshakes = currentSessions
       .map((s) => s.toolCatalogHandshake)
       .filter((h): h is NonNullable<typeof h> => Boolean(h));
-    if (handshakes.length === 0) return "unknown";
-    if (handshakes.some((h) => h.status === "accepted")) return "qualified";
-    if (handshakes.some((h) => h.status === "rejected")) return "incompatible";
-    return "unknown";
+
+    const modernHandshakeFresh = Boolean(
+      recentModernWebUiCatalog.handshakeStatus
+      && recentModernWebUiCatalog.handshakeVersion === currentVersion
+      && recentModernWebUiCatalog.handshakeObservedAtMs !== undefined
+      && (now - recentModernWebUiCatalog.handshakeObservedAtMs) <= WEBUI_CATALOG_DISCOVERY_MAX_AGE_MS,
+    );
+
+    // 1. Explicit catalog-ack mismatch ALWAYS remains incompatible.
+    if (
+      handshakes.some((h) => h.status === "rejected")
+      || (modernHandshakeFresh && recentModernWebUiCatalog.handshakeStatus === "rejected")
+    ) {
+      return { assurance: "incompatible", explicitCatalogAccepted: false, discoveredCurrent: false, qualifiedByReceipt: false };
+    }
+
+    // 2. Check for explicit catalog fingerprint or required-tool mismatch on discovered WebUI sessions.
+    const statefulDiscoveries = currentSessions
+      .filter((s) => Boolean(s.toolCatalogDiscovery))
+      .map((s) => ({
+        discovery: s.toolCatalogDiscovery!,
+        recentAtMs: Math.max(s.toolCatalogDiscovery!.observedAtMs, s.lastTransportActivityAt),
+      }))
+      .filter((entry) => (now - entry.recentAtMs) <= WEBUI_CATALOG_DISCOVERY_MAX_AGE_MS);
+
+    const modernDiscovery = recentModernWebUiCatalog.discovered
+      && (now - recentModernWebUiCatalog.discovered.observedAtMs) <= WEBUI_CATALOG_DISCOVERY_MAX_AGE_MS
+      ? recentModernWebUiCatalog.discovered
+      : undefined;
+
+    const allRecentDiscoveries = [
+      ...statefulDiscoveries.map((e) => e.discovery),
+      ...(modernDiscovery ? [modernDiscovery] : []),
+    ];
+
+    if (
+      allRecentDiscoveries.some(
+        (d) =>
+          d.serverVersion !== currentVersion
+          || !d.requiredProtocolToolsPresent
+          || (expectedSha !== undefined && d.serverCatalogSha256 !== expectedSha),
+      )
+    ) {
+      return { assurance: "incompatible", explicitCatalogAccepted: false, discoveredCurrent: false, qualifiedByReceipt: false };
+    }
+
+    // 3. Optional higher-assurance Kontrol catalog-ack extension accepted -> qualified.
+    if (
+      handshakes.some((h) => h.status === "accepted")
+      || (modernHandshakeFresh && recentModernWebUiCatalog.handshakeStatus === "accepted")
+    ) {
+      return { assurance: "qualified", explicitCatalogAccepted: true, discoveredCurrent: true, qualifiedByReceipt: false };
+    }
+
+    // 4. Standards-compatible WebUI catalog discovery: recent authenticated
+    //    webui_reviewer_token session completed tools/list for exact current
+    //    toolSurfaceVersion + catalog fingerprint. Recorded as `discovered_current`
+    //    (NEVER `accepted`); upgraded to `qualified` only by a current real
+    //    `webui_round_trip` receipt.
+    const hasCurrentDiscovery = allRecentDiscoveries.some(
+      (d) =>
+        d.status === "discovered_current"
+        && d.serverVersion === currentVersion
+        && d.requiredProtocolToolsPresent
+        && (expectedSha === undefined || d.serverCatalogSha256 === expectedSha),
+    );
+    if (hasCurrentDiscovery) {
+      const receiptQualified = hasCurrentWebUiRoundTripReceipt(currentVersion);
+      return {
+        assurance: receiptQualified ? "qualified" : "discovered_current",
+        explicitCatalogAccepted: false,
+        discoveredCurrent: true,
+        qualifiedByReceipt: receiptQualified,
+      };
+    }
+
+    return { assurance: "unknown", explicitCatalogAccepted: false, discoveredCurrent: false, qualifiedByReceipt: false };
   };
+
+  const checkWebUiToolSurfaceAssurance = (): "qualified" | "discovered_current" | "incompatible" | "unknown" =>
+    inspectWebUiToolSurfaceStatus().assurance;
   const reviewerTurnDispatcher = createReviewerTurnDispatcher({
     outbox: dispatchOutbox,
     jobs: reviewBrowserJobs,
@@ -985,6 +1109,42 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       dispatchOutbox.resumeSuspendedByReason("reviewer.browser_turn.ready", "webui_tool_surface_unavailable");
       void reviewerTurnDispatcher.drainOnce();
     },
+    onWebUiModernCatalogEvent: (event: {
+      kind: "discovered_current" | "handshake_accepted" | "handshake_rejected";
+      serverVersion: string;
+      serverCatalogSha256?: string;
+      toolCount?: number;
+      requiredProtocolToolsPresent?: boolean;
+      observedAt: string;
+      observedAtMs: number;
+    }) => {
+      if (event.kind === "discovered_current" && event.serverCatalogSha256 && event.toolCount !== undefined) {
+        if (event.requiredProtocolToolsPresent) {
+          recordWebUiCatalogReference(event.serverVersion, event.serverCatalogSha256, event.toolCount);
+        }
+        recentModernWebUiCatalog.discovered = {
+          status: "discovered_current",
+          serverVersion: event.serverVersion,
+          serverCatalogSha256: event.serverCatalogSha256,
+          toolCount: event.toolCount,
+          requiredProtocolToolsPresent: Boolean(event.requiredProtocolToolsPresent),
+          observedAt: event.observedAt,
+          observedAtMs: event.observedAtMs,
+        };
+        if (event.requiredProtocolToolsPresent) {
+          dispatchOutbox.resumeSuspendedByReason("reviewer.browser_turn.ready", "webui_tool_surface_unavailable");
+          void reviewerTurnDispatcher.drainOnce();
+        }
+      } else if (event.kind === "handshake_accepted" || event.kind === "handshake_rejected") {
+        recentModernWebUiCatalog.handshakeStatus = event.kind === "handshake_accepted" ? "accepted" : "rejected";
+        recentModernWebUiCatalog.handshakeVersion = event.serverVersion;
+        recentModernWebUiCatalog.handshakeObservedAtMs = event.observedAtMs;
+        if (event.kind === "handshake_accepted") {
+          dispatchOutbox.resumeSuspendedByReason("reviewer.browser_turn.ready", "webui_tool_surface_unavailable");
+          void reviewerTurnDispatcher.drainOnce();
+        }
+      }
+    },
     trackSocketAbort,
     bearerAuth: () => bearerAuth,
     resourceServerUrl: () => resourceServerUrl,
@@ -995,6 +1155,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     createServerForSession: (
       connectionContext: ConnectionContext,
       onToolCatalogHandshake?: Parameters<typeof createMcpServer>[26],
+      onToolCatalogDiscovered?: Parameters<typeof createMcpServer>[35],
     ) => createMcpServer(
       config,
       workspaces,
@@ -1036,6 +1197,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       goalStore,
       webuiProjectService,
       webuiReviewBootstrap,
+      onToolCatalogDiscovered,
     ),
     mutationReceipts,
     workspaces,
@@ -1205,7 +1367,8 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     }
 
     const resolved = webuiProjectService.resolveBrowserProfile(undefined, { requireAuthenticated: false });
-    const toolSurfaceAssurance = checkWebUiToolSurfaceAssurance();
+    const toolSurfaceStatus = inspectWebUiToolSurfaceStatus();
+    const toolSurfaceAssurance = toolSurfaceStatus.assurance;
     const activeBindings = webuiProjectService.listActiveBindings();
     const hasUncertainBindings = activeBindings.some((b) => b.status === "uncertain" || b.status === "verification_pending");
     const hasAmbiguousProfile = !resolved.ok && resolved.code === "webui_profile_ambiguous";
@@ -1218,7 +1381,10 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       profileAuthenticated: resolved.ok && resolved.authState === "authenticated",
       projectAdapterAvailable: webuiProjectService.hasBrowserAdapter,
       webuiReviewerTokenAccepted: Boolean(config.webuiReviewerSecret && config.webuiReviewerSecret.length >= 32),
-      toolCatalogAccepted: toolSurfaceAssurance === "qualified",
+      toolCatalogDiscovered: toolSurfaceAssurance === "discovered_current" || toolSurfaceAssurance === "qualified",
+      // Honest separation: true ONLY when the optional Kontrol catalog-ack extension was explicitly accepted.
+      // Never inferred from standards-compatible tools/list discovery (`discovered_current`).
+      toolCatalogAccepted: toolSurfaceStatus.explicitCatalogAccepted,
       atLeastOneDispatchableWorker,
       reviewSubsystemHealthy: Boolean(reviewWorkflow && workSessions && eventStore),
       noUnresolvedProjectBindingAmbiguity: !hasAmbiguousProfile && !hasUncertainBindings,
@@ -1230,20 +1396,26 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     if (!signals.profileAuthenticated) failures.push("Configured WebUI browser profile is not authenticated");
     if (!signals.projectAdapterAvailable) failures.push("ChatGPT project driver adapter is unavailable");
     if (!signals.webuiReviewerTokenAccepted) failures.push("WebUI reviewer secret is not configured or shorter than 32 characters");
-    if (!signals.toolCatalogAccepted) failures.push(`WebUI tool catalog handshake is not accepted (assurance: ${toolSurfaceAssurance})`);
+    if (!signals.toolCatalogDiscovered) {
+      failures.push(
+        toolSurfaceAssurance === "incompatible"
+          ? "WebUI tool catalog handshake is incompatible (assurance: incompatible)"
+          : `WebUI tool catalog has not been discovered by a recent authenticated webui_reviewer_token session (assurance: ${toolSurfaceAssurance})`,
+      );
+    }
     if (!signals.atLeastOneDispatchableWorker) failures.push("No alive worker agent registered with role='agent'");
     if (!signals.reviewSubsystemHealthy) failures.push("Review subsystem is not healthy");
     if (!signals.noUnresolvedProjectBindingAmbiguity) failures.push("Unresolved WebUI Project binding ambiguity detected");
 
     const ready = failures.length === 0;
     const webuiSubject = currentWebUiSubjectMaterial();
-    const webuiSubjectFp = buildMeta.buildId ? deriveWebUiSubjectFingerprint(webuiSubject) : undefined;
+    const webuiSubjectFp = effectiveBuildId ? deriveWebUiSubjectFingerprint(webuiSubject) : undefined;
     const qualifiedByReceipt = Boolean(
-      buildMeta.buildId
+      effectiveBuildId
       && webuiSubjectFp
       && qualificationReceipts.current({
         kind: "webui_round_trip",
-        buildId: buildMeta.buildId,
+        buildId: effectiveBuildId,
         subjectFingerprint: webuiSubjectFp,
         toolSurfaceVersion: currentToolSurfaceVersion(),
       }),
@@ -1253,9 +1425,10 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       ok: ready,
       ready,
       qualified: qualifiedByReceipt,
-      buildId: buildMeta.buildId,
+      buildId: effectiveBuildId,
       workspaceAppBuildId: buildMeta.workspaceAppBuildId,
       toolSurfaceVersion: currentToolSurfaceVersion(),
+      toolSurfaceAssurance,
       webuiSubjectFingerprint: webuiSubjectFp,
       webuiSubject,
       signals,

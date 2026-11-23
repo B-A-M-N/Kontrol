@@ -324,6 +324,7 @@ export async function handleDiagnostics(deps: DiagnosticsDeps, req: Request, res
           lastToolName: state.lastToolName,
           toolSurfaceVersion: state.toolSurfaceVersion,
           toolCatalogHandshake: state.toolCatalogHandshake ? { ...state.toolCatalogHandshake } : undefined,
+          toolCatalogDiscovery: state.toolCatalogDiscovery ? { ...state.toolCatalogDiscovery } : undefined,
           toolCatalogParity: {
             status: state.toolCatalogHandshake?.status === "accepted"
               ? "matched"

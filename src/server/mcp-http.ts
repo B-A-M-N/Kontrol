@@ -1211,11 +1211,20 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
             });
             state.toolCatalogHandshake = { ...handshake, evidenceId: evidence.recordId };
             if (
-              handshake.status === "accepted"
-              && state.authSource === "webui_reviewer_token"
+              state.authSource === "webui_reviewer_token"
               && state.authenticatedPrincipalId === "webui-reviewer"
             ) {
-              deps.onWebUiToolSurfaceQualified?.();
+              deps.onWebUiModernCatalogEvent?.({
+                kind: handshake.status === "accepted" ? "handshake_accepted" : "handshake_rejected",
+                serverVersion: handshake.serverVersion || state.toolSurfaceVersion || "unknown",
+                serverCatalogSha256: handshake.serverCatalogSha256,
+                toolCount: handshake.toolCount,
+                observedAt: handshake.acceptedAt,
+                observedAtMs: Date.now(),
+              });
+              if (handshake.status === "accepted") {
+                deps.onWebUiToolSurfaceQualified?.();
+              }
             }
             logEvent(config.logging, handshake.status === "accepted" ? "info" : "warn", "mcp_tool_catalog_handshake", {
               sessionIdPrefix: sessionIdPrefix(catalogSessionId),
@@ -1235,6 +1244,47 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           deps.goalStore,
           deps.webuiProjectService,
           deps.webuiReviewBootstrap,
+          (catalogSessionId, discovery) => {
+            if (!catalogSessionId) return;
+            const state = mcpSessions.get(catalogSessionId);
+            if (!state) return;
+            const observedAtMs = Date.now();
+            state.toolCatalogDiscovery = {
+              status: "discovered_current",
+              serverVersion: discovery.serverVersion,
+              serverCatalogSha256: discovery.serverCatalogSha256,
+              toolCount: discovery.toolCount,
+              requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+              observedAt: discovery.observedAt,
+              observedAtMs,
+            };
+            if (
+              discovery.webuiAutomation
+              && discovery.requiredProtocolToolsPresent
+              && state.authSource === "webui_reviewer_token"
+              && state.authenticatedPrincipalId === "webui-reviewer"
+            ) {
+              deps.onWebUiModernCatalogEvent?.({
+                kind: "discovered_current",
+                serverVersion: discovery.serverVersion,
+                serverCatalogSha256: discovery.serverCatalogSha256,
+                toolCount: discovery.toolCount,
+                requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+                observedAt: discovery.observedAt,
+                observedAtMs,
+              });
+              deps.onWebUiToolSurfaceQualified?.();
+            }
+            logEvent(config.logging, "info", "mcp_tool_catalog_discovered", {
+              sessionIdPrefix: sessionIdPrefix(catalogSessionId),
+              status: "discovered_current",
+              serverVersion: discovery.serverVersion,
+              serverCatalogSha256: discovery.serverCatalogSha256,
+              toolCount: discovery.toolCount,
+              requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+              observedAt: discovery.observedAt,
+            });
+          },
         );
         sessionMcpServer = server;
         const initializedHandler = server.server.oninitialized;

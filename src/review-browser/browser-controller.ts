@@ -3,7 +3,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import { reviewRoutes, reviewThreads, reviewBrowserTurns, reviewThreadMessages, webuiProjectBindings } from "../db/schema.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
-import { inspectChromeProfileOwner, inspectOwnedProcess, launchManualAuthenticationChrome, launchOrReconnectChrome, type ManualChromeAuthentication, type OwnedChrome } from "./chrome-process.js";
+import { attachExistingOfficialChrome, inspectChromeProfileOwner, inspectOwnedProcess, launchManualAuthenticationChrome, launchOrReconnectChrome, type ManualChromeAuthentication, type OwnedChrome } from "./chrome-process.js";
 import { BrowserReadinessError, ChatGptPageDriver } from "./chatgpt-page-driver.js";
 import { createChatGptProjectDriver } from "./chatgpt-project-driver.js";
 import { createDefaultWebUiProviderRegistry } from "./chatgpt-provider-driver.js";
@@ -90,9 +90,12 @@ export function createReviewerBrowserController(input: {
   dispatchOutbox?: DispatchOutbox;
   providers?: WebUiProviderRegistry;
   chromePath?: string;
+  /** Optional user-data-dir of an already-running user-owned official Chrome with loopback DevToolsActivePort (detach-only, opens background tabs only). */
+  attachUserDataDir?: string;
   environment?: NodeJS.ProcessEnv;
   launchControlled?: typeof launchOrReconnectChrome;
   launchManualAuthentication?: typeof launchManualAuthenticationChrome;
+  attachExisting?: typeof attachExistingOfficialChrome;
 }): ReviewerBrowserController {
   const profiles = createReviewerBrowserProfileStore(input.database, input.stateDir);
   const providers = input.providers ?? createDefaultWebUiProviderRegistry();
@@ -102,6 +105,8 @@ export function createReviewerBrowserController(input: {
   const profileFlights = new Map<string, { operation: string; promise: Promise<unknown> }>();
   const launchControlled = input.launchControlled ?? launchOrReconnectChrome;
   const launchManual = input.launchManualAuthentication ?? launchManualAuthenticationChrome;
+  const attachExisting = input.attachExisting ?? attachExistingOfficialChrome;
+  const attachUserDataDir = input.attachUserDataDir?.trim() || undefined;
   const activeForProfile = (profileId: string): number => input.database.db.select({ id: reviewBrowserTurns.id })
     .from(reviewBrowserTurns).where(and(eq(reviewBrowserTurns.profileId, profileId), inArray(reviewBrowserTurns.state, LIVE_DISPATCH_STATES))).all().length;
 
@@ -129,14 +134,18 @@ export function createReviewerBrowserController(input: {
     }
     const starting = profiles.transition({ profileId, expectedGeneration: current.generation, status: "starting", mode: requestedMode, authState: "unknown" });
     try {
-      const profileDirectory = await profiles.profileDirectory(profileId);
-      const chrome = await launchControlled({
-        profileDirectory,
-        generation: starting.generation,
-        mode: requestedMode,
-        chromePath: input.chromePath,
-        environment: input.environment,
-      });
+      const chrome = attachUserDataDir
+        ? await attachExisting({
+            userDataDir: attachUserDataDir,
+            generation: starting.generation,
+          })
+        : await launchControlled({
+            profileDirectory: await profiles.profileDirectory(profileId),
+            generation: starting.generation,
+            mode: requestedMode,
+            chromePath: input.chromePath,
+            environment: input.environment,
+          });
       processes.set(profileId, chrome);
       const ready = profiles.transition({
         profileId, expectedGeneration: starting.generation, status: "ready", mode: requestedMode,
@@ -245,6 +254,9 @@ export function createReviewerBrowserController(input: {
   async function beginManualAuthenticationOnce(profileId: string): Promise<{ profileId: string; generation: number; browserPid?: number; browserProduct: string; remoteDebuggingEnabled: false; browserLaunchDiagnostic: string }> {
     let profile = profiles.get(profileId);
     if (!profile) throw new Error("Reviewer browser profile is not registered.");
+    if (attachUserDataDir) {
+      throw new Error("Attached-Chrome mode is configured; sign in directly in your open Chrome window and call complete_reviewer_browser_auth instead of launching a second Chrome window.");
+    }
     if (manualProcesses.has(profileId)) throw new Error("Manual authentication is already running for this reviewer profile.");
     if (["manual_auth_in_progress", "handoff_pending"].includes(profile.authState)) {
       throw new Error("A durable manual-auth handoff is unresolved; complete or reconcile it before beginning another handoff.");
@@ -305,7 +317,7 @@ export function createReviewerBrowserController(input: {
         return { status: "auth_required", reason: error instanceof Error ? error.message.slice(0, 240) : "profile_still_owned", targets: [] };
       }
       manualProcesses.delete(profileId);
-    } else {
+    } else if (!attachUserDataDir) {
       if (!["manual_auth_in_progress", "handoff_pending"].includes(profile.authState)) {
         throw new Error("No durable manual authentication handoff can be reconciled for this profile.");
       }
@@ -352,9 +364,23 @@ export function createReviewerBrowserController(input: {
     }
     const starting = profiles.transition({ profileId, expectedGeneration: profile.generation, status: "starting", mode: "headed", authState: "handoff_pending", clearManualAuthOwner: true });
     try {
-      const profileDirectory = await profiles.profileDirectory(profileId);
-      const chrome = await launchControlled({ profileDirectory, generation: starting.generation, mode: "headed", chromePath: input.chromePath, environment: input.environment });
-      processes.set(profileId, chrome);
+      let chrome = processes.get(profileId);
+      if (chrome && attachUserDataDir) {
+        const alive = await chrome.cdp.send<Record<string, unknown>>("Browser.getVersion", {}, undefined, 2_000)
+          .then((v) => typeof v.product === "string")
+          .catch(() => false);
+        if (!alive) {
+          await chrome.detach().catch(() => undefined);
+          processes.delete(profileId);
+          chrome = undefined;
+        }
+      }
+      if (!chrome) {
+        chrome = attachUserDataDir
+          ? await attachExisting({ userDataDir: attachUserDataDir, generation: starting.generation })
+          : await launchControlled({ profileDirectory: await profiles.profileDirectory(profileId), generation: starting.generation, mode: "headed", chromePath: input.chromePath, environment: input.environment });
+        processes.set(profileId, chrome);
+      }
       profile = profiles.transition({
         profileId, expectedGeneration: starting.generation, status: "ready", mode: "headed", authState: "handoff_pending",
         browserReady: true, browserLaunch: {
@@ -368,12 +394,18 @@ export function createReviewerBrowserController(input: {
       let candidates = (listed.targetInfos ?? []).filter((target) => target.type === "page" && /^https:\/\/([a-z0-9-]+\.)?chatgpt\.com\//i.test(target.url));
       let identityProviderRedirect = false;
       let navigationUnconfirmed = false;
+      let diagnosticTargetId: string | undefined;
       if (candidates.length === 0) {
         // Chrome does not promise to restore the manually used tab. Create one
-        // bounded diagnostic tab and inspect its actual destination; never
-        // automate credentials or follow an identity-provider challenge.
-        const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", { url: authDriver.authenticationStartUrl() });
+        // bounded diagnostic tab (in the background when attached to an existing
+        // browser so we never steal focus or pop a window) and inspect its
+        // actual destination; never automate credentials or follow an IdP challenge.
+        const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", {
+          url: authDriver.authenticationStartUrl(),
+          ...(chrome.attachedExternal ? { background: true } : {}),
+        });
         if (!created.targetId) throw new Error("Could not open a diagnostic ChatGPT tab after browser handoff.");
+        diagnosticTargetId = created.targetId;
         const deadline = Date.now() + 10_000;
         let diagnostic: { targetId: string; type: string; url: string; title?: string } | undefined;
         let priorUrl = "";
@@ -428,7 +460,12 @@ export function createReviewerBrowserController(input: {
         } catch { /* classify from another visible ChatGPT tab if one exists */ }
         finally { if (sessionId) await chrome.cdp.send("Target.detachFromTarget", { sessionId }).catch(() => undefined); }
       }
-      const targets = candidates.map(({ targetId, url, title }) => ({ targetId, url: url.slice(0, 500), title: (title ?? "").slice(0, 160) }));
+      if (diagnosticTargetId && chrome.attachedExternal) {
+        await chrome.cdp.send("Target.closeTarget", { targetId: diagnosticTargetId }).catch(() => undefined);
+      }
+      const targets = candidates
+        .filter((candidate) => !(diagnosticTargetId && chrome.attachedExternal && candidate.targetId === diagnosticTargetId))
+        .map(({ targetId, url, title }) => ({ targetId, url: url.slice(0, 500), title: (title ?? "").slice(0, 160) }));
       if (authenticated) {
         // P1.3 / P1 #3: Atomically increment provider-scoped auth_revision and commit authenticated state under generation CAS.
         const authedProvider = profiles.completeProviderAuthentication({
@@ -636,6 +673,7 @@ export function createReviewerBrowserController(input: {
         cdp: chrome.cdp,
         browserGeneration: profile.generation,
         expectedProjectKey,
+        background: chrome.attachedExternal === true,
         binding: {
           profileId: profile.id,
           reviewThreadId: thread.id,
@@ -754,7 +792,10 @@ export function createReviewerBrowserController(input: {
     }
     if (!processes.has(profile.id)) profile = await startProfile(profile.id);
     const chrome = processes.get(profile.id)!;
-    const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", { url: initialUrl });
+    const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", {
+      url: initialUrl,
+      ...(chrome.attachedExternal ? { background: true } : {}),
+    });
     const targetId = typeof created.targetId === "string" ? created.targetId : "";
     if (!targetId) throw new BrowserReadinessError("browser_transport_failed");
     const attached = await chrome.cdp.send<{ sessionId?: string }>("Target.attachToTarget", { targetId, flatten: true });
@@ -919,7 +960,10 @@ export function createReviewerBrowserController(input: {
     let resolvedTargetId = targetId?.trim();
     let createdTemporary = false;
     if (!resolvedTargetId) {
-      const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", { url: initialUrl });
+      const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", {
+        url: initialUrl,
+        ...(chrome.attachedExternal ? { background: true } : {}),
+      });
       resolvedTargetId = typeof created.targetId === "string" ? created.targetId : "";
       if (!resolvedTargetId) throw new BrowserReadinessError("browser_transport_failed");
       createdTemporary = true;

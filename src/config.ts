@@ -71,6 +71,8 @@ export interface ServerConfig {
   deploymentProfile: "workspace_only" | "acp_enabled" | "webui_supervised";
   /** Optional explicit Chromium executable for private reviewer browser profiles. */
   reviewBrowserChromePath?: string;
+  /** Optional user-data-dir of an already-running official Chrome with loopback DevToolsActivePort (detach-only, never closes the user's browser). */
+  reviewBrowserAttachUserDataDir?: string;
   /**
    * P0 #9: secret Kontrol presents to ADAPTERS on outbound /runs, cancel, and
    * probe calls. Distinct from acpSharedSecret (legacy operator ingress) so
@@ -880,6 +882,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       throw new Error(`Invalid KONTROL_DEPLOYMENT_PROFILE "${env.KONTROL_DEPLOYMENT_PROFILE}": expected "workspace_only", "acp_enabled", or "webui_supervised".`);
     })(),
     reviewBrowserChromePath: env.KONTROL_REVIEW_BROWSER_CHROME_PATH?.trim() || undefined,
+    reviewBrowserAttachUserDataDir: env.KONTROL_REVIEW_BROWSER_ATTACH_USER_DATA_DIR?.trim()
+      || files.config.reviewBrowserAttachUserDataDir?.trim()
+      || undefined,
     // P0 #9: outbound adapter credential; falls back to the legacy shared
     // secret only for backward compatibility.
     acpAdapterSecret: env.KONTROL_ACP_ADAPTER_SECRET ?? env.KONTROL_ACP_SHARED_SECRET,

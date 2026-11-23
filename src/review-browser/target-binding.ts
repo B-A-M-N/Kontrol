@@ -186,6 +186,7 @@ export async function restoreReviewerTarget(input: {
   binding: ReviewerTabBinding;
   browserGeneration: number;
   expectedProjectKey?: string;
+  background?: boolean;
 }): Promise<BoundReviewerTarget> {
   if (!input.binding.conversationUrl || !input.binding.conversationKey || !input.binding.reviewThreadId) {
     throw new ReviewerTargetError("recovery_required", "The reviewer conversation binding is incomplete.");
@@ -245,7 +246,10 @@ export async function restoreReviewerTarget(input: {
     target = matches[0];
   }
   if (!target) {
-    const created = await input.cdp.send<{ targetId?: string }>("Target.createTarget", { url: canonical.url });
+    const created = await input.cdp.send<{ targetId?: string }>("Target.createTarget", {
+      url: canonical.url,
+      ...(input.background ? { background: true } : {}),
+    });
     if (typeof created.targetId !== "string") throw new ReviewerTargetError("no_target", "Chromium could not restore the exact reviewer conversation.");
     target = await waitForExactTarget({
       cdp: input.cdp,

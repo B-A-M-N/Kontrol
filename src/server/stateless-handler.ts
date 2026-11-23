@@ -226,23 +226,51 @@ export async function handleModernMcpHttpRequest(
     }
     releaseAdmission = acquired;
 
+    const isWebUiReviewer = connectionContext.authSource === "webui_reviewer_token"
+      && connectionContext.authenticatedPrincipalId === "webui-reviewer";
     const handler = createMcpHandler(
-      () => deps.createServerForSession(contextForModernRequest, (_sessionId, handshake) => {
-        if (!catalogIdentity) return;
-        if (!acknowledgementMap.has(catalogIdentity) && acknowledgementMap.size >= 256) {
-          const oldest = acknowledgementMap.keys().next().value as string | undefined;
-          if (oldest !== undefined) acknowledgementMap.delete(oldest);
-        }
-        acknowledgementMap.set(catalogIdentity, handshake.status === "accepted");
-        logEvent(deps.config.logging, handshake.status === "accepted" ? "info" : "warn", "mcp_modern_tool_catalog_handshake", {
-          requestId,
-          status: handshake.status,
-          serverCatalogSha256: handshake.serverCatalogSha256,
-          hostCatalogSha256: handshake.hostCatalogSha256,
-          toolCount: handshake.toolCount,
-          reason: handshake.reason,
-        });
-      }),
+      () => deps.createServerForSession(
+        contextForModernRequest,
+        (_sessionId, handshake) => {
+          if (isWebUiReviewer) {
+            deps.onWebUiModernCatalogEvent?.({
+              kind: handshake.status === "accepted" ? "handshake_accepted" : "handshake_rejected",
+              serverVersion: handshake.serverVersion,
+              serverCatalogSha256: handshake.serverCatalogSha256,
+              toolCount: handshake.toolCount,
+              observedAt: handshake.acceptedAt,
+              observedAtMs: Date.now(),
+            });
+          }
+          if (!catalogIdentity) return;
+          if (!acknowledgementMap.has(catalogIdentity) && acknowledgementMap.size >= 256) {
+            const oldest = acknowledgementMap.keys().next().value as string | undefined;
+            if (oldest !== undefined) acknowledgementMap.delete(oldest);
+          }
+          acknowledgementMap.set(catalogIdentity, handshake.status === "accepted");
+          logEvent(deps.config.logging, handshake.status === "accepted" ? "info" : "warn", "mcp_modern_tool_catalog_handshake", {
+            requestId,
+            status: handshake.status,
+            serverCatalogSha256: handshake.serverCatalogSha256,
+            hostCatalogSha256: handshake.hostCatalogSha256,
+            toolCount: handshake.toolCount,
+            reason: handshake.reason,
+          });
+        },
+        (_sessionId, discovery) => {
+          if (isWebUiReviewer && discovery.webuiAutomation) {
+            deps.onWebUiModernCatalogEvent?.({
+              kind: "discovered_current",
+              serverVersion: discovery.serverVersion,
+              serverCatalogSha256: discovery.serverCatalogSha256,
+              toolCount: discovery.toolCount,
+              requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+              observedAt: discovery.observedAt,
+              observedAtMs: Date.now(),
+            });
+          }
+        },
+      ),
       { legacy: "reject", bus: modernEventBus(deps) },
     );
     closeModernHandler = () => { void handler.close(); };

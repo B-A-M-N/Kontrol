@@ -126,6 +126,7 @@ function hermesCheckEnvironment() {
   return buildToolEnvironment(process.env, {
     overrides: {
       HERMES_AGENT_ROOT,
+      PYTHONDONTWRITEBYTECODE: "1",
       PYTHONPATH: withHermesPythonPath(process.env.PYTHONPATH),
     },
   });
@@ -837,6 +838,7 @@ async function handle(req, res) {
           HERMES_AGENT_ROOT: "/opt/kontrol/hermes-runtime",
           HERMES_HOME: run.hermesSessionHome ? "/opt/kontrol/hermes-session" : "/tmp/home/.hermes",
           ...(hermesPythonRuntimeRoot ? { PYTHONHOME: hermesPythonRuntimeRoot } : {}),
+          PYTHONDONTWRITEBYTECODE: "1",
           PYTHONPATH: hermesReadOnlyPythonPath(),
           PATH: `/opt/kontrol/bin:/opt/kontrol/hermes-bin:/usr/local/bin:/usr/bin:/bin`,
           KONTROL_WORKSPACE_SESSION_ID: run.workspaceSessionId || "",
@@ -895,6 +897,7 @@ async function handle(req, res) {
           HERMES_AGENT_ROOT: "/opt/kontrol/hermes-runtime",
           HERMES_HOME: "/tmp/home/.hermes",
           ...(hermesPythonRuntimeRoot ? { PYTHONHOME: hermesPythonRuntimeRoot } : {}),
+          PYTHONDONTWRITEBYTECODE: "1",
           PYTHONPATH: hermesReadOnlyPythonPath(),
           PATH: "/opt/kontrol/bin:/opt/kontrol/hermes-bin:/usr/local/bin:/usr/bin:/bin",
         },
@@ -928,6 +931,7 @@ async function handle(req, res) {
         env: {
           HERMES_AGENT_ROOT: "/opt/kontrol/hermes-runtime",
           ...(hermesPythonRuntimeRoot ? { PYTHONHOME: hermesPythonRuntimeRoot } : {}),
+          PYTHONDONTWRITEBYTECODE: "1",
           PYTHONPATH: hermesReadOnlyPythonPath(),
           PATH: "/opt/kontrol/bin:/opt/kontrol/hermes-bin:/usr/local/bin:/usr/bin:/bin",
         },
@@ -984,6 +988,7 @@ async function handle(req, res) {
       ...safeEnv(),
       HERMES_AGENT_ROOT,
       ...(run.hermesSessionHome ? { HERMES_HOME: run.hermesSessionHome } : {}),
+      PYTHONDONTWRITEBYTECODE: "1",
       PYTHONPATH: withHermesPythonPath(process.env.PYTHONPATH),
       KONTROL_WORKSPACE_SESSION_ID: run.workspaceSessionId || "",
       KONTROL_WORK_SESSION_ID: run.workSessionId || "",
@@ -2157,6 +2162,7 @@ function resolveHermesPython() {
       env: buildToolEnvironment(process.env, {
         overrides: {
           HERMES_AGENT_ROOT,
+          PYTHONDONTWRITEBYTECODE: "1",
           PYTHONPATH: withHermesPythonPath(process.env.PYTHONPATH),
         },
       }),

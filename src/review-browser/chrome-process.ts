@@ -19,6 +19,10 @@ export interface OwnedChrome {
   launchDiagnostics: { product: string; remoteDebuggingEnabled: boolean; stderr: string };
   cdp: CdpClient;
   reused: boolean;
+  /** True when attached to a user-owned existing Chrome instance via loopback DevToolsActivePort.
+   * Attached instances are detach-only: Kontrol NEVER sends Browser.close or SIGTERM to them,
+   * and opens helper/fresh tabs in the background so it never steals focus or spawns popups. */
+  attachedExternal?: boolean;
   detach(): Promise<void>;
   close(): Promise<void>;
 }
@@ -546,4 +550,69 @@ export async function launchOrReconnectChrome(options: ChromeProcessOptions): Pr
       },
     };
   }
+}
+
+export interface AttachExistingChromeOptions {
+  userDataDir: string;
+  generation: number;
+  startupTimeoutMs?: number;
+}
+
+/**
+ * Attach Kontrol's native WebSocket CDP client directly to an already-running
+ * user-owned official Google Chrome via its loopback DevToolsActivePort file
+ * (e.g. Chrome's built-in `chrome://inspect/#remote-debugging`).
+ *
+ * Strictly loopback-only and detach-only: never modifies user-data-dir
+ * permissions, never sends Browser.close or SIGTERM, and never spawns a
+ * duplicate Chrome process.
+ */
+export async function attachExistingOfficialChrome(options: AttachExistingChromeOptions): Promise<OwnedChrome> {
+  const userDataDir = resolve(options.userDataDir);
+  const stat = await lstat(userDataDir);
+  if (!stat.isDirectory() || stat.isSymbolicLink()) {
+    throw new Error("Attached Chrome user-data-dir must be a real directory, not a symlink.");
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    throw new Error("Attached Chrome user-data-dir belongs to another local user.");
+  }
+  const endpoint = await readDebugEndpoint(userDataDir);
+  if (!endpoint) {
+    throw new Error(
+      `No DevToolsActivePort found in ${userDataDir}; enable remote debugging in your running Chrome (chrome://inspect/#remote-debugging).`,
+    );
+  }
+  const cdp = await new CdpClient(endpoint, options.startupTimeoutMs ?? 30_000).connect();
+  let version: Record<string, unknown>;
+  try {
+    version = await cdp.send<Record<string, unknown>>("Browser.getVersion", {}, undefined, options.startupTimeoutMs ?? 30_000);
+    if (typeof version.product !== "string" || !/Chrome|Chromium/i.test(version.product)) {
+      throw new Error("Attached CDP endpoint is not a verified Chrome browser.");
+    }
+  } catch (error) {
+    await cdp.close().catch(() => undefined);
+    throw error;
+  }
+  let stopped = false;
+  const detachOnly = async () => {
+    if (stopped) return;
+    stopped = true;
+    await cdp.close().catch(() => undefined);
+  };
+  return {
+    profileDirectory: userDataDir,
+    generation: options.generation,
+    version,
+    launchDiagnostics: {
+      product: String(version.product ?? "unknown"),
+      remoteDebuggingEnabled: true,
+      stderr: "attached_existing_chrome",
+    },
+    cdp,
+    reused: true,
+    attachedExternal: true,
+    detach: detachOnly,
+    // Attached user-owned Chrome: NEVER close or kill the user's browser!
+    close: detachOnly,
+  };
 }

@@ -78,6 +78,15 @@ export interface McpHttpDeps {
   readonly recordFreshInitialization?: (reconnected: boolean, durationMs?: number) => void;
   readonly recordMcpConnectionEvent?: (event: { kind: string; sessionId?: string; requestId?: string; operationId?: string; requestKind?: string; toolName?: string; failureClass?: string; durationMs?: number }) => void;
   readonly onWebUiToolSurfaceQualified?: () => void;
+  readonly onWebUiModernCatalogEvent?: (event: {
+    kind: "discovered_current" | "handshake_accepted" | "handshake_rejected";
+    serverVersion: string;
+    serverCatalogSha256?: string;
+    toolCount?: number;
+    requiredProtocolToolsPresent?: boolean;
+    observedAt: string;
+    observedAtMs: number;
+  }) => void;
   readonly workspaceAppResourceMetrics: { currentHashed: number; previousHashed: number; staleHashMisses: number; openAiCompatibility: number; legacyKontrol: number; devDesktopMigration: number };
   trackSocketAbort(socket: Socket, controller: AbortController): () => void;
   bearerAuth(): ((req: Request, res: Response, next: (error?: unknown) => void) => void) | undefined;
@@ -109,6 +118,14 @@ export interface McpHttpDeps {
       toolCount?: number;
       acceptedAt: string;
       reason?: string;
+    }) => void,
+    onToolCatalogDiscovered?: (sessionId: string | undefined, discovery: {
+      serverVersion: string;
+      serverCatalogSha256: string;
+      toolCount: number;
+      requiredProtocolToolsPresent: boolean;
+      webuiAutomation: boolean;
+      observedAt: string;
     }) => void,
   ): McpServer;
   supervisorWake(workSessionId: string): void;

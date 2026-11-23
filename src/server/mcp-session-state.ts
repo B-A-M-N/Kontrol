@@ -98,6 +98,16 @@ export interface McpSessionState {
     acceptedAt?: string;
     reason?: string;
   };
+  /** Standards-compatible MCP tools/list discovery receipt (distinct from host catalog-ack acceptance). */
+  toolCatalogDiscovery?: {
+    status: "discovered_current";
+    serverVersion: string;
+    serverCatalogSha256: string;
+    toolCount: number;
+    requiredProtocolToolsPresent: boolean;
+    observedAt: string;
+    observedAtMs: number;
+  };
   catalogRefresh?: {
     initializedPulseAttempted: boolean;
     getStreamPulseAttempted: boolean;

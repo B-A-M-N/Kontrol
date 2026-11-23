@@ -392,7 +392,14 @@ export async function runWebUiStatus(
   webuiTransportReady: boolean;
   /** Compatibility alias for `serverReachable`. */
   serverOnline: boolean;
-  readyz?: { ready: boolean; signals?: Record<string, boolean>; failures?: string[]; buildId?: string; webuiSubjectFingerprint?: string };
+  readyz?: {
+    ready: boolean;
+    toolSurfaceAssurance?: "qualified" | "discovered_current" | "incompatible" | "unknown";
+    signals?: Record<string, boolean>;
+    failures?: string[];
+    buildId?: string;
+    webuiSubjectFingerprint?: string;
+  };
 }> {
   const files = loadKontrolFiles(env);
   const cfgForState = (() => {
@@ -424,7 +431,14 @@ export async function runWebUiStatus(
 
   let webuiProbeAuthorized = false;
   let webuiTransportReady = false;
-  let readyz: { ready: boolean; signals?: Record<string, boolean>; failures?: string[]; buildId?: string; webuiSubjectFingerprint?: string } | undefined;
+  let readyz: {
+    ready: boolean;
+    toolSurfaceAssurance?: "qualified" | "discovered_current" | "incompatible" | "unknown";
+    signals?: Record<string, boolean>;
+    failures?: string[];
+    buildId?: string;
+    webuiSubjectFingerprint?: string;
+  } | undefined;
   if (secretConfigured) {
     try {
       const res = await fetch(readyzUrl, {
@@ -437,6 +451,7 @@ export async function runWebUiStatus(
         const json = await res.json() as any;
         readyz = {
           ready: json.ready === true,
+          toolSurfaceAssurance: typeof json.toolSurfaceAssurance === "string" ? json.toolSurfaceAssurance : undefined,
           signals: json.signals,
           failures: json.failures,
           buildId: typeof json.buildId === "string" ? json.buildId : undefined,
@@ -694,6 +709,9 @@ export async function runWebUiCommand(args: string[]): Promise<void> {
       console.log(`  Qualification:             ${status.qualified ? "qualified" : "missing"}`);
       if (status.readyz) {
         console.log(`  Readiness probe:           ${status.readyz.ready ? "READY" : "NOT READY"}`);
+        if (status.readyz.toolSurfaceAssurance) {
+          console.log(`  Tool surface assurance:    ${status.readyz.toolSurfaceAssurance}`);
+        }
         if (status.readyz.failures && status.readyz.failures.length > 0) {
           console.log(`  Failures:\n${status.readyz.failures.map((f) => `    - ${f}`).join("\n")}`);
         }

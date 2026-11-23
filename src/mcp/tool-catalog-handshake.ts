@@ -4,6 +4,12 @@ import { z } from "zod/v4";
 export const TOOL_CATALOG_ACK_METHOD = "notifications/experimental/kontrol/tool-catalog-accepted";
 export const TOOL_CATALOG_ACK_CAPABILITY = "kontrol.dev/tool-catalog-ack-v1";
 
+export type WebUiToolSurfaceAssurance =
+  | "qualified"
+  | "discovered_current"
+  | "incompatible"
+  | "unknown";
+
 export interface ToolCatalogFingerprint {
   sha256: string;
   toolCount: number;

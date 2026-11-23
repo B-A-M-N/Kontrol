@@ -99,16 +99,18 @@ export function createReviewerTurnDispatcher(input: {
    */
   hasRequiredToolSurface?: (protocol: string, workSessionId: string) => boolean;
   /**
-   * Three-state tool-catalog assurance (P0-15):
-   * - `qualified`: recent authenticated reviewer session acknowledged current catalog -> dispatch
+   * Four-state tool-catalog assurance:
+   * - `qualified`: explicit catalog-ack accepted OR current real webui_round_trip receipt -> dispatch
+   * - `discovered_current`: recent authenticated webui_reviewer_token session completed tools/list
+   *   for the exact current toolSurfaceVersion & catalog fingerprint -> dispatch (not `accepted`)
    * - `incompatible`: explicit mismatch / missing required tools -> suspend `webui_tool_surface_unavailable`
-   * - `unknown`: insufficient evidence yet -> allow wake (settlement still requires exact MCP tool)
+   * - `unknown`: insufficient evidence yet -> allow wake unless `requireQualifiedToolSurface` is true
    */
-  checkToolSurfaceAssurance?: (protocol: string, workSessionId: string) => "qualified" | "incompatible" | "unknown";
+  checkToolSurfaceAssurance?: (protocol: string, workSessionId: string) => "qualified" | "discovered_current" | "incompatible" | "unknown";
   /**
    * When true (e.g. `deploymentProfile === "webui_supervised"`), BOTH `"unknown"`
    * and `"incompatible"` tool-surface states suspend dispatch until a live
-   * `webui_reviewer_token` session completes a current catalog handshake.
+   * `webui_reviewer_token` session discovers or acknowledges the current catalog.
    */
   requireQualifiedToolSurface?: boolean;
   /**
@@ -189,7 +191,7 @@ export function createReviewerTurnDispatcher(input: {
       if (input.checkToolSurfaceAssurance) {
         const assurance = input.checkToolSurfaceAssurance(protocol, workSessionId);
         return input.requireQualifiedToolSurface
-          ? assurance !== "qualified"
+          ? (assurance !== "qualified" && assurance !== "discovered_current")
           : assurance === "incompatible";
       }
       if (input.hasRequiredToolSurface) {

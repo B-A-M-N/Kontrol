@@ -28,7 +28,7 @@ export type ReadinessCheck = {
     defaultBrowserProfileExists?: boolean;
     defaultBrowserProfileAuthState?: string;
     webuiProjectAdapterAvailable?: boolean;
-    webuiToolSurfaceAssurance?: "qualified" | "incompatible" | "unknown";
+    webuiToolSurfaceAssurance?: "qualified" | "discovered_current" | "incompatible" | "unknown";
     webuiToolSurfaceQualified?: boolean;
     webuiSupervisorTransportReady?: boolean;
     browserAutomationConfigured?: boolean;
@@ -70,7 +70,7 @@ export interface ReadinessDeps {
     defaultBrowserProfileConfigured: boolean;
     defaultBrowserProfileExists: boolean;
     defaultBrowserProfileAuthState?: string;
-    toolSurfaceAssurance: "qualified" | "incompatible" | "unknown";
+    toolSurfaceAssurance: "qualified" | "discovered_current" | "incompatible" | "unknown";
   };
   /** Qualification is NOT readiness. These hooks consult durable, build-bound
    * receipts produced by live UATs; absent hooks mean unqualified. */
@@ -251,13 +251,15 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
     toolSurfaceAssurance: "unknown" as const,
   };
   const webuiToolSurfaceQualified = webuiTransport.toolSurfaceAssurance === "qualified";
+  const webuiToolSurfaceReady = webuiToolSurfaceQualified
+    || webuiTransport.toolSurfaceAssurance === "discovered_current";
   const webuiSupervisorTransportReady = Boolean(
     webuiReviewerCredentialConfigured
     && webuiTransport.browserControllerAvailable
     && webuiTransport.projectAdapterAvailable
     && webuiTransport.defaultBrowserProfileExists
     && webuiTransport.defaultBrowserProfileAuthState === "authenticated"
-    && webuiToolSurfaceQualified,
+    && webuiToolSurfaceReady,
   );
   const webuiSupervisorReady = Boolean(
     coreReady

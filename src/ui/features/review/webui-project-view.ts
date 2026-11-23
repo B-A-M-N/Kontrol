@@ -13,7 +13,7 @@ export interface WebUiProjectDiagnosticsInput {
   browserProfileId?: string;
   browserAuthState?: string;
   browserAuthRevision?: number;
-  toolSurfaceAssurance?: "qualified" | "incompatible" | "unknown";
+  toolSurfaceAssurance?: "qualified" | "discovered_current" | "incompatible" | "unknown";
   conversationMode?: "isolated_review" | "persistent_project_thread" | "pinned_conversation";
   activeDeliveryId?: string;
   activeDeliveryState?: string;
@@ -93,9 +93,13 @@ export function buildWebUiProjectDiagnosticsView(
   } else if (b.accountIdentityAssurance !== "verified") {
     setupStatus = "webui_project_stale";
     summary = "WebUI Project account identity is not positively verified; refresh/reverify in the authenticated browser profile.";
-  } else if (input.toolSurfaceAssurance && input.toolSurfaceAssurance !== "qualified") {
+  } else if (
+    input.toolSurfaceAssurance
+    && input.toolSurfaceAssurance !== "qualified"
+    && input.toolSurfaceAssurance !== "discovered_current"
+  ) {
     setupStatus = "webui_project_unavailable";
-    summary = `WebUI MCP tool surface is "${input.toolSurfaceAssurance}"; automatic supervision requires a qualified WebUI reviewer catalog handshake.`;
+    summary = `WebUI MCP tool surface is "${input.toolSurfaceAssurance}"; automatic supervision requires a current WebUI reviewer catalog discovery or qualified handshake.`;
   } else {
     setupStatus = "webui_project_ready";
     summary = `WebUI Project "${b.webuiProjectTitle ?? b.webuiProjectKey ?? b.id}" is verified and ready.`;
@@ -172,6 +176,7 @@ export function diagnosticsFromWebUiProjectSummary(
       ? summary.browserAuthRevision
       : binding?.verifiedAuthRevision,
     toolSurfaceAssurance: summary.toolSurfaceAssurance === "qualified"
+      || summary.toolSurfaceAssurance === "discovered_current"
       || summary.toolSurfaceAssurance === "incompatible"
       || summary.toolSurfaceAssurance === "unknown"
       ? summary.toolSurfaceAssurance

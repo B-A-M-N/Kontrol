@@ -44,6 +44,7 @@ import {
   TOOL_CATALOG_ACK_METHOD,
   TOOL_CATALOG_ACK_CAPABILITY,
   ToolCatalogAcceptedNotificationSchema,
+  WEBUI_PROTOCOL_TOOL_REQUIREMENTS,
   type ToolCatalogFingerprint,
 } from "./tool-catalog-handshake.js";
 import {
@@ -214,6 +215,14 @@ export function createMcpServer(
   goalStore?: GoalStore,
   webuiProjectService?: import("../webui-projects/service.js").WebUiProjectService,
   webuiReviewBootstrap?: import("../webui-projects/types.js").WebUiReviewBootstrap,
+  onToolCatalogDiscovered?: (sessionId: string | undefined, discovery: {
+    serverVersion: string;
+    serverCatalogSha256: string;
+    toolCount: number;
+    requiredProtocolToolsPresent: boolean;
+    webuiAutomation: boolean;
+    observedAt: string;
+  }) => void,
 ): McpServer {
   // note: parameters remain in declared order; scheduledJobs precedes reviewRoutes.
   const serverConstructionStartedAt = performance.now();
@@ -326,11 +335,30 @@ export function createMcpServer(
   }) as typeof server.registerTool;
 
   let toolCatalogFingerprint: ToolCatalogFingerprint | undefined = connectionContext?.toolCatalogFingerprint;
+  const requiredWebUiProtocolTools = [...new Set(Object.values(WEBUI_PROTOCOL_TOOL_REQUIREMENTS).flat())];
   const toolListDescriptorObservation = observeToolListDescriptors(
     server,
     ListToolsRequestSchema,
     (descriptor) => {
       toolCatalogFingerprint = fingerprintToolCatalog(descriptor);
+      if (toolCatalogFingerprint && onToolCatalogDiscovered) {
+        const listedNames = new Set(
+          Array.isArray((descriptor as { tools?: unknown[] } | undefined)?.tools)
+            ? ((descriptor as { tools: Array<{ name?: unknown }> }).tools)
+              .map((tool) => (typeof tool?.name === "string" ? tool.name : ""))
+              .filter(Boolean)
+            : [],
+        );
+        const requiredProtocolToolsPresent = requiredWebUiProtocolTools.every((name) => listedNames.has(name));
+        onToolCatalogDiscovered(connectionContext?.mcpSessionId, {
+          serverVersion: mcpToolSurface.version,
+          serverCatalogSha256: toolCatalogFingerprint.sha256,
+          toolCount: toolCatalogFingerprint.toolCount,
+          requiredProtocolToolsPresent,
+          webuiAutomation: isWebUiAutomation,
+          observedAt: new Date().toISOString(),
+        });
+      }
     },
   );
   const toolListCacheInstallation = installCachedToolList(
