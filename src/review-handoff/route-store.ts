@@ -351,7 +351,6 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
       const requestedSettlementMode = input.settlementMode ?? "reviewer_only";
       const requestedPurpose = input.purpose ?? "review_loop";
       const requestedProfileId = requestedTransport === "native_cdp" ? input.browserProfileId : undefined;
-      if (requestedTransport === "native_cdp" && !requestedProfileId) throw new Error("Native CDP review delivery requires an explicitly selected browser profile.");
       let requestedProvider: WebUiProviderId = (input.webuiProvider?.trim().toLowerCase() || "chatgpt") as WebUiProviderId;
       if (input.webuiProvider !== undefined && !input.webuiProvider.trim()) {
         throw new Error("webuiProvider must be a non-empty provider identifier when supplied.");
@@ -380,17 +379,23 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         }
         requestedProvider = checked.binding.provider;
       }
-      const assertSettlementMode = (settlementMode: ReviewSettlementMode, transport: ReviewDeliveryTransport, purpose: ReviewRoutePurpose, provider: WebUiProviderId): void => {
+      const assertSettlementMode = (settlementMode: ReviewSettlementMode, transport: ReviewDeliveryTransport, purpose: ReviewRoutePurpose): void => {
         if (settlementMode !== "delivery_scoped_client") return;
-        if (transport !== "native_cdp" || purpose !== "review_loop" || provider !== "chatgpt") {
-          throw new Error("delivery_scoped_client settlement requires native_cdp delivery, review_loop purpose, and the ChatGPT WebUI provider.");
+        if (transport !== "native_cdp" || purpose !== "review_loop") {
+          throw new Error("delivery_scoped_client settlement requires native_cdp delivery and review_loop purpose.");
         }
       };
-      assertSettlementMode(requestedSettlementMode, requestedTransport, requestedPurpose, requestedProvider);
       const now = new Date().toISOString();
       const configured = database.sqlite.transaction((): ReviewRoute => {
         const existing = getRouteBySession(input.workSessionId);
         if (!existing) {
+          // Creation validates the fully resolved request/default tuple. Do
+          // not apply these defaults to an update: omitted route properties
+          // inherit the existing durable route below.
+          if (requestedTransport === "native_cdp" && !requestedProfileId) {
+            throw new Error("Native CDP review delivery requires an explicitly selected browser profile.");
+          }
+          assertSettlementMode(requestedSettlementMode, requestedTransport, requestedPurpose);
           const id = `route_${randomUUID()}`;
           const insertResult = database.db.insert(reviewRoutes).values({
             id,
@@ -442,7 +447,7 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         const nextProvider: WebUiProviderId = input.webuiProjectBindingId
           ? requestedProvider
           : ((input.webuiProvider?.trim().toLowerCase() || existing.webuiProvider || "chatgpt") as WebUiProviderId);
-        assertSettlementMode(nextSettlementMode, nextTransport, nextPurpose, nextProvider);
+        assertSettlementMode(nextSettlementMode, nextTransport, nextPurpose);
         const changedTransport = nextTransport !== existing.deliveryTransport
           || nextSettlementMode !== (existing.settlementMode ?? "reviewer_only")
           || nextPurpose !== existing.purpose

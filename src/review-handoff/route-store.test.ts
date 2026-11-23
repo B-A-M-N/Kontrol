@@ -39,10 +39,64 @@ try {
     settlementMode: "delivery_scoped_client",
   });
   assert.equal(clientSettlementRoute.settlementMode, "delivery_scoped_client", "client capability issuance requires an explicit route opt-in");
+  db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values ('wsess-route-update-native', 'ws-route', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run();
+  const nativeReviewerOnly = routes.configure({
+    workSessionId: "wsess-route-update-native", ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+    enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+    purpose: "review_loop", deliveryTransport: "native_cdp", browserProfileId: "existing-chatgpt-profile",
+    webuiProvider: "chatgpt", settlementMode: "reviewer_only",
+  });
+  const upgradedSettlement = routes.configure({
+    workSessionId: "wsess-route-update-native", ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+    enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+    settlementMode: "delivery_scoped_client", expectedRevision: nativeReviewerOnly.revision,
+  });
+  assert.equal(upgradedSettlement.settlementMode, "delivery_scoped_client", "partial update inherits the existing native-CDP review-loop tuple");
+  assert.equal(upgradedSettlement.deliveryTransport, "native_cdp");
+  assert.equal(upgradedSettlement.purpose, "review_loop");
+  assert.equal(upgradedSettlement.webuiProvider, "chatgpt");
+  assert.equal(upgradedSettlement.browserProfileId, "existing-chatgpt-profile", "omitted browser profile is inherited");
+  assert.throws(() => routes.configure({
+    workSessionId: "wsess-route-update-native", ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+    enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+    settlementMode: "reviewer_only", expectedRevision: nativeReviewerOnly.revision,
+  }), /revision conflict/i, "compare-and-swap still rejects a stale route revision");
+
+  const createUpdateFixture = (workSessionId: string, overrides: { purpose?: "review_loop" | "supervisor_transport"; deliveryTransport?: "mcp_app" | "native_cdp"; browserProfileId?: string; webuiProvider?: string }) => {
+    db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values (?, 'ws-route', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run(workSessionId);
+    return routes.configure({
+      workSessionId, ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+      enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+      ...overrides,
+    });
+  };
+  const existingMcp = createUpdateFixture("wsess-route-update-mcp", { deliveryTransport: "mcp_app" });
+  assert.throws(() => routes.configure({
+    workSessionId: existingMcp.workSessionId, ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+    enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+    settlementMode: "delivery_scoped_client", expectedRevision: existingMcp.revision,
+  }), /delivery_scoped_client settlement requires native_cdp/i, "an existing MCP App route cannot opt in without switching transport");
+  const existingSupervisor = createUpdateFixture("wsess-route-update-supervisor", {
+    purpose: "supervisor_transport", deliveryTransport: "native_cdp", browserProfileId: "supervisor-profile",
+  });
+  assert.throws(() => routes.configure({
+    workSessionId: existingSupervisor.workSessionId, ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+    enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+    settlementMode: "delivery_scoped_client", expectedRevision: existingSupervisor.revision,
+  }), /delivery_scoped_client settlement requires native_cdp delivery and review_loop purpose/i, "supervisor routes remain ineligible");
+  const existingGemini = createUpdateFixture("wsess-route-update-gemini", {
+    deliveryTransport: "native_cdp", browserProfileId: "gemini-profile", webuiProvider: "gemini",
+  });
+  const geminiSettlement = routes.configure({
+    workSessionId: existingGemini.workSessionId, ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+    enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+    settlementMode: "delivery_scoped_client", expectedRevision: existingGemini.revision,
+  });
+  assert.equal(geminiSettlement.webuiProvider, "gemini");
+  assert.equal(geminiSettlement.settlementMode, "delivery_scoped_client", "settlement authority is provider-neutral");
   for (const [workSessionId, invalid] of [
     ["wsess-client-route-mcp", { deliveryTransport: "mcp_app" }],
     ["wsess-client-route-supervisor", { purpose: "supervisor_transport" }],
-    ["wsess-client-route-gemini", { webuiProvider: "gemini" }],
   ] as const) {
     db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values (?, 'ws-route', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run(workSessionId);
     assert.throws(() => routes.configure({
@@ -50,7 +104,7 @@ try {
       enabled: true, mode: "isolated_review", maxReviewRounds: 2,
       purpose: "review_loop", deliveryTransport: "native_cdp", browserProfileId: "chatgpt-reviewer",
       settlementMode: "delivery_scoped_client", ...invalid,
-    }), /delivery_scoped_client settlement requires native_cdp delivery, review_loop purpose, and the ChatGPT WebUI provider/i);
+    }), /delivery_scoped_client settlement requires native_cdp delivery and review_loop purpose/i);
   }
 
   const h1 = routes.createHandoff({
