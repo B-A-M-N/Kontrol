@@ -457,6 +457,65 @@ for (const flag of ["-v", "--version"]) {
   assert.equal(off.status, 0);
   assert.match(off.stdout, /disabled/);
 
+  // Canonical workspace -> WebUI Project binding resolution in `kontrol review-loop on`:
+  // when a verified workspace Project binding exists and `--mode` is omitted, CLI
+  // attaches the Project binding/provider/revision and uses persistent_project_thread.
+  const boundSeedScript = `
+    const { openDatabase } = await import("./src/db/client.js");
+    const { createWebUiProjectBindingStore } = await import("./src/webui-projects/store.js");
+    const db = openDatabase(${JSON.stringify(stateDir)});
+    const now = new Date().toISOString();
+    db.sqlite.prepare("insert into workspace_projects (id, canonical_root, created_at, last_used_at) values ('wproj_cli_bound', '/tmp/cli-bound-repo', ?, ?)").run(now, now);
+    db.sqlite.prepare("insert into workspace_sessions (id, project_id, root, status, mode, managed, created_at, last_used_at) values ('wss_cli_bound', 'wproj_cli_bound', '/tmp/cli-bound-repo', 'active', 'checkout', 'false', ?, ?)").run(now, now);
+    db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values ('ws_cli_bound', 'wss_cli_bound', 'test', 'in_progress', ?, ?)").run(now, now);
+    db.sqlite.prepare("insert into review_browser_profiles (id, owner_principal_id, browser_engine, mode, status, auth_state, auth_revision, generation, created_at, updated_at) values ('prof-cli-cg', 'owner-1', 'chromium', 'headed', 'ready', 'authenticated', 1, 1, ?, ?)").run(now, now);
+    db.sqlite.prepare("insert into review_browser_provider_auth (profile_id, provider, auth_state, auth_revision, account_identity_sha256, account_identity_assurance, created_at, updated_at) values ('prof-cli-cg', 'chatgpt', 'authenticated', 1, ?, 'verified', ?, ?)").run("a".repeat(64), now, now);
+    const store = createWebUiProjectBindingStore(db);
+    const binding = store.createVerifiedBinding({
+      workspaceProjectId: "wproj_cli_bound",
+      browserProfileId: "prof-cli-cg",
+      provider: "chatgpt",
+      webuiProjectKey: "g-p-cli-bound-1",
+      webuiProjectUrl: "https://chatgpt.com/g/g-p-cli-bound-1/project",
+      contextPolicyVersion: 1,
+      contextPolicySha256: "b".repeat(64),
+      memoryMode: "project_only",
+      contextIsolationAssurance: "verified",
+      sharingStatus: "private",
+      verifiedAuthRevision: 1,
+      verifiedAccountIdentitySha256: "a".repeat(64),
+      accountIdentityAssurance: "verified",
+    });
+    console.log(JSON.stringify({ id: binding.id, revision: binding.revision }));
+    db.close();
+  `;
+  const boundSeed = spawnSync(process.execPath, ["--import", "tsx", "--eval", boundSeedScript, "dbseedbound"], { cwd: repositoryRoot, encoding: "utf8" });
+  assert.equal(boundSeed.status, 0, `bound review-loop seed must succeed; stderr: ${boundSeed.stderr}`);
+  const seededBinding = JSON.parse(boundSeed.stdout.trim()) as { id: string; revision: number };
+
+  const boundOn = runCli("review-loop", "on", "--session", "ws_cli_bound");
+  assert.equal(boundOn.status, 0, `bound review-loop on must exit 0; stderr: ${boundOn.stderr}`);
+  assert.match(boundOn.stdout, /persistent_project_thread/, "bound workspace must default to persistent_project_thread when --mode is omitted");
+
+  const boundStatus = runCli("review-loop", "status", "--session", "ws_cli_bound");
+  assert.equal(boundStatus.status, 0, `bound review-loop status must exit 0; stderr: ${boundStatus.stderr}`);
+  const boundParsed = JSON.parse(boundStatus.stdout) as {
+    status?: string;
+    mode?: string;
+    deliveryTransport?: string;
+    webuiProvider?: string;
+    browserProfileId?: string;
+    webuiProjectBindingId?: string;
+    webuiProjectBindingRevision?: number;
+  };
+  assert.equal(boundParsed.status, "active");
+  assert.equal(boundParsed.mode, "persistent_project_thread");
+  assert.equal(boundParsed.deliveryTransport, "native_cdp");
+  assert.equal(boundParsed.webuiProvider, "chatgpt");
+  assert.equal(boundParsed.browserProfileId, "prof-cli-cg");
+  assert.equal(boundParsed.webuiProjectBindingId, seededBinding.id);
+  assert.equal(boundParsed.webuiProjectBindingRevision, seededBinding.revision);
+
   rmSync(stateDir, { recursive: true, force: true });
 }
 

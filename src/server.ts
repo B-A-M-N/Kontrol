@@ -1234,6 +1234,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   // Server-owned authenticated WebUI readiness projection (P0 #1)
   app.get("/internal/webui-readyz", createWebUiReadinessHandler({
     config,
+    database: db,
     effectiveBuildId,
     workspaceAppBuildId: buildMeta.workspaceAppBuildId,
     currentToolSurfaceVersion,

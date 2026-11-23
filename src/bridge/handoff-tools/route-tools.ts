@@ -11,8 +11,8 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import type { BridgeConfig } from "../context.js";
 import { registerMutationAppTool } from "../app-tool.js";
-import { forbidden, isReviewer, reviewOwnerContextId, requireWorkSessionMutation, requireWorkSessionRead } from "../shared.js";
-import { resolveReviewContextForWorkspace } from "../../webui/review-context-resolver.js";
+import { forbidden, isReviewer, reviewClaimContextId, reviewOwnerContextId, reviewerThreadContextId, requireWorkSessionMutation, requireWorkSessionRead } from "../shared.js";
+import { configureAndAttachReviewRoute } from "../dispatch/review-route-activator.js";
 import { setRouteStatus } from "./shared.js";
 
 export function registerRouteTools(server: McpServer, config: BridgeConfig): void {
@@ -45,10 +45,12 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
       outputSchema: {
         routeId: z.string(),
         status: z.string(),
+        mode: z.string(),
         revision: z.number(),
         routeEpoch: z.number(),
         deliveryTransport: z.string(),
         settlementMode: z.string(),
+        reviewThreadId: z.string().optional(),
         webuiProvider: z.string().optional(),
         webuiProjectBindingId: z.string().optional(),
         webuiProjectBindingRevision: z.number().optional(),
@@ -70,68 +72,46 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
       if (access) return access;
       if (!routes) return { content: [{ type: "text" as const, text: "Review routing is unavailable." }], isError: true };
       try {
-        let effectiveBrowserProfileId = browserProfileId;
-        let effectiveProvider = webuiProvider;
-        let effectiveProjectBindingId = webuiProjectBindingId;
-        let effectiveProjectBindingRevision = webuiProjectBindingRevision;
-        let effectiveMode = mode;
-
-        if (deliveryTransport === "native_cdp") {
-          const ownerPrincipalId = config.principalId;
-          const workSession = config.workSessions.get(workSessionId);
-          if (config.db && workSession?.workspaceSessionId && (!effectiveProjectBindingId || !effectiveBrowserProfileId)) {
-            const resolved = resolveReviewContextForWorkspace({
-              database: config.db,
-              workspaceSessionId: workSession.workspaceSessionId,
-              requestedProvider: effectiveProvider,
-              requestedTransport: "native_cdp",
-              actingPrincipalId: ownerPrincipalId,
-              requireVerifiedIsolation: true,
-              requirePrivateSharing: true,
-            });
-            if (!resolved.ok) {
-              if (resolved.code !== "workspace_session_not_found" && resolved.code !== "workspace_project_missing") {
-                throw new Error(`${resolved.code}: ${resolved.message}`);
-              }
-            } else if (resolved.context.hasExistingVerifiedBinding) {
-              effectiveProjectBindingId = effectiveProjectBindingId ?? resolved.context.webuiProjectBindingId;
-              effectiveProjectBindingRevision = effectiveProjectBindingRevision ?? resolved.context.webuiProjectBindingRevision;
-              effectiveBrowserProfileId = effectiveBrowserProfileId ?? resolved.context.browserProfileId;
-              effectiveProvider = effectiveProvider ?? resolved.context.provider;
-              effectiveMode = effectiveMode ?? resolved.context.recommendedConversationMode;
-            }
-          }
-          const selectedProfileId = effectiveBrowserProfileId ?? routes.getRouteBySession(workSessionId)?.browserProfileId;
-          const profile = selectedProfileId ? config.reviewBrowserController?.profiles.get(selectedProfileId) : undefined;
-          if (!ownerPrincipalId || !profile || profile.ownerPrincipalId !== ownerPrincipalId) {
-            throw new Error("Native CDP review delivery requires a browser profile owned by the authenticated reviewer.");
-          }
-          effectiveBrowserProfileId = selectedProfileId;
-        }
-        let route = routes.configure({
-          workSessionId,
-          ownerPrincipalId: config.principalId ?? `role:${config.principalRole ?? "reviewer"}`,
-          ownerContextId: reviewOwnerContextId(config),
-          enabled,
-          mode: effectiveMode ?? "isolated_review",
-          maxReviewRounds,
-          pinnedConversationId,
-          deliveryTransport,
-          settlementMode,
-          browserProfileId: effectiveBrowserProfileId,
-          webuiProvider: effectiveProvider,
-          webuiProjectBindingId: effectiveProjectBindingId,
-          webuiProjectBindingRevision: effectiveProjectBindingRevision,
-          skillId,
-          skillVersion,
-          skillConfigSha256,
-          expectedRevision,
-        });
-        config.eventStore.appendEvent({
-          type: "review.route.configured",
-          sessionId: workSessionId,
-          payload: { routeId: route.id, status: route.status, mode: route.mode, deliveryTransport: route.deliveryTransport, settlementMode: route.settlementMode, maxReviewRounds: route.maxReviewRounds, skillId: route.skillId, skillVersion: route.skillVersion, skillConfigSha256: route.skillConfigSha256, revision: route.revision, routeEpoch: route.routeEpoch },
-        });
+        const workSession = config.workSessions.get(workSessionId);
+        const ownerPrincipalId = config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
+        const ownerContextId = reviewOwnerContextId(config);
+        const activated = configureAndAttachReviewRoute(
+          {
+            database: config.db,
+            reviewRoutes: routes,
+            reviewThreads: config.reviewThreads,
+            reviewBrowserProfiles: config.reviewBrowserController?.profiles,
+            eventStore: config.eventStore,
+          },
+          {
+            workSessionId,
+            workspaceSessionId: workSession?.workspaceSessionId,
+            enabled,
+            ownerPrincipalId: config.principalId ?? ownerPrincipalId,
+            ownerContextId,
+            reviewerPrincipalId: ownerPrincipalId,
+            resolveReviewerContextId: (resolvedMode) =>
+              reviewClaimContextId(config, resolvedMode) ?? reviewerThreadContextId(config) ?? ownerContextId,
+            mode,
+            deliveryTransport,
+            settlementMode,
+            browserProfileId,
+            webuiProvider,
+            webuiProjectBindingId,
+            webuiProjectBindingRevision,
+            maxReviewRounds,
+            pinnedConversationId,
+            skillId,
+            skillVersion,
+            skillConfigSha256,
+            expectedRevision,
+            requireProfileOwnership: true,
+            requireInteractiveReviewerContext: true,
+            attachThread: enabled,
+          },
+        );
+        let route = activated.route;
+        const thread = activated.thread;
         const qualifiesForWarning = route.status === "active" && route.mode === "pinned_conversation" && route.maxReviewRounds > 1;
         const warning = qualifiesForWarning && !route.warningAcknowledgedAt
           ? "Extended review sessions: repeated agent/reviewer handoffs increase opportunities for context drift, inaccurate assumptions, and missed regressions. Kontrol preserves the original objective and requires fresh verification, but additional rounds cannot guarantee greater accuracy. You can pause the loop or switch to fresh isolated reviews at any time."
@@ -144,10 +124,12 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
           structuredContent: {
             routeId: route.id,
             status: route.status,
+            mode: route.mode,
             revision: route.revision,
             routeEpoch: route.routeEpoch,
             deliveryTransport: route.deliveryTransport,
             settlementMode: route.settlementMode,
+            ...(thread ? { reviewThreadId: thread.id } : {}),
             ...(route.webuiProvider ? { webuiProvider: route.webuiProvider } : {}),
             ...(route.webuiProjectBindingId ? { webuiProjectBindingId: route.webuiProjectBindingId } : {}),
             ...(route.webuiProjectBindingRevision !== undefined ? { webuiProjectBindingRevision: route.webuiProjectBindingRevision } : {}),

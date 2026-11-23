@@ -104,6 +104,10 @@ export interface WebUiProjectBindingStore {
   ): WebUiProjectBinding | undefined;
   listForWorkspaceProject(workspaceProjectId: string, options?: { includeTombstones?: boolean }): WebUiProjectBinding[];
   listActive(): WebUiProjectBinding[];
+  listReadinessRelevant(filter?: {
+    provider?: WebUiProjectProvider;
+    workspaceProjectId?: string;
+  }): WebUiProjectBinding[];
   /** Returns a human-readable reason if any active route, active/uncertain browser turn, or pending/dispatched supervisor decision references this binding. */
   getActiveReferenceReason(bindingId: string): string | undefined;
 
@@ -371,6 +375,20 @@ export function createWebUiProjectBindingStore(database: DatabaseHandle): WebUiP
     listActive() {
       return database.db.select().from(webuiProjectBindings)
         .where(eq(webuiProjectBindings.status, "active"))
+        .orderBy(desc(webuiProjectBindings.updatedAt))
+        .all()
+        .map(rowToBinding);
+    },
+
+    listReadinessRelevant(filter) {
+      const normProvider = filter?.provider?.trim().toLowerCase();
+      const conditions = [
+        inArray(webuiProjectBindings.status, ["active", "provisioning", "verification_pending", "uncertain"]),
+        ...(normProvider ? [eq(webuiProjectBindings.provider, normProvider)] : []),
+        ...(filter?.workspaceProjectId ? [eq(webuiProjectBindings.workspaceProjectId, filter.workspaceProjectId)] : []),
+      ];
+      return database.db.select().from(webuiProjectBindings)
+        .where(and(...conditions))
         .orderBy(desc(webuiProjectBindings.updatedAt))
         .all()
         .map(rowToBinding);

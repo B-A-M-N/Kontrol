@@ -119,6 +119,8 @@ const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
   const events: Array<{ type: string; payload: Record<string, unknown> }> = [];
   const cfg = loadConfig({
     ...process.env,
+    KONTROL_CONFIG_DIR: join(root, "config"),
+    KONTROL_OAUTH_OWNER_TOKEN: "persistent-loop-owner-token-1234567890",
     KONTROL_ALLOWED_ROOTS: root,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_POLICY_MODE: "allow",

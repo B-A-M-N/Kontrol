@@ -18,7 +18,7 @@
  */
 import { eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
-import { workspaceProjects, workspaceSessions } from "../db/schema.js";
+import { reviewBrowserProfiles, workspaceProjects, workspaceSessions } from "../db/schema.js";
 import { createWebUiProjectBindingStore } from "../webui-projects/store.js";
 import { validateRouteProjectBinding } from "../webui-projects/validation.js";
 import type {
@@ -179,6 +179,23 @@ export function resolveReviewContextForWorkspace(
       workspaceProjectId,
       bindingId: candidate.id,
     };
+  }
+
+  const actingPrincipal = input.actingPrincipalId?.trim();
+  if (actingPrincipal) {
+    const profile = input.database.db.select({ ownerPrincipalId: reviewBrowserProfiles.ownerPrincipalId })
+      .from(reviewBrowserProfiles)
+      .where(eq(reviewBrowserProfiles.id, validated.binding.browserProfileId))
+      .get();
+    if (!profile || profile.ownerPrincipalId !== actingPrincipal) {
+      return {
+        ok: false,
+        code: "webui_profile_forbidden",
+        message: `Browser profile ${validated.binding.browserProfileId} is not owned by principal ${actingPrincipal}.`,
+        workspaceProjectId,
+        bindingId: validated.binding.id,
+      };
+    }
   }
 
   return {

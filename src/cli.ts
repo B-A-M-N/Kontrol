@@ -440,7 +440,7 @@ async function runReviewLoopCommand(args: string[]): Promise<void> {
   const sub = args[0];
   const workSessionId = flagValue(args, "--session") ?? flagValue(args, "--work-session");
   if (!sub || sub === "help") {
-    output.write("Usage: kontrol review-loop <status|on|off|pause|resume> --session <workSessionId> [--max-rounds N] [--mode pinned_conversation|isolated_review|persistent_project_thread]\n");
+    output.write("Usage: kontrol review-loop <status|on|off|pause|resume> --session <workSessionId> [--max-rounds N] [--mode pinned_conversation|isolated_review|persistent_project_thread] [--transport native_cdp|mcp_app|manual] [--provider chatgpt|gemini]\n");
     return;
   }
   if (!workSessionId) throw new Error("review-loop requires --session <workSessionId>");
@@ -459,6 +459,9 @@ async function runReviewLoopCommand(args: string[]): Promise<void> {
     ? inspectDatabase(config.stateDir)
     : openDatabase(config.stateDir);
   const routes = createReviewRouteStore(db, installationId ? { installationId } : undefined);
+  const { createReviewThreadStore } = await import("./review-thread/thread-store.js");
+  const { configureAndAttachReviewRoute } = await import("./bridge/dispatch/review-route-activator.js");
+  const reviewThreads = createReviewThreadStore(db, installationId ? { installationId } : undefined);
   try {
     if (sub === "status") {
       const route = routes.getRouteBySession(workSessionId);
@@ -467,23 +470,49 @@ async function runReviewLoopCommand(args: string[]): Promise<void> {
         return;
       }
       output.write(`${JSON.stringify({
-        routeId: route.id, status: route.status, mode: route.mode,
-        completedReviewRounds: route.completedReviewRounds, maxReviewRounds: route.maxReviewRounds,
-        routeEpoch: route.routeEpoch, revision: route.revision,
+        routeId: route.id,
+        status: route.status,
+        mode: route.mode,
+        deliveryTransport: route.deliveryTransport,
+        ...(route.webuiProvider ? { webuiProvider: route.webuiProvider } : {}),
+        ...(route.browserProfileId ? { browserProfileId: route.browserProfileId } : {}),
+        ...(route.webuiProjectBindingId ? { webuiProjectBindingId: route.webuiProjectBindingId } : {}),
+        ...(route.webuiProjectBindingRevision !== undefined ? { webuiProjectBindingRevision: route.webuiProjectBindingRevision } : {}),
+        completedReviewRounds: route.completedReviewRounds,
+        maxReviewRounds: route.maxReviewRounds,
+        routeEpoch: route.routeEpoch,
+        revision: route.revision,
       }, null, 2)}\n`);
       return;
     }
     if (sub === "on" || sub === "off") {
       const rounds = Number(flagValue(args, "--max-rounds") ?? "3");
-      const mode = (flagValue(args, "--mode") ?? "isolated_review") as "pinned_conversation" | "isolated_review" | "persistent_project_thread";
-      const route = routes.configure({
-        workSessionId,
-        ownerPrincipalId: "cli-operator",
-        ownerContextId: `cli:${workSessionId}`,
-        enabled: sub === "on",
-        mode,
-        maxReviewRounds: Number.isFinite(rounds) ? rounds : 3,
-      });
+      const rawMode = flagValue(args, "--mode") as "pinned_conversation" | "isolated_review" | "persistent_project_thread" | undefined;
+      const rawTransport = flagValue(args, "--transport") as "mcp_app" | "native_cdp" | "manual" | undefined;
+      const rawProvider = flagValue(args, "--provider");
+      const wsRow = db.sqlite.prepare("select workspace_session_id from work_sessions where id = ?").get(workSessionId) as { workspace_session_id?: string } | undefined;
+      const { route } = configureAndAttachReviewRoute(
+        {
+          database: db,
+          reviewRoutes: routes,
+          reviewThreads,
+        },
+        {
+          workSessionId,
+          workspaceSessionId: wsRow?.workspace_session_id,
+          enabled: sub === "on",
+          ownerPrincipalId: "cli-operator",
+          ownerContextId: `cli:${workSessionId}`,
+          mode: rawMode,
+          deliveryTransport: rawTransport,
+          webuiProvider: rawProvider,
+          maxReviewRounds: Number.isFinite(rounds) ? rounds : 3,
+          requireProfileOwnership: false,
+          requireInteractiveReviewerContext: false,
+          allowAutoSelectTransport: true,
+          attachThread: sub === "on",
+        },
+      );
       output.write(`Review loop ${route.status}; round ${route.completedReviewRounds}/${route.maxReviewRounds} (${route.mode}).\n`);
       return;
     }

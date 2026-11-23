@@ -6,16 +6,19 @@
  */
 import type { Request, Response } from "express";
 import type { ServerConfig } from "../config.js";
+import type { DatabaseHandle } from "../db/client.js";
 import type { AgentRegistryManager } from "../acp-registry.js";
 import type { WebUiProjectService } from "../webui-projects/service.js";
 import type { RuntimeQualificationReceiptStore } from "../qualification/runtime-receipts.js";
 import { deriveWebUiSubjectFingerprint, type WebUiSubjectMaterial } from "../qualification/runtime-qualification.js";
 import type { WebUiToolSurfaceAuthority } from "../webui/tool-surface-authority.js";
+import { resolveWorkspaceProjectIdForSession } from "../webui/review-context-resolver.js";
 import { requestIp } from "../logger.js";
 import { constantTimeStringEqual } from "../mcp/workspace-server.js";
 
 export interface WebUiReadinessControllerDeps {
   config: ServerConfig;
+  database?: DatabaseHandle;
   effectiveBuildId?: string;
   workspaceAppBuildId?: string;
   currentToolSurfaceVersion: () => string;
@@ -63,8 +66,21 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
     });
     const toolSurfaceStatus = deps.toolSurfaceAuthority.inspectStatus(requestedProvider);
     const toolSurfaceAssurance = toolSurfaceStatus.assurance;
-    const activeBindings = deps.webuiProjectService.listActiveBindings();
-    const hasUncertainBindings = activeBindings.some((b) => b.status === "uncertain" || b.status === "verification_pending");
+    let scopedWorkspaceProjectId: string | undefined;
+    if (requestedWorkspaceSessionId && deps.database) {
+      const resolvedProject = resolveWorkspaceProjectIdForSession(deps.database, requestedWorkspaceSessionId);
+      if (resolvedProject.ok) {
+        scopedWorkspaceProjectId = resolvedProject.workspaceProjectId;
+      }
+    }
+    const relevantBindings = deps.webuiProjectService.listReadinessRelevantBindings({
+      provider: requestedProvider,
+      ...(scopedWorkspaceProjectId ? { workspaceProjectId: scopedWorkspaceProjectId } : {}),
+    });
+    const unresolvedBindings = relevantBindings.filter(
+      (b) => b.status === "uncertain" || b.status === "verification_pending" || b.status === "provisioning",
+    );
+    const hasUnresolvedBindings = unresolvedBindings.length > 0;
     const hasAmbiguousProfile = !resolved.ok && resolved.code === "webui_profile_ambiguous";
     const aliveAgents = deps.agentRegistry ? deps.agentRegistry.listAlive() : [];
     const atLeastOneDispatchableWorker = aliveAgents.some((a) => a.role === "agent" && a.alive);
@@ -83,6 +99,7 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
       }),
     );
 
+    const noUnresolvedProjectBindingState = !hasAmbiguousProfile && !hasUnresolvedBindings;
     const signals = {
       browserControllerAvailable: Boolean(deps.reviewBrowserController),
       configuredProfileExists: resolved.ok,
@@ -97,7 +114,7 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
       webuiRoundTripQualified: qualifiedByReceipt,
       atLeastOneDispatchableWorker,
       reviewSubsystemHealthy: deps.isReviewSubsystemHealthy(),
-      noUnresolvedProjectBindingAmbiguity: !hasAmbiguousProfile && !hasUncertainBindings,
+      noUnresolvedProjectBindingState,
     };
 
     const failures: string[] = [];
@@ -115,7 +132,15 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
     }
     if (!signals.atLeastOneDispatchableWorker) failures.push("No alive worker agent registered with role='agent'");
     if (!signals.reviewSubsystemHealthy) failures.push("Review subsystem is not healthy");
-    if (!signals.noUnresolvedProjectBindingAmbiguity) failures.push("Unresolved WebUI Project binding ambiguity detected");
+    if (!signals.noUnresolvedProjectBindingState) {
+      const reasons: string[] = [];
+      if (hasAmbiguousProfile) reasons.push("ambiguous browser profile");
+      if (hasUnresolvedBindings) {
+        const statuses = [...new Set(unresolvedBindings.map((b) => b.status))].sort().join(", ");
+        reasons.push(`unresolved binding state (${statuses})`);
+      }
+      failures.push(`Unresolved WebUI Project binding state detected: ${reasons.join("; ")}`);
+    }
 
     const ready = failures.length === 0;
     res.setHeader("Cache-Control", "no-store");

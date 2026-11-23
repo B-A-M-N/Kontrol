@@ -12,7 +12,6 @@ import {
 } from "node:fs";
 import { createConnection } from "node:net";
 import { spawnSync } from "node:child_process";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
@@ -41,7 +40,7 @@ import {
   renderServiceComponentUnit,
   renderUserServiceUnit,
 } from "./deployment/unit-renderer.js";
-import { loadKontrolFiles, type KontrolServiceComponent } from "./user-config.js";
+import { homeDirForEnv, loadKontrolFiles, type KontrolServiceComponent } from "./user-config.js";
 import {
   aggregateLifecycleStatus,
   buildLifecycleManifest,
@@ -202,7 +201,7 @@ export interface MemberEnablementRestore {
 }
 
 function defaultDataRoot(env: NodeJS.ProcessEnv): string {
-  return join(env.XDG_DATA_HOME ?? join(homedir(), ".local", "share"), "kontrol");
+  return join(env.XDG_DATA_HOME ?? join(homeDirForEnv(env), ".local", "share"), "kontrol");
 }
 
 function defaultStateDir(env: NodeJS.ProcessEnv): string {
@@ -221,7 +220,7 @@ function defaultStateDir(env: NodeJS.ProcessEnv): string {
  * which is why artifact ownership must be explicit in the record.
  */
 export function servicePaths(env: NodeJS.ProcessEnv = process.env): ServicePaths {
-  const configHome = resolve(env.XDG_CONFIG_HOME ?? join(homedir(), ".config"));
+  const configHome = resolve(env.XDG_CONFIG_HOME ?? join(homeDirForEnv(env), ".config"));
   const serviceName = env.KONTROL_USER_SERVICE_NAME?.trim() || "kontrol-core.service";
   const dataRoot = resolve(env.KONTROL_SERVICE_DATA_DIR ?? defaultDataRoot(env));
   const configRoot = join(configHome, "systemd", "user");

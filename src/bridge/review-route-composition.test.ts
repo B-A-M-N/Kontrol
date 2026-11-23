@@ -529,6 +529,206 @@ try {
     assert.ok(validClaim.prompt.includes(thread.id), "prompt envelope must include reviewThreadId");
   }
 
+  // ── Test 5: configure_review_loop(mcp_app) activates interactive thread immediately
+  //    (no awaiting_activation / activate_review_thread required) ──
+  {
+    const manualWs = workSessions.create({
+      workspaceSessionId: wsMcpApp,
+      submittedBy: "owner-1",
+      title: "Direct configure_review_loop mcp_app test",
+      completionPolicy: "webui_approval_required",
+      workflowMode: "kontrol_enforced",
+      ownerContextId: "v2:context:owner-1-interactive",
+      principalId: "owner-1",
+    });
+
+    const configured = await callReviewer("configure_review_loop", {
+      workSessionId: manualWs.id,
+      enabled: true,
+      deliveryTransport: "mcp_app",
+      maxReviewRounds: 3,
+    });
+    assert.ok(!configured.isError, `configure_review_loop(mcp_app) failed: ${JSON.stringify(configured)}`);
+    assert.equal(configured.structuredContent.deliveryTransport, "mcp_app");
+    assert.ok(configured.structuredContent.reviewThreadId, "configure_review_loop(mcp_app) must bind an active interactive thread immediately");
+
+    const route = reviewRoutes.getRouteBySession(manualWs.id)!;
+    const thread = reviewThreads.getForRoute(route.id, route.routeEpoch)!;
+    assert.equal(route.status, "active");
+    assert.equal(thread.status, "active");
+    assert.equal(thread.hostKind, "mcp_app");
+    assert.equal(thread.reviewerPrincipalId, "owner-1");
+    assert.equal(thread.reviewerContextId, "v2:context:owner-1-interactive");
+
+    writeFileSync(join(repoMcpApp, "app.txt"), "configure-mcp-app-round-1\n");
+    const submitted = await callWorker("submit_for_review", {
+      sessionId: manualWs.id,
+      summary: "Submitted against configure_review_loop(mcp_app)",
+    });
+    assert.ok(!submitted.isError, `submit_for_review failed: ${JSON.stringify(submitted)}`);
+    const latest = workSessions.get(manualWs.id)!.latestSubmission!;
+    const handoff = reviewRoutes.getHandoffBySubmission(manualWs.id, latest.id, latest.reviewEpoch)!;
+    assert.ok(handoff, "submit_for_review must create durable handoff");
+    const messages = reviewThreads.listMessages(thread.id);
+    assert.equal(messages.length, 1, "submission must enqueue a review thread message");
+    assert.equal(messages[0]!.status, "queued", "message must be queued immediately (NOT awaiting_activation)");
+
+    // Claim succeeds directly without calling activate_review_thread, then changes_requested -> 1 continuation.
+    const claimed = await callReviewer("claim_review_handoff", {
+      handoffId: handoff.id,
+      expectedRevision: handoff.revision,
+    });
+    assert.ok(!claimed.isError, `claim_review_handoff without activate_review_thread failed: ${JSON.stringify(claimed)}`);
+
+    const feedback = await callReviewer("provide_review_feedback", {
+      sessionId: manualWs.id,
+      submissionId: latest.id,
+      reviewEpoch: latest.reviewEpoch,
+      diffSha256: latest.diffSha256,
+      verdict: "changes_requested",
+      comments: "Fix round 1",
+    });
+    assert.ok(!feedback.isError, `provide_review_feedback failed: ${JSON.stringify(feedback)}`);
+    const conts = db.sqlite.prepare("select id from continuations where session_id = ?").all(manualWs.id);
+    assert.equal(conts.length, 1, "changes_requested must create 1 continuation");
+  }
+
+  // ── Test 6: configure_review_loop(native_cdp) ALWAYS runs canonical resolution even
+  //    when both webuiProjectBindingId and browserProfileId are provided (defaulting mode
+  //    to persistent_project_thread and rejecting constraint conflicts) ──
+  {
+    const wsNat = workSessions.create({
+      workspaceSessionId: wsBound,
+      submittedBy: "owner-1",
+      title: "configure_review_loop native_cdp canonical resolution",
+      ownerContextId: "v2:context:owner-1-interactive",
+      principalId: "owner-1",
+    });
+    const natServer = fakeServer();
+    registerBridgeTools(natServer as any, {
+      ...baseConfig,
+      principalRole: "reviewer",
+      reviewBrowserController: {
+        profiles: {
+          get: (profileId: string) => profileId === "prof-chatgpt" ? { ownerPrincipalId: "owner-1" } : undefined,
+        },
+      } as any,
+    });
+    const callNat = (name: string, args: any) => natServer.handlers.get(name)!(args);
+
+    // Supply BOTH webuiProjectBindingId and browserProfileId while OMITTING mode:
+    const res = await callNat("configure_review_loop", {
+      workSessionId: wsNat.id,
+      enabled: true,
+      deliveryTransport: "native_cdp",
+      browserProfileId: "prof-chatgpt",
+      webuiProjectBindingId: boundBinding.id,
+      webuiProjectBindingRevision: boundBinding.revision,
+      maxReviewRounds: 3,
+    });
+    assert.ok(!res.isError, `configure_review_loop(native_cdp) failed: ${JSON.stringify(res)}`);
+    assert.equal(res.structuredContent.mode, "persistent_project_thread", "bound project must default to persistent_project_thread even when IDs are supplied explicitly");
+    assert.equal(res.structuredContent.webuiProvider, "chatgpt");
+    assert.ok(res.structuredContent.reviewThreadId, "native_cdp configure_review_loop must attach automated review thread");
+
+    // Supplying a conflicting binding ID must fail closed against canonical authority!
+    const conflict = await callNat("configure_review_loop", {
+      workSessionId: wsNat.id,
+      enabled: true,
+      deliveryTransport: "native_cdp",
+      browserProfileId: "prof-chatgpt",
+      webuiProjectBindingId: "wprojbind_wrong_id",
+      webuiProjectBindingRevision: 1,
+      maxReviewRounds: 3,
+    });
+    assert.ok(conflict.isError, "conflicting webuiProjectBindingId must fail closed");
+    assert.match(String(conflict.content[0]?.text ?? ""), /webui_project_binding_mismatch/);
+  }
+
+  // ── Test 7: Mission begin_supervised_work Zod schema does NOT shadow persistent_project_thread ──
+  {
+    const { z } = await import("zod/v4");
+    const { supervisedMissionOptionsSchema } = await import("./context.js");
+    const { createMissionLedger } = await import("../mission-ledger.js");
+    const { createSupervisorRuns } = await import("../supervisor-runs.js");
+
+    const repoMissionBound = join(root, "repo-mission-bound");
+    mkdirSync(repoMissionBound, { recursive: true });
+    writeFileSync(join(repoMissionBound, "app.txt"), "mission-initial\n");
+    const wsMissionBound = (await workspaces.openWorkspace(repoMissionBound, "checkout")).workspace.id;
+    const missionBoundBinding = projectStore.createVerifiedBinding({
+      workspaceProjectId: getProjectId(wsMissionBound),
+      browserProfileId: "prof-chatgpt",
+      provider: "chatgpt",
+      webuiProjectKey: "g-p-mission-bound-1",
+      webuiProjectUrl: "https://chatgpt.com/g/g-p-mission-bound-1/project",
+      webuiProjectTitle: "Mission Bound Repo",
+      contextPolicyVersion: 1,
+      contextPolicySha256: "f".repeat(64),
+      memoryMode: "project_only",
+      contextIsolationAssurance: "verified",
+      sharingStatus: "private",
+      verifiedAuthRevision: 1,
+      verifiedAccountIdentitySha256: "a".repeat(64),
+      accountIdentityAssurance: "verified",
+    });
+
+    const beginInputSchema = z.object({
+      workspaceSessionId: z.string(),
+      objective: z.string().trim().min(1),
+      ...supervisedMissionOptionsSchema.shape,
+      agentName: z.string().optional(),
+    });
+    // Parse with webuiConversationMode OMITTED — Zod MUST leave it undefined!
+    const parsed = beginInputSchema.parse({
+      workspaceSessionId: wsMissionBound,
+      objective: "Verify canonical mission default mode",
+      decisionMode: "webui_guarded",
+      acceptanceCriteria: [{ description: "Passes", verificationType: "manual_review" }],
+    });
+    assert.equal(parsed.webuiConversationMode, undefined, "Zod must NOT inject isolated_review default when webuiConversationMode is omitted");
+
+    const missionServer = fakeServer();
+    const missionLedger = createMissionLedger(db);
+    const supervisorRuns = createSupervisorRuns(db);
+    registerBridgeTools(missionServer as any, {
+      ...baseConfig,
+      principalRole: "reviewer",
+      missionLedger,
+      supervisorRuns,
+    });
+    const started = await missionServer.handlers.get("begin_supervised_work")!(parsed);
+    assert.ok(!started.isError, `begin_supervised_work failed: ${JSON.stringify(started)}`);
+    const missionWorkSessionId = started.structuredContent.workSessionId as string;
+    const missionRoute = reviewRoutes.getRouteBySession(missionWorkSessionId)!;
+    assert.equal(
+      missionRoute.mode,
+      "persistent_project_thread",
+      "begin_supervised_work with omitted webuiConversationMode must attach persistent_project_thread for a bound Project",
+    );
+    assert.equal(missionRoute.webuiProjectBindingId, missionBoundBinding.id);
+    assert.equal(missionRoute.webuiProvider, "chatgpt");
+  }
+
+  // ── Test 8: ReviewContextResolver enforces browser profile ownership for actingPrincipalId ──
+  {
+    const forbiddenRes = resolveReviewContextForWorkspace({
+      database: db,
+      workspaceSessionId: wsBound,
+      actingPrincipalId: "different-principal-99",
+    });
+    assert.equal(forbiddenRes.ok, false, "mismatched actingPrincipalId must be rejected");
+    if (!forbiddenRes.ok) {
+      assert.equal(forbiddenRes.code, "webui_profile_forbidden");
+    }
+    const allowedRes = resolveReviewContextForWorkspace({
+      database: db,
+      workspaceSessionId: wsBound,
+      actingPrincipalId: "owner-1",
+    });
+    assert.equal(allowedRes.ok, true, "matching actingPrincipalId must succeed");
+  }
+
   console.log("review-route-composition.test.ts: all assertions passed");
 } finally {
   db.close();

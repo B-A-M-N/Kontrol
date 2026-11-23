@@ -51,41 +51,184 @@ import {
   type AttachedReviewRouteSummary,
 } from "./dispatch/review-route-attacher.js";
 
+function canonicalJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalJsonValue(item));
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) {
+        out[key] = canonicalJsonValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function normalizeOptionalString(value?: string): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+}
+
+export interface CanonicalDispatchIntentV2 {
+  version: 2;
+  task: string;
+  agentName: string | null;
+  completionPolicy: "agent_completion" | "webui_approval_required";
+  workflowMode: "direct" | "kontrol_enforced" | null;
+  taskKind: "implementation" | "audit" | null;
+  review: {
+    transport: "mcp_app" | "native_cdp" | "manual" | null;
+    provider: string | null;
+    conversationMode: "isolated_review" | "persistent_project_thread" | "pinned_conversation" | null;
+    maxRounds: number | null;
+    pinnedTargetId: string | null;
+  } | null;
+  mission: {
+    objective: string;
+    desiredOutcome: string | null;
+    constraints: unknown[];
+    nonGoals: string[];
+    acceptanceCriteria: unknown[];
+    supervisorInstructions: string | null;
+    maxCorrectionRounds: number | null;
+    finalVerification: string[];
+    reviewCoverage: string[];
+    completionClaim: "implementation" | "real_world_outcome";
+    outcomeEvidence: "implementation_verified" | "integration_verified" | "outcome_verified" | "operationally_stable" | null;
+    outcomeExpectedBehavior: string | null;
+    autonomyMode: AutonomyMode | null;
+    approvalMode: ApprovalMode | null;
+    decisionMode: "deterministic" | "webui_guarded";
+    workflowMode: "direct" | "kontrol_enforced" | null;
+    maxWallTimeMinutes: number | null;
+    workOrder: unknown | null;
+    baseline: [string, string, string] | null;
+  } | null;
+}
+
 /**
- * The ONE canonical intent fingerprint (Finding 4 follow-up): task text
- * plus the mission-contract fingerprint. Used identically by the
- * initial-dispatch reservation and by the stable dispatch identity, so
- * a reused clientMutationId is rejected for ANY intent change (task or
- * mission contract), and one intent maps to exactly one dispatch key.
+ * The ONE canonical dispatch intent fingerprint (`CanonicalDispatchIntentV2`):
+ * hashes the complete normalized user-declared dispatch intent (task, agent
+ * override, completion/workflow policy, taskKind, review options, and ALL
+ * mission contract fields + baseline) while intentionally excluding dynamically
+ * resolved WebUI Project binding revisions or auto-selected peer names.
+ *
+ * Used identically by the initial-dispatch reservation and by the stable
+ * dispatch identity, so a reused clientMutationId is rejected for ANY material
+ * intent change and default-equivalent omitted fields normalize identically.
  */
 export function canonicalIntentFingerprint(input: {
   task: string;
+  agentName?: string;
+  completionPolicy?: "agent_completion" | "webui_approval_required";
+  workflowMode?: "direct" | "kontrol_enforced";
+  taskKind?: "implementation" | "audit";
+  review?: DispatchReviewOptions;
   mission?: {
     objective: string;
     desiredOutcome?: string;
-    acceptanceCriteria?: unknown;
+    constraints?: unknown[];
+    nonGoals?: string[];
+    acceptanceCriteria?: unknown[];
     supervisorInstructions?: string;
+    maxCorrectionRounds?: number;
+    finalVerification?: string[];
+    reviewCoverage?: string[];
+    completionClaim?: "implementation" | "real_world_outcome";
+    outcomeEvidence?: "implementation_verified" | "integration_verified" | "outcome_verified" | "operationally_stable";
+    outcomeExpectedBehavior?: string;
     autonomyMode?: AutonomyMode;
     approvalMode?: ApprovalMode;
-    decisionMode?: import("../supervisor-runs.js").SupervisorDecisionMode;
+    decisionMode?: import("../supervisor-runs.js").SupervisorDecisionMode | "cloud_guarded";
+    workflowMode?: "direct" | "kontrol_enforced";
     maxWallTimeMinutes?: number;
     workOrder?: unknown;
   };
   missionBaseline?: { baselineKind: string; baselineRef: string; baselineCommit: string };
-}): { canonicalIntent: string; intentFingerprint: string } {
-  const missionContractFingerprint = input.mission
-    ? createHash("sha256").update(JSON.stringify([
-      input.mission.objective, input.mission.desiredOutcome,
-      input.mission.acceptanceCriteria, input.mission.supervisorInstructions,
-      input.mission.autonomyMode, input.mission.approvalMode,
-      input.mission.decisionMode ?? null,
-      input.mission.maxWallTimeMinutes ?? null,
-      input.mission.workOrder ?? null,
-      input.missionBaseline ? [input.missionBaseline.baselineKind, input.missionBaseline.baselineRef, input.missionBaseline.baselineCommit] : null,
-    ])).digest("hex")
-    : undefined;
-  const canonicalIntent = `${input.task}${missionContractFingerprint ? `\n\nmission-contract:${missionContractFingerprint}` : ""}`;
-  return { canonicalIntent, intentFingerprint: createHash("sha256").update(canonicalIntent).digest("hex") };
+}): { canonicalIntent: string; intentFingerprint: string; intent: CanonicalDispatchIntentV2 } {
+  const effectiveCompletionPolicy: "agent_completion" | "webui_approval_required" = input.mission
+    ? "webui_approval_required"
+    : input.completionPolicy ?? "webui_approval_required";
+  const effectiveWorkflowMode: "direct" | "kontrol_enforced" | null =
+    input.workflowMode
+    ?? input.mission?.workflowMode
+    ?? (effectiveCompletionPolicy === "webui_approval_required" ? "kontrol_enforced" : null);
+
+  const normalizedReview = input.review
+    ? {
+      transport: input.review.transport ?? null,
+      provider: input.review.provider?.trim().toLowerCase() || null,
+      conversationMode: input.review.conversationMode ?? null,
+      maxRounds: typeof input.review.maxRounds === "number" && Number.isFinite(input.review.maxRounds)
+        ? input.review.maxRounds
+        : null,
+      pinnedTargetId: normalizeOptionalString(input.review.pinnedTargetId),
+    }
+    : null;
+  const hasAnyReviewField = Boolean(
+    normalizedReview
+    && (
+      normalizedReview.transport !== null
+      || normalizedReview.provider !== null
+      || normalizedReview.conversationMode !== null
+      || normalizedReview.maxRounds !== null
+      || normalizedReview.pinnedTargetId !== null
+    ),
+  );
+
+  const mission = input.mission
+    ? {
+      objective: input.mission.objective,
+      desiredOutcome: input.mission.desiredOutcome ?? null,
+      constraints: Array.isArray(input.mission.constraints) ? input.mission.constraints : [],
+      nonGoals: Array.isArray(input.mission.nonGoals) ? input.mission.nonGoals : [],
+      acceptanceCriteria: Array.isArray(input.mission.acceptanceCriteria) ? input.mission.acceptanceCriteria : [],
+      supervisorInstructions: input.mission.supervisorInstructions ?? null,
+      maxCorrectionRounds: typeof input.mission.maxCorrectionRounds === "number" && Number.isFinite(input.mission.maxCorrectionRounds)
+        ? input.mission.maxCorrectionRounds
+        : null,
+      finalVerification: Array.isArray(input.mission.finalVerification) ? input.mission.finalVerification : [],
+      reviewCoverage: Array.isArray(input.mission.reviewCoverage) ? input.mission.reviewCoverage : [],
+      completionClaim: input.mission.completionClaim ?? "implementation",
+      outcomeEvidence: input.mission.outcomeEvidence ?? null,
+      outcomeExpectedBehavior: normalizeOptionalString(input.mission.outcomeExpectedBehavior),
+      autonomyMode: input.mission.autonomyMode ?? null,
+      approvalMode: input.mission.approvalMode ?? null,
+      decisionMode: (input.mission.decisionMode === "cloud_guarded"
+        ? "webui_guarded"
+        : (input.mission.decisionMode ?? "deterministic")) as "deterministic" | "webui_guarded",
+      workflowMode: input.mission.workflowMode ?? null,
+      maxWallTimeMinutes: typeof input.mission.maxWallTimeMinutes === "number" && Number.isFinite(input.mission.maxWallTimeMinutes)
+        ? input.mission.maxWallTimeMinutes
+        : null,
+      workOrder: input.mission.workOrder ?? null,
+      baseline: input.missionBaseline
+        ? [input.missionBaseline.baselineKind, input.missionBaseline.baselineRef, input.missionBaseline.baselineCommit] as [string, string, string]
+        : null,
+    }
+    : null;
+
+  const intent: CanonicalDispatchIntentV2 = {
+    version: 2,
+    task: input.task,
+    agentName: normalizeOptionalString(input.agentName),
+    completionPolicy: effectiveCompletionPolicy,
+    workflowMode: effectiveWorkflowMode,
+    taskKind: input.taskKind ?? null,
+    review: hasAnyReviewField ? normalizedReview : null,
+    mission,
+  };
+
+  const canonicalIntent = JSON.stringify(canonicalJsonValue(intent));
+  return {
+    canonicalIntent,
+    intentFingerprint: createHash("sha256").update(canonicalIntent).digest("hex"),
+    intent,
+  };
 }
 
 export interface DurableDispatchInput {
@@ -278,7 +421,14 @@ export async function dispatchToRegisteredAgent(
   // task would be, instead of passing the reservation and minting a
   // second execution for the same clientMutationId.
   const { canonicalIntent, intentFingerprint: _intentFingerprint } = canonicalIntentFingerprint({
-    task, mission: input.mission, missionBaseline,
+    task,
+    agentName: input.agentName,
+    completionPolicy: effectiveCompletionPolicy,
+    workflowMode: effectiveWorkflowMode,
+    taskKind: input.taskKind,
+    review: input.review,
+    mission: input.mission,
+    missionBaseline,
   });
   // Initial-dispatch reservation: a caller without a workSessionId names
   // the intent only by clientMutationId. The durable reservation binds

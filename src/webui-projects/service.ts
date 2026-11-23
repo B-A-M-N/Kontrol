@@ -100,8 +100,13 @@ export interface WebUiProjectServiceDeps {
 
 export interface WebUiProjectService {
   readonly hasBrowserAdapter: boolean;
-  /** Returns all currently active (or uncertain/verification_pending) bindings for readiness probes. */
+  /** Returns currently active bindings only. */
   listActiveBindings(): WebUiProjectBinding[];
+  /** Returns active, provisioning, verification_pending, and uncertain bindings scoped by optional provider/workspaceProjectId for readiness probes. */
+  listReadinessRelevantBindings(filter?: {
+    provider?: WebUiProjectProvider;
+    workspaceProjectId?: string;
+  }): WebUiProjectBinding[];
   resolveBrowserProfile(
     requestedProfileId?: string,
     options?: { actingPrincipalId?: string; requireAuthenticated?: boolean; provider?: WebUiProjectProvider },
@@ -500,6 +505,10 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
 
     listActiveBindings() {
       return store.listActive();
+    },
+
+    listReadinessRelevantBindings(filter) {
+      return store.listReadinessRelevant(filter);
     },
 
     resolveBrowserProfile,

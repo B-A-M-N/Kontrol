@@ -150,7 +150,7 @@ export interface WebUiReviewBootstrap {
     workspaceSessionId: string;
     operatorPrincipalId: string;
     ownerContextId?: string;
-    conversationMode: WebUiConversationMode;
+    conversationMode?: WebUiConversationMode;
     provider?: WebUiProjectProvider;
     pinnedTargetId?: string;
     allowAutoCreateProject?: boolean;

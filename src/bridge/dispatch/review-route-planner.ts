@@ -49,6 +49,7 @@ export type PreparedReviewRoutePlan =
     ownerPrincipalId: string;
     ownerContextId: string;
     reviewerContextId: string;
+    requireReviewerContext: boolean;
     pinnedConversationId?: string;
   }
   | {
@@ -119,7 +120,7 @@ export async function prepareReviewRoute(
       workspaceSessionId: input.workspaceSessionId,
       operatorPrincipalId,
       ownerContextId,
-      conversationMode: input.review?.conversationMode ?? "persistent_project_thread",
+      conversationMode: input.review?.conversationMode,
       provider: input.review?.provider,
       ...(input.review?.pinnedTargetId ? { pinnedTargetId: input.review.pinnedTargetId } : {}),
       allowAutoCreateProject: false,
@@ -160,6 +161,7 @@ export async function prepareReviewRoute(
         ownerPrincipalId: operatorPrincipalId,
         ownerContextId,
         reviewerContextId,
+        requireReviewerContext: true,
         pinnedConversationId: input.review?.pinnedTargetId,
       },
     };
@@ -240,6 +242,7 @@ export async function prepareReviewRoute(
       ownerPrincipalId: operatorPrincipalId,
       ownerContextId,
       reviewerContextId,
+      requireReviewerContext: false,
       pinnedConversationId: input.review?.pinnedTargetId,
     },
   };

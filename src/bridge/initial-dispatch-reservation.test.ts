@@ -57,45 +57,172 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-// Canonical intent fingerprint: one intent → one fingerprint and one
-// dispatch key. Any mission-contract change alters the fingerprint, so
-// a reused clientMutationId is refused exactly like a changed task.
+// Canonical dispatch intent fingerprint (CanonicalDispatchIntentV2):
+// one normalized intent -> one fingerprint and one dispatch key. Mutating ANY
+// material dispatch or mission-contract field alters the fingerprint so a
+// reused clientMutationId is refused, while default-equivalent omitted fields
+// normalize identically.
 {
   const { canonicalIntentFingerprint } = await import("./dispatch-service.js");
   const base = {
     task: "same task text",
+    agentName: "codex",
+    completionPolicy: "webui_approval_required" as const,
+    workflowMode: "kontrol_enforced" as const,
+    taskKind: "implementation" as const,
+    review: {
+      transport: "native_cdp" as const,
+      provider: "chatgpt" as const,
+      conversationMode: "persistent_project_thread" as const,
+      maxRounds: 4,
+      pinnedTargetId: "target-1",
+    },
     mission: {
       objective: "ship it",
       desiredOutcome: "done",
-      acceptanceCriteria: [{ id: "a" }],
-      supervisorInstructions: "review",
+      constraints: [{ rule: "no-regressions" }],
+      nonGoals: ["rewrite-ui"],
+      acceptanceCriteria: [{ id: "a", description: "passes" }],
+      supervisorInstructions: "review carefully",
+      maxCorrectionRounds: 5,
+      finalVerification: ["npm test"],
+      reviewCoverage: ["src/bridge"],
+      completionClaim: "real_world_outcome" as const,
+      outcomeEvidence: "outcome_verified" as const,
+      outcomeExpectedBehavior: "live button confirms approval",
       autonomyMode: "manual" as const,
       approvalMode: "human_required" as const,
+      decisionMode: "webui_guarded" as const,
+      workflowMode: "kontrol_enforced" as const,
+      maxWallTimeMinutes: 30,
+      workOrder: { summary: "wo-1" },
     },
     missionBaseline: { baselineKind: "git", baselineRef: "main", baselineCommit: "abc" },
   };
   const a = canonicalIntentFingerprint(base);
   const b = canonicalIntentFingerprint(base);
-  assert.equal(a.intentFingerprint, b.intentFingerprint, "same intent → same fingerprint");
+  assert.equal(a.intent.version, 2);
+  assert.equal(a.intentFingerprint, b.intentFingerprint, "same intent -> same fingerprint");
   assert.equal(a.canonicalIntent, b.canonicalIntent);
 
-  const changedCriteria = canonicalIntentFingerprint({
-    ...base, mission: { ...base.mission, acceptanceCriteria: [{ id: "b" }] },
+  // Default-equivalent normalization: omitted defaults and empty review/arrays
+  // normalize to the exact same fingerprint as explicit defaults.
+  const implicitDefaults = canonicalIntentFingerprint({ task: "plain task" });
+  const explicitDefaults = canonicalIntentFingerprint({
+    task: "plain task",
+    completionPolicy: "webui_approval_required",
+    workflowMode: "kontrol_enforced",
+    review: {},
   });
-  assert.notEqual(changedCriteria.intentFingerprint, a.intentFingerprint,
-    "changed mission contract → different fingerprint (second execution impossible)");
-  assert.notEqual(changedCriteria.canonicalIntent, a.canonicalIntent);
+  assert.equal(
+    implicitDefaults.intentFingerprint,
+    explicitDefaults.intentFingerprint,
+    "omitted defaults and empty review object must normalize identically",
+  );
 
-  const changedObjective = canonicalIntentFingerprint({
-    ...base, mission: { ...base.mission, objective: "ship something else" },
+  const implicitMissionDefaults = canonicalIntentFingerprint({
+    task: "mission task",
+    mission: { objective: "o" },
   });
-  assert.notEqual(changedObjective.intentFingerprint, a.intentFingerprint,
-    "changed objective → different fingerprint");
+  const explicitMissionDefaults = canonicalIntentFingerprint({
+    task: "mission task",
+    completionPolicy: "webui_approval_required",
+    workflowMode: "kontrol_enforced",
+    mission: {
+      objective: "o",
+      constraints: [],
+      nonGoals: [],
+      acceptanceCriteria: [],
+      finalVerification: [],
+      reviewCoverage: [],
+      completionClaim: "implementation",
+      decisionMode: "deterministic",
+    },
+  });
+  assert.equal(
+    implicitMissionDefaults.intentFingerprint,
+    explicitMissionDefaults.intentFingerprint,
+    "omitted mission defaults must normalize identically to explicit defaults",
+  );
+  assert.equal(
+    canonicalIntentFingerprint({ task: "m", mission: { objective: "o", decisionMode: "cloud_guarded" } }).intentFingerprint,
+    canonicalIntentFingerprint({ task: "m", mission: { objective: "o", decisionMode: "webui_guarded" } }).intentFingerprint,
+    "legacy cloud_guarded normalizes identically to webui_guarded",
+  );
+
+  // Every single material mission field mutation MUST change the fingerprint.
+  const missionMutations: Array<[string, Record<string, unknown>]> = [
+    ["objective", { objective: "ship something else" }],
+    ["desiredOutcome", { desiredOutcome: "different outcome" }],
+    ["constraints", { constraints: [{ rule: "strict-only" }] }],
+    ["nonGoals", { nonGoals: ["rewrite-cli"] }],
+    ["acceptanceCriteria", { acceptanceCriteria: [{ id: "b", description: "passes" }] }],
+    ["supervisorInstructions", { supervisorInstructions: "different instructions" }],
+    ["maxCorrectionRounds", { maxCorrectionRounds: 9 }],
+    ["finalVerification", { finalVerification: ["npm run lint"] }],
+    ["reviewCoverage", { reviewCoverage: ["src/server.ts"] }],
+    ["completionClaim", { completionClaim: "implementation" }],
+    ["outcomeEvidence", { outcomeEvidence: "integration_verified" }],
+    ["outcomeExpectedBehavior", { outcomeExpectedBehavior: "different observed behavior" }],
+    ["autonomyMode", { autonomyMode: "full" }],
+    ["approvalMode", { approvalMode: "policy_auto" }],
+    ["decisionMode", { decisionMode: "deterministic" }],
+    ["mission.workflowMode", { workflowMode: "direct" }],
+    ["maxWallTimeMinutes", { maxWallTimeMinutes: 90 }],
+    ["workOrder", { workOrder: { summary: "wo-2" } }],
+  ];
+  for (const [label, patch] of missionMutations) {
+    const mutated = canonicalIntentFingerprint({
+      ...base,
+      mission: { ...base.mission, ...patch } as typeof base.mission,
+    });
+    assert.notEqual(
+      mutated.intentFingerprint,
+      a.intentFingerprint,
+      `mutating mission.${label} must change canonicalIntentFingerprint`,
+    );
+  }
+
+  // Every non-mission execution & review intent mutation MUST change the fingerprint.
+  const nonMissionBase = {
+    task: "ordinary task",
+    agentName: "codex",
+    completionPolicy: "webui_approval_required" as const,
+    workflowMode: "kontrol_enforced" as const,
+    taskKind: "implementation" as const,
+    review: {
+      transport: "native_cdp" as const,
+      provider: "chatgpt" as const,
+      conversationMode: "persistent_project_thread" as const,
+      maxRounds: 3,
+      pinnedTargetId: "target-a",
+    },
+  };
+  const nonMissionFp = canonicalIntentFingerprint(nonMissionBase).intentFingerprint;
+  const dispatchMutations: Array<[string, Parameters<typeof canonicalIntentFingerprint>[0]]> = [
+    ["agentName", { ...nonMissionBase, agentName: "hermes-agent" }],
+    ["agentName omitted", { ...nonMissionBase, agentName: undefined }],
+    ["completionPolicy", { ...nonMissionBase, completionPolicy: "agent_completion" }],
+    ["workflowMode", { ...nonMissionBase, workflowMode: "direct" }],
+    ["taskKind", { ...nonMissionBase, taskKind: "audit" }],
+    ["review.transport", { ...nonMissionBase, review: { ...nonMissionBase.review, transport: "mcp_app" } }],
+    ["review.provider", { ...nonMissionBase, review: { ...nonMissionBase.review, provider: "gemini" } }],
+    ["review.conversationMode", { ...nonMissionBase, review: { ...nonMissionBase.review, conversationMode: "isolated_review" } }],
+    ["review.maxRounds", { ...nonMissionBase, review: { ...nonMissionBase.review, maxRounds: 5 } }],
+    ["review.pinnedTargetId", { ...nonMissionBase, review: { ...nonMissionBase.review, pinnedTargetId: "target-b" } }],
+    ["review omitted", { ...nonMissionBase, review: undefined }],
+  ];
+  for (const [label, mutatedInput] of dispatchMutations) {
+    assert.notEqual(
+      canonicalIntentFingerprint(mutatedInput).intentFingerprint,
+      nonMissionFp,
+      `mutating ${label} must change canonicalIntentFingerprint`,
+    );
+  }
 
   const noMission = canonicalIntentFingerprint({ task: "same task text" });
   assert.notEqual(noMission.intentFingerprint, a.intentFingerprint,
     "adding a mission contract to the same task changes the intent");
-  assert.equal(noMission.canonicalIntent, "same task text");
 }
 
 console.log("initial-dispatch-reservation.test.ts: all assertions passed");

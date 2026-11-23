@@ -17,6 +17,7 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { treeContentSha256 } from "../release-integrity.js";
+import { kontrolConfigDir } from "../user-config.js";
 import {
   DeploymentCrashInjectionError,
   detectKontrolServiceCgroup,
@@ -55,12 +56,19 @@ function createFakeRelease(root: string, buildId: string, schemaVersion = 140): 
 function makeTestEnv(root: string, label: string): { env: NodeJS.ProcessEnv; envFile: string; stateDir: string } {
   const base = join(root, label);
   const configHome = join(base, "config");
+  const kontrolConfig = join(base, "kontrol-config");
   const dataHome = join(base, "data");
   const stateDir = join(base, "state");
   const envFile = join(configHome, "kontrol", "environment");
   mkdirSync(join(configHome, "kontrol"), { recursive: true, mode: 0o700 });
+  mkdirSync(kontrolConfig, { recursive: true, mode: 0o700 });
   mkdirSync(dataHome, { recursive: true, mode: 0o700 });
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(kontrolConfig, "config.json"),
+    `${JSON.stringify({ serviceComponents: [] }, null, 2)}\n`,
+    { mode: 0o600 },
+  );
   writeFileSync(
     envFile,
     "PORT=7676\nKONTROL_ACP_REVIEWER_SECRET=super-secret-reviewer-value-1234567890\n",
@@ -72,6 +80,7 @@ function makeTestEnv(root: string, label: string): { env: NodeJS.ProcessEnv; env
     PATH: process.env.PATH,
     XDG_CONFIG_HOME: configHome,
     XDG_DATA_HOME: dataHome,
+    KONTROL_CONFIG_DIR: kontrolConfig,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_SERVICE_DATA_DIR: join(dataHome, "kontrol"),
     KONTROL_USER_SERVICE_NAME: "kontrol-core.service",
@@ -118,6 +127,22 @@ const root = mkdtempSync(join(tmpdir(), "kontrol-deploy-recovery-test-"));
 try {
   const artifactPrev = createFakeRelease(root, "3a774a21f59d9177", 140);
   const artifactCand = createFakeRelease(root, "07ec3d9f4894e2ec", 140);
+
+  // ── 0. Environment isolation: kontrolConfigDir & servicePaths respect env.HOME ──
+  {
+    const fakeHome = join(root, "isolated-home-check");
+    mkdirSync(fakeHome, { recursive: true });
+    assert.equal(
+      kontrolConfigDir({ HOME: fakeHome }),
+      join(fakeHome, ".kontrol"),
+      "kontrolConfigDir(env) must honor env.HOME instead of ambient process homedir()",
+    );
+    const derivedPaths = servicePaths({ HOME: fakeHome });
+    assert.equal(derivedPaths.dataRoot, join(fakeHome, ".local", "share", "kontrol"));
+    assert.equal(derivedPaths.stateDir, join(fakeHome, ".local", "share", "kontrol"));
+    assert.equal(derivedPaths.unitPath, join(fakeHome, ".config", "systemd", "user", "kontrol-core.service"));
+    assert.equal(derivedPaths.environmentFile, join(fakeHome, ".config", "kontrol", "environment"));
+  }
 
   // ── 1. External transient worker via systemd-run --user + no secrets on argv ──
   {

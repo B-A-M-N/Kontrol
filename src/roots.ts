@@ -10,10 +10,16 @@ export class AccessDeniedError extends Error {
   }
 }
 
-export function expandHomePath(path: string): string {
-  if (path === "~") return homedir();
+export function homeDirForEnv(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.HOME?.trim();
+  return explicit ? resolve(explicit) : homedir();
+}
+
+export function expandHomePath(path: string, env: NodeJS.ProcessEnv = process.env): string {
+  const home = homeDirForEnv(env);
+  if (path === "~") return home;
   if (path.startsWith("~/") || path.startsWith("~\\")) {
-    return resolve(homedir(), path.slice(2));
+    return resolve(home, path.slice(2));
   }
 
   return path;

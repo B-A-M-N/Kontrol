@@ -296,6 +296,195 @@ try {
     await newBuildInstance.drain();
     await new Promise<void>((resolve) => newBuildServer.close(() => resolve()));
   }
+
+  // 7. Exact browserProfileId matching + independent per-provider files (no overwrite/clobber):
+  {
+    const { createDurableWebUiCatalogStore } = await import("./qualification/webui-catalog-store.js");
+    const { existsSync } = await import("node:fs");
+    const storeDir = join(root, "durable-profile-check");
+    const durable = createDurableWebUiCatalogStore(storeDir);
+    const nowMs = Date.now();
+    const observedAt = new Date(nowMs).toISOString();
+
+    // Entry recorded WITHOUT browserProfileId MUST NOT match when caller expects a specific profile!
+    durable.record({
+      provider: "chatgpt",
+      buildId: "build-exact-1",
+      toolSurfaceVersion: "1.0.0",
+      serverCatalogSha256: "a".repeat(64),
+      toolCount: 6,
+      requiredProtocolToolsPresent: true,
+      authenticatedPrincipalId: "webui-reviewer",
+      observedAt,
+      observedAtMs: nowMs,
+    });
+    assert.equal(
+      durable.getMatching({
+        provider: "chatgpt",
+        buildId: "build-exact-1",
+        toolSurfaceVersion: "1.0.0",
+        authenticatedPrincipalId: "webui-reviewer",
+        browserProfileId: "default-reviewer",
+        nowMs,
+      }),
+      undefined,
+      "durable catalog record without browserProfileId must NOT match when caller expects default-reviewer",
+    );
+
+    // Record exact browserProfileId for chatgpt AND independently record gemini:
+    // separate atomic per-provider files prevent concurrent provider writes from clobbering each other.
+    durable.record({
+      provider: "chatgpt",
+      buildId: "build-exact-1",
+      toolSurfaceVersion: "1.0.0",
+      serverCatalogSha256: "a".repeat(64),
+      toolCount: 6,
+      requiredProtocolToolsPresent: true,
+      authenticatedPrincipalId: "webui-reviewer",
+      browserProfileId: "default-reviewer",
+      observedAt,
+      observedAtMs: nowMs,
+    });
+    durable.record({
+      provider: "gemini",
+      buildId: "build-exact-1",
+      toolSurfaceVersion: "1.0.0",
+      serverCatalogSha256: "b".repeat(64),
+      toolCount: 6,
+      requiredProtocolToolsPresent: true,
+      authenticatedPrincipalId: "webui-reviewer",
+      browserProfileId: "default-reviewer",
+      observedAt,
+      observedAtMs: nowMs,
+    });
+    assert.ok(existsSync(durable.providerFilePath("chatgpt")), "chatgpt must persist in its own provider file");
+    assert.ok(existsSync(durable.providerFilePath("gemini")), "gemini must persist in its own provider file");
+    assert.notEqual(durable.providerFilePath("chatgpt"), durable.providerFilePath("gemini"));
+    assert.ok(
+      durable.getMatching({
+        provider: "chatgpt",
+        buildId: "build-exact-1",
+        toolSurfaceVersion: "1.0.0",
+        authenticatedPrincipalId: "webui-reviewer",
+        browserProfileId: "default-reviewer",
+        nowMs,
+      }),
+      "exact browserProfileId matches chatgpt",
+    );
+    assert.equal(
+      durable.getMatching({
+        provider: "chatgpt",
+        buildId: "build-exact-1",
+        toolSurfaceVersion: "1.0.0",
+        authenticatedPrincipalId: "webui-reviewer",
+        browserProfileId: "other-reviewer",
+        nowMs,
+      }),
+      undefined,
+      "mismatched browserProfileId must be rejected",
+    );
+    assert.ok(
+      durable.getMatching({
+        provider: "gemini",
+        buildId: "build-exact-1",
+        toolSurfaceVersion: "1.0.0",
+        authenticatedPrincipalId: "webui-reviewer",
+        browserProfileId: "default-reviewer",
+        nowMs,
+      }),
+      "gemini record must remain intact after chatgpt write",
+    );
+  }
+
+  // 8. WebUI readiness visibility for `uncertain` and `verification_pending` Project bindings
+  //    (scoped by provider and optional workspaceSessionId):
+  {
+    const { createWebUiProjectBindingStore } = await import("./webui-projects/store.js");
+    const dbReady = openDatabase(stateDir);
+    try {
+      const now = new Date().toISOString();
+      dbReady.sqlite.prepare(
+        "insert into workspace_projects (id, canonical_root, created_at, last_used_at) values (?, ?, ?, ?)",
+      ).run("wproj_ready_1", workspaceDir, now, now);
+      dbReady.sqlite.prepare(
+        "insert into workspace_projects (id, canonical_root, created_at, last_used_at) values (?, ?, ?, ?)",
+      ).run("wproj_ready_2", join(root, "workspace-2"), now, now);
+      dbReady.sqlite.prepare(
+        "insert into workspace_sessions (id, project_id, root, status, mode, managed, created_at, last_used_at) values (?, ?, ?, 'active', 'checkout', 'false', ?, ?)",
+      ).run("wsess_ready_1", "wproj_ready_1", workspaceDir, now, now);
+      dbReady.sqlite.prepare(
+        "insert into workspace_sessions (id, project_id, root, status, mode, managed, created_at, last_used_at) values (?, ?, ?, 'active', 'checkout', 'false', ?, ?)",
+      ).run("wsess_ready_2", "wproj_ready_2", join(root, "workspace-2"), now, now);
+      dbReady.sqlite.prepare(
+        "insert or ignore into review_browser_profiles (id, owner_principal_id, browser_engine, mode, status, auth_state, auth_revision, generation, created_at, updated_at) values ('default-reviewer', 'owner-1', 'chromium', 'headed', 'ready', 'authenticated', 1, 1, ?, ?)",
+      ).run(now, now);
+
+      const store = createWebUiProjectBindingStore(dbReady);
+      // Seed a verification_pending ChatGPT binding on wproj_ready_1
+      const pendingBinding = store.reserveVerificationPending({
+        workspaceProjectId: "wproj_ready_1",
+        browserProfileId: "default-reviewer",
+        provider: "chatgpt",
+        webuiProjectKey: "g-p-pending-1",
+        webuiProjectUrl: "https://chatgpt.com/g/g-p-pending-1/project",
+        contextPolicyVersion: 1,
+        contextPolicySha256: "c".repeat(64),
+        memoryMode: "project_only",
+        contextIsolationAssurance: "verified",
+        sharingStatus: "private",
+      });
+      assert.equal(pendingBinding.status, "verification_pending");
+
+      const chatgptPendingRes = await fetch(`${baseUrl}/internal/webui-readyz?provider=chatgpt&workspaceSessionId=wsess_ready_1`, {
+        headers: { "x-kontrol-webui-reviewer-token": webuiSecret },
+      }).then((r) => r.json() as Promise<any>);
+      assert.equal(
+        chatgptPendingRes.signals.noUnresolvedProjectBindingState,
+        false,
+        "verification_pending ChatGPT binding MUST fail readiness for chatgpt/wsess_ready_1",
+      );
+      assert.ok(
+        (chatgptPendingRes.failures as string[]).some((f) => f.includes("verification_pending")),
+        `expected verification_pending failure detail, got ${JSON.stringify(chatgptPendingRes.failures)}`,
+      );
+
+      // Unrelated workspace project (wsess_ready_2) and unrelated provider (gemini) must NOT be polluted:
+      const chatgptOtherWsRes = await fetch(`${baseUrl}/internal/webui-readyz?provider=chatgpt&workspaceSessionId=wsess_ready_2`, {
+        headers: { "x-kontrol-webui-reviewer-token": webuiSecret },
+      }).then((r) => r.json() as Promise<any>);
+      assert.equal(
+        chatgptOtherWsRes.signals.noUnresolvedProjectBindingState,
+        true,
+        "unrelated workspaceSessionId must not fail because of wproj_ready_1's verification_pending binding",
+      );
+
+      const geminiPendingRes = await fetch(`${baseUrl}/internal/webui-readyz?provider=gemini&workspaceSessionId=wsess_ready_1`, {
+        headers: { "x-kontrol-webui-reviewer-token": webuiSecret },
+      }).then((r) => r.json() as Promise<any>);
+      assert.equal(
+        geminiPendingRes.signals.noUnresolvedProjectBindingState,
+        true,
+        "chatgpt verification_pending binding must not fail gemini readiness",
+      );
+
+      // Transition to `uncertain` -> must also fail readiness!
+      store.markUncertain(pendingBinding.id, "Remote create outcome unknown");
+      const chatgptUncertainRes = await fetch(`${baseUrl}/internal/webui-readyz?provider=chatgpt`, {
+        headers: { "x-kontrol-webui-reviewer-token": webuiSecret },
+      }).then((r) => r.json() as Promise<any>);
+      assert.equal(
+        chatgptUncertainRes.signals.noUnresolvedProjectBindingState,
+        false,
+        "uncertain ChatGPT binding MUST fail readiness for provider=chatgpt",
+      );
+      assert.ok(
+        (chatgptUncertainRes.failures as string[]).some((f) => f.includes("uncertain")),
+        `expected uncertain failure detail, got ${JSON.stringify(chatgptUncertainRes.failures)}`,
+      );
+    } finally {
+      dbReady.close();
+    }
+  }
 } finally {
   await instance.close().catch(() => undefined);
   await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -102,9 +102,9 @@ try {
   assert.equal(normalizeSupervisorDecisionMode("deterministic"), "deterministic");
   assert.equal(normalizeSupervisorDecisionMode(undefined), "deterministic");
 
-  const cfgWebUi = loadConfig({ KONTROL_SUPERVISOR_DECISION_MODE: "webui_guarded", KONTROL_POLICY_MODE: "allow", KONTROL_STATE_DIR: root, KONTROL_ALLOWED_ROOTS: root });
+  const cfgWebUi = loadConfig({ KONTROL_CONFIG_DIR: join(root, "cfg"), KONTROL_OAUTH_OWNER_TOKEN: "qual-test-owner-token-1234567890", KONTROL_SUPERVISOR_DECISION_MODE: "webui_guarded", KONTROL_POLICY_MODE: "allow", KONTROL_STATE_DIR: root, KONTROL_ALLOWED_ROOTS: root });
   assert.equal(cfgWebUi.supervisorDecisionMode, "webui_guarded");
-  const cfgLegacy = loadConfig({ KONTROL_SUPERVISOR_DECISION_MODE: "cloud_guarded", KONTROL_POLICY_MODE: "allow", KONTROL_STATE_DIR: root, KONTROL_ALLOWED_ROOTS: root });
+  const cfgLegacy = loadConfig({ KONTROL_CONFIG_DIR: join(root, "cfg"), KONTROL_OAUTH_OWNER_TOKEN: "qual-test-owner-token-1234567890", KONTROL_SUPERVISOR_DECISION_MODE: "cloud_guarded", KONTROL_POLICY_MODE: "allow", KONTROL_STATE_DIR: root, KONTROL_ALLOWED_ROOTS: root });
   assert.equal(cfgLegacy.supervisorDecisionMode, "webui_guarded", "legacy KONTROL_SUPERVISOR_DECISION_MODE=cloud_guarded normalizes to webui_guarded");
 
   const fpDet = canonicalIntentFingerprint({ task: "fix bug", mission: { objective: "fix bug", decisionMode: "deterministic" } });
@@ -174,10 +174,12 @@ try {
       const conversationUrl = `https://chatgpt.com/c/${conversationKey}`;
       const conversationFingerprint = reviewerConversationFingerprint(conversationKey);
       return {
+        provider: "chatgpt" as const,
         target: { targetId, sessionId: `cdp-${targetId}`, conversationUrl: "https://chatgpt.com/", conversationKey: "", browserGeneration: 9 },
+        context: { profileId: "prof-qual", browserGeneration: 9, cdp: {} as any, targetId, sessionId: `cdp-${targetId}` },
         driver: {
-          submitFreshPrompt: async ({ prompt }: { prompt: string }) => {
-            createdFreshTargets.push({ targetId, conversationKey, prompt });
+          submitFreshTurn: async ({ promptText }: { promptText: string }) => {
+            createdFreshTargets.push({ targetId, conversationKey, prompt: promptText });
             if (nextFreshUncertain) {
               return { status: "uncertain" as const, reason: "send_click_uncertain" };
             }
@@ -189,8 +191,11 @@ try {
               conversationFingerprint,
             };
           },
-          observePartialResponse: async () => ({
+          observeGeneration: async () => ({
             state: "finished" as const,
+            generating: false,
+            readyForPrompt: true,
+            authBlocked: false,
             assistantMessageCount: 1,
             attemptPresent: true,
             textPrefix: "Sure! Looks great, approved!", // Prose MUST NEVER be authority!
@@ -208,16 +213,21 @@ try {
       const thread = db.db.select().from(reviewThreadsTable).where(eq(reviewThreadsTable.id, threadId)).get()!;
       const conversationKey = thread.conversationKey!;
       return {
+        provider: "chatgpt" as const,
         target: { targetId: `pinned-tab-${threadId}`, sessionId: `cdp-pinned`, conversationUrl: thread.conversationUrl!, conversationKey, browserGeneration: 9 },
+        context: { profileId: "prof-qual", browserGeneration: 9, cdp: {} as any, targetId: `pinned-tab-${threadId}`, sessionId: `cdp-pinned` },
         readiness: { status: "ready" as const, conversationUrl: thread.conversationUrl!, conversationKey },
         driver: {
-          captureBaseline: async () => ({ conversationKey, userMessageCount: 0, assistantMessageCount: 0, capturedAt: new Date().toISOString() }),
-          submitPrompt: async ({ prompt }: { prompt: string }) => {
-            restoredPinnedTargets.push({ threadId, conversationKey, prompt });
+          captureTurnBaseline: async () => ({ conversationKey, userMessageCount: 0, assistantMessageCount: 0, capturedAt: new Date().toISOString() }),
+          submitTurn: async ({ promptText }: { promptText: string }) => {
+            restoredPinnedTargets.push({ threadId, conversationKey, prompt: promptText });
             return { status: "accepted" as const, submittedAt: new Date().toISOString(), conversationKey };
           },
-          observePartialResponse: async () => ({
+          observeGeneration: async () => ({
             state: "finished" as const,
+            generating: false,
+            readyForPrompt: true,
+            authBlocked: false,
             assistantMessageCount: 1,
             attemptPresent: true,
             capturedAt: new Date().toISOString(),
@@ -873,6 +883,8 @@ try {
 
     // Config secret separation: KONTROL_WEBUI_REVIEWER_SECRET === KONTROL_ACP_REVIEWER_SECRET throws!
     assert.throws(() => loadConfig({
+      KONTROL_CONFIG_DIR: join(root, "cfg"),
+      KONTROL_OAUTH_OWNER_TOKEN: "qual-test-owner-token-1234567890",
       KONTROL_ALLOWED_ROOTS: root,
       KONTROL_ACP_REVIEWER_SECRET: "same-secret-value-1234567890-abcdef123456",
       KONTROL_WEBUI_REVIEWER_SECRET: "same-secret-value-1234567890-abcdef123456",

@@ -12,10 +12,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expandHomePath } from "./roots.js";
+import { expandHomePath, homeDirForEnv } from "./roots.js";
+
+export { homeDirForEnv };
 
 /** P1.9: an auxiliary production component managed beside the core unit.
  * `adapter` components wrap a local ACP adapter entrypoint; `tunnel` runs the
@@ -85,8 +86,8 @@ export interface KontrolFiles {
 }
 
 export function kontrolConfigDir(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.KONTROL_CONFIG_DIR) return resolve(expandHomePath(env.KONTROL_CONFIG_DIR));
-  return resolve(expandHomePath(join(homedir(), ".kontrol")));
+  if (env.KONTROL_CONFIG_DIR) return resolve(expandHomePath(env.KONTROL_CONFIG_DIR, env));
+  return resolve(expandHomePath(join(homeDirForEnv(env), ".kontrol"), env));
 }
 
 export function kontrolConfigPath(env: NodeJS.ProcessEnv = process.env): string {

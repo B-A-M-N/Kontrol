@@ -1,9 +1,11 @@
 /**
  * ReviewRouteAttacher — materializes a `PreparedReviewRoutePlan` onto a
- * work session BEFORE the coding worker is dispatched.
+ * work session BEFORE the coding worker is dispatched, delegating interactive
+ * and manual route/thread activation to `configureAndAttachReviewRoute`.
  */
 import type { BridgeConfig } from "../context.js";
 import type { PreparedReviewRoutePlan } from "./review-route-planner.js";
+import { configureAndAttachReviewRoute } from "./review-route-activator.js";
 
 export interface AttachedReviewRouteSummary {
   reviewRouteId: string;
@@ -52,57 +54,56 @@ export async function attachReviewRoute(
     throw new Error("ReviewRouteStore is unavailable for review route attachment.");
   }
   if (plan.kind === "mcp_app") {
-    const route = config.reviewRoutes.configure({
-      workSessionId,
-      ownerPrincipalId: plan.ownerPrincipalId,
-      ownerContextId: plan.ownerContextId,
-      enabled: true,
-      mode: plan.mode,
-      purpose: "review_loop",
-      deliveryTransport: "mcp_app",
-      settlementMode: "reviewer_only",
-      maxReviewRounds: plan.maxRounds,
-      ...(plan.pinnedConversationId ? { pinnedConversationId: plan.pinnedConversationId } : {}),
-    });
-    const thread = config.reviewThreads?.ensureInteractiveReviewThread({
-      routeId: route.id,
-      routeEpoch: route.routeEpoch,
-      reviewerPrincipalId: plan.ownerPrincipalId,
-      reviewerContextId: plan.reviewerContextId,
-      hostKind: "mcp_app",
-    });
-    config.eventStore.appendEvent({
-      type: "review.route.configured",
-      sessionId: workSessionId,
-      payload: {
-        routeId: route.id,
-        status: route.status,
-        mode: route.mode,
-        deliveryTransport: route.deliveryTransport,
-        settlementMode: route.settlementMode,
-        maxReviewRounds: route.maxReviewRounds,
-        revision: route.revision,
-        routeEpoch: route.routeEpoch,
-        ...(thread ? { reviewThreadId: thread.id } : {}),
+    const { route, thread } = configureAndAttachReviewRoute(
+      {
+        database: config.db,
+        reviewRoutes: config.reviewRoutes,
+        reviewThreads: config.reviewThreads,
+        eventStore: config.eventStore,
       },
-    });
+      {
+        workSessionId,
+        enabled: true,
+        ownerPrincipalId: plan.ownerPrincipalId,
+        ownerContextId: plan.ownerContextId,
+        reviewerPrincipalId: plan.ownerPrincipalId,
+        reviewerContextId: plan.reviewerContextId,
+        mode: plan.mode,
+        purpose: "review_loop",
+        deliveryTransport: "mcp_app",
+        settlementMode: "reviewer_only",
+        maxReviewRounds: plan.maxRounds,
+        pinnedConversationId: plan.pinnedConversationId,
+        requireInteractiveReviewerContext: plan.requireReviewerContext,
+        attachThread: true,
+      },
+    );
     return {
       reviewRouteId: route.id,
       reviewDeliveryTransport: "mcp_app",
       ...(thread ? { reviewThreadId: thread.id } : {}),
     };
   }
-  const route = config.reviewRoutes.configure({
-    workSessionId,
-    ownerPrincipalId: plan.ownerPrincipalId,
-    ownerContextId: plan.ownerContextId,
-    enabled: true,
-    mode: plan.mode,
-    purpose: "review_loop",
-    deliveryTransport: "manual",
-    settlementMode: "reviewer_only",
-    maxReviewRounds: plan.maxRounds,
-  });
+  const { route } = configureAndAttachReviewRoute(
+    {
+      database: config.db,
+      reviewRoutes: config.reviewRoutes,
+      reviewThreads: config.reviewThreads,
+      eventStore: config.eventStore,
+    },
+    {
+      workSessionId,
+      enabled: true,
+      ownerPrincipalId: plan.ownerPrincipalId,
+      ownerContextId: plan.ownerContextId,
+      mode: plan.mode,
+      purpose: "review_loop",
+      deliveryTransport: "manual",
+      settlementMode: "reviewer_only",
+      maxReviewRounds: plan.maxRounds,
+      attachThread: false,
+    },
+  );
   return {
     reviewRouteId: route.id,
     reviewDeliveryTransport: "manual",

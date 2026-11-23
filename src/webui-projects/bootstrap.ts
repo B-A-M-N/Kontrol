@@ -107,9 +107,14 @@ export function createWebUiReviewBootstrap(
         };
       }
 
+      const effectiveConversationMode = input.conversationMode
+        ?? (resolved.context.hasExistingVerifiedBinding
+          ? resolved.context.recommendedConversationMode
+          : "persistent_project_thread");
+
       // Item #5: Explicit pinned_conversation mode requires a verified pinnedTargetId
       // BEFORE worker dispatch so the worker cannot finish before a pinned chat is bound.
-      if (input.conversationMode === "pinned_conversation") {
+      if (effectiveConversationMode === "pinned_conversation") {
         if (!input.pinnedTargetId?.trim()) {
           return {
             ok: false,
@@ -134,7 +139,7 @@ export function createWebUiReviewBootstrap(
         webuiProjectBindingRevision: bindingRevision,
         projectContextRevision: contextPolicyVersion,
         projectContextSha256: contextPolicySha256,
-        conversationMode: input.conversationMode,
+        conversationMode: effectiveConversationMode,
         ...(input.pinnedTargetId?.trim() ? { pinnedTargetId: input.pinnedTargetId.trim() } : {}),
         operatorPrincipalId: input.operatorPrincipalId,
         ownerContextId: input.ownerContextId,
