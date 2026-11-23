@@ -22,7 +22,6 @@ import {
 import type { ObservedWebUiProject, ObservedWebUiProjectPolicy } from "../webui-projects/service.js";
 import type { WebUiContextIsolationAssurance, WebUiProjectBinding } from "../webui-projects/types.js";
 import {
-  WebUiProviderRegistry,
   type ProviderAuthenticationObservation,
   type ProviderBrowserContext,
   type ProviderConversationObservation,
@@ -108,9 +107,29 @@ function makeBoundTarget(input: {
 
 export class ChatGptProviderDriver implements WebUiProviderDriver {
   readonly provider = "chatgpt" as const;
+  readonly capabilities = {
+    supportsNativeReviewDelivery: true,
+    supportsDeliveryScopedClientSettlement: true,
+    supportsProjectPolicy: true,
+  } as const;
 
   authenticationStartUrl(): string {
     return "https://chatgpt.com/";
+  }
+
+  canonicalConversationIdentity(value: string): ProviderConversationObservation | undefined {
+    try {
+      const canonical = canonicalReviewerConversation(value);
+      return {
+        provider: "chatgpt",
+        conversationUrl: canonical.url,
+        conversationKey: canonical.key,
+        conversationFingerprint: reviewerConversationFingerprint(canonical.key, canonical.projectKey),
+        ...(canonical.projectKey ? { projectId: canonical.projectKey } : {}),
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   async inspectAuthentication(input: {
@@ -512,6 +531,22 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
     });
   }
 
+  async captureTurnBaseline(input: {
+    context: ProviderBrowserContext;
+    conversationUrl: string;
+    expectedConversationKey: string;
+    expectedProjectId?: string;
+  }): Promise<import("./chatgpt-page-driver.js").TurnBaseline> {
+    const canonical = canonicalReviewerConversation(input.conversationUrl);
+    const target = makeBoundTarget({
+      context: input.context,
+      conversationUrl: canonical.url,
+      conversationKey: input.expectedConversationKey,
+      projectKey: input.expectedProjectId ?? canonical.projectKey,
+    });
+    return new ChatGptPageDriver(input.context.cdp, target).captureBaseline();
+  }
+
   async observeGeneration(input: {
     context: ProviderBrowserContext;
     conversationUrl: string;
@@ -546,18 +581,18 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
         authBlockedReason: readiness.status,
       };
     }
-    const state = await pageDriver.observeGeneration(input.baseline, input.attemptId);
+    const partial = await pageDriver.observePartialResponse(input.baseline, input.attemptId ?? "");
+    const state = partial.state;
     return {
       state,
       generating: state === "generating",
       readyForPrompt: readiness.status === "ready",
       authBlocked: false,
+      assistantMessageCount: partial.assistantMessageCount,
+      attemptPresent: partial.attemptPresent,
+      ...(partial.textSha256 ? { textSha256: partial.textSha256 } : {}),
+      ...(partial.textPrefix !== undefined ? { textPrefix: partial.textPrefix } : {}),
+      capturedAt: partial.capturedAt,
     };
   }
-}
-
-export function createDefaultWebUiProviderRegistry(): WebUiProviderRegistry {
-  const registry = new WebUiProviderRegistry();
-  registry.register(new ChatGptProviderDriver());
-  return registry;
 }

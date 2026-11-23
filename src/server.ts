@@ -534,12 +534,20 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   const continuationManager = createContinuationManager(db);
   const dispatchOutbox = createDispatchOutbox(db);
   const scheduledJobs = createScheduledJobStore(db, dispatchOutbox);
+  const reviewBrowserController = createReviewerBrowserController({
+    database: db,
+    stateDir: config.stateDir,
+    dispatchOutbox,
+    chromePath: config.reviewBrowserChromePath,
+    attachUserDataDir: config.reviewBrowserAttachUserDataDir,
+  });
   const reviewRoutes = createReviewRouteStore(db, {
     onEvent: (type, sessionId, payload) => {
       const event = eventStore.appendEvent({ type, sessionId, payload }, { publish: false });
       eventStore.publishEvents([event]);
     },
     installationId,
+    providers: reviewBrowserController.providers,
   });
   const reviewThreads = createReviewThreadStore(db, { installationId });
   const reviewBrowserJobs = createReviewerJobStore(db, {
@@ -550,13 +558,6 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     onSupervisorAttemptClaimed: (decisionId) => {
       createSupervisorModelDecisionStore(db).recordAttemptStart(decisionId);
     },
-  });
-  const reviewBrowserController = createReviewerBrowserController({
-    database: db,
-    stateDir: config.stateDir,
-    dispatchOutbox,
-    chromePath: config.reviewBrowserChromePath,
-    attachUserDataDir: config.reviewBrowserAttachUserDataDir,
   });
   let approvalAttentionDispatcher: ReturnType<typeof createApprovalAttentionDispatcher> | undefined;
   let approvalRequestsForAttention: ReturnType<typeof createApprovalRequestManager> | undefined;

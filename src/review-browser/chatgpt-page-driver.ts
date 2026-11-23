@@ -3,6 +3,8 @@ import type { CdpClient } from "./cdp-client.js";
 import { CdpCommandError } from "./cdp-client.js";
 import type { BoundReviewerTarget } from "./target-binding.js";
 import { canonicalReviewerConversation, reviewerConversationFingerprint } from "./target-binding.js";
+import type { GenerationState, PromptSubmission, TurnBaseline } from "./turn-types.js";
+export type { GenerationState, PromptSubmission, TurnBaseline } from "./turn-types.js";
 
 export type BrowserReadiness =
   | { status: "ready"; conversationUrl: string; conversationKey: string }
@@ -12,11 +14,6 @@ export type FreshHomeReadiness =
   | { status: "ready"; homeUrl: string }
   | { status: "login_required" | "verification_required" | "identity_provider_rejected" | "identity_provider_unsupported_browser" | "session_expired" | "authentication_handoff_failed" | "connector_authorization_required" | "composer_unavailable" | "wrong_conversation" | "navigation_unconfirmed" | "browser_transport_failed" | "browser_disconnected"; detail?: string };
 export type AuthenticationFailure = "login_required" | "identity_provider_unsupported_browser" | "verification_required" | "session_expired" | "authentication_handoff_failed";
-export interface TurnBaseline { conversationKey: string; userMessageCount: number; assistantMessageCount: number; capturedAt: string }
-export type PromptSubmission = { status: "accepted"; submittedAt: string; conversationKey: string; conversationUrl?: string; conversationFingerprint?: string }
-  | { status: "rejected"; reason: string }
-  | { status: "uncertain"; reason: string };
-export type GenerationState = "not_started" | "generating" | "finished" | "blocked" | "unknown";
 export interface PartialResponseObservation {
   state: GenerationState;
   assistantMessageCount: number;

@@ -21,13 +21,16 @@ import type {
   WebUiProjectSharingStatus,
   WebUiProviderId,
 } from "../webui-projects/types.js";
-import type {
-  GenerationState,
-  PromptSubmission,
-  TurnBaseline,
-} from "./chatgpt-page-driver.js";
+import type { GenerationState, PromptSubmission, TurnBaseline } from "./turn-types.js";
 
 export type WebUiBrowserProviderId = WebUiProviderId;
+
+/** Runtime support exposed by a registered provider to route configuration. */
+export interface WebUiProviderCapabilities {
+  supportsNativeReviewDelivery: boolean;
+  supportsDeliveryScopedClientSettlement: boolean;
+  supportsProjectPolicy: boolean;
+}
 
 /**
  * Controller-owned browser transport handle passed into provider drivers.
@@ -112,10 +115,24 @@ export interface ProviderGenerationObservation {
   readyForPrompt: boolean;
   authBlocked: boolean;
   authBlockedReason?: string;
+  assistantMessageCount?: number;
+  attemptPresent?: boolean;
+  textSha256?: string;
+  textPrefix?: string;
+  capturedAt?: string;
+}
+
+export interface ProviderTurnHandle {
+  provider: WebUiProviderId;
+  target: import("./target-binding.js").BoundReviewerTarget;
+  context: ProviderBrowserContext;
+  driver: WebUiProviderDriver;
 }
 
 export interface WebUiProviderDriver {
   readonly provider: WebUiProviderId;
+  /** Must describe implemented browser and settlement paths, not roadmap intent. */
+  readonly capabilities: Readonly<WebUiProviderCapabilities>;
 
   /** Canonical URL opened when verifying or initiating provider authentication. */
   authenticationStartUrl(): string;
@@ -202,6 +219,15 @@ export interface WebUiProviderDriver {
     expectedProjectId?: string;
   }): Promise<{ ok: boolean; reason?: string; observation?: ProviderConversationObservation }>;
 
+  canonicalConversationIdentity(value: string): ProviderConversationObservation | undefined;
+
+  captureTurnBaseline(input: {
+    context: ProviderBrowserContext;
+    conversationUrl: string;
+    expectedConversationKey: string;
+    expectedProjectId?: string;
+  }): Promise<TurnBaseline>;
+
   submitFreshTurn(input: {
     context: ProviderBrowserContext;
     promptText: string;
@@ -231,8 +257,8 @@ export interface WebUiProviderDriver {
 }
 
 /**
- * Registry mapping WebUI provider IDs (`chatgpt`, future `gemini`/`claude`)
- * to their transport driver implementations. Fails closed on unknown providers.
+ * Registry mapping WebUI provider IDs to their transport driver
+ * implementations. Fails closed on unknown providers.
  */
 export class WebUiProviderRegistry {
   private readonly drivers = new Map<WebUiProviderId, WebUiProviderDriver>();
@@ -243,6 +269,10 @@ export class WebUiProviderRegistry {
 
   get(provider: WebUiProviderId): WebUiProviderDriver | undefined {
     return this.drivers.get(provider);
+  }
+
+  getCapabilities(provider: WebUiProviderId): Readonly<WebUiProviderCapabilities> | undefined {
+    return this.drivers.get(provider)?.capabilities;
   }
 
   require(provider: WebUiProviderId): WebUiProviderDriver {

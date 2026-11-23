@@ -16,6 +16,7 @@ import { openDatabase } from "../db/client.js";
 import { attachExistingOfficialChrome } from "./chrome-process.js";
 import { createReviewerBrowserController } from "./browser-controller.js";
 import { WebUiProviderRegistry } from "./provider-driver.js";
+import { GeminiProviderDriver } from "./gemini-provider-driver.js";
 
 interface RecordedCdpCall {
   method: string;
@@ -116,14 +117,22 @@ async function startFakeCdpServer() {
         } else if (msg.method === "Target.createTarget") {
           result = { targetId: "bg-fresh-tab-1" };
         } else if (msg.method === "Runtime.evaluate") {
-          result = {
-            result: {
-              value: {
+          const expression = String(msg.params?.expression ?? "");
+          result = expression.includes("authenticated: host === 'gemini.google.com'")
+            ? { result: { value: { url: "https://gemini.google.com/app", authenticated: true, login: false, verification: false } } }
+            : {
+              result: {
+                value: {
                 status: "ready",
                 homeUrl: "https://chatgpt.com/",
+                url: "https://chatgpt.com/",
+                authenticated: true,
+                loginRequired: false,
+                verificationRequired: false,
+                unsupportedBrowser: false,
               },
-            },
-          };
+              },
+            };
         }
         sendText(JSON.stringify({ id: msg.id, result }));
       }
@@ -195,6 +204,7 @@ try {
     const providers = new WebUiProviderRegistry();
     providers.register({
       provider: "chatgpt",
+      capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: true, supportsProjectPolicy: true },
       authenticationStartUrl: () => "https://chatgpt.com/",
       inspectAuthentication: async () => ({
         provider: "chatgpt",
@@ -212,10 +222,13 @@ try {
       writeManagedInstructions: async () => {},
       openProjectComposer: async () => { throw new Error("unused"); },
       restoreConversation: async () => { throw new Error("unused"); },
+      canonicalConversationIdentity: () => undefined,
+      captureTurnBaseline: async () => ({ conversationKey: "", userMessageCount: 0, assistantMessageCount: 0, capturedAt: new Date().toISOString() }),
       submitFreshTurn: async () => { throw new Error("unused"); },
       submitTurn: async () => { throw new Error("unused"); },
       observeGeneration: async () => { throw new Error("unused"); },
     });
+    providers.register(new GeminiProviderDriver());
 
     const controller = createReviewerBrowserController({
       database: db,
@@ -224,6 +237,25 @@ try {
       attachUserDataDir: userDataDir,
     });
     controller.createProfile({ profileId: "default-reviewer", ownerPrincipalId: "owner-1", mode: "headed" });
+    const now = new Date().toISOString();
+    db.sqlite.prepare("insert into workspace_sessions (id, root, created_at, last_used_at) values ('ws-provider-test', ?, ?, ?)").run(root, now, now);
+    db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values ('work-provider-test', 'ws-provider-test', 'tester', 'in_progress', ?, ?)").run(now, now);
+    db.sqlite.prepare(`insert into review_routes
+      (id, work_session_id, owner_principal_id, owner_context_id, mode, purpose, delivery_transport, settlement_mode, browser_profile_id, webui_provider, max_review_rounds, status, route_epoch, revision, created_at, updated_at)
+      values ('route-provider-test', 'work-provider-test', 'owner-1', 'owner-ctx', 'isolated_review', 'review_loop', 'native_cdp', 'reviewer_only', 'default-reviewer', 'gemini', 2, 'active', 1, 1, ?, ?)`)
+      .run(now, now);
+    db.sqlite.prepare(`insert into review_threads
+      (id, route_id, route_epoch, work_session_id, owner_principal_id, browser_profile_id, status, max_rounds, created_at, activated_at)
+      values ('thread-provider-test', 'route-provider-test', 1, 'work-provider-test', 'owner-1', 'default-reviewer', 'active', 2, ?, ?)`)
+      .run(now, now);
+    db.sqlite.prepare(`insert into review_thread_messages
+      (id, thread_id, route_epoch, work_session_id, handoff_id, submission_id, review_epoch, round_number, kind, payload_json, payload_sha256, status, created_at, updated_at)
+      values ('message-provider-test', 'thread-provider-test', 1, 'work-provider-test', 'handoff-provider-test', 'submission-provider-test', 1, 1, 'review', '{}', ?, 'queued', ?, ?)`)
+      .run("a".repeat(64), now, now);
+    db.sqlite.prepare(`insert into review_browser_turns
+      (id, review_message_id, review_thread_id, route_epoch, profile_id, attempt_number, state, prompt_sha256, created_at)
+      values ('att-bg-1', 'message-provider-test', 'thread-provider-test', 1, 'default-reviewer', 1, 'leased', ?, ?)`)
+      .run("b".repeat(64), now);
 
     await assert.rejects(
       () => controller.beginManualAuthentication("default-reviewer"),
@@ -249,10 +281,13 @@ try {
       profileId: "default-reviewer",
       attemptId: "att-bg-1",
     });
+    assert.equal(fresh.provider, "gemini", "fresh turn provider is derived from the active durable route");
     assert.equal(fresh.target.targetId, "bg-fresh-tab-1");
     const createCall = cdpServer.calls.find((c) => c.method === "Target.createTarget");
     assert.ok(createCall, "fresh turn should call Target.createTarget");
     assert.equal(createCall.params?.background, true, "attached Chrome fresh turn target MUST be opened in background");
+    assert.equal(createCall.params?.url, "https://gemini.google.com/app", "the provider driver supplies its own authentication start URL");
+    db.sqlite.prepare("update review_browser_turns set state = 'failed' where id = 'att-bg-1'").run();
 
     await controller.stopProfile("default-reviewer");
     assert.equal(

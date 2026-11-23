@@ -688,6 +688,19 @@ try {
     assert.equal(foreignObs.textPrefix, undefined, "unattributed text is not captured");
   }
 
+  const testTurn = (legacyDriver: any, suppliedTarget: Partial<BoundReviewerTarget> = {}): any => {
+    const target = { ...pageTarget, ...suppliedTarget };
+    return {
+      provider: "chatgpt", target,
+      context: { profileId: "reviewer-shutdown", browserGeneration: 7, cdp: driverCdp, targetId: target.targetId, sessionId: target.sessionId },
+      driver: {
+        captureTurnBaseline: async () => legacyDriver.captureBaseline(),
+        submitFreshTurn: async ({ promptText, attemptId }: any) => legacyDriver.submitFreshPrompt({ prompt: promptText, attemptId }),
+        submitTurn: async ({ promptText, attemptId, expectedConversationKey, baseline }: any) => legacyDriver.submitPrompt({ prompt: promptText, attemptId, expectedConversationKey, baseline }),
+        observeGeneration: async ({ baseline, attemptId }: any) => legacyDriver.observePartialResponse(baseline, attemptId),
+      },
+    };
+  };
   const makeDispatcher = (driver: any, failPromptAcknowledgement = false, hooks: { onPartial?: (input: any) => { seq: number; changed: boolean; sha256: string }; renewLease?: () => string; observeIntervalMs?: number; generationDeadlineMs?: number } = {}) => {
     let claimed = false;
     const transitions: string[] = [];
@@ -732,7 +745,7 @@ try {
       browser: {
         profiles: { get: () => ({ id: "reviewer-shutdown", generation: 7, status: "ready", mode: "headed" }) },
         startProfile: async () => ({ generation: 7, status: "ready" }),
-        restoreThread: async () => ({ target: pageTarget, driver }),
+        restoreThread: async () => testTurn(driver),
       } as any,
     });
     return { dispatcher, transitions, partials, wasFailed: () => failed, wasCompleted: () => completed };
@@ -964,9 +977,7 @@ try {
         profiles: { get: () => ({ id: "reviewer-parallel", generation: 3, status: "ready", mode: "headed" }) },
         restoreThread: async (threadId: string) => {
           const conversationKey = threadId === "thread-one" ? canonical.key : conversationTwo;
-          return {
-            target: { conversationKey },
-            driver: {
+          const legacyDriver = {
               captureBaseline: async () => {
                 captured.push(threadId);
                 if (threadId === "thread-one") await secondEntered;
@@ -980,8 +991,11 @@ try {
                 textSha256: createHash("sha256").update("parallel verdict").digest("hex"),
                 capturedAt: new Date().toISOString(),
               }),
-            },
           };
+          return testTurn(legacyDriver, {
+            conversationKey,
+            conversationUrl: `https://chatgpt.com/c/${conversationKey}`,
+          });
         },
       } as any,
     });
@@ -994,11 +1008,59 @@ try {
 
   // Multi-provider driver contract & provider-scoped browser auth (P1 #3/#6/#7/#8/#9)
   {
-    const { createDefaultWebUiProviderRegistry } = await import("./chatgpt-provider-driver.js");
+    const { createDefaultWebUiProviderRegistry } = await import("./provider-registry.js");
     const { webuiProjectFingerprint } = await import("../webui-projects/context-policy.js");
     const registry = createDefaultWebUiProviderRegistry();
-    assert.deepEqual(registry.listProviders(), ["chatgpt"]);
-    assert.throws(() => registry.require("gemini"), /Unsupported WebUI browser provider/);
+    assert.deepEqual(registry.listProviders(), ["chatgpt", "gemini"]);
+    assert.deepEqual(registry.getCapabilities("chatgpt"), {
+      supportsNativeReviewDelivery: true,
+      supportsDeliveryScopedClientSettlement: true,
+      supportsProjectPolicy: true,
+    });
+    assert.deepEqual(registry.getCapabilities("gemini"), {
+      supportsNativeReviewDelivery: true,
+      supportsDeliveryScopedClientSettlement: true,
+      supportsProjectPolicy: false,
+    });
+    assert.equal(registry.require("gemini").authenticationStartUrl(), "https://gemini.google.com/app");
+    const geminiDriver = registry.require("gemini");
+    const geminiContext = {
+      profileId: "gemini-profile", browserGeneration: 1, targetId: "gemini-tab", sessionId: "gemini-session",
+      cdp: {
+        async send(method: string, params: Record<string, unknown> = {}) {
+          if (method !== "Runtime.evaluate") return {};
+          const expression = String(params.expression ?? "");
+          if (expression.includes("authenticated: host === 'gemini.google.com'")) {
+            return { result: { value: { url: "https://gemini.google.com/app", authenticated: true, login: false, verification: false } } };
+          }
+          if (expression.includes("url:location.href,generating:[")) {
+            return { result: { value: { url: "https://gemini.google.com/app/gemini1234", generating: false } } };
+          }
+          if (expression.includes("assistants:document.querySelectorAll")) {
+            return { result: { value: { users: 0, assistants: 0 } } };
+          }
+          if (expression.includes("return {status:'prepared'}")) return { result: { value: { status: "prepared" } } };
+          if (expression.includes("prompt_entry_unconfirmed")) return { result: { value: { status: "sent" } } };
+          if (expression.includes("bodyHasPrompt")) return { result: { value: { url: "https://gemini.google.com/app/gemini1234", users: 1, bodyHasPrompt: true } } };
+          if (expression.includes("assistants:responses.length")) return { result: { value: { generating: false, users: 1, assistants: 1, text: "review response" } } };
+          return { result: { value: {} } };
+        },
+      } as unknown as CdpClient,
+    };
+    assert.equal((await geminiDriver.inspectAuthentication({ context: geminiContext })).state, "authenticated");
+    const geminiBaseline = await geminiDriver.captureTurnBaseline({ context: geminiContext, conversationUrl: "https://gemini.google.com/app/gemini1234", expectedConversationKey: "gemini1234" });
+    assert.equal(geminiBaseline.conversationKey, "gemini1234");
+    const geminiSubmitted = await geminiDriver.submitFreshTurn({ context: geminiContext, promptText: "review this exact packet", attemptId: "gemini-attempt" });
+    assert.equal(geminiSubmitted.status, "accepted", "Gemini adapter accepts only after the exact prompt appears in its new conversation");
+    assert.equal(geminiSubmitted.conversationUrl, "https://gemini.google.com/app/gemini1234");
+    assert.deepEqual(await geminiDriver.submitFreshTurn({ context: geminiContext, promptText: "review this exact packet", attemptId: "gemini-attempt" }), geminiSubmitted,
+      "same-attempt retries return the durable browser acceptance without resending");
+    assert.deepEqual(await geminiDriver.submitFreshTurn({ context: geminiContext, promptText: "different packet", attemptId: "gemini-attempt" }),
+      { status: "rejected", reason: "attempt_id_reused_with_different_prompt" });
+    const geminiGeneration = await geminiDriver.observeGeneration({
+      context: geminiContext, conversationUrl: geminiSubmitted.conversationUrl!, expectedConversationKey: geminiSubmitted.conversationKey!, baseline: geminiBaseline,
+    });
+    assert.equal(geminiGeneration.state, "finished");
     const chatgptDriver = registry.require("chatgpt");
     assert.equal(chatgptDriver.authenticationStartUrl(), "https://chatgpt.com/");
     let simulatedInstructions = "User custom instructions without Kontrol managed block.";

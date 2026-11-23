@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { openDatabase } from "../db/client.js";
 import { createReviewRouteStore } from "./route-store.js";
 import { createReviewThreadStore } from "../review-thread/thread-store.js";
+import { WebUiProviderRegistry, type WebUiProviderDriver } from "../review-browser/provider-driver.js";
 
 const root = await mkdtemp(join(tmpdir(), "kontrol-review-route-test-"));
 
@@ -85,15 +86,47 @@ try {
     settlementMode: "delivery_scoped_client", expectedRevision: existingSupervisor.revision,
   }), /delivery_scoped_client settlement requires native_cdp delivery and review_loop purpose/i, "supervisor routes remain ineligible");
   const existingGemini = createUpdateFixture("wsess-route-update-gemini", {
-    deliveryTransport: "native_cdp", browserProfileId: "gemini-profile", webuiProvider: "gemini",
+    deliveryTransport: "mcp_app", webuiProvider: "gemini",
   });
-  const geminiSettlement = routes.configure({
+  const updatedGeminiRoute = routes.configure({
     workSessionId: existingGemini.workSessionId, ownerPrincipalId: "user-a", ownerContextId: "owner-a",
     enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+    deliveryTransport: "native_cdp", browserProfileId: "gemini-profile",
     settlementMode: "delivery_scoped_client", expectedRevision: existingGemini.revision,
   });
-  assert.equal(geminiSettlement.webuiProvider, "gemini");
-  assert.equal(geminiSettlement.settlementMode, "delivery_scoped_client", "settlement authority is provider-neutral");
+  assert.equal(updatedGeminiRoute.webuiProvider, "gemini");
+  assert.equal(updatedGeminiRoute.settlementMode, "delivery_scoped_client", "Gemini uses the same route and settlement mode as ChatGPT");
+  const nativeOnlyProviders = new WebUiProviderRegistry();
+  nativeOnlyProviders.register({
+    provider: "gemini",
+    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: false, supportsProjectPolicy: false },
+  } as unknown as WebUiProviderDriver);
+  db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values ('wsess-route-update-gemini-native-only', 'ws-route', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run();
+  const nativeOnlyRoutes = createReviewRouteStore(db, { providers: nativeOnlyProviders });
+  const nativeOnlyGemini = nativeOnlyRoutes.configure({
+    workSessionId: "wsess-route-update-gemini-native-only", ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+    enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+    deliveryTransport: "native_cdp", browserProfileId: "gemini-profile", webuiProvider: "gemini",
+  });
+  assert.throws(() => nativeOnlyRoutes.configure({
+    workSessionId: nativeOnlyGemini.workSessionId, ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+    enabled: true, mode: "isolated_review", maxReviewRounds: 2,
+    settlementMode: "delivery_scoped_client", expectedRevision: nativeOnlyGemini.revision,
+  }), /WebUI provider "gemini" does not support delivery-scoped client settlement/i);
+  const futureProviders = new WebUiProviderRegistry();
+  futureProviders.register({
+    provider: "gemini",
+    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: true, supportsProjectPolicy: true },
+  } as WebUiProviderDriver);
+  db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values ('wsess-route-update-gemini-capable', 'ws-route', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run();
+  const futureGeminiRoutes = createReviewRouteStore(db, { providers: futureProviders });
+  const futureGeminiRoute = futureGeminiRoutes.configure({
+    workSessionId: "wsess-route-update-gemini-capable", ownerPrincipalId: "user-a", ownerContextId: "owner-a",
+    enabled: true, mode: "isolated_review", maxReviewRounds: 2, purpose: "review_loop",
+    deliveryTransport: "native_cdp", browserProfileId: "gemini-profile", webuiProvider: "gemini",
+    settlementMode: "delivery_scoped_client",
+  });
+  assert.equal(futureGeminiRoute.settlementMode, "delivery_scoped_client", "providers declaring both implemented capabilities become eligible without provider-name checks");
   for (const [workSessionId, invalid] of [
     ["wsess-client-route-mcp", { deliveryTransport: "mcp_app" }],
     ["wsess-client-route-supervisor", { purpose: "supervisor_transport" }],

@@ -2,7 +2,8 @@ import type { DispatchOutbox, DispatchOutboxEvent, OutboxClaim } from "../dispat
 import type { ReviewerBrowserController } from "./browser-controller.js";
 import type { ReviewerJobStore, ReviewerJobClaim } from "../review-thread/reviewer-job-store.js";
 import { BrowserReadinessError } from "./chatgpt-page-driver.js";
-import type { ChatGptPageDriver, PartialResponseObservation, TurnBaseline } from "./chatgpt-page-driver.js";
+import type { TurnBaseline } from "./turn-types.js";
+import type { ProviderTurnHandle } from "./provider-driver.js";
 import { ReviewerTargetError } from "./target-binding.js";
 import { computeProjectPolicyReceipt } from "../webui-projects/validation.js";
 import { isFreshDispatchPolicy, type BrowserConversationPolicyKind } from "../review-thread/conversation-policy.js";
@@ -35,7 +36,10 @@ function claimOf(event: DispatchOutboxEvent): OutboxClaim {
  * loop, preserving the caller's uncertain-recovery path.
  */
 async function superviseGeneration(options: {
-  driver: ChatGptPageDriver;
+  turn: ProviderTurnHandle;
+  conversationUrl: string;
+  conversationKey: string;
+  expectedProjectId?: string;
   jobs: ReviewerJobStore;
   profileId: string;
   browserGeneration: number;
@@ -57,9 +61,16 @@ async function superviseGeneration(options: {
     } catch {
       return "fenced";
     }
-    let observed: PartialResponseObservation | undefined;
+    let observed;
     try {
-      observed = await options.driver.observePartialResponse(options.baseline, options.claim.attemptId);
+      observed = await options.turn.driver.observeGeneration({
+        context: options.turn.context,
+        conversationUrl: options.conversationUrl,
+        expectedConversationKey: options.conversationKey,
+        ...(options.expectedProjectId ? { expectedProjectId: options.expectedProjectId } : {}),
+        baseline: options.baseline,
+        attemptId: options.claim.attemptId,
+      });
     } catch {
       observed = undefined;
     }
@@ -68,7 +79,7 @@ async function superviseGeneration(options: {
         options.jobs.recordPartialObservation({
           attemptId: options.claim.attemptId, leaseToken: options.claim.leaseToken,
           profileId: options.profileId, browserGeneration: options.browserGeneration,
-          textPrefix: observed.textPrefix, textSha256: observed.textSha256, provenance: "chatgpt-dom",
+          textPrefix: observed.textPrefix, textSha256: observed.textSha256, provenance: `${options.turn.provider}-dom`,
         });
       } catch {
         return "fenced";
@@ -332,7 +343,7 @@ export function createReviewerTurnDispatcher(input: {
       } else if (!profile.generation || profile.status === "stopped" || profile.status === "recovering" || profile.status === "blocked") {
         profile = await input.browser.startProfile(profileId, profile.mode);
       }
-      let driver: ChatGptPageDriver;
+      let turn: ProviderTurnHandle;
       let targetId: string | undefined;
       if (!isFresh) {
         // Pinned conversation: restore and verify exact target BEFORE claiming
@@ -364,7 +375,7 @@ export function createReviewerTurnDispatcher(input: {
           input.outbox.markSuspended(eventClaim, "webui_tool_surface_unavailable");
           return;
         }
-        driver = restored.driver;
+        turn = restored;
         targetId = restored.target.targetId;
       } else {
         // Fresh context: claim first (no pre-bound conversation required), check
@@ -404,7 +415,7 @@ export function createReviewerTurnDispatcher(input: {
           attemptId: turnClaim.attemptId,
           projectBinding: turnClaim.webuiProjectBinding,
         });
-        driver = fresh.driver;
+        turn = fresh;
         targetId = fresh.target.targetId;
         freshTarget = { profileId, targetId };
         // P0: Persist durable fresh targetId BEFORE browser_ready / dispatching
@@ -451,9 +462,14 @@ export function createReviewerTurnDispatcher(input: {
         releaseConversation = await lockConversation(turnClaim.conversationKey);
       }
       if (stopped || turnState.shutdownPersisted) return;
-      const baseline: TurnBaseline = isFresh
+      let baseline: TurnBaseline = isFresh
         ? { conversationKey: "", userMessageCount: 0, assistantMessageCount: 0, capturedAt: new Date().toISOString() }
-        : await driver.captureBaseline();
+        : await turn.driver.captureTurnBaseline({
+          context: turn.context,
+          conversationUrl: turn.target.conversationUrl,
+          expectedConversationKey: turn.target.conversationKey,
+          ...(turn.target.projectKey ? { expectedProjectId: turn.target.projectKey } : {}),
+        });
       if (stopped) {
         input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: "blocked_browser", errorCode: "shutdown_before_dispatch" });
         input.outbox.markFailed(eventClaim, "shutdown_before_dispatch", LEASE_MS);
@@ -464,8 +480,16 @@ export function createReviewerTurnDispatcher(input: {
       crossedDispatchBoundary = true;
       turnState!.crossedDispatchBoundary = true;
       const result = isFresh
-        ? await driver.submitFreshPrompt({ prompt: turnClaim.prompt, attemptId: turnClaim.attemptId })
-        : await driver.submitPrompt({ prompt: turnClaim.prompt, attemptId: turnClaim.attemptId, expectedConversationKey: turnClaim.conversationKey!, baseline });
+        ? await turn.driver.submitFreshTurn({
+          context: turn.context, promptText: turnClaim.prompt, attemptId: turnClaim.attemptId,
+          ...(turn.target.projectKey ? { expectedProjectId: turn.target.projectKey } : {}),
+        })
+        : await turn.driver.submitTurn({
+          context: turn.context, conversationUrl: turn.target.conversationUrl,
+          expectedConversationKey: turnClaim.conversationKey!, promptText: turnClaim.prompt,
+          attemptId: turnClaim.attemptId, baseline,
+          ...(turn.target.projectKey ? { expectedProjectId: turn.target.projectKey } : {}),
+        });
       if (turnState!.shutdownPersisted) return;
       if (result.status === "accepted") {
         if (isFresh && result.conversationUrl && result.conversationKey && result.conversationFingerprint) {
@@ -496,11 +520,19 @@ export function createReviewerTurnDispatcher(input: {
             });
           }
           baseline.conversationKey = result.conversationKey;
+          turn = {
+            ...turn,
+            target: { ...turn.target, conversationUrl: result.conversationUrl, conversationKey: result.conversationKey },
+          };
         }
         input.jobs.transition({ attemptId: turnClaim.attemptId, leaseToken: turnClaim.leaseToken, profileId, browserGeneration: profile.generation, nextStatus: "prompt_accepted" });
         markCompleted(eventClaim, event.id, turnClaim.attemptId);
         const supervision = {
-          driver, jobs: input.jobs, profileId, browserGeneration: profile.generation,
+          turn,
+          conversationUrl: result.conversationUrl ?? turn.target.conversationUrl,
+          conversationKey: result.conversationKey,
+          ...(turn.target.projectKey ? { expectedProjectId: turn.target.projectKey } : {}),
+          jobs: input.jobs, profileId, browserGeneration: profile.generation,
           claim: turnClaim, baseline,
           deadlineMs: input.generationDeadlineMs ?? 30 * 60_000,
           intervalMs: input.observeIntervalMs ?? 30_000,

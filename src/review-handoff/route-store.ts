@@ -5,6 +5,8 @@ import { reviewBrowserTurns, reviewHandoffs, reviewRoutes, reviewThreads, review
 import { validateRouteProjectBinding } from "../webui-projects/validation.js";
 import type { WebUiProviderId } from "../webui-projects/types.js";
 import { handoffInitialStatus, type ReviewRouteMode } from "../review-thread/conversation-policy.js";
+import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-registry.js";
+import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
 
 export type { ReviewRouteMode };
 export type ReviewRoutePurpose = "review_loop" | "supervisor_transport";
@@ -227,8 +229,13 @@ function rowToHandoff(row: ReviewHandoffRow): ReviewHandoff {
 
 export type RouteStoreEventSink = (type: string, sessionId: string, payload: Record<string, unknown>) => void;
 
-export function createReviewRouteStore(database: DatabaseHandle, options: { onEvent?: RouteStoreEventSink; installationId?: string } = {}): ReviewRouteStore {
+export function createReviewRouteStore(database: DatabaseHandle, options: {
+  onEvent?: RouteStoreEventSink;
+  installationId?: string;
+  providers?: Pick<WebUiProviderRegistry, "getCapabilities">;
+} = {}): ReviewRouteStore {
   const emit = options.onEvent;
+  const providers = options.providers ?? createDefaultWebUiProviderRegistry();
   const supersedeRouteEpoch = (routeId: string, routeEpoch: number, now: string): void => {
     const threads = database.db.select({ id: reviewThreads.id }).from(reviewThreads).where(and(
       eq(reviewThreads.routeId, routeId), eq(reviewThreads.routeEpoch, routeEpoch),
@@ -379,10 +386,20 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         }
         requestedProvider = checked.binding.provider;
       }
-      const assertSettlementMode = (settlementMode: ReviewSettlementMode, transport: ReviewDeliveryTransport, purpose: ReviewRoutePurpose): void => {
-        if (settlementMode !== "delivery_scoped_client") return;
-        if (transport !== "native_cdp" || purpose !== "review_loop") {
+      const assertProviderCapabilities = (provider: WebUiProviderId, settlementMode: ReviewSettlementMode, transport: ReviewDeliveryTransport, purpose: ReviewRoutePurpose, hasProjectBinding: boolean): void => {
+        if (settlementMode === "delivery_scoped_client" && (transport !== "native_cdp" || purpose !== "review_loop")) {
           throw new Error("delivery_scoped_client settlement requires native_cdp delivery and review_loop purpose.");
+        }
+        if (transport !== "native_cdp") return;
+        const capabilities = providers.getCapabilities(provider);
+        if (!capabilities?.supportsNativeReviewDelivery) {
+          throw new Error(`WebUI provider "${provider}" does not support native_cdp review delivery; no capable browser driver is registered.`);
+        }
+        if (settlementMode === "delivery_scoped_client" && !capabilities.supportsDeliveryScopedClientSettlement) {
+          throw new Error(`WebUI provider "${provider}" does not support delivery-scoped client settlement.`);
+        }
+        if (hasProjectBinding && !capabilities.supportsProjectPolicy) {
+          throw new Error(`WebUI provider "${provider}" does not support verified WebUI Project policy bindings.`);
         }
       };
       const now = new Date().toISOString();
@@ -395,7 +412,7 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
           if (requestedTransport === "native_cdp" && !requestedProfileId) {
             throw new Error("Native CDP review delivery requires an explicitly selected browser profile.");
           }
-          assertSettlementMode(requestedSettlementMode, requestedTransport, requestedPurpose);
+          assertProviderCapabilities(requestedProvider, requestedSettlementMode, requestedTransport, requestedPurpose, Boolean(input.webuiProjectBindingId));
           const id = `route_${randomUUID()}`;
           const insertResult = database.db.insert(reviewRoutes).values({
             id,
@@ -447,7 +464,10 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         const nextProvider: WebUiProviderId = input.webuiProjectBindingId
           ? requestedProvider
           : ((input.webuiProvider?.trim().toLowerCase() || existing.webuiProvider || "chatgpt") as WebUiProviderId);
-        assertSettlementMode(nextSettlementMode, nextTransport, nextPurpose);
+        const nextProjectBindingId = input.webuiProjectBindingId !== undefined
+          ? (input.webuiProjectBindingId || undefined)
+          : existing.webuiProjectBindingId;
+        assertProviderCapabilities(nextProvider, nextSettlementMode, nextTransport, nextPurpose, Boolean(nextProjectBindingId));
         const changedTransport = nextTransport !== existing.deliveryTransport
           || nextSettlementMode !== (existing.settlementMode ?? "reviewer_only")
           || nextPurpose !== existing.purpose
@@ -461,9 +481,6 @@ export function createReviewRouteStore(database: DatabaseHandle, options: { onEv
         const changedProvenance = (skillId ?? null) !== (existing.skillId ?? null)
           || (skillVersion ?? null) !== (existing.skillVersion ?? null)
           || (skillConfigSha256 ?? null) !== (existing.skillConfigSha256 ?? null);
-        const nextProjectBindingId = input.webuiProjectBindingId !== undefined
-          ? (input.webuiProjectBindingId || undefined)
-          : existing.webuiProjectBindingId;
         const nextProjectBindingRevision = input.webuiProjectBindingRevision !== undefined
           ? input.webuiProjectBindingRevision
           : (nextProjectBindingId === existing.webuiProjectBindingId ? existing.webuiProjectBindingRevision : undefined);

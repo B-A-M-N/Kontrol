@@ -14,6 +14,7 @@ import {
   workSessions,
 } from "../db/schema.js";
 import { createWebUiProjectBindingStore } from "./store.js";
+import { WebUiProviderRegistry, type WebUiProviderDriver } from "../review-browser/provider-driver.js";
 import {
   computeLocalProjectIncarnation,
   resolveGitCommonDir,
@@ -344,7 +345,16 @@ try {
   assert.equal(store.getForWorkspaceSession("ws-multi-provider", "prof-a", "chatgpt")?.id, rebound2.id);
 
   // reviewRoutes.configure rejects mismatched route.webuiProvider vs binding.provider
-  const routeStore = createReviewRouteStore(db);
+  const providerRegistry = new WebUiProviderRegistry();
+  providerRegistry.register({
+    provider: "chatgpt",
+    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: true, supportsProjectPolicy: true },
+  } as unknown as WebUiProviderDriver);
+  providerRegistry.register({
+    provider: "gemini",
+    capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: false, supportsProjectPolicy: true },
+  } as unknown as WebUiProviderDriver);
+  const routeStore = createReviewRouteStore(db, { providers: providerRegistry });
   db.db.insert(workSessions).values({
     id: "wsess-gemini-route",
     workspaceSessionId: "ws-multi-provider",
