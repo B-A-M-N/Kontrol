@@ -778,7 +778,7 @@ export async function runWebUiQualify(
     const scopedSubjectFp = liveIdentity?.webuiSubjectFingerprint ?? deriveWebUiSubjectFingerprint(scopedSubject);
 
     const routeCheck = await client.callTool({
-      name: "get_reviewer_browser_status",
+      name: "inspect_reviewer_browser_health",
       arguments: { profileId: scopedSubject.browserProfileId },
     });
     const routeStatus = (routeCheck as { structuredContent?: Record<string, unknown> }).structuredContent;
