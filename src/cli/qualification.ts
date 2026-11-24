@@ -2265,7 +2265,14 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       );
     }
 
-    const reviewerActions = (first.snap.reviewerActions ?? {}) as Record<string, { enabled?: boolean }>;
+    const review1 = await callMcpTool(client, "get_review_submission", { sessionId: workSessionId });
+    const firstSubmissionId = String(review1.submissionId ?? submission1.submissionId ?? "");
+    if (!firstSubmissionId) throw new Error("Submission #1 is missing submissionId");
+    const firstEpoch = Number(review1.reviewEpoch ?? submission1.reviewEpoch ?? 1);
+    await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, firstSubmissionId, firstEpoch);
+
+    const claimedSnap1 = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+    const reviewerActions = (claimedSnap1.reviewerActions ?? {}) as Record<string, { enabled?: boolean }>;
     for (const action of ["approve", "requestChanges", "reject"]) {
       if (reviewerActions[action]?.enabled !== true) {
         throw new Error(`${action} must be enabled on a pending submission`);
@@ -2274,12 +2281,6 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
     if (reviewerActions.handoff?.enabled !== false) {
       throw new Error("standalone handoff action must be fenced while awaiting review without changes_requested");
     }
-
-    const review1 = await callMcpTool(client, "get_review_submission", { sessionId: workSessionId });
-    const firstSubmissionId = String(review1.submissionId ?? submission1.submissionId ?? "");
-    if (!firstSubmissionId) throw new Error("Submission #1 is missing submissionId");
-    const firstEpoch = Number(review1.reviewEpoch ?? submission1.reviewEpoch ?? 1);
-    await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, firstSubmissionId, firstEpoch);
 
     await callMcpTool(client, "provide_review_feedback", {
       sessionId: workSessionId,
