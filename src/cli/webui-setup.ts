@@ -984,6 +984,10 @@ export async function runWebUiCatalogCheck(
     } else if (readCliFlag(args, "--connector-token")?.trim()) {
       headers["x-kontrol-connector-token"] = readCliFlag(args, "--connector-token")!.trim();
     }
+  } else if (role === "tunnel-reviewer" || role === "tunnel_reviewer") {
+    const reviewerSecret = env.KONTROL_TUNNEL_REVIEWER_SECRET || env.KONTROL_ACP_REVIEWER_SECRET || files.auth.tunnelReviewerSecret;
+    if (!reviewerSecret) throw new Error("Missing KONTROL_TUNNEL_REVIEWER_SECRET / KONTROL_ACP_REVIEWER_SECRET for --role tunnel-reviewer.");
+    headers["x-kontrol-tunnel-reviewer"] = reviewerSecret;
   } else {
     const reviewerSecret = env.KONTROL_ACP_REVIEWER_SECRET || files.auth.tunnelReviewerSecret;
     if (!reviewerSecret) throw new Error("Missing tunnelReviewerSecret / KONTROL_ACP_REVIEWER_SECRET for --role reviewer.");

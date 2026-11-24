@@ -114,6 +114,12 @@ export type WebUiConversationMode =
   | "persistent_project_thread"
   | "pinned_conversation";
 
+export interface WebUiReviewBootstrapReturnPath {
+  authenticatedPrincipalId: string;
+  connectorIdentity: string;
+  requiredProtocolSet: string[];
+}
+
 export interface WebUiReviewBootstrapPlan {
   workspaceProjectId: string;
   provider: WebUiProjectProvider;
@@ -123,6 +129,8 @@ export interface WebUiReviewBootstrapPlan {
   projectContextRevision?: number;
   projectContextSha256?: string;
   conversationMode: WebUiConversationMode;
+  settlementMode?: "reviewer_only" | "delivery_scoped_client";
+  returnPath?: WebUiReviewBootstrapReturnPath;
   pinnedTargetId?: string;
   operatorPrincipalId: string;
   ownerContextId?: string;
@@ -152,6 +160,10 @@ export interface WebUiReviewBootstrap {
     operatorPrincipalId: string;
     ownerContextId?: string;
     conversationMode?: WebUiConversationMode;
+    purpose?: "review_loop" | "supervisor_transport";
+    settlementMode?: "reviewer_only" | "delivery_scoped_client";
+    expectedReturnPathPrincipalId?: string;
+    expectedConnectorIdentity?: string;
     provider?: WebUiProjectProvider;
     pinnedTargetId?: string;
     allowAutoCreateProject?: boolean;

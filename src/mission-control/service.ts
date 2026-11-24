@@ -127,11 +127,16 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
             message: "webui_setup_required (bootstrap_unavailable): WebUI review bootstrap is unavailable; refusing to dispatch worker without supervisor transport.",
           };
         }
+        const requestedSettlementMode =
+          input.webuiSettlementMode
+          ?? ports.resolveWebUiSettlementMode?.(input.webuiProvider ?? "chatgpt");
         const webuiCheck = await ports.webuiReviewBootstrap.preflight({
           workspaceSessionId: input.workspaceSessionId,
           operatorPrincipalId: caller.principalId ?? "",
           ownerContextId: caller.ownerContextId ?? caller.principalId,
           provider: input.webuiProvider,
+          purpose: "supervisor_transport",
+          ...(requestedSettlementMode ? { settlementMode: requestedSettlementMode } : {}),
           conversationMode: input.webuiConversationMode,
           pinnedTargetId: input.pinnedTargetId,
         });
@@ -195,7 +200,8 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
         if (effectiveDecisionMode === "webui_guarded" && ports.webuiReviewBootstrap && webuiPlan !== undefined) {
           try {
             const resolvedSettlementMode =
-              input.webuiSettlementMode
+              webuiPlan.settlementMode
+              ?? input.webuiSettlementMode
               ?? ports.resolveWebUiSettlementMode?.(webuiPlan.provider)
               ?? "reviewer_only";
             await ports.webuiReviewBootstrap.attachToWorkSession(created.id, webuiPlan, {

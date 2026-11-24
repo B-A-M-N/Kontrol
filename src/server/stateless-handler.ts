@@ -279,8 +279,9 @@ export async function handleModernMcpHttpRequest(
             discoveryPersisted = true;
           } else if (
             discovery.requiredProtocolToolsPresent
-            && connectionContext.authenticatedRole === "client"
+            && (connectionContext.authenticatedRole === "client" || connectionContext.authSource === "tunnel_reviewer")
             && Boolean(connectionContext.authenticatedPrincipalId?.trim())
+            && connectionContext.authenticatedPrincipalId?.trim() !== "webui-reviewer"
           ) {
             const clientProvider = connectionContext.webuiProvider?.trim().toLowerCase() || "*";
             deps.onWebUiModernCatalogEvent?.({

@@ -39,6 +39,9 @@ import type {
   WebUiReviewBootstrap,
   WebUiReviewBootstrapPlan,
 } from "./types.js";
+import {
+  resolveReviewReturnPathIdentity,
+} from "../webui/return-path-identity.js";
 import { validateRouteProjectBinding } from "./validation.js";
 
 export interface CreateWebUiReviewBootstrapDeps {
@@ -49,6 +52,14 @@ export interface CreateWebUiReviewBootstrapDeps {
   reviewBrowserController?: import("../review-routing/activation-coordinator.js").ActivationBrowserControllerPort;
   providers?: Pick<WebUiProviderRegistry, "getCapabilities">;
   resolveDefaultReturnPath?: (provider: string) => { authenticatedPrincipalId?: string; connectorIdentity?: string };
+  resolveDefaultSettlementMode?: (provider: string) => "reviewer_only" | "delivery_scoped_client" | undefined;
+  checkReturnPathReadiness?: (input: {
+    provider: WebUiProjectProvider;
+    settlementMode: "reviewer_only" | "delivery_scoped_client";
+    purpose: "review_loop" | "supervisor_transport";
+    authenticatedPrincipalId?: string;
+    connectorIdentity?: string;
+  }) => { ok: true } | { ok: false; code: string; message: string };
   allowAutoCreateProject?: boolean;
 }
 
@@ -215,6 +226,54 @@ export function createWebUiReviewBootstrap(
         }
       }
 
+      const purpose = input.purpose ?? "review_loop";
+      const defaultReturnPath = deps.resolveDefaultReturnPath?.(provider);
+      const effectiveSettlementMode: "reviewer_only" | "delivery_scoped_client" =
+        input.settlementMode
+        ?? deps.resolveDefaultSettlementMode?.(provider)
+        ?? (defaultReturnPath?.authenticatedPrincipalId?.trim() && defaultReturnPath?.connectorIdentity?.trim()
+          ? "delivery_scoped_client"
+          : (purpose === "review_loop" ? "delivery_scoped_client" : "reviewer_only"));
+      const resolvedPrincipalId =
+        input.expectedReturnPathPrincipalId?.trim()
+        || defaultReturnPath?.authenticatedPrincipalId?.trim()
+        || undefined;
+      const resolvedConnectorIdentity =
+        input.expectedConnectorIdentity?.trim()
+        || defaultReturnPath?.connectorIdentity?.trim()
+        || undefined;
+      const resolvedReturnPath = resolveReviewReturnPathIdentity({
+        provider,
+        settlementMode: effectiveSettlementMode,
+        purpose,
+        ...(effectiveSettlementMode === "delivery_scoped_client" ? {
+          authenticatedPrincipalId: resolvedPrincipalId,
+          connectorIdentity: resolvedConnectorIdentity,
+        } : {}),
+      });
+      if (
+        effectiveSettlementMode === "delivery_scoped_client"
+        && ((resolvedPrincipalId && !resolvedConnectorIdentity) || (!resolvedPrincipalId && resolvedConnectorIdentity))
+      ) {
+        return {
+          ok: false,
+          code: "return_path_incomplete",
+          message: `delivery_scoped_client review transport for provider "${provider}" requires both authenticatedPrincipalId and connectorIdentity.`,
+        };
+      }
+      if (deps.checkReturnPathReadiness) {
+        const readiness = deps.checkReturnPathReadiness({
+          provider,
+          settlementMode: effectiveSettlementMode,
+          purpose,
+          ...(resolvedReturnPath.authenticatedPrincipalId ? { authenticatedPrincipalId: resolvedReturnPath.authenticatedPrincipalId } : {}),
+          ...(resolvedReturnPath.connectorIdentity ? { connectorIdentity: resolvedReturnPath.connectorIdentity } : {}),
+        });
+        if (!readiness.ok) {
+          return readiness;
+        }
+      }
+
       const plan: WebUiReviewBootstrapPlan = {
         workspaceProjectId,
         provider,
@@ -224,6 +283,14 @@ export function createWebUiReviewBootstrap(
         ...(contextPolicyVersion !== undefined ? { projectContextRevision: contextPolicyVersion } : {}),
         ...(contextPolicySha256 ? { projectContextSha256: contextPolicySha256 } : {}),
         conversationMode: effectiveConversationMode,
+        settlementMode: effectiveSettlementMode,
+        ...(resolvedReturnPath.authenticatedPrincipalId && resolvedReturnPath.connectorIdentity ? {
+          returnPath: {
+            authenticatedPrincipalId: resolvedReturnPath.authenticatedPrincipalId,
+            connectorIdentity: resolvedReturnPath.connectorIdentity,
+            requiredProtocolSet: resolvedReturnPath.requiredProtocolSet,
+          },
+        } : {}),
         ...(input.pinnedTargetId?.trim() ? { pinnedTargetId: input.pinnedTargetId.trim() } : {}),
         operatorPrincipalId: input.operatorPrincipalId,
         ownerContextId: input.ownerContextId,
@@ -238,6 +305,7 @@ export function createWebUiReviewBootstrap(
     async attachToWorkSession(workSessionId, plan, options) {
       const purpose = options?.purpose ?? "supervisor_transport";
       const maxReviewRounds = options?.maxReviewRounds ?? resolveDefaultMaxRounds(purpose);
+      const effectiveSettlementMode = options?.settlementMode ?? plan.settlementMode ?? "reviewer_only";
       const { route, thread } = await materializeReviewRoute(
         {
           database: deps.database,
@@ -255,7 +323,13 @@ export function createWebUiReviewBootstrap(
           mode: plan.conversationMode,
           purpose,
           deliveryTransport: "native_cdp",
-          settlementMode: options?.settlementMode ?? "reviewer_only",
+          settlementMode: effectiveSettlementMode,
+          ...(effectiveSettlementMode === "delivery_scoped_client" && plan.returnPath?.authenticatedPrincipalId
+            ? { expectedReturnPathPrincipalId: plan.returnPath.authenticatedPrincipalId }
+            : {}),
+          ...(effectiveSettlementMode === "delivery_scoped_client" && plan.returnPath?.connectorIdentity
+            ? { expectedConnectorIdentity: plan.returnPath.connectorIdentity }
+            : {}),
           browserProfileId: plan.browserProfileId,
           webuiProvider: plan.provider,
           webuiProjectBindingId: plan.webuiProjectBindingId,

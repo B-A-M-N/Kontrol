@@ -23,10 +23,12 @@ export function classifyRouteReturnPathState(input: {
   configuredReturnPath?: { authenticatedPrincipalId?: string; connectorIdentity?: string };
 }): RouteReturnPathState {
   if (input.settlementMode !== "delivery_scoped_client") return "bound";
-  const hasPersisted = Boolean(
-    input.expectedReturnPathPrincipalId?.trim() || input.expectedConnectorIdentity?.trim(),
-  );
-  if (hasPersisted) return "bound";
+  const hasPrincipal = Boolean(input.expectedReturnPathPrincipalId?.trim());
+  const hasConnector = Boolean(input.expectedConnectorIdentity?.trim());
+  // Section 4: require the complete (principal, connector) identity tuple
+  // before classifying a delivery_scoped_client route as fully bound.
+  if (hasPrincipal && hasConnector) return "bound";
+  if (hasPrincipal || hasConnector) return "legacy_requires_rebinding";
   const hasConfigured = Boolean(
     input.configuredReturnPath?.authenticatedPrincipalId?.trim()
     || input.configuredReturnPath?.connectorIdentity?.trim(),
@@ -62,12 +64,16 @@ export function requiredProtocolSetForPurpose(
 export function deriveConnectorIdentity(input: {
   authSource?: string;
   authenticatedPrincipalId?: string;
+  /** Caller MUST set trustedBoundary=true ONLY when connectorHeader was verified on an authenticated ingress boundary. */
+  trustedBoundary?: boolean;
   connectorHeader?: string;
   provider?: string;
 }): string | undefined {
-  const explicitConnector = input.connectorHeader?.trim();
-  if (explicitConnector && /^[A-Za-z0-9._:@/-]{1,128}$/.test(explicitConnector)) {
-    return explicitConnector;
+  if (input.trustedBoundary === true) {
+    const explicitConnector = input.connectorHeader?.trim();
+    if (explicitConnector && /^[A-Za-z0-9._:@/-]{1,128}$/.test(explicitConnector)) {
+      return explicitConnector;
+    }
   }
   const provider = input.provider?.trim().toLowerCase();
   if (input.authSource === "webui_reviewer_token" && input.authenticatedPrincipalId === "webui-reviewer") {

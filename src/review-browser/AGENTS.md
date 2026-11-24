@@ -12,10 +12,11 @@ Review workflow stores own submissions, reviewer claims, and verdict authority. 
 
 - Browser profile selection is explicit. Never fall back to another profile or conversation.
 - Conversation URLs are validated and fingerprinted; browser tab IDs are ephemeral.
-- Conversation dispatch supports three explicit modes governed by `src/review-thread/conversation-policy.ts`:
-  - `isolated_review`: fresh project-bound target creation (`fresh_ephemeral`) for each review turn, requiring positive WebUI Project identity verification and pre-send persistence of the target ID on the durable browser-turn attempt.
-  - `persistent_project_thread`: fresh project-bound creation on the first round (`fresh_persistent`), immediately promoted to the durable bound conversation for all subsequent rounds (`durable_persistent`) of the same work session; later rounds fail closed if the promoted conversation is missing or mismatched.
+- Conversation dispatch supports four explicit modes governed by `src/review-thread/conversation-policy.ts` (never silently reinterpreted across persisted routes):
+  - `persistent_session_thread`: fresh conversation on the first round (`fresh_persistent`), immediately promoted to the durable bound conversation for all subsequent correction rounds (`durable_persistent`) of that review loop without requiring provider-native Project isolation (supported on ChatGPT and Gemini); later rounds fail closed if the promoted conversation is missing or mismatched.
+  - `persistent_project_thread`: fresh Project-bound creation on the first round (`fresh_persistent`), immediately promoted to the durable bound conversation for all subsequent rounds (`durable_persistent`) of the same work session with verified Project-only isolation (ChatGPT); later rounds fail closed if the promoted conversation is missing or mismatched.
   - `pinned_conversation`: explicit human-selected existing conversation (`pinned`) only — never implicitly creates a fresh chat, and must positively prove project membership when bound to a Project.
+  - `isolated_review`: explicit per-delivery fresh ephemeral target creation (`fresh_ephemeral`) reserved for explicitly isolated consultations, qualification probes, and per-turn fresh reviews (binds to the attempt only and closes after settlement; requires positive Project identity verification when Project-bound).
 - Project-only context policy is preferred for managed WebUI Projects; prior project chats are advisory context only, never workflow authority.
 - Browser generation and prompt acceptance are transport evidence only. Only authenticated MCP review tools commit feedback.
 - Authentication and verification screens stop work for human action. Do not bypass them.

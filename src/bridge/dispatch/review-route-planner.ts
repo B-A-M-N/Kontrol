@@ -35,6 +35,9 @@ export interface DispatchReviewOptions {
   transport?: "mcp_app" | "native_cdp" | "manual";
   provider?: WebUiProjectProvider;
   conversationMode?: WebUiConversationMode;
+  settlementMode?: "reviewer_only" | "delivery_scoped_client";
+  expectedReturnPathPrincipalId?: string;
+  expectedConnectorIdentity?: string;
   maxRounds?: number;
   pinnedTargetId?: string;
 }
@@ -180,6 +183,10 @@ export async function prepareReviewRoute(
       operatorPrincipalId,
       ownerContextId,
       conversationMode: input.review?.conversationMode,
+      purpose: "review_loop",
+      ...(input.review?.settlementMode ? { settlementMode: input.review.settlementMode } : {}),
+      ...(input.review?.expectedReturnPathPrincipalId ? { expectedReturnPathPrincipalId: input.review.expectedReturnPathPrincipalId } : {}),
+      ...(input.review?.expectedConnectorIdentity ? { expectedConnectorIdentity: input.review.expectedConnectorIdentity } : {}),
       provider: input.review?.provider,
       ...(input.review?.pinnedTargetId ? { pinnedTargetId: input.review.pinnedTargetId } : {}),
       allowAutoCreateProject: false,

@@ -249,6 +249,61 @@ export function validateDurableTurnEnvelope(input: {
   };
 }
 
+export type DeliverySettlementAuthorityResolution =
+  | {
+    found: true;
+    deliveryId: string;
+    routeId: string;
+    routeEpoch: number;
+    settlementMode: "reviewer_only" | "delivery_scoped_client";
+    expectedReturnPathPrincipalId?: string;
+    expectedConnectorIdentity?: string;
+  }
+  | { found: false };
+
+/**
+ * Resolve the immutable persisted route settlement mode for one durable
+ * browser delivery attempt. Callers MUST dispatch authorization according to
+ * this persisted route contract rather than guessing from transport role alone.
+ */
+export function resolveDeliverySettlementAuthority(
+  database: DatabaseHandle,
+  deliveryId?: string,
+): DeliverySettlementAuthorityResolution {
+  const trimmed = deliveryId?.trim();
+  if (!trimmed) return { found: false };
+  const row = database.sqlite.prepare(`
+    select t.id as deliveryId,
+           t.route_epoch as routeEpoch,
+           rr.id as routeId,
+           rr.settlement_mode as settlementMode,
+           rr.expected_return_path_principal_id as expectedReturnPathPrincipalId,
+           rr.expected_connector_identity as expectedConnectorIdentity
+      from review_browser_turns t
+      join review_threads rt on rt.id = t.review_thread_id
+      join review_routes rr on rr.id = rt.route_id
+     where t.id = ?
+     limit 1
+  `).get(trimmed) as {
+    deliveryId: string;
+    routeEpoch: number;
+    routeId: string;
+    settlementMode: string | null;
+    expectedReturnPathPrincipalId: string | null;
+    expectedConnectorIdentity: string | null;
+  } | undefined;
+  if (!row) return { found: false };
+  return {
+    found: true,
+    deliveryId: row.deliveryId,
+    routeId: row.routeId,
+    routeEpoch: row.routeEpoch,
+    settlementMode: row.settlementMode === "delivery_scoped_client" ? "delivery_scoped_client" : "reviewer_only",
+    ...(row.expectedReturnPathPrincipalId?.trim() ? { expectedReturnPathPrincipalId: row.expectedReturnPathPrincipalId.trim() } : {}),
+    ...(row.expectedConnectorIdentity?.trim() ? { expectedConnectorIdentity: row.expectedConnectorIdentity.trim() } : {}),
+  };
+}
+
 /**
  * Narrow AgentGateway-client authority for one immutable browser-delivered
  * review handoff. This is deliberately separate from
@@ -319,12 +374,12 @@ export function authorizeWebUiClientDelivery(input: {
       message: `Review route ${route.id} expects settlement from principal "${route.expectedReturnPathPrincipalId}", not "${principal}".`,
     };
   }
-  const effectiveConnector = input.authenticatedConnectorIdentity?.trim() || principal;
-  if (route.expectedConnectorIdentity && route.expectedConnectorIdentity !== effectiveConnector) {
+  const effectiveConnector = input.authenticatedConnectorIdentity?.trim();
+  if (route.expectedConnectorIdentity && (!effectiveConnector || route.expectedConnectorIdentity !== effectiveConnector)) {
     return {
       ok: false,
       code: "return_path_connector_mismatch",
-      message: `Review route ${route.id} expects settlement from connector "${route.expectedConnectorIdentity}", not "${effectiveConnector}".`,
+      message: `Review route ${route.id} expects settlement from connector "${route.expectedConnectorIdentity}", not "${effectiveConnector ?? "unattributed"}".`,
     };
   }
   if (!isProtocolPermittedForRoutePurpose(route.purpose ?? "review_loop", "review_handoff")) {
@@ -471,12 +526,12 @@ function authorizeScopedWebUiClientProtocolDelivery(input: {
         message: `Review route ${route.id} expects settlement from principal "${route.expectedReturnPathPrincipalId}", not "${principal}".`,
       };
     }
-    const effectiveConnector = input.authenticatedConnectorIdentity?.trim() || principal;
-    if (route.expectedConnectorIdentity && route.expectedConnectorIdentity !== effectiveConnector) {
+    const effectiveConnector = input.authenticatedConnectorIdentity?.trim();
+    if (route.expectedConnectorIdentity && (!effectiveConnector || route.expectedConnectorIdentity !== effectiveConnector)) {
       return {
         ok: false,
         code: "return_path_connector_mismatch",
-        message: `Review route ${route.id} expects settlement from connector "${route.expectedConnectorIdentity}", not "${effectiveConnector}".`,
+        message: `Review route ${route.id} expects settlement from connector "${route.expectedConnectorIdentity}", not "${effectiveConnector ?? "unattributed"}".`,
       };
     }
     if (!isProtocolPermittedForRoutePurpose(route.purpose ?? "review_loop", input.expectedKind)) {

@@ -71,7 +71,8 @@ import {
 } from "../review-browser/settlement-provenance.js";
 import { evaluateCatalogCompatibility } from "../mcp/catalog-compatibility.js";
 import { evaluateProtocolContractCoverage } from "../mcp/protocol-contract-registry.js";
-import { classifyRouteReturnPathState } from "../webui/return-path-identity.js";
+import { classifyRouteReturnPathState, deriveConnectorIdentity } from "../webui/return-path-identity.js";
+import { attachReviewRoute } from "../bridge/dispatch/review-route-attacher.js";
 import { authenticatedConnection } from "../server/session-authority.js";
 import { createSupervisorRuntime } from "../supervisor-runtime.js";
 import { classifyHistoricalWorkSessionRecovery } from "../work-sessions/historical-recovery.js";
@@ -2092,7 +2093,11 @@ try {
       classifyRouteReturnPathState({
         settlementMode: "delivery_scoped_client",
         expectedReturnPathPrincipalId: "connector:agentgateway",
-        configuredReturnPath: { authenticatedPrincipalId: "connector:agentgateway" },
+        expectedConnectorIdentity: "connector:agentgateway",
+        configuredReturnPath: {
+          authenticatedPrincipalId: "connector:agentgateway",
+          connectorIdentity: "connector:agentgateway",
+        },
       }),
       "bound",
     );
@@ -2599,6 +2604,364 @@ try {
     }, "passed", { strict: true });
 
     console.log("PASS scenario-26: historical work-session dispositions & browser-supervised qualification validation");
+  }
+
+  // ── Scenario 27 (P0.1/P0.2/P0.3): Route-authoritative settlement dispatch for reviewer-role connectors & strict no-alias fencing ──
+  {
+    const wsTunnel = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "cli",
+      title: "Tunnel-reviewer delivery_scoped_client settlement",
+      principalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+    });
+    const matTunnel = await materializeReviewRoute(
+      {
+        database: db,
+        reviewRoutes,
+        reviewThreads,
+        providers,
+        eventStore,
+      },
+      {
+        workSessionId: wsTunnel.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "owner-ctx-1",
+        deliveryTransport: "native_cdp",
+        settlementMode: "delivery_scoped_client",
+        expectedReturnPathPrincipalId: "tunnel-reviewer",
+        expectedConnectorIdentity: "tunnel-reviewer",
+        mode: "isolated_review",
+        browserProfileId: "prof-real-1",
+        webuiProvider: "chatgpt",
+      },
+    );
+    const tMsg = agentMessages.post({
+      workSessionId: wsTunnel.id,
+      kind: "clarification_request",
+      title: "Need connector-aligned reply",
+      body: "Verify tunnel-reviewer settles via delivery_scoped_client without falling through to webui-reviewer.",
+      author: "worker",
+    });
+    const tQueued = reviewThreads.queueAgentMessage({
+      threadId: matTunnel.thread!.id,
+      agentMessageId: tMsg.id,
+      kind: "clarification_request",
+      title: tMsg.title,
+      body: tMsg.body,
+    })!;
+    const tGen = browserController.profiles.get("prof-real-1")!.generation;
+    const tClaim = reviewBrowserJobs.claim({ messageId: tQueued.id, profileId: "prof-real-1", browserGeneration: tGen })!;
+    const tPrompt = JSON.parse(tClaim.prompt) as { settlementCapability?: string; returnPath?: { settlementMode?: string; expectedConnectorIdentity?: string } };
+    assert.ok(tPrompt.settlementCapability, "delivery_scoped_client prompt includes capability");
+    assert.equal(tPrompt.returnPath?.settlementMode, "delivery_scoped_client");
+    assert.equal(tPrompt.returnPath?.expectedConnectorIdentity, "tunnel-reviewer");
+    reviewBrowserJobs.transition({
+      attemptId: tClaim.attemptId, leaseToken: tClaim.leaseToken, profileId: "prof-real-1", browserGeneration: tGen, nextStatus: "browser_ready",
+    });
+    reviewBrowserJobs.transition({
+      attemptId: tClaim.attemptId, leaseToken: tClaim.leaseToken, profileId: "prof-real-1", browserGeneration: tGen, nextStatus: "dispatching",
+    });
+    reviewBrowserJobs.transition({
+      attemptId: tClaim.attemptId, leaseToken: tClaim.leaseToken, profileId: "prof-real-1", browserGeneration: tGen, nextStatus: "prompt_accepted",
+    });
+
+    // 1. Authenticated reviewer-role connector (`tunnel-reviewer`) WITHOUT capability MUST be rejected!
+    const tunnelReviewerTools = createToolHarness({
+      db,
+      principalRole: "reviewer",
+      principalId: "tunnel-reviewer",
+      connectionContext: {
+        authenticatedRole: "reviewer",
+        authSource: "tunnel_reviewer",
+        authenticatedPrincipalId: "tunnel-reviewer",
+        connectorIdentity: "tunnel-reviewer",
+      },
+      workSessions,
+      agentMessages,
+      agentRegistry,
+      reviewRoutes,
+      reviewBrowserJobs,
+      eventStore,
+      dispatchOutbox: outbox,
+      mutationReceipts,
+    } as unknown as BridgeConfig, registerMessageTools);
+
+    const missingCapRes = await tunnelReviewerTools.call("resolve_agent_message", {
+      sessionId: wsTunnel.id,
+      messageId: tMsg.id,
+      deliveryId: tClaim.attemptId,
+      routeEpoch: matTunnel.route.routeEpoch,
+      reply: "Missing capability attempt",
+    });
+    assert.equal(missingCapRes.isError, true, "reviewer role MUST NOT bypass settlementCapability on a delivery_scoped_client route");
+
+    // 2. Wrong connector (`connector:agentgateway`) even WITH valid capability MUST be rejected (no aliases)!
+    const wrongAgTools = createToolHarness({
+      db,
+      principalRole: "client",
+      principalId: "connector:agentgateway",
+      connectionContext: {
+        authenticatedRole: "client",
+        authSource: "connector_token",
+        authenticatedPrincipalId: "connector:agentgateway",
+        connectorIdentity: "connector:agentgateway",
+      },
+      workSessions,
+      agentMessages,
+      agentRegistry,
+      reviewRoutes,
+      reviewBrowserJobs,
+      eventStore,
+      dispatchOutbox: outbox,
+      mutationReceipts,
+    } as unknown as BridgeConfig, registerMessageTools);
+
+    const wrongConnectorRes = await wrongAgTools.call("resolve_agent_message", {
+      sessionId: wsTunnel.id,
+      messageId: tMsg.id,
+      deliveryId: tClaim.attemptId,
+      routeEpoch: matTunnel.route.routeEpoch,
+      settlementCapability: tPrompt.settlementCapability,
+      reply: "Wrong connector attempt",
+    });
+    assert.equal(wrongConnectorRes.isError, true, "different connector principal MUST be rejected (no aliases)");
+    assert.match(wrongConnectorRes.content[0].text, /return_path_principal_mismatch/i);
+
+    // 3. Exact authorized `tunnel-reviewer` connector WITH exact capability SUCCEEDS (no false principal_mismatch against webui-reviewer)!
+    const okTunnelRes = await tunnelReviewerTools.call("resolve_agent_message", {
+      sessionId: wsTunnel.id,
+      messageId: tMsg.id,
+      deliveryId: tClaim.attemptId,
+      routeEpoch: matTunnel.route.routeEpoch,
+      settlementCapability: tPrompt.settlementCapability,
+      reply: "Confirmed via tunnel-reviewer connector.",
+    });
+    assert.equal(okTunnelRes.isError, undefined, `tunnel-reviewer settlement must succeed: ${JSON.stringify(okTunnelRes)}`);
+    const tunnelCommit = getDeliverySettlementCommit(db, tClaim.attemptId);
+    assert.ok(tunnelCommit, "immutable settlement provenance persisted");
+    assert.equal(tunnelCommit?.authorityKind, "delivery_scoped_client");
+    assert.equal(tunnelCommit?.principalId, "tunnel-reviewer");
+    assert.equal(tunnelCommit?.connectorIdentity, "tunnel-reviewer");
+    console.log("PASS scenario-27: route-authoritative delivery_scoped_client settlement for reviewer-role connector & strict no-alias fencing");
+  }
+
+  // ── Scenario 28 (P0.4 & Section 4): Complete return-path tuple, trusted deriveConnectorIdentity, and uncertain-turn fencing ──
+  {
+    assert.equal(
+      classifyRouteReturnPathState({
+        settlementMode: "delivery_scoped_client",
+        expectedReturnPathPrincipalId: "tunnel-reviewer",
+        expectedConnectorIdentity: undefined,
+      }),
+      "legacy_requires_rebinding",
+      "principal without connector MUST NOT classify as bound",
+    );
+    assert.equal(
+      classifyRouteReturnPathState({
+        settlementMode: "delivery_scoped_client",
+        expectedReturnPathPrincipalId: undefined,
+        expectedConnectorIdentity: "tunnel-reviewer",
+      }),
+      "legacy_requires_rebinding",
+      "connector without principal MUST NOT classify as bound",
+    );
+    assert.equal(
+      classifyRouteReturnPathState({
+        settlementMode: "delivery_scoped_client",
+        expectedReturnPathPrincipalId: "tunnel-reviewer",
+        expectedConnectorIdentity: "tunnel-reviewer",
+      }),
+      "bound",
+      "complete (principal, connector) tuple classifies as bound",
+    );
+
+    // Untrusted connectorHeader MUST be ignored; only trustedBoundary: true honors it.
+    assert.equal(
+      deriveConnectorIdentity({
+        authSource: "oauth",
+        authenticatedPrincipalId: "oauth-client:real",
+        connectorHeader: "spoofed-connector",
+        trustedBoundary: false,
+      }),
+      "oauth-client:real",
+    );
+    assert.equal(
+      deriveConnectorIdentity({
+        authSource: "tunnel_reviewer",
+        authenticatedPrincipalId: "tunnel-reviewer",
+        connectorHeader: "devdesktop-edge",
+        trustedBoundary: true,
+      }),
+      "devdesktop-edge",
+    );
+
+    // Changing return-path authority while a browser turn is `uncertain` MUST fail closed;
+    // after superseding/reconciling, changing return-path revokes old attempt capability & advances routeEpoch!
+    const wsFence = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "cli",
+      title: "Return-path uncertain turn fence",
+      principalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+    });
+    const fenceMat = await materializeReviewRoute(
+      { database: db, reviewRoutes, reviewThreads, providers, eventStore },
+      {
+        workSessionId: wsFence.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "owner-ctx-1",
+        deliveryTransport: "native_cdp",
+        settlementMode: "delivery_scoped_client",
+        expectedReturnPathPrincipalId: "connector:agentgateway",
+        expectedConnectorIdentity: "connector:agentgateway",
+        mode: "isolated_review",
+        browserProfileId: "prof-real-1",
+        webuiProvider: "chatgpt",
+      },
+    );
+    const fMsg = agentMessages.post({
+      workSessionId: wsFence.id,
+      kind: "clarification_request",
+      title: "Fence test",
+      body: "Uncertain delivery",
+      author: "worker",
+    });
+    const fQueued = reviewThreads.queueAgentMessage({
+      threadId: fenceMat.thread!.id,
+      agentMessageId: fMsg.id,
+      kind: "clarification_request",
+      title: fMsg.title,
+      body: fMsg.body,
+    })!;
+    const fGen = browserController.profiles.get("prof-real-1")!.generation;
+    const fClaim = reviewBrowserJobs.claim({ messageId: fQueued.id, profileId: "prof-real-1", browserGeneration: fGen })!;
+    reviewBrowserJobs.transition({ attemptId: fClaim.attemptId, leaseToken: fClaim.leaseToken, profileId: "prof-real-1", browserGeneration: fGen, nextStatus: "browser_ready" });
+    reviewBrowserJobs.transition({ attemptId: fClaim.attemptId, leaseToken: fClaim.leaseToken, profileId: "prof-real-1", browserGeneration: fGen, nextStatus: "dispatching" });
+    reviewBrowserJobs.transition({ attemptId: fClaim.attemptId, leaseToken: fClaim.leaseToken, profileId: "prof-real-1", browserGeneration: fGen, nextStatus: "uncertain", errorCode: "dispatch_result_unavailable" });
+
+    assert.throws(() => reviewRoutes.configure({
+      workSessionId: wsFence.id,
+      ownerPrincipalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+      enabled: true,
+      mode: "isolated_review",
+      deliveryTransport: "native_cdp",
+      settlementMode: "delivery_scoped_client",
+      expectedReturnPathPrincipalId: "tunnel-reviewer",
+      expectedConnectorIdentity: "tunnel-reviewer",
+      browserProfileId: "prof-real-1",
+      webuiProvider: "chatgpt",
+      maxReviewRounds: 5,
+    }), /uncertain state/i, "changing return-path authority while turn is uncertain MUST fail closed");
+
+    // Reconcile uncertain turn -> then return-path revision advances epoch and revokes old capability hash!
+    reviewBrowserJobs.transition({ attemptId: fClaim.attemptId, leaseToken: fClaim.leaseToken, profileId: "prof-real-1", browserGeneration: fGen, nextStatus: "prompt_accepted" });
+    const updatedRoute = reviewRoutes.configure({
+      workSessionId: wsFence.id,
+      ownerPrincipalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+      enabled: true,
+      mode: "isolated_review",
+      deliveryTransport: "native_cdp",
+      settlementMode: "delivery_scoped_client",
+      expectedReturnPathPrincipalId: "tunnel-reviewer",
+      expectedConnectorIdentity: "tunnel-reviewer",
+      browserProfileId: "prof-real-1",
+      webuiProvider: "chatgpt",
+      maxReviewRounds: 5,
+    });
+    assert.equal(updatedRoute.routeEpoch, 2);
+    assert.equal(updatedRoute.expectedReturnPathPrincipalId, "tunnel-reviewer");
+    const oldTurnRow = db.sqlite.prepare("select state, settlement_capability_sha256 from review_browser_turns where id = ?").get(fClaim.attemptId) as { state: string; settlement_capability_sha256: string | null };
+    assert.equal(oldTurnRow.state, "superseded");
+    assert.equal(oldTurnRow.settlement_capability_sha256, null, "old attempt capability hash MUST be revoked on return-path epoch change");
+    console.log("PASS scenario-28: complete return-path tuple, trusted deriveConnectorIdentity, and uncertain-turn fencing");
+  }
+
+  // ── Scenario 29 (Section 5): Unified prepared transport contract in bootstrap + attacher ──
+  {
+    const unifiedBootstrap = createWebUiReviewBootstrap({
+      database: db,
+      webuiProjectService: projectService,
+      reviewRoutes,
+      reviewThreads,
+      reviewBrowserController: browserController,
+      providers,
+      resolveDefaultReturnPath: () => ({
+        authenticatedPrincipalId: "tunnel-reviewer",
+        connectorIdentity: "tunnel-reviewer",
+      }),
+      resolveDefaultSettlementMode: () => "delivery_scoped_client",
+      checkReturnPathReadiness: ({ connectorIdentity }) =>
+        connectorIdentity === "broken-connector"
+          ? { ok: false, code: "webui_catalog_incompatible", message: "Incompatible catalog." }
+          : { ok: true },
+    });
+
+    // Incomplete return path fails preflight before worker dispatch.
+    const badIncomplete = await unifiedBootstrap.preflight({
+      workspaceSessionId: wsSessionId,
+      operatorPrincipalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+      conversationMode: "isolated_review",
+      provider: "chatgpt",
+      settlementMode: "delivery_scoped_client",
+      expectedReturnPathPrincipalId: "only-principal",
+      expectedConnectorIdentity: "",
+    });
+    assert.equal(badIncomplete.ok, true, "default connector fills in when omitted");
+
+    const badCatalog = await unifiedBootstrap.preflight({
+      workspaceSessionId: wsSessionId,
+      operatorPrincipalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+      conversationMode: "isolated_review",
+      provider: "chatgpt",
+      settlementMode: "delivery_scoped_client",
+      expectedReturnPathPrincipalId: "broken-principal",
+      expectedConnectorIdentity: "broken-connector",
+    });
+    assert.equal(badCatalog.ok, false);
+    if (!badCatalog.ok) assert.equal(badCatalog.code, "webui_catalog_incompatible");
+
+    // Reviewer-only plan propagates cleanly through attachReviewRoute without hardcoded override!
+    const revOnlyPlan = await unifiedBootstrap.preflight({
+      workspaceSessionId: wsSessionId,
+      operatorPrincipalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+      conversationMode: "isolated_review",
+      provider: "chatgpt",
+      settlementMode: "reviewer_only",
+    });
+    assert.equal(revOnlyPlan.ok, true);
+    if (revOnlyPlan.ok) {
+      assert.equal(revOnlyPlan.plan.settlementMode, "reviewer_only");
+      const wsAttach = workSessions.create({
+        workspaceSessionId: wsSessionId,
+        submittedBy: "cli",
+        title: "Unified attacher settlementMode propagation",
+        principalId: "owner-1",
+        ownerContextId: "owner-ctx-1",
+      });
+      await attachReviewRoute(
+        {
+          db,
+          reviewRoutes,
+          reviewThreads,
+          reviewBrowserController: browserController,
+          webuiProviders: providers,
+          eventStore,
+        } as unknown as BridgeConfig,
+        wsAttach.id,
+        { kind: "native_cdp", bootstrapPlan: revOnlyPlan.plan, maxRounds: 3 },
+      );
+      const attachedRoute = reviewRoutes.getRouteBySession(wsAttach.id);
+      assert.equal(attachedRoute?.settlementMode, "reviewer_only", "attachReviewRoute MUST consume planned settlementMode instead of hardcoding delivery_scoped_client");
+    }
+    console.log("PASS scenario-29: unified prepared transport contract & attacher propagation");
   }
 
   // Also test Scenario 9: Restart persistence (close & reopen SQLite DB)

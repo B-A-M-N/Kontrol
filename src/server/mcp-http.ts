@@ -1295,12 +1295,14 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               discoveryPersisted = true;
             } else if (
               discovery.requiredProtocolToolsPresent
-              && state.authenticatedRole === "client"
+              && (state.authenticatedRole === "client" || state.authSource === "tunnel_reviewer")
               && Boolean(state.authenticatedPrincipalId?.trim())
+              && state.authenticatedPrincipalId?.trim() !== "webui-reviewer"
             ) {
-              // Provider-neutral gateways (AgentGateway, Tailscale, Ocliv, Cloudflare, Caddy)
-              // record under "*" when no explicit provider header/hint was presented, and
-              // associate with the selected provider via trusted route/config return-path identity.
+              // Provider-neutral gateways and authenticated tunnel connectors
+              // (AgentGateway, DevDesktop tunnel-reviewer, Tailscale, Ocliv, Cloudflare,
+              // Caddy, OAuth) record under "*" when no explicit provider header/hint was
+              // presented, partitioned strictly by exact (authenticatedPrincipalId, connectorIdentity).
               const clientProvider = state.webuiProvider?.trim().toLowerCase() || "*";
               deps.onWebUiModernCatalogEvent?.({
                 kind: "discovered_current",

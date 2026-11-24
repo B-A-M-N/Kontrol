@@ -8,7 +8,11 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { isAutomatedWebUiReviewer } from "./context.js";
-import { authorizeWebUiClientAgentMessageDelivery, authorizeWebUiTurn } from "../review-browser/turn-authority.js";
+import {
+  authorizeWebUiClientAgentMessageDelivery,
+  authorizeWebUiTurn,
+  resolveDeliverySettlementAuthority,
+} from "../review-browser/turn-authority.js";
 import {
   hashNormalizedSettlementRequest,
   recordDeliverySettlementCommit,
@@ -108,11 +112,16 @@ export async function resolveAgentMessageAuthority(
     isError: true as const,
   });
   const { sessionId, messageId, deliveryId, settlementCapability, routeEpoch, reply } = input;
-  const deliveryScopedClient = config.principalRole === "client" && Boolean(settlementCapability);
+  const routeAuth = deliveryId && config.db
+    ? resolveDeliverySettlementAuthority(config.db, deliveryId)
+    : undefined;
+  const isRouteDeliveryScoped = routeAuth?.found === true && routeAuth.settlementMode === "delivery_scoped_client";
+  const deliveryScopedClient = isRouteDeliveryScoped
+    || (config.principalRole === "client" && Boolean(settlementCapability));
   let resolvedPrincipalId = config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
   let authorizedRouteEpoch: number | undefined = routeEpoch;
   if (deliveryScopedClient) {
-    if (!config.db || !deliveryId) {
+    if (!config.db || !deliveryId || !settlementCapability) {
       return retryableValidationError("Forbidden: delivery-scoped agent message settlement requires exact deliveryId and settlementCapability.");
     }
     const auth = authorizeWebUiClientAgentMessageDelivery({

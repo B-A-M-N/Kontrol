@@ -1,13 +1,22 @@
 /**
  * Central conversation-lifetime policy for WebUI review routes and browser turns.
  *
- * Public route modes (3):
- *   - `isolated_review`:           new Project-scoped ChatGPT conversation per turn
- *   - `persistent_project_thread`: Kontrol creates ONE new Project-scoped ChatGPT
- *                                  conversation for the work session and reuses it
- *                                  across all review/correction rounds
- *   - `pinned_conversation`:       human explicitly selected an already-existing
- *                                  conversation before dispatch
+ * Public route modes (4 — explicit workflow contracts, never silently reinterpreted):
+ *   - `persistent_session_thread`: fresh conversation on the first turn
+ *                                  (`fresh_persistent`), promoted to the durable
+ *                                  review thread and reused across all subsequent
+ *                                  correction rounds (`durable_persistent`) without
+ *                                  requiring a provider-native Project binding.
+ *   - `persistent_project_thread`: fresh Project-bound conversation on the first
+ *                                  turn (`fresh_persistent`), promoted and reused
+ *                                  across all subsequent rounds (`durable_persistent`)
+ *                                  with verified Project-only isolation (ChatGPT).
+ *   - `pinned_conversation`:       explicit human-selected existing conversation
+ *                                  (`pinned`), reused after positive verification.
+ *   - `isolated_review`:           explicit per-delivery fresh ephemeral conversation
+ *                                  (`fresh_ephemeral`) — reserved for isolated
+ *                                  consultations, qualification probes, and explicit
+ *                                  per-turn isolation (closes on settle; no reuse).
  *
  * Internal browser dispatch policies (4):
  *   - `fresh_ephemeral`:    create fresh tab/chat, bind to attempt only, close on settle

@@ -9,7 +9,11 @@ import type { BridgeConfig } from "../context.js";
 import { registerMutationAppTool } from "../app-tool.js";
 import { retryableMutationValidationResult } from "../../mutation-receipts.js";
 import { forbidden, isReviewer, reviewerThreadContextId } from "../shared.js";
-import { authorizeWebUiClientApprovalNoticeDelivery, authorizeWebUiTurn } from "../../review-browser/turn-authority.js";
+import {
+  authorizeWebUiClientApprovalNoticeDelivery,
+  authorizeWebUiTurn,
+  resolveDeliverySettlementAuthority,
+} from "../../review-browser/turn-authority.js";
 import {
   hashNormalizedSettlementRequest,
   recordDeliverySettlementCommit,
@@ -191,7 +195,13 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
         content: [{ type: "text" as const, text }],
         isError: true as const,
       });
-      const deliveryScopedClient = config.principalRole === "client" && Boolean(settlementCapability);
+      const ackRouteAuth = deliveryId && config.db
+        ? resolveDeliverySettlementAuthority(config.db, deliveryId)
+        : undefined;
+      const isRouteDeliveryScoped = ackRouteAuth?.found === true
+        && ackRouteAuth.settlementMode === "delivery_scoped_client";
+      const deliveryScopedClient = isRouteDeliveryScoped
+        || (config.principalRole === "client" && Boolean(settlementCapability));
       if (!deliveryScopedClient && !isReviewer(config.principalRole)) return retryableMutationValidationResult(forbidden(config.principalRole, "acknowledge_human_approval_notice"));
       if (!config.db || !config.reviewBrowserJobs) {
         return retryableValidationError("Review browser turn storage is unavailable.");

@@ -21,7 +21,11 @@ import { retryableMutationValidationResult } from "../mutation-receipts.js";
 import { forbidden, isReviewer, requireWorkSessionMutation, workspaceAppModelAndAppMeta } from "./shared.js";
 import { parseCloudSupervisorDecision } from "../supervisor-model/schema.js";
 import { CLOUD_SUPERVISOR_SYSTEM_INSTRUCTIONS } from "../supervisor-model/packet.js";
-import { authorizeWebUiClientSupervisorDelivery, authorizeWebUiTurn } from "../review-browser/turn-authority.js";
+import {
+  authorizeWebUiClientSupervisorDelivery,
+  authorizeWebUiTurn,
+  resolveDeliverySettlementAuthority,
+} from "../review-browser/turn-authority.js";
 import {
   hashNormalizedSettlementRequest,
   recordDeliverySettlementCommit,
@@ -64,7 +68,12 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       annotations: { readOnlyHint: true },
     },
     async ({ decisionId, deliveryId, settlementCapability, routeEpoch }) => {
-      const deliveryScopedClient = config.principalRole === "client" && Boolean(settlementCapability);
+      const routeAuth = deliveryId && config.db
+        ? resolveDeliverySettlementAuthority(config.db, deliveryId)
+        : undefined;
+      const isRouteDeliveryScoped = routeAuth?.found === true && routeAuth.settlementMode === "delivery_scoped_client";
+      const deliveryScopedClient = isRouteDeliveryScoped
+        || (config.principalRole === "client" && Boolean(settlementCapability));
       if (!deliveryScopedClient && !isReviewer(config.principalRole)) return forbidden(config.principalRole, "get_supervisor_decision_input");
       if (!config.modelDecisions || !config.missionLedger || !config.supervisorRuns) {
         return { content: [{ type: "text" as const, text: "Supervisor decision subsystems are unavailable." }], isError: true };
@@ -83,6 +92,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
           deliveryId,
           settlementCapability,
           authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+          authenticatedConnectorIdentity: config.connectionContext?.connectorIdentity,
           workSessionId: existing.workSessionId,
           decisionId: existing.id,
           routeEpoch,
@@ -216,7 +226,13 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       // check phase guard, and verify canonical input delivery BEFORE any durable
       // mutation. All pre-commit rejections are marked retryable so a corrected
       // follow-up call on the same deliveryId is never poisoned by the receipt.
-      const deliveryScopedClient = config.principalRole === "client" && Boolean(input.settlementCapability);
+      const submitRouteAuth = input.deliveryId && config.db
+        ? resolveDeliverySettlementAuthority(config.db, input.deliveryId)
+        : undefined;
+      const isRouteDeliveryScoped = submitRouteAuth?.found === true
+        && submitRouteAuth.settlementMode === "delivery_scoped_client";
+      const deliveryScopedClient = isRouteDeliveryScoped
+        || (config.principalRole === "client" && Boolean(input.settlementCapability));
       if (!deliveryScopedClient && !isReviewer(config.principalRole)) return retryableMutationValidationResult(forbidden(config.principalRole, "submit_supervisor_decision"));
       if (!config.modelDecisions) {
         return retryableValidationError("Supervisor decision store is unavailable.");

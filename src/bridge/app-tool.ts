@@ -15,6 +15,7 @@ import {
   authorizeWebUiClientApprovalNoticeDelivery,
   authorizeWebUiClientDelivery,
   authorizeWebUiClientSupervisorDelivery,
+  resolveDeliverySettlementAuthority,
 } from "../review-browser/turn-authority.js";
 import type { DurableTurnEnvelope } from "../review-browser/turn-authority.js";
 import {
@@ -87,13 +88,27 @@ export function registerMutationAppTool(
     const authenticatedPrincipalId = config.connectionContext?.authenticatedPrincipalId;
     const authenticatedConnectorIdentity = config.connectionContext?.connectorIdentity;
     const settlementOp = isSettlementOperation(name) ? name : undefined;
+    const deliveryRouteAuth = settlementOp && deliveryId && config.db
+      ? resolveDeliverySettlementAuthority(config.db, deliveryId)
+      : undefined;
+    const isRouteDeliveryScoped = deliveryRouteAuth?.found === true
+      && deliveryRouteAuth.settlementMode === "delivery_scoped_client";
+    // P0.2: Select delivery-scoped settlement strictly from the persisted
+    // immutable route settlementMode, NOT from transport role alone. An
+    // authenticated reviewer-role connector (e.g. tunnel-reviewer) settling a
+    // delivery_scoped_client route MUST satisfy capability + return-path
+    // principal/connector checks rather than falling through to webui-reviewer
+    // thread-owner validation.
     const deliveryScopedClient = Boolean(settlementOp)
-      && config.principalRole === "client"
-      && typeof input?.settlementCapability === "string"
-      && Boolean(deliveryId && authenticatedPrincipalId);
+      && Boolean(deliveryId)
+      && (
+        isRouteDeliveryScoped
+        || (config.principalRole === "client" && typeof input?.settlementCapability === "string" && Boolean(authenticatedPrincipalId))
+      );
 
+    const effectiveDeliveryPrincipal = authenticatedPrincipalId ?? config.principalId;
     const receiptPrincipalId = deliveryScopedClient
-      ? `authenticated-client:${authenticatedPrincipalId}`
+      ? `authenticated-client:${effectiveDeliveryPrincipal ?? "anonymous"}`
       : [mutationPrincipalId(config.principalId, config.principalRole), liveOwnerContextId(config)].filter(Boolean).join("|owner:");
     const effectiveClientMutationId = deliveryScopedClient ? `delivery-settlement:${deliveryId}` : clientMutationId;
 
@@ -173,7 +188,8 @@ export function registerMutationAppTool(
       if (name === "provide_review_feedback") {
         if (!config.db || typeof input.sessionId !== "string" || typeof input.submissionId !== "string"
           || typeof input.reviewEpoch !== "number" || typeof input.diffSha256 !== "string"
-          || typeof input.handoffId !== "string" || typeof input.routeEpoch !== "number") {
+          || typeof input.handoffId !== "string" || typeof input.routeEpoch !== "number"
+          || typeof input.settlementCapability !== "string") {
           return {
             content: [{ type: "text", text: "Delivery-scoped feedback requires the exact session, submission, review epoch, diff hash, handoff, route epoch, and settlement capability." }],
             isError: true as const,
@@ -183,7 +199,7 @@ export function registerMutationAppTool(
           database: config.db,
           deliveryId,
           settlementCapability: input.settlementCapability,
-          authenticatedPrincipalId,
+          authenticatedPrincipalId: effectiveDeliveryPrincipal,
           authenticatedConnectorIdentity,
           workSessionId: input.sessionId,
           submissionId: input.submissionId,
@@ -194,7 +210,8 @@ export function registerMutationAppTool(
           allowAlreadySettled: true,
         });
       } else if (name === "resolve_agent_message") {
-        if (!config.db || typeof input.sessionId !== "string" || typeof input.messageId !== "string") {
+        if (!config.db || typeof input.sessionId !== "string" || typeof input.messageId !== "string"
+          || typeof input.settlementCapability !== "string") {
           return {
             content: [{ type: "text", text: "Delivery-scoped agent message settlement requires exact sessionId, messageId, deliveryId, and settlementCapability." }],
             isError: true as const,
@@ -204,7 +221,7 @@ export function registerMutationAppTool(
           database: config.db,
           deliveryId,
           settlementCapability: input.settlementCapability,
-          authenticatedPrincipalId,
+          authenticatedPrincipalId: effectiveDeliveryPrincipal,
           authenticatedConnectorIdentity,
           workSessionId: input.sessionId,
           messageId: input.messageId,
@@ -212,7 +229,7 @@ export function registerMutationAppTool(
           allowAlreadySettled: true,
         });
       } else if (name === "acknowledge_human_approval_notice") {
-        if (!config.db || typeof input.approvalId !== "string") {
+        if (!config.db || typeof input.approvalId !== "string" || typeof input.settlementCapability !== "string") {
           return {
             content: [{ type: "text", text: "Delivery-scoped approval-notice acknowledgement requires exact approvalId, deliveryId, and settlementCapability." }],
             isError: true as const,
@@ -222,13 +239,13 @@ export function registerMutationAppTool(
           database: config.db,
           deliveryId,
           settlementCapability: input.settlementCapability,
-          authenticatedPrincipalId,
+          authenticatedPrincipalId: effectiveDeliveryPrincipal,
           authenticatedConnectorIdentity,
           approvalId: input.approvalId,
           allowAlreadySettled: true,
         });
       } else {
-        if (!config.db || typeof input.decisionId !== "string") {
+        if (!config.db || typeof input.decisionId !== "string" || typeof input.settlementCapability !== "string") {
           return {
             content: [{ type: "text", text: "Delivery-scoped supervisor settlement requires exact decisionId, deliveryId, and settlementCapability." }],
             isError: true as const,
@@ -245,7 +262,7 @@ export function registerMutationAppTool(
           database: config.db,
           deliveryId,
           settlementCapability: input.settlementCapability,
-          authenticatedPrincipalId,
+          authenticatedPrincipalId: effectiveDeliveryPrincipal,
           authenticatedConnectorIdentity,
           workSessionId: decisionRow.workSessionId,
           decisionId: decisionRow.id,
@@ -258,7 +275,7 @@ export function registerMutationAppTool(
       }
       deliveryAuthority = {
         kind: "delivery_scoped_webui",
-        principalId: authenticatedPrincipalId!,
+        principalId: effectiveDeliveryPrincipal!,
         deliveryId: deliveryId!,
         envelope: authorization.envelope,
       };

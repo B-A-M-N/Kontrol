@@ -8,7 +8,11 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { isAutomatedWebUiReviewer, resolveSupervisorActorKind } from "./context.js";
-import { authorizeWebUiClientDelivery, authorizeWebUiTurn } from "../review-browser/turn-authority.js";
+import {
+  authorizeWebUiClientDelivery,
+  authorizeWebUiTurn,
+  resolveDeliverySettlementAuthority,
+} from "../review-browser/turn-authority.js";
 import {
   hashNormalizedSettlementRequest,
   recordDeliverySettlementCommit,
@@ -336,16 +340,23 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         ? config.workSessions.getSubmissions(sessionId).find((s) => s.id === submissionId)
         : config.workSessions.getLatestSubmission(sessionId);
 
-      // P0.18: For automated WebUI reviewers, authorize strictly via deliveryId ->
-      // review_handoff protocol -> exact handoff -> exact submission -> exact work session.
+      // P0.18 & P0.2: Select delivery-scoped client authority from the persisted
+      // route settlementMode (not transport role alone) so authenticated connectors
+      // of any role settle/read via exact capability + return-path verification.
+      const readRouteAuth = deliveryId && config.db
+        ? resolveDeliverySettlementAuthority(config.db, deliveryId)
+        : undefined;
+      const isReadDeliveryScoped = (readRouteAuth?.found === true && readRouteAuth.settlementMode === "delivery_scoped_client")
+        || (config.principalRole === "client" && Boolean(settlementCapability));
       let reviewerScopedRead = false;
-      if (config.principalRole === "client" && settlementCapability) {
-        const authenticatedPrincipalId = config.connectionContext?.authenticatedPrincipalId;
-        if (!config.db || !submissionId || !submission || reviewEpoch === undefined || !diffSha256 || !handoffId || routeEpoch === undefined) {
+      if (isReadDeliveryScoped) {
+        const authenticatedPrincipalId = config.connectionContext?.authenticatedPrincipalId ?? config.principalId;
+        const authenticatedConnectorIdentity = config.connectionContext?.connectorIdentity;
+        if (!config.db || !submissionId || !submission || reviewEpoch === undefined || !diffSha256 || !handoffId || routeEpoch === undefined || !settlementCapability) {
           return { content: [{ type: "text" as const, text: "Delivery-scoped review reads require the exact session, submission, epoch, diff hash, handoff, route epoch, and delivery capability." }], isError: true };
         }
         const checked = authorizeWebUiClientDelivery({
-          database: config.db, deliveryId, settlementCapability, authenticatedPrincipalId,
+          database: config.db, deliveryId, settlementCapability, authenticatedPrincipalId, authenticatedConnectorIdentity,
           workSessionId: sessionId, submissionId, reviewEpoch, diffSha256, handoffId, routeEpoch,
         });
         if (!checked.ok) return { content: [{ type: "text" as const, text: `Delivery authorization failed (${checked.code}): ${checked.message}` }], isError: true };
@@ -403,7 +414,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       }
 
       const summary = submission.summaryJson ? (JSON.parse(submission.summaryJson) as Record<string, unknown>) : {};
-      const deliveryScopedAutomation = config.principalRole === "client" && reviewerScopedRead;
+      const deliveryScopedAutomation = isReadDeliveryScoped && reviewerScopedRead;
       // P0 #1: automated WebUI reviewers only ever receive the structural cloud
       // projection (protected files omitted, remaining text redacted).
       const cloudProjection = isAutomatedWebUiReviewer(config, deliveryScopedAutomation)
@@ -517,15 +528,24 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         content: [{ type: "text" as const, text: message }],
         isError: true as const,
       });
-      // Client authority is limited to a capability bound to one active
-      // browser-delivered handoff. It does not confer reviewer role or any
-      // authority over other reviewer tools.
-      const deliveryScopedClient = config.principalRole === "client" && Boolean(settlementCapability);
+      // P0.2: Select delivery-scoped settlement strictly from the persisted
+      // route settlementMode (never transport role alone). Client authority is
+      // limited to a capability bound to one active browser-delivered handoff.
+      const feedbackRouteAuth = deliveryId && config.db
+        ? resolveDeliverySettlementAuthority(config.db, deliveryId)
+        : undefined;
+      const isRouteDeliveryScoped = feedbackRouteAuth?.found === true
+        && feedbackRouteAuth.settlementMode === "delivery_scoped_client";
+      const deliveryScopedClient = isRouteDeliveryScoped
+        || (config.principalRole === "client" && Boolean(settlementCapability));
       if (!isReviewer(config.principalRole) && !deliveryScopedClient) {
         return forbidden(config.principalRole, "provide_review_feedback");
       }
       if (config.principalRole === "client" && !deliveryScopedClient) {
         return forbidden(config.principalRole, "provide_review_feedback");
+      }
+      if (deliveryScopedClient && !settlementCapability) {
+        return retryableFeedbackError("Delivery-scoped feedback requires the exact settlement capability from the browser-delivered review packet.");
       }
       if (deliveryScopedClient && handoff) {
         return retryableFeedbackError("Delivery-scoped feedback cannot reassign the coding worker.");
@@ -601,9 +621,10 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           }
           let turn: { ok: true; attemptId: string; reviewThreadId: string; routeEpoch: number; reviewerPrincipalId: string } | { ok: false; code: string; message: string };
           if (deliveryScopedClient) {
+            const expectedAuthPrincipal = config.connectionContext?.authenticatedPrincipalId ?? config.principalId;
             const authority = invocationAuthority?.kind === "delivery_scoped_webui"
               && invocationAuthority.deliveryId === deliveryId
-              && invocationAuthority.principalId === config.connectionContext?.authenticatedPrincipalId
+              && invocationAuthority.principalId === expectedAuthPrincipal
               ? invocationAuthority
               : undefined;
             turn = authority

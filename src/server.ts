@@ -485,7 +485,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     });
   };
 
-  let webuiToolSurfaceAuthorityRef: { checkAssurance: (protocol?: string, workSessionId?: string) => "qualified" | "discovered_current" | "incompatible" | "unknown" } | undefined;
+  let webuiToolSurfaceAuthorityRef: import("./webui/tool-surface-authority.js").WebUiToolSurfaceAuthority | undefined;
   const readinessDeps = {
     config,
     databaseProbe: () => {
@@ -713,6 +713,32 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     reviewBrowserController,
     providers: webuiProviders,
     resolveDefaultReturnPath: (prov) => resolveConfiguredWebUiReturnPath(config, prov),
+    resolveDefaultSettlementMode: (prov) => {
+      if (config.webuiSettlementMode) return config.webuiSettlementMode;
+      const rp = resolveConfiguredWebUiReturnPath(config, prov);
+      return rp.authenticatedPrincipalId && rp.connectorIdentity ? "delivery_scoped_client" : undefined;
+    },
+    checkReturnPathReadiness: ({ provider, settlementMode, purpose, authenticatedPrincipalId, connectorIdentity }) => {
+      if (!webuiToolSurfaceAuthorityRef) return { ok: true };
+      const requiredProtocolSet = purpose === "supervisor_transport"
+        ? ["kontrol.webui-supervisor-decision.v1", "kontrol.webui-agent-message.v1", "kontrol.human-approval-notice.v1"]
+        : ["kontrol.review-browser-prompt.v1", "kontrol.webui-agent-message.v1", "kontrol.human-approval-notice.v1"];
+      const status = webuiToolSurfaceAuthorityRef.inspectStatus(provider, {
+        settlementMode,
+        purpose,
+        authenticatedPrincipalId,
+        connectorIdentity,
+        requiredProtocolSet,
+      });
+      if (status.assurance === "incompatible") {
+        return {
+          ok: false,
+          code: "webui_catalog_incompatible",
+          message: `Configured WebUI return path (${connectorIdentity ?? authenticatedPrincipalId ?? settlementMode}) has an incompatible MCP tool catalog for provider "${provider}" (${purpose}).`,
+        };
+      }
+      return { ok: true };
+    },
     allowAutoCreateProject: process.env.KONTROL_WEBUI_AUTO_CREATE_PROJECT === "1",
   });
   let reviewerTurnDispatcherRef: { drainOnce: () => Promise<unknown> } | undefined;

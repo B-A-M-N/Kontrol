@@ -277,6 +277,7 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
       state: "superseded",
       leaseTokenSha256: null,
       leaseExpiresAt: null,
+      settlementCapabilitySha256: null,
     }).where(and(
       sql`${reviewBrowserTurns.reviewThreadId} in (select id from review_threads where route_id = ${routeId} and route_epoch = ${routeEpoch})`,
       sql`${reviewBrowserTurns.state} in ('leased', 'browser_ready', 'dispatching', 'prompt_accepted', 'model_generating', 'generation_finished', 'awaiting_feedback', 'uncertain')`,
@@ -517,16 +518,28 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
           : (nextProjectBindingId === existing.webuiProjectBindingId ? existing.webuiProjectBindingRevision : undefined);
         const changedProjectBinding = (nextProjectBindingId ?? null) !== (existing.webuiProjectBindingId ?? null)
           || (nextProjectBindingRevision ?? null) !== (existing.webuiProjectBindingRevision ?? null);
-        if (changedProjectBinding) {
-          // P0: Do not change WebUI Project binding while an irreversible browser turn is in flight.
+        const changedReturnPath = nextSettlementMode !== (existing.settlementMode ?? "reviewer_only")
+          || (nextReturnPathPrincipalId ?? null) !== (existing.expectedReturnPathPrincipalId ?? null)
+          || (nextConnectorIdentity ?? null) !== (existing.expectedConnectorIdentity ?? null);
+        if (changedProjectBinding || changedReturnPath) {
+          // P0: Do not mutate Project binding while an irreversible browser turn is
+          // in flight, and do not change return-path authority while an uncertain
+          // browser delivery remains unreconciled (Section 3 P0.4).
           const activeThread = database.db.select({ id: reviewThreads.id }).from(reviewThreads)
             .where(and(eq(reviewThreads.routeId, existing.id), eq(reviewThreads.routeEpoch, existing.routeEpoch))).get();
           if (activeThread) {
+            const blockedStates = changedProjectBinding
+              ? "('dispatching', 'prompt_accepted', 'model_generating', 'generation_finished', 'awaiting_feedback', 'uncertain')"
+              : "('uncertain')";
             const inFlight = database.sqlite.prepare(`select id, state from review_browser_turns
-              where review_thread_id = ? and state in ('dispatching', 'prompt_accepted', 'model_generating', 'generation_finished', 'awaiting_feedback', 'uncertain')
+              where review_thread_id = ? and state in ${blockedStates}
               limit 1`).get(activeThread.id) as { id: string; state: string } | undefined;
             if (inFlight) {
-              throw new Error(`Cannot change WebUI Project binding while browser turn ${inFlight.id} is in irreversible state "${inFlight.state}"; settle or reconcile first.`);
+              throw new Error(
+                changedProjectBinding
+                  ? `Cannot change WebUI Project binding while browser turn ${inFlight.id} is in irreversible state "${inFlight.state}"; settle or reconcile first.`
+                  : `Cannot change review return-path authority while browser turn ${inFlight.id} is in uncertain state "${inFlight.state}"; reconcile first.`,
+              );
             }
           }
         }

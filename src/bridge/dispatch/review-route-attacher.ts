@@ -73,6 +73,10 @@ export async function attachReviewRoute(
 
   if (plan.kind === "native_cdp") {
     const bp = plan.bootstrapPlan;
+    const effectiveSettlementMode = bp.settlementMode
+      ?? (bp.returnPath?.authenticatedPrincipalId && bp.returnPath?.connectorIdentity
+        ? "delivery_scoped_client"
+        : config.serverConfig?.webuiSettlementMode ?? "delivery_scoped_client");
     const { route, thread } = await materializeReviewRoute(
       {
         database: config.db,
@@ -92,7 +96,13 @@ export async function attachReviewRoute(
         mode: bp.conversationMode,
         purpose: "review_loop",
         deliveryTransport: "native_cdp",
-        settlementMode: "delivery_scoped_client",
+        settlementMode: effectiveSettlementMode,
+        ...(effectiveSettlementMode === "delivery_scoped_client" && bp.returnPath?.authenticatedPrincipalId
+          ? { expectedReturnPathPrincipalId: bp.returnPath.authenticatedPrincipalId }
+          : {}),
+        ...(effectiveSettlementMode === "delivery_scoped_client" && bp.returnPath?.connectorIdentity
+          ? { expectedConnectorIdentity: bp.returnPath.connectorIdentity }
+          : {}),
         browserProfileId: bp.browserProfileId,
         webuiProvider: bp.provider,
         webuiProjectBindingId: bp.webuiProjectBindingId,
