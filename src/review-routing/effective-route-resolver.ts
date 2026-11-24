@@ -197,8 +197,8 @@ export function resolveEffectiveReviewRouteSpec(
     if (input.settlementMode !== undefined && input.settlementMode !== "reviewer_only") {
       throw new Error(`mcp_app_settlement_mode_unsupported: mcp_app transport only supports settlementMode="reviewer_only" (got "${input.settlementMode}").`);
     }
-    if (input.mode === "persistent_project_thread") {
-      throw new Error("mcp_app_mode_unsupported: mcp_app transport does not support mode=\"persistent_project_thread\"; use pinned_conversation or isolated_review.");
+    if (input.mode === "persistent_project_thread" || input.mode === "persistent_session_thread") {
+      throw new Error(`mcp_app_mode_unsupported: mcp_app transport does not support mode="${input.mode}"; use pinned_conversation or isolated_review.`);
     }
     if (input.webuiProvider !== undefined) {
       throw new Error(`mcp_app_provider_unsupported: mcp_app transport cannot specify webuiProvider="${input.webuiProvider}".`);
@@ -247,7 +247,9 @@ export function resolveEffectiveReviewRouteSpec(
     const verifiedCtx = isVerifiedReviewerContext(candidateVerified) ? candidateVerified : undefined;
     const requireCtx = input.requireInteractiveReviewerContext !== false;
     const mcpMode: "pinned_conversation" | "isolated_review" =
-      resolvedMode === "persistent_project_thread" ? "pinned_conversation" : resolvedMode;
+      resolvedMode === "persistent_project_thread" || resolvedMode === "persistent_session_thread"
+        ? "pinned_conversation"
+        : resolvedMode;
 
     if (requireCtx && !verifiedCtx) {
       throw new Error(

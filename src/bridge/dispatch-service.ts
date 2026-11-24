@@ -83,7 +83,7 @@ export interface CanonicalDispatchIntentV2 {
   review: {
     transport: "mcp_app" | "native_cdp" | "manual" | null;
     provider: string | null;
-    conversationMode: "isolated_review" | "persistent_project_thread" | "pinned_conversation" | null;
+    conversationMode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation" | null;
     maxRounds: number | null;
     pinnedTargetId: string | null;
   } | null;

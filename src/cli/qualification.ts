@@ -2122,6 +2122,17 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
 }
 
 export async function runQualifyReviewedTask(args: string[]): Promise<Record<string, unknown>> {
+  const webuiSupervised = args.includes("--webui-supervised");
+  const webuiProvider = (flagValue(args, "--webui-provider") ?? process.env.KONTROL_WEBUI_PROVIDER ?? "chatgpt").trim().toLowerCase();
+  const webuiMode = (flagValue(args, "--mode") as
+    | "isolated_review"
+    | "persistent_session_thread"
+    | "persistent_project_thread"
+    | "pinned_conversation"
+    | undefined);
+  const webuiSettlementMode = (flagValue(args, "--settlement-mode") === "reviewer_only"
+    ? "reviewer_only"
+    : "delivery_scoped_client") as "reviewer_only" | "delivery_scoped_client";
   const ws = prepareQualificationWorkspace(args, "reviewed-task");
   const workspacePath = ws.workspacePath;
   const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
@@ -2241,11 +2252,23 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       agentName,
       dispatchIntent: "required_delegate",
       completionPolicy: "webui_approval_required",
+      ...(webuiSupervised ? {
+        review: {
+          transport: "native_cdp",
+          provider: webuiProvider,
+          ...(webuiMode ? { conversationMode: webuiMode } : {}),
+        },
+      } : {}),
       clientMutationId: `qualify-reviewed-first-${Date.now()}`,
     });
     const workSessionId = String(dispatched.workSessionId ?? "");
     if (!workSessionId) throw new Error("submit_to_coding_agent returned no workSessionId");
     qualificationWorkSessionId = workSessionId;
+    if (webuiSupervised && dispatched.reviewDeliveryTransport !== "native_cdp") {
+      throw new Error(
+        `Browser-supervised qualification requires native_cdp review transport (got ${String(dispatched.reviewDeliveryTransport ?? "none")}).`,
+      );
+    }
 
     const first = await waitForSubmission(workSessionId, 1);
     const submission1 = first.sub;
@@ -2269,29 +2292,64 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
     const firstSubmissionId = String(review1.submissionId ?? submission1.submissionId ?? "");
     if (!firstSubmissionId) throw new Error("Submission #1 is missing submissionId");
     const firstEpoch = Number(review1.reviewEpoch ?? submission1.reviewEpoch ?? 1);
-    await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, firstSubmissionId, firstEpoch);
 
-    const claimedSnap1 = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
-    const reviewerActions = (claimedSnap1.reviewerActions ?? {}) as Record<string, { enabled?: boolean }>;
-    for (const action of ["approve", "requestChanges", "reject"]) {
-      if (reviewerActions[action]?.enabled !== true) {
-        throw new Error(`${action} must be enabled on a pending submission`);
+    let firstSettlementCommit: Record<string, unknown> | undefined;
+    let secondSettlementCommit: Record<string, unknown> | undefined;
+    const waitForSettlementCommitCount = async (expectedCount: number, timeoutMs = 600_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const dbCheck = openDatabase(config.stateDir);
+        try {
+          const rows = dbCheck.sqlite.prepare(`
+            select delivery_id as deliveryId, protocol, authority_kind as authorityKind,
+                   principal_id as principalId, connector_identity as connectorIdentity,
+                   provider, settlement_mode as settlementMode, outcome_id as outcomeId,
+                   committed_at as committedAt
+              from delivery_settlement_commits
+             where work_session_id = ?
+               and protocol = 'kontrol.review-browser-prompt.v1'
+             order by committed_at asc
+          `).all(workSessionId) as Array<Record<string, unknown>>;
+          if (rows.length >= expectedCount) return rows;
+        } finally {
+          dbCheck.close();
+        }
+        await sleep(2_000);
       }
-    }
-    if (reviewerActions.handoff?.enabled !== false) {
-      throw new Error("standalone handoff action must be fenced while awaiting review without changes_requested");
-    }
+      throw new Error(`Timed out waiting for WebUI settlement commit #${expectedCount} on ${workSessionId}`);
+    };
 
-    await callMcpTool(client, "provide_review_feedback", {
-      sessionId: workSessionId,
-      submissionId: firstSubmissionId,
-      diffSha256: String(review1.diffSha256 ?? submission1.diffSha256 ?? ""),
-      reviewEpoch: firstEpoch,
-      verdict: "changes_requested",
-      comments: "Fix add(a, b) in math.js so it returns a + b and the supplied test passes. Run npm test and finish your turn.",
-      allowedNextActions: ["read_files", "edit_files", "run_commands", "resubmit", "await_feedback", "cancel"],
-      clientMutationId: `qualify-reviewed-changes-${Date.now()}`,
-    });
+    if (webuiSupervised) {
+      // Genuine browser-supervised qualification: NEVER submit local reviewer feedback.
+      // Wait for authentic WebUI settlement commit #1 (changes_requested) delivered
+      // through the browser + authenticated connector return path.
+      const commitsAfterRound1 = await waitForSettlementCommitCount(1);
+      firstSettlementCommit = commitsAfterRound1[0];
+    } else {
+      await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, firstSubmissionId, firstEpoch);
+
+      const claimedSnap1 = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+      const reviewerActions = (claimedSnap1.reviewerActions ?? {}) as Record<string, { enabled?: boolean }>;
+      for (const action of ["approve", "requestChanges", "reject"]) {
+        if (reviewerActions[action]?.enabled !== true) {
+          throw new Error(`${action} must be enabled on a pending submission`);
+        }
+      }
+      if (reviewerActions.handoff?.enabled !== false) {
+        throw new Error("standalone handoff action must be fenced while awaiting review without changes_requested");
+      }
+
+      await callMcpTool(client, "provide_review_feedback", {
+        sessionId: workSessionId,
+        submissionId: firstSubmissionId,
+        diffSha256: String(review1.diffSha256 ?? submission1.diffSha256 ?? ""),
+        reviewEpoch: firstEpoch,
+        verdict: "changes_requested",
+        comments: "Fix add(a, b) in math.js so it returns a + b and the supplied test passes. Run npm test and finish your turn.",
+        allowedNextActions: ["read_files", "edit_files", "run_commands", "resubmit", "await_feedback", "cancel"],
+        clientMutationId: `qualify-reviewed-changes-${Date.now()}`,
+      });
+    }
 
     const second = await waitForSubmission(workSessionId, 2, { approveFixturePermissions: true });
     const secondSubmissionId = String(second.sub.submissionId ?? "");
@@ -2324,15 +2382,26 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
 
     const secondReviewSubId = String(review2.submissionId ?? secondSubmissionId);
     const secondEpoch = Number(review2.reviewEpoch ?? second.sub.reviewEpoch ?? 2);
-    await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, secondReviewSubId, secondEpoch);
-    await callMcpTool(client, "provide_review_feedback", {
-      sessionId: workSessionId,
-      submissionId: secondReviewSubId,
-      diffSha256: String(review2.diffSha256 ?? second.sub.diffSha256 ?? ""),
-      reviewEpoch: secondEpoch,
-      verdict: "approve",
-      clientMutationId: `qualify-reviewed-approve-${Date.now()}`,
-    });
+    if (webuiSupervised) {
+      const commitsAfterRound2 = await waitForSettlementCommitCount(2);
+      secondSettlementCommit = commitsAfterRound2[1];
+      const approveDeadline = Date.now() + 60_000;
+      while (Date.now() < approveDeadline) {
+        const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+        if (snap.status === "approved") break;
+        await sleep(1_500);
+      }
+    } else {
+      await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, secondReviewSubId, secondEpoch);
+      await callMcpTool(client, "provide_review_feedback", {
+        sessionId: workSessionId,
+        submissionId: secondReviewSubId,
+        diffSha256: String(review2.diffSha256 ?? second.sub.diffSha256 ?? ""),
+        reviewEpoch: secondEpoch,
+        verdict: "approve",
+        clientMutationId: `qualify-reviewed-approve-${Date.now()}`,
+      });
+    }
 
     const final = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
     if (final.status !== "approved") {
@@ -2482,6 +2551,22 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
         adapter: exec1.adapter,
         fixtureVerification: { command: "npm test", passed: true },
         execution: exec1,
+        ...(webuiSupervised ? {
+          webuiSupervised: true,
+          webuiProvider,
+          ...(webuiMode ? { conversationMode: webuiMode } : {}),
+          authenticatedSettlement: true,
+          settlementMode: String(secondSettlementCommit?.settlementMode ?? firstSettlementCommit?.settlementMode ?? webuiSettlementMode),
+          authenticatedSettlementPrincipalId: String(secondSettlementCommit?.principalId ?? firstSettlementCommit?.principalId ?? ""),
+          ...(typeof (secondSettlementCommit?.connectorIdentity ?? firstSettlementCommit?.connectorIdentity) === "string"
+            ? { authenticatedConnectorIdentity: String(secondSettlementCommit?.connectorIdentity ?? firstSettlementCommit?.connectorIdentity) }
+            : {}),
+          firstDeliveryId: String(firstSettlementCommit?.deliveryId ?? ""),
+          secondDeliveryId: String(secondSettlementCommit?.deliveryId ?? ""),
+          firstSettlementCommitId: String(firstSettlementCommit?.outcomeId ?? firstSettlementCommit?.deliveryId ?? ""),
+          secondSettlementCommitId: String(secondSettlementCommit?.outcomeId ?? secondSettlementCommit?.deliveryId ?? ""),
+          settlementCommits: [firstSettlementCommit, secondSettlementCommit].filter(Boolean),
+        } : {}),
       },
     }, null, 2)}\n`, { mode: 0o600 });
     return importQualificationReceipt(receiptPath, { strict: true });

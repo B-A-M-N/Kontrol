@@ -390,12 +390,13 @@ export function authorizeHistoricalSettlementReplay(input: {
       message: `Delivery ${input.deliveryId} was settled by another authenticated principal and cannot be replayed by "${principal ?? "anonymous"}".`,
     };
   }
-  if (commit.connectorIdentity && input.authenticatedConnectorIdentity?.trim() && commit.connectorIdentity !== input.authenticatedConnectorIdentity.trim()) {
+  const connectorIdentity = input.authenticatedConnectorIdentity?.trim();
+  if (commit.connectorIdentity && commit.connectorIdentity !== connectorIdentity) {
     return {
       ok: false,
       kind: "forbidden",
       code: "historical_replay_connector_mismatch",
-      message: `Delivery ${input.deliveryId} was settled by connector "${commit.connectorIdentity}", not "${input.authenticatedConnectorIdentity.trim()}".`,
+      message: `Delivery ${input.deliveryId} was settled by connector "${commit.connectorIdentity}" and cannot be replayed by "${connectorIdentity ?? "anonymous"}".`,
     };
   }
 

@@ -112,6 +112,7 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
     supportsDeliveryScopedClientSettlement: true,
     supportsProjectPolicy: true,
     supportsPinnedConversationBinding: true,
+    supportsPersistentSessionThread: true,
   } as const;
 
   authenticationStartUrl(): string {

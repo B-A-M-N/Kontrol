@@ -213,7 +213,7 @@ export type ReviewerContextSource = Pick<
  */
 export function resolveVerifiedReviewerContext(
   config: ReviewerContextSource,
-  mode: "isolated_review" | "persistent_project_thread" | "pinned_conversation",
+  mode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation",
 ): VerifiedReviewerContext | undefined {
   if (config.connectionContext?.reviewerContextDenialReason) return undefined;
   const principalId = livePrincipalId(config)?.trim();
@@ -284,7 +284,7 @@ export function reviewerThreadContextId(config: ReviewerContextSource): string |
 
 export function reviewClaimContextId(
   config: ReviewerContextSource,
-  mode: "isolated_review" | "persistent_project_thread" | "pinned_conversation",
+  mode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation",
 ): string | undefined {
   return mode === "pinned_conversation" ? reviewOwnerContextId(config) : reviewerThreadContextId(config);
 }

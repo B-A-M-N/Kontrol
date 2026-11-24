@@ -714,14 +714,13 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
               const commitPrincipal = deliveryScopedClient
                 ? (config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? reviewerPrincipalId)
                 : reviewerPrincipalId;
-              const observedConnector = config.connectionContext?.connectorIdentity?.trim()
-                || (deliveryScopedClient ? commitPrincipal : `webui-reviewer:${routeRow?.webuiProvider ?? "chatgpt"}`);
+              const observedConnector = config.connectionContext?.connectorIdentity?.trim() || undefined;
               recordDeliverySettlementCommit(config.db!, {
                 deliveryId,
                 protocol: "kontrol.review-browser-prompt.v1",
                 authorityKind: deliveryScopedClient ? "delivery_scoped_client" : "authenticated_reviewer",
                 principalId: commitPrincipal,
-                connectorIdentity: observedConnector,
+                ...(observedConnector ? { connectorIdentity: observedConnector } : {}),
                 provider: routeRow?.webuiProvider ?? "chatgpt",
                 settlementMode: routeRow?.settlementMode ?? (deliveryScopedClient ? "delivery_scoped_client" : "reviewer_only"),
                 ...(settlementCapability ? { capabilitySha256: sha256Hex(settlementCapability) } : {}),

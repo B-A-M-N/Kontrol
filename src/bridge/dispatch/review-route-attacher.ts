@@ -54,6 +54,9 @@ export async function attachReviewRoute(
       route: liveRoute,
       actingPrincipalId: livePrincipalId(config) ?? config.principalId,
       expectedReviewerContextId: reviewClaimContextId(config, liveRoute.mode) ?? reviewOwnerContextId(config),
+      configuredReturnPath: config.serverConfig
+        ? resolveConfiguredWebUiReturnPath(config.serverConfig, liveRoute.webuiProvider ?? "chatgpt")
+        : undefined,
     });
     if (!rechecked.ok) {
       throw new Error(`existing_route_fenced (${rechecked.code}): ${rechecked.message}`);

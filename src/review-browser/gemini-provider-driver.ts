@@ -89,6 +89,7 @@ export class GeminiProviderDriver implements WebUiProviderDriver {
     supportsDeliveryScopedClientSettlement: true,
     supportsProjectPolicy: false,
     supportsPinnedConversationBinding: false,
+    supportsPersistentSessionThread: true,
   } as const;
   private readonly acceptedByComposite = new Map<string, AcceptedAttemptEntry>();
   private readonly acceptedPromptByAttempt = new Map<string, string>();

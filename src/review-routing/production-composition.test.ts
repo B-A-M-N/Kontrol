@@ -65,10 +65,17 @@ import { createReviewWorkflowService } from "../review-workflow.js";
 import { createContinuationManager } from "../continuation.js";
 import { createReviewerTurnDispatcher } from "../review-browser/turn-dispatcher.js";
 import {
+  authorizeHistoricalSettlementReplay,
   getDeliverySettlementCommit,
   recordDeliverySettlementCommit,
 } from "../review-browser/settlement-provenance.js";
 import { evaluateCatalogCompatibility } from "../mcp/catalog-compatibility.js";
+import { evaluateProtocolContractCoverage } from "../mcp/protocol-contract-registry.js";
+import { classifyRouteReturnPathState } from "../webui/return-path-identity.js";
+import { authenticatedConnection } from "../server/session-authority.js";
+import { createSupervisorRuntime } from "../supervisor-runtime.js";
+import { classifyHistoricalWorkSessionRecovery } from "../work-sessions/historical-recovery.js";
+import { validateQualificationReceiptEvidence } from "../qualification/runtime-receipts.js";
 import { closeReviewAuthorityForTerminalSession } from "./terminal-cleanup.js";
 import {
   classifyActivationCheckpoint,
@@ -1866,6 +1873,22 @@ try {
   {
     const validCatalog = [
       {
+        name: "get_review_submission",
+        inputSchema: {
+          type: "object",
+          properties: {
+            sessionId: { type: "string" },
+            submissionId: { type: "string" },
+            deliveryId: { type: "string" },
+            settlementCapability: { type: "string" },
+            reviewEpoch: { type: "number" },
+            diffSha256: { type: "string" },
+            handoffId: { type: "string" },
+            routeEpoch: { type: "number" },
+          },
+        },
+      },
+      {
         name: "provide_review_feedback",
         inputSchema: {
           type: "object",
@@ -1940,18 +1963,35 @@ try {
     const okReport = evaluateCatalogCompatibility({
       buildId: "build-cat-1",
       toolSurfaceVersion: "1.0.4",
-      authenticatedRole: "client",
+      requestedRole: "client",
       tools: validCatalog,
     });
     assert.deepEqual(okReport.missingRequiredFields, []);
     assert.deepEqual(okReport.schemaValidationErrors, []);
-    assert.equal(okReport.toolCount, 5);
+    assert.equal(okReport.toolCount, 6);
+    assert.equal(okReport.requestedRole, "client");
+    assert.equal(okReport.observedAuthenticatedRole, undefined, "requestedRole must never be fabricated as observedAuthenticatedRole");
+    assert.equal(okReport.authenticatedRole, "unobserved");
+    assert.equal(okReport.localCompatibilityPassed, true);
+    assert.equal(okReport.externalHostAcceptance, "unproven_by_local_scan");
     assert.ok(okReport.catalogSha256.length === 64);
+
+    // Stale schema with correct tool names but missing get_review_submission.settlementCapability
+    // MUST NOT report kontrol.review-browser-prompt.v1 as supported!
+    const staleFieldCatalog = validCatalog.map((t) =>
+      t.name === "get_review_submission"
+        ? { name: t.name, inputSchema: { type: "object", properties: { sessionId: { type: "string" } } } }
+        : t,
+    );
+    const staleCoverage = evaluateProtocolContractCoverage(staleFieldCatalog);
+    assert.equal(staleCoverage.requiredProtocolToolsPresent, false);
+    assert.ok(!staleCoverage.supportedProtocols.includes("kontrol.review-browser-prompt.v1"));
+    assert.ok(staleCoverage.missingRequiredFields.includes("get_review_submission.settlementCapability"));
 
     const brokenReport = evaluateCatalogCompatibility({
       buildId: "build-cat-1",
       toolSurfaceVersion: "1.0.4",
-      authenticatedRole: "client",
+      requestedRole: "client",
       tools: [
         {
           name: "provide_review_feedback",
@@ -1967,10 +2007,598 @@ try {
         },
       ],
     });
+    assert.ok(brokenReport.missingRequiredFields.includes("get_review_submission:<tool_missing>"));
     assert.ok(brokenReport.missingRequiredFields.includes("provide_review_feedback.settlementCapability"));
     assert.ok(brokenReport.schemaValidationErrors.some((e) => e.includes("duplicate tool name")));
     assert.ok(brokenReport.schemaValidationErrors.some((e) => e.includes("patternProperties")));
-    console.log("PASS scenario-20: read-only MCP catalog compatibility diagnostic");
+    console.log("PASS scenario-20: canonical protocol registry & honest catalog compatibility diagnostic");
+  }
+
+  // ── Scenario 21 (Section 3): Historical replay rejects absent connector attribution ──
+  {
+    const replayDeliveryId = "delivery-replay-conn-check-1";
+    const replayCap = "a".repeat(43);
+    const replayCapSha = createHash("sha256").update(replayCap, "utf8").digest("hex");
+    const replayReq = {
+      sessionId: "ws-replay-conn",
+      verdict: "approve",
+      deliveryId: replayDeliveryId,
+      settlementCapability: replayCap,
+    };
+    recordDeliverySettlementCommit(db, {
+      deliveryId: replayDeliveryId,
+      protocol: "kontrol.review-browser-prompt.v1",
+      authorityKind: "delivery_scoped_client",
+      principalId: "connector:agentgateway",
+      connectorIdentity: "connector:agentgateway",
+      provider: "chatgpt",
+      settlementMode: "delivery_scoped_client",
+      capabilitySha256: replayCapSha,
+      normalizedRequestSha256: createHash("sha256").update("placeholder").digest("hex"),
+      resourceId: "handoff-replay-1",
+      workSessionId: "ws-replay-conn",
+      routeEpoch: 1,
+      outcomeId: "fb-replay-1",
+      result: { ok: true },
+    });
+    // Missing connector attribution MUST be rejected even with exact principal & capability!
+    const absentConnectorReplay = authorizeHistoricalSettlementReplay({
+      database: db,
+      operation: "provide_review_feedback",
+      deliveryId: replayDeliveryId,
+      authenticatedPrincipalId: "connector:agentgateway",
+      authenticatedConnectorIdentity: undefined,
+      settlementCapability: replayCap,
+      requestInput: replayReq,
+    });
+    assert.equal(absentConnectorReplay.ok, false);
+    if (!absentConnectorReplay.ok && absentConnectorReplay.kind !== "not_found") {
+      assert.equal(absentConnectorReplay.code, "historical_replay_connector_mismatch");
+    }
+    // Legacy commitment genuinely lacking connector provenance preserves compatibility.
+    const legacyDeliveryId = "delivery-replay-legacy-no-conn-1";
+    recordDeliverySettlementCommit(db, {
+      deliveryId: legacyDeliveryId,
+      protocol: "kontrol.review-browser-prompt.v1",
+      authorityKind: "authenticated_reviewer",
+      principalId: "webui-reviewer",
+      provider: "chatgpt",
+      settlementMode: "reviewer_only",
+      normalizedRequestSha256: createHash("sha256").update("legacy").digest("hex"),
+      resourceId: "handoff-legacy-1",
+      workSessionId: "ws-replay-legacy",
+      routeEpoch: 1,
+      outcomeId: "fb-legacy-1",
+      result: { ok: true },
+    });
+    const legacyAbsentConnector = authorizeHistoricalSettlementReplay({
+      database: db,
+      operation: "provide_review_feedback",
+      deliveryId: legacyDeliveryId,
+      authenticatedPrincipalId: "webui-reviewer",
+      authenticatedConnectorIdentity: undefined,
+      requestInput: { sessionId: "ws-replay-legacy" },
+    });
+    assert.equal(legacyAbsentConnector.ok, false);
+    if (!legacyAbsentConnector.ok && legacyAbsentConnector.kind !== "not_found") {
+      assert.equal(legacyAbsentConnector.code, "historical_replay_request_conflict", "legacy commit without connector provenance must pass connector check");
+    }
+    console.log("PASS scenario-21: historical replay enforces connector attribution while preserving legacy compatibility");
+  }
+
+  // ── Scenario 22 (Section 4): Legacy route return-path state alignment ──
+  {
+    assert.equal(
+      classifyRouteReturnPathState({
+        settlementMode: "delivery_scoped_client",
+        expectedReturnPathPrincipalId: "connector:agentgateway",
+        configuredReturnPath: { authenticatedPrincipalId: "connector:agentgateway" },
+      }),
+      "bound",
+    );
+    assert.equal(
+      classifyRouteReturnPathState({
+        settlementMode: "delivery_scoped_client",
+        expectedReturnPathPrincipalId: undefined,
+        expectedConnectorIdentity: undefined,
+        configuredReturnPath: {},
+      }),
+      "unresolved",
+    );
+    assert.equal(
+      classifyRouteReturnPathState({
+        settlementMode: "delivery_scoped_client",
+        expectedReturnPathPrincipalId: undefined,
+        expectedConnectorIdentity: undefined,
+        configuredReturnPath: { authenticatedPrincipalId: "connector:agentgateway" },
+      }),
+      "legacy_requires_rebinding",
+    );
+
+    const wsLegacyRp = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "reviewer",
+      title: "Legacy route return-path mismatch check",
+      principalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+    });
+    const legacyMat = await materializeReviewRoute(
+      { database: db, reviewRoutes, reviewThreads, providers },
+      {
+        workSessionId: wsLegacyRp.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "owner-ctx-1",
+        mode: "isolated_review",
+        deliveryTransport: "native_cdp",
+        settlementMode: "delivery_scoped_client",
+        browserProfileId: "prof-real-1",
+        webuiProvider: "chatgpt",
+        attachThread: true,
+      },
+    );
+    // Without configured return path, unresolved capability-only route validates.
+    const unresolvedCheck = validateExistingReviewRouteForDispatch({
+      database: db,
+      reviewRoutes,
+      reviewThreads,
+      providers,
+      route: legacyMat.route,
+      configuredReturnPath: {},
+    });
+    assert.equal(unresolvedCheck.ok, true);
+    // Once server config pins a return path, the legacy unpinned route MUST require rebinding.
+    const legacyCheck = validateExistingReviewRouteForDispatch({
+      database: db,
+      reviewRoutes,
+      reviewThreads,
+      providers,
+      route: legacyMat.route,
+      configuredReturnPath: { authenticatedPrincipalId: "connector:agentgateway" },
+    });
+    assert.equal(legacyCheck.ok, false);
+    if (!legacyCheck.ok) {
+      assert.equal(legacyCheck.code, "return_path_rebinding_required");
+    }
+    console.log("PASS scenario-22: RouteReturnPathState blocks silent config/route divergence until rebound");
+  }
+
+  // ── Scenario 23 (Sections 5 & 7): Tunnel-agnostic connector auth + provider-neutral discovery ──
+  {
+    const connectorSecret = "c".repeat(40);
+    const fakeReq = {
+      header: (name: string) => {
+        const lower = name.toLowerCase();
+        if (lower === "x-kontrol-connector-token") return connectorSecret;
+        return undefined;
+      },
+      body: { params: { clientInfo: { name: "agentgateway" } } },
+    } as unknown as import("express").Request;
+    const authRes = authenticatedConnection(fakeReq, {
+      config: {
+        authMode: "tunnel",
+        clientConnectors: [
+          {
+            principalId: "connector:agentgateway",
+            connectorIdentity: "connector:agentgateway",
+            secret: connectorSecret,
+          },
+        ],
+        logging: { level: "silent", format: "json", requests: false, assets: false, toolCalls: false, shellCommands: false },
+      } as unknown as import("../config.js").ServerConfig,
+      oauthEnabled: () => false,
+    } as unknown as import("../server/request-context.js").McpHttpDeps);
+    assert.equal(authRes.context.authenticatedRole, "client", "connector_token must strictly authenticate as client, never reviewer");
+    assert.equal(authRes.context.authSource, "connector_token");
+    assert.equal(authRes.context.authenticatedPrincipalId, "connector:agentgateway");
+    assert.equal(authRes.context.connectorIdentity, "connector:agentgateway");
+    assert.equal(authRes.context.webuiProvider, undefined, "provider-neutral gateway should not forge a provider");
+
+    const neutralStateDir = mkdtempSync(join(tmpdir(), "kontrol-neutral-cat-"));
+    try {
+      const neutralAuthority = createWebUiToolSurfaceAuthority({
+        stateDir: neutralStateDir,
+        effectiveBuildId: "build-neutral-1",
+        webuiBrowserProfileId: "prof-real-1",
+        getMcpSessions: () => [],
+        hasCurrentWebUiRoundTripReceipt: () => false,
+      });
+      neutralAuthority.recordModernCatalogEvent({
+        kind: "discovered_current",
+        provider: "*",
+        settlementMode: "delivery_scoped_client",
+        authenticatedPrincipalId: "connector:agentgateway",
+        connectorIdentity: "connector:agentgateway",
+        serverVersion: readMcpServerVersion(),
+        serverCatalogSha256: "b".repeat(64),
+        toolCount: 138,
+        requiredProtocolToolsPresent: true,
+        supportedProtocols: [
+          "kontrol.review-browser-prompt.v1",
+          "kontrol.webui-agent-message.v1",
+          "kontrol.webui-supervisor-decision.v1",
+          "kontrol.human-approval-notice.v1",
+        ],
+        observedAt: new Date().toISOString(),
+        observedAtMs: Date.now(),
+      });
+      // Unpinned provider query MUST NOT match a provider-neutral connector.
+      const unpinnedChatGpt = neutralAuthority.inspectStatus("chatgpt", {
+        settlementMode: "delivery_scoped_client",
+      });
+      assert.equal(unpinnedChatGpt.catalogDiscovered, false);
+      assert.equal(unpinnedChatGpt.returnPathAuthenticated, false);
+      // Trusted return-path binding associates the provider-neutral connector with BOTH ChatGPT and Gemini!
+      const pinnedChatGpt = neutralAuthority.inspectStatus("chatgpt", {
+        settlementMode: "delivery_scoped_client",
+        authenticatedPrincipalId: "connector:agentgateway",
+        connectorIdentity: "connector:agentgateway",
+      });
+      assert.equal(pinnedChatGpt.catalogDiscovered, true);
+      assert.equal(pinnedChatGpt.catalogCompatible, true);
+      assert.equal(pinnedChatGpt.returnPathAuthenticated, true);
+      assert.equal(pinnedChatGpt.assurance, "discovered_current");
+
+      const pinnedGemini = neutralAuthority.inspectStatus("gemini", {
+        settlementMode: "delivery_scoped_client",
+        authenticatedPrincipalId: "connector:agentgateway",
+        connectorIdentity: "connector:agentgateway",
+      });
+      assert.equal(pinnedGemini.catalogDiscovered, true);
+      assert.equal(pinnedGemini.returnPathAuthenticated, true);
+      assert.equal(pinnedGemini.assurance, "discovered_current");
+    } finally {
+      rmSync(neutralStateDir, { recursive: true, force: true });
+    }
+    console.log("PASS scenario-23: tunnel-agnostic connector_token auth & provider-neutral catalog attribution");
+  }
+
+  // ── Scenario 24 (Section 8): Supervisor commit atomically settles browser turn + reconciliation repairs interrupted state ──
+  {
+    // Verify scenario 19's supervisor turn & message were settled atomically inside commitDecision transaction!
+    const supTurnRows = db.sqlite.prepare(
+      "select state from review_browser_turns where review_message_id in (select id from review_thread_messages where kind = 'supervisor_decision')",
+    ).all() as Array<{ state: string }>;
+    assert.ok(supTurnRows.length > 0);
+    assert.ok(supTurnRows.every((r) => r.state === "settled"), `all committed supervisor browser turns must be settled, got ${JSON.stringify(supTurnRows)}`);
+
+    // Simulate a crash boundary where a committed supervisor decision somehow still has an active browser turn
+    // and verify supervisor.evaluation.reconcile repairs it and advances the supervisor run!
+    const wsCrashSup = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "reviewer",
+      title: "Supervisor crash-boundary repair",
+      principalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+    });
+    const crashMission = missionLedger.createMission({
+      workSessionId: wsCrashSup.id,
+      workspaceSessionId: wsSessionId,
+      objective: "Verify supervisor post-commit reconciliation repair",
+      acceptanceCriteria: [{ description: "Repairs unsettled turn", verificationType: "manual_review" }],
+    });
+    const supRunCrash = supervisorRuns.create({
+      missionId: crashMission.id,
+      workSessionId: wsCrashSup.id,
+      workspaceSessionId: wsSessionId,
+      autonomyMode: "correction_auto",
+      approvalMode: "human_required",
+      decisionMode: "webui_guarded",
+    });
+    const evalRun = supervisorRuns.transition({
+      id: supRunCrash.id,
+      expectedStatus: supRunCrash.status,
+      expectedRevision: supRunCrash.revision,
+      nextStatus: "evaluation_pending",
+    })!;
+    const crashRoute = await materializeReviewRoute(
+      { database: db, reviewRoutes, reviewThreads, providers },
+      {
+        workSessionId: wsCrashSup.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "owner-ctx-1",
+        mode: "isolated_review",
+        purpose: "supervisor_transport",
+        deliveryTransport: "native_cdp",
+        settlementMode: "delivery_scoped_client",
+        browserProfileId: "prof-real-1",
+        webuiProvider: "chatgpt",
+        attachThread: true,
+      },
+    );
+    const crashDecision = modelDecisions.createOrGet({
+      supervisorRunId: evalRun.id,
+      workSessionId: wsCrashSup.id,
+      missionId: crashMission.id,
+      supervisorRevision: evalRun.revision,
+      cycleNumber: 1,
+      submissionId: "sub-crash-1",
+      reviewEpoch: 1,
+      snapshotKind: "git",
+      snapshotRef: "head-crash-1",
+      diffSha256: "e".repeat(64),
+      decisionMode: "webui_guarded",
+      provider: "chatgpt",
+      endpointIdentity: "webui-browser:prof-real-1",
+      model: "chatgpt-webui",
+      promptSchemaVersion: "v1",
+      inputSha256: "e".repeat(64),
+      canonicalInputJson: JSON.stringify({ workSessionId: wsCrashSup.id }),
+      logicalRequestKey: `sup:${evalRun.id}:${evalRun.revision}`,
+      inspectionComplete: true,
+      inputTruncated: false,
+    });
+    const crashMsg = reviewThreads.queueSupervisorDecision({
+      threadId: crashRoute.thread!.id,
+      decisionId: crashDecision.id,
+      payload: { decisionId: crashDecision.id, workSessionId: wsCrashSup.id },
+    })!;
+    const curGen = browserController.profiles.get("prof-real-1")!.generation;
+    const crashClaim = reviewBrowserJobs.claim({
+      messageId: crashMsg.id,
+      profileId: "prof-real-1",
+      browserGeneration: curGen,
+    })!;
+    reviewBrowserJobs.transition({
+      attemptId: crashClaim.attemptId,
+      leaseToken: crashClaim.leaseToken,
+      profileId: "prof-real-1",
+      browserGeneration: curGen,
+      nextStatus: "browser_ready",
+    });
+    reviewBrowserJobs.transition({
+      attemptId: crashClaim.attemptId,
+      leaseToken: crashClaim.leaseToken,
+      profileId: "prof-real-1",
+      browserGeneration: curGen,
+      nextStatus: "dispatching",
+    });
+    reviewBrowserJobs.transition({
+      attemptId: crashClaim.attemptId,
+      leaseToken: crashClaim.leaseToken,
+      profileId: "prof-real-1",
+      browserGeneration: curGen,
+      nextStatus: "prompt_accepted",
+    });
+    // Commit decision directly without settling browser turn (simulating interrupted state),
+    // enqueue supervisor.evaluation.reconcile, and run real SupervisorRuntime!
+    modelDecisions.commitDecision({
+      id: crashDecision.id,
+      expectedStates: ["pending", "dispatched"],
+      providerResponseId: crashClaim.attemptId,
+      responseSha256: "d".repeat(64),
+      normalizedDecision: {
+        decision: "correction_pending",
+        summary: "Fix bug",
+        reasons: ["test failed"],
+        findings: [],
+        uncertainty: [],
+      },
+    });
+    outbox.enqueue({
+      eventType: "supervisor.evaluation.reconcile",
+      aggregateId: evalRun.id,
+      aggregateRevision: evalRun.revision,
+      payload: { workSessionId: wsCrashSup.id, decisionId: crashDecision.id },
+    });
+    let repairedDecisionId: string | undefined;
+    const crashSupervisorRuntime = createSupervisorRuntime({
+      outbox,
+      events: eventStore,
+      runs: supervisorRuns,
+      onVerify: async () => undefined,
+      onEvaluate: async () => ({ decision: "correction_pending", reasons: ["test failed"] }),
+      onCorrect: async () => undefined,
+      onApprove: async () => undefined,
+      currentSubmission: () => undefined,
+      currentSessionStatus: (id) => workSessions.get(id)?.status,
+      currentApproval: () => ({ allowed: false, reasons: [] }),
+      onReconcileCommittedDecision: async (_wsId, _rev, decId) => {
+        repairedDecisionId = decId;
+        reviewBrowserJobs.settleForSupervisorDecision({ decisionId: decId ?? crashDecision.id });
+      },
+    });
+    await crashSupervisorRuntime.drainOnce();
+    assert.equal(repairedDecisionId, crashDecision.id);
+    const repairedTurn = db.sqlite.prepare("select state from review_browser_turns where id = ?").get(crashClaim.attemptId) as { state: string };
+    const repairedMsg = db.sqlite.prepare("select status from review_thread_messages where id = ?").get(crashMsg.id) as { status: string };
+    assert.equal(repairedTurn.state, "settled");
+    assert.equal(repairedMsg.status, "settled");
+    assert.equal(supervisorRuns.getByWorkSession(wsCrashSup.id)?.status, "correction_pending");
+    console.log("PASS scenario-24: supervisor post-commit atomic settlement & crash-boundary reconciliation repair");
+  }
+
+  // ── Scenario 25 (Section 9B): Gemini & ChatGPT persistent_session_thread mode ──
+  {
+    const geminiCaps = providers.getCapabilities("gemini");
+    assert.equal(geminiCaps?.supportsPinnedConversationBinding, false, "Gemini still does not claim pinned_conversation");
+    assert.equal(geminiCaps?.supportsProjectPolicy, false, "Gemini still does not claim project policy");
+    assert.equal(geminiCaps?.supportsPersistentSessionThread, true, "Gemini supports persistent_session_thread");
+
+    const wsGeminiSession = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "reviewer",
+      title: "Gemini persistent_session_thread parity",
+      principalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+    });
+    const geminiMat = await materializeReviewRoute(
+      { database: db, reviewRoutes, reviewThreads, providers },
+      {
+        workSessionId: wsGeminiSession.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "owner-ctx-1",
+        mode: "persistent_session_thread",
+        deliveryTransport: "native_cdp",
+        settlementMode: "delivery_scoped_client",
+        browserProfileId: "prof-real-1",
+        webuiProvider: "gemini",
+        attachThread: true,
+      },
+    );
+    assert.equal(geminiMat.route.mode, "persistent_session_thread");
+    assert.equal(geminiMat.route.webuiProjectBindingId, undefined, "persistent_session_thread requires no WebUI Project binding");
+
+    // Round 1: fresh_persistent -> promotes exact Gemini conversation to review_threads
+    const geminiWorkflow = createReviewWorkflowService({
+      workSessions,
+      agentRegistry,
+      eventStore,
+      continuationManager: createContinuationManager(db),
+      dispatchOutbox: outbox,
+      reviewRoutes,
+      db,
+    });
+    const gSub1 = await geminiWorkflow.submitForReview({
+      workSessionId: wsGeminiSession.id,
+      diff: "+export const r1 = 1;\n",
+      message: "Gemini round 1",
+      snapshotKind: "git",
+      snapshotRef: "gem-sha-1",
+      diffSha256: "1".repeat(64),
+    });
+    const gSub1Row = workSessions.getSubmissions(wsGeminiSession.id)[0]!;
+    const gMsgs1 = reviewThreads.listMessages(geminiMat.thread!.id);
+    assert.equal(gMsgs1.length, 1);
+    const gMsg1 = gMsgs1[0]!;
+    const gGen = browserController.profiles.get("prof-real-1")!.generation;
+    const gClaim1 = reviewBrowserJobs.claim({ messageId: gMsg1.id, profileId: "prof-real-1", browserGeneration: gGen })!;
+    assert.equal(gClaim1.conversationPolicy.kind, "fresh_persistent");
+    assert.ok(gClaim1.prompt.includes("persistent_session_thread"));
+    reviewBrowserJobs.bindPersistentThreadConversation!({
+      reviewThreadId: geminiMat.thread!.id,
+      attemptId: gClaim1.attemptId,
+      leaseToken: gClaim1.leaseToken,
+      profileId: "prof-real-1",
+      browserGeneration: gGen,
+      conversationUrl: "https://gemini.google.com/app/session1234",
+      conversationKey: "session1234",
+      conversationFingerprint: createHash("sha256").update("kontrol-webui-conversation-v1:gemini:session1234").digest("hex"),
+      targetId: "t-gemini-1",
+    });
+    reviewRoutes.claimForBrowserTurn({
+      handoffId: gMsg1.handoffId,
+      reviewThreadId: geminiMat.thread!.id,
+      attemptId: gClaim1.attemptId,
+      reviewerPrincipalId: "webui-reviewer",
+      routeEpoch: geminiMat.route.routeEpoch,
+    });
+    reviewBrowserJobs.settleForFeedback({ handoffId: gMsg1.handoffId, routeEpoch: geminiMat.route.routeEpoch, verdict: "changes_requested" });
+    await geminiWorkflow.provideFeedback({
+      sessionId: wsGeminiSession.id,
+      submissionId: gSub1.submissionId,
+      reviewEpoch: gSub1Row.reviewEpoch,
+      verdict: "changes_requested",
+      comments: "Proceed to round 2",
+      diffSha256: gSub1Row.diffSha256,
+      invocationOrigin: "authenticated_reviewer",
+      reviewerPrincipalId: "webui-reviewer",
+      reviewerOwnerContextId: `webui-turn:${gClaim1.attemptId}`,
+    });
+
+    // Round 2: durable_persistent reuses the exact promoted Gemini conversation!
+    await geminiWorkflow.submitForReview({
+      workSessionId: wsGeminiSession.id,
+      diff: "+export const r2 = 2;\n",
+      message: "Gemini round 2",
+      snapshotKind: "git",
+      snapshotRef: "gem-sha-2",
+      diffSha256: "2".repeat(64),
+    });
+    const gMsgs2 = reviewThreads.listMessages(geminiMat.thread!.id);
+    assert.equal(gMsgs2.length, 2);
+    const gMsg2 = gMsgs2[1]!;
+    const gClaim2 = reviewBrowserJobs.claim({ messageId: gMsg2.id, profileId: "prof-real-1", browserGeneration: gGen })!;
+    assert.equal(gClaim2.conversationPolicy.kind, "durable_persistent");
+    assert.equal(gClaim2.conversationKey, "session1234");
+    assert.equal(gClaim2.conversationUrl, "https://gemini.google.com/app/session1234");
+
+    // If conversation disappears / wrong_conversation occurs, requireBindingRecovery suspends thread for recovery!
+    browserController.requireBindingRecovery(geminiMat.thread!.id, "wrong_conversation");
+    const recoveredThreadRow = reviewThreads.getById(geminiMat.thread!.id);
+    assert.equal(recoveredThreadRow?.conversationBindingStatus, "recovery_required");
+    console.log("PASS scenario-25: Gemini persistent_session_thread creation, reuse, and fail-closed recovery");
+  }
+
+  // ── Scenario 26 (Sections 9C & 9A): Historical unrouted work-session recovery & browser-supervised receipt validation ──
+  {
+    // 1. Stale unowned session -> abandon_or_archive
+    const wsStale = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "cli",
+      title: "Historical stale unowned",
+      principalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+    });
+    assert.equal(classifyHistoricalWorkSessionRecovery(db, wsStale.id)?.disposition, "abandon_or_archive");
+
+    // 2. Valid immutable pending submission -> attach_authorized_route
+    const wsValidPending = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "cli",
+      title: "Historical valid pending",
+      principalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+    });
+    workSessions.submitForReview({
+      workSessionId: wsValidPending.id,
+      diff: "+ok",
+      message: "Valid snapshot",
+      snapshotKind: "git",
+      snapshotRef: "abc123",
+      diffSha256: "9".repeat(64),
+    });
+    assert.equal(classifyHistoricalWorkSessionRecovery(db, wsValidPending.id)?.disposition, "attach_authorized_route");
+
+    // 3. Missing checkpoint/snapshot on pending submission -> checkpoint_evidence_unavailable
+    const wsMissingCp = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "cli",
+      title: "Historical missing checkpoint",
+      principalId: "owner-1",
+      ownerContextId: "owner-ctx-1",
+    });
+    workSessions.submitForReview({
+      workSessionId: wsMissingCp.id,
+      diff: "+ok",
+      message: "Missing snapshot",
+    });
+    assert.equal(classifyHistoricalWorkSessionRecovery(db, wsMissingCp.id)?.disposition, "checkpoint_evidence_unavailable");
+
+    // 4. Browser-supervised reviewed_task_real_agent receipt MUST reject missing settlement commits!
+    assert.throws(() => validateQualificationReceiptEvidence("reviewed_task_real_agent", {
+      firstSubmissionId: "sub-1",
+      secondSubmissionId: "sub-2",
+      reviewVerdicts: ["changes_requested", "approve"],
+      executionIdentitySha256: "a".repeat(64),
+      identitySource: "dispatch_attempt",
+      executionIdentitySource: "peer_acceptance",
+      fixtureVerification: { passed: true },
+      webuiSupervised: true,
+      authenticatedSettlement: true,
+    }, "passed", { strict: true }), /firstSettlementCommitId/);
+
+    validateQualificationReceiptEvidence("reviewed_task_real_agent", {
+      firstSubmissionId: "sub-1",
+      secondSubmissionId: "sub-2",
+      reviewVerdicts: ["changes_requested", "approve"],
+      executionIdentitySha256: "a".repeat(64),
+      identitySource: "dispatch_attempt",
+      executionIdentitySource: "peer_acceptance",
+      fixtureVerification: { passed: true },
+      webuiSupervised: true,
+      authenticatedSettlement: true,
+      settlementMode: "delivery_scoped_client",
+      authenticatedSettlementPrincipalId: "connector:agentgateway",
+      firstDeliveryId: "del-1",
+      secondDeliveryId: "del-2",
+      firstSettlementCommitId: "commit-1",
+      secondSettlementCommitId: "commit-2",
+    }, "passed", { strict: true });
+
+    console.log("PASS scenario-26: historical work-session dispositions & browser-supervised qualification validation");
   }
 
   // Also test Scenario 9: Restart persistence (close & reopen SQLite DB)

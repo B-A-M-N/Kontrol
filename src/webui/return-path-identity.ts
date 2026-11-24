@@ -11,6 +11,29 @@ import type { WebUiProviderId } from "../webui-projects/types.js";
 import type { WebUiCatalogSettlementMode } from "../qualification/webui-catalog-store.js";
 import type { ReviewRoutePurpose } from "../review-handoff/route-store.js";
 
+export type RouteReturnPathState =
+  | "bound"
+  | "unresolved"
+  | "legacy_requires_rebinding";
+
+export function classifyRouteReturnPathState(input: {
+  settlementMode: WebUiCatalogSettlementMode;
+  expectedReturnPathPrincipalId?: string | null;
+  expectedConnectorIdentity?: string | null;
+  configuredReturnPath?: { authenticatedPrincipalId?: string; connectorIdentity?: string };
+}): RouteReturnPathState {
+  if (input.settlementMode !== "delivery_scoped_client") return "bound";
+  const hasPersisted = Boolean(
+    input.expectedReturnPathPrincipalId?.trim() || input.expectedConnectorIdentity?.trim(),
+  );
+  if (hasPersisted) return "bound";
+  const hasConfigured = Boolean(
+    input.configuredReturnPath?.authenticatedPrincipalId?.trim()
+    || input.configuredReturnPath?.connectorIdentity?.trim(),
+  );
+  return hasConfigured ? "legacy_requires_rebinding" : "unresolved";
+}
+
 export interface ReviewReturnPathIdentity {
   provider: WebUiProviderId;
   settlementMode: WebUiCatalogSettlementMode;

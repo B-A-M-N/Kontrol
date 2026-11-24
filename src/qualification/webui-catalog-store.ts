@@ -70,7 +70,9 @@ export interface DurableWebUiCatalogStore {
 }
 
 function normalizeProvider(provider?: string): string {
-  return provider?.trim().toLowerCase() || "chatgpt";
+  const trimmed = provider?.trim().toLowerCase();
+  if (trimmed === "*" || trimmed === "any" || trimmed === "provider_neutral") return "*";
+  return trimmed || "chatgpt";
 }
 
 function normalizeSettlementMode(mode?: WebUiCatalogSettlementMode): WebUiCatalogSettlementMode {
@@ -89,7 +91,10 @@ function safeSubjectFilename(
   settlementMode: WebUiCatalogSettlementMode = "reviewer_only",
   subject?: { authenticatedPrincipalId?: string; connectorIdentity?: string },
 ): string {
-  const cleaned = normalizeProvider(provider).replace(/[^a-z0-9._-]+/g, "_").replace(/^\.+/, "") || "chatgpt";
+  const norm = normalizeProvider(provider);
+  const cleaned = norm === "*"
+    ? "_provider_neutral"
+    : (norm.replace(/[^a-z0-9._-]+/g, "_").replace(/^\.+/, "") || "chatgpt");
   if (settlementMode === "reviewer_only") {
     const principal = subject?.authenticatedPrincipalId?.trim() || "webui-reviewer";
     const connector = subject?.connectorIdentity?.trim() || `webui-reviewer:${cleaned}`;
@@ -219,7 +224,14 @@ export function createDurableWebUiCatalogStore(stateDir: string): DurableWebUiCa
       const maxAgeMs = input.maxAgeMs ?? DEFAULT_DURABLE_DISCOVERY_MAX_AGE_MS;
 
       const matches = listAllEntries().filter((entry) => {
-        if (normalizeProvider(entry.provider) !== key) return false;
+        const entryProvider = normalizeProvider(entry.provider);
+        const providerMatches = entryProvider === key
+          || (
+            mode === "delivery_scoped_client"
+            && entryProvider === "*"
+            && Boolean(input.authenticatedPrincipalId?.trim() || input.connectorIdentity?.trim())
+          );
+        if (!providerMatches) return false;
         if (normalizeSettlementMode(entry.settlementMode) !== mode) return false;
         if (entry.buildId !== buildId) return false;
         if (entry.toolSurfaceVersion !== input.toolSurfaceVersion) return false;

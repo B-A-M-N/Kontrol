@@ -14,7 +14,7 @@ export interface WebUiProjectDiagnosticsInput {
   browserAuthState?: string;
   browserAuthRevision?: number;
   toolSurfaceAssurance?: "qualified" | "discovered_current" | "incompatible" | "unknown";
-  conversationMode?: "isolated_review" | "persistent_project_thread" | "pinned_conversation";
+  conversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
   activeDeliveryId?: string;
   activeDeliveryState?: string;
   activeConversationUrl?: string;
@@ -185,7 +185,9 @@ export function diagnosticsFromWebUiProjectSummary(
       ? "pinned_conversation"
       : summary.conversationMode === "persistent_project_thread"
         ? "persistent_project_thread"
-        : "isolated_review",
+        : summary.conversationMode === "persistent_session_thread"
+          ? "persistent_session_thread"
+          : "isolated_review",
     activeDeliveryId: typeof summary.activeDeliveryId === "string" ? summary.activeDeliveryId : undefined,
     activeDeliveryState: typeof summary.activeDeliveryState === "string" ? summary.activeDeliveryState : undefined,
     activeConversationUrl: typeof summary.activeConversationUrl === "string" ? summary.activeConversationUrl : undefined,

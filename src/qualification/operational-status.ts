@@ -60,7 +60,7 @@ export interface EvaluateOperationalQualificationInput {
   buildIdentity: string | { buildId: string; workspaceAppBuildId?: string };
   toolSurfaceVersion?: string;
   deploymentProfile?: string;
-  defaultConversationMode?: "isolated_review" | "persistent_project_thread" | "pinned_conversation";
+  defaultConversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
   configuredAgents?: readonly ConfiguredAgentContract[];
   requiredCapabilities?: readonly string[];
   requiredKinds?: readonly QualificationKind[];
@@ -104,7 +104,7 @@ function persistedAgentsDeclaringCapability(db: DatabaseHandle, capability: stri
 export function resolveRequiredQualificationKinds(options: {
   db: DatabaseHandle;
   deploymentProfile?: string;
-  defaultConversationMode?: "isolated_review" | "persistent_project_thread" | "pinned_conversation";
+  defaultConversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
   configuredAgents?: readonly ConfiguredAgentContract[];
   requiredCapabilities?: readonly string[];
   requiredKinds?: readonly QualificationKind[];

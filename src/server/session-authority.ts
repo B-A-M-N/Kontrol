@@ -344,17 +344,41 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     scope === "kontrol" || scope === "kontrol:review" || scope === "kontrol:approve"
       || scope === "kontrol:mission" || scope === "kontrol:dispatch",
   );
+  // Tunnel-service-agnostic authenticated client connector (Tailscale, Ocliv,
+  // Cloudflare Tunnel, Caddy, AgentGateway, etc.). Strictly role="client",
+  // never promoted to reviewer. Accepts X-Kontrol-Connector-Token or
+  // Authorization: Bearer <connectorSecret> when OAuth is not active.
+  const matchedClientConnector = (() => {
+    if (workerClaims || verifiedWebUiReviewer || verifiedReviewer || verifiedTunnelReviewer || verifiedOAuthReviewer || req.auth?.clientId) {
+      return undefined;
+    }
+    const connectors = config.clientConnectors;
+    if (!connectors || connectors.length === 0) return undefined;
+    const explicitHeader = req.header("x-kontrol-connector-token")?.trim();
+    const authHeader = !deps.oauthEnabled() ? req.header("authorization")?.trim() : undefined;
+    const bearerToken = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : undefined;
+    const candidate = explicitHeader || bearerToken;
+    if (!candidate) return undefined;
+    for (const connector of connectors) {
+      if (constantTimeStringEqual(candidate, connector.secret)) {
+        return connector;
+      }
+    }
+    return undefined;
+  })();
   const authenticatedPrincipalId = workerClaims
     ? `worker-work-session:${workerClaims.workSessionId}`
     : verifiedWebUiReviewer
       ? "webui-reviewer"
       : req.auth?.clientId
         ? `oauth-client:${req.auth.clientId}`
-        : verifiedReviewer
-          ? "reviewer-token"
-          : verifiedTunnelReviewer
-            ? "tunnel-reviewer"
-            : undefined;
+        : matchedClientConnector
+          ? matchedClientConnector.principalId
+          : verifiedReviewer
+            ? "reviewer-token"
+            : verifiedTunnelReviewer
+              ? "tunnel-reviewer"
+              : undefined;
   const presentedReviewerContext = req.header("x-kontrol-reviewer-context")?.trim();
   let trustedOwnerContextId: string | undefined;
   let reviewerContextId: string | undefined;
@@ -407,15 +431,19 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
   })();
   // Dedicated `webui_reviewer_token` connections default to ChatGPT when no
   // explicit provider header/hint is present; generic authenticated `client`
-  // connections NEVER default to a provider without positive attribution.
+  // connections (OAuth or connector_token) NEVER default to a provider without
+  // explicit connector affinity or positive attribution, allowing provider-neutral
+  // gateways (AgentGateway, Tailscale, Ocliv, Cloudflare, Caddy) to stay neutral.
   const webuiProvider = verifiedWebUiReviewer
     ? (explicitWebUiProvider ?? "chatgpt")
     : (!workerClaims && !verifiedReviewer && !verifiedTunnelReviewer && !verifiedOAuthReviewer && authenticatedPrincipalId)
-      ? explicitWebUiProvider
+      ? (matchedClientConnector?.provider ?? explicitWebUiProvider)
       : undefined;
   // Server-derived connector identity:
   // - Dedicated `webui_reviewer_token` connections are ALWAYS bound to
   //   `webui-reviewer:<provider>`.
+  // - Verified `connector_token` connections are ALWAYS bound to their
+  //   server-configured `connectorIdentity` (never unsigned request headers).
   // - Trusted reviewer/tunnel boundaries may pass an explicit connector ID.
   // - Generic OAuth/authenticated `client` connections ALWAYS derive their
   //   connectorIdentity from their server-authenticated principal (e.g.
@@ -425,11 +453,13 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
   const connectorHeader = trustedBoundary ? req.header("x-kontrol-connector-id")?.trim() : undefined;
   const connectorIdentity = verifiedWebUiReviewer
     ? `webui-reviewer:${webuiProvider ?? "chatgpt"}`
-    : (connectorHeader && /^[A-Za-z0-9._:@/-]{1,128}$/.test(connectorHeader))
-      ? connectorHeader
-      : authenticatedPrincipalId
-        ? authenticatedPrincipalId
-        : undefined;
+    : matchedClientConnector
+      ? matchedClientConnector.connectorIdentity
+      : (connectorHeader && /^[A-Za-z0-9._:@/-]{1,128}$/.test(connectorHeader))
+        ? connectorHeader
+        : authenticatedPrincipalId
+          ? authenticatedPrincipalId
+          : undefined;
   const context: ConnectionContext = {
     authenticatedRole: workerClaims
       ? "worker"
@@ -441,13 +471,15 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
       ? "worker_token"
       : verifiedWebUiReviewer
         ? "webui_reviewer_token"
-        : verifiedReviewer
-          ? "reviewer_token"
-          : verifiedTunnelReviewer
-            ? "tunnel_reviewer"
-            : deps.oauthEnabled()
-              ? "oauth"
-              : "anonymous",
+        : matchedClientConnector
+          ? "connector_token"
+          : verifiedReviewer
+            ? "reviewer_token"
+            : verifiedTunnelReviewer
+              ? "tunnel_reviewer"
+              : deps.oauthEnabled()
+                ? "oauth"
+                : "anonymous",
     authenticatedPrincipalId,
     ...(verifiedWebUiReviewer ? { webuiAutomation: true, webuiProvider } : webuiProvider ? { webuiProvider } : {}),
     ...(connectorIdentity ? { connectorIdentity } : {}),

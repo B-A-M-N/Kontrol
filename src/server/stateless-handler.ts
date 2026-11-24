@@ -259,7 +259,9 @@ export async function handleModernMcpHttpRequest(
           });
         },
         (_sessionId, discovery) => {
-          if (isWebUiReviewer && discovery.webuiAutomation) {
+          let discoveryPersisted = false;
+          let readinessRejectionReason: string | undefined;
+          if (isWebUiReviewer && discovery.webuiAutomation && discovery.requiredProtocolToolsPresent) {
             deps.onWebUiModernCatalogEvent?.({
               kind: "discovered_current",
               provider: connectionContext.webuiProvider || "chatgpt",
@@ -274,15 +276,16 @@ export async function handleModernMcpHttpRequest(
               observedAt: discovery.observedAt,
               observedAtMs: Date.now(),
             });
+            discoveryPersisted = true;
           } else if (
             discovery.requiredProtocolToolsPresent
             && connectionContext.authenticatedRole === "client"
             && Boolean(connectionContext.authenticatedPrincipalId?.trim())
-            && Boolean(connectionContext.webuiProvider?.trim())
           ) {
+            const clientProvider = connectionContext.webuiProvider?.trim().toLowerCase() || "*";
             deps.onWebUiModernCatalogEvent?.({
               kind: "discovered_current",
-              provider: connectionContext.webuiProvider!.trim().toLowerCase(),
+              provider: clientProvider,
               settlementMode: "delivery_scoped_client",
               authenticatedPrincipalId: connectionContext.authenticatedPrincipalId,
               connectorIdentity: connectionContext.connectorIdentity,
@@ -294,7 +297,32 @@ export async function handleModernMcpHttpRequest(
               observedAt: discovery.observedAt,
               observedAtMs: Date.now(),
             });
+            discoveryPersisted = true;
+          } else if (!discovery.requiredProtocolToolsPresent) {
+            readinessRejectionReason = "missing_required_protocol_tools_or_fields";
+          } else if (connectionContext.authenticatedRole === "client" && !connectionContext.authenticatedPrincipalId?.trim()) {
+            readinessRejectionReason = connectionContext.authSource === "anonymous"
+              ? "unauthenticated_client_session"
+              : "missing_authenticated_principal";
+          } else if (connectionContext.authenticatedRole === "reviewer") {
+            readinessRejectionReason = "reviewer_session_not_webui_automation";
+          } else {
+            readinessRejectionReason = `ineligible_role:${connectionContext.authenticatedRole ?? "unknown"}`;
           }
+          deps.onCatalogDiscoveryDiagnostic?.({
+            observedAt: discovery.observedAt,
+            authenticationSource: connectionContext.authSource ?? "anonymous",
+            authenticatedRole: connectionContext.authenticatedRole ?? "client",
+            ...(connectionContext.authenticatedPrincipalId ? { authenticatedPrincipalId: connectionContext.authenticatedPrincipalId } : {}),
+            ...(connectionContext.connectorIdentity ? { connectorIdentity: connectionContext.connectorIdentity } : {}),
+            ...(connectionContext.webuiProvider ? { webuiProvider: connectionContext.webuiProvider } : {}),
+            catalogSha256: discovery.serverCatalogSha256,
+            toolCount: discovery.toolCount,
+            supportedProtocols: discovery.supportedProtocols ?? [],
+            requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+            discoveryPersisted,
+            ...(readinessRejectionReason ? { readinessRejectionReason } : {}),
+          });
         },
       ),
       { legacy: "reject", bus: modernEventBus(deps) },

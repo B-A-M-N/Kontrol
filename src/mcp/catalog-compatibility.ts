@@ -1,85 +1,52 @@
 /**
- * Read-only MCP Tool Catalog Compatibility Diagnostic (Audit Section 16).
+ * Read-only MCP Tool Catalog Compatibility Diagnostic (Audit Sections 5 & 6).
  *
  * Evaluates the exact role-specific `tools/list` catalog served through the
- * live MCP ingress to isolate schema, serialization, uniqueness, or missing
- * settlement-field discrepancies between Kontrol and external MCP connectors
- * (such as AgentGateway / ChatGPT / Gemini).
+ * live MCP ingress using the single canonical protocol contract registry
+ * (`src/mcp/protocol-contract-registry.ts`).
+ *
+ * Truthfulness invariants:
+ * - Never fabricates `observedAuthenticatedRole` from CLI `--role` flags;
+ *   `requestedRole` and server-observed identity fields are strictly separate.
+ * - Explicitly distinguishes `local_loopback` vs `configured_external_connector`
+ *   ingress.
+ * - Explicitly distinguishes local structural compatibility from demonstrated
+ *   acceptance by an external host (ChatGPT / Gemini).
  */
 import { fingerprintToolCatalog } from "./tool-catalog-handshake.js";
+import {
+  evaluateProtocolContractCoverage,
+  UNSUPPORTED_HOST_SCHEMA_KEYWORDS,
+  type WebUiProtocolId,
+} from "./protocol-contract-registry.js";
+
+export type CatalogCheckIngressKind =
+  | "local_loopback"
+  | "configured_external_connector";
 
 export interface CatalogCompatibilityReport {
+  requestedRole: string;
+  observedAuthenticatedRole?: string;
+  observedAuthSource?: string;
+  observedPrincipalId?: string;
+  observedConnectorIdentity?: string;
+  observedProvider?: string;
+  ingress: CatalogCheckIngressKind;
+  targetUrl?: string;
+  toolNamePrefix?: string;
   buildId: string;
   toolSurfaceVersion: string;
+  /** Compatibility alias equal to observedAuthenticatedRole when positively observed, else "unobserved". */
   authenticatedRole: string;
   catalogSha256: string;
   toolCount: number;
   requiredProtocolTools: string[];
+  supportedProtocols: WebUiProtocolId[];
   missingRequiredFields: string[];
   schemaValidationErrors: string[];
+  localCompatibilityPassed: boolean;
+  externalHostAcceptance: "unproven_by_local_scan";
 }
-
-const REQUIRED_PROTOCOL_TOOL_FIELDS: Record<string, readonly string[]> = {
-  provide_review_feedback: [
-    "sessionId",
-    "verdict",
-    "deliveryId",
-    "settlementCapability",
-    "routeEpoch",
-    "handoffId",
-    "submissionId",
-    "reviewEpoch",
-    "diffSha256",
-  ],
-  resolve_agent_message: [
-    "sessionId",
-    "messageId",
-    "deliveryId",
-    "settlementCapability",
-    "routeEpoch",
-    "reply",
-  ],
-  submit_supervisor_decision: [
-    "decisionId",
-    "deliveryId",
-    "settlementCapability",
-    "routeEpoch",
-    "inputSha256",
-    "supervisorRevision",
-    "submissionId",
-    "reviewEpoch",
-    "decision",
-  ],
-  get_supervisor_decision_input: [
-    "decisionId",
-    "deliveryId",
-    "settlementCapability",
-    "routeEpoch",
-  ],
-  acknowledge_human_approval_notice: [
-    "deliveryId",
-    "approvalId",
-    "settlementCapability",
-  ],
-};
-
-const REVIEWER_EXTRA_FIELDS: Record<string, readonly string[]> = {
-  configure_review_loop: [
-    "workSessionId",
-    "enabled",
-    "mode",
-    "deliveryTransport",
-    "settlementMode",
-  ],
-};
-
-const UNSUPPORTED_HOST_SCHEMA_KEYWORDS = new Set([
-  "$dynamicRef",
-  "$dynamicAnchor",
-  "patternProperties",
-  "dependentSchemas",
-  "unevaluatedProperties",
-]);
 
 function scanSchemaNode(
   toolName: string,
@@ -130,14 +97,53 @@ function scanSchemaNode(
 export function evaluateCatalogCompatibility(input: {
   buildId: string;
   toolSurfaceVersion: string;
-  authenticatedRole: string;
-  tools: Array<{ name: string; inputSchema?: Record<string, unknown>; [key: string]: unknown }>;
+  requestedRole?: string;
+  /** Legacy caller field; used as requestedRole when requestedRole is omitted, NEVER promoted to observedAuthenticatedRole. */
+  authenticatedRole?: string;
+  observedAuthenticatedRole?: string;
+  observedAuthSource?: string;
+  observedPrincipalId?: string;
+  observedConnectorIdentity?: string;
+  observedProvider?: string;
+  ingress?: CatalogCheckIngressKind;
+  targetUrl?: string;
+  /** Optional explicit gateway tool-name prefix (e.g. "kontrol_" for aggregating MCP gateways). */
+  toolNamePrefix?: string;
+  tools: Array<{
+    name: string;
+    inputSchema?: Record<string, unknown>;
+    outputSchema?: Record<string, unknown>;
+    [key: string]: unknown;
+  }>;
 }): CatalogCompatibilityReport {
+  const requestedRole = (input.requestedRole ?? input.authenticatedRole ?? "reviewer").trim().toLowerCase();
+  const observedAuthenticatedRole = input.observedAuthenticatedRole?.trim() || undefined;
   const schemaValidationErrors: string[] = [];
   const seenNames = new Set<string>();
-  const byName = new Map<string, { name: string; inputSchema?: Record<string, unknown> }>();
 
-  for (const tool of input.tools) {
+  // Resolve optional gateway tool-name prefix (e.g. AgentGateway's `kontrol_`).
+  // On local_loopback we never auto-strip prefixes; on configured_external_connector
+  // we accept either an explicit prefix or a unique detected `<prefix>get_review_submission`.
+  let detectedPrefix = input.toolNamePrefix?.trim() || undefined;
+  if (!detectedPrefix && input.ingress === "configured_external_connector") {
+    const hasUnprefixed = input.tools.some((t) => t?.name === "get_review_submission");
+    if (!hasUnprefixed) {
+      const candidates = input.tools
+        .filter((t) => typeof t?.name === "string" && t.name.endsWith("get_review_submission") && t.name !== "get_review_submission")
+        .map((t) => t.name.slice(0, t.name.length - "get_review_submission".length));
+      if (candidates.length === 1 && candidates[0]) {
+        detectedPrefix = candidates[0];
+      }
+    }
+  }
+
+  const toolsToEvaluate = detectedPrefix
+    ? input.tools
+      .filter((t) => typeof t?.name === "string" && t.name.startsWith(detectedPrefix!))
+      .map((t) => ({ ...t, name: t.name.slice(detectedPrefix!.length) }))
+    : input.tools;
+
+  for (const tool of toolsToEvaluate) {
     if (!tool || typeof tool.name !== "string" || !tool.name.trim()) {
       schemaValidationErrors.push("catalog contains a tool without a valid string name");
       continue;
@@ -146,7 +152,6 @@ export function evaluateCatalogCompatibility(input: {
       schemaValidationErrors.push(`duplicate tool name in catalog: "${tool.name}"`);
     }
     seenNames.add(tool.name);
-    byName.set(tool.name, tool);
     try {
       JSON.stringify(tool);
     } catch {
@@ -162,42 +167,42 @@ export function evaluateCatalogCompatibility(input: {
     }
   }
 
-  const requiredSpec: Record<string, readonly string[]> = {
-    ...REQUIRED_PROTOCOL_TOOL_FIELDS,
-    ...(input.authenticatedRole === "reviewer" || input.authenticatedRole === "owner" ? REVIEWER_EXTRA_FIELDS : {}),
-  };
-
-  const requiredProtocolTools: string[] = [];
-  const missingRequiredFields: string[] = [];
-
-  for (const [toolName, expectedFields] of Object.entries(requiredSpec)) {
-    const tool = byName.get(toolName);
-    if (!tool) {
-      missingRequiredFields.push(`${toolName}:<tool_missing>`);
-      continue;
-    }
-    requiredProtocolTools.push(toolName);
-    const props = (tool.inputSchema?.properties ?? {}) as Record<string, unknown>;
-    for (const field of expectedFields) {
-      if (!(field in props)) {
-        missingRequiredFields.push(`${toolName}.${field}`);
-      }
-    }
-  }
+  const effectiveRoleForAdminCheck = observedAuthenticatedRole ?? requestedRole;
+  const coverage = evaluateProtocolContractCoverage(toolsToEvaluate, {
+    includeReviewerAdminTools: effectiveRoleForAdminCheck === "reviewer" || effectiveRoleForAdminCheck === "owner",
+  });
 
   const fp = fingerprintToolCatalog({ tools: input.tools });
   if (!fp) {
     schemaValidationErrors.push("failed to compute canonical catalog SHA-256 fingerprint");
   }
 
+  const localCompatibilityPassed =
+    Boolean(fp)
+    && coverage.requiredProtocolToolsPresent
+    && coverage.missingRequiredFields.length === 0
+    && schemaValidationErrors.length === 0;
+
   return {
+    requestedRole,
+    ...(observedAuthenticatedRole ? { observedAuthenticatedRole } : {}),
+    ...(input.observedAuthSource?.trim() ? { observedAuthSource: input.observedAuthSource.trim() } : {}),
+    ...(input.observedPrincipalId?.trim() ? { observedPrincipalId: input.observedPrincipalId.trim() } : {}),
+    ...(input.observedConnectorIdentity?.trim() ? { observedConnectorIdentity: input.observedConnectorIdentity.trim() } : {}),
+    ...(input.observedProvider?.trim() ? { observedProvider: input.observedProvider.trim() } : {}),
+    ingress: input.ingress ?? "local_loopback",
+    ...(input.targetUrl ? { targetUrl: input.targetUrl } : {}),
+    ...(detectedPrefix ? { toolNamePrefix: detectedPrefix } : {}),
     buildId: input.buildId,
     toolSurfaceVersion: input.toolSurfaceVersion,
-    authenticatedRole: input.authenticatedRole,
+    authenticatedRole: observedAuthenticatedRole ?? "unobserved",
     catalogSha256: fp?.sha256 ?? "",
     toolCount: input.tools.length,
-    requiredProtocolTools,
-    missingRequiredFields,
+    requiredProtocolTools: coverage.requiredProtocolTools,
+    supportedProtocols: coverage.supportedProtocols,
+    missingRequiredFields: coverage.missingRequiredFields,
     schemaValidationErrors,
+    localCompatibilityPassed,
+    externalHostAcceptance: "unproven_by_local_scan",
   };
 }

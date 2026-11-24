@@ -37,7 +37,7 @@ export interface McpSessionState {
   authenticatedRole: "worker" | "reviewer" | "client" | "peer";
   /** Stable authenticated principal used to namespace durable owner identity. */
   authenticatedPrincipalId?: string;
-  authSource: "oauth" | "reviewer_token" | "webui_reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
+  authSource: "oauth" | "connector_token" | "reviewer_token" | "webui_reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
   /** Trusted WebUI host/provider scope for authenticated WebUI sessions (e.g. "chatgpt", "gemini"). */
   webuiProvider?: string;
   /** Canonical authenticated connector identity derived from existing connection auth metadata. */

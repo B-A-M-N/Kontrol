@@ -44,9 +44,9 @@ import {
   TOOL_CATALOG_ACK_METHOD,
   TOOL_CATALOG_ACK_CAPABILITY,
   ToolCatalogAcceptedNotificationSchema,
-  WEBUI_PROTOCOL_TOOL_REQUIREMENTS,
   type ToolCatalogFingerprint,
 } from "./tool-catalog-handshake.js";
+import { evaluateProtocolContractCoverage } from "./protocol-contract-registry.js";
 import {
   NATIVE_SURFACE_CAPABILITY,
   parseNativeSurfaceCapability,
@@ -337,40 +337,22 @@ export function createMcpServer(
   }) as typeof server.registerTool;
 
   let toolCatalogFingerprint: ToolCatalogFingerprint | undefined = connectionContext?.toolCatalogFingerprint;
-  const requiredWebUiProtocolTools = [...new Set(Object.values(WEBUI_PROTOCOL_TOOL_REQUIREMENTS).flat())];
   const toolListDescriptorObservation = observeToolListDescriptors(
     server,
     ListToolsRequestSchema,
     (descriptor) => {
       toolCatalogFingerprint = fingerprintToolCatalog(descriptor);
       if (toolCatalogFingerprint && onToolCatalogDiscovered) {
-        const listedNames = new Set(
-          Array.isArray((descriptor as { tools?: unknown[] } | undefined)?.tools)
-            ? ((descriptor as { tools: Array<{ name?: unknown }> }).tools)
-              .map((tool) => (typeof tool?.name === "string" ? tool.name : ""))
-              .filter(Boolean)
-            : [],
-        );
-        const requiredProtocolToolsPresent = requiredWebUiProtocolTools.every((name) => listedNames.has(name));
-        const supportedProtocols: string[] = [];
-        if (listedNames.has("get_review_submission") && listedNames.has("provide_review_feedback")) {
-          supportedProtocols.push("kontrol.review-browser-prompt.v1");
-        }
-        if (listedNames.has("resolve_agent_message")) {
-          supportedProtocols.push("kontrol.webui-agent-message.v1");
-        }
-        if (listedNames.has("get_supervisor_decision_input") && listedNames.has("submit_supervisor_decision")) {
-          supportedProtocols.push("kontrol.webui-supervisor-decision.v1");
-        }
-        if (listedNames.has("acknowledge_human_approval_notice")) {
-          supportedProtocols.push("kontrol.human-approval-notice.v1");
-        }
+        const listedTools = Array.isArray((descriptor as { tools?: unknown[] } | undefined)?.tools)
+          ? ((descriptor as { tools: Array<{ name?: unknown; inputSchema?: Record<string, unknown>; outputSchema?: Record<string, unknown> }> }).tools)
+          : [];
+        const coverage = evaluateProtocolContractCoverage(listedTools);
         onToolCatalogDiscovered(connectionContext?.mcpSessionId, {
           serverVersion: mcpToolSurface.version,
           serverCatalogSha256: toolCatalogFingerprint.sha256,
           toolCount: toolCatalogFingerprint.toolCount,
-          requiredProtocolToolsPresent,
-          supportedProtocols,
+          requiredProtocolToolsPresent: coverage.requiredProtocolToolsPresent,
+          supportedProtocols: coverage.supportedProtocols,
           webuiAutomation: isWebUiAutomation,
           observedAt: new Date().toISOString(),
         });

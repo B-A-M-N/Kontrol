@@ -139,6 +139,13 @@ export function createWebUiReviewBootstrap(
               message: `WebUI provider "${provider}" does not support pinned_conversation binding.`,
             };
           }
+          if (input.conversationMode === "persistent_session_thread" && !capabilities.supportsPersistentSessionThread) {
+            return {
+              ok: false,
+              code: "provider_persistent_session_unsupported",
+              message: `WebUI provider "${provider}" does not support persistent_session_thread binding.`,
+            };
+          }
           const profileRes = deps.webuiProjectService.resolveBrowserProfile(undefined, {
             actingPrincipalId: input.operatorPrincipalId || undefined,
             requireAuthenticated: true,

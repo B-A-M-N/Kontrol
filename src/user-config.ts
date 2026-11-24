@@ -78,6 +78,17 @@ export interface KontrolUserConfig {
   serviceComponents?: KontrolServiceComponent[];
 }
 
+export interface KontrolClientConnectorCredential {
+  /** Stable authenticated principal ID assigned to this tunnel/gateway connector (e.g. "connector:agentgateway"). */
+  principalId: string;
+  /** Canonical connector identity bound into settlement provenance and return-path checks. */
+  connectorIdentity: string;
+  /** Secret presented via X-Kontrol-Connector-Token or Authorization: Bearer (when not in OAuth mode). Must be >= 32 chars. */
+  secret: string;
+  /** Optional provider affinity ("chatgpt", "gemini") or "*" / omitted for provider-neutral gateways. */
+  provider?: string;
+}
+
 export interface KontrolAuthConfig {
   ownerToken?: string;
   /** Tunnel-mode reviewer assertion secret (0600 auth.json), injected by the
@@ -88,6 +99,11 @@ export interface KontrolAuthConfig {
    * `kontrol tunnel run --authority webui` as X-Kontrol-WebUI-Reviewer-Token.
    * Must be >=32 chars and distinct from tunnelReviewerSecret. */
   webuiReviewerSecret?: string;
+  /** Tunnel-service-agnostic authenticated client connectors (Tailscale, Ocliv,
+   * Cloudflare Tunnel, Caddy, AgentGateway, etc.). Grants strictly `client` role
+   * (never promoted to reviewer) so delivery-scoped settlement and catalog
+   * discovery work identically behind any tunnel/proxy service. */
+  clientConnectors?: KontrolClientConnectorCredential[];
 }
 
 export interface KontrolFiles {

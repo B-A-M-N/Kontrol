@@ -12,6 +12,7 @@ import type { WebUiProjectProvider } from "../webui-projects/types.js";
 import { validateRouteProjectBinding } from "../webui-projects/validation.js";
 import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-registry.js";
 import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
+import { classifyRouteReturnPathState } from "../webui/return-path-identity.js";
 import { isActionableReviewerContext } from "./defaults.js";
 
 export interface ValidateExistingRouteInput {
@@ -23,6 +24,7 @@ export interface ValidateExistingRouteInput {
   expectedInstallationId?: string;
   actingPrincipalId?: string;
   expectedReviewerContextId?: string;
+  configuredReturnPath?: { authenticatedPrincipalId?: string; connectorIdentity?: string };
 }
 
 export type ValidateExistingRouteResult =
@@ -119,11 +121,31 @@ export function validateExistingReviewRouteForDispatch(
       message: `Existing native_cdp route ${route.id} requests pinned_conversation, which provider "${provider}" does not support.`,
     };
   }
+  if (route.mode === "persistent_session_thread" && !capabilities.supportsPersistentSessionThread) {
+    return {
+      ok: false,
+      code: "provider_persistent_session_unsupported",
+      message: `Existing native_cdp route ${route.id} requests persistent_session_thread, which provider "${provider}" does not support.`,
+    };
+  }
   if (route.settlementMode === "delivery_scoped_client" && !capabilities.supportsDeliveryScopedClientSettlement) {
     return {
       ok: false,
       code: "provider_delivery_settlement_unsupported",
       message: `Existing native_cdp route ${route.id} uses delivery_scoped_client, which provider "${provider}" does not support.`,
+    };
+  }
+  const returnPathState = classifyRouteReturnPathState({
+    settlementMode: route.settlementMode,
+    expectedReturnPathPrincipalId: route.expectedReturnPathPrincipalId,
+    expectedConnectorIdentity: route.expectedConnectorIdentity,
+    configuredReturnPath: input.configuredReturnPath,
+  });
+  if (returnPathState === "legacy_requires_rebinding") {
+    return {
+      ok: false,
+      code: "return_path_rebinding_required",
+      message: `Existing delivery_scoped_client route ${route.id} has no persisted return-path identity while server configuration pins one; rebind the route via configure_review_loop before dispatch.`,
     };
   }
   if (!route.browserProfileId) {

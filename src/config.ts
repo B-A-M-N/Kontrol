@@ -75,6 +75,8 @@ export interface ServerConfig {
   webuiConnectorIdentity?: string;
   /** Optional per-provider return-path overrides (`chatgpt`, `gemini`, etc.; KONTROL_WEBUI_RETURN_PATHS_JSON). */
   webuiReturnPaths?: Record<string, WebUiProviderReturnPathConfig>;
+  /** Tunnel-service-agnostic authenticated client connector credentials (strictly role="client"). */
+  clientConnectors?: import("./user-config.js").KontrolClientConnectorCredential[];
   /** Additional operator-configured cloud-protected path globs (KONTROL_WEBUI_EXTRA_PROTECTED_PATHS). */
   webuiExtraProtectedPaths?: string[];
   /** Deployment profile parsed once at the config boundary. */
@@ -932,6 +934,76 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
         }
       }
       return Object.keys(merged).length > 0 ? merged : undefined;
+    })(),
+    clientConnectors: (() => {
+      const rawList: Array<{ principalId?: unknown; connectorIdentity?: unknown; secret?: unknown; provider?: unknown }> = [];
+      if (Array.isArray(files.auth.clientConnectors)) {
+        rawList.push(...files.auth.clientConnectors);
+      }
+      const envConnectorsJson = env.KONTROL_CLIENT_CONNECTORS_JSON?.trim();
+      if (envConnectorsJson) {
+        const parsed = JSON.parse(envConnectorsJson);
+        if (!Array.isArray(parsed)) {
+          throw new Error("KONTROL_CLIENT_CONNECTORS_JSON must be a JSON array of client connector credentials.");
+        }
+        rawList.push(...parsed);
+      }
+      const singleSecret = env.KONTROL_CONNECTOR_TOKEN?.trim();
+      if (singleSecret) {
+        const principalId = env.KONTROL_CONNECTOR_PRINCIPAL_ID?.trim()
+          || (env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID ?? files.config.webuiReturnPathPrincipalId ?? "").trim()
+          || "connector:default";
+        const connectorIdentity = env.KONTROL_CONNECTOR_ID?.trim()
+          || (env.KONTROL_WEBUI_CONNECTOR_IDENTITY ?? files.config.webuiConnectorIdentity ?? "").trim()
+          || principalId;
+        rawList.push({
+          principalId,
+          connectorIdentity,
+          secret: singleSecret,
+          provider: env.KONTROL_CONNECTOR_PROVIDER?.trim() || "*",
+        });
+      }
+      if (rawList.length === 0) return undefined;
+      const forbiddenSecrets = [
+        env.KONTROL_ACP_REVIEWER_SECRET,
+        tunnelReviewerSecret,
+        env.KONTROL_ACP_AGENT_SECRET,
+        env.KONTROL_ACP_SHARED_SECRET,
+        env.KONTROL_WEBUI_REVIEWER_SECRET ?? files.auth.webuiReviewerSecret,
+      ].filter((s): s is string => typeof s === "string" && s.length > 0);
+      const validated: import("./user-config.js").KontrolClientConnectorCredential[] = [];
+      for (const entry of rawList) {
+        const principalId = typeof entry?.principalId === "string" ? entry.principalId.trim() : "";
+        const connectorIdentity = typeof entry?.connectorIdentity === "string" ? entry.connectorIdentity.trim() : principalId;
+        const secret = typeof entry?.secret === "string" ? entry.secret : "";
+        const providerRaw = typeof entry?.provider === "string" ? entry.provider.trim().toLowerCase() : undefined;
+        if (!principalId || !/^[A-Za-z0-9._:@/-]{1,128}$/.test(principalId)) {
+          throw new Error(`Invalid client connector principalId "${principalId}".`);
+        }
+        if (principalId === "webui-reviewer" || principalId === "reviewer-token" || principalId === "tunnel-reviewer") {
+          throw new Error(`Client connector principalId "${principalId}" cannot impersonate a privileged reviewer principal.`);
+        }
+        if (!connectorIdentity || !/^[A-Za-z0-9._:@/-]{1,128}$/.test(connectorIdentity)) {
+          throw new Error(`Invalid client connector connectorIdentity "${connectorIdentity}".`);
+        }
+        if (/[\x00-\x1f\x7f\s]/.test(secret) || secret.length < 32) {
+          throw new Error(`Client connector secret for "${principalId}" must be at least 32 characters without whitespace or control characters.`);
+        }
+        const secretBuf = Buffer.from(secret, "utf8");
+        for (const forbiddenSecret of forbiddenSecrets) {
+          const otherBuf = Buffer.from(forbiddenSecret, "utf8");
+          if (otherBuf.length === secretBuf.length && timingSafeEqual(secretBuf, otherBuf)) {
+            throw new Error(`Client connector secret for "${principalId}" must be distinct from reviewer/agent/webui-reviewer secrets.`);
+          }
+        }
+        validated.push({
+          principalId,
+          connectorIdentity,
+          secret,
+          ...(providerRaw && providerRaw !== "*" ? { provider: providerRaw } : {}),
+        });
+      }
+      return validated;
     })(),
     webuiExtraProtectedPaths: env.KONTROL_WEBUI_EXTRA_PROTECTED_PATHS
       ? env.KONTROL_WEBUI_EXTRA_PROTECTED_PATHS.split(",").map((s) => s.trim()).filter(Boolean)

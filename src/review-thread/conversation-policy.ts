@@ -20,7 +20,11 @@
 export type ReviewRouteMode =
   | "pinned_conversation"
   | "isolated_review"
+  | "persistent_session_thread"
   | "persistent_project_thread";
+
+/** Canonical public alias for WebUI/review conversation modes (Section 9B). */
+export type ReviewConversationMode = ReviewRouteMode;
 
 export type BrowserConversationPolicyKind =
   | "fresh_ephemeral"
@@ -101,6 +105,14 @@ export function conversationBehavior(mode: ReviewRouteMode): {
         ephemeralPerTurn: false,
         label: "Pinned conversation",
       };
+    case "persistent_session_thread":
+      return {
+        mode,
+        requiresPreboundConversation: false,
+        promotesFirstConversationToThread: true,
+        ephemeralPerTurn: false,
+        label: "Persistent session thread",
+      };
     case "persistent_project_thread":
       return {
         mode,
@@ -129,7 +141,9 @@ export function createsFreshConversation(
   thread?: ThreadBindingProjection | null,
 ): boolean {
   if (mode === "isolated_review") return true;
-  if (mode === "persistent_project_thread") return !hasDurableConversationBinding(thread);
+  if (mode === "persistent_project_thread" || mode === "persistent_session_thread") {
+    return !hasDurableConversationBinding(thread);
+  }
   return false;
 }
 
@@ -138,7 +152,9 @@ export function reusesDurableConversation(
   thread?: ThreadBindingProjection | null,
 ): boolean {
   if (mode === "pinned_conversation") return true;
-  if (mode === "persistent_project_thread") return hasDurableConversationBinding(thread);
+  if (mode === "persistent_project_thread" || mode === "persistent_session_thread") {
+    return hasDurableConversationBinding(thread);
+  }
   return false;
 }
 
@@ -205,6 +221,7 @@ export function browserDispatchPolicy(
         conversationFingerprint: thread.conversationFingerprint!,
         bindingRevision: thread.conversationBindingRevision!,
       };
+    case "persistent_session_thread":
     case "persistent_project_thread":
       if (bound && thread) {
         return {
@@ -226,7 +243,7 @@ export function handoffInitialStatus(
   thread?: ThreadBindingProjection | null,
 ): "ready" | "awaiting_attachment" {
   if (route.mode === "pinned_conversation") return "ready";
-  if (route.mode === "persistent_project_thread" && hasDurableConversationBinding(thread)) {
+  if ((route.mode === "persistent_project_thread" || route.mode === "persistent_session_thread") && hasDurableConversationBinding(thread)) {
     return "ready";
   }
   return "awaiting_attachment";

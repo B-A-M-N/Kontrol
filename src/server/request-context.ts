@@ -92,6 +92,21 @@ export interface McpHttpDeps {
     observedAt: string;
     observedAtMs: number;
   }) => void;
+  readonly onCatalogDiscoveryDiagnostic?: (entry: {
+    observedAt: string;
+    sessionIdPrefix?: string;
+    authenticationSource: string;
+    authenticatedRole: string;
+    authenticatedPrincipalId?: string;
+    connectorIdentity?: string;
+    webuiProvider?: string;
+    catalogSha256: string;
+    toolCount: number;
+    supportedProtocols: string[];
+    requiredProtocolToolsPresent: boolean;
+    discoveryPersisted: boolean;
+    readinessRejectionReason?: string;
+  }) => void;
   readonly workspaceAppResourceMetrics: { currentHashed: number; previousHashed: number; staleHashMisses: number; openAiCompatibility: number; legacyKontrol: number; devDesktopMigration: number };
   trackSocketAbort(socket: Socket, controller: AbortController): () => void;
   bearerAuth(): ((req: Request, res: Response, next: (error?: unknown) => void) => void) | undefined;

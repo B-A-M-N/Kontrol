@@ -138,6 +138,31 @@ export function validateQualificationReceiptEvidence(
     if (fixture?.passed !== true) {
       throw new Error("reviewed_task_real_agent requires fixtureVerification.passed=true");
     }
+    if (evidence.webuiSupervised === true) {
+      if (evidence.authenticatedSettlement !== true) {
+        throw new Error("browser-supervised reviewed_task_real_agent requires authenticatedSettlement=true");
+      }
+      for (const field of [
+        "firstSettlementCommitId",
+        "secondSettlementCommitId",
+        "firstDeliveryId",
+        "secondDeliveryId",
+        "authenticatedSettlementPrincipalId",
+      ]) {
+        if (typeof evidence[field] !== "string" || !(evidence[field] as string).trim()) {
+          throw new Error(`browser-supervised reviewed_task_real_agent requires non-empty ${field}`);
+        }
+      }
+      if (evidence.firstSettlementCommitId === evidence.secondSettlementCommitId) {
+        throw new Error("browser-supervised reviewed_task_real_agent requires two distinct settlement commit IDs");
+      }
+      if (evidence.firstDeliveryId === evidence.secondDeliveryId) {
+        throw new Error("browser-supervised reviewed_task_real_agent requires two distinct browser delivery IDs");
+      }
+      if (evidence.settlementMode !== "delivery_scoped_client" && evidence.settlementMode !== "reviewer_only") {
+        throw new Error("browser-supervised reviewed_task_real_agent requires settlementMode ('delivery_scoped_client' or 'reviewer_only')");
+      }
+    }
   } else if (kind === "worker_cancellation") {
     const states = Array.isArray(evidence.observedStates) ? evidence.observedStates : [];
     if (!states.includes("in_progress") || !states.includes("cancelled")) {
@@ -240,7 +265,11 @@ export function validateQualificationReceiptEvidence(
       throw new Error("webui_round_trip requires authenticatedSettlement=true");
     }
   } else if (kind === "persistent_review_loop") {
-    for (const field of ["workspaceProjectId", "webuiProjectBindingId", "reviewThreadId", "conversationKey"]) {
+    const isSessionThread = evidence.conversationMode === "persistent_session_thread";
+    const requiredFields = isSessionThread
+      ? ["workspaceProjectId", "reviewThreadId", "conversationKey"]
+      : ["workspaceProjectId", "webuiProjectBindingId", "reviewThreadId", "conversationKey"];
+    for (const field of requiredFields) {
       if (typeof evidence[field] !== "string" || !(evidence[field] as string).trim()) {
         throw new Error(`persistent_review_loop requires ${field}`);
       }

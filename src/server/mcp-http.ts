@@ -1269,6 +1269,8 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               observedAt: discovery.observedAt,
               observedAtMs,
             };
+            let discoveryPersisted = false;
+            let readinessRejectionReason: string | undefined;
             if (
               discovery.webuiAutomation
               && discovery.requiredProtocolToolsPresent
@@ -1290,13 +1292,16 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 observedAtMs,
               });
               deps.onWebUiToolSurfaceQualified?.(eventProvider);
+              discoveryPersisted = true;
             } else if (
               discovery.requiredProtocolToolsPresent
               && state.authenticatedRole === "client"
               && Boolean(state.authenticatedPrincipalId?.trim())
-              && Boolean(state.webuiProvider?.trim())
             ) {
-              const clientProvider = state.webuiProvider!.trim().toLowerCase();
+              // Provider-neutral gateways (AgentGateway, Tailscale, Ocliv, Cloudflare, Caddy)
+              // record under "*" when no explicit provider header/hint was presented, and
+              // associate with the selected provider via trusted route/config return-path identity.
+              const clientProvider = state.webuiProvider?.trim().toLowerCase() || "*";
               deps.onWebUiModernCatalogEvent?.({
                 kind: "discovered_current",
                 provider: clientProvider,
@@ -1312,7 +1317,33 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 observedAtMs,
               });
               deps.onWebUiToolSurfaceQualified?.(clientProvider);
+              discoveryPersisted = true;
+            } else if (!discovery.requiredProtocolToolsPresent) {
+              readinessRejectionReason = "missing_required_protocol_tools_or_fields";
+            } else if (state.authenticatedRole === "client" && !state.authenticatedPrincipalId?.trim()) {
+              readinessRejectionReason = state.authSource === "anonymous"
+                ? "unauthenticated_client_session"
+                : "missing_authenticated_principal";
+            } else if (state.authenticatedRole === "reviewer") {
+              readinessRejectionReason = "reviewer_session_not_webui_automation";
+            } else {
+              readinessRejectionReason = `ineligible_role:${state.authenticatedRole}`;
             }
+            deps.onCatalogDiscoveryDiagnostic?.({
+              observedAt: discovery.observedAt,
+              sessionIdPrefix: sessionIdPrefix(catalogSessionId),
+              authenticationSource: state.authSource,
+              authenticatedRole: state.authenticatedRole,
+              ...(state.authenticatedPrincipalId ? { authenticatedPrincipalId: state.authenticatedPrincipalId } : {}),
+              ...(state.connectorIdentity ? { connectorIdentity: state.connectorIdentity } : {}),
+              ...(state.webuiProvider ? { webuiProvider: state.webuiProvider } : {}),
+              catalogSha256: discovery.serverCatalogSha256,
+              toolCount: discovery.toolCount,
+              supportedProtocols: discovery.supportedProtocols ?? [],
+              requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+              discoveryPersisted,
+              ...(readinessRejectionReason ? { readinessRejectionReason } : {}),
+            });
             logEvent(config.logging, "info", "mcp_tool_catalog_discovered", {
               sessionIdPrefix: sessionIdPrefix(catalogSessionId),
               status: "discovered_current",

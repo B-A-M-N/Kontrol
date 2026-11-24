@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
 import { resolveWorkerExecutionIdentity } from "../review-thread/worker-execution-identity.js";
 import { evaluateOperationalQualification } from "../qualification/operational-status.js";
+import { classifyHistoricalWorkSessionRecovery } from "../work-sessions/historical-recovery.js";
 import { readBuildIdentity } from "../runtime-identity.js";
 import { readMcpToolSurface } from "../mcp/tool-names.js";
 
@@ -41,7 +42,7 @@ export interface ReviewerDecisionAvailabilityInput {
   /** Governing review route, when one exists for the session. */
   route?: {
     status: string;
-    mode: "isolated_review" | "persistent_project_thread" | "pinned_conversation";
+    mode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
     purpose?: "review_loop" | "supervisor_transport";
     admittedReviewRounds?: number;
     maxReviewRounds?: number;
@@ -1167,6 +1168,102 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       return {
         content: [{ type: "text" as const, text: `Session ${sessionId} ${config.workSessions.get(sessionId)?.status ?? cancellation.status}.${remoteCancellation.acknowledged ? " Remote worker cancellation requested." : ""}` }],
         structuredContent: { status: config.workSessions.get(sessionId)?.status ?? cancellation.status, sessionId, remoteCancellation },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "inspect_historical_work_session",
+    {
+      title: "Inspect historical unrouted work-session recovery",
+      description: "Classify an unrouted historical work session into one of five safe operator dispositions (attach_authorized_route, recover_execution_ownership, checkpoint_evidence_unavailable, abandon_or_archive, or preserve_fence_requires_resolution).",
+      inputSchema: {
+        sessionId: z.string().describe("Historical work session ID to inspect."),
+      },
+      outputSchema: {
+        workSessionId: z.string(),
+        sessionStatus: z.string(),
+        hasActiveReviewRoute: z.boolean(),
+        disposition: z.enum([
+          "not_applicable",
+          "attach_authorized_route",
+          "recover_execution_ownership",
+          "checkpoint_evidence_unavailable",
+          "abandon_or_archive",
+          "preserve_fence_requires_resolution",
+        ]),
+        recommendedAction: z.string(),
+        fencePreserved: z.boolean(),
+        details: z.record(z.string(), z.unknown()),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: true },
+    },
+    async ({ sessionId }) => {
+      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "inspect_historical_work_session");
+      const access = requireWorkSessionRead(config, sessionId);
+      if (access) return access;
+      if (!config.db) return { content: [{ type: "text" as const, text: "Database handle unavailable." }], isError: true };
+      const report = classifyHistoricalWorkSessionRecovery(config.db, sessionId);
+      if (!report) return { content: [{ type: "text" as const, text: `Work session ${sessionId} not found.` }], isError: true };
+      return {
+        content: [{ type: "text" as const, text: `Historical recovery for ${sessionId}: disposition=${report.disposition}. ${report.recommendedAction}` }],
+        structuredContent: report as unknown as Record<string, unknown>,
+      };
+    },
+  );
+
+  registerMutationAppTool(
+    server,
+    "resolve_historical_work_session",
+    {
+      title: "Resolve historical unrouted work session",
+      description: "Explicitly abandon/archive a stale unowned historical work session (or one whose checkpoint evidence is unavailable). Refuses mutation when execution ownership is ambiguous or fenced.",
+      inputSchema: {
+        sessionId: z.string().describe("Historical work session ID."),
+        action: z.enum(["abandon_archive"]).describe("Explicit operator disposition action."),
+        reason: z.string().min(4).max(500).describe("Operator audit reason for abandoning/archiving the historical session."),
+        clientMutationId: z.string().min(1).max(200).optional(),
+      },
+      outputSchema: {
+        workSessionId: z.string(),
+        previousDisposition: z.string(),
+        status: z.string(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    config,
+    async ({ sessionId, reason }) => {
+      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "resolve_historical_work_session");
+      const access = requireWorkSessionMutation(config, sessionId);
+      if (access) return access;
+      if (!config.db) return { content: [{ type: "text" as const, text: "Database handle unavailable." }], isError: true };
+      const report = classifyHistoricalWorkSessionRecovery(config.db, sessionId);
+      if (!report) return { content: [{ type: "text" as const, text: `Work session ${sessionId} not found.` }], isError: true };
+      if (report.disposition === "preserve_fence_requires_resolution" || report.disposition === "recover_execution_ownership") {
+        return {
+          content: [{ type: "text" as const, text: `Refused: work session ${sessionId} has disposition "${report.disposition}". ${report.recommendedAction}` }],
+          isError: true,
+        };
+      }
+      if (report.disposition !== "abandon_or_archive" && report.disposition !== "checkpoint_evidence_unavailable") {
+        return {
+          content: [{ type: "text" as const, text: `Work session ${sessionId} has disposition "${report.disposition}" and cannot be abandoned via resolve_historical_work_session. ${report.recommendedAction}` }],
+          isError: true,
+        };
+      }
+      config.reviewWorkflow.cancelSession({ sessionId, reason: `historical_abandon_archive: ${reason}` });
+      config.reviewWorkflow.finalizeCancellation({ sessionId, reason: `historical_abandon_archive: ${reason}` });
+      const finalStatus = config.workSessions.get(sessionId)?.status ?? "cancelled";
+      return {
+        content: [{ type: "text" as const, text: `Historical work session ${sessionId} archived (${finalStatus}) from disposition "${report.disposition}".` }],
+        structuredContent: {
+          workSessionId: sessionId,
+          previousDisposition: report.disposition,
+          status: finalStatus,
+        },
       };
     },
   );

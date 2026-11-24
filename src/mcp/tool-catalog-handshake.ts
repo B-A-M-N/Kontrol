@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod/v4";
+import { CANONICAL_WEBUI_PROTOCOL_TOOL_NAMES } from "./protocol-contract-registry.js";
 
 export const TOOL_CATALOG_ACK_METHOD = "notifications/experimental/kontrol/tool-catalog-accepted";
 export const TOOL_CATALOG_ACK_CAPABILITY = "kontrol.dev/tool-catalog-ack-v1";
@@ -145,17 +146,9 @@ export const REQUIRED_WORKER_WORKFLOW_ACTIONS = Object.freeze([
  * excluded from automated model turn requirements.
  */
 export const WEBUI_PROTOCOL_TOOL_REQUIREMENTS: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  "kontrol.webui-supervisor-decision.v1": Object.freeze([
-    "get_supervisor_decision_input",
-    "submit_supervisor_decision",
-  ]),
-  "kontrol.webui-agent-message.v1": Object.freeze([
-    "resolve_agent_message",
-  ]),
-  "kontrol.review-browser-prompt.v1": Object.freeze([
-    "get_review_submission",
-    "provide_review_feedback",
-  ]),
+  "kontrol.webui-supervisor-decision.v1": CANONICAL_WEBUI_PROTOCOL_TOOL_NAMES["kontrol.webui-supervisor-decision.v1"],
+  "kontrol.webui-agent-message.v1": CANONICAL_WEBUI_PROTOCOL_TOOL_NAMES["kontrol.webui-agent-message.v1"],
+  "kontrol.review-browser-prompt.v1": CANONICAL_WEBUI_PROTOCOL_TOOL_NAMES["kontrol.review-browser-prompt.v1"],
 });
 
 export interface CatalogActionManifestComparison {

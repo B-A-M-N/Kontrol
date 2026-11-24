@@ -167,6 +167,9 @@ export function normalizeAndValidateReviewRouteSpec(
   if (spec.mode === "pinned_conversation" && !capabilities.supportsPinnedConversationBinding) {
     throw new Error(`WebUI provider "${provider}" does not support pinned_conversation binding.`);
   }
+  if (spec.mode === "persistent_session_thread" && !capabilities.supportsPersistentSessionThread) {
+    throw new Error(`WebUI provider "${provider}" does not support persistent_session_thread binding.`);
+  }
   if (spec.settlementMode === "delivery_scoped_client" && !capabilities.supportsDeliveryScopedClientSettlement) {
     throw new Error(`WebUI provider "${provider}" does not support delivery-scoped client settlement.`);
   }

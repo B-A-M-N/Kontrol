@@ -31,6 +31,8 @@ export interface WebUiProviderCapabilities {
   supportsDeliveryScopedClientSettlement: boolean;
   supportsProjectPolicy: boolean;
   supportsPinnedConversationBinding: boolean;
+  /** Supports durable per-work-session conversation reuse without claiming provider-native Project isolation. */
+  supportsPersistentSessionThread?: boolean;
 }
 
 /**

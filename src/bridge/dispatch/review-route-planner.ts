@@ -203,11 +203,11 @@ export async function prepareReviewRoute(
 
   if (requestedTransport === "mcp_app") {
     const rawMode = input.review?.conversationMode ?? resolveDefaultConversationMode({ transport: "mcp_app", hasProjectBinding: false });
-    if (rawMode === "persistent_project_thread") {
+    if (rawMode === "persistent_project_thread" || rawMode === "persistent_session_thread") {
       return {
         ok: false,
         code: "mcp_app_mode_unsupported",
-        message: "mcp_app review transport does not support persistent_project_thread; use pinned_conversation or isolated_review.",
+        message: `mcp_app review transport does not support ${rawMode}; use pinned_conversation or isolated_review.`,
       };
     }
     const verifiedCtx = resolveVerifiedReviewerContext(config, rawMode);
@@ -312,6 +312,13 @@ export async function prepareReviewRoute(
       ok: false,
       code: "webui_project_unbound",
       message: "persistent_project_thread requires an existing verified WebUI Project binding.",
+    };
+  }
+  if (rawMode === "persistent_session_thread") {
+    return {
+      ok: false,
+      code: "mcp_app_mode_unsupported",
+      message: "persistent_session_thread requires native_cdp review transport.",
     };
   }
   const verifiedCtx = resolveVerifiedReviewerContext(config, rawMode);

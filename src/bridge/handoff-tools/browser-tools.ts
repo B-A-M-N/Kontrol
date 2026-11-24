@@ -238,14 +238,13 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
         const turnRow = config.db!.sqlite.prepare(
           "select rt.work_session_id as workSessionId, rt.route_id as routeId, rr.webui_provider as provider, rr.settlement_mode as settlementMode from review_browser_turns t join review_threads rt on rt.id = t.review_thread_id left join review_routes rr on rr.id = rt.route_id where t.id = ? limit 1",
         ).get(deliveryId) as { workSessionId?: string; routeId?: string; provider?: string; settlementMode?: string } | undefined;
-        const observedConnector = config.connectionContext?.connectorIdentity?.trim()
-          || (deliveryScopedClient ? ackPrincipal : `webui-reviewer:${turnRow?.provider ?? "chatgpt"}`);
+        const observedConnector = config.connectionContext?.connectorIdentity?.trim() || undefined;
         recordDeliverySettlementCommit(config.db!, {
           deliveryId,
           protocol: "kontrol.human-approval-notice.v1",
           authorityKind: deliveryScopedClient ? "delivery_scoped_client" : "authenticated_reviewer",
           principalId: ackPrincipal,
-          connectorIdentity: observedConnector,
+          ...(observedConnector ? { connectorIdentity: observedConnector } : {}),
           provider: turnRow?.provider ?? "chatgpt",
           settlementMode: turnRow?.settlementMode === "delivery_scoped_client" ? "delivery_scoped_client" : (deliveryScopedClient ? "delivery_scoped_client" : "reviewer_only"),
           ...(settlementCapability ? { capabilitySha256: sha256Hex(settlementCapability) } : {}),

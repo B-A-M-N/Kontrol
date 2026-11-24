@@ -173,7 +173,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         ]),
         profileId: z.string().optional(),
         provider: z.string().optional(),
-        conversationMode: z.enum(["isolated_review", "persistent_project_thread", "pinned_conversation"]).optional(),
+        conversationMode: z.enum(["isolated_review", "persistent_session_thread", "persistent_project_thread", "pinned_conversation"]).optional(),
         settlementMode: z.enum(["reviewer_only", "delivery_scoped_client"]).optional(),
         returnPathPrincipalId: z.string().optional(),
         connectorIdentity: z.string().optional(),
@@ -224,7 +224,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         | "kontrol.human-approval-notice.v1";
       profileId?: string;
       provider?: string;
-      conversationMode?: "isolated_review" | "persistent_project_thread" | "pinned_conversation";
+      conversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
       settlementMode?: "reviewer_only" | "delivery_scoped_client";
       returnPathPrincipalId?: string;
       connectorIdentity?: string;
@@ -325,7 +325,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
 
       const effectiveSettlementMode: "reviewer_only" | "delivery_scoped_client" =
         settlementMode ?? config.serverConfig?.webuiSettlementMode ?? "delivery_scoped_client";
-      const effectiveConversationMode: "isolated_review" | "persistent_project_thread" | "pinned_conversation" =
+      const effectiveConversationMode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation" =
         conversationMode ?? (verifiedBindingId ? "persistent_project_thread" : "isolated_review");
       const requestedReturnPathPrincipalId = returnPathPrincipalId?.trim() || undefined;
       const requestedConnectorIdentity = connectorIdentity?.trim() || undefined;

@@ -60,7 +60,7 @@ import {
   createWebUiToolSurfaceAuthority,
   type WebUiModernCatalogEvent,
 } from "./webui/tool-surface-authority.js";
-import { resolveReviewReturnPathIdentity } from "./webui/return-path-identity.js";
+import { classifyRouteReturnPathState, resolveReviewReturnPathIdentity } from "./webui/return-path-identity.js";
 import { createWebUiReadinessHandler } from "./server/webui-readiness-controller.js";
 import { readMcpToolSurface } from "./mcp/tool-names.js";
 import {
@@ -744,17 +744,26 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       const route = reviewRoutes.getRouteBySession(workSessionId);
       if (!route || route.deliveryTransport !== "native_cdp") return undefined;
       const routeProvider = route.webuiProvider ?? "chatgpt";
-      const hasPersistedReturnPath = Boolean(route.expectedReturnPathPrincipalId || route.expectedConnectorIdentity);
-      const legacyFallback = hasPersistedReturnPath
-        ? undefined
-        : resolveConfiguredWebUiReturnPath(config, routeProvider);
+      const returnPathState = classifyRouteReturnPathState({
+        settlementMode: route.settlementMode,
+        expectedReturnPathPrincipalId: route.expectedReturnPathPrincipalId,
+        expectedConnectorIdentity: route.expectedConnectorIdentity,
+        configuredReturnPath: resolveConfiguredWebUiReturnPath(config, routeProvider),
+      });
+      // P1 (Section 4): Never silently let mutable server config fabricate stronger
+      // readiness identity than the route's persisted settlement constraints.
+      // Legacy routes lacking persisted return-path identity under a pinned config
+      // fail closed until explicitly rebound through an authorized route revision.
+      if (returnPathState === "legacy_requires_rebinding") {
+        return undefined;
+      }
       return resolveReviewReturnPathIdentity({
         provider: routeProvider,
         settlementMode: route.settlementMode,
         purpose: route.purpose,
         ...(route.settlementMode === "delivery_scoped_client" ? {
-          authenticatedPrincipalId: route.expectedReturnPathPrincipalId ?? legacyFallback?.authenticatedPrincipalId,
-          connectorIdentity: route.expectedConnectorIdentity ?? legacyFallback?.connectorIdentity,
+          authenticatedPrincipalId: route.expectedReturnPathPrincipalId,
+          connectorIdentity: route.expectedConnectorIdentity,
         } : {}),
       });
     },
@@ -1098,6 +1107,9 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     onWebUiModernCatalogEvent: (event: WebUiModernCatalogEvent) => {
       webuiToolSurfaceAuthority.recordModernCatalogEvent(event);
     },
+    onCatalogDiscoveryDiagnostic: (entry: import("./webui/tool-surface-authority.js").CatalogDiscoveryDiagnostic) => {
+      webuiToolSurfaceAuthority.recordDiscoveryDiagnostic(entry);
+    },
     trackSocketAbort,
     bearerAuth: () => bearerAuth,
     resourceServerUrl: () => resourceServerUrl,
@@ -1369,7 +1381,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   if (config.acpEnabled) {
     const acp = createAcpRuntime({
       config,
-      bridge: { workspaces, workSessions, reviewCheckpoints, agentRegistry, eventStore, continuationManager, dispatchOutbox, missionLedger, supervisorRuns, agentMessages, liveWaiters, scheduledJobs, reviewRoutes, reviewThreads, onScheduledJobCreated: () => scheduledJobRuntimeRef?.wake() },
+      bridge: { workspaces, workSessions, reviewCheckpoints, agentRegistry, eventStore, continuationManager, dispatchOutbox, missionLedger, supervisorRuns, agentMessages, liveWaiters, scheduledJobs, reviewRoutes, reviewThreads, reviewBrowserJobs, reviewBrowserController, onScheduledJobCreated: () => scheduledJobRuntimeRef?.wake() },
       reviewWorkflow,
       recordPhaseTiming,
       database: db,

@@ -599,8 +599,10 @@ export function createReviewerJobStore(
           conversationPolicy.kind === "pinned"
             ? "Conversation policy: pinned_conversation (explicitly pre-bound chat; Kontrol remains authoritative)."
             : conversationPolicy.kind === "durable_persistent" || conversationPolicy.kind === "fresh_persistent"
-              ? "Conversation policy: persistent_project_thread (earlier messages in this exact reviewThreadId are refinement context only; current Kontrol scope/submission/snapshot/worker identity is authoritative)."
-              : "Conversation policy: isolated_review (fresh ephemeral conversation inside this project).",
+              ? (route.mode === "persistent_session_thread"
+                ? "Conversation policy: persistent_session_thread (one durable conversation for this work session without provider-native project isolation; earlier messages in this reviewThreadId are refinement context only and current Kontrol scope/submission/snapshot/worker identity is authoritative)."
+                : "Conversation policy: persistent_project_thread (earlier messages in this exact reviewThreadId are refinement context only; current Kontrol scope/submission/snapshot/worker identity is authoritative).")
+              : "Conversation policy: isolated_review (fresh ephemeral conversation).",
         ].join("\n");
         const scopeEnvelope = {
           conversationMode: route.mode,
@@ -1059,7 +1061,7 @@ export function createReviewerJobStore(
         const route = thread && database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, thread.routeId)).get();
         if (!thread || thread.status !== "active" || thread.routeEpoch !== row.routeEpoch
           || !route || route.status !== "active" || route.routeEpoch !== row.routeEpoch
-          || route.mode !== "persistent_project_thread"
+          || (route.mode !== "persistent_project_thread" && route.mode !== "persistent_session_thread")
           || route.browserProfileId !== input.profileId
           || thread.browserProfileId !== input.profileId
           || (route.webuiProjectBindingId ?? null) !== (row.webuiProjectBindingId ?? null)) {

@@ -11,7 +11,7 @@ export interface ConnectionContext {
    * logging/attribution only and grant no privileges.
    */
   authenticatedRole?: "worker" | "reviewer" | "client" | "peer";
-  authSource?: "oauth" | "reviewer_token" | "webui_reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
+  authSource?: "oauth" | "connector_token" | "reviewer_token" | "webui_reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
   /** Authenticated principal for durable client mutation identities (only from verified auth). */
   authenticatedPrincipalId?: string;
   /** True ONLY when authenticated via the narrow automated WebUI reviewer credential. */

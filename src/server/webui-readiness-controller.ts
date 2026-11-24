@@ -55,7 +55,12 @@ export interface WebUiReadinessControllerDeps {
 }
 
 function parseModeQuery(raw: unknown): WebUiConversationMode | undefined {
-  if (raw === "isolated_review" || raw === "persistent_project_thread" || raw === "pinned_conversation") {
+  if (
+    raw === "isolated_review"
+    || raw === "persistent_session_thread"
+    || raw === "persistent_project_thread"
+    || raw === "pinned_conversation"
+  ) {
     return raw;
   }
   return undefined;
@@ -105,12 +110,19 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
     const providerSupportsNativeReview = Boolean(providerCaps?.supportsNativeReviewDelivery);
     const providerSupportsProjectPolicy = Boolean(providerCaps?.supportsProjectPolicy);
     const providerSupportsPinnedBinding = Boolean(providerCaps?.supportsPinnedConversationBinding);
+    const providerSupportsPersistentSessionThread = Boolean(providerCaps?.supportsPersistentSessionThread);
 
     // Effective evaluated mode: honor explicit `?mode=...`, else default to
     // `persistent_project_thread` only for providers that actually support Project
-    // policy, and `isolated_review` for providers without Project policy (e.g. Gemini).
+    // policy, `persistent_session_thread` for providers that support durable
+    // per-session threads without Project policy (e.g. Gemini), and `isolated_review` otherwise.
     const evaluatedMode: WebUiConversationMode =
-      explicitMode ?? (providerSupportsProjectPolicy ? "persistent_project_thread" : "isolated_review");
+      explicitMode
+      ?? (providerSupportsProjectPolicy
+        ? "persistent_project_thread"
+        : providerSupportsPersistentSessionThread
+          ? "persistent_session_thread"
+          : "isolated_review");
     const projectPolicyRequired = evaluatedMode === "persistent_project_thread";
 
     const resolved = deps.webuiProjectService.resolveBrowserProfile(undefined, {
@@ -207,6 +219,7 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
       providerSupportsNativeReview,
       providerSupportsProjectPolicy,
       providerSupportsPinnedBinding,
+      providerSupportsPersistentSessionThread,
       configuredProfileExists,
       profileAuthenticated,
       projectAdapterAvailable,
@@ -228,6 +241,9 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
     if (!signals.providerSupportsNativeReview) failures.push(`WebUI provider "${requestedProvider}" does not support native review delivery`);
     if (evaluatedMode === "pinned_conversation" && !signals.providerSupportsPinnedBinding) {
       failures.push(`WebUI provider "${requestedProvider}" does not support pinned_conversation binding`);
+    }
+    if (evaluatedMode === "persistent_session_thread" && !signals.providerSupportsPersistentSessionThread) {
+      failures.push(`WebUI provider "${requestedProvider}" does not support persistent_session_thread binding`);
     }
     if (!signals.configuredProfileExists) failures.push(`Configured WebUI browser profile does not exist for provider "${requestedProvider}"`);
     if (!signals.profileAuthenticated) failures.push(`Configured WebUI browser profile is not authenticated for provider "${requestedProvider}"`);
@@ -282,6 +298,7 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
       webuiSubject,
       readinessLayers,
       signals,
+      recentDiscoveryDiagnostics: deps.toolSurfaceAuthority.listDiscoveryDiagnostics(),
       failures,
     });
   };

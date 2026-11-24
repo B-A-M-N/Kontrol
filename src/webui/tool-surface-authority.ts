@@ -115,16 +115,36 @@ export interface WebUiToolSurfaceInspectOptions {
   requiredProtocolSet?: readonly string[];
 }
 
+export interface CatalogDiscoveryDiagnostic {
+  observedAt: string;
+  sessionIdPrefix?: string;
+  authenticationSource: string;
+  authenticatedRole: string;
+  authenticatedPrincipalId?: string;
+  connectorIdentity?: string;
+  webuiProvider?: string;
+  catalogSha256: string;
+  toolCount: number;
+  supportedProtocols: string[];
+  requiredProtocolToolsPresent: boolean;
+  discoveryPersisted: boolean;
+  readinessRejectionReason?: string;
+}
+
 export interface WebUiToolSurfaceAuthority {
   readonly durableStore: DurableWebUiCatalogStore;
   normalizeProvider(provider?: string): string;
   recordModernCatalogEvent(event: WebUiModernCatalogEvent): void;
+  recordDiscoveryDiagnostic(entry: CatalogDiscoveryDiagnostic): void;
+  listDiscoveryDiagnostics(): CatalogDiscoveryDiagnostic[];
   inspectStatus(provider?: string, options?: WebUiToolSurfaceInspectOptions): WebUiToolSurfaceStatus;
   checkAssurance(protocol?: string, workSessionId?: string): WebUiToolSurfaceAssurance;
 }
 
 export function normalizeWebUiProvider(provider?: string): string {
-  return provider?.trim().toLowerCase() || "chatgpt";
+  const trimmed = provider?.trim().toLowerCase();
+  if (trimmed === "*" || trimmed === "any" || trimmed === "provider_neutral") return "*";
+  return trimmed || "chatgpt";
 }
 
 function normalizeSettlementMode(mode?: WebUiCatalogSettlementMode): WebUiCatalogSettlementMode {
@@ -157,6 +177,8 @@ export function createWebUiToolSurfaceAuthority(
   const durableStore = createDurableWebUiCatalogStore(deps.stateDir);
   let authoritativeCatalog: { version: string; sha256: string; toolCount: number } | undefined;
   const recentModernCatalogBySubject = new Map<string, ModernWebUiCatalogRecord>();
+  const recentDiscoveryDiagnostics: CatalogDiscoveryDiagnostic[] = [];
+  const MAX_DISCOVERY_DIAGNOSTICS = 32;
 
   const getOrCreateSubjectRecord = (
     provider: string,
@@ -229,15 +251,18 @@ export function createWebUiToolSurfaceAuthority(
       ? authoritativeCatalog.sha256
       : undefined;
 
+    const hasPinnedReturnPath = Boolean(expectedPrincipal || expectedConnector);
     const matchingSessions = [...deps.getMcpSessions()].filter((s) => {
       if (s.closed) return false;
       if (settlementMode === "delivery_scoped_client") {
         const sessionProvider = s.webuiProvider?.trim().toLowerCase();
+        const providerMatches = sessionProvider
+          ? sessionProvider === normProvider
+          : hasPinnedReturnPath;
         if (
           s.authenticatedRole !== "client"
           || !s.authenticatedPrincipalId?.trim()
-          || !sessionProvider
-          || sessionProvider !== normProvider
+          || !providerMatches
         ) {
           return false;
         }
@@ -257,7 +282,9 @@ export function createWebUiToolSurfaceAuthority(
     });
 
     const matchingModernRecords = [...recentModernCatalogBySubject.values()].filter((rec) => {
-      if (rec.provider !== normProvider || rec.settlementMode !== settlementMode) return false;
+      const providerMatches = rec.provider === normProvider
+        || (settlementMode === "delivery_scoped_client" && rec.provider === "*" && hasPinnedReturnPath);
+      if (!providerMatches || rec.settlementMode !== settlementMode) return false;
       if (settlementMode === "delivery_scoped_client") {
         if (!rec.authenticatedPrincipalId?.trim() || rec.authenticatedPrincipalId === "webui-reviewer") return false;
       } else if (rec.authenticatedPrincipalId !== (expectedPrincipal ?? "webui-reviewer")) {
@@ -492,14 +519,15 @@ export function createWebUiToolSurfaceAuthority(
       const settlementMode = normalizeSettlementMode(event.settlementMode);
       if (settlementMode === "delivery_scoped_client") {
         if (
-          !event.provider?.trim()
-          || !event.authenticatedPrincipalId?.trim()
+          !event.authenticatedPrincipalId?.trim()
           || event.authenticatedPrincipalId.trim() === "webui-reviewer"
         ) {
           return;
         }
       }
-      const normProvider = normalizeWebUiProvider(event.provider);
+      const normProvider = settlementMode === "delivery_scoped_client"
+        ? (event.provider?.trim() ? normalizeWebUiProvider(event.provider) : "*")
+        : normalizeWebUiProvider(event.provider);
       const principalId = event.authenticatedPrincipalId?.trim() || "webui-reviewer";
       const connectorIdentity = event.connectorIdentity?.trim()
         || (settlementMode === "reviewer_only"
@@ -550,6 +578,29 @@ export function createWebUiToolSurfaceAuthority(
           deps.onSurfaceAvailable?.(normProvider);
         }
       }
+    },
+    recordDiscoveryDiagnostic(entry) {
+      recentDiscoveryDiagnostics.push({
+        observedAt: entry.observedAt,
+        ...(entry.sessionIdPrefix ? { sessionIdPrefix: entry.sessionIdPrefix } : {}),
+        authenticationSource: entry.authenticationSource,
+        authenticatedRole: entry.authenticatedRole,
+        ...(entry.authenticatedPrincipalId ? { authenticatedPrincipalId: entry.authenticatedPrincipalId } : {}),
+        ...(entry.connectorIdentity ? { connectorIdentity: entry.connectorIdentity } : {}),
+        ...(entry.webuiProvider ? { webuiProvider: entry.webuiProvider } : {}),
+        catalogSha256: entry.catalogSha256,
+        toolCount: entry.toolCount,
+        supportedProtocols: [...entry.supportedProtocols],
+        requiredProtocolToolsPresent: Boolean(entry.requiredProtocolToolsPresent),
+        discoveryPersisted: Boolean(entry.discoveryPersisted),
+        ...(entry.readinessRejectionReason ? { readinessRejectionReason: entry.readinessRejectionReason } : {}),
+      });
+      if (recentDiscoveryDiagnostics.length > MAX_DISCOVERY_DIAGNOSTICS) {
+        recentDiscoveryDiagnostics.splice(0, recentDiscoveryDiagnostics.length - MAX_DISCOVERY_DIAGNOSTICS);
+      }
+    },
+    listDiscoveryDiagnostics() {
+      return [...recentDiscoveryDiagnostics];
     },
     inspectStatus,
     checkAssurance(protocol, workSessionId) {

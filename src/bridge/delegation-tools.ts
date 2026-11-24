@@ -35,7 +35,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         review: z.object({
           transport: z.enum(["mcp_app", "native_cdp", "manual"]).optional(),
           provider: z.string().min(1).optional(),
-          conversationMode: z.enum(["isolated_review", "persistent_project_thread", "pinned_conversation"]).optional(),
+          conversationMode: z.enum(["isolated_review", "persistent_session_thread", "persistent_project_thread", "pinned_conversation"]).optional(),
           maxRounds: z.number().int().min(1).max(10).optional(),
           pinnedTargetId: z.string().min(1).optional(),
         }).optional().describe("Optional closed-loop review transport contract. Supports native_cdp (automated WebUI browser), mcp_app (interactive current human conversation), or manual. When omitted on kontrol_enforced reviewed work, Kontrol resolves an existing verified WebUI Project or binds an interactive mcp_app route before worker dispatch."),

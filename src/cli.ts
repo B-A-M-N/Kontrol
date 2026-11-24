@@ -440,7 +440,7 @@ async function runReviewLoopCommand(args: string[]): Promise<void> {
   const sub = args[0];
   const workSessionId = flagValue(args, "--session") ?? flagValue(args, "--work-session");
   if (!sub || sub === "help") {
-    output.write("Usage: kontrol review-loop <status|on|off|pause|resume> --session <workSessionId> [--max-rounds N] [--mode pinned_conversation|isolated_review|persistent_project_thread] [--transport native_cdp|manual] [--provider chatgpt|gemini]\n");
+    output.write("Usage: kontrol review-loop <status|on|off|pause|resume> --session <workSessionId> [--max-rounds N] [--mode pinned_conversation|isolated_review|persistent_session_thread|persistent_project_thread] [--transport native_cdp|manual] [--provider chatgpt|gemini]\n");
     return;
   }
   if (!workSessionId) throw new Error("review-loop requires --session <workSessionId>");
@@ -494,7 +494,7 @@ async function runReviewLoopCommand(args: string[]): Promise<void> {
     if (sub === "on" || sub === "off") {
       const rawRounds = flagValue(args, "--max-rounds");
       const rounds = rawRounds !== undefined ? Number(rawRounds) : DEFAULT_REVIEW_LOOP_MAX_ROUNDS;
-      const rawMode = flagValue(args, "--mode") as "pinned_conversation" | "isolated_review" | "persistent_project_thread" | undefined;
+      const rawMode = flagValue(args, "--mode") as "pinned_conversation" | "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | undefined;
       const rawTransport = flagValue(args, "--transport") as "mcp_app" | "native_cdp" | "manual" | undefined;
       const rawProvider = flagValue(args, "--provider");
       if (sub === "on" && rawTransport === "mcp_app") {

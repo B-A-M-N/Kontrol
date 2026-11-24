@@ -62,6 +62,7 @@ function renderConfigPanel(view: WorkSessionViewState, disabled: boolean): HTMLE
   ], route?.deliveryTransport ?? "mcp_app");
   const mode = select("Mode", stableDomId(`review-route-mode-${view.workSessionId}`), [
     { value: "persistent_project_thread", label: "Persistent project thread" },
+    { value: "persistent_session_thread", label: "Persistent session thread" },
     { value: "isolated_review", label: "Isolated review" },
     { value: "pinned_conversation", label: "Pinned conversation" },
   ], route?.mode ?? "isolated_review");

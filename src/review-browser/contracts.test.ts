@@ -1017,12 +1017,14 @@ try {
       supportsDeliveryScopedClientSettlement: true,
       supportsProjectPolicy: true,
       supportsPinnedConversationBinding: true,
+      supportsPersistentSessionThread: true,
     });
     assert.deepEqual(registry.getCapabilities("gemini"), {
       supportsNativeReviewDelivery: true,
       supportsDeliveryScopedClientSettlement: true,
       supportsProjectPolicy: false,
       supportsPinnedConversationBinding: false,
+      supportsPersistentSessionThread: true,
     });
     assert.equal(registry.require("gemini").authenticationStartUrl(), "https://gemini.google.com/app");
     const geminiDriver = registry.require("gemini");

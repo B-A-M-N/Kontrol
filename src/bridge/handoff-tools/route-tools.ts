@@ -18,6 +18,7 @@ import {
   recoverPendingPinnedActivation,
 } from "../../review-routing/materializer.js";
 import { resolveConfiguredWebUiReturnPath } from "../../config.js";
+import { classifyRouteReturnPathState } from "../../webui/return-path-identity.js";
 import { DEFAULT_REVIEW_LOOP_MAX_ROUNDS } from "../../review-routing/defaults.js";
 import { setRouteStatus } from "./shared.js";
 
@@ -33,9 +34,11 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
       inputSchema: {
         workSessionId: z.string(),
         enabled: z.boolean(),
-        mode: z.enum(["pinned_conversation", "isolated_review", "persistent_project_thread"]).optional(),
+        mode: z.enum(["pinned_conversation", "isolated_review", "persistent_session_thread", "persistent_project_thread"]).optional(),
         deliveryTransport: z.enum(["mcp_app", "native_cdp", "manual"]).optional(),
         settlementMode: z.enum(["reviewer_only", "delivery_scoped_client"]).optional().describe("Whether review-browser feedback requires reviewer authority or may use the exact per-delivery AgentGateway client capability."),
+        expectedReturnPathPrincipalId: z.string().optional().describe("Explicit authenticated principal ID bound into a delivery_scoped_client route."),
+        expectedConnectorIdentity: z.string().optional().describe("Explicit connector identity bound into a delivery_scoped_client route."),
         browserProfileId: z.string().optional(),
         webuiProvider: z.string().optional(),
         webuiProjectBindingId: z.string().optional(),
@@ -72,7 +75,7 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ workSessionId, enabled, mode, deliveryTransport, settlementMode, browserProfileId, webuiProvider, webuiProjectBindingId, webuiProjectBindingRevision, maxReviewRounds, pinnedConversationId, skillId, skillVersion, skillConfigSha256, expectedRevision }) => {
+    async ({ workSessionId, enabled, mode, deliveryTransport, settlementMode, expectedReturnPathPrincipalId, expectedConnectorIdentity, browserProfileId, webuiProvider, webuiProjectBindingId, webuiProjectBindingRevision, maxReviewRounds, pinnedConversationId, skillId, skillVersion, skillConfigSha256, expectedRevision }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "configure_review_loop");
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
@@ -105,6 +108,8 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
             mode,
             deliveryTransport,
             settlementMode,
+            expectedReturnPathPrincipalId,
+            expectedConnectorIdentity,
             browserProfileId,
             webuiProvider,
             webuiProjectBindingId,
@@ -273,6 +278,7 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
         webuiProjectBindingId: z.string().optional(),
         expectedReturnPathPrincipalId: z.string().optional(),
         expectedConnectorIdentity: z.string().optional(),
+        returnPathState: z.enum(["bound", "unresolved", "legacy_requires_rebinding"]).optional(),
         activationCheckpoint: z.string().optional(),
       },
       _meta: {},
@@ -291,6 +297,14 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
       }
       const thread = config.reviewThreads?.getForRoute(route.id, route.routeEpoch);
       const activationCheckpoint = classifyActivationCheckpoint(route, thread);
+      const returnPathState = classifyRouteReturnPathState({
+        settlementMode: route.settlementMode,
+        expectedReturnPathPrincipalId: route.expectedReturnPathPrincipalId,
+        expectedConnectorIdentity: route.expectedConnectorIdentity,
+        configuredReturnPath: config.serverConfig
+          ? resolveConfiguredWebUiReturnPath(config.serverConfig, route.webuiProvider ?? "chatgpt")
+          : undefined,
+      });
       return {
         content: [{ type: "text" as const, text: `Review loop ${route.status}; ${route.admittedReviewRounds}/${route.maxReviewRounds} rounds admitted, ${route.completedReviewRounds} completed${thread ? `; reviewer thread ${thread.status}` : ""}${activationCheckpoint !== "not_applicable" ? `; activationCheckpoint=${activationCheckpoint}` : ""}.` }],
         structuredContent: {
@@ -313,6 +327,7 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
           webuiProjectBindingId: route.webuiProjectBindingId,
           ...(route.expectedReturnPathPrincipalId ? { expectedReturnPathPrincipalId: route.expectedReturnPathPrincipalId } : {}),
           ...(route.expectedConnectorIdentity ? { expectedConnectorIdentity: route.expectedConnectorIdentity } : {}),
+          returnPathState,
           ...(activationCheckpoint !== "not_applicable" ? { activationCheckpoint } : {}),
         },
       };

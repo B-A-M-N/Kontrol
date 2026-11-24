@@ -769,7 +769,7 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
         if (options.installationId && route.installationId && route.installationId !== options.installationId) {
           throw new Error(`Review handoff belongs to a different installation (${route.installationId}); this instance (${options.installationId}) cannot claim it.`);
         }
-        if (route.mode === "isolated_review" || route.mode === "persistent_project_thread") {
+        if (route.mode === "isolated_review" || route.mode === "persistent_project_thread" || route.mode === "persistent_session_thread") {
           if (!input.reviewThreadId) throw new Error(`An activated reviewer thread is required to claim ${route.mode}.`);
           const thread = database.db.select().from(reviewThreads).where(and(
             eq(reviewThreads.id, input.reviewThreadId), eq(reviewThreads.routeId, route.id),

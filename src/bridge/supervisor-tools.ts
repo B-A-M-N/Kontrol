@@ -359,9 +359,8 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       };
       const settlementPrincipal = config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
       const routeRow = config.reviewRoutes?.getRouteBySession(existing.workSessionId);
-      const observedConnector = config.connectionContext?.connectorIdentity?.trim()
-        || (deliveryScopedClient ? settlementPrincipal : `webui-reviewer:${routeRow?.webuiProvider ?? "chatgpt"}`);
-      const commitResult = config.db.sqlite.transaction(() => {
+      const observedConnector = config.connectionContext?.connectorIdentity?.trim() || undefined;
+      const { committed: commitResult, freshTargets } = config.db.sqlite.transaction(() => {
         const committed = config.modelDecisions!.commitDecision({
           id: existing.id,
           expectedStates: ["pending", "dispatched"],
@@ -369,13 +368,14 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
           responseSha256,
           normalizedDecision: parsed.decision,
         });
+        let settledFreshTargets: Array<{ profileId: string; targetId: string }> = [];
         if (committed.status === "committed") {
           recordDeliverySettlementCommit(config.db!, {
             deliveryId: authorizedAttemptId,
             protocol: "kontrol.webui-supervisor-decision.v1",
             authorityKind: deliveryScopedClient ? "delivery_scoped_client" : "authenticated_reviewer",
             principalId: settlementPrincipal,
-            connectorIdentity: observedConnector,
+            ...(observedConnector ? { connectorIdentity: observedConnector } : {}),
             provider: routeRow?.webuiProvider ?? "chatgpt",
             settlementMode: routeRow?.settlementMode ?? (deliveryScopedClient ? "delivery_scoped_client" : "reviewer_only"),
             ...(input.settlementCapability ? { capabilitySha256: sha256Hex(input.settlementCapability) } : {}),
@@ -387,6 +387,15 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
             outcomeId: existing.id,
             result: replayResponse,
           });
+          // P1 (Section 8): Settle durable browser-turn + thread-message state
+          // INSIDE the same authoritative SQLite transaction (using SQLite
+          // savepoint composition) so a crash immediately after commit can
+          // NEVER leave a committed decision with an unsettled browser turn.
+          // External Chrome tab closing remains strictly outside SQLite below.
+          settledFreshTargets = config.reviewBrowserJobs?.settleForSupervisorDecision({
+            decisionId: existing.id,
+            ...(authorizedRouteEpoch !== undefined ? { routeEpoch: authorizedRouteEpoch } : {}),
+          }) ?? [];
           // P1 #9: Persist durable reconciliation intent INSIDE the authoritative
           // decision transaction so process crashes before onSupervisorResume
           // still recover downstream progression automatically after restart.
@@ -395,11 +404,11 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
               eventType: "supervisor.evaluation.reconcile",
               aggregateId: existing.supervisorRunId,
               aggregateRevision: existing.supervisorRevision,
-              payload: { workSessionId: existing.workSessionId },
+              payload: { workSessionId: existing.workSessionId, decisionId: existing.id },
             });
           }
         }
-        return committed;
+        return { committed, freshTargets: settledFreshTargets };
       })();
       if (commitResult.status === "already_committed") {
         return replayResponse;
@@ -411,12 +420,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
         return retryableValidationError(`Supervisor decision ${existing.id} could not be committed (state: ${commitResult.status}).`);
       }
 
-      // Settle any active WebUI browser turn for this decision and close its
-      // fresh tab ONLY now that authoritative durable settlement is committed.
-      const freshTargets = config.reviewBrowserJobs?.settleForSupervisorDecision({
-        decisionId: existing.id,
-        ...(authorizedRouteEpoch !== undefined ? { routeEpoch: authorizedRouteEpoch } : {}),
-      }) ?? [];
+      // External Chrome tab cleanup runs strictly outside the SQLite transaction.
       for (const target of freshTargets) {
         await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
       }

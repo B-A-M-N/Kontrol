@@ -110,6 +110,7 @@ export type WebUiProjectSetupStatus =
 
 export type WebUiConversationMode =
   | "isolated_review"
+  | "persistent_session_thread"
   | "persistent_project_thread"
   | "pinned_conversation";
 

@@ -175,6 +175,25 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
         && latest.normalizedDecision,
       );
     },
+    onReconcileCommittedDecision: async (workSessionId, supervisorRevision, explicitDecisionId) => {
+      const latest = explicitDecisionId
+        ? modelDecisions?.getById(explicitDecisionId)
+        : modelDecisions?.getLatestForWorkSession(workSessionId);
+      if (
+        !latest
+        || latest.workSessionId !== workSessionId
+        || latest.supervisorRevision !== supervisorRevision
+        || latest.dispatchState !== "completed"
+      ) {
+        return;
+      }
+      const freshTargets = bridge.reviewBrowserJobs?.settleForSupervisorDecision({
+        decisionId: latest.id,
+      }) ?? [];
+      for (const target of freshTargets) {
+        await bridge.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
+      }
+    },
     onTiming: (sample) => {
       recordPhaseTiming(`supervisor.${sample.stage}.event_to_claim`, sample.eventToClaimMs);
       recordPhaseTiming(`supervisor.${sample.stage}.total`, sample.totalMs);

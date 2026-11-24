@@ -68,6 +68,13 @@ export function createSupervisorRuntime(input: {
   onEvaluationWatchdogTimeout?: (input: { workSessionId: string; decisionId: string; reason: string }) => void;
   /** Used during startup/wake recovery when a decision committed before event publication. */
   hasCompletedEvaluationDecision?: (workSessionId: string, supervisorRevision: number) => boolean;
+  /**
+   * P1 (Section 8): Invoked during `supervisor.evaluation.reconcile` before
+   * advancing the supervisor run so any committed decision with an interrupted
+   * browser-turn settlement or unclosed fresh tab is repaired idempotently from
+   * immutable settlement provenance.
+   */
+  onReconcileCommittedDecision?: (workSessionId: string, supervisorRevision: number, decisionId?: string) => Promise<void> | void;
   onTiming?: (sample: SupervisorTimingSample) => void;
 }): SupervisorRuntime {
   const instanceId = `supervisor-${randomUUID()}`;
@@ -399,6 +406,10 @@ export function createSupervisorRuntime(input: {
         });
         input.outbox.markCompleted(claim);
         return;
+      }
+      if (event.eventType === "supervisor.evaluation.reconcile") {
+        const decisionId = typeof event.payload.decisionId === "string" ? event.payload.decisionId : undefined;
+        await input.onReconcileCommittedDecision?.(workSessionId, claimed.revision, decisionId);
       }
       const evaluationStartedAt = performance.now();
       let evaluation = await input.onEvaluate(workSessionId);
