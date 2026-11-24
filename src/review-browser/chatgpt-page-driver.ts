@@ -123,7 +123,7 @@ export class ChatGptPageDriver {
       const e=[...found][0], text=('value'in e?e.value:e.innerText||'').trim();
       if(e.matches(':disabled')||e.getAttribute('aria-disabled')==='true')return{ok:false,reason:'composer_disabled'};
       if(text)return{ok:false,reason:'composer_not_empty'};e.focus();return{ok:true};
-    }))()`);
+    })()`);
     if (!preparation.ok) return { status: "rejected", reason: preparation.reason ?? "composer_unavailable" };
     try { await this.cdp.send("Input.insertText", { text: input.prompt }, this.target.sessionId); }
     catch (error) { return { status: error instanceof CdpCommandError && error.effectUncertain ? "uncertain" : "rejected", reason: "text_insertion_failed" }; }
@@ -215,7 +215,7 @@ export class ChatGptPageDriver {
       const e=[...found][0], text=('value'in e?e.value:e.innerText||'').trim();
       if(e.matches(':disabled')||e.getAttribute('aria-disabled')==='true')return{ok:false,reason:'composer_disabled'};
       if(text)return{ok:false,reason:'composer_not_empty'};e.focus();return{ok:true};
-    }))()`);
+    })()`);
     if (!preparation.ok) return { status: "rejected", reason: preparation.reason ?? "composer_unavailable" };
     try { await this.cdp.send("Input.insertText", { text: input.prompt }, this.target.sessionId); }
     catch (error) { return { status: error instanceof CdpCommandError && error.effectUncertain ? "uncertain" : "rejected", reason: "text_insertion_failed" }; }

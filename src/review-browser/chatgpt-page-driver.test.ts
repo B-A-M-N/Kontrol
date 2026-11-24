@@ -3,6 +3,7 @@
  * surface verification (regression items #1-#7).
  */
 import assert from "node:assert/strict";
+import { Script } from "node:vm";
 import { ChatGptPageDriver, type TurnBaseline } from "./chatgpt-page-driver.js";
 import type { CdpClient } from "./cdp-client.js";
 import type { BoundReviewerTarget } from "./target-binding.js";
@@ -41,6 +42,9 @@ function makeMockCdp(state: MockPageState) {
       }
       if (method === "Runtime.evaluate") {
         const expr = String(params.expression ?? "");
+        // Regression guard: parse every browser-evaluated expression with V8 so
+        // JS syntax errors (such as extra parentheses) can never slip past mocks.
+        new Script(expr);
         // inspectFreshHomePage
         if (expr.includes("homeUrl: url")) {
           if (state.status !== "ready") return { result: { value: { status: state.status } } };

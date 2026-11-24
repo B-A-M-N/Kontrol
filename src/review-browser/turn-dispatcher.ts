@@ -610,6 +610,8 @@ export function createReviewerTurnDispatcher(input: {
         else input.outbox.markFailed(eventClaim, result.reason, LEASE_MS);
       }
     } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      console.error(`[kontrol] review-browser turn dispatch error (attempt=${turnClaim?.attemptId ?? "none"}, crossedDispatchBoundary=${crossedDispatchBoundary}): ${errMsg}`);
       const latest = input.outbox.get(event.id);
       if (turnClaim) {
         const profile = input.browser.profiles.get(profileId!);
