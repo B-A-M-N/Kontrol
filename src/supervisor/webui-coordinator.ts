@@ -241,6 +241,7 @@ export function createWebUiSupervisorCoordinator(deps: WebUiSupervisorCoordinato
             messageId: queued.id,
             threadId: thread.id,
             profileId: route.browserProfileId,
+            provider: route.webuiProvider?.trim().toLowerCase() || "chatgpt",
             routeEpoch: route.routeEpoch,
             revision: queued.revision,
           },

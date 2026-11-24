@@ -47,7 +47,7 @@ import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.js";
 import { createMaintenanceCoordinator } from "./runtime/maintenance.js";
 import { createDatabaseIntegrityMonitor } from "./runtime/database-integrity.js";
-import { createStartupReconciliation } from "./server/startup-recovery.js";
+import { createStartupReconciliation, inspectWorkflowLifecycleRecovery } from "./server/startup-recovery.js";
 import { createShutdownController, McpDrainIncompleteError } from "./server/shutdown.js";
 import { createAcpRuntime } from "./server/acp-runtime.js";
 import { RuntimeQualificationReceiptStore } from "./qualification/runtime-receipts.js";
@@ -90,6 +90,7 @@ import { createReviewRouteStore } from "./review-handoff/route-store.js";
 import { createReviewThreadStore } from "./review-thread/thread-store.js";
 import { createReviewerJobStore } from "./review-thread/reviewer-job-store.js";
 import { createReviewerBrowserController, createWebUiProjectBrowserAdapter } from "./review-browser/browser-controller.js";
+import { createDefaultWebUiProviderRegistry } from "./review-browser/provider-registry.js";
 import { createWebUiProjectBindingStore } from "./webui-projects/store.js";
 import { createWebUiProjectService } from "./webui-projects/service.js";
 import { createWebUiReviewBootstrap } from "./webui-projects/bootstrap.js";
@@ -542,10 +543,14 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   const continuationManager = createContinuationManager(db);
   const dispatchOutbox = createDispatchOutbox(db);
   const scheduledJobs = createScheduledJobStore(db, dispatchOutbox);
+  // Single authoritative runtime WebUI provider registry shared across browser
+  // control, route validation, Project service, bootstrap, readiness, and bridge.
+  const webuiProviders = createDefaultWebUiProviderRegistry();
   const reviewBrowserController = createReviewerBrowserController({
     database: db,
     stateDir: config.stateDir,
     dispatchOutbox,
+    providers: webuiProviders,
     chromePath: config.reviewBrowserChromePath,
     attachUserDataDir: config.reviewBrowserAttachUserDataDir,
   });
@@ -555,7 +560,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       eventStore.publishEvents([event]);
     },
     installationId,
-    providers: reviewBrowserController.providers,
+    providers: webuiProviders,
   });
   const reviewThreads = createReviewThreadStore(db, { installationId });
   const reviewBrowserJobs = createReviewerJobStore(db, {
@@ -667,6 +672,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     store: webuiProjectStore,
     defaultBrowserProfileId: config.webuiBrowserProfileId,
     browserAdapter: webuiProjectBrowserAdapter,
+    providers: webuiProviders,
   });
   const webuiReviewBootstrap = createWebUiReviewBootstrap({
     database: db,
@@ -674,6 +680,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     reviewRoutes,
     reviewThreads,
     reviewBrowserController,
+    providers: webuiProviders,
     allowAutoCreateProject: process.env.KONTROL_WEBUI_AUTO_CREATE_PROJECT === "1",
   });
   let reviewerTurnDispatcherRef: { drainOnce: () => Promise<unknown> } | undefined;
@@ -696,6 +703,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       );
     },
     resolveWorkSessionProvider: (workSessionId) => reviewRoutes.getRouteBySession(workSessionId)?.webuiProvider,
+    resolveWorkSessionSettlementMode: (workSessionId) => reviewRoutes.getRouteBySession(workSessionId)?.settlementMode,
     onSurfaceAvailable: () => {
       dispatchOutbox.resumeSuspendedByReason("reviewer.browser_turn.ready", "webui_tool_surface_unavailable");
       void reviewerTurnDispatcherRef?.drainOnce();
@@ -1197,6 +1205,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     mcpConnectionMetrics,
     logicalContinuity,
     startupRecovery,
+    workflowLifecycleRecovery: inspectWorkflowLifecycleRecovery(db),
     databaseIntegrity,
     maintenanceStats,
     snapshotStoreDiagnostics,
@@ -1243,6 +1252,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     toolSurfaceAuthority: webuiToolSurfaceAuthority,
     webuiProjectService,
     reviewBrowserController,
+    providers: webuiProviders,
     agentRegistry,
     isReviewSubsystemHealthy: () => Boolean(reviewWorkflow && workSessions && eventStore),
   }));

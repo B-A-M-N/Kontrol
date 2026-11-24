@@ -395,20 +395,53 @@ try {
 
     const countSessions = () => (db.sqlite.prepare("select count(*) as c from work_sessions").get() as { c: number }).c;
 
-    // 0 bindings -> never auto-manufactures a project; ordinary delegation attaches mcp_app,
-    // explicit native_cdp fails closed BEFORE creating work session or dispatching worker.
+    // 0 bindings -> never auto-manufactures a project:
+    //   - explicit native_cdp + persistent_project_thread fails closed BEFORE creating work session or dispatching worker
+    //   - explicit native_cdp (isolated_review or omitted mode) SUCCEEDS for BOTH ChatGPT and Gemini without a Project binding
+    //   - ordinary delegation attaches mcp_app
     const sessionsBeforeUnbound = countSessions();
     const runsBeforeUnbound = receivedRuns.length;
-    const explicitFail = await callReviewer("submit_to_coding_agent", {
-      task: "Should fail without binding",
+    const explicitPersistentFail = await callReviewer("submit_to_coding_agent", {
+      task: "Should fail without binding for persistent_project_thread",
       workspaceId: wsUnbound,
-      review: { transport: "native_cdp" },
+      review: { transport: "native_cdp", conversationMode: "persistent_project_thread" },
     });
-    assert.ok(explicitFail.isError, "explicit native_cdp on unbound workspace must fail closed");
-    assert.match(String(explicitFail.content[0]?.text ?? ""), /webui_project_unbound/i);
+    assert.ok(explicitPersistentFail.isError, "explicit native_cdp persistent_project_thread on unbound workspace must fail closed");
+    assert.match(String(explicitPersistentFail.content[0]?.text ?? ""), /webui_project_unbound/i);
     assert.equal(countSessions(), sessionsBeforeUnbound, "must fail BEFORE creating work session");
     assert.equal(receivedRuns.length, runsBeforeUnbound, "must fail BEFORE dispatching worker");
     assert.equal(createProjectCalls, 0, "must never auto-manufacture WebUI project");
+
+    // Sign the configured default browser profile into Gemini as well (just like
+    // a single owned Chrome profile signed into both ChatGPT and Gemini).
+    db.db.insert(reviewBrowserProviderAuth).values({
+      profileId: "prof-chatgpt",
+      provider: "gemini",
+      authState: "authenticated",
+      authRevision: 1,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }).run();
+
+    for (const provider of ["chatgpt", "gemini"] as const) {
+      const unboundIsolated = await callReviewer("submit_to_coding_agent", {
+        task: `Unbound isolated native_cdp review via ${provider}`,
+        workspaceId: wsUnbound,
+        review: { transport: "native_cdp", provider },
+      });
+      assert.ok(!unboundIsolated.isError, `unbound native_cdp isolated_review (${provider}) failed: ${JSON.stringify(unboundIsolated)}`);
+      assert.equal(unboundIsolated.structuredContent.reviewDeliveryTransport, "native_cdp");
+      assert.equal(unboundIsolated.structuredContent.webuiProvider, provider);
+      assert.equal(unboundIsolated.structuredContent.webuiProjectBindingId, undefined);
+      const isoRoute = reviewRoutes.getRouteBySession(unboundIsolated.structuredContent.workSessionId)!;
+      assert.equal(isoRoute.mode, "isolated_review");
+      assert.equal(isoRoute.webuiProvider, provider);
+      assert.equal(isoRoute.webuiProjectBindingId, undefined);
+      const isoThread = reviewThreads.getForRoute(isoRoute.id, isoRoute.routeEpoch);
+      assert.ok(isoThread && isoThread.status === "active", `unbound native_cdp (${provider}) must materialize an active automated thread`);
+      assert.equal(createProjectCalls, 0, "unbound isolated_review must never auto-create a WebUI project");
+      workSessions.releaseWorkspaceLeasesForSession(unboundIsolated.structuredContent.workSessionId);
+    }
 
     const ordinaryUnbound = await callReviewer("submit_to_coding_agent", {
       task: "Ordinary delegation on unbound workspace",
@@ -727,6 +760,358 @@ try {
       actingPrincipalId: "owner-1",
     });
     assert.equal(allowedRes.ok, true, "matching actingPrincipalId must succeed");
+  }
+
+  // ── Test 9: P0 route materializer, fail-closed handoff, manual semantics, startup reconciliation, & unknown-owner rejection ──
+  {
+    const { reconcileLegacyRoutesWithoutThreadPage } = await import("../server/startup-recovery.js");
+    const { validateExistingReviewRouteForDispatch } = await import("../review-routing/materializer.js");
+
+    // 9a. createHandoff on active mcp_app / native_cdp route with no active thread fails closed BEFORE incrementing admittedReviewRounds
+    const wsMissingThread = workSessions.create({
+      workspaceSessionId: wsUnbound,
+      submittedBy: "owner-1",
+      title: "Missing thread fail-closed",
+      ownerContextId: "v2:context:owner-1-interactive",
+      principalId: "owner-1",
+    });
+    const orphanMcpRoute = reviewRoutes.configure({
+      workSessionId: wsMissingThread.id,
+      ownerPrincipalId: "owner-1",
+      ownerContextId: "v2:context:owner-1-interactive",
+      enabled: true,
+      mode: "isolated_review",
+      deliveryTransport: "mcp_app",
+      maxReviewRounds: 5,
+    });
+    assert.throws(
+      () => reviewRoutes.createHandoff({
+        routeId: orphanMcpRoute.id,
+        workSessionId: wsMissingThread.id,
+        submissionId: "sub-orphan-mcp",
+        reviewEpoch: 1,
+        snapshotKind: "git",
+        snapshotRef: "ref-orphan-mcp",
+        diffSha256: "a".repeat(64),
+        roundNumber: 1,
+      }),
+      /review_thread_missing_or_inactive/,
+    );
+    assert.equal(reviewRoutes.getRouteBySession(wsMissingThread.id)!.admittedReviewRounds, 0, "must not consume review round on missing thread");
+    assert.equal(reviewThreads.getForRoute(orphanMcpRoute.id, orphanMcpRoute.routeEpoch), undefined, "must not fabricate synthetic kontrol_ui thread");
+
+    // 9b. Startup reconciliation pauses legacy active route missing an active current-epoch thread and logs review.route.needs_recovery
+    const rec = reconcileLegacyRoutesWithoutThreadPage(db, eventStore, undefined, 50);
+    assert.ok(rec.reconciled >= 1, "startup reconciliation must pause legacy active route missing thread");
+    assert.equal(reviewRoutes.getRouteBySession(wsMissingThread.id)!.status, "paused");
+    const recEvent = eventStore.getLatestEventByTypesForSession(wsMissingThread.id, ["review.route.needs_recovery"]);
+    assert.ok(recEvent, "reconciliation must record review.route.needs_recovery event");
+
+    // 9c. configure_review_loop omitting deliveryTransport on existing mcp_app route restores active interactive mcp_app thread
+    const reconfRes = await callReviewer("configure_review_loop", {
+      workSessionId: wsMissingThread.id,
+      enabled: true,
+      mode: "isolated_review",
+    });
+    assert.ok(!reconfRes.isError, `configure_review_loop failed: ${JSON.stringify(reconfRes)}`);
+    const restoredRoute = reviewRoutes.getRouteBySession(wsMissingThread.id)!;
+    assert.equal(restoredRoute.deliveryTransport, "mcp_app");
+    assert.equal(restoredRoute.maxReviewRounds, 5, "canonical default maxReviewRounds is 5");
+    const restoredThread = reviewThreads.getForRoute(restoredRoute.id, restoredRoute.routeEpoch);
+    assert.ok(restoredThread && restoredThread.status === "active", "omitting deliveryTransport on existing mcp_app route must still attach interactive thread");
+
+    // 9d. Pre-dispatch existing route validation rejects missing/closed thread and stale Project binding revision
+    db.sqlite.prepare("update review_threads set status = 'closed' where id = ?").run(restoredThread.id);
+    const revalClosed = validateExistingReviewRouteForDispatch({
+      database: db,
+      reviewRoutes,
+      reviewThreads,
+      route: restoredRoute,
+      actingPrincipalId: "owner-1",
+      expectedReviewerContextId: "v2:context:owner-1-interactive",
+    });
+    assert.equal(revalClosed.ok, false, "closed thread on existing active route must fail pre-dispatch revalidation");
+
+    // 9e. Manual route creates handoff with ZERO synthetic review_threads row
+    const wsManual = workSessions.create({
+      workspaceSessionId: wsUnbound,
+      submittedBy: "owner-1",
+      title: "Manual handoff semantics",
+      ownerContextId: "local-cli-operator",
+      principalId: "local-cli-operator",
+    });
+    const manualRoute = reviewRoutes.configure({
+      workSessionId: wsManual.id,
+      ownerPrincipalId: "local-cli-operator",
+      ownerContextId: "local-cli-operator",
+      enabled: true,
+      mode: "isolated_review",
+      deliveryTransport: "manual",
+      maxReviewRounds: 5,
+    });
+    const manualHandoff = reviewRoutes.createHandoff({
+      routeId: manualRoute.id,
+      workSessionId: wsManual.id,
+      submissionId: "sub-manual-1",
+      reviewEpoch: 1,
+      snapshotKind: "git",
+      snapshotRef: "ref-manual-1",
+      diffSha256: "b".repeat(64),
+      roundNumber: 1,
+    });
+    assert.equal(manualHandoff.status, "ready");
+    assert.equal(reviewThreads.getForRoute(manualRoute.id, manualRoute.routeEpoch), undefined, "manual route must never create a synthetic review_threads row");
+
+    // 9f. Unbound workspace + reviewer lacking server-issued context fails closed with mcp_app_reviewer_context_required BEFORE session/worker creation
+    const anonReviewerServer = fakeServer();
+    registerBridgeTools(anonReviewerServer as any, {
+      ...baseConfig,
+      principalRole: "reviewer",
+      principalId: undefined,
+      connectionContext: undefined,
+      connectionMcpSessionId: undefined,
+      connectionConversationId: undefined,
+    });
+    const sessionsBeforeAnon = (db.sqlite.prepare("select count(*) as c from work_sessions").get() as { c: number }).c;
+    const runsBeforeAnon = receivedRuns.length;
+    const anonRes = await anonReviewerServer.handlers.get("submit_to_coding_agent")!({
+      task: "Should fail without server-issued reviewer context",
+      workspaceId: wsUnbound,
+    });
+    assert.ok(anonRes.isError, "unbound implicit mcp_app without trusted reviewer context must fail closed");
+    assert.match(String(anonRes.content[0]?.text ?? ""), /mcp_app_reviewer_context_required/i);
+    assert.equal((db.sqlite.prepare("select count(*) as c from work_sessions").get() as { c: number }).c, sessionsBeforeAnon, "must fail BEFORE creating work session");
+    assert.equal(receivedRuns.length, runsBeforeAnon, "must fail BEFORE dispatching worker");
+  }
+
+  // ── Test 10: Atomic materialization fault injection, explicit illegal combinations, fenced plans, & terminal lifecycle reconciliation ──
+  {
+    const { materializeReviewRoute } = await import("../review-routing/materializer.js");
+    const { attachReviewRoute } = await import("./dispatch/review-route-attacher.js");
+    const { prepareReviewRoute } = await import("./dispatch/review-route-planner.js");
+    const { inspectWorkflowLifecycleRecovery, reconcileTerminalWorkSessionRoutesPage } = await import("../server/startup-recovery.js");
+
+    // 10a. Thread creation failure rolls back route write atomically (zero orphan active route)
+    const wsAtomic = workSessions.create({
+      workspaceSessionId: wsUnbound,
+      submittedBy: "owner-1",
+      title: "Atomic rollback on thread failure",
+      ownerContextId: "v2:context:owner-1-interactive",
+      principalId: "owner-1",
+    });
+    await assert.rejects(
+      () => materializeReviewRoute(
+        {
+          database: db,
+          reviewRoutes,
+          reviewThreads: {
+            ...reviewThreads,
+            ensureInteractiveReviewThread: () => {
+              throw new Error("injected_thread_failure");
+            },
+          },
+          eventStore,
+        },
+        {
+          workSessionId: wsAtomic.id,
+          enabled: true,
+          ownerPrincipalId: "owner-1",
+          ownerContextId: "v2:context:owner-1-interactive",
+          reviewerPrincipalId: "owner-1",
+          reviewerContextId: "v2:context:owner-1-interactive",
+          deliveryTransport: "mcp_app",
+          mode: "isolated_review",
+        },
+      ),
+      /injected_thread_failure/,
+    );
+    assert.equal(reviewRoutes.getRouteBySession(wsAtomic.id), undefined, "failed thread materialization MUST roll back the route row atomically");
+
+    // 10b. External browser bindConversation failure preserves recoverable non-dispatchable `paused` route + event
+    const wsPinFail = workSessions.create({
+      workspaceSessionId: wsBound,
+      submittedBy: "owner-1",
+      title: "Browser bind failure leaves route paused",
+      ownerContextId: "v2:context:owner-1-interactive",
+      principalId: "owner-1",
+    });
+    await assert.rejects(
+      () => materializeReviewRoute(
+        {
+          database: db,
+          reviewRoutes,
+          reviewThreads,
+          reviewBrowserController: {
+            bindConversation: async () => {
+              throw new Error("injected_cdp_bind_failure");
+            },
+          },
+          eventStore,
+        },
+        {
+          workSessionId: wsPinFail.id,
+          enabled: true,
+          ownerPrincipalId: "owner-1",
+          ownerContextId: "v2:context:owner-1-interactive",
+          deliveryTransport: "native_cdp",
+          webuiProvider: "chatgpt",
+          browserProfileId: "prof-chatgpt",
+          mode: "pinned_conversation",
+          pinnedTargetId: "target-missing-1",
+        },
+      ),
+      /injected_cdp_bind_failure/,
+    );
+    const pausedAfterBindFail = reviewRoutes.getRouteBySession(wsPinFail.id);
+    assert.ok(pausedAfterBindFail, "failed browser binding preserves recoverable route record");
+    assert.equal(pausedAfterBindFail!.status, "paused", "failed browser binding MUST leave route non-dispatchable (paused)");
+    assert.ok(
+      eventStore.getLatestEventByTypesForSession(wsPinFail.id, ["review.route.activation_failed"]),
+      "failed browser binding must record review.route.activation_failed event",
+    );
+
+    // 10c. Explicit illegal combinations rejected BEFORE applying defaults (no silent coercion!)
+    await assert.rejects(
+      () => materializeReviewRoute(
+        { database: db, reviewRoutes, reviewThreads },
+        {
+          workSessionId: wsAtomic.id,
+          enabled: true,
+          ownerPrincipalId: "owner-1",
+          ownerContextId: "v2:context:owner-1-interactive",
+          reviewerPrincipalId: "owner-1",
+          reviewerContextId: "v2:context:owner-1-interactive",
+          deliveryTransport: "mcp_app",
+          mode: "persistent_project_thread",
+        },
+      ),
+      /mcp_app_mode_unsupported/,
+      "explicit mcp_app + persistent_project_thread must be rejected, never silently coerced",
+    );
+    await assert.rejects(
+      () => materializeReviewRoute(
+        { database: db, reviewRoutes, reviewThreads },
+        {
+          workSessionId: wsAtomic.id,
+          enabled: true,
+          ownerPrincipalId: "owner-1",
+          ownerContextId: "v2:context:owner-1-interactive",
+          reviewerPrincipalId: "owner-1",
+          reviewerContextId: "v2:context:owner-1-interactive",
+          deliveryTransport: "mcp_app",
+          settlementMode: "delivery_scoped_client",
+        },
+      ),
+      /mcp_app_settlement_mode_unsupported/,
+    );
+    await assert.rejects(
+      () => materializeReviewRoute(
+        { database: db, reviewRoutes, reviewThreads },
+        {
+          workSessionId: wsAtomic.id,
+          enabled: true,
+          ownerPrincipalId: "local-cli-operator",
+          ownerContextId: "local-cli-operator",
+          deliveryTransport: "manual",
+          mode: "pinned_conversation",
+        },
+      ),
+      /manual_mode_unsupported/,
+    );
+
+    // 10d. Fenced existing-route plan: changing route revision between planning and attach MUST fail closed
+    const wsFence = workSessions.create({
+      workspaceSessionId: wsUnbound,
+      submittedBy: "owner-1",
+      title: "Existing route fence test",
+      ownerContextId: "v2:context:owner-1-interactive",
+      principalId: "owner-1",
+    });
+    await materializeReviewRoute(
+      { database: db, reviewRoutes, reviewThreads },
+      {
+        workSessionId: wsFence.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "v2:context:owner-1-interactive",
+        reviewerPrincipalId: "owner-1",
+        reviewerContextId: "v2:context:owner-1-interactive",
+        deliveryTransport: "mcp_app",
+        mode: "isolated_review",
+      },
+    );
+    const fenceConfig: BridgeConfig = {
+      ...baseConfig,
+      principalRole: "reviewer",
+      principalId: "owner-1",
+      connectionContext: {
+        authenticatedPrincipalId: "owner-1",
+        trustedOwnerContextId: "v2:context:owner-1-interactive",
+      },
+    };
+    const planned = await prepareReviewRoute(fenceConfig, {
+      workspaceSessionId: wsUnbound,
+      existingWorkSessionId: wsFence.id,
+      reviewRouteRequired: true,
+    });
+    assert.equal(planned.ok, true);
+    if (planned.ok && planned.plan?.kind === "existing") {
+      // Mutate route between planning and attachment!
+      reviewRoutes.setStatus({ workSessionId: wsFence.id, status: "paused" });
+      await assert.rejects(
+        () => attachReviewRoute(fenceConfig, wsFence.id, planned.plan),
+        /existing_route_fenced/,
+        "attachReviewRoute MUST fence against route mutations occurring after planning",
+      );
+    }
+
+    // 10e. Terminal work-session lifecycle reconciliation closes routes, threads, handoffs, turns, grants
+    const wsTerm = workSessions.create({
+      workspaceSessionId: wsUnbound,
+      submittedBy: "owner-1",
+      title: "Cancelled session with lingering active route",
+      ownerContextId: "v2:context:owner-1-interactive",
+      principalId: "owner-1",
+    });
+    const matTerm = await materializeReviewRoute(
+      { database: db, reviewRoutes, reviewThreads },
+      {
+        workSessionId: wsTerm.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "v2:context:owner-1-interactive",
+        reviewerPrincipalId: "owner-1",
+        reviewerContextId: "v2:context:owner-1-interactive",
+        deliveryTransport: "mcp_app",
+        mode: "isolated_review",
+      },
+    );
+    reviewRoutes.createHandoff({
+      routeId: matTerm.route.id,
+      workSessionId: wsTerm.id,
+      submissionId: "sub-term-1",
+      reviewEpoch: 1,
+      snapshotKind: "git",
+      snapshotRef: "ref-term-1",
+      diffSha256: "e".repeat(64),
+      roundNumber: 1,
+    });
+    // Mark work session cancelled directly (simulating historical inconsistent DB state)
+    db.sqlite.prepare("update work_sessions set status = 'cancelled' where id = ?").run(wsTerm.id);
+    const diagBefore = inspectWorkflowLifecycleRecovery(db);
+    assert.ok(diagBefore.activeRoutesOnTerminalSessions >= 1, "diagnostics detects active route on cancelled session");
+
+    const termRec = reconcileTerminalWorkSessionRoutesPage(db, eventStore, undefined, 100);
+    assert.ok(termRec.reconciled >= 1, "terminal reconciliation must close route on cancelled session");
+    assert.equal(reviewRoutes.getRouteBySession(wsTerm.id)?.status, "closed");
+    assert.equal(reviewThreads.getById(matTerm.thread!.id)?.status, "closed");
+    assert.equal(reviewRoutes.getHandoffBySubmission(wsTerm.id, "sub-term-1", 1)?.status, "closed");
+    assert.ok(
+      eventStore.getLatestEventByTypesForSession(wsTerm.id, ["review.route.reconciled_terminal_session"]),
+      "terminal reconciliation must emit durable review.route.reconciled_terminal_session event",
+    );
+    const diagAfter = inspectWorkflowLifecycleRecovery(db);
+    assert.equal(diagAfter.activeRoutesOnTerminalSessions, 0, "diagnostics confirms zero remaining active routes on terminal sessions");
   }
 
   console.log("review-route-composition.test.ts: all assertions passed");

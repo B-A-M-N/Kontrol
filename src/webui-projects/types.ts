@@ -117,10 +117,10 @@ export interface WebUiReviewBootstrapPlan {
   workspaceProjectId: string;
   provider: WebUiProjectProvider;
   browserProfileId: string;
-  webuiProjectBindingId: string;
-  webuiProjectBindingRevision: number;
-  projectContextRevision: number;
-  projectContextSha256: string;
+  webuiProjectBindingId?: string;
+  webuiProjectBindingRevision?: number;
+  projectContextRevision?: number;
+  projectContextSha256?: string;
   conversationMode: WebUiConversationMode;
   pinnedTargetId?: string;
   operatorPrincipalId: string;
@@ -141,8 +141,8 @@ export interface WebUiReviewBootstrapAttachResult {
   routeEpoch: number;
   threadId: string;
   provider: WebUiProjectProvider;
-  webuiProjectBindingId: string;
-  webuiProjectBindingRevision: number;
+  webuiProjectBindingId?: string;
+  webuiProjectBindingRevision?: number;
 }
 
 export interface WebUiReviewBootstrap {

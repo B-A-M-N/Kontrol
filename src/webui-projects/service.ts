@@ -11,6 +11,8 @@
 import { and, eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import { reviewBrowserProfiles, reviewBrowserProviderAuth, workspaceProjects } from "../db/schema.js";
+import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-registry.js";
+import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
 import {
   computeLocalProjectIncarnation,
   extractManagedProjectContextBlock,
@@ -68,7 +70,7 @@ export type DiscoverWebUiProjectCandidatesResult =
   | { status: "incomplete" | "unavailable"; reason?: string };
 
 export interface WebUiProjectBrowserAdapter {
-  inspectTargetProject(input: { profileId: string; targetId?: string }): Promise<ObservedWebUiProject>;
+  inspectTargetProject(input: { profileId: string; provider?: WebUiProjectProvider; targetId?: string }): Promise<ObservedWebUiProject>;
   /**
    * Discover existing remote WebUI Projects before automatic creation so losing
    * local DB state recovers the existing managed Project instead of creating a
@@ -76,19 +78,21 @@ export interface WebUiProjectBrowserAdapter {
    */
   discoverProjectCandidates?(input: {
     profileId: string;
+    provider?: WebUiProjectProvider;
     suggestedTitle: string;
     workspaceProjectId: string;
   }): Promise<DiscoverWebUiProjectCandidatesResult>;
   createProject?(input: {
     profileId: string;
+    provider?: WebUiProjectProvider;
     suggestedTitle: string;
     memoryMode: "project_only";
     managedInstructions: string;
   }): Promise<ObservedWebUiProject>;
-  verifyProject?(input: { profileId: string; binding: WebUiProjectBinding }): Promise<ObservedWebUiProject>;
-  verifyProjectPolicy?(input: { profileId: string; binding: WebUiProjectBinding }): Promise<ObservedWebUiProjectPolicy>;
-  readProjectInstructions?(input: { profileId: string; binding: WebUiProjectBinding }): Promise<string | undefined>;
-  writeProjectInstructions?(input: { profileId: string; binding: WebUiProjectBinding; instructions: string }): Promise<void>;
+  verifyProject?(input: { profileId: string; provider?: WebUiProjectProvider; binding: WebUiProjectBinding }): Promise<ObservedWebUiProject>;
+  verifyProjectPolicy?(input: { profileId: string; provider?: WebUiProjectProvider; binding: WebUiProjectBinding }): Promise<ObservedWebUiProjectPolicy>;
+  readProjectInstructions?(input: { profileId: string; provider?: WebUiProjectProvider; binding: WebUiProjectBinding }): Promise<string | undefined>;
+  writeProjectInstructions?(input: { profileId: string; provider?: WebUiProjectProvider; binding: WebUiProjectBinding; instructions: string }): Promise<void>;
 }
 
 export interface WebUiProjectServiceDeps {
@@ -96,6 +100,7 @@ export interface WebUiProjectServiceDeps {
   store: WebUiProjectBindingStore;
   defaultBrowserProfileId?: string;
   browserAdapter?: WebUiProjectBrowserAdapter;
+  providers?: Pick<WebUiProviderRegistry, "getCapabilities">;
 }
 
 export interface WebUiProjectService {
@@ -193,6 +198,22 @@ function checkIsolationPolicy(
 
 export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiProjectService {
   const { database, store, defaultBrowserProfileId, browserAdapter } = deps;
+  const providers = deps.providers ?? createDefaultWebUiProviderRegistry();
+
+  function assertProjectPolicySupported(
+    provider: WebUiProjectProvider,
+  ): { ok: true; provider: WebUiProjectProvider } | { ok: false; code: "provider_project_policy_unsupported"; message: string } {
+    const normProvider = (provider?.trim().toLowerCase() || "chatgpt") as WebUiProjectProvider;
+    const capabilities = providers.getCapabilities(normProvider);
+    if (!capabilities?.supportsProjectPolicy) {
+      return {
+        ok: false,
+        code: "provider_project_policy_unsupported",
+        message: `WebUI provider "${normProvider}" does not support verified WebUI Project policy operations.`,
+      };
+    }
+    return { ok: true, provider: normProvider };
+  }
 
   function readProviderAuthAuthority(
     profile: typeof reviewBrowserProfiles.$inferSelect,
@@ -423,6 +444,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
     });
     const currentText = await browserAdapter.readProjectInstructions({
       profileId: input.profileId,
+      provider: input.binding.provider,
       binding: input.binding,
     });
     if (typeof currentText !== "string") {
@@ -438,12 +460,14 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
     }
     await browserAdapter.writeProjectInstructions({
       profileId: input.profileId,
+      provider: input.binding.provider,
       binding: input.binding,
       instructions: merged.instructions,
     });
     // Read back and positively verify the exact managed block hash.
     const readBack = await browserAdapter.readProjectInstructions({
       profileId: input.profileId,
+      provider: input.binding.provider,
       binding: input.binding,
     });
     if (typeof readBack !== "string") {
@@ -517,6 +541,8 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
     async ensureBinding(input) {
       const requireIsolation = input.requireProjectOnlyIsolation !== false;
       const requestedProvider: WebUiProjectProvider = (input.provider?.trim().toLowerCase() || "chatgpt") as WebUiProjectProvider;
+      const policySupport = assertProjectPolicySupported(requestedProvider);
+      if (!policySupport.ok) return policySupport;
       const resolvedProfile = resolveBrowserProfile(input.browserProfileId, {
         actingPrincipalId: input.actingPrincipalId,
         requireAuthenticated: true,
@@ -571,8 +597,8 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
           // Live-reverify existing active binding before returning it for guarded missions.
           if (browserAdapter?.verifyProjectPolicy || browserAdapter?.verifyProject) {
             const livePolicy: ObservedWebUiProjectPolicy = browserAdapter.verifyProjectPolicy
-              ? await browserAdapter.verifyProjectPolicy({ profileId: resolvedProfile.profileId, binding: checked.binding })
-              : await browserAdapter.verifyProject!({ profileId: resolvedProfile.profileId, binding: checked.binding });
+              ? await browserAdapter.verifyProjectPolicy({ profileId: resolvedProfile.profileId, provider: requestedProvider, binding: checked.binding })
+              : await browserAdapter.verifyProject!({ profileId: resolvedProfile.profileId, provider: requestedProvider, binding: checked.binding });
             if (livePolicy.status !== "verified_project" || livePolicy.projectKey !== checked.binding.webuiProjectKey) {
               const stale = store.markStale(checked.binding.id, `Live WebUI Project verification failed (${livePolicy.status}); re-verification required.`) ?? checked.binding;
               return { ok: false, code: "project_verification_failed", binding: stale, message: stale.lastError ?? "Live WebUI Project verification failed." };
@@ -605,7 +631,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
                 return { ok: false, code: "webui_project_context_stale", binding: stale, message: stale.lastError ?? "Managed instructions drifted." };
               }
             } else if (browserAdapter.readProjectInstructions) {
-              const liveText = await browserAdapter.readProjectInstructions({ profileId: resolvedProfile.profileId, binding: checked.binding });
+              const liveText = await browserAdapter.readProjectInstructions({ profileId: resolvedProfile.profileId, provider: requestedProvider, binding: checked.binding });
               if (typeof liveText !== "string") {
                 const stale = store.markStale(checked.binding.id, "Live WebUI Project instructions could not be read for verification.") ?? checked.binding;
                 return { ok: false, code: "webui_project_context_unverifiable", binding: stale, message: stale.lastError ?? "Project instructions unreadable." };
@@ -653,6 +679,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       if (browserAdapter.discoverProjectCandidates) {
         const discovery = await browserAdapter.discoverProjectCandidates({
           profileId: resolvedProfile.profileId,
+          provider: requestedProvider,
           suggestedTitle: displayName,
           workspaceProjectId: localProject.id,
         });
@@ -713,6 +740,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
           ? { ...discoveredMatch, effect: "created" }
           : await browserAdapter.createProject({
               profileId: resolvedProfile.profileId,
+              provider: requestedProvider,
               suggestedTitle: displayName,
               memoryMode: "project_only",
               managedInstructions: finalContext.block,
@@ -794,6 +822,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
         let verifiedSha = finalContext.sha256;
         const currentReadBack = await browserAdapter.readProjectInstructions({
           profileId: resolvedProfile.profileId,
+          provider: requestedProvider,
           binding: pending,
         });
         const extracted = typeof currentReadBack === "string"
@@ -856,6 +885,8 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
     async attachExistingProject(input) {
       const requireIsolation = input.requireProjectOnlyIsolation ?? false;
       const requestedProvider: WebUiProjectProvider = (input.provider?.trim().toLowerCase() || "chatgpt") as WebUiProjectProvider;
+      const policySupport = assertProjectPolicySupported(requestedProvider);
+      if (!policySupport.ok) return policySupport;
       const resolvedProfile = resolveBrowserProfile(input.browserProfileId, {
         actingPrincipalId: input.actingPrincipalId,
         requireAuthenticated: true,
@@ -873,6 +904,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       }
       const observed = await browserAdapter.inspectTargetProject({
         profileId: resolvedProfile.profileId,
+        provider: requestedProvider,
         targetId: input.targetId,
       });
       if (observed.status !== "verified_project" || !observed.projectKey || !observed.canonicalUrl) {
@@ -963,6 +995,8 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       if (!existing) {
         return { ok: false, code: "not_found", message: `Unknown WebUI project binding: ${input.bindingId}` };
       }
+      const policySupport = assertProjectPolicySupported(existing.provider);
+      if (!policySupport.ok) return { ...policySupport, binding: existing };
       const own = assertProfileOwnership(existing.browserProfileId, input.actingPrincipalId);
       if (!own.ok) return own;
       // P1: Refuse remote instruction mutation while active routes, active/uncertain browser turns,
@@ -1006,6 +1040,8 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       if (!existing) {
         return { ok: false, code: "not_found", message: `Unknown WebUI project binding: ${input.bindingId}` };
       }
+      const policySupport = assertProjectPolicySupported(existing.provider);
+      if (!policySupport.ok) return { ...policySupport, binding: existing };
       const own = assertProfileOwnership(existing.browserProfileId, input.actingPrincipalId);
       if (!own.ok) return own;
       const isExpiredProvisioning = existing.status === "provisioning"
@@ -1031,6 +1067,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       }
       const observed = await browserAdapter.inspectTargetProject({
         profileId: existing.browserProfileId,
+        provider: existing.provider,
         targetId: input.targetId,
       });
       if (observed.status !== "verified_project" || !observed.projectKey || !observed.canonicalUrl) {
@@ -1118,6 +1155,8 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       if (!existing) {
         return { ok: false, code: "not_found", message: `Unknown WebUI project binding: ${bindingId}` };
       }
+      const policySupport = assertProjectPolicySupported(existing.provider);
+      if (!policySupport.ok) return policySupport;
       const own = assertProfileOwnership(existing.browserProfileId, options?.actingPrincipalId);
       if (!own.ok) return own;
       if (!browserAdapter?.verifyProject) {
@@ -1125,7 +1164,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
       }
       const profile = database.db.select().from(reviewBrowserProfiles).where(eq(reviewBrowserProfiles.id, existing.browserProfileId)).get();
       const authAuthority = profile ? readProviderAuthAuthority(profile, existing.provider) : undefined;
-      const observed = await browserAdapter.verifyProject({ profileId: existing.browserProfileId, binding: existing });
+      const observed = await browserAdapter.verifyProject({ profileId: existing.browserProfileId, provider: existing.provider, binding: existing });
       if (observed.status !== "verified_project" || !observed.projectKey) {
         store.markUnavailable(existing.id, `Verification failed: ${observed.status}`);
         return { ok: false, code: "project_verification_failed", message: `WebUI Project verification failed (${observed.status}).` };
@@ -1164,7 +1203,7 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
         store.markStale(existing.id, "Browser project adapter cannot read instructions to verify managed context.");
         return { ok: false, code: "webui_project_context_unverifiable", message: "Browser project adapter cannot read instructions for verification." };
       }
-      const liveInstructions = await browserAdapter.readProjectInstructions({ profileId: existing.browserProfileId, binding: existing });
+      const liveInstructions = await browserAdapter.readProjectInstructions({ profileId: existing.browserProfileId, provider: existing.provider, binding: existing });
       if (typeof liveInstructions !== "string") {
         store.markStale(existing.id, "Live WebUI Project instructions could not be read during refresh.");
         return { ok: false, code: "webui_project_context_unverifiable", message: "Live WebUI Project instructions could not be read during refresh." };

@@ -377,6 +377,182 @@ export function authorizeWebUiClientDelivery(input: {
   })();
 }
 
+/**
+ * Shared protocol-scoped cryptographic capability verification and atomic
+ * principal binding for non-review WebUI protocols (`agent_message`,
+ * `supervisor_decision`, `human_approval_notice`).
+ *
+ * Strictly enforces `envelope.messageKind === expectedKind` so a capability
+ * issued for one protocol can NEVER authorize operations in another protocol.
+ */
+function authorizeScopedWebUiClientProtocolDelivery(input: {
+  database: DatabaseHandle;
+  expectedKind: "agent_message" | "supervisor_decision" | "human_approval_notice";
+  deliveryId?: string;
+  settlementCapability?: string;
+  authenticatedPrincipalId?: string;
+  workSessionId?: string;
+  resourceId: string;
+  routeEpoch?: number;
+  allowAlreadySettled?: boolean;
+}): DurableTurnEnvelopeResult {
+  return input.database.sqlite.transaction((): DurableTurnEnvelopeResult => {
+    const deliveryId = input.deliveryId?.trim();
+    const principal = input.authenticatedPrincipalId?.trim();
+    const capability = input.settlementCapability;
+    if (!deliveryId || !capability) {
+      return { ok: false, code: "missing_delivery_capability", message: "Client settlement requires the exact deliveryId and its opaque settlement capability." };
+    }
+    if (!principal) {
+      return { ok: false, code: "missing_authenticated_principal", message: "Client settlement requires an authenticated principal." };
+    }
+    if (
+      !/^[A-Za-z0-9_-]{43}$/.test(capability)
+      || Buffer.from(capability, "base64url").length !== 32
+      || Buffer.from(capability, "base64url").toString("base64url") !== capability
+    ) {
+      return { ok: false, code: "invalid_delivery_capability", message: "The delivery settlement capability is invalid." };
+    }
+
+    const attempt = input.database.db.select().from(reviewBrowserTurns)
+      .where(eq(reviewBrowserTurns.id, deliveryId)).get();
+    if (!attempt?.settlementCapabilitySha256) {
+      return { ok: false, code: "delivery_capability_unavailable", message: "This browser delivery has no client settlement capability." };
+    }
+    const thread = input.database.db.select().from(reviewThreads)
+      .where(eq(reviewThreads.id, attempt.reviewThreadId)).get();
+    if (!thread?.reviewerPrincipalId) {
+      return { ok: false, code: "unbound_reviewer_principal", message: "The browser delivery is not bound to an active reviewer thread." };
+    }
+
+    const checked = validateDurableTurnEnvelope({
+      database: input.database,
+      deliveryId,
+      authenticatedPrincipalId: thread.reviewerPrincipalId,
+      allowAlreadySettled: input.allowAlreadySettled === true,
+    });
+    if (!checked.ok) return checked;
+    const envelope = checked.envelope;
+
+    const route = input.database.db.select().from(reviewRoutes)
+      .where(eq(reviewRoutes.id, envelope.routeId)).get();
+    if (route?.settlementMode !== "delivery_scoped_client") {
+      return { ok: false, code: "delivery_client_settlement_disabled", message: "This review route is configured for reviewer-only settlement." };
+    }
+    if (envelope.messageKind !== input.expectedKind) {
+      return { ok: false, code: "protocol_mismatch", message: `Delivery capability is bound to ${envelope.messageKind}, not ${input.expectedKind}.` };
+    }
+    if (input.workSessionId && envelope.workSessionId !== input.workSessionId) {
+      return { ok: false, code: "delivery_binding_mismatch", message: "The delivery does not match the exact work session." };
+    }
+    if (envelope.resourceId !== input.resourceId) {
+      return { ok: false, code: "delivery_binding_mismatch", message: `The delivery does not match the exact ${input.expectedKind} resource.` };
+    }
+    if (input.routeEpoch !== undefined && envelope.routeEpoch !== input.routeEpoch) {
+      return { ok: false, code: "route_epoch_mismatch", message: "The delivery routeEpoch does not match the active route epoch." };
+    }
+
+    const activeAttempt = input.database.sqlite.prepare(`
+      select id
+        from review_browser_turns
+       where review_message_id = ?
+       order by attempt_number desc, created_at desc, id desc
+       limit 1
+    `).get(envelope.messageId) as { id: string } | undefined;
+    if (!activeAttempt || activeAttempt.id !== deliveryId) {
+      return { ok: false, code: "stale_delivery_attempt", message: "Only the latest browser attempt for this delivery can be settled." };
+    }
+
+    const capabilitySha256 = createHash("sha256").update(capability, "utf8").digest("hex");
+    const expectedCapabilityHash = Buffer.from(attempt.settlementCapabilitySha256, "hex");
+    const actualCapabilityHash = Buffer.from(capabilitySha256, "hex");
+    if (
+      expectedCapabilityHash.length !== actualCapabilityHash.length
+      || !timingSafeEqual(actualCapabilityHash, expectedCapabilityHash)
+    ) {
+      return { ok: false, code: "invalid_delivery_capability", message: "The delivery settlement capability is invalid." };
+    }
+
+    if (attempt.state === "settled" || attempt.state === "feedback_committed") {
+      if (input.allowAlreadySettled !== true || attempt.settlementPrincipalId !== principal) {
+        return { ok: false, code: "delivery_already_settled", message: "This delivery is already settled and cannot be replayed by this principal." };
+      }
+      return checked;
+    }
+
+    const now = new Date().toISOString();
+    const claimed = input.database.sqlite.prepare(`
+      update review_browser_turns
+         set settlement_principal_id = coalesce(settlement_principal_id, ?),
+             settlement_claimed_at = coalesce(settlement_claimed_at, ?)
+       where id = ?
+         and settlement_capability_sha256 = ?
+         and (settlement_principal_id is null or settlement_principal_id = ?)
+         and state in ('prompt_accepted', 'model_generating', 'generation_finished', 'awaiting_feedback', 'uncertain')
+    `).run(principal, now, deliveryId, capabilitySha256, principal);
+    if (claimed.changes !== 1) {
+      return { ok: false, code: "delivery_claim_conflict", message: "This delivery is already bound to another principal or is no longer active." };
+    }
+    return checked;
+  })();
+}
+
+/** Narrow delivery-scoped client authority for ONE exact `agent_message` consultation/blocker turn. */
+export function authorizeWebUiClientAgentMessageDelivery(input: {
+  database: DatabaseHandle;
+  deliveryId?: string;
+  settlementCapability?: string;
+  authenticatedPrincipalId?: string;
+  workSessionId: string;
+  messageId: string;
+  routeEpoch?: number;
+  allowAlreadySettled?: boolean;
+}): DurableTurnEnvelopeResult {
+  return authorizeScopedWebUiClientProtocolDelivery({
+    ...input,
+    expectedKind: "agent_message",
+    resourceId: input.messageId,
+  });
+}
+
+/**
+ * Narrow delivery-scoped client authority for ONE exact `supervisor_decision`
+ * turn. Preserves all deterministic supervisor guards, input-delivery checks,
+ * and human-only approval rules; never grants general supervisor authority.
+ */
+export function authorizeWebUiClientSupervisorDelivery(input: {
+  database: DatabaseHandle;
+  deliveryId?: string;
+  settlementCapability?: string;
+  authenticatedPrincipalId?: string;
+  workSessionId: string;
+  decisionId: string;
+  routeEpoch?: number;
+  allowAlreadySettled?: boolean;
+}): DurableTurnEnvelopeResult {
+  return authorizeScopedWebUiClientProtocolDelivery({
+    ...input,
+    expectedKind: "supervisor_decision",
+    resourceId: input.decisionId,
+  });
+}
+
+/** Narrow delivery-scoped client authority for ONE exact `human_approval_notice` acknowledgment (ZERO policy approval authority). */
+export function authorizeWebUiClientApprovalNoticeDelivery(input: {
+  database: DatabaseHandle;
+  deliveryId?: string;
+  settlementCapability?: string;
+  authenticatedPrincipalId?: string;
+  approvalId: string;
+  allowAlreadySettled?: boolean;
+}): DurableTurnEnvelopeResult {
+  return authorizeScopedWebUiClientProtocolDelivery({
+    ...input,
+    expectedKind: "human_approval_notice",
+    resourceId: input.approvalId,
+  });
+}
+
 export interface AuthorizeWebUiTurnInput {
   database: DatabaseHandle;
   attemptId: string;

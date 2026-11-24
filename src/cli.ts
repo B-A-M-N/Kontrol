@@ -440,10 +440,15 @@ async function runReviewLoopCommand(args: string[]): Promise<void> {
   const sub = args[0];
   const workSessionId = flagValue(args, "--session") ?? flagValue(args, "--work-session");
   if (!sub || sub === "help") {
-    output.write("Usage: kontrol review-loop <status|on|off|pause|resume> --session <workSessionId> [--max-rounds N] [--mode pinned_conversation|isolated_review|persistent_project_thread] [--transport native_cdp|mcp_app|manual] [--provider chatgpt|gemini]\n");
+    output.write("Usage: kontrol review-loop <status|on|off|pause|resume> --session <workSessionId> [--max-rounds N] [--mode pinned_conversation|isolated_review|persistent_project_thread] [--transport native_cdp|manual] [--provider chatgpt|gemini]\n");
     return;
   }
   if (!workSessionId) throw new Error("review-loop requires --session <workSessionId>");
+  if (sub === "on" && flagValue(args, "--transport") === "mcp_app") {
+    throw new Error(
+      "mcp_app_host_required: `kontrol review-loop on --transport mcp_app` cannot create an interactive host conversation from the CLI. Configure mcp_app review routing from the active MCP host (or use `--transport manual` / `--transport native_cdp`).",
+    );
+  }
   const config = loadConfig();
   if (!existsSync(databasePath(config.stateDir))) throw new Error("Kontrol state database not found; run `kontrol init` first.");
   // Status is read-only; mutations use the deployment-context open. A CLI
@@ -460,7 +465,8 @@ async function runReviewLoopCommand(args: string[]): Promise<void> {
     : openDatabase(config.stateDir);
   const routes = createReviewRouteStore(db, installationId ? { installationId } : undefined);
   const { createReviewThreadStore } = await import("./review-thread/thread-store.js");
-  const { configureAndAttachReviewRoute } = await import("./bridge/dispatch/review-route-activator.js");
+  const { materializeReviewRoute } = await import("./review-routing/materializer.js");
+  const { DEFAULT_REVIEW_LOOP_MAX_ROUNDS } = await import("./review-routing/defaults.js");
   const reviewThreads = createReviewThreadStore(db, installationId ? { installationId } : undefined);
   try {
     if (sub === "status") {
@@ -486,12 +492,39 @@ async function runReviewLoopCommand(args: string[]): Promise<void> {
       return;
     }
     if (sub === "on" || sub === "off") {
-      const rounds = Number(flagValue(args, "--max-rounds") ?? "3");
+      const rawRounds = flagValue(args, "--max-rounds");
+      const rounds = rawRounds !== undefined ? Number(rawRounds) : DEFAULT_REVIEW_LOOP_MAX_ROUNDS;
       const rawMode = flagValue(args, "--mode") as "pinned_conversation" | "isolated_review" | "persistent_project_thread" | undefined;
       const rawTransport = flagValue(args, "--transport") as "mcp_app" | "native_cdp" | "manual" | undefined;
       const rawProvider = flagValue(args, "--provider");
+      if (sub === "on" && rawTransport === "mcp_app") {
+        throw new Error(
+          "mcp_app_host_required: `kontrol review-loop on --transport mcp_app` cannot create an interactive host conversation from the CLI. Configure mcp_app review routing from the active MCP host (or use `--transport manual` / `--transport native_cdp`).",
+        );
+      }
       const wsRow = db.sqlite.prepare("select workspace_session_id from work_sessions where id = ?").get(workSessionId) as { workspace_session_id?: string } | undefined;
-      const { route } = configureAndAttachReviewRoute(
+      let effectiveCliTransport = rawTransport;
+      if (sub === "on" && !effectiveCliTransport) {
+        // Without a live MCP host conversation, CLI may configure valid native_cdp
+        // (when the workspace has a verified WebUI Project binding) or manual delivery;
+        // never fabricate an interactive mcp_app route bound to cli:<workSessionId>.
+        const { resolveReviewContextForWorkspace } = await import("./webui/review-context-resolver.js");
+        const resolved = wsRow?.workspace_session_id
+          ? resolveReviewContextForWorkspace({
+            database: db,
+            workspaceSessionId: wsRow.workspace_session_id,
+            requestedProvider: rawProvider,
+            requestedTransport: "native_cdp",
+            requireVerifiedIsolation: true,
+            requirePrivateSharing: true,
+          })
+          : undefined;
+        if (resolved && !resolved.ok && resolved.code !== "workspace_session_not_found" && resolved.code !== "workspace_project_missing") {
+          throw new Error(`${resolved.code}: ${resolved.message}`);
+        }
+        effectiveCliTransport = resolved?.ok && resolved.context.hasExistingVerifiedBinding ? "native_cdp" : "manual";
+      }
+      const { route } = await materializeReviewRoute(
         {
           database: db,
           reviewRoutes: routes,
@@ -501,15 +534,15 @@ async function runReviewLoopCommand(args: string[]): Promise<void> {
           workSessionId,
           workspaceSessionId: wsRow?.workspace_session_id,
           enabled: sub === "on",
-          ownerPrincipalId: "cli-operator",
-          ownerContextId: `cli:${workSessionId}`,
+          ownerPrincipalId: "local-cli-operator",
+          ownerContextId: `local-cli:${workSessionId}`,
           mode: rawMode,
-          deliveryTransport: rawTransport,
+          deliveryTransport: effectiveCliTransport,
           webuiProvider: rawProvider,
-          maxReviewRounds: Number.isFinite(rounds) ? rounds : 3,
+          maxReviewRounds: Number.isFinite(rounds) ? rounds : DEFAULT_REVIEW_LOOP_MAX_ROUNDS,
           requireProfileOwnership: false,
-          requireInteractiveReviewerContext: false,
-          allowAutoSelectTransport: true,
+          requireInteractiveReviewerContext: true,
+          allowAutoSelectTransport: false,
           attachThread: sub === "on",
         },
       );

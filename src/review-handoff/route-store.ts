@@ -7,6 +7,7 @@ import type { WebUiProviderId } from "../webui-projects/types.js";
 import { handoffInitialStatus, type ReviewRouteMode } from "../review-thread/conversation-policy.js";
 import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-registry.js";
 import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
+import { isActionableReviewerContext } from "../review-routing/defaults.js";
 
 export type { ReviewRouteMode };
 export type ReviewRoutePurpose = "review_loop" | "supervisor_transport";
@@ -619,20 +620,73 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
         if (route.admittedReviewRounds >= route.maxReviewRounds) throw new Error("Review round limit reached.");
         const id = `handoff_${randomUUID()}`;
         const now = new Date().toISOString();
-        let thread = database.db.select().from(reviewThreads).where(and(
-          eq(reviewThreads.routeId, route.id), eq(reviewThreads.routeEpoch, route.routeEpoch),
-        )).get();
-        if (!thread) {
-          const threadId = `rthread_${randomUUID()}`;
-          database.db.insert(reviewThreads).values({
-            id: threadId, routeId: route.id, routeEpoch: route.routeEpoch,
-            workSessionId: route.workSessionId, ownerPrincipalId: route.ownerPrincipalId,
-            hostKind: "kontrol_ui", status: "pending_activation", maxRounds: route.maxReviewRounds,
-            revision: 1, createdAt: now,
+
+        // Manual delivery has explicit manual semantics: create the durable
+        // handoff directly without manufacturing any synthetic review_threads
+        // or review_thread_messages row.
+        if (route.deliveryTransport === "manual") {
+          const nextRound = route.admittedReviewRounds + 1;
+          database.db.insert(reviewHandoffs).values({
+            id,
+            routeId: route.id,
+            workSessionId: input.workSessionId,
+            submissionId: input.submissionId,
+            reviewEpoch: input.reviewEpoch,
+            snapshotKind: input.snapshotKind,
+            snapshotRef: input.snapshotRef,
+            diffSha256: input.diffSha256,
+            routeEpoch: route.routeEpoch,
+            roundNumber: nextRound,
+            status: "ready",
+            revision: 1,
+            createdAt: now,
           }).run();
-          thread = database.db.select().from(reviewThreads).where(eq(reviewThreads.id, threadId)).get();
+          const routeUpdate = database.db.update(reviewRoutes).set({
+            admittedReviewRounds: nextRound,
+            revision: route.revision + 1,
+            updatedAt: now,
+          }).where(and(eq(reviewRoutes.id, route.id), eq(reviewRoutes.revision, route.revision), eq(reviewRoutes.admittedReviewRounds, route.admittedReviewRounds))).run();
+          if (routeUpdate.changes !== 1) throw new Error("Review route round admission conflict.");
+          return getHandoffBySubmission(input.workSessionId, input.submissionId, input.reviewEpoch)!;
         }
-        if (!thread || thread.status === "closed") throw new Error("Review thread is closed.");
+
+        // For active mcp_app and native_cdp routes, the single ReviewRouteMaterializer
+        // MUST have already established an active current-epoch reviewer thread before
+        // worker dispatch. Fail closed BEFORE incrementing admittedReviewRounds rather
+        // than manufacturing a generic pending kontrol_ui fallback thread.
+        const thread = database.db.select().from(reviewThreads).where(and(
+          eq(reviewThreads.routeId, route.id),
+          eq(reviewThreads.routeEpoch, route.routeEpoch),
+        )).get();
+        if (
+          !thread
+          || thread.routeId !== route.id
+          || thread.routeEpoch !== route.routeEpoch
+          || thread.workSessionId !== route.workSessionId
+          || thread.status !== "active"
+        ) {
+          throw new Error(
+            `review_thread_missing_or_inactive: active ${route.deliveryTransport} review route ${route.id} (epoch ${route.routeEpoch}) requires an existing active current-epoch reviewer thread before creating a handoff.`,
+          );
+        }
+        if (route.deliveryTransport === "native_cdp") {
+          if (thread.reviewerPrincipalId !== "webui-reviewer" || thread.browserProfileId !== route.browserProfileId) {
+            throw new Error(
+              `review_thread_transport_mismatch: native_cdp review route ${route.id} requires an automated webui-reviewer thread bound to profile "${route.browserProfileId ?? "none"}".`,
+            );
+          }
+        } else if (route.deliveryTransport === "mcp_app") {
+          if (
+            !thread.reviewerPrincipalId?.trim()
+            || thread.reviewerPrincipalId === "webui-reviewer"
+            || !isActionableReviewerContext(thread.reviewerContextId)
+          ) {
+            throw new Error(
+              `review_thread_transport_mismatch: mcp_app review route ${route.id} requires an active interactive reviewer thread with an authenticated reviewer principal and context.`,
+            );
+          }
+        }
+
         const nextRound = route.admittedReviewRounds + 1;
         database.db.insert(reviewHandoffs).values({
           id,
@@ -671,7 +725,7 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
           handoffId: id,
           roundNumber: nextRound, kind: nextRound === 1 ? "initial_review" : "resubmission",
           payloadJson: packet, payloadSha256: createHash("sha256").update(packet).digest("hex"),
-          status: thread.status === "active" ? "queued" : "awaiting_activation",
+          status: "queued",
           revision: 1, createdAt: now, updatedAt: now,
         }).run();
         return getHandoffBySubmission(input.workSessionId, input.submissionId, input.reviewEpoch)!;

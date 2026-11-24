@@ -1276,6 +1276,26 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               deps.onWebUiModernCatalogEvent?.({
                 kind: "discovered_current",
                 provider: eventProvider,
+                settlementMode: "reviewer_only",
+                authenticatedPrincipalId: state.authenticatedPrincipalId,
+                serverVersion: discovery.serverVersion,
+                serverCatalogSha256: discovery.serverCatalogSha256,
+                toolCount: discovery.toolCount,
+                requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+                observedAt: discovery.observedAt,
+                observedAtMs,
+              });
+              deps.onWebUiToolSurfaceQualified?.(eventProvider);
+            } else if (
+              discovery.requiredProtocolToolsPresent
+              && state.authenticatedRole === "client"
+              && Boolean(state.authenticatedPrincipalId?.trim())
+            ) {
+              deps.onWebUiModernCatalogEvent?.({
+                kind: "discovered_current",
+                provider: eventProvider,
+                settlementMode: "delivery_scoped_client",
+                authenticatedPrincipalId: state.authenticatedPrincipalId,
                 serverVersion: discovery.serverVersion,
                 serverCatalogSha256: discovery.serverCatalogSha256,
                 toolCount: discovery.toolCount,

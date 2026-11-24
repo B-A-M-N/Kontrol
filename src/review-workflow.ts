@@ -25,6 +25,7 @@ import { resolveWorkerExecutionIdentity, verifyExecutionIdentity } from "./revie
 import { evaluateWorkSessionAuditCompletion } from "./mission/audit-completeness.js";
 import type { PreparedWorkSessionHandoff } from "./work-session-handoff/service.js";
 import { commitPreparedWorkSessionHandoff } from "./work-session-handoff/service.js";
+import { requireCurrentReviewClaim } from "./review-workflow/review-claim-authority.js";
 
 export type WorkflowVerdict = "approve" | "changes_requested" | "reject";
 
@@ -642,6 +643,7 @@ export function createReviewWorkflowService(
                 messageId: message.id,
                 threadId: thread.id,
                 profileId: currentRoute.browserProfileId,
+                provider: currentRoute.webuiProvider?.trim().toLowerCase() || "chatgpt",
                 routeEpoch: currentRoute.routeEpoch,
                 revision: message.revision,
                 conversationPolicy: dispatchPolicy.kind,
@@ -781,58 +783,29 @@ export function createReviewWorkflowService(
     if (reviewRoutes && input.invocationOrigin !== "internal_supervisor") {
       const route = reviewRoutes.getRouteBySession(input.sessionId);
       if (route) {
-        if (route.status === "disabled" || route.status === "closed") {
-          throw new WorkflowError("Review routing is disabled or closed; this handoff cannot accept feedback.", "conflict", 409);
-        }
         const submissions = workSessions.getSubmissions(input.sessionId);
         const target = submissions.find((candidate: { id?: string }) => candidate.id === input.submissionId);
-        const handoff = target?.id ? reviewRoutes.getHandoffBySubmission(input.sessionId, target.id, target.reviewEpoch) : undefined;
-        if (!target || !handoff || handoff.status !== "claimed"
-          || !handoff.claimExpiresAt || Date.parse(handoff.claimExpiresAt) <= Date.now()
-          || handoff.routeEpoch !== route.routeEpoch
-          || !input.reviewerOwnerContextId
-          || !input.reviewerPrincipalId
-          || handoff.claimedByOwnerContextId !== input.reviewerOwnerContextId
-          || handoff.claimedByPrincipalId !== input.reviewerPrincipalId) {
+        if (!target) {
           throw new WorkflowError(
             "Review routing conflict: feedback requires the current reviewer claim for the exact submission and route epoch.",
             "conflict",
             409,
           );
         }
-        if (route.status === "paused" && !handoff.claimedAt) {
-          throw new WorkflowError(
-            "Review routing is paused; only an already-claimed review may finish.",
-            "conflict",
-            409,
-          );
-        }
-        // R02/E-toggle: the handoff's route epoch must still match the current
-        // route. A mode/route change increments routeEpoch, so feedback claimed
-        // under the previous route cannot be committed after the destination
-        // changed — the reviewer must re-claim against the current route.
-        if (handoff.routeEpoch !== route.routeEpoch) {
-          throw new WorkflowError(
-            "Review routing conflict: the claimed handoff belongs to a superseded route epoch.",
-            "conflict",
-            409,
-          );
-        }
-        // N-round terminal-edge enforcement: on the final review round of an
-        // ordinary review_loop route, reject changes_requested BEFORE creating
-        // a continuation so Kontrol never dispatches work whose submission
-        // would be immediately rejected for budget exhaustion.
-        if (
-          input.verdict === "changes_requested"
-          && route.purpose === "review_loop"
-          && route.admittedReviewRounds >= route.maxReviewRounds
-        ) {
-          throw new WorkflowError(
-            `review_round_budget_exhausted: Review round budget reached (${route.admittedReviewRounds}/${route.maxReviewRounds}). Approve, reject, or explicitly extend maxReviewRounds before requesting changes.`,
-            "conflict",
-            409,
-          );
-        }
+        requireCurrentReviewClaim(
+          {
+            reviewRoutes,
+            invocationOrigin: input.invocationOrigin,
+            sessionId: input.sessionId,
+            submissionId: input.submissionId,
+            reviewEpoch: target.reviewEpoch,
+            reviewerOwnerContextId: input.reviewerOwnerContextId,
+            reviewerPrincipalId: input.reviewerPrincipalId,
+            verdict: input.verdict,
+            phase: "preflight",
+          },
+          (message, code, status) => new WorkflowError(message, code, status),
+        );
       }
     }
 
@@ -1104,69 +1077,37 @@ export function createReviewWorkflowService(
         );
         if (leaseBlock) throw new WorkflowError(leaseBlock, "conflict", 409);
       }
-      // Revalidate route binding immediately before writing. The earlier
-      // preflight is outside the transaction and cannot protect this interval.
-      if (reviewRoutes && input.invocationOrigin !== "internal_supervisor") {
-        const currentRoute = reviewRoutes.getRouteBySession(input.sessionId);
-        if (currentRoute) {
-          if (currentRoute.status === "disabled" || currentRoute.status === "closed") {
-            throw new WorkflowError("Review routing was disabled or closed before feedback commit.", "conflict", 409);
-          }
-          const currentHandoff = reviewRoutes.getHandoffBySubmission(input.sessionId, input.submissionId, currentPending.reviewEpoch);
-          if (!currentHandoff || currentHandoff.status !== "claimed" || !currentHandoff.claimExpiresAt
-            || Date.parse(currentHandoff.claimExpiresAt) <= Date.now() || currentHandoff.routeEpoch !== currentRoute.routeEpoch) {
-            throw new WorkflowError("Review routing conflict: stale claim at feedback commit.", "conflict", 409);
-          }
-          if (!input.reviewerOwnerContextId || input.reviewerOwnerContextId !== currentHandoff.claimedByOwnerContextId
-            || !input.reviewerPrincipalId || input.reviewerPrincipalId !== currentHandoff.claimedByPrincipalId) {
-            throw new WorkflowError("Review routing conflict: this reviewer did not claim the handoff.", "conflict", 409);
-          }
-        }
-      }
-      // 1. Insert feedback + advance session.
-      // Bind handoff completion to the same transaction: every governed
-      // feedback entry point reaches this authority, so the route projection
-      // cannot lag behind actual review state.
+      // 1. Single transactional claim validation + handoff/browser settlement + feedback write.
+      // Preserves the exact atomic transaction order while eliminating duplicate
+      // claim/handoff revalidation blocks via `requireCurrentReviewClaim`.
       let committedHandoff: import("./review-handoff/route-store.js").ReviewHandoff | undefined;
       let settledFreshTargets: Array<{ profileId: string; targetId: string }> = [];
-      if (reviewRoutes && input.invocationOrigin !== "internal_supervisor") {
-        const currentRoute = reviewRoutes.getRouteBySession(input.sessionId);
-        if (currentRoute) {
-          if (currentRoute.status === "disabled" || currentRoute.status === "closed") {
-            throw new WorkflowError("Review routing was disabled or closed before feedback commit.", "conflict", 409);
-          }
-          const currentHandoff = reviewRoutes.getHandoffBySubmission(input.sessionId, input.submissionId, currentPending.reviewEpoch);
-          if (!currentHandoff || currentHandoff.status !== "claimed" || !currentHandoff.claimExpiresAt
-            || Date.parse(currentHandoff.claimExpiresAt) <= Date.now() || currentHandoff.routeEpoch !== currentRoute.routeEpoch) {
-            throw new WorkflowError("Review routing conflict: stale handoff at feedback commit.", "conflict", 409);
-          }
-          if (currentHandoff.claimedByOwnerContextId !== input.reviewerOwnerContextId
-            || !input.reviewerPrincipalId || currentHandoff.claimedByPrincipalId !== input.reviewerPrincipalId) {
-            throw new WorkflowError("Review routing conflict: this reviewer did not claim the handoff.", "conflict", 409);
-          }
-          if (
-            input.verdict === "changes_requested"
-            && currentRoute.purpose === "review_loop"
-            && currentRoute.admittedReviewRounds >= currentRoute.maxReviewRounds
-          ) {
-            throw new WorkflowError(
-              `review_round_budget_exhausted: Review round budget reached (${currentRoute.admittedReviewRounds}/${currentRoute.maxReviewRounds}). Approve, reject, or explicitly extend maxReviewRounds before requesting changes.`,
-              "conflict",
-              409,
-            );
-          }
-          committedHandoff = reviewRoutes.markHandoffStatus({
-            handoffId: currentHandoff.id,
-            expectedRevision: currentHandoff.revision,
-            nextStatus: "feedback_committed",
-            completed: true,
-          });
-          settledFreshTargets = reviewBrowserJobs?.settleForFeedback({
-            handoffId: currentHandoff.id,
-            routeEpoch: currentHandoff.routeEpoch,
-            verdict: input.verdict,
-          }) ?? [];
-        }
+      const validatedClaim = requireCurrentReviewClaim(
+        {
+          reviewRoutes,
+          invocationOrigin: input.invocationOrigin,
+          sessionId: input.sessionId,
+          submissionId: input.submissionId,
+          reviewEpoch: currentPending.reviewEpoch,
+          reviewerOwnerContextId: input.reviewerOwnerContextId,
+          reviewerPrincipalId: input.reviewerPrincipalId,
+          verdict: input.verdict,
+          phase: "commit",
+        },
+        (message, code, status) => new WorkflowError(message, code, status),
+      );
+      if (validatedClaim && reviewRoutes) {
+        committedHandoff = reviewRoutes.markHandoffStatus({
+          handoffId: validatedClaim.handoff.id,
+          expectedRevision: validatedClaim.handoffRevision,
+          nextStatus: "feedback_committed",
+          completed: true,
+        });
+        settledFreshTargets = reviewBrowserJobs?.settleForFeedback({
+          handoffId: validatedClaim.handoff.id,
+          routeEpoch: validatedClaim.routeEpoch,
+          verdict: input.verdict,
+        }) ?? [];
       }
       const feedback = workSessions.submitFeedback({
         workSessionId: input.sessionId,

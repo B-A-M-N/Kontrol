@@ -163,10 +163,15 @@ const migrations: Migration[] = [
   { version: 138, name: "review-route-webui-provider", up: migrateReviewRouteWebuiProvider },
   { version: 139, name: "review-browser-delivery-settlement-capability", up: migrateReviewBrowserSettlementCapability },
   { version: 140, name: "explicit-review-delivery-settlement-mode", up: migrateReviewSettlementMode },
+  { version: 141, name: "manual-auth-provider", up: migrateManualAuthProvider },
 ];
 
 function migrateReviewSettlementMode(sqlite: Database.Database): void {
   addColumnIfMissing(sqlite, "review_routes", "settlement_mode", "text not null default 'reviewer_only'");
+}
+
+function migrateManualAuthProvider(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "review_browser_profiles", "manual_auth_provider", "text");
 }
 
 function migrateWorkspaceGoals(sqlite: Database.Database): void {

@@ -481,6 +481,42 @@ try {
         (chatgptUncertainRes.failures as string[]).some((f) => f.includes("uncertain")),
         `expected uncertain failure detail, got ${JSON.stringify(chatgptUncertainRes.failures)}`,
       );
+
+      // 9. Mode-aware WebUI readiness (`?mode=isolated_review` vs `?mode=persistent_project_thread`)
+      //    and explicit 5-layer readiness breakdown:
+      const geminiIsolated = await fetch(`${baseUrl}/internal/webui-readyz?provider=gemini&mode=isolated_review`, {
+        headers: { "x-kontrol-webui-reviewer-token": webuiSecret },
+      }).then((r) => r.json() as Promise<any>);
+      assert.equal(geminiIsolated.mode, "isolated_review");
+      assert.ok(geminiIsolated.readinessLayers, "readinessLayers must be present");
+      assert.equal(geminiIsolated.signals.projectPolicyRequired, false, "isolated_review does not require Project policy");
+      assert.equal(geminiIsolated.readinessLayers.projectPolicyReady, true, "isolated_review does not fail projectPolicyReady");
+      assert.ok(
+        !(geminiIsolated.failures as string[]).some((f) => /project policy|project policy adapter/i.test(f)),
+        `isolated_review must not fail on Project policy/adapter, got ${JSON.stringify(geminiIsolated.failures)}`,
+      );
+
+      const geminiPersistent = await fetch(`${baseUrl}/internal/webui-readyz?provider=gemini&mode=persistent_project_thread`, {
+        headers: { "x-kontrol-webui-reviewer-token": webuiSecret },
+      }).then((r) => r.json() as Promise<any>);
+      assert.equal(geminiPersistent.mode, "persistent_project_thread");
+      assert.equal(geminiPersistent.readinessLayers.projectPolicyReady, false, "Gemini persistent_project_thread must fail projectPolicyReady");
+      assert.ok(
+        (geminiPersistent.failures as string[]).some((f) => /project policy|does not support/i.test(f)),
+        `expected provider project-policy failure for gemini persistent_project_thread, got ${JSON.stringify(geminiPersistent.failures)}`,
+      );
+
+      // 10. Settlement-mode-aware readiness (`?settlementMode=delivery_scoped_client` vs `reviewer_only`):
+      //     `webui_reviewer_token` discovery for `reviewer_only` must NEVER silently qualify
+      //     `delivery_scoped_client` readiness.
+      const clientReadyBefore = await fetch(`${baseUrl}/internal/webui-readyz?provider=chatgpt&settlementMode=delivery_scoped_client`, {
+        headers: { "x-kontrol-webui-reviewer-token": webuiSecret },
+      }).then((r) => r.json() as Promise<any>);
+      assert.equal(clientReadyBefore.settlementMode, "delivery_scoped_client");
+      assert.ok(clientReadyBefore.catalogAssurance, "catalogAssurance breakdown must be present");
+      assert.equal(clientReadyBefore.catalogAssurance.settlementMode, "delivery_scoped_client");
+      assert.equal(clientReadyBefore.catalogAssurance.catalogDiscovered, false, "reviewer_only discovery must not bleed into delivery_scoped_client");
+      assert.equal(clientReadyBefore.catalogAssurance.protocolRoundTripQualified, false);
     } finally {
       dbReady.close();
     }

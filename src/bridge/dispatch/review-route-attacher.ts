@@ -1,11 +1,16 @@
 /**
- * ReviewRouteAttacher — materializes a `PreparedReviewRoutePlan` onto a
- * work session BEFORE the coding worker is dispatched, delegating interactive
- * and manual route/thread activation to `configureAndAttachReviewRoute`.
+ * ReviewRouteAttacher — materializes ANY `PreparedReviewRoutePlan` (`native_cdp`,
+ * `mcp_app`, or `manual`) onto a work session BEFORE the coding worker is
+ * dispatched, delegating ALL route + thread mutations exclusively to the single
+ * `ReviewRouteMaterializer` (`src/review-routing/materializer.ts`).
  */
 import type { BridgeConfig } from "../context.js";
+import { livePrincipalId, reviewClaimContextId, reviewOwnerContextId } from "../shared.js";
 import type { PreparedReviewRoutePlan } from "./review-route-planner.js";
-import { configureAndAttachReviewRoute } from "./review-route-activator.js";
+import {
+  materializeReviewRoute,
+  validateExistingReviewRouteForDispatch,
+} from "../../review-routing/materializer.js";
 
 export interface AttachedReviewRouteSummary {
   reviewRouteId: string;
@@ -22,43 +27,93 @@ export async function attachReviewRoute(
   plan: PreparedReviewRoutePlan | undefined,
 ): Promise<AttachedReviewRouteSummary | undefined> {
   if (!plan) return undefined;
-  if (plan.kind === "existing") {
-    return {
-      reviewRouteId: plan.routeId,
-      reviewDeliveryTransport: plan.deliveryTransport,
-      ...(plan.threadId ? { reviewThreadId: plan.threadId } : {}),
-      ...(plan.webuiProvider ? { webuiProvider: plan.webuiProvider } : {}),
-      ...(plan.webuiProjectBindingId ? { webuiProjectBindingId: plan.webuiProjectBindingId } : {}),
-      ...(plan.webuiProjectBindingRevision !== undefined ? { webuiProjectBindingRevision: plan.webuiProjectBindingRevision } : {}),
-    };
-  }
-  if (plan.kind === "native_cdp") {
-    if (!config.webuiReviewBootstrap) {
-      throw new Error("WebUiReviewBootstrap is unavailable for native_cdp attachment.");
-    }
-    const attached = await config.webuiReviewBootstrap.attachToWorkSession(workSessionId, plan.bootstrapPlan, {
-      purpose: "review_loop",
-      maxReviewRounds: plan.maxRounds,
-      settlementMode: "delivery_scoped_client",
-    });
-    return {
-      reviewRouteId: attached.routeId,
-      reviewDeliveryTransport: "native_cdp",
-      reviewThreadId: attached.threadId,
-      webuiProvider: attached.provider,
-      webuiProjectBindingId: attached.webuiProjectBindingId,
-      webuiProjectBindingRevision: attached.webuiProjectBindingRevision,
-    };
-  }
   if (!config.reviewRoutes) {
     throw new Error("ReviewRouteStore is unavailable for review route attachment.");
   }
-  if (plan.kind === "mcp_app") {
-    const { route, thread } = configureAndAttachReviewRoute(
+  if (plan.kind === "existing") {
+    // Revalidate immediately before worker dispatch: a validated plan is not
+    // permanent permission to dispatch if routeEpoch, revision, thread, or
+    // Project binding changed in the intervening window.
+    const liveRoute = config.reviewRoutes.getRouteBySession(workSessionId);
+    if (
+      !liveRoute
+      || liveRoute.id !== plan.routeId
+      || liveRoute.routeEpoch !== plan.routeEpoch
+      || liveRoute.revision !== plan.revision
+    ) {
+      throw new Error(
+        `existing_route_fenced: Planned review route ${plan.routeId} (epoch=${plan.routeEpoch}, rev=${plan.revision}) changed before worker dispatch.`,
+      );
+    }
+    const rechecked = validateExistingReviewRouteForDispatch({
+      database: config.db,
+      reviewRoutes: config.reviewRoutes,
+      reviewThreads: config.reviewThreads,
+      providers: config.webuiProviders,
+      route: liveRoute,
+      actingPrincipalId: livePrincipalId(config) ?? config.principalId,
+      expectedReviewerContextId: reviewClaimContextId(config, liveRoute.mode) ?? reviewOwnerContextId(config),
+    });
+    if (!rechecked.ok) {
+      throw new Error(`existing_route_fenced (${rechecked.code}): ${rechecked.message}`);
+    }
+    return {
+      reviewRouteId: liveRoute.id,
+      reviewDeliveryTransport: liveRoute.deliveryTransport,
+      ...(rechecked.thread ? { reviewThreadId: rechecked.thread.id } : plan.threadId ? { reviewThreadId: plan.threadId } : {}),
+      ...(liveRoute.webuiProvider ? { webuiProvider: liveRoute.webuiProvider } : {}),
+      ...(liveRoute.webuiProjectBindingId ? { webuiProjectBindingId: liveRoute.webuiProjectBindingId } : {}),
+      ...(liveRoute.webuiProjectBindingRevision !== undefined ? { webuiProjectBindingRevision: liveRoute.webuiProjectBindingRevision } : {}),
+    };
+  }
+
+  if (plan.kind === "native_cdp") {
+    const bp = plan.bootstrapPlan;
+    const { route, thread } = await materializeReviewRoute(
       {
         database: config.db,
         reviewRoutes: config.reviewRoutes,
         reviewThreads: config.reviewThreads,
+        reviewBrowserController: config.reviewBrowserController,
+        providers: config.webuiProviders,
+        eventStore: config.eventStore,
+      },
+      {
+        workSessionId,
+        enabled: true,
+        ownerPrincipalId: bp.operatorPrincipalId || "owner",
+        ownerContextId: bp.ownerContextId || bp.operatorPrincipalId || "owner",
+        mode: bp.conversationMode,
+        purpose: "review_loop",
+        deliveryTransport: "native_cdp",
+        settlementMode: "delivery_scoped_client",
+        browserProfileId: bp.browserProfileId,
+        webuiProvider: bp.provider,
+        webuiProjectBindingId: bp.webuiProjectBindingId,
+        webuiProjectBindingRevision: bp.webuiProjectBindingRevision,
+        pinnedTargetId: bp.pinnedTargetId,
+        maxReviewRounds: plan.maxRounds,
+        requireProfileOwnership: false,
+        attachThread: true,
+      },
+    );
+    return {
+      reviewRouteId: route.id,
+      reviewDeliveryTransport: "native_cdp",
+      ...(thread ? { reviewThreadId: thread.id } : {}),
+      webuiProvider: route.webuiProvider ?? bp.provider,
+      ...(route.webuiProjectBindingId ? { webuiProjectBindingId: route.webuiProjectBindingId } : {}),
+      ...(route.webuiProjectBindingRevision !== undefined ? { webuiProjectBindingRevision: route.webuiProjectBindingRevision } : {}),
+    };
+  }
+
+  if (plan.kind === "mcp_app") {
+    const { route, thread } = await materializeReviewRoute(
+      {
+        database: config.db,
+        reviewRoutes: config.reviewRoutes,
+        reviewThreads: config.reviewThreads,
+        providers: config.webuiProviders,
         eventStore: config.eventStore,
       },
       {
@@ -68,13 +123,14 @@ export async function attachReviewRoute(
         ownerContextId: plan.ownerContextId,
         reviewerPrincipalId: plan.ownerPrincipalId,
         reviewerContextId: plan.reviewerContextId,
+        verifiedReviewerContext: plan.verifiedReviewerContext,
         mode: plan.mode,
         purpose: "review_loop",
         deliveryTransport: "mcp_app",
         settlementMode: "reviewer_only",
         maxReviewRounds: plan.maxRounds,
         pinnedConversationId: plan.pinnedConversationId,
-        requireInteractiveReviewerContext: plan.requireReviewerContext,
+        requireInteractiveReviewerContext: true,
         attachThread: true,
       },
     );
@@ -84,11 +140,13 @@ export async function attachReviewRoute(
       ...(thread ? { reviewThreadId: thread.id } : {}),
     };
   }
-  const { route } = configureAndAttachReviewRoute(
+
+  const { route } = await materializeReviewRoute(
     {
       database: config.db,
       reviewRoutes: config.reviewRoutes,
       reviewThreads: config.reviewThreads,
+      providers: config.webuiProviders,
       eventStore: config.eventStore,
     },
     {

@@ -45,7 +45,7 @@ try {
   const route = routes.configure({
     workSessionId: "session-thread", ownerPrincipalId: "owner", ownerContextId: "owner-context",
     enabled: true, mode: "isolated_review", maxReviewRounds: 3,
-    deliveryTransport: "native_cdp", browserProfileId: "profile-thread",
+    deliveryTransport: "mcp_app",
   });
   const makeHandoff = (round: number) => routes.createHandoff({
     routeId: route.id, workSessionId: "session-thread", submissionId: `submission-${round}`,
@@ -53,15 +53,13 @@ try {
     diffSha256: `hash-${round}`, roundNumber: round,
   });
 
-  const first = makeHandoff(1);
-  const immutablePacketJson = JSON.stringify({ version: 1, packetSha256: "packet-1", requestedDecision: "review submission-1" });
-  routes.setReviewPacket({ handoffId: first.id, payloadJson: immutablePacketJson, payloadSha256: createHash("sha256").update(immutablePacketJson).digest("hex") });
-  const changedRetryJson = JSON.stringify({ version: 1, packetSha256: "packet-recomputed", requestedDecision: "changed retry" });
-  routes.setReviewPacket({ handoffId: first.id, payloadJson: changedRetryJson, payloadSha256: createHash("sha256").update(changedRetryJson).digest("hex") });
-  assert.deepEqual(routes.getReviewPacketByHandoff(first.id), JSON.parse(immutablePacketJson), "retry cannot replace the prepared immutable reviewer packet");
+  // P0 invariant: createHandoff must fail closed before an active thread exists.
+  assert.throws(() => makeHandoff(1), /review_thread_missing_or_inactive/);
+  assert.equal(routes.getRouteBySession("session-thread")!.admittedReviewRounds, 0);
+
+  const activation = threads.createActivation({ routeId: route.id, ownerPrincipalId: "owner", reviewerPrincipalId: "reviewer" });
   const pendingThread = threads.getForRoute(route.id, route.routeEpoch)!;
   assert.equal(pendingThread.status, "pending_activation");
-  assert.equal(threads.listMessages(pendingThread.id).length, 1);
   // A route status change must not fabricate an active thread binding when none
   // exists: with no reviewer principal/context yet, the thread stays
   // `pending_activation` instead of being promoted to a ready-but-unbound state.
@@ -72,7 +70,6 @@ try {
   assert.equal(threads.getForRoute(route.id, route.routeEpoch)?.status, "pending_activation",
     "pausing an unbound thread also leaves it pending_activation");
 
-  const activation = threads.createActivation({ routeId: route.id, ownerPrincipalId: "owner", reviewerPrincipalId: "reviewer" });
   const storedGrant = db.sqlite.prepare("select activation_secret_sha256 from review_thread_activations where thread_id = ?").get(pendingThread.id) as { activation_secret_sha256: string };
   assert.notEqual(storedGrant.activation_secret_sha256, activation.activationSecret, "only the activation-secret hash is persisted");
   assert.throws(() => threads.activate({ activationSecret: activation.activationSecret, principalId: "impostor", contextId: "review-context" }), /invalid|expired|consumed/i);
@@ -84,6 +81,14 @@ try {
   assert.equal(activeThread.status, "active");
   assert.equal(activeThread.hostBindingVerified, false);
   assert.throws(() => threads.activate({ activationSecret: activation.activationSecret, principalId: "reviewer", contextId: "fresh-review-context" }), /invalid|expired|consumed/i);
+
+  const first = makeHandoff(1);
+  const immutablePacketJson = JSON.stringify({ version: 1, packetSha256: "packet-1", requestedDecision: "review submission-1" });
+  routes.setReviewPacket({ handoffId: first.id, payloadJson: immutablePacketJson, payloadSha256: createHash("sha256").update(immutablePacketJson).digest("hex") });
+  const changedRetryJson = JSON.stringify({ version: 1, packetSha256: "packet-recomputed", requestedDecision: "changed retry" });
+  routes.setReviewPacket({ handoffId: first.id, payloadJson: changedRetryJson, payloadSha256: createHash("sha256").update(changedRetryJson).digest("hex") });
+  assert.deepEqual(routes.getReviewPacketByHandoff(first.id), JSON.parse(immutablePacketJson), "retry cannot replace the prepared immutable reviewer packet");
+  assert.equal(threads.listMessages(pendingThread.id).length, 1);
 
   // A worker clarification wakes a pinned-conversation WebUI thread as an
   // advisory message, and only the durable agent reply settles that browser turn.
@@ -362,17 +367,16 @@ try {
       enabled: true, mode: "isolated_review", maxReviewRounds: 2,
       deliveryTransport: "native_cdp", browserProfileId: "profile-fence",
     });
+    const fenceThread = fenceThreads.ensureAutomatedTransportBinding({
+      routeId: fenceRoute.id, routeEpoch: fenceRoute.routeEpoch,
+      reviewerPrincipalId: "webui-reviewer", browserProfileId: "profile-fence",
+    });
     const fenceHandoff = fenceRoutes.createHandoff({
       routeId: fenceRoute.id, workSessionId: "session-fence", submissionId: "submission-fence",
       reviewEpoch: 1, snapshotKind: "git", snapshotRef: "snapshot-fence", diffSha256: "hash-fence", roundNumber: 1,
     });
     const fencePacketJson = JSON.stringify({ version: 1, packetSha256: "packet-fence", requestedDecision: "review submission-fence" });
     fenceRoutes.setReviewPacket({ handoffId: fenceHandoff.id, payloadJson: fencePacketJson, payloadSha256: createHash("sha256").update(fencePacketJson).digest("hex") });
-    const fenceGrant = fenceThreads.createActivation({ routeId: fenceRoute.id, ownerPrincipalId: "owner", reviewerPrincipalId: "reviewer" });
-    const fenceThread = fenceThreads.activate({
-      activationSecret: fenceGrant.activationSecret, principalId: "reviewer", contextId: "review-context-fence",
-      hostKind: "chatgpt", hostConversationId: "operator-fence-chat",
-    });
     fenceDb.db.update(reviewThreadsTable).set({
       browserProfileId: "profile-fence", browserGeneration: 7, browserTargetId: "tab-fence",
       browserCdpSessionId: "cdp-fence", conversationUrl: "https://chatgpt.com/c/conversation_fence1",
@@ -386,13 +390,13 @@ try {
     }
     fenceDb.sqlite.prepare("update review_browser_turns set lease_expires_at = ? where id = ?").run("2000-01-01T00:00:00.000Z", fenceClaim.attemptId);
     const fenceHandoffClaim = fenceRoutes.claimHandoff({
-      handoffId: fenceHandoff.id, expectedRevision: fenceHandoff.revision, principalId: "reviewer",
-      ownerContextId: "review-context-fence", reviewThreadId: fenceThread.id,
+      handoffId: fenceHandoff.id, expectedRevision: fenceHandoff.revision, principalId: "webui-reviewer",
+      ownerContextId: fenceThread.reviewerContextId!, reviewThreadId: fenceThread.id,
     });
     fenceRoutes.markHandoffStatus({ handoffId: fenceHandoff.id, expectedRevision: fenceHandoffClaim.revision, nextStatus: "feedback_committed" });
     assert.throws(() => fenceJobs.recordTerminalOutcome({
       attemptId: fenceClaim.attemptId, reviewThreadId: fenceThread.id, routeEpoch: fenceRoute.routeEpoch,
-      reviewerPrincipalId: "reviewer", classification: "reviewer_unrecoverable", reasonCode: "authentication_unrecoverable",
+      reviewerPrincipalId: "webui-reviewer", classification: "reviewer_unrecoverable", reasonCode: "authentication_unrecoverable",
       inspectionEvidence: "The reviewer channel is lost, but a verdict was already committed.",
     }), /committed|verdict|override/i, "a terminal outcome cannot override a committed reviewer verdict");
     assert.equal(fenceJobs.getTerminalOutcome({ reviewThreadId: fenceThread.id }), undefined,
@@ -417,17 +421,16 @@ try {
       enabled: true, mode: "pinned_conversation", maxReviewRounds: 2,
       deliveryTransport: "native_cdp", browserProfileId: "profile-restart",
     });
+    const restartThread = restartThreads.ensureAutomatedTransportBinding({
+      routeId: restartRoute.id, routeEpoch: restartRoute.routeEpoch,
+      reviewerPrincipalId: "webui-reviewer", browserProfileId: "profile-restart",
+    });
     const restartHandoff = restartRoutes.createHandoff({
       routeId: restartRoute.id, workSessionId: "session-restart", submissionId: "submission-restart",
       reviewEpoch: 1, snapshotKind: "git", snapshotRef: "snapshot-restart", diffSha256: "hash-restart", roundNumber: 1,
     });
     const restartPacketJson = JSON.stringify({ version: 1, packetSha256: "packet-restart", requestedDecision: "review submission-restart" });
     restartRoutes.setReviewPacket({ handoffId: restartHandoff.id, payloadJson: restartPacketJson, payloadSha256: createHash("sha256").update(restartPacketJson).digest("hex") });
-    const restartGrant = restartThreads.createActivation({ routeId: restartRoute.id, ownerPrincipalId: "owner", reviewerPrincipalId: "reviewer" });
-    const restartThread = restartThreads.activate({
-      activationSecret: restartGrant.activationSecret, principalId: "reviewer", contextId: "review-context-restart",
-      hostKind: "chatgpt", hostConversationId: "operator-restart-chat",
-    });
     terminalRestartDb.db.update(reviewThreadsTable).set({
       browserProfileId: "profile-restart", browserGeneration: 7, browserTargetId: "tab-restart",
       browserCdpSessionId: "cdp-restart", conversationUrl: "https://chatgpt.com/c/conversation_restart1",
@@ -449,7 +452,7 @@ try {
     terminalRestartDb.sqlite.prepare("update review_browser_turns set lease_expires_at = ? where id = ?").run("2000-01-01T00:00:00.000Z", restartClaim.attemptId);
     const recordedRestart = restartJobs.recordTerminalOutcome({
       attemptId: restartClaim.attemptId, reviewThreadId: restartThread.id, routeEpoch: restartRoute.routeEpoch,
-      reviewerPrincipalId: "reviewer", classification: "reviewer_unrecoverable", reasonCode: "conversation_lost",
+      reviewerPrincipalId: "webui-reviewer", classification: "reviewer_unrecoverable", reasonCode: "conversation_lost",
       inspectionEvidence: "The bound conversation is gone and the reviewer channel cannot be re-established.",
     });
     terminalRestartDb.close();
@@ -468,12 +471,12 @@ try {
         "no active browser turn resurrects across restart");
       assert.throws(() => reopenedJobs.recordTerminalOutcome({
         attemptId: restartClaim.attemptId, reviewThreadId: restartThread.id, routeEpoch: restartRoute.routeEpoch,
-        reviewerPrincipalId: "reviewer", classification: "reviewer_unrecoverable", reasonCode: "conversation_lost",
+        reviewerPrincipalId: "webui-reviewer", classification: "reviewer_unrecoverable", reasonCode: "conversation_lost",
         inspectionEvidence: "A second declaration after restart must still be rejected.",
       }), /terminal|failed|reconciled|unavailable/i, "terminal fencing survives restart");
       assert.throws(() => reopenedJobs.resolveUncertainAttemptForRetry({
         attemptId: restartClaim.attemptId, reviewThreadId: restartThread.id, routeEpoch: restartRoute.routeEpoch,
-        reviewerPrincipalId: "reviewer", confirmPromptAbsent: true,
+        reviewerPrincipalId: "webui-reviewer", confirmPromptAbsent: true,
         inspectionEvidence: "Recovery after restart must not resurrect a terminal attempt.",
       }), /unavailable|reconciled|terminal|failed/i, "the recovery path stays fenced after restart");
     } finally {
@@ -494,12 +497,12 @@ try {
     workSessionId: "session-recovery", ownerPrincipalId: "owner", ownerContextId: "owner-context",
     enabled: true, mode: "isolated_review", maxReviewRounds: 2,
   });
+  const recoveryGrant = recoveryThreads.createActivation({ routeId: recoveryRoute.id, ownerPrincipalId: "owner", reviewerPrincipalId: "reviewer" });
+  const recoveryThread = recoveryThreads.activate({ activationSecret: recoveryGrant.activationSecret, principalId: "reviewer", contextId: "review-context-recovery" });
   const recoveryHandoff = recoveryRoutes.createHandoff({
     routeId: recoveryRoute.id, workSessionId: "session-recovery", submissionId: "submission-recovery",
     reviewEpoch: 1, snapshotKind: "git", snapshotRef: "snapshot-recovery", diffSha256: "hash-recovery", roundNumber: 1,
   });
-  const recoveryGrant = recoveryThreads.createActivation({ routeId: recoveryRoute.id, ownerPrincipalId: "owner", reviewerPrincipalId: "reviewer" });
-  const recoveryThread = recoveryThreads.activate({ activationSecret: recoveryGrant.activationSecret, principalId: "reviewer", contextId: "review-context-recovery" });
   const recoveryClaim = recoveryRoutes.claimHandoff({
     handoffId: recoveryHandoff.id,
     expectedRevision: recoveryHandoff.revision,

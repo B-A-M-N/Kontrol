@@ -61,8 +61,8 @@ try {
               false,
               "Gemini sendPrompt must NEVER use document.body.innerText containment as acceptance evidence",
             );
-            if (expr.includes("return {status:'prepared'}")) return { result: { value: { status: "prepared" } } };
-            if (expr.includes("return {status:'sent'}")) {
+            if (expr.includes("'prepared'")) return { result: { value: { status: "prepared" } } };
+            if (expr.includes("'sent'")) {
               sentClicked = true;
               return { result: { value: { status: "sent" } } };
             }
@@ -77,8 +77,8 @@ try {
                 },
               };
             }
-            // Pre-send user-query count check
-            return { result: { value: { users: state.userCountBefore } } };
+            // Pre-send fresh target & user-query count check
+            return { result: { value: { url: "https://gemini.google.com/app", users: state.userCountBefore, generating: false } } };
           }
           return {};
         },
@@ -388,6 +388,192 @@ try {
       );
       assert.equal(controller.profiles.get("shared-prof")?.status, "ready", "physical browser stays usable");
       db.sqlite.prepare("update review_browser_turns set state = 'settled' where id = 'att-gem-1'").run();
+
+      // Item 6: Durable manual_auth_provider survives controller restart!
+      // Start manual auth for Gemini, shut down the controller, construct a brand-new
+      // controller on the same SQLite DB, and call completeManualAuthentication WITHOUT
+      // passing `{ provider }` — it MUST recover "gemini" from SQLite and leave ChatGPT untouched.
+      controller.profiles.upsertProviderAuth({ profileId: "shared-prof", provider: "chatgpt", authState: "manual_auth_required" });
+      controller.profiles.upsertProviderAuth({ profileId: "shared-prof", provider: "gemini", authState: "manual_auth_required" });
+      geminiAuthenticated = true;
+      chatgptAuthenticated = false;
+      manualExited = false;
+      await controller.beginManualAuthentication("shared-prof", { provider: "gemini" });
+      assert.equal(controller.profiles.get("shared-prof")?.manualAuthProvider, "gemini", "manual_auth_provider must be durably persisted");
+      await controller.close();
+
+      manualExited = true;
+      const restartedController = createReviewerBrowserController({
+        database: db,
+        stateDir,
+        dispatchOutbox: outbox,
+        providers,
+        launchControlled: async (opts) => fakeChrome(opts.generation) as any,
+      });
+      try {
+        const recoveredAuth = await restartedController.completeManualAuthentication("shared-prof");
+        assert.equal(recoveredAuth.status, "authenticated", "restarted controller must complete Gemini manual auth without explicit provider arg");
+        assert.equal(restartedController.profiles.getProviderAuth("shared-prof", "gemini")?.authState, "authenticated");
+        assert.equal(restartedController.profiles.getProviderAuth("shared-prof", "chatgpt")?.authState, "manual_auth_required", "ChatGPT auth must remain untouched");
+        assert.equal(restartedController.profiles.get("shared-prof")?.manualAuthProvider, undefined, "manual_auth_provider clears after completion");
+      } finally {
+        await restartedController.close();
+      }
+
+      // Item 7: Gemini Project binding fails BEFORE any remote effect or DB binding row
+      {
+        const { createWebUiProjectBindingStore } = await import("../webui-projects/store.js");
+        const { createWebUiProjectService } = await import("../webui-projects/service.js");
+        const { workspaceProjects } = await import("../db/schema.js");
+        const projStore = createWebUiProjectBindingStore(db);
+        let driverCalls = 0;
+        const trapAdapter = {
+          inspectProjectPolicy: async () => { driverCalls += 1; throw new Error("must not call inspectProjectPolicy for gemini"); },
+          createProject: async () => { driverCalls += 1; throw new Error("must not call createProject for gemini"); },
+          syncManagedProjectContext: async () => { driverCalls += 1; throw new Error("must not call syncManagedProjectContext for gemini"); },
+          listCandidateProjects: async () => { driverCalls += 1; throw new Error("must not call listCandidateProjects for gemini"); },
+        };
+        const projectService = createWebUiProjectService({
+          database: db,
+          store: projStore,
+          browserAdapter: trapAdapter as any,
+          providers,
+        });
+        const wsProjId = "wproj_gem_fail_before_effect";
+        db.db.insert(workspaceProjects).values({
+          id: wsProjId,
+          canonicalRoot: root,
+          createdAt: now,
+          lastUsedAt: now,
+        }).run();
+
+        const gemProjRes = await projectService.ensureBinding({
+          workspaceProjectId: wsProjId,
+          browserProfileId: "shared-prof",
+          provider: "gemini",
+          allowCreate: true,
+        });
+        assert.equal(gemProjRes.ok, false, "Gemini Project creation must fail closed");
+        if (!gemProjRes.ok) {
+          assert.equal(
+            gemProjRes.code,
+            "provider_project_policy_unsupported",
+            `expected provider_project_policy_unsupported, got ${gemProjRes.code}: ${gemProjRes.message}`,
+          );
+        }
+        assert.equal(driverCalls, 0, "Gemini Project rejection must happen BEFORE any browser driver call");
+        assert.equal(projStore.listForWorkspaceProject(wsProjId).length, 0, "Gemini Project rejection must leave ZERO binding rows");
+      }
+
+      // Item 8: Exact-route-epoch fencing on settleForSupervisorDecision
+      {
+        const { createReviewerJobStore } = await import("../review-thread/reviewer-job-store.js");
+        const jobsEpoch = createReviewerJobStore(db);
+        const supMsgId = "msg-sup-epoch-2";
+        const supDecId = "sup-dec-epoch-test";
+        db.sqlite.prepare(`insert into review_thread_messages
+          (id, thread_id, route_epoch, work_session_id, handoff_id, submission_id, review_epoch, round_number, kind, payload_json, payload_sha256, status, created_at, updated_at)
+          values (?, ?, 2, 'sess-gem', ?, 'sub-sup', 1, 1, 'supervisor_decision', '{}', ?, 'presenting', ?, ?)`)
+          .run(supMsgId, gemThread.id, supDecId, "c".repeat(64), now, now);
+        db.sqlite.prepare(`insert into review_browser_turns
+          (id, review_message_id, review_thread_id, route_epoch, profile_id, attempt_number, state, prompt_sha256, created_at)
+          values ('att-sup-epoch-2', ?, ?, 2, 'shared-prof', 1, 'awaiting_feedback', ?, ?)`)
+          .run(supMsgId, gemThread.id, "d".repeat(64), now);
+
+        // Wrong route epoch (1) MUST NOT settle epoch 2 turn!
+        jobsEpoch.settleForSupervisorDecision({ decisionId: supDecId, routeEpoch: 1 });
+        const afterWrongEpoch = db.sqlite.prepare("select state from review_browser_turns where id = 'att-sup-epoch-2'").get() as { state: string };
+        assert.equal(afterWrongEpoch.state, "awaiting_feedback", "stale routeEpoch=1 must NOT settle routeEpoch=2 supervisor decision turn");
+
+        // Exact route epoch (2) settles cleanly!
+        jobsEpoch.settleForSupervisorDecision({ decisionId: supDecId, routeEpoch: 2 });
+        const afterExactEpoch = db.sqlite.prepare("select state from review_browser_turns where id = 'att-sup-epoch-2'").get() as { state: string };
+        assert.equal(afterExactEpoch.state, "settled", "exact routeEpoch=2 must settle supervisor decision turn");
+      }
+
+      // Item 9: Provider-scoped `(profileId, provider)` outbox auth suspension & recovery
+      {
+        const evGptSusp = outbox.enqueue({
+          eventType: "reviewer.browser_turn.ready",
+          aggregateId: "msg-susp-gpt",
+          aggregateRevision: 1,
+          payload: { messageId: "msg-susp-gpt", threadId: gptThread.id, profileId: "shared-prof", provider: "chatgpt", routeEpoch: 1, revision: 1 },
+        });
+        const evGemSusp = outbox.enqueue({
+          eventType: "reviewer.browser_turn.ready",
+          aggregateId: "msg-susp-gem",
+          aggregateRevision: 1,
+          payload: { messageId: "msg-susp-gem", threadId: gemThread.id, profileId: "shared-prof", provider: "gemini", routeEpoch: 1, revision: 1 },
+        });
+        const cGpt = outbox.claimNext("worker-susp", 10_000, ["reviewer.browser_turn.ready"])!;
+        outbox.markSuspended({ eventId: cGpt.id, claimOwner: "worker-susp", claimToken: cGpt.claimToken! }, "review_browser_auth_suspended:manual_auth_required");
+        const cGem = outbox.claimNext("worker-susp", 10_000, ["reviewer.browser_turn.ready"])!;
+        outbox.markSuspended({ eventId: cGem.id, claimOwner: "worker-susp", claimToken: cGem.claimToken! }, "review_browser_auth_suspended:manual_auth_required");
+
+        assert.equal(outbox.get(evGptSusp.id)?.status, "suspended");
+        assert.equal(outbox.get(evGemSusp.id)?.status, "suspended");
+
+        // Resuming Gemini auth on shared-prof MUST resume ONLY Gemini, leaving ChatGPT suspended!
+        const resumedGem = outbox.resumeSuspendedForProfileProvider!(
+          "reviewer.browser_turn.ready",
+          "shared-prof",
+          "gemini",
+          "review_browser_auth_suspended:",
+        );
+        assert.equal(resumedGem, 1, "only the Gemini turn on shared-prof should resume");
+        assert.equal(outbox.get(evGemSusp.id)?.status, "pending");
+        assert.equal(outbox.get(evGptSusp.id)?.status, "suspended", "ChatGPT turn on shared-prof must stay suspended when only Gemini recovers");
+
+        // Now resume ChatGPT auth on shared-prof -> resumes ONLY ChatGPT!
+        const resumedGpt = outbox.resumeSuspendedForProfileProvider!(
+          "reviewer.browser_turn.ready",
+          "shared-prof",
+          "chatgpt",
+          "review_browser_auth_suspended:",
+        );
+        assert.equal(resumedGpt, 1);
+        assert.equal(outbox.get(evGptSusp.id)?.status, "pending");
+      }
+
+      // Item 10: Gemini driver hardening (HTTPS identity, prompt size parity, unavailable baseline)
+      {
+        const { GeminiProviderDriver } = await import("./gemini-provider-driver.js");
+        const gemHardened = new GeminiProviderDriver();
+        assert.equal(
+          gemHardened.canonicalConversationIdentity("http://gemini.google.com/app/abcd1234"),
+          undefined,
+          "non-HTTPS Gemini URLs must be rejected",
+        );
+        assert.equal(
+          gemHardened.canonicalConversationIdentity("https://gemini.google.com/app/abcd1234")?.conversationKey,
+          "abcd1234",
+        );
+        const hugePrompt = "x".repeat(49_000);
+        const dummyCtx = {
+          profileId: "shared-prof",
+          browserGeneration: 1,
+          targetId: "t-hard",
+          sessionId: "s-hard",
+          cdp: { send: async () => ({ result: { value: undefined } }) },
+        } as any;
+        const oversizedTurn = await gemHardened.submitTurn({
+          context: dummyCtx,
+          conversationUrl: "https://gemini.google.com/app/abcd1234",
+          expectedConversationKey: "abcd1234",
+          promptText: hugePrompt,
+          attemptId: "att-oversized",
+        });
+        assert.equal(oversizedTurn.status, "rejected");
+        assert.equal(oversizedTurn.reason, "prompt_size_invalid", "submitTurn must enforce same 48KB prompt-size limit as submitFreshTurn");
+
+        const missingBaseline = await gemHardened.submitFreshTurn({
+          context: dummyCtx,
+          promptText: "Review this patch",
+          attemptId: "att-missing-baseline",
+        });
+        assert.equal(missingBaseline.status, "rejected");
+        assert.equal(missingBaseline.reason, "baseline_observation_unavailable", "unavailable baseline must fail closed instead of assuming 0 messages");
+      }
 
       // Case B (Reverse): ChatGPT authenticated + Gemini logged out =>
       // Gemini turn fails with login_required -> Gemini row becomes manual_auth_required,

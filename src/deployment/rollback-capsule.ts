@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { InstalledServiceState, ServicePaths } from "../service.js";
+import type { InstalledServiceState, ServicePaths } from "./types.js";
 
 export interface RollbackCapsuleReference {
   version: 1;

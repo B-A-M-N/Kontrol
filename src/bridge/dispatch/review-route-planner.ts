@@ -1,14 +1,20 @@
 /**
- * ReviewRoutePlanner — single authority that plans the durable review route
- * BEFORE creating a work session or dispatching a coding worker.
+ * ReviewRoutePlanner — single authority that plans and pre-validates the
+ * durable review route BEFORE creating a work session or dispatching a coding
+ * worker.
  *
- * Consumes `resolveReviewContextForWorkspace` (`src/webui/review-context-resolver.ts`)
- * so no other module independently chooses project binding, provider,
- * conversation mode, or binding revision.
+ * Invariants:
+ *  - Re-validates any existing active route via `validateExistingReviewRouteForDispatch`
+ *    instead of trusting `status === "active"`.
+ *  - Consumes `resolveReviewContextForWorkspace` (`src/webui/review-context-resolver.ts`).
+ *  - Enforces a real authenticated server-issued reviewer context for EVERY
+ *    `mcp_app` route (including implicit fallback) — never `"unknown-owner"`.
+ *  - Uses canonical defaults from `src/review-routing/defaults.ts`.
  */
 import type { BridgeConfig } from "../context.js";
 import {
   livePrincipalId,
+  resolveVerifiedReviewerContext,
   reviewClaimContextId,
   reviewOwnerContextId,
 } from "../shared.js";
@@ -18,6 +24,12 @@ import type {
   WebUiReviewBootstrapPlan,
 } from "../../webui-projects/types.js";
 import { resolveReviewContextForWorkspace } from "../../webui/review-context-resolver.js";
+import {
+  resolveDefaultConversationMode,
+  resolveDefaultMaxRounds,
+  type VerifiedReviewerContext,
+} from "../../review-routing/defaults.js";
+import { validateExistingReviewRouteForDispatch } from "../../review-routing/materializer.js";
 
 export interface DispatchReviewOptions {
   transport?: "mcp_app" | "native_cdp" | "manual";
@@ -31,8 +43,11 @@ export type PreparedReviewRoutePlan =
   | {
     kind: "existing";
     routeId: string;
+    routeEpoch: number;
+    revision: number;
     deliveryTransport: "mcp_app" | "native_cdp" | "manual";
     threadId?: string;
+    browserProfileId?: string;
     webuiProvider?: string;
     webuiProjectBindingId?: string;
     webuiProjectBindingRevision?: number;
@@ -44,24 +59,40 @@ export type PreparedReviewRoutePlan =
   }
   | {
     kind: "mcp_app";
-    mode: WebUiConversationMode;
+    mode: "pinned_conversation" | "isolated_review";
     maxRounds: number;
     ownerPrincipalId: string;
     ownerContextId: string;
     reviewerContextId: string;
-    requireReviewerContext: boolean;
+    verifiedReviewerContext: VerifiedReviewerContext;
     pinnedConversationId?: string;
   }
   | {
     kind: "manual";
-    mode: WebUiConversationMode;
+    mode: "isolated_review";
     maxRounds: number;
     ownerPrincipalId: string;
     ownerContextId: string;
   };
 
+export type ReviewRoutePlanningDeps = Pick<
+  BridgeConfig,
+  | "db"
+  | "workspaces"
+  | "reviewRoutes"
+  | "reviewThreads"
+  | "webuiProviders"
+  | "webuiProjectService"
+  | "webuiReviewBootstrap"
+  | "principalId"
+  | "principalRole"
+  | "connectionContext"
+  | "connectionConversationId"
+  | "connectionMcpSessionId"
+>;
+
 export async function prepareReviewRoute(
-  config: BridgeConfig,
+  config: ReviewRoutePlanningDeps,
   input: {
     workspaceSessionId: string;
     existingWorkSessionId?: string;
@@ -72,23 +103,53 @@ export async function prepareReviewRoute(
   | { ok: true; plan?: PreparedReviewRoutePlan }
   | { ok: false; code: string; message: string }
 > {
+  const operatorPrincipalId = livePrincipalId(config) ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
+  const ownerContextId = reviewOwnerContextId(config);
+
   const existingRoute = input.existingWorkSessionId
     ? config.reviewRoutes?.getRouteBySession(input.existingWorkSessionId)
     : undefined;
-  if (existingRoute && existingRoute.status === "active" && !input.review) {
-    const existingThread = config.reviewThreads?.getForRoute(existingRoute.id, existingRoute.routeEpoch);
-    return {
-      ok: true,
-      plan: {
-        kind: "existing",
-        routeId: existingRoute.id,
-        deliveryTransport: existingRoute.deliveryTransport,
-        threadId: existingThread?.id,
-        webuiProvider: existingRoute.webuiProvider,
-        webuiProjectBindingId: existingRoute.webuiProjectBindingId,
-        webuiProjectBindingRevision: existingRoute.webuiProjectBindingRevision,
-      },
-    };
+  if (existingRoute && !input.review) {
+    if (existingRoute.status === "active" && config.reviewRoutes) {
+      const checked = validateExistingReviewRouteForDispatch({
+        database: config.db,
+        reviewRoutes: config.reviewRoutes,
+        reviewThreads: config.reviewThreads,
+        providers: config.webuiProviders,
+        route: existingRoute,
+        actingPrincipalId: livePrincipalId(config) ?? config.principalId,
+        expectedReviewerContextId: reviewClaimContextId(config, existingRoute.mode) ?? ownerContextId,
+      });
+      if (!checked.ok) {
+        return {
+          ok: false,
+          code: checked.code,
+          message: `Existing review route validation failed (${checked.code}): ${checked.message}`,
+        };
+      }
+      return {
+        ok: true,
+        plan: {
+          kind: "existing",
+          routeId: existingRoute.id,
+          routeEpoch: existingRoute.routeEpoch,
+          revision: existingRoute.revision,
+          deliveryTransport: existingRoute.deliveryTransport,
+          threadId: checked.thread?.id,
+          browserProfileId: existingRoute.browserProfileId,
+          webuiProvider: existingRoute.webuiProvider,
+          webuiProjectBindingId: existingRoute.webuiProjectBindingId,
+          webuiProjectBindingRevision: existingRoute.webuiProjectBindingRevision,
+        },
+      };
+    }
+    if (input.reviewRouteRequired && existingRoute.status !== "active") {
+      return {
+        ok: false,
+        code: "review_route_not_active",
+        message: `Existing review route ${existingRoute.id} has status "${existingRoute.status}"; resume or reconfigure it before dispatching another reviewed worker.`,
+      };
+    }
   }
 
   if (!input.review && !input.reviewRouteRequired) {
@@ -103,10 +164,8 @@ export async function prepareReviewRoute(
     };
   }
 
-  const operatorPrincipalId = livePrincipalId(config) ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
-  const ownerContextId = reviewOwnerContextId(config);
   const requestedTransport = input.review?.transport;
-  const maxRounds = input.review?.maxRounds ?? 5;
+  const maxRounds = input.review?.maxRounds ?? resolveDefaultMaxRounds("review_loop");
 
   if (requestedTransport === "native_cdp") {
     if (!config.webuiReviewBootstrap) {
@@ -143,36 +202,51 @@ export async function prepareReviewRoute(
   }
 
   if (requestedTransport === "mcp_app") {
-    const mode = input.review?.conversationMode ?? "pinned_conversation";
-    const reviewerContextId = reviewClaimContextId(config, mode) ?? ownerContextId;
-    if (!reviewerContextId || reviewerContextId === "unknown-owner") {
+    const rawMode = input.review?.conversationMode ?? resolveDefaultConversationMode({ transport: "mcp_app", hasProjectBinding: false });
+    if (rawMode === "persistent_project_thread") {
+      return {
+        ok: false,
+        code: "mcp_app_mode_unsupported",
+        message: "mcp_app review transport does not support persistent_project_thread; use pinned_conversation or isolated_review.",
+      };
+    }
+    const verifiedCtx = resolveVerifiedReviewerContext(config, rawMode);
+    if (!verifiedCtx) {
       return {
         ok: false,
         code: "mcp_app_reviewer_context_required",
-        message: "MCP App interactive review transport requires an authenticated server-issued reviewer context.",
+        message: "mcp_app_reviewer_context_required: MCP App interactive review transport requires an authenticated server-issued reviewer context.",
       };
     }
     return {
       ok: true,
       plan: {
         kind: "mcp_app",
-        mode,
+        mode: rawMode,
         maxRounds,
-        ownerPrincipalId: operatorPrincipalId,
-        ownerContextId,
-        reviewerContextId,
-        requireReviewerContext: true,
+        ownerPrincipalId: verifiedCtx.principalId,
+        ownerContextId: verifiedCtx.contextId,
+        reviewerContextId: verifiedCtx.contextId,
+        verifiedReviewerContext: verifiedCtx,
         pinnedConversationId: input.review?.pinnedTargetId,
       },
     };
   }
 
   if (requestedTransport === "manual") {
+    const rawMode = input.review?.conversationMode ?? resolveDefaultConversationMode({ transport: "manual", hasProjectBinding: false });
+    if (rawMode !== "isolated_review") {
+      return {
+        ok: false,
+        code: "manual_mode_unsupported",
+        message: `manual review transport only supports isolated_review (got "${rawMode}").`,
+      };
+    }
     return {
       ok: true,
       plan: {
         kind: "manual",
-        mode: input.review?.conversationMode ?? "isolated_review",
+        mode: "isolated_review",
         maxRounds,
         ownerPrincipalId: operatorPrincipalId,
         ownerContextId,
@@ -229,20 +303,35 @@ export async function prepareReviewRoute(
   }
 
   // Zero existing verified WebUI project bindings (or no browser bootstrap):
-  // attach an explicit interactive mcp_app route bound to this human conversation
-  // instead of leaving the review destination undefined or manufacturing a project.
-  const mode = input.review?.conversationMode ?? "pinned_conversation";
-  const reviewerContextId = reviewClaimContextId(config, mode) ?? ownerContextId;
+  // attach an explicit interactive mcp_app route bound to this authenticated
+  // host conversation. Fail closed BEFORE work-session creation when no
+  // actionable server-issued reviewer context exists (never persist unknown-owner).
+  const rawMode = input.review?.conversationMode ?? resolveDefaultConversationMode({ transport: "mcp_app", hasProjectBinding: false });
+  if (rawMode === "persistent_project_thread") {
+    return {
+      ok: false,
+      code: "webui_project_unbound",
+      message: "persistent_project_thread requires an existing verified WebUI Project binding.",
+    };
+  }
+  const verifiedCtx = resolveVerifiedReviewerContext(config, rawMode);
+  if (!verifiedCtx) {
+    return {
+      ok: false,
+      code: "mcp_app_reviewer_context_required",
+      message: "mcp_app_reviewer_context_required: Reviewed dispatch on an unbound workspace requires an authenticated server-issued reviewer context for interactive mcp_app review (or explicit native_cdp/manual transport).",
+    };
+  }
   return {
     ok: true,
     plan: {
       kind: "mcp_app",
-      mode,
+      mode: rawMode,
       maxRounds,
-      ownerPrincipalId: operatorPrincipalId,
-      ownerContextId,
-      reviewerContextId,
-      requireReviewerContext: false,
+      ownerPrincipalId: verifiedCtx.principalId,
+      ownerContextId: verifiedCtx.contextId,
+      reviewerContextId: verifiedCtx.contextId,
+      verifiedReviewerContext: verifiedCtx,
       pinnedConversationId: input.review?.pinnedTargetId,
     },
   };

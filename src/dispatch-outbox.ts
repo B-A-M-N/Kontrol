@@ -72,6 +72,8 @@ export interface DispatchOutbox {
 
   /** Resume durable events matching a payload identity and optional suspension reason prefix. */
   resumeSuspended(eventType: string, payloadKey: string, payloadValue: string, reasonPrefix?: string): number;
+  /** Resume suspended events matching multiple JSON payload fields; when `provider === "chatgpt"`, also matches legacy payloads with null/omitted provider. */
+  resumeSuspendedForProfileProvider?(eventType: string, profileId: string, provider: string, reasonPrefix?: string): number;
   resumeSuspendedByReason(eventType: string, reasonPrefix: string): number;
 
   get(id: string): DispatchOutboxEvent | undefined;
@@ -358,6 +360,40 @@ export function createDispatchOutbox(
     return resumed;
   }
 
+  function resumeSuspendedForProfileProvider(
+    eventType: string,
+    profileId: string,
+    provider: string,
+    reasonPrefix?: string,
+  ): number {
+    if (reasonPrefix !== undefined && (reasonPrefix.length === 0 || reasonPrefix.length > 160 || /[\r\n\0]/.test(reasonPrefix))) {
+      throw new Error("Outbox resume reason prefix is invalid.");
+    }
+    const normProvider = provider.trim().toLowerCase() || "chatgpt";
+    const reasonClause = reasonPrefix === undefined ? "" : " and substr(last_error, 1, ?) = ?";
+    const providerClause = normProvider === "chatgpt"
+      ? " and (lower(coalesce(json_extract(payload_json, '$.\"provider\"'), 'chatgpt')) = 'chatgpt')"
+      : " and lower(coalesce(json_extract(payload_json, '$.\"provider\"'), '')) = ?";
+    const parameters: unknown[] = normProvider === "chatgpt"
+      ? (reasonPrefix === undefined ? [eventType, profileId] : [eventType, profileId, reasonPrefix.length, reasonPrefix])
+      : (reasonPrefix === undefined ? [eventType, profileId, normProvider] : [eventType, profileId, normProvider, reasonPrefix.length, reasonPrefix]);
+    const candidates = database.sqlite.prepare(`select id from dispatch_outbox
+      where event_type = ? and status = 'suspended'
+        and json_extract(payload_json, '$."profileId"') = ?${providerClause}${reasonClause}`).all(...parameters) as Array<{ id: string }>;
+    let resumed = 0;
+    const now = new Date().toISOString();
+    for (const candidate of candidates) {
+      const result = database.sqlite.prepare(`update dispatch_outbox
+        set status = 'pending', available_at = ?, last_error = null
+        where id = ? and status = 'suspended'`).run(now, candidate.id);
+      if (result.changes !== 1) continue;
+      const row = database.db.select().from(dispatchOutbox).where(eq(dispatchOutbox.id, candidate.id)).get();
+      if (row) queueMicrotask(() => notify(rowToEvent(row)));
+      resumed += 1;
+    }
+    return resumed;
+  }
+
   function resumeSuspendedByReason(eventType: string, reasonPrefix: string): number {
     if (reasonPrefix.length === 0 || reasonPrefix.length > 160 || /[\r\n\0]/.test(reasonPrefix)) {
       throw new Error("Outbox resume reason prefix is invalid.");
@@ -489,6 +525,7 @@ export function createDispatchOutbox(
     markFailed,
     markSuspended,
     resumeSuspended,
+    resumeSuspendedForProfileProvider,
     resumeSuspendedByReason,
     get,
     listByAggregate,

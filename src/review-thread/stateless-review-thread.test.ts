@@ -107,16 +107,6 @@ try {
     mode: "isolated_review",
     maxReviewRounds: 3,
   });
-  const handoff = routes.createHandoff({
-    routeId: route.id,
-    workSessionId: "wsess-rt",
-    submissionId: "sub-rt-1",
-    reviewEpoch: 1,
-    snapshotKind: "git",
-    snapshotRef: "ref-rt-1",
-    diffSha256: "a".repeat(64),
-    roundNumber: 1,
-  });
   // Expired activation grant (created before act1 so act1 remains active)
   const expiredAct = threads.createActivation({
     routeId: route.id,
@@ -131,7 +121,6 @@ try {
     ownerPrincipalId: "tunnel-reviewer",
     reviewerPrincipalId: "tunnel-reviewer",
   });
-  const sha1 = (seedDb.sqlite.prepare("select payload_sha256 from review_thread_messages where handoff_id = ?").get(handoff.id) as { payload_sha256: string }).payload_sha256;
 
   // Second thread for cross-thread rejection test
   const routeOther = routes.configure({
@@ -142,6 +131,16 @@ try {
     mode: "isolated_review",
     maxReviewRounds: 3,
   });
+  const actOther = threads.createActivation({
+    routeId: routeOther.id,
+    ownerPrincipalId: "tunnel-reviewer",
+    reviewerPrincipalId: "tunnel-reviewer",
+  });
+  threads.activate({
+    activationSecret: actOther.activationSecret,
+    principalId: "tunnel-reviewer",
+    contextId: "v2:principal:tunnel-reviewer|ctx:other",
+  });
   const handoffOther = routes.createHandoff({
     routeId: routeOther.id,
     workSessionId: "wsess-rt-other",
@@ -151,11 +150,6 @@ try {
     snapshotRef: "ref-rt-other",
     diffSha256: "b".repeat(64),
     roundNumber: 1,
-  });
-  const actOther = threads.createActivation({
-    routeId: routeOther.id,
-    ownerPrincipalId: "tunnel-reviewer",
-    reviewerPrincipalId: "tunnel-reviewer",
   });
   const shaOther = (seedDb.sqlite.prepare("select payload_sha256 from review_thread_messages where handoff_id = ?").get(handoffOther.id) as { payload_sha256: string }).payload_sha256;
 
@@ -180,6 +174,25 @@ try {
     assert.notEqual(actRes.payload?.result?.isError, true, JSON.stringify(actRes.payload));
     contextToken1 = actRes.payload?.result?.structuredContent?.reviewThreadContextToken;
     assert.equal(typeof contextToken1, "string", "stateless activation must issue reviewThreadContextToken");
+
+    // Create handoff now that the current-epoch interactive thread is active.
+    const { handoff, sha1 } = (() => {
+      const db1 = openDatabase(stateDir);
+      const r1 = createReviewRouteStore(db1);
+      const h1 = r1.createHandoff({
+        routeId: route.id,
+        workSessionId: "wsess-rt",
+        submissionId: "sub-rt-1",
+        reviewEpoch: 1,
+        snapshotKind: "git",
+        snapshotRef: "ref-rt-1",
+        diffSha256: "a".repeat(64),
+        roundNumber: 1,
+      });
+      const sha = (db1.sqlite.prepare("select payload_sha256 from review_thread_messages where handoff_id = ?").get(h1.id) as { payload_sha256: string }).payload_sha256;
+      db1.close();
+      return { handoff: h1, sha1: sha };
+    })();
 
     // 4. Reject copied conversation identifiers (no x-kontrol-reviewer-context)
     const copiedConvClaim = await modernCall(url1, "claim_review_thread_deliveries", {}, { conversationId: "conv-1" });

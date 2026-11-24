@@ -23,13 +23,17 @@ try {
     enabled: true, mode: "isolated_review", maxReviewRounds: 3,
     deliveryTransport: "native_cdp", browserProfileId: "profile-events",
   });
+  const activeThread = threads.ensureAutomatedTransportBinding({
+    routeId: route.id,
+    routeEpoch: route.routeEpoch,
+    reviewerPrincipalId: "webui-reviewer",
+    browserProfileId: "profile-events",
+  });
   const handoff = routes.createHandoff({
     routeId: route.id, workSessionId: "session-events", submissionId: "submission-1",
     reviewEpoch: 1, snapshotKind: "git", snapshotRef: "snapshot-1", diffSha256: "hash-1", roundNumber: 1,
   });
-  const pendingThread = threads.getForRoute(route.id, route.routeEpoch)!;
-  const activation = threads.createActivation({ routeId: route.id, ownerPrincipalId: "owner", reviewerPrincipalId: "reviewer" });
-  const activeThread = threads.activate({ activationSecret: activation.activationSecret, principalId: "reviewer", contextId: "review-context" });
+  assert.ok(handoff.id);
   db.db.update(reviewThreadsTable).set({
     browserProfileId: "profile-events", browserGeneration: 7, conversationUrl: "https://chatgpt.com/c/c1",
     conversationKey: "c1", conversationFingerprint: "f".repeat(64), conversationBindingRevision: 1,

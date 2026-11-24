@@ -1,28 +1,44 @@
 /**
- * Production WebUI supervision bootstrap for `begin_supervised_work(webui_guarded)`
- * and ordinary `native_cdp` review loops (P0.1, P0.28).
+ * WebUiReviewBootstrap — preflight/resolution authority for native browser
+ * (`native_cdp`) review routes and `begin_supervised_work(webui_guarded)`.
  *
- * Preflights (prefer-existing-binding):
- *   1. Resolves existing workspace -> WebUI Project binding via the canonical
- *      `resolveReviewContextForWorkspace()` resolver (fails closed on ambiguity
- *      or invalid/stale bindings; never picks "latest").
- *   2. Uses an existing active verified private isolated binding automatically.
- *   3. Only invokes `WebUiProjectService.ensureBinding({ allowCreate: true })`
- *      when zero bindings exist AND auto-provisioning is explicitly enabled.
+ * Preflight policy:
+ *  1. Resolves existing workspace -> WebUI Project binding via the canonical
+ *     `resolveReviewContextForWorkspace()` resolver (fails closed on ambiguity
+ *     or invalid/stale bindings; never picks "latest").
+ *  2. If 1 active verified private isolated binding exists -> selects it with
+ *     canonical default `persistent_project_thread` (or explicit caller mode).
+ *  3. If 0 bindings exist:
+ *     - When `allowAutoCreateProject` is enabled -> invokes `ensureBinding({ allowCreate: true })`
+ *       (only for providers supporting Project policy).
+ *     - When `conversationMode` is `"isolated_review"` or omitted -> supports
+ *       unbound native isolated review (ChatGPT or Gemini) provided the provider
+ *       supports native review delivery and a unique owned provider-authenticated
+ *       browser profile resolves.
+ *     - When `conversationMode` is `"persistent_project_thread"` -> fails closed
+ *       with `webui_project_unbound`.
  *
- * Attach (before worker dispatch):
- *   1. Configures the `native_cdp` review route carrying `webuiProvider`,
- *      `webuiProjectBindingId` + `webuiProjectBindingRevision`, and the
- *      explicit `conversationMode` (`persistent_project_thread` default for
- *      bound projects, or `isolated_review` / `pinned_conversation`).
- *   2. Issues a real `ReviewerContextStore` transport binding for `"webui-reviewer"` on that route.
+ * Route + thread materialization is delegated exclusively to the single
+ * `ReviewRouteMaterializer` (`src/review-routing/materializer.ts`).
  */
 import type { DatabaseHandle } from "../db/client.js";
 import type { ReviewRouteStore } from "../review-handoff/route-store.js";
 import type { ReviewThreadStore } from "../review-thread/thread-store.js";
+import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-registry.js";
+import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
+import { materializeReviewRoute } from "../review-routing/materializer.js";
+import {
+  resolveDefaultConversationMode,
+  resolveDefaultMaxRounds,
+} from "../review-routing/defaults.js";
 import { resolveReviewContextForWorkspace } from "./resolver.js";
 import type { WebUiProjectService } from "./service.js";
-import type { WebUiProjectProvider, WebUiReviewBootstrap, WebUiReviewBootstrapPlan } from "./types.js";
+import type {
+  WebUiConversationMode,
+  WebUiProjectProvider,
+  WebUiReviewBootstrap,
+  WebUiReviewBootstrapPlan,
+} from "./types.js";
 import { validateRouteProjectBinding } from "./validation.js";
 
 export interface CreateWebUiReviewBootstrapDeps {
@@ -30,13 +46,19 @@ export interface CreateWebUiReviewBootstrapDeps {
   webuiProjectService: WebUiProjectService;
   reviewRoutes: ReviewRouteStore;
   reviewThreads: ReviewThreadStore;
-  reviewBrowserController?: Pick<import("../review-browser/browser-controller.js").ReviewerBrowserController, "bindConversation">;
+  reviewBrowserController?: Pick<
+    import("../review-browser/browser-controller.js").ReviewerBrowserController,
+    "bindConversation"
+  >;
+  providers?: Pick<WebUiProviderRegistry, "getCapabilities">;
   allowAutoCreateProject?: boolean;
 }
 
 export function createWebUiReviewBootstrap(
   deps: CreateWebUiReviewBootstrapDeps,
 ): WebUiReviewBootstrap {
+  const providers = deps.providers ?? createDefaultWebUiProviderRegistry();
+
   return {
     async preflight(input) {
       const resolved = resolveReviewContextForWorkspace({
@@ -62,44 +84,86 @@ export function createWebUiReviewBootstrap(
 
       if (!resolved.context.hasExistingVerifiedBinding) {
         const allowCreate = input.allowAutoCreateProject ?? (deps.allowAutoCreateProject === true);
-        if (!allowCreate) {
-          return {
-            ok: false,
-            code: "webui_project_unbound",
-            message: `No existing verified WebUI Project binding exists for workspace project ${workspaceProjectId}${input.provider ? ` (provider=${input.provider})` : ""}. Attach an existing WebUI Project or enable auto-provisioning explicitly.`,
-          };
+        if (allowCreate) {
+          const ensured = await deps.webuiProjectService.ensureBinding({
+            workspaceProjectId,
+            provider: input.provider,
+            actingPrincipalId: input.operatorPrincipalId || undefined,
+            allowCreate: true,
+            requireProjectOnlyIsolation: true,
+          });
+          if (!ensured.ok) {
+            return { ok: false, code: ensured.code, message: ensured.message };
+          }
+          const validated = validateRouteProjectBinding({
+            database: deps.database,
+            bindingId: ensured.binding.id,
+            expectedBindingRevision: ensured.binding.revision,
+            expectedBrowserProfileId: ensured.binding.browserProfileId,
+            expectedWorkspaceProjectId: workspaceProjectId,
+            requireVerifiedIsolation: true,
+            requirePrivateSharing: true,
+          });
+          if (!validated.ok) {
+            return { ok: false, code: validated.code, message: validated.message };
+          }
+          bindingId = validated.binding.id;
+          bindingRevision = validated.binding.revision;
+          browserProfileId = validated.binding.browserProfileId;
+          provider = validated.binding.provider;
+          contextPolicyVersion = validated.binding.contextPolicyVersion;
+          contextPolicySha256 = validated.binding.contextPolicySha256;
+        } else {
+          // Unbound native_cdp policy:
+          // - `persistent_project_thread` requires a verified Project binding.
+          // - `isolated_review` (or omitted mode) is valid for any provider
+          //   supporting native review delivery once an owned provider-authenticated
+          //   browser profile resolves.
+          if (input.conversationMode === "persistent_project_thread") {
+            return {
+              ok: false,
+              code: "webui_project_unbound",
+              message: `No existing verified WebUI Project binding exists for workspace project ${workspaceProjectId}${input.provider ? ` (provider=${input.provider})` : ""}. Attach an existing WebUI Project or use isolated_review.`,
+            };
+          }
+          const capabilities = providers.getCapabilities(provider);
+          if (!capabilities?.supportsNativeReviewDelivery) {
+            return {
+              ok: false,
+              code: "provider_native_review_unsupported",
+              message: `WebUI provider "${provider}" does not support native_cdp review delivery.`,
+            };
+          }
+          if (input.conversationMode === "pinned_conversation" && !capabilities.supportsPinnedConversationBinding) {
+            return {
+              ok: false,
+              code: "provider_pinned_binding_unsupported",
+              message: `WebUI provider "${provider}" does not support pinned_conversation binding.`,
+            };
+          }
+          const profileRes = deps.webuiProjectService.resolveBrowserProfile(undefined, {
+            actingPrincipalId: input.operatorPrincipalId || undefined,
+            requireAuthenticated: true,
+            provider,
+          });
+          if (!profileRes.ok) {
+            return { ok: false, code: profileRes.code, message: profileRes.message };
+          }
+          browserProfileId = profileRes.profileId;
+          provider = profileRes.provider;
         }
-        const ensured = await deps.webuiProjectService.ensureBinding({
-          workspaceProjectId,
-          provider: input.provider,
-          actingPrincipalId: input.operatorPrincipalId || undefined,
-          allowCreate: true,
-          requireProjectOnlyIsolation: true,
-        });
-        if (!ensured.ok) {
-          return { ok: false, code: ensured.code, message: ensured.message };
-        }
-        const validated = validateRouteProjectBinding({
-          database: deps.database,
-          bindingId: ensured.binding.id,
-          expectedBindingRevision: ensured.binding.revision,
-          expectedBrowserProfileId: ensured.binding.browserProfileId,
-          expectedWorkspaceProjectId: workspaceProjectId,
-          requireVerifiedIsolation: true,
-          requirePrivateSharing: true,
-        });
-        if (!validated.ok) {
-          return { ok: false, code: validated.code, message: validated.message };
-        }
-        bindingId = validated.binding.id;
-        bindingRevision = validated.binding.revision;
-        browserProfileId = validated.binding.browserProfileId;
-        provider = validated.binding.provider;
-        contextPolicyVersion = validated.binding.contextPolicyVersion;
-        contextPolicySha256 = validated.binding.contextPolicySha256;
       }
 
-      if (!bindingId || bindingRevision === undefined || !browserProfileId || contextPolicyVersion === undefined || !contextPolicySha256) {
+      if (!browserProfileId) {
+        return {
+          ok: false,
+          code: "webui_profile_missing",
+          message: `No eligible browser profile resolved for workspace project ${workspaceProjectId} (provider=${provider}).`,
+        };
+      }
+
+      const hasProjectBinding = Boolean(bindingId);
+      if (hasProjectBinding && (bindingRevision === undefined || contextPolicyVersion === undefined || !contextPolicySha256)) {
         return {
           ok: false,
           code: "webui_project_binding_unavailable",
@@ -107,19 +171,34 @@ export function createWebUiReviewBootstrap(
         };
       }
 
-      const effectiveConversationMode = input.conversationMode
-        ?? (resolved.context.hasExistingVerifiedBinding
-          ? resolved.context.recommendedConversationMode
-          : "persistent_project_thread");
+      const effectiveConversationMode: WebUiConversationMode =
+        input.conversationMode
+        ?? resolveDefaultConversationMode({ transport: "native_cdp", hasProjectBinding });
 
-      // Item #5: Explicit pinned_conversation mode requires a verified pinnedTargetId
+      if (effectiveConversationMode === "persistent_project_thread" && !hasProjectBinding) {
+        return {
+          ok: false,
+          code: "webui_project_unbound",
+          message: `webuiConversationMode='persistent_project_thread' requires a verified WebUI Project binding for workspace project ${workspaceProjectId}.`,
+        };
+      }
+
+      // Explicit pinned_conversation mode requires a verified pinnedTargetId
       // BEFORE worker dispatch so the worker cannot finish before a pinned chat is bound.
       if (effectiveConversationMode === "pinned_conversation") {
+        const capabilities = providers.getCapabilities(provider);
+        if (!capabilities?.supportsPinnedConversationBinding) {
+          return {
+            ok: false,
+            code: "provider_pinned_binding_unsupported",
+            message: `WebUI provider "${provider}" does not support pinned_conversation binding.`,
+          };
+        }
         if (!input.pinnedTargetId?.trim()) {
           return {
             ok: false,
             code: "pinned_conversation_target_required",
-            message: "webuiConversationMode='pinned_conversation' requires pinnedTargetId bound to an existing conversation inside the WebUI Project before worker dispatch.",
+            message: "webuiConversationMode='pinned_conversation' requires pinnedTargetId bound to an existing conversation before worker dispatch.",
           };
         }
         if (!deps.reviewBrowserController) {
@@ -135,10 +214,10 @@ export function createWebUiReviewBootstrap(
         workspaceProjectId,
         provider,
         browserProfileId,
-        webuiProjectBindingId: bindingId,
-        webuiProjectBindingRevision: bindingRevision,
-        projectContextRevision: contextPolicyVersion,
-        projectContextSha256: contextPolicySha256,
+        ...(bindingId ? { webuiProjectBindingId: bindingId } : {}),
+        ...(bindingRevision !== undefined ? { webuiProjectBindingRevision: bindingRevision } : {}),
+        ...(contextPolicyVersion !== undefined ? { projectContextRevision: contextPolicyVersion } : {}),
+        ...(contextPolicySha256 ? { projectContextSha256: contextPolicySha256 } : {}),
         conversationMode: effectiveConversationMode,
         ...(input.pinnedTargetId?.trim() ? { pinnedTargetId: input.pinnedTargetId.trim() } : {}),
         operatorPrincipalId: input.operatorPrincipalId,
@@ -147,52 +226,53 @@ export function createWebUiReviewBootstrap(
       return { ok: true, plan };
     },
 
+    /**
+     * Compatibility facade delegating route + thread creation to the sole
+     * `ReviewRouteMaterializer` (`src/review-routing/materializer.ts`).
+     */
     async attachToWorkSession(workSessionId, plan, options) {
       const purpose = options?.purpose ?? "supervisor_transport";
-      const maxReviewRounds = options?.maxReviewRounds ?? (purpose === "review_loop" ? 5 : 10);
-      const route = deps.reviewRoutes.configure({
-        workSessionId,
-        ownerPrincipalId: plan.operatorPrincipalId || "owner",
-        ownerContextId: plan.ownerContextId || plan.operatorPrincipalId || "owner",
-        enabled: true,
-        mode: plan.conversationMode,
-        purpose,
-        maxReviewRounds,
-        settlementMode: options?.settlementMode ?? "reviewer_only",
-        deliveryTransport: "native_cdp",
-        browserProfileId: plan.browserProfileId,
-        webuiProvider: plan.provider,
-        webuiProjectBindingId: plan.webuiProjectBindingId,
-        webuiProjectBindingRevision: plan.webuiProjectBindingRevision,
-        ...(options?.skillId ? { skillId: options.skillId } : {}),
-        ...(options?.skillVersion ? { skillVersion: options.skillVersion } : {}),
-        ...(options?.skillConfigSha256 ? { skillConfigSha256: options.skillConfigSha256 } : {}),
-      });
-
-      const thread = deps.reviewThreads.ensureAutomatedTransportBinding({
-        routeId: route.id,
-        reviewerPrincipalId: "webui-reviewer",
-        browserProfileId: plan.browserProfileId,
-      });
-
-      if (plan.conversationMode === "pinned_conversation") {
-        if (!plan.pinnedTargetId || !deps.reviewBrowserController) {
-          throw new Error("pinned_conversation_target_required: cannot attach pinned loop without pinnedTargetId and browser controller.");
-        }
-        await deps.reviewBrowserController.bindConversation({
-          profileId: plan.browserProfileId,
-          reviewThreadId: thread.id,
-          targetId: plan.pinnedTargetId,
-          principalId: plan.operatorPrincipalId || "owner",
-        });
+      const maxReviewRounds = options?.maxReviewRounds ?? resolveDefaultMaxRounds(purpose);
+      const { route, thread } = await materializeReviewRoute(
+        {
+          database: deps.database,
+          reviewRoutes: deps.reviewRoutes,
+          reviewThreads: deps.reviewThreads,
+          reviewBrowserController: deps.reviewBrowserController,
+          providers,
+        },
+        {
+          workSessionId,
+          enabled: true,
+          ownerPrincipalId: plan.operatorPrincipalId || "owner",
+          ownerContextId: plan.ownerContextId || plan.operatorPrincipalId || "owner",
+          mode: plan.conversationMode,
+          purpose,
+          deliveryTransport: "native_cdp",
+          settlementMode: options?.settlementMode ?? "reviewer_only",
+          browserProfileId: plan.browserProfileId,
+          webuiProvider: plan.provider,
+          webuiProjectBindingId: plan.webuiProjectBindingId,
+          webuiProjectBindingRevision: plan.webuiProjectBindingRevision,
+          pinnedTargetId: plan.pinnedTargetId,
+          maxReviewRounds,
+          ...(options?.skillId ? { skillId: options.skillId } : {}),
+          ...(options?.skillVersion ? { skillVersion: options.skillVersion } : {}),
+          ...(options?.skillConfigSha256 ? { skillConfigSha256: options.skillConfigSha256 } : {}),
+          requireProfileOwnership: false,
+          attachThread: true,
+        },
+      );
+      if (!thread) {
+        throw new Error(`ReviewRouteMaterializer did not attach an automated review thread for route ${route.id}.`);
       }
       return {
         routeId: route.id,
         routeEpoch: route.routeEpoch,
         threadId: thread.id,
         provider: plan.provider,
-        webuiProjectBindingId: plan.webuiProjectBindingId,
-        webuiProjectBindingRevision: plan.webuiProjectBindingRevision,
+        ...(plan.webuiProjectBindingId ? { webuiProjectBindingId: plan.webuiProjectBindingId } : {}),
+        ...(plan.webuiProjectBindingRevision !== undefined ? { webuiProjectBindingRevision: plan.webuiProjectBindingRevision } : {}),
       };
     },
   };

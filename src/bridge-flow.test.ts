@@ -424,13 +424,23 @@ try {
   registerBridgeTools(reviewerServer as any, {
     ...config,
     principalRole: "reviewer",
-    connectionContext: { authenticatedPrincipalId: "test-reviewer", globalRecoveryCapability: true },
+    connectionContext: {
+      authenticatedPrincipalId: "test-reviewer",
+      transportSessionId: "mcp-reviewer-main",
+      mcpSessionId: "mcp-reviewer-main",
+      globalRecoveryCapability: true,
+    },
   });
   const reviewerOpenAIServer = fakeServer();
   registerBridgeTools(reviewerOpenAIServer as any, {
     ...config,
     principalRole: "reviewer",
-    connectionContext: { clientPlatformHint: "ChatGPT OpenAI" },
+    connectionContext: {
+      authenticatedPrincipalId: "test-reviewer-openai",
+      transportSessionId: "mcp-reviewer-openai",
+      mcpSessionId: "mcp-reviewer-openai",
+      clientPlatformHint: "ChatGPT OpenAI",
+    },
   });
   const reviewerOwnerAServer = fakeServer();
   registerBridgeTools(reviewerOwnerAServer as any, { ...config, principalRole: "reviewer", connectionContext: { trustedOwnerContextId: "v2:context:owner-a" } });
@@ -1758,11 +1768,11 @@ try {
       enabled: true, mode: "isolated_review", maxReviewRounds: 3,
       deliveryTransport: "native_cdp", browserProfileId: "reviewer-snapshot-profile",
     });
-    const activation = reviewThreads.createActivation({
-      routeId: deliveryRoute.id, ownerPrincipalId: "snapshot-owner", reviewerPrincipalId: "snapshot-reviewer",
-    });
-    const deliveryThread = reviewThreads.activate({
-      activationSecret: activation.activationSecret, principalId: "snapshot-reviewer", contextId: "snapshot-reviewer-context",
+    const deliveryThread = reviewThreads.ensureAutomatedTransportBinding({
+      routeId: deliveryRoute.id,
+      routeEpoch: deliveryRoute.routeEpoch,
+      reviewerPrincipalId: "webui-reviewer",
+      browserProfileId: "reviewer-snapshot-profile",
     });
     const snapshotSubmission = workSessions.getLatestSubmission(sessionId)!;
     const deliveryHandoff = reviewRoutes.createHandoff({
@@ -2361,7 +2371,6 @@ try {
     // live waiter so reviewer feedback drives the automation deterministically.
     await callReviewer("configure_review_loop", {
       workSessionId: sessionId, enabled: true, mode: "pinned_conversation", maxReviewRounds: 3,
-      pinnedConversationId: "unknown-owner",
     });
 
     // Round 1: submit S1, reviewer claims the handoff and requests changes.
@@ -2405,7 +2414,6 @@ claimResult = await callReviewer("claim_review_handoff", { handoffId: handoff.id
       enabled: true,
       mode: "pinned_conversation",
       maxReviewRounds: 4,
-      pinnedConversationId: "unknown-owner",
       expectedRevision: beforeExtension.revision,
     });
     assert.ok(!extension.isError, "the authorized route owner can explicitly extend the exhausted budget");

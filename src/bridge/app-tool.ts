@@ -9,7 +9,11 @@ import { mutationPrincipalId, runWithMutationReceipt } from "../mutation-receipt
 import type { BridgeConfig } from "./context.js";
 import { isAutomatedWebUiReviewer } from "./context.js";
 import { liveOwnerContextId } from "./shared.js";
-import { authorizeWebUiClientDelivery } from "../review-browser/turn-authority.js";
+import {
+  authorizeWebUiClientAgentMessageDelivery,
+  authorizeWebUiClientDelivery,
+  authorizeWebUiClientSupervisorDelivery,
+} from "../review-browser/turn-authority.js";
 import type { DurableTurnEnvelope } from "../review-browser/turn-authority.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/server";
@@ -61,33 +65,81 @@ export function registerMutationAppTool(
     const { clientMutationId, ...request } = input as { clientMutationId?: string } & Record<string, unknown>;
     const deliveryId = typeof input?.deliveryId === "string" ? input.deliveryId : undefined;
     const authenticatedPrincipalId = config.connectionContext?.authenticatedPrincipalId;
-    const deliveryScopedClient = name === "provide_review_feedback"
+    const deliveryScopedTool =
+      name === "provide_review_feedback"
+      || name === "resolve_agent_message"
+      || name === "submit_supervisor_decision";
+    const deliveryScopedClient = deliveryScopedTool
       && config.principalRole === "client"
       && typeof input?.settlementCapability === "string"
       && Boolean(deliveryId && authenticatedPrincipalId);
     let deliveryAuthority: { kind: "delivery_scoped_webui"; principalId: string; deliveryId: string; envelope: DurableTurnEnvelope } | undefined;
     if (deliveryScopedClient) {
-      if (!config.db || typeof input.sessionId !== "string" || typeof input.submissionId !== "string"
-        || typeof input.reviewEpoch !== "number" || typeof input.diffSha256 !== "string"
-        || typeof input.handoffId !== "string" || typeof input.routeEpoch !== "number") {
-        return {
-          content: [{ type: "text" as const, text: "Delivery-scoped feedback requires the exact session, submission, review epoch, diff hash, handoff, route epoch, and settlement capability." }],
-          isError: true as const,
-        };
+      let authorization;
+      if (name === "provide_review_feedback") {
+        if (!config.db || typeof input.sessionId !== "string" || typeof input.submissionId !== "string"
+          || typeof input.reviewEpoch !== "number" || typeof input.diffSha256 !== "string"
+          || typeof input.handoffId !== "string" || typeof input.routeEpoch !== "number") {
+          return {
+            content: [{ type: "text" as const, text: "Delivery-scoped feedback requires the exact session, submission, review epoch, diff hash, handoff, route epoch, and settlement capability." }],
+            isError: true as const,
+          };
+        }
+        authorization = authorizeWebUiClientDelivery({
+          database: config.db,
+          deliveryId,
+          settlementCapability: input.settlementCapability,
+          authenticatedPrincipalId,
+          workSessionId: input.sessionId,
+          submissionId: input.submissionId,
+          reviewEpoch: input.reviewEpoch,
+          diffSha256: input.diffSha256,
+          handoffId: input.handoffId,
+          routeEpoch: input.routeEpoch,
+          allowAlreadySettled: true,
+        });
+      } else if (name === "resolve_agent_message") {
+        if (!config.db || typeof input.sessionId !== "string" || typeof input.messageId !== "string") {
+          return {
+            content: [{ type: "text" as const, text: "Delivery-scoped agent message settlement requires exact sessionId, messageId, deliveryId, and settlementCapability." }],
+            isError: true as const,
+          };
+        }
+        authorization = authorizeWebUiClientAgentMessageDelivery({
+          database: config.db,
+          deliveryId,
+          settlementCapability: input.settlementCapability,
+          authenticatedPrincipalId,
+          workSessionId: input.sessionId,
+          messageId: input.messageId,
+          routeEpoch: typeof input.routeEpoch === "number" ? input.routeEpoch : undefined,
+          allowAlreadySettled: true,
+        });
+      } else {
+        if (!config.db || typeof input.decisionId !== "string") {
+          return {
+            content: [{ type: "text" as const, text: "Delivery-scoped supervisor settlement requires exact decisionId, deliveryId, and settlementCapability." }],
+            isError: true as const,
+          };
+        }
+        const decisionRow = config.modelDecisions?.getById(input.decisionId);
+        if (!decisionRow) {
+          return {
+            content: [{ type: "text" as const, text: `Supervisor decision ${input.decisionId} was not found.` }],
+            isError: true as const,
+          };
+        }
+        authorization = authorizeWebUiClientSupervisorDelivery({
+          database: config.db,
+          deliveryId,
+          settlementCapability: input.settlementCapability,
+          authenticatedPrincipalId,
+          workSessionId: decisionRow.workSessionId,
+          decisionId: decisionRow.id,
+          routeEpoch: typeof input.routeEpoch === "number" ? input.routeEpoch : undefined,
+          allowAlreadySettled: true,
+        });
       }
-      const authorization = authorizeWebUiClientDelivery({
-        database: config.db,
-        deliveryId,
-        settlementCapability: input.settlementCapability,
-        authenticatedPrincipalId,
-        workSessionId: input.sessionId,
-        submissionId: input.submissionId,
-        reviewEpoch: input.reviewEpoch,
-        diffSha256: input.diffSha256,
-        handoffId: input.handoffId,
-        routeEpoch: input.routeEpoch,
-        allowAlreadySettled: true,
-      });
       if (!authorization.ok) {
         return { content: [{ type: "text" as const, text: `Delivery authorization failed (${authorization.code}): ${authorization.message}` }], isError: true as const };
       }

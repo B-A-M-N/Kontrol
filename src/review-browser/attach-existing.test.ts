@@ -118,8 +118,8 @@ async function startFakeCdpServer() {
           result = { targetId: "bg-fresh-tab-1" };
         } else if (msg.method === "Runtime.evaluate") {
           const expression = String(msg.params?.expression ?? "");
-          result = expression.includes("authenticated: host === 'gemini.google.com'")
-            ? { result: { value: { url: "https://gemini.google.com/app", authenticated: true, login: false, verification: false } } }
+          result = expression.includes("host === 'gemini.google.com'")
+            ? { result: { value: { url: "https://gemini.google.com/app", composerVisible: true, signInLinkVisible: false, accountBadgePresent: true, login: false, verification: false } } }
             : {
               result: {
                 value: {

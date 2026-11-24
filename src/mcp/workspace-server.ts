@@ -453,6 +453,7 @@ export function createMcpServer(
       modelDecisions: db ? createSupervisorModelDecisionStore(db) : undefined,
       webuiProjectService,
       webuiReviewBootstrap,
+      webuiProviders: reviewBrowserController?.providers,
       onSupervisorResume,
       onScheduledJobCreated,
       agentMessages,

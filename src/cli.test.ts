@@ -733,3 +733,31 @@ for (const flag of ["-v", "--version"]) {
     rmSync(scratch, { recursive: true, force: true });
   }
 }
+
+// ── CLI `review-loop on --transport mcp_app` must reject explicitly ──
+{
+  const cliStateDir = mkdtempSync(join(tmpdir(), "kontrol-cli-review-loop-"));
+  try {
+    const cliResult = spawnSync(
+      process.execPath,
+      ["--import", "tsx", "src/cli.ts", "review-loop", "on", "--session", "wsess-cli-mcp", "--transport", "mcp_app"],
+      {
+        cwd: process.cwd(),
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          KONTROL_AUTH_MODE: "oauth",
+          KONTROL_OAUTH_OWNER_TOKEN: "test-owner-token-0123456789abcdef",
+          KONTROL_PUBLIC_BASE_URL: "https://example.test",
+          KONTROL_ALLOWED_ROOTS: cliStateDir,
+          KONTROL_STATE_DIR: cliStateDir,
+        },
+      },
+    );
+    assert.notEqual(cliResult.status, 0, "CLI review-loop --transport mcp_app must fail closed with non-zero exit");
+    const combined = `${cliResult.stdout ?? ""}\n${cliResult.stderr ?? ""}`;
+    assert.match(combined, /mcp_app_host_required/i, "CLI must explain mcp_app_host_required instead of fabricating cli:<id> context");
+  } finally {
+    rmSync(cliStateDir, { recursive: true, force: true });
+  }
+}

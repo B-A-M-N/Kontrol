@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../db/client.js";
 import { createReviewRouteStore } from "../review-handoff/route-store.js";
+import { createReviewThreadStore } from "./thread-store.js";
 
 const root = await mkdtemp(join(tmpdir(), "kontrol-installation-binding-"));
 try {
@@ -12,11 +13,18 @@ try {
   db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values (?, 'ws-inst', 'owner', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run("session-inst");
 
   const routesA = createReviewRouteStore(db, { installationId: "install-A" });
+  const threadsA = createReviewThreadStore(db);
   const route = routesA.configure({
     workSessionId: "session-inst", ownerPrincipalId: "owner", ownerContextId: "owner-context",
     enabled: true, mode: "pinned_conversation", maxReviewRounds: 3,
     deliveryTransport: "native_cdp", browserProfileId: "profile-inst",
     pinnedConversationId: "conv-1",
+  });
+  threadsA.ensureAutomatedTransportBinding({
+    routeId: route.id,
+    routeEpoch: route.routeEpoch,
+    reviewerPrincipalId: "webui-reviewer",
+    browserProfileId: "profile-inst",
   });
   assert.equal(routesA.getRouteBySession("session-inst")?.installationId, "install-A", "route persists the server-issued installation id");
 
@@ -50,10 +58,17 @@ try {
     db2.sqlite.prepare("insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values (?, '/tmp', 'active', 'checkout', 'false', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run("ws-legacy");
     db2.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values (?, 'ws-legacy', 'owner', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run("session-legacy");
     const legacyRoutes = createReviewRouteStore(db2); // no installation id: pre-binding instance
+    const legacyThreads = createReviewThreadStore(db2);
     const legacyRoute = legacyRoutes.configure({
       workSessionId: "session-legacy", ownerPrincipalId: "owner", ownerContextId: "owner-context",
       enabled: true, mode: "pinned_conversation", maxReviewRounds: 3,
       deliveryTransport: "native_cdp", browserProfileId: "profile-inst", pinnedConversationId: "conv-1",
+    });
+    legacyThreads.ensureAutomatedTransportBinding({
+      routeId: legacyRoute.id,
+      routeEpoch: legacyRoute.routeEpoch,
+      reviewerPrincipalId: "webui-reviewer",
+      browserProfileId: "profile-inst",
     });
     assert.equal(legacyRoutes.getRouteBySession("session-legacy")?.installationId, undefined, "no installation bound");
     const legacyHandoff = legacyRoutes.createHandoff({

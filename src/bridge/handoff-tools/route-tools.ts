@@ -11,8 +11,9 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import type { BridgeConfig } from "../context.js";
 import { registerMutationAppTool } from "../app-tool.js";
-import { forbidden, isReviewer, reviewClaimContextId, reviewOwnerContextId, reviewerThreadContextId, requireWorkSessionMutation, requireWorkSessionRead } from "../shared.js";
-import { configureAndAttachReviewRoute } from "../dispatch/review-route-activator.js";
+import { forbidden, isReviewer, resolveVerifiedReviewerContext, reviewClaimContextId, reviewOwnerContextId, reviewerThreadContextId, requireWorkSessionMutation, requireWorkSessionRead } from "../shared.js";
+import { materializeReviewRoute } from "../../review-routing/materializer.js";
+import { DEFAULT_REVIEW_LOOP_MAX_ROUNDS } from "../../review-routing/defaults.js";
 import { setRouteStatus } from "./shared.js";
 
 export function registerRouteTools(server: McpServer, config: BridgeConfig): void {
@@ -34,7 +35,7 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
         webuiProvider: z.string().optional(),
         webuiProjectBindingId: z.string().optional(),
         webuiProjectBindingRevision: z.number().int().positive().optional(),
-        maxReviewRounds: z.number().int().min(1).max(10).default(3),
+        maxReviewRounds: z.number().int().min(1).max(10).default(DEFAULT_REVIEW_LOOP_MAX_ROUNDS),
         pinnedConversationId: z.string().optional(),
         skillId: z.string().optional().describe("Governing review-loop skill identifier. All-or-nothing with skillVersion and skillConfigSha256; omit all three for a reviewer-asserted budget."),
         skillVersion: z.string().optional().describe("Governing skill version."),
@@ -75,12 +76,14 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
         const workSession = config.workSessions.get(workSessionId);
         const ownerPrincipalId = config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
         const ownerContextId = reviewOwnerContextId(config);
-        const activated = configureAndAttachReviewRoute(
+        const activated = await materializeReviewRoute(
           {
             database: config.db,
             reviewRoutes: routes,
             reviewThreads: config.reviewThreads,
             reviewBrowserProfiles: config.reviewBrowserController?.profiles,
+            reviewBrowserController: config.reviewBrowserController,
+            providers: config.webuiProviders,
             eventStore: config.eventStore,
           },
           {
@@ -90,6 +93,8 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
             ownerPrincipalId: config.principalId ?? ownerPrincipalId,
             ownerContextId,
             reviewerPrincipalId: ownerPrincipalId,
+            resolveVerifiedReviewerContext: (resolvedMode) =>
+              resolveVerifiedReviewerContext(config, resolvedMode),
             resolveReviewerContextId: (resolvedMode) =>
               reviewClaimContextId(config, resolvedMode) ?? reviewerThreadContextId(config) ?? ownerContextId,
             mode,

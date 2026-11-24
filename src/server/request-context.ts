@@ -81,6 +81,8 @@ export interface McpHttpDeps {
   readonly onWebUiModernCatalogEvent?: (event: {
     kind: "discovered_current" | "handshake_accepted" | "handshake_rejected";
     provider?: string;
+    settlementMode?: "reviewer_only" | "delivery_scoped_client";
+    authenticatedPrincipalId?: string;
     serverVersion: string;
     serverCatalogSha256?: string;
     toolCount?: number;

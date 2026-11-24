@@ -75,6 +75,8 @@ import { createAgentMessageManager } from "./agent-messages.js";
 import { createReviewWorkflowService } from "./review-workflow.js";
 import { createReviewRouteStore } from "./review-handoff/route-store.js";
 import { createReviewThreadStore } from "./review-thread/thread-store.js";
+import { createReviewerJobStore } from "./review-thread/reviewer-job-store.js";
+import { createSupervisorModelDecisionStore } from "./supervisor-model/decision-store.js";
 import { createApprovalRequestManager } from "./approval-requests.js";
 import { createReviewerBrowserProfileStore } from "./review-browser/profile-store.js";
 import { createMutationReceiptStore } from "./mutation-receipts.js";
@@ -346,14 +348,21 @@ try {
   // This mirrors the operator calling configure_review_loop(enabled=true)
   // before dispatching. Each fresh session starts at route epoch 1.
   function activateRoute(sessionId: string, ownerPrincipalId: string): void {
+    const ownerContextId = `principal:${ownerPrincipalId}|mcp-session:owner`;
     const route = reviewRoutes.configure({
       workSessionId: sessionId,
       ownerPrincipalId,
-      ownerContextId: `principal:${ownerPrincipalId}|mcp-session:owner`,
+      ownerContextId,
       enabled: true,
       mode: "isolated_review",
       maxReviewRounds: 3,
       deliveryTransport: "mcp_app",
+    });
+    reviewThreads.ensureInteractiveReviewThread({
+      routeId: route.id,
+      routeEpoch: route.routeEpoch,
+      reviewerPrincipalId: ownerPrincipalId,
+      reviewerContextId: ownerContextId,
     });
     assert.equal(route.status, "active", "review route activated");
   }
@@ -656,8 +665,12 @@ try {
       browserProfileId: profile.id,
       settlementMode: "delivery_scoped_client",
     });
-    const activation = reviewThreads.createActivation({ routeId: route.id, ownerPrincipalId: "browser-reviewer", reviewerPrincipalId: "browser-reviewer" });
-    const thread = reviewThreads.activate({ activationSecret: activation.activationSecret, principalId: "browser-reviewer", contextId: "browser-reviewer-context" });
+    const thread = reviewThreads.ensureAutomatedTransportBinding({
+      routeId: route.id,
+      routeEpoch: route.routeEpoch,
+      reviewerPrincipalId: "webui-reviewer",
+      browserProfileId: profile.id,
+    });
     const originalReviewChanges = reviewCheckpoints.reviewChanges;
     reviewCheckpoints.reviewChanges = async () => ({
       patch: "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-OLD\n+TEST_SECRET_MUST_NOT_REACH_CLOUD\n",
@@ -898,6 +911,148 @@ try {
     assert.equal(continuationManager.listForSession(sessionId).length, 0);
     await gatewayClient.close().catch(() => {});
     await gatewayServer.close().catch(() => {});
+  }
+
+  // ── Scenario H: Protocol-specific delivery-scoped client authority (agent_message, supervisor_decision, human_approval_notice) ──
+  {
+    const sessionId = createSession();
+    const profileStore = createReviewerBrowserProfileStore(db, join(root, "scoped-protocols-profile"));
+    const profile = profileStore.create({ id: "scoped-protocols-prof", ownerPrincipalId: "browser-reviewer" });
+    const route = reviewRoutes.configure({
+      workSessionId: sessionId,
+      ownerPrincipalId: "browser-reviewer",
+      ownerContextId: "browser-reviewer-owner",
+      enabled: true,
+      mode: "isolated_review",
+      purpose: "review_loop",
+      maxReviewRounds: 3,
+      deliveryTransport: "native_cdp",
+      browserProfileId: profile.id,
+      webuiProvider: "chatgpt",
+      settlementMode: "delivery_scoped_client",
+    });
+    const thread = reviewThreads.ensureAutomatedTransportBinding({
+      routeId: route.id,
+      routeEpoch: route.routeEpoch,
+      reviewerPrincipalId: "webui-reviewer",
+      browserProfileId: profile.id,
+    });
+    const principalId = "agentgateway-protocol-client";
+    const clientServer = new McpServer({ name: "agentgateway-protocol-client", version: "1.0.0" });
+    const clientConfig = {
+      ...config,
+      principalRole: "client" as const,
+      principalId,
+      connectionContext: { authenticatedPrincipalId: principalId, authenticatedRole: "client" },
+      mutationReceipts: createMutationReceiptStore(db),
+      reviewRoutes,
+      reviewThreads,
+      reviewBrowserJobs: createReviewerJobStore(db),
+      approvalRequests,
+      missionLedger,
+      supervisorRuns,
+      modelDecisions: createSupervisorModelDecisionStore(db),
+      liveWaiters,
+    } as BridgeConfig;
+    registerBridgeTools(clientServer, clientConfig);
+    registerPolicyTools(clientServer, {
+      requireApprovalPresentation: false,
+      eventStore,
+      policyEngine,
+      approvalRequests,
+      principalRole: "client",
+      principalId,
+      connectionContext: clientConfig.connectionContext as any,
+    });
+    const mcpClient = new Client({ name: "agentgateway-protocol-client", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([clientServer.connect(st), mcpClient.connect(ct)]);
+
+    // H1: Agent consultation (`kontrol.webui-agent-message.v1`) delivery capability
+    const consultationMsg = agentMessages.post({
+      workSessionId: sessionId,
+      kind: "clarification_request",
+      author: "worker",
+      title: "Need API choice",
+      body: "Should we keep v1 or v2?",
+      data: { expectsReply: true, resumeOnReply: true },
+    });
+    const queuedConsult = reviewThreads.queueAgentMessage({
+      threadId: thread.id,
+      agentMessageId: consultationMsg.id,
+      kind: "clarification_request",
+      title: consultationMsg.title,
+      body: consultationMsg.body,
+    })!;
+    const consultDeliveryId = "rturn-consult-h1";
+    const consultCap = Buffer.alloc(32, 37).toString("base64url");
+    const consultCapSha = createHash("sha256").update(consultCap).digest("hex");
+    const nowH = new Date().toISOString();
+    db.sqlite.prepare(`insert into review_browser_turns
+      (id, review_message_id, review_thread_id, route_epoch, profile_id, conversation_policy,
+       attempt_number, browser_generation, state, settlement_capability_sha256, prompt_sha256, created_at)
+      values (?, ?, ?, ?, ?, 'fresh', 1, ?, 'awaiting_feedback', ?, ?, ?)`)
+      .run(consultDeliveryId, queuedConsult.id, thread.id, route.routeEpoch, profile.id, profile.generation, consultCapSha, "a".repeat(64), nowH);
+
+    // Without capability -> forbidden!
+    const noCapResolve = await mcpClient.callTool({
+      name: "resolve_agent_message",
+      arguments: { sessionId, messageId: consultationMsg.id, deliveryId: consultDeliveryId, reply: "Use v2." },
+    });
+    assert.equal(noCapResolve.isError, true, "ordinary client cannot resolve agent message without settlementCapability");
+
+    // With exact consultation capability -> succeeds and records reply!
+    const okResolve = await mcpClient.callTool({
+      name: "resolve_agent_message",
+      arguments: {
+        sessionId,
+        messageId: consultationMsg.id,
+        deliveryId: consultDeliveryId,
+        routeEpoch: route.routeEpoch,
+        settlementCapability: consultCap,
+        reply: "Use v2.",
+      },
+    });
+    assert.ok(!okResolve.isError, `delivery-scoped consultation reply failed: ${JSON.stringify(okResolve.content)}`);
+    const consultTurnAfter = db.sqlite.prepare("select state from review_browser_turns where id = ?").get(consultDeliveryId) as { state: string };
+    assert.equal(consultTurnAfter.state, "settled", "delivery-scoped consultation reply settles exact browser turn");
+
+    // Protocol isolation: consultation capability MUST NOT work on human approval notice or supervisor decision!
+    const crossNotice = await mcpClient.callTool({
+      name: "acknowledge_human_approval_notice",
+      arguments: { deliveryId: consultDeliveryId, approvalId: consultationMsg.id, settlementCapability: consultCap },
+    });
+    assert.equal(crossNotice.isError, true, "agent_message capability cannot cross into human_approval_notice protocol");
+
+    // H2: Human approval notice (`kontrol.human-approval-notice.v1`) acknowledges notice ONLY (zero policy approval authority)
+    const approvalIdH = "appr-notice-h2";
+    const queuedNotice = reviewThreads.queueHumanApprovalNotice({
+      threadId: thread.id,
+      approvalId: approvalIdH,
+      title: "Run production check",
+    })!;
+    const noticeDeliveryId = "rturn-notice-h2";
+    const noticeCap = Buffer.alloc(32, 41).toString("base64url");
+    const noticeCapSha = createHash("sha256").update(noticeCap).digest("hex");
+    db.sqlite.prepare(`insert into review_browser_turns
+      (id, review_message_id, review_thread_id, route_epoch, profile_id, conversation_policy,
+       attempt_number, browser_generation, state, settlement_capability_sha256, prompt_sha256, created_at)
+      values (?, ?, ?, ?, ?, 'fresh', 1, ?, 'awaiting_feedback', ?, ?, ?)`)
+      .run(noticeDeliveryId, queuedNotice.id, thread.id, route.routeEpoch, profile.id, profile.generation, noticeCapSha, "b".repeat(64), nowH);
+
+    const okNotice = await mcpClient.callTool({
+      name: "acknowledge_human_approval_notice",
+      arguments: { deliveryId: noticeDeliveryId, approvalId: approvalIdH, settlementCapability: noticeCap },
+    });
+    assert.ok(!okNotice.isError, `delivery-scoped approval notice ack failed: ${JSON.stringify(okNotice.content)}`);
+    const policyAttempt = await mcpClient.callTool({
+      name: "provide_policy_approval",
+      arguments: { approvalId: approvalIdH, decision: "approve_once" },
+    });
+    assert.equal(policyAttempt.isError, true, "human approval notice capability NEVER grants policy approval authority");
+
+    await mcpClient.close().catch(() => {});
+    await clientServer.close().catch(() => {});
   }
 
   // ─── Final assertions ──────────────────────────────────────────────

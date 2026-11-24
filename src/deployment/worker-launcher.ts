@@ -10,7 +10,7 @@ import type {
   ExternalDeploymentWorkerLaunch,
   ServiceCommandDependencies,
   ServicePaths,
-} from "../service.js";
+} from "./types.js";
 
 export const SAFE_DEPLOYMENT_WORKER_ENV_KEYS = [
   "HOME",

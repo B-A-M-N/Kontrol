@@ -8,7 +8,7 @@ import { z } from "zod/v4";
 import type { BridgeConfig } from "../context.js";
 import { registerMutationAppTool } from "../app-tool.js";
 import { forbidden, isReviewer, reviewerThreadContextId } from "../shared.js";
-import { authorizeWebUiTurn } from "../../review-browser/turn-authority.js";
+import { authorizeWebUiClientApprovalNoticeDelivery, authorizeWebUiTurn } from "../../review-browser/turn-authority.js";
 import { ManualAuthenticationRequiredError } from "../../review-browser/browser-controller.js";
 
 export function registerReviewerBrowserTools(server: McpServer, config: BridgeConfig): void {
@@ -168,6 +168,7 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
       inputSchema: {
         deliveryId: z.string().min(1),
         approvalId: z.string().min(1),
+        settlementCapability: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional().describe("Opaque capability included only in the exact browser-delivered human-approval-notice packet. Authorizes notice acknowledgment ONLY (zero policy approval authority)."),
       },
       outputSchema: {
         deliveryId: z.string(),
@@ -177,25 +178,43 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
       _meta: {},
       annotations: { readOnlyHint: false },
     },
-    async ({ deliveryId, approvalId }: { deliveryId: string; approvalId: string }) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "acknowledge_human_approval_notice");
+    async ({ deliveryId, approvalId, settlementCapability }: { deliveryId: string; approvalId: string; settlementCapability?: string }) => {
+      const deliveryScopedClient = config.principalRole === "client" && Boolean(settlementCapability);
+      if (!deliveryScopedClient && !isReviewer(config.principalRole)) return forbidden(config.principalRole, "acknowledge_human_approval_notice");
       if (!config.db || !config.reviewBrowserJobs) {
         return { content: [{ type: "text" as const, text: "Review browser turn storage is unavailable." }], isError: true };
       }
-      const authz = authorizeWebUiTurn({
-        database: config.db,
-        attemptId: deliveryId,
-        authenticatedPrincipalId: config.principalId,
-        expectedProtocol: "kontrol.human-approval-notice.v1",
-        resourceId: approvalId,
-        allowAlreadySettled: true,
-      });
-      if (!authz.ok) {
-        return { content: [{ type: "text" as const, text: `${authz.code}: ${authz.message}` }], isError: true };
+      let routeEpoch: number;
+      if (deliveryScopedClient) {
+        const authz = authorizeWebUiClientApprovalNoticeDelivery({
+          database: config.db,
+          deliveryId,
+          settlementCapability,
+          authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+          approvalId,
+          allowAlreadySettled: true,
+        });
+        if (!authz.ok) {
+          return { content: [{ type: "text" as const, text: `${authz.code}: ${authz.message}` }], isError: true };
+        }
+        routeEpoch = authz.envelope.routeEpoch;
+      } else {
+        const authz = authorizeWebUiTurn({
+          database: config.db,
+          attemptId: deliveryId,
+          authenticatedPrincipalId: config.principalId,
+          expectedProtocol: "kontrol.human-approval-notice.v1",
+          resourceId: approvalId,
+          allowAlreadySettled: true,
+        });
+        if (!authz.ok) {
+          return { content: [{ type: "text" as const, text: `${authz.code}: ${authz.message}` }], isError: true };
+        }
+        routeEpoch = authz.routeEpoch;
       }
       const freshTargets = config.reviewBrowserJobs.settleForHumanApprovalNotice({
         approvalId,
-        routeEpoch: authz.routeEpoch,
+        routeEpoch,
       });
       for (const target of freshTargets) {
         await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);

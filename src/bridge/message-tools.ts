@@ -8,7 +8,7 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { isAutomatedWebUiReviewer } from "./context.js";
-import { authorizeWebUiTurn } from "../review-browser/turn-authority.js";
+import { authorizeWebUiClientAgentMessageDelivery, authorizeWebUiTurn } from "../review-browser/turn-authority.js";
 import { AGENT_MESSAGE_KINDS } from "../agent-messages.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { forbidden, isReviewer, requireWorkerDeliveryBinding, requireWorkSessionMutation, requireWorkSessionRead, workspaceAppModelAndAppMeta } from "./shared.js";
@@ -95,31 +95,53 @@ export function postReviewerMessageAuthority(
  */
 export async function resolveAgentMessageAuthority(
   config: BridgeConfig,
-  input: { sessionId: string; messageId: string; deliveryId?: string; reply?: string },
+  input: { sessionId: string; messageId: string; deliveryId?: string; settlementCapability?: string; routeEpoch?: number; reply?: string },
 ) {
-  const { sessionId, messageId, deliveryId, reply } = input;
-  if (!isReviewer(config.principalRole)) {
-    return forbidden(config.principalRole, "resolve_agent_message");
-  }
-  if (deliveryId || isAutomatedWebUiReviewer(config)) {
-    if (!deliveryId || !config.db) {
-      return { content: [{ type: "text" as const, text: "Forbidden: automated WebUI message settlement requires an exact deliveryId." }], isError: true as const };
+  const { sessionId, messageId, deliveryId, settlementCapability, routeEpoch, reply } = input;
+  const deliveryScopedClient = config.principalRole === "client" && Boolean(settlementCapability);
+  let resolvedPrincipalId = config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
+  if (deliveryScopedClient) {
+    if (!config.db || !deliveryId) {
+      return { content: [{ type: "text" as const, text: "Forbidden: delivery-scoped agent message settlement requires exact deliveryId and settlementCapability." }], isError: true as const };
     }
-    const turn = authorizeWebUiTurn({
+    const auth = authorizeWebUiClientAgentMessageDelivery({
       database: config.db,
-      attemptId: deliveryId,
+      deliveryId,
+      settlementCapability,
       authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
-      expectedProtocol: "kontrol.webui-agent-message.v1",
       workSessionId: sessionId,
-      resourceId: messageId,
+      messageId,
+      routeEpoch,
       allowAlreadySettled: true,
     });
-    if (!turn.ok) {
-      return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true as const };
+    if (!auth.ok) {
+      return { content: [{ type: "text" as const, text: `Forbidden (${auth.code}): ${auth.message}` }], isError: true as const };
     }
+    resolvedPrincipalId = config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? "delivery-scoped-client";
   } else {
-    const access = requireWorkSessionMutation(config, sessionId);
-    if (access) return access;
+    if (!isReviewer(config.principalRole)) {
+      return forbidden(config.principalRole, "resolve_agent_message");
+    }
+    if (deliveryId || isAutomatedWebUiReviewer(config)) {
+      if (!deliveryId || !config.db) {
+        return { content: [{ type: "text" as const, text: "Forbidden: automated WebUI message settlement requires an exact deliveryId." }], isError: true as const };
+      }
+      const turn = authorizeWebUiTurn({
+        database: config.db,
+        attemptId: deliveryId,
+        authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+        expectedProtocol: "kontrol.webui-agent-message.v1",
+        workSessionId: sessionId,
+        resourceId: messageId,
+        allowAlreadySettled: true,
+      });
+      if (!turn.ok) {
+        return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true as const };
+      }
+    } else {
+      const access = requireWorkSessionMutation(config, sessionId);
+      if (access) return access;
+    }
   }
   if (!config.agentMessages) {
     return { content: [{ type: "text" as const, text: "Agent-message store unavailable." }], isError: true as const };
@@ -134,7 +156,7 @@ export async function resolveAgentMessageAuthority(
         messageId,
         workSessionId: sessionId,
         body: reply,
-        reviewerPrincipalId: config.principalId ?? `role:${config.principalRole ?? "reviewer"}`,
+        reviewerPrincipalId: resolvedPrincipalId,
       });
       const accepted = acceptedResult.reply;
       const currentAttempt = existing.runId
@@ -278,7 +300,7 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
                 eventType: "reviewer.browser_turn.ready",
                 aggregateId: queued.id,
                 aggregateRevision: queued.revision,
-                payload: { messageId: queued.id, threadId: thread.id, profileId: route.browserProfileId, routeEpoch: route.routeEpoch, revision: queued.revision },
+                payload: { messageId: queued.id, threadId: thread.id, profileId: route.browserProfileId, provider: route.webuiProvider?.trim().toLowerCase() || "chatgpt", routeEpoch: route.routeEpoch, revision: queued.revision },
               });
               browserWakeQueued = true;
             }
@@ -403,6 +425,8 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
         sessionId: z.string().describe("Work session ID."),
         messageId: z.string().describe("The agent message to resolve."),
         deliveryId: z.string().min(1).optional().describe("Exact WebUI browser deliveryId when settling from an automated fresh/pinned WebUI turn."),
+        settlementCapability: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional().describe("Opaque capability included only in the exact browser-delivered agent-message packet. Valid only for that consultation delivery."),
+        routeEpoch: z.number().int().positive().optional().describe("Exact routeEpoch of the browser consultation delivery."),
         reply: z.string().optional().describe("Answer / resolution text sent back to the worker."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },

@@ -198,7 +198,49 @@ export function isReviewer(role?: PrincipalRole): boolean {
   return role === "reviewer";
 }
 
-export function liveConnectionIdentity(config: BridgeConfig): {
+import { isActionableReviewerContext, type VerifiedReviewerContext } from "../review-routing/defaults.js";
+
+export type ReviewerContextSource = Pick<
+  BridgeConfig,
+  "principalId" | "connectionContext" | "connectionConversationId" | "connectionMcpSessionId"
+>;
+
+/**
+ * Resolves a verified, authenticated interactive reviewer context strictly from
+ * the server's existing MCP connection-context machinery. Returns `undefined`
+ * whenever authentication is denied, missing, or non-interactive (never
+ * fabricating `"unknown-owner"` or inferring authority from string shape).
+ */
+export function resolveVerifiedReviewerContext(
+  config: ReviewerContextSource,
+  mode: "isolated_review" | "persistent_project_thread" | "pinned_conversation",
+): VerifiedReviewerContext | undefined {
+  if (config.connectionContext?.reviewerContextDenialReason) return undefined;
+  const principalId = livePrincipalId(config)?.trim();
+  if (!principalId) return undefined;
+  const trusted = config.connectionContext?.trustedOwnerContextId?.trim();
+  if (trusted && isActionableReviewerContext(trusted)) {
+    return { principalId, contextId: trusted, source: "trusted_owner", authenticated: true };
+  }
+  const transportSessionId = (config.connectionContext?.transportSessionId ?? config.connectionContext?.mcpSessionId ?? config.connectionMcpSessionId)?.trim();
+  if (transportSessionId) {
+    const contextId = mode === "pinned_conversation"
+      ? (liveOwnerContextId(config) ?? `principal:${principalId}|mcp-session:${transportSessionId}`)
+      : `principal:${principalId}|mcp-session:${transportSessionId}`;
+    if (isActionableReviewerContext(contextId)) {
+      return { principalId, contextId, source: "transport_session", authenticated: true };
+    }
+  }
+  if (mode === "pinned_conversation") {
+    const ownerCtx = liveOwnerContextId(config) ?? principalId;
+    if (isActionableReviewerContext(ownerCtx)) {
+      return { principalId, contextId: ownerCtx, source: "authenticated_principal", authenticated: true };
+    }
+  }
+  return undefined;
+}
+
+export function liveConnectionIdentity(config: ReviewerContextSource): {
   trustedOwnerContextId?: string;
   transportSessionId?: string;
   mcpSessionId?: string;
@@ -219,7 +261,7 @@ export function liveConnectionIdentity(config: BridgeConfig): {
  * Handoff claims and feedback-gate comparisons MUST use the same value, or a
  * claim made under one fallback can never satisfy the other's check.
  */
-export function reviewOwnerContextId(config: BridgeConfig): string {
+export function reviewOwnerContextId(config: ReviewerContextSource): string {
   return liveOwnerContextId(config) ?? config.principalId ?? "unknown-owner";
 }
 
@@ -228,7 +270,7 @@ export function reviewOwnerContextId(config: BridgeConfig): string {
  * session, not an upstream conversation ID. The latter is correlation data
  * supplied by the host and can be copied by another conversation.
  */
-export function reviewerThreadContextId(config: BridgeConfig): string | undefined {
+export function reviewerThreadContextId(config: ReviewerContextSource): string | undefined {
   if (config.connectionContext?.reviewerContextDenialReason) return undefined;
   const identity = liveConnectionIdentity(config);
   const principalId = identity.principalId?.trim();
@@ -241,19 +283,19 @@ export function reviewerThreadContextId(config: BridgeConfig): string | undefine
 }
 
 export function reviewClaimContextId(
-  config: BridgeConfig,
+  config: ReviewerContextSource,
   mode: "isolated_review" | "persistent_project_thread" | "pinned_conversation",
 ): string | undefined {
   return mode === "pinned_conversation" ? reviewOwnerContextId(config) : reviewerThreadContextId(config);
 }
 
-export function liveOwnerContextId(config: BridgeConfig): string | undefined {
+export function liveOwnerContextId(config: ReviewerContextSource): string | undefined {
   const identity = liveConnectionIdentity(config);
   return mcpOwnerContextId(identity);
 }
 
 /** Durable authenticated principal, distinct from transport/conversation scope. */
-export function livePrincipalId(config: BridgeConfig): string | undefined {
+export function livePrincipalId(config: ReviewerContextSource): string | undefined {
   return config.connectionContext?.authenticatedPrincipalId?.trim()
     || config.principalId?.trim();
 }

@@ -23,6 +23,8 @@ try {
     workSessionId: "session-review-mcp", ownerPrincipalId: "owner", ownerContextId: "owner-context",
     enabled: true, mode: "isolated_review", maxReviewRounds: 2,
   });
+  const activation = reviewThreads.createActivation({ routeId: route.id, ownerPrincipalId: "owner", reviewerPrincipalId: "reviewer" });
+  const activeThread = reviewThreads.activate({ activationSecret: activation.activationSecret, principalId: "reviewer", contextId: "principal:reviewer|mcp-session:review-mcp-session" });
   const handoff = reviewRoutes.createHandoff({
     routeId: route.id, workSessionId: route.workSessionId, submissionId: "submission-review-mcp",
     reviewEpoch: 1, snapshotKind: "git", snapshotRef: "snapshot-review-mcp", diffSha256: "diff-review-mcp", roundNumber: 1,
@@ -31,8 +33,6 @@ try {
   const payloadJson = JSON.stringify(packet);
   const payloadSha256 = createHash("sha256").update(payloadJson).digest("hex");
   reviewRoutes.setReviewPacket({ handoffId: handoff.id, payloadJson, payloadSha256 });
-  const activation = reviewThreads.createActivation({ routeId: route.id, ownerPrincipalId: "owner", reviewerPrincipalId: "reviewer" });
-  const activeThread = reviewThreads.activate({ activationSecret: activation.activationSecret, principalId: "reviewer", contextId: "principal:reviewer|mcp-session:review-mcp-session" });
 
   const createConnection = (principalId: string, conversationId: string, mcpSessionId: string) => {
     let workspaceResolvable = true;

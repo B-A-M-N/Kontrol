@@ -140,6 +140,29 @@ try {
     }), /delivery_scoped_client settlement requires native_cdp delivery and review_loop purpose/i);
   }
 
+  // P0 invariant: active mcp_app route without an active current-epoch thread
+  // MUST fail closed BEFORE incrementing admittedReviewRounds and NEVER
+  // fabricate a synthetic `kontrol_ui` / `pending_activation` thread.
+  assert.throws(
+    () => routes.createHandoff({
+      routeId: configured.id,
+      workSessionId: "wsess-route",
+      submissionId: "sub-1",
+      reviewEpoch: 1,
+      snapshotKind: "git",
+      snapshotRef: "ref-1",
+      diffSha256: "hash-1",
+      roundNumber: 1,
+    }),
+    /review_thread_missing_or_inactive/,
+  );
+  assert.equal(routes.getRouteBySession("wsess-route")!.admittedReviewRounds, 0, "failed handoff creation must not consume a review round");
+  assert.equal(threads.getForRoute(configured.id, configured.routeEpoch), undefined, "createHandoff must not fabricate a synthetic thread");
+
+  const activation = threads.createActivation({ routeId: configured.id, ownerPrincipalId: "user-a", reviewerPrincipalId: "user-b" });
+  const activated = threads.activate({ activationSecret: activation.activationSecret, principalId: "user-b", contextId: "review-context-b", hostKind: "chatgpt", hostConversationId: "chat-id-unverified" });
+  assert.equal(activated.status, "active");
+  assert.equal(activated.hostBindingVerified, false, "host conversation IDs remain correlation metadata");
   const h1 = routes.createHandoff({
     routeId: configured.id,
     workSessionId: "wsess-route",
@@ -151,10 +174,6 @@ try {
     roundNumber: 1,
   });
   assert.equal(h1.status, "awaiting_attachment");
-  const activation = threads.createActivation({ routeId: configured.id, ownerPrincipalId: "user-a", reviewerPrincipalId: "user-b" });
-  const activated = threads.activate({ activationSecret: activation.activationSecret, principalId: "user-b", contextId: "review-context-b", hostKind: "chatgpt", hostConversationId: "chat-id-unverified" });
-  assert.equal(activated.status, "active");
-  assert.equal(activated.hostBindingVerified, false, "host conversation IDs remain correlation metadata");
   const duplicate = routes.createHandoff({
       routeId: configured.id,
       workSessionId: "wsess-route",
@@ -327,11 +346,14 @@ try {
       workSessionId: "wsess-budget", ownerPrincipalId: "user-a", ownerContextId: "owner-a",
       enabled: true, mode: "isolated_review", maxReviewRounds: 2,
     });
+    const oldThread = threads.ensureInteractiveReviewThread({
+      routeId: first.id, routeEpoch: first.routeEpoch,
+      reviewerPrincipalId: "user-a", reviewerContextId: "owner-a",
+    });
     routes.createHandoff({
       routeId: first.id, workSessionId: "wsess-budget", submissionId: "bsub-1",
       reviewEpoch: 1, snapshotKind: "git", snapshotRef: "bref-1", diffSha256: "bhash-1", roundNumber: 1,
     });
-    const oldThread = threads.getForRoute(first.id, first.routeEpoch)!;
     assert.ok(oldThread, "first epoch owns a reviewer thread");
     const relocked = routes.configure({
       workSessionId: "wsess-budget", ownerPrincipalId: "user-a", ownerContextId: "owner-a",
@@ -341,11 +363,14 @@ try {
     assert.equal(relocked.maxReviewRounds, 4);
     assert.equal(threads.getById(oldThread.id)?.status, "closed", "a budget change closes the prior generation thread");
     assert.equal(relocked.admittedReviewRounds, 1, "admitted history survives the generation change");
+    const nextThread = threads.ensureInteractiveReviewThread({
+      routeId: relocked.id, routeEpoch: relocked.routeEpoch,
+      reviewerPrincipalId: "user-a", reviewerContextId: "owner-a",
+    });
     routes.createHandoff({
       routeId: relocked.id, workSessionId: "wsess-budget", submissionId: "bsub-2",
       reviewEpoch: 2, snapshotKind: "git", snapshotRef: "bref-2", diffSha256: "bhash-2", roundNumber: 2,
     });
-    const nextThread = threads.getForRoute(relocked.id, relocked.routeEpoch)!;
     assert.ok(nextThread && nextThread.id !== oldThread.id, "the new generation opens a fresh reviewer thread");
     assert.equal(nextThread.maxRounds, 4, "the fresh thread carries the new generation budget");
     // Same-value reconfiguration stays in place: no spurious generation.

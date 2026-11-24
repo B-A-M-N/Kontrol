@@ -1329,6 +1329,7 @@ export const reviewBrowserProfiles = sqliteTable("review_browser_profiles", {
   manualAuthProcessStartIdentity: text("manual_auth_process_start_identity"),
   manualAuthBootIdentity: text("manual_auth_boot_identity"),
   manualAuthGeneration: integer("manual_auth_generation"),
+  manualAuthProvider: text("manual_auth_provider"),
   browserProduct: text("browser_product"),
   remoteDebuggingEnabled: integer("remote_debugging_enabled", { mode: "boolean" }),
   browserLaunchDiagnostic: text("browser_launch_diagnostic"),

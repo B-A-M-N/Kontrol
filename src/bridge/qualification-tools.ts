@@ -271,31 +271,39 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       let threadId: string | undefined;
       let messageId: string | undefined;
       try {
-        const route = config.reviewRoutes.configure({
-          workSessionId: ws.id,
-          ownerPrincipalId: config.principalId ?? "reviewer",
-          ownerContextId,
-          enabled: true,
-          mode: verifiedBindingId ? "persistent_project_thread" : "isolated_review",
-          purpose: protocol === "kontrol.webui-supervisor-decision.v1" ? "supervisor_transport" : "review_loop",
-          deliveryTransport: "native_cdp",
-          settlementMode: protocol === "kontrol.review-browser-prompt.v1" ? "delivery_scoped_client" : "reviewer_only",
-          browserProfileId: resolvedProfile.profileId,
-          webuiProvider: effectiveProvider,
-          ...(verifiedBindingId ? {
-            webuiProjectBindingId: verifiedBindingId,
-            webuiProjectBindingRevision: verifiedBindingRevision,
-          } : {}),
-          maxReviewRounds: 2,
-        });
+        const { materializeReviewRoute } = await import("../review-routing/materializer.js");
+        const { route, thread } = await materializeReviewRoute(
+          {
+            database: config.db,
+            reviewRoutes: config.reviewRoutes,
+            reviewThreads: config.reviewThreads,
+            reviewBrowserController: config.reviewBrowserController,
+            eventStore: config.eventStore,
+          },
+          {
+            workSessionId: ws.id,
+            enabled: true,
+            ownerPrincipalId: config.principalId ?? "reviewer",
+            ownerContextId,
+            mode: verifiedBindingId ? "persistent_project_thread" : "isolated_review",
+            purpose: protocol === "kontrol.webui-supervisor-decision.v1" ? "supervisor_transport" : "review_loop",
+            deliveryTransport: "native_cdp",
+            settlementMode: protocol === "kontrol.review-browser-prompt.v1" ? "delivery_scoped_client" : "reviewer_only",
+            browserProfileId: resolvedProfile.profileId,
+            webuiProvider: effectiveProvider,
+            ...(verifiedBindingId ? {
+              webuiProjectBindingId: verifiedBindingId,
+              webuiProjectBindingRevision: verifiedBindingRevision,
+            } : {}),
+            maxReviewRounds: 2,
+            requireProfileOwnership: false,
+            attachThread: true,
+          },
+        );
         routeId = route.id;
-
-        const thread = config.reviewThreads.ensureAutomatedTransportBinding({
-          routeId: route.id,
-          routeEpoch: route.routeEpoch,
-          reviewerPrincipalId: "webui-reviewer",
-          browserProfileId: resolvedProfile.profileId,
-        });
+        if (!thread) {
+          throw new Error(`Qualification fixture route ${route.id} failed to attach an automated review thread.`);
+        }
         threadId = thread.id;
 
         let queuedMessage: { id: string; revision: number } | undefined;

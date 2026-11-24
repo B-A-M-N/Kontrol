@@ -1032,20 +1032,22 @@ try {
         async send(method: string, params: Record<string, unknown> = {}) {
           if (method !== "Runtime.evaluate") return {};
           const expression = String(params.expression ?? "");
-          if (expression.includes("authenticated: host === 'gemini.google.com'")) {
-            return { result: { value: { url: "https://gemini.google.com/app", authenticated: true, login: false, verification: false } } };
+          if (expression.includes("composerVisible: host === 'gemini.google.com'")) {
+            return { result: { value: { url: "https://gemini.google.com/app", composerVisible: true, signInLinkVisible: false, accountBadgePresent: true, login: false, verification: false } } };
           }
-          if (expression.includes("url:location.href,generating:[")) {
+          if (expression.includes("generating: stops.length > 0") && expression.includes("users: document.querySelectorAll") && !expression.includes("model-response")) {
+            return { result: { value: { url: "https://gemini.google.com/app", users: 0, generating: false } } };
+          }
+          if (expression.includes("generating: stops.length > 0") && !expression.includes("model-response")) {
             return { result: { value: { url: "https://gemini.google.com/app/gemini1234", generating: false } } };
           }
           if (expression.includes("assistants:document.querySelectorAll")) {
             return { result: { value: { users: 0, assistants: 0 } } };
           }
-          if (expression.includes("return {status:'prepared'}")) return { result: { value: { status: "prepared" } } };
+          if (expression.includes("'prepared'")) return { result: { value: { status: "prepared" } } };
           if (expression.includes("prompt_entry_unconfirmed")) return { result: { value: { status: "sent" } } };
           if (expression.includes("lastUserText")) return { result: { value: { url: "https://gemini.google.com/app/gemini1234", users: 1, lastUserText: "review this exact packet" } } };
-          if (expression.includes("users:document.querySelectorAll")) return { result: { value: { users: 0 } } };
-          if (expression.includes("assistants:responses.length")) return { result: { value: { generating: false, users: 1, assistants: 1, text: "review response" } } };
+          if (expression.includes("assistants: responses.length")) return { result: { value: { generating: false, users: 1, assistants: 1, text: "review response" } } };
           return { result: { value: {} } };
         },
       } as unknown as CdpClient,

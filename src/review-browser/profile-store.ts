@@ -25,6 +25,7 @@ export interface ReviewerBrowserProfile {
   manualAuthProcessStartIdentity?: string;
   manualAuthBootIdentity?: string;
   manualAuthGeneration?: number;
+  manualAuthProvider?: string;
   browserProduct?: string;
   remoteDebuggingEnabled?: boolean;
   browserLaunchDiagnostic?: string;
@@ -62,6 +63,7 @@ function fromRow(row: typeof reviewBrowserProfiles.$inferSelect): ReviewerBrowse
     manualAuthProcessStartIdentity: row.manualAuthProcessStartIdentity ?? undefined,
     manualAuthBootIdentity: row.manualAuthBootIdentity ?? undefined,
     manualAuthGeneration: row.manualAuthGeneration ?? undefined,
+    manualAuthProvider: row.manualAuthProvider ?? undefined,
     browserProduct: row.browserProduct ?? undefined,
     remoteDebuggingEnabled: row.remoteDebuggingEnabled ?? undefined,
     browserLaunchDiagnostic: row.browserLaunchDiagnostic ?? undefined,
@@ -122,7 +124,8 @@ export interface ReviewerBrowserProfileStore {
   transition(input: {
     profileId: string; expectedGeneration: number; status: ReviewerBrowserProfileStatus;
     mode?: ReviewerBrowserMode; authState?: ReviewerBrowserAuthState; verified?: boolean; browserReady?: boolean;
-    manualAuthOwner?: { pid: number; generation: number; processStartIdentity?: string; bootIdentity?: string };
+    manualAuthOwner?: { pid: number; generation: number; processStartIdentity?: string; bootIdentity?: string; provider?: string };
+    manualAuthProvider?: string | null;
     clearManualAuthOwner?: boolean;
     browserLaunch?: { product: string; remoteDebuggingEnabled: boolean; diagnostic?: string };
   }): ReviewerBrowserProfile;
@@ -348,6 +351,7 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
           manualAuthProcessStartIdentity: null,
           manualAuthBootIdentity: null,
           manualAuthGeneration: null,
+          manualAuthProvider: null,
           updatedAt: now,
         }).where(and(
           eq(reviewBrowserProfiles.id, current.id),
@@ -488,11 +492,19 @@ export function createReviewerBrowserProfileStore(database: DatabaseHandle, stat
           manualAuthProcessStartIdentity: null,
           manualAuthBootIdentity: null,
           manualAuthGeneration: null,
+          manualAuthProvider: input.manualAuthProvider !== undefined ? input.manualAuthProvider : null,
         } : input.manualAuthOwner ? {
           manualAuthPid: input.manualAuthOwner.pid,
           manualAuthProcessStartIdentity: input.manualAuthOwner.processStartIdentity ?? null,
           manualAuthBootIdentity: input.manualAuthOwner.bootIdentity ?? null,
           manualAuthGeneration: input.manualAuthOwner.generation,
+          ...(input.manualAuthOwner.provider !== undefined
+            ? { manualAuthProvider: input.manualAuthOwner.provider }
+            : input.manualAuthProvider !== undefined
+              ? { manualAuthProvider: input.manualAuthProvider }
+              : {}),
+        } : input.manualAuthProvider !== undefined ? {
+          manualAuthProvider: input.manualAuthProvider,
         } : {}),
         updatedAt: now,
       }).where(and(eq(reviewBrowserProfiles.id, current.id), eq(reviewBrowserProfiles.generation, current.generation))).run();

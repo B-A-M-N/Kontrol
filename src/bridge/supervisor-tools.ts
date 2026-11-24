@@ -20,7 +20,7 @@ import { registerMutationAppTool } from "./app-tool.js";
 import { forbidden, isReviewer, requireWorkSessionMutation, workspaceAppModelAndAppMeta } from "./shared.js";
 import { parseCloudSupervisorDecision } from "../supervisor-model/schema.js";
 import { CLOUD_SUPERVISOR_SYSTEM_INSTRUCTIONS } from "../supervisor-model/packet.js";
-import { authorizeWebUiTurn } from "../review-browser/turn-authority.js";
+import { authorizeWebUiClientSupervisorDelivery, authorizeWebUiTurn } from "../review-browser/turn-authority.js";
 import { evaluateSupervisorMutationAuthority } from "../supervisor/action-authority.js";
 import { normalizeWorkspaceSnapshotIdentity } from "../review-checkpoints.js";
 
@@ -38,6 +38,8 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       inputSchema: {
         decisionId: z.string().min(1),
         deliveryId: z.string().min(1),
+        settlementCapability: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional().describe("Opaque capability included only in the exact browser-delivered supervisor decision packet. Valid only for that delivery."),
+        routeEpoch: z.number().int().positive().optional().describe("Exact routeEpoch of the supervisor delivery."),
       },
       outputSchema: {
         decisionId: z.string(),
@@ -55,8 +57,9 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       _meta: {},
       annotations: { readOnlyHint: true },
     },
-    async ({ decisionId, deliveryId }) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "get_supervisor_decision_input");
+    async ({ decisionId, deliveryId, settlementCapability, routeEpoch }) => {
+      const deliveryScopedClient = config.principalRole === "client" && Boolean(settlementCapability);
+      if (!deliveryScopedClient && !isReviewer(config.principalRole)) return forbidden(config.principalRole, "get_supervisor_decision_input");
       if (!config.modelDecisions || !config.missionLedger || !config.supervisorRuns) {
         return { content: [{ type: "text" as const, text: "Supervisor decision subsystems are unavailable." }], isError: true };
       }
@@ -67,16 +70,34 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       if (!config.db) {
         return { content: [{ type: "text" as const, text: "Database handle is required for WebUI turn authority." }], isError: true };
       }
-      const turn = authorizeWebUiTurn({
-        database: config.db,
-        attemptId: deliveryId,
-        authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
-        expectedProtocol: "kontrol.webui-supervisor-decision.v1",
-        workSessionId: existing.workSessionId,
-        resourceId: existing.id,
-      });
-      if (!turn.ok) {
-        return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true };
+      let attemptIdForReceipt: string;
+      if (deliveryScopedClient) {
+        const auth = authorizeWebUiClientSupervisorDelivery({
+          database: config.db,
+          deliveryId,
+          settlementCapability,
+          authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+          workSessionId: existing.workSessionId,
+          decisionId: existing.id,
+          routeEpoch,
+        });
+        if (!auth.ok) {
+          return { content: [{ type: "text" as const, text: `Forbidden (${auth.code}): ${auth.message}` }], isError: true };
+        }
+        attemptIdForReceipt = auth.envelope.attemptId;
+      } else {
+        const turn = authorizeWebUiTurn({
+          database: config.db,
+          attemptId: deliveryId,
+          authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+          expectedProtocol: "kontrol.webui-supervisor-decision.v1",
+          workSessionId: existing.workSessionId,
+          resourceId: existing.id,
+        });
+        if (!turn.ok) {
+          return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true };
+        }
+        attemptIdForReceipt = turn.attemptId;
       }
 
       // P0: Load the EXACT immutable persisted canonical input (never rebuild
@@ -112,7 +133,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       // Persist durable input-delivery receipt bound to this exact attempt and SHA.
       config.modelDecisions.recordInputDelivery(existing.id, {
         inputSha256: existing.inputSha256,
-        attemptId: turn.attemptId,
+        attemptId: attemptIdForReceipt,
       });
 
       let canonicalPayload: unknown;
@@ -129,7 +150,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
         }],
         structuredContent: {
           decisionId: existing.id,
-          deliveryId: turn.attemptId,
+          deliveryId: attemptIdForReceipt,
           workSessionId: existing.workSessionId,
           inputSha256: existing.inputSha256,
           supervisorRevision: existing.supervisorRevision,
@@ -153,6 +174,8 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       inputSchema: {
         decisionId: z.string().min(1),
         deliveryId: z.string().min(1),
+        settlementCapability: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional().describe("Opaque capability included only in the exact browser-delivered supervisor decision packet. Valid only for that delivery."),
+        routeEpoch: z.number().int().positive().optional().describe("Exact routeEpoch of the supervisor delivery."),
         inputSha256: z.string().min(1),
         supervisorRevision: z.number().int().positive(),
         submissionId: z.string().min(1),
@@ -178,7 +201,8 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
     },
     config,
     async (input) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "submit_supervisor_decision");
+      const deliveryScopedClient = config.principalRole === "client" && Boolean(input.settlementCapability);
+      if (!deliveryScopedClient && !isReviewer(config.principalRole)) return forbidden(config.principalRole, "submit_supervisor_decision");
       if (!config.modelDecisions) {
         return { content: [{ type: "text" as const, text: "Supervisor decision store is unavailable." }], isError: true };
       }
@@ -191,17 +215,39 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       }
 
       // P0-2 (fresh context authority): authorize the exact durable browser turn.
-      const turn = authorizeWebUiTurn({
-        database: config.db,
-        attemptId: input.deliveryId,
-        authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
-        expectedProtocol: "kontrol.webui-supervisor-decision.v1",
-        workSessionId: existing.workSessionId,
-        resourceId: existing.id,
-        allowAlreadySettled: existing.dispatchState === "completed",
-      });
-      if (!turn.ok) {
-        return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true };
+      let authorizedAttemptId: string;
+      let authorizedRouteEpoch: number | undefined;
+      if (deliveryScopedClient) {
+        const auth = authorizeWebUiClientSupervisorDelivery({
+          database: config.db,
+          deliveryId: input.deliveryId,
+          settlementCapability: input.settlementCapability,
+          authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+          workSessionId: existing.workSessionId,
+          decisionId: existing.id,
+          routeEpoch: input.routeEpoch,
+          allowAlreadySettled: existing.dispatchState === "completed",
+        });
+        if (!auth.ok) {
+          return { content: [{ type: "text" as const, text: `Forbidden (${auth.code}): ${auth.message}` }], isError: true };
+        }
+        authorizedAttemptId = auth.envelope.attemptId;
+        authorizedRouteEpoch = auth.envelope.routeEpoch;
+      } else {
+        const turn = authorizeWebUiTurn({
+          database: config.db,
+          attemptId: input.deliveryId,
+          authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+          expectedProtocol: "kontrol.webui-supervisor-decision.v1",
+          workSessionId: existing.workSessionId,
+          resourceId: existing.id,
+          allowAlreadySettled: existing.dispatchState === "completed",
+        });
+        if (!turn.ok) {
+          return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true };
+        }
+        authorizedAttemptId = turn.attemptId;
+        authorizedRouteEpoch = turn.routeEpoch;
       }
 
       // Exact state binding: reject stale tabs, wrong submissions, or superseded decisions.
@@ -251,7 +297,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       const phaseDecision = evaluateSupervisorMutationAuthority({
         run: currentRun,
         session: currentSession,
-        actorKind: resolveSupervisorActorKind(config),
+        actorKind: deliveryScopedClient ? "webui_automation" : resolveSupervisorActorKind(config),
         mutation: "semantic_decision",
       });
       if (!phaseDecision.allowed) {
@@ -263,12 +309,12 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       if (parsed.decision.decision === "approval_pending") {
         if (
           existing.inputDeliveredSha256 !== existing.inputSha256
-          || existing.inputDeliveryAttemptId !== turn.attemptId
+          || existing.inputDeliveryAttemptId !== authorizedAttemptId
         ) {
           return {
             content: [{
               type: "text" as const,
-              text: `Approval rejected (fail-closed): exact canonical input was not durably delivered for delivery ${turn.attemptId}. Call get_supervisor_decision_input first.`,
+              text: `Approval rejected (fail-closed): exact canonical input was not durably delivered for delivery ${authorizedAttemptId}. Call get_supervisor_decision_input first.`,
             }],
             isError: true,
           };
@@ -291,7 +337,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       const commitResult = config.modelDecisions.commitDecision({
         id: existing.id,
         expectedStates: ["pending", "dispatched"],
-        providerResponseId: turn.attemptId,
+        providerResponseId: authorizedAttemptId,
         responseSha256,
         normalizedDecision: parsed.decision,
       });
@@ -310,7 +356,10 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
 
       // Settle any active WebUI browser turn for this decision and close its
       // fresh tab ONLY now that authoritative durable settlement is committed.
-      const freshTargets = config.reviewBrowserJobs?.settleForSupervisorDecision({ decisionId: existing.id }) ?? [];
+      const freshTargets = config.reviewBrowserJobs?.settleForSupervisorDecision({
+        decisionId: existing.id,
+        ...(authorizedRouteEpoch !== undefined ? { routeEpoch: authorizedRouteEpoch } : {}),
+      }) ?? [];
       for (const target of freshTargets) {
         await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
       }
@@ -320,7 +369,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
         sessionId: existing.workSessionId,
         payload: {
           decisionId: existing.id,
-          deliveryId: turn.attemptId,
+          deliveryId: authorizedAttemptId,
           supervisorRunId: existing.supervisorRunId,
           supervisorRevision: existing.supervisorRevision,
           submissionId: existing.submissionId,

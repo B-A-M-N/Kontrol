@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../db/client.js";
 import { createReviewRouteStore } from "../review-handoff/route-store.js";
+import { createReviewThreadStore } from "../review-thread/thread-store.js";
 import { InMemoryTransport, McpServer } from "@modelcontextprotocol/server";
 import { Client } from "@modelcontextprotocol/client";
 import { registerHandoffTools } from "./handoff-tools.js";
@@ -23,6 +24,7 @@ try {
     .prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values ('wsess-handoff', 'ws-handoff', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
     .run();
   const routes = createReviewRouteStore(db);
+  const realThreads = createReviewThreadStore(db);
   const ownerContextId = mcpOwnerContextId({ mcpSessionId: "mcp-reviewer-1", principalId: "user-a" })!;
   const route = routes.configure({
     workSessionId: "wsess-handoff",
@@ -32,6 +34,12 @@ try {
     mode: "pinned_conversation",
     maxReviewRounds: 3,
     pinnedConversationId: ownerContextId,
+  });
+  realThreads.ensureInteractiveReviewThread({
+    routeId: route.id,
+    routeEpoch: route.routeEpoch,
+    reviewerPrincipalId: "user-a",
+    reviewerContextId: ownerContextId,
   });
   const handoff = routes.createHandoff({
     routeId: route.id,
