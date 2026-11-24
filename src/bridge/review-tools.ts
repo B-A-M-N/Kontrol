@@ -710,12 +710,20 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
                 allowedNextActions,
                 acceptIncompleteCoverage,
               };
+              const routeRow = config.reviewRoutes?.getRouteBySession(sessionId);
+              const commitPrincipal = deliveryScopedClient
+                ? (config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? reviewerPrincipalId)
+                : reviewerPrincipalId;
+              const observedConnector = config.connectionContext?.connectorIdentity?.trim()
+                || (deliveryScopedClient ? commitPrincipal : `webui-reviewer:${routeRow?.webuiProvider ?? "chatgpt"}`);
               recordDeliverySettlementCommit(config.db!, {
                 deliveryId,
                 protocol: "kontrol.review-browser-prompt.v1",
-                principalId: deliveryScopedClient
-                  ? (config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? reviewerPrincipalId)
-                  : reviewerPrincipalId,
+                authorityKind: deliveryScopedClient ? "delivery_scoped_client" : "authenticated_reviewer",
+                principalId: commitPrincipal,
+                connectorIdentity: observedConnector,
+                provider: routeRow?.webuiProvider ?? "chatgpt",
+                settlementMode: routeRow?.settlementMode ?? (deliveryScopedClient ? "delivery_scoped_client" : "reviewer_only"),
                 ...(settlementCapability ? { capabilitySha256: sha256Hex(settlementCapability) } : {}),
                 normalizedRequestSha256: hashNormalizedSettlementRequest("provide_review_feedback", normalizedInput),
                 resourceId: handoffId ?? committed.handoffId ?? targetSubmissionId,

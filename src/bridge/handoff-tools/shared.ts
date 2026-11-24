@@ -19,6 +19,17 @@ export async function setRouteStatus(
   if (access) return access;
   if (!routes) return { content: [{ type: "text" as const, text: "Review routing is unavailable." }], isError: true };
   try {
+    if (status === "active") {
+      const currentRoute = routes.getRouteBySession(workSessionId);
+      if (currentRoute?.deliveryTransport === "native_cdp" && currentRoute.mode === "pinned_conversation") {
+        const currentThread = config.reviewThreads?.getForRoute(currentRoute.id, currentRoute.routeEpoch);
+        if (!currentThread || currentThread.conversationBindingStatus !== "bound") {
+          throw new Error(
+            `route_activation_incomplete: Pinned route ${currentRoute.id} has incomplete binding (${currentThread?.conversationBindingStatus ?? "missing"}); use pinned activation recovery instead of raw resume.`,
+          );
+        }
+      }
+    }
     const route = routes.setStatus({ workSessionId, expectedRevision, status });
     config.eventStore.appendEvent({
       type: "review.route.status_changed",

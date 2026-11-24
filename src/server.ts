@@ -116,7 +116,11 @@ import { createApprovalRequestManager } from "./approval-requests.js";
 import { createApprovalAttentionDispatcher } from "./approval-attention/dispatcher.js";
 import { createMissionLedger } from "./mission-ledger.js";
 import { createAgentMessageManager } from "./agent-messages.js";
-import { createMutationReceiptStore, type MutationReceiptStore } from "./mutation-receipts.js";
+import {
+  createMutationReceiptStore,
+  createRuntimeLockGenerationLiveness,
+  type MutationReceiptStore,
+} from "./mutation-receipts.js";
 import { DEVDESKTOP_WORKSPACE_APP_URI, LEGACY_WORKSPACE_APP_URI, OPENAI_WORKSPACE_APP_URI, WORKSPACE_APP_BUILD_ID, WORKSPACE_APP_HTML, WORKSPACE_APP_URI, workspaceAppResourceKind, workspaceAppResourceMeta, workspaceAppToolMeta } from "./workspace-app-resource.js";
 import { createRuntimeIdentityRecord, readBuildIdentity, readRuntimeIdentity, removeRuntimeIdentity, writeRuntimeIdentity } from "./runtime-identity.js";
 import { acquireRuntimeLock, assertRuntimeLock, releaseRuntimeLock, runtimeLockPath, type RuntimeLockHandle } from "./runtime-lock.js";
@@ -360,6 +364,9 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   const qualificationEvidence = new McpQualificationEvidenceJournal(db.sqlite);
   const mutationReceipts = createMutationReceiptStore(db, {
     runtimeGenerationId: config.launchGenerationId,
+    ...(config.launchGenerationId
+      ? { isGenerationAlive: createRuntimeLockGenerationLiveness(config.stateDir, config.launchGenerationId) }
+      : {}),
   });
   const workspaceStore = createWorkspaceStore(db);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
@@ -705,6 +712,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     reviewThreads,
     reviewBrowserController,
     providers: webuiProviders,
+    resolveDefaultReturnPath: (prov) => resolveConfiguredWebUiReturnPath(config, prov),
     allowAutoCreateProject: process.env.KONTROL_WEBUI_AUTO_CREATE_PROJECT === "1",
   });
   let reviewerTurnDispatcherRef: { drainOnce: () => Promise<unknown> } | undefined;
@@ -736,14 +744,17 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       const route = reviewRoutes.getRouteBySession(workSessionId);
       if (!route || route.deliveryTransport !== "native_cdp") return undefined;
       const routeProvider = route.webuiProvider ?? "chatgpt";
-      const configured = resolveConfiguredWebUiReturnPath(config, routeProvider);
+      const hasPersistedReturnPath = Boolean(route.expectedReturnPathPrincipalId || route.expectedConnectorIdentity);
+      const legacyFallback = hasPersistedReturnPath
+        ? undefined
+        : resolveConfiguredWebUiReturnPath(config, routeProvider);
       return resolveReviewReturnPathIdentity({
         provider: routeProvider,
         settlementMode: route.settlementMode,
         purpose: route.purpose,
         ...(route.settlementMode === "delivery_scoped_client" ? {
-          authenticatedPrincipalId: route.expectedReturnPathPrincipalId ?? configured.authenticatedPrincipalId,
-          connectorIdentity: route.expectedConnectorIdentity ?? configured.connectorIdentity,
+          authenticatedPrincipalId: route.expectedReturnPathPrincipalId ?? legacyFallback?.authenticatedPrincipalId,
+          connectorIdentity: route.expectedConnectorIdentity ?? legacyFallback?.connectorIdentity,
         } : {}),
       });
     },

@@ -1,14 +1,8 @@
 /**
- * ReviewRouteMaterializer — THE SOLE public cross-aggregate orchestration
- * entry point for materializing durable `review_routes` + `review_threads`
- * topology.
- *
- * Internal responsibilities are decomposed into single-purpose modules:
- *   - `spec.ts`: discriminated legal topology & protocol-purpose invariants
- *   - `defaults.ts`: shared defaults & `VerifiedReviewerContext` contract
- *   - `effective-route-resolver.ts`: workspace inheritance & strict auth checks
- *   - `activation-coordinator.ts`: two-phase `PendingRouteActivation` handoff
- *   - `dispatch-validation.ts`: exact pre-dispatch route/thread revalidation
+ * ReviewRouteMaterializer — THE SOLE public cross-aggregate orchestration entry
+ * point for materializing durable `review_routes` + `review_threads` topology.
+ * Delegates to `spec.ts`, `defaults.ts`, `effective-route-resolver.ts`,
+ * `activation-coordinator.ts`, and `dispatch-validation.ts`.
  */
 import { eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
@@ -61,6 +55,7 @@ export interface ReviewRouteMaterializerDeps {
   };
   reviewBrowserController?: ActivationBrowserControllerPort;
   providers?: Pick<WebUiProviderRegistry, "getCapabilities">;
+  resolveDefaultReturnPath?: (provider: string) => { authenticatedPrincipalId?: string; connectorIdentity?: string };
   eventStore?: Pick<EventStore, "appendEvent">;
 }
 
@@ -209,6 +204,17 @@ export async function materializeReviewRoute(
     throw new Error("pinned_conversation_controller_unavailable: ReviewerBrowserController is required to bind pinnedTargetId before worker dispatch.");
   }
 
+  // Resolve effective return-path identity ONCE so route persistence, readiness,
+  // browser-turn issuance, and settlement authorization consume the exact same identity.
+  const defaultReturnPath =
+    normalizedSpec.transport === "native_cdp" && normalizedSpec.settlementMode === "delivery_scoped_client"
+      ? deps.resolveDefaultReturnPath?.(normalizedSpec.provider)
+      : undefined;
+  const effectiveReturnPathPrincipalId =
+    input.expectedReturnPathPrincipalId?.trim() || defaultReturnPath?.authenticatedPrincipalId?.trim() || undefined;
+  const effectiveConnectorIdentity =
+    input.expectedConnectorIdentity?.trim() || defaultReturnPath?.connectorIdentity?.trim() || undefined;
+
   // Stage 1 (Atomic SQLite transaction): persist route + compatible thread together.
   // If thread materialization throws, SQLite rolls back the route write completely.
   // For pinned browser binding or pending interactive activation, leave the route
@@ -225,8 +231,8 @@ export async function materializeReviewRoute(
       pinnedConversationId: normalizedSpec.transport === "mcp_app" ? normalizedSpec.pinnedConversationId : input.pinnedConversationId,
       deliveryTransport: normalizedSpec.transport,
       settlementMode: normalizedSpec.settlementMode,
-      expectedReturnPathPrincipalId: input.expectedReturnPathPrincipalId,
-      expectedConnectorIdentity: input.expectedConnectorIdentity,
+      expectedReturnPathPrincipalId: effectiveReturnPathPrincipalId,
+      expectedConnectorIdentity: effectiveConnectorIdentity,
       browserProfileId: normalizedSpec.transport === "native_cdp" ? normalizedSpec.browserProfileId : undefined,
       webuiProvider: normalizedSpec.transport === "native_cdp" ? normalizedSpec.provider : undefined,
       webuiProjectBindingId: normalizedSpec.transport === "native_cdp" ? normalizedSpec.projectBinding?.id : undefined,

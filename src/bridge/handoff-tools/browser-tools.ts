@@ -203,6 +203,7 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
           deliveryId,
           settlementCapability,
           authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+          authenticatedConnectorIdentity: config.connectionContext?.connectorIdentity,
           approvalId,
           allowAlreadySettled: true,
         });
@@ -235,12 +236,18 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
           routeEpoch,
         });
         const turnRow = config.db!.sqlite.prepare(
-          "select rt.work_session_id as workSessionId, rt.route_id as routeId from review_browser_turns t join review_threads rt on rt.id = t.review_thread_id where t.id = ? limit 1",
-        ).get(deliveryId) as { workSessionId?: string; routeId?: string } | undefined;
+          "select rt.work_session_id as workSessionId, rt.route_id as routeId, rr.webui_provider as provider, rr.settlement_mode as settlementMode from review_browser_turns t join review_threads rt on rt.id = t.review_thread_id left join review_routes rr on rr.id = rt.route_id where t.id = ? limit 1",
+        ).get(deliveryId) as { workSessionId?: string; routeId?: string; provider?: string; settlementMode?: string } | undefined;
+        const observedConnector = config.connectionContext?.connectorIdentity?.trim()
+          || (deliveryScopedClient ? ackPrincipal : `webui-reviewer:${turnRow?.provider ?? "chatgpt"}`);
         recordDeliverySettlementCommit(config.db!, {
           deliveryId,
           protocol: "kontrol.human-approval-notice.v1",
+          authorityKind: deliveryScopedClient ? "delivery_scoped_client" : "authenticated_reviewer",
           principalId: ackPrincipal,
+          connectorIdentity: observedConnector,
+          provider: turnRow?.provider ?? "chatgpt",
+          settlementMode: turnRow?.settlementMode === "delivery_scoped_client" ? "delivery_scoped_client" : (deliveryScopedClient ? "delivery_scoped_client" : "reviewer_only"),
           ...(settlementCapability ? { capabilitySha256: sha256Hex(settlementCapability) } : {}),
           normalizedRequestSha256: hashNormalizedSettlementRequest("acknowledge_human_approval_notice", { deliveryId, approvalId }),
           resourceId: approvalId,

@@ -58,10 +58,17 @@ import { createAgentRegistryManager } from "../acp-registry.js";
 import { registerWebUiSupervisorTools } from "../bridge/supervisor-tools.js";
 import { registerMessageTools } from "../bridge/message-tools.js";
 import { registerReviewTools } from "../bridge/review-tools.js";
+import { registerRouteTools } from "../bridge/handoff-tools/route-tools.js";
 import type { BridgeConfig } from "../bridge/context.js";
 import { resolveConfiguredWebUiReturnPath } from "../config.js";
 import { createReviewWorkflowService } from "../review-workflow.js";
 import { createContinuationManager } from "../continuation.js";
+import { createReviewerTurnDispatcher } from "../review-browser/turn-dispatcher.js";
+import {
+  getDeliverySettlementCommit,
+  recordDeliverySettlementCommit,
+} from "../review-browser/settlement-provenance.js";
+import { evaluateCatalogCompatibility } from "../mcp/catalog-compatibility.js";
 import { closeReviewAuthorityForTerminalSession } from "./terminal-cleanup.js";
 import {
   classifyActivationCheckpoint,
@@ -1341,7 +1348,7 @@ try {
           deliveryTransport: "native_cdp",
           settlementMode: "delivery_scoped_client",
           expectedReturnPathPrincipalId: "oauth-client:ocliv-chatgpt",
-          expectedConnectorIdentity: "oauth-client:ocliv-chatgpt",
+          expectedConnectorIdentity: "ocliv-chatgpt",
           mode: "isolated_review",
           browserProfileId: "prof-real-1",
           webuiProvider: "chatgpt",
@@ -1388,12 +1395,25 @@ try {
         connectionContext: {
           ...crashBridgeConfig.connectionContext!,
           authenticatedPrincipalId: "oauth-client:other-connector",
-          connectorIdentity: "oauth-client:other-connector",
+          connectorIdentity: "ocliv-chatgpt",
         },
       } as unknown as BridgeConfig, registerReviewTools);
       const wrongPrincipalRes = await wrongPrincipalTools.call("provide_review_feedback", termPayload);
       assert.equal(wrongPrincipalRes.isError, true, "route-bound expectedReturnPathPrincipalId MUST reject settlement from another principal");
       assert.match(wrongPrincipalRes.content[0].text, /return_path_principal_mismatch/i);
+
+      // P0 #3: Same principal with mismatched connectorIdentity MUST ALSO be rejected at settlement!
+      const wrongConnectorTools = createToolHarness({
+        ...crashBridgeConfig,
+        connectionContext: {
+          ...crashBridgeConfig.connectionContext!,
+          authenticatedPrincipalId: "oauth-client:ocliv-chatgpt",
+          connectorIdentity: "rogue-connector",
+        },
+      } as unknown as BridgeConfig, registerReviewTools);
+      const wrongConnectorRes = await wrongConnectorTools.call("provide_review_feedback", termPayload);
+      assert.equal(wrongConnectorRes.isError, true, "route-bound expectedConnectorIdentity MUST reject settlement from mismatched connector");
+      assert.match(wrongConnectorRes.content[0].text, /return_path_connector_mismatch/i);
 
       // Authorized principal commits terminal verdict -> route + thread close atomically!
       const committedTerm = await crashRevTools.call("provide_review_feedback", termPayload);
@@ -1401,27 +1421,76 @@ try {
       assert.equal(reviewRoutes.getRouteBySession(wsTermReplay.id)?.status, "closed", "terminal verdict closes route atomically");
       assert.equal(reviewThreads.getById(matTerm.thread!.id)?.status, "closed", "terminal verdict closes thread atomically");
 
+      // P1 #4 & P1 #7: Verify immutable persisted provenance carries observed authorityKind, connectorIdentity, provider, settlementMode
+      const persistedCommit = getDeliverySettlementCommit(db, claimTerm.attemptId);
+      assert.ok(persistedCommit, "delivery_settlement_commits must persist provenance row");
+      assert.equal(persistedCommit!.authorityKind, "delivery_scoped_client");
+      assert.equal(persistedCommit!.connectorIdentity, "ocliv-chatgpt");
+      assert.equal(persistedCommit!.provider, "chatgpt");
+      assert.equal(persistedCommit!.settlementMode, "delivery_scoped_client");
+
+      // P1 #7: Conflicting duplicate recordDeliverySettlementCommit MUST THROW settlement_provenance_conflict (never silently ignore)!
+      assert.throws(
+        () => recordDeliverySettlementCommit(db, {
+          deliveryId: claimTerm.attemptId,
+          protocol: persistedCommit!.protocol,
+          authorityKind: "delivery_scoped_client",
+          principalId: persistedCommit!.principalId,
+          connectorIdentity: persistedCommit!.connectorIdentity,
+          provider: persistedCommit!.provider,
+          settlementMode: persistedCommit!.settlementMode,
+          capabilitySha256: persistedCommit!.capabilitySha256,
+          normalizedRequestSha256: "f".repeat(64),
+          resourceId: persistedCommit!.resourceId,
+          workSessionId: persistedCommit!.workSessionId,
+          routeId: persistedCommit!.routeId,
+          routeEpoch: persistedCommit!.routeEpoch,
+          outcomeId: "conflicting-outcome-id",
+          result: { conflict: true },
+        }),
+        /settlement_provenance_conflict/,
+        "conflicting duplicate commitment on same deliveryId MUST throw instead of silently ignoring",
+      );
+
       // Simulate browser restart (generation bump) + delete mutation receipt cache to force historical provenance path!
       db.sqlite.prepare("delete from client_mutation_receipts where client_mutation_id = ?").run(`delivery-settlement:${claimTerm.attemptId}`);
       db.sqlite.prepare("update review_browser_profiles set generation = generation + 5 where id = ?").run("prof-real-1");
 
-      // Exact identical retry MUST replay cleanly even after terminal closure & browser generation change!
-      const replayedTerm = await crashRevTools.call("provide_review_feedback", termPayload);
-      assert.equal(replayedTerm.isError, undefined, `historical replay after terminal ${terminalVerdict} closure + browser restart MUST succeed: ${JSON.stringify(replayedTerm)}`);
-      assert.equal(replayedTerm.structuredContent.verdict, terminalVerdict);
-      assert.equal(reviewRoutes.getRouteBySession(wsTermReplay.id)?.status, "closed", "historical replay MUST NOT reopen closed route");
+      // P0 #2 FULL MATRIX (wrapper-level through registerMutationAppTool):
+      // Row 1: Original principal + OMITTED settlementCapability -> MUST BE DENIED!
+      const omittedCapPayload = { ...termPayload } as Record<string, unknown>;
+      delete omittedCapPayload.settlementCapability;
+      const omittedCapReplay = await crashRevTools.call("provide_review_feedback", omittedCapPayload);
+      assert.equal(omittedCapReplay.isError, true, "P0 #2: omitting settlementCapability on historical delivery_scoped_client replay MUST BE DENIED");
+      assert.match(omittedCapReplay.content[0].text, /historical_replay_capability_missing|settlementCapability/i);
 
-      // Conflicting historical replay or wrong capability MUST still fail closed!
+      // Row 2: Original principal + WRONG settlementCapability -> DENIED!
       const wrongCapReplay = await crashRevTools.call("provide_review_feedback", {
         ...termPayload,
         settlementCapability: "A".repeat(43),
       });
       assert.equal(wrongCapReplay.isError, true, "wrong capability must be rejected on historical replay");
+
+      // Row 3: Different principal + VALID settlementCapability -> DENIED!
+      const wrongPrincipalReplay = await wrongPrincipalTools.call("provide_review_feedback", termPayload);
+      assert.equal(wrongPrincipalReplay.isError, true, "different principal with valid capability must be rejected on historical replay");
+
+      // Row 4: Original principal + mismatched connectorIdentity + VALID capability -> DENIED!
+      const wrongConnectorReplay = await wrongConnectorTools.call("provide_review_feedback", termPayload);
+      assert.equal(wrongConnectorReplay.isError, true, "mismatched connectorIdentity with valid capability must be rejected on historical replay");
+
+      // Row 5: Original principal + valid capability + changed content -> CONFLICT!
       const conflictReplay = await crashRevTools.call("provide_review_feedback", {
         ...termPayload,
         comments: "Mutated comments on replay",
       });
       assert.equal(conflictReplay.isError, true, "divergent payload must conflict on historical replay");
+
+      // Row 6: Original principal + valid capability + identical request -> ALLOWED without reopening route!
+      const replayedTerm = await crashRevTools.call("provide_review_feedback", termPayload);
+      assert.equal(replayedTerm.isError, undefined, `historical replay after terminal ${terminalVerdict} closure + browser restart MUST succeed: ${JSON.stringify(replayedTerm)}`);
+      assert.equal(replayedTerm.structuredContent.verdict, terminalVerdict);
+      assert.equal(reviewRoutes.getRouteBySession(wsTermReplay.id)?.status, "closed", "historical replay MUST NOT reopen closed route");
     }
 
     // P1 #7: Per-provider return-path configuration resolution (ChatGPT vs Gemini independent identities)
@@ -1560,6 +1629,350 @@ try {
     console.log("PASS scenario-13: strict schema-aware terminal cleanup");
   }
 
+  // =========================================================================
+  // SCENARIO 16 (P0 #3): Materializer Persists Resolved Default Return-Path Identity
+  // =========================================================================
+  {
+    const wsDefaultRp = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "owner-1",
+      title: "Default return-path materialization test",
+      ownerContextId: "v2:owner-1",
+      principalId: "owner-1",
+    });
+    const matRp = await materializeReviewRoute(
+      {
+        database: db,
+        reviewRoutes,
+        reviewThreads,
+        providers,
+        resolveDefaultReturnPath: (prov) =>
+          prov === "gemini"
+            ? { authenticatedPrincipalId: "oauth-client:ocliv-gemini", connectorIdentity: "ocliv-gemini" }
+            : { authenticatedPrincipalId: "oauth-client:ocliv-chatgpt", connectorIdentity: "ocliv-chatgpt" },
+      },
+      {
+        workSessionId: wsDefaultRp.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "v2:owner-1",
+        deliveryTransport: "native_cdp",
+        settlementMode: "delivery_scoped_client",
+        mode: "isolated_review",
+        browserProfileId: "prof-real-1",
+        webuiProvider: "gemini",
+      },
+    );
+    assert.equal(matRp.route.expectedReturnPathPrincipalId, "oauth-client:ocliv-gemini");
+    assert.equal(matRp.route.expectedConnectorIdentity, "ocliv-gemini");
+    console.log("PASS scenario-16: materializer resolves and persists default return-path principal & connector");
+  }
+
+  // =========================================================================
+  // SCENARIO 17 (P1 #6): Production MCP Recovery Reachability via resume_review_loop & get_review_loop_status
+  // =========================================================================
+  {
+    const reviewerBridgeConfig: BridgeConfig = {
+      ...clientBridgeConfig,
+      principalRole: "reviewer",
+      principalId: "owner-1",
+      connectionContext: {
+        authenticatedRole: "reviewer",
+        authSource: "token",
+        authenticatedPrincipalId: "owner-1",
+        trustedOwnerContextId: "v2:owner-1",
+      },
+      webuiProviders: providers,
+    } as unknown as BridgeConfig;
+    const routeTools = createToolHarness(reviewerBridgeConfig, registerRouteTools);
+
+    const wsMcpRecover = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "owner-1",
+      title: "MCP resume_review_loop recovery test",
+      ownerContextId: "v2:owner-1",
+      principalId: "owner-1",
+    });
+    const matRec = await materializeReviewRoute(
+      { database: db, reviewRoutes, reviewThreads, providers },
+      {
+        workSessionId: wsMcpRecover.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "v2:owner-1",
+        deliveryTransport: "native_cdp",
+        mode: "pinned_conversation",
+        browserProfileId: "prof-real-1",
+        webuiProvider: "chatgpt",
+        expectedReturnPathPrincipalId: "oauth-client:ocliv-chatgpt",
+        expectedConnectorIdentity: "ocliv-chatgpt",
+      },
+    );
+    const pausedRecRoute = reviewRoutes.setStatus({
+      workSessionId: wsMcpRecover.id,
+      status: "paused",
+      expectedRevision: matRec.route.revision,
+    });
+    const pausedRecThread = reviewThreads.getById(matRec.thread!.id)!;
+    db.sqlite.prepare("update review_threads set conversation_binding_status = 'binding_pending' where id = ?").run(pausedRecThread.id);
+
+    // 1. binding_pending exposed in get_review_loop_status & resume_review_loop WITHOUT targetId refuses blind activation!
+    const statusPending = await routeTools.call("get_review_loop_status", { workSessionId: wsMcpRecover.id });
+    assert.equal(statusPending.isError, undefined);
+    assert.equal(statusPending.structuredContent.activationCheckpoint, "binding_pending");
+    assert.equal(statusPending.structuredContent.expectedReturnPathPrincipalId, "oauth-client:ocliv-chatgpt");
+    assert.equal(statusPending.structuredContent.expectedConnectorIdentity, "ocliv-chatgpt");
+
+    const blindResume = await routeTools.call("resume_review_loop", { workSessionId: wsMcpRecover.id });
+    assert.equal(blindResume.isError, true, "resume_review_loop MUST NOT blindly activate binding_pending route without targetId");
+    assert.match(blindResume.content[0].text, /route_activation_target_required|targetId/i);
+    assert.equal(reviewRoutes.getRouteBySession(wsMcpRecover.id)?.status, "paused");
+
+    // 2. binding_verified interrupted checkpoint recovers cleanly via MCP resume_review_loop WITHOUT targetId!
+    await browserController.bindConversationForActivation({
+      pendingActivation: {
+        routeId: pausedRecRoute.id,
+        routeEpoch: pausedRecRoute.routeEpoch,
+        routeRevision: pausedRecRoute.revision,
+        threadId: pausedRecThread.id,
+        threadRevision: pausedRecThread.revision,
+        profileId: "prof-real-1",
+        principalId: "owner-1",
+        provider: "chatgpt",
+        workSessionId: wsMcpRecover.id,
+      },
+      targetId: "tab-pinned-1",
+    });
+    const statusVerified = await routeTools.call("get_review_loop_status", { workSessionId: wsMcpRecover.id });
+    assert.equal(statusVerified.structuredContent.activationCheckpoint, "binding_verified");
+
+    const recoveredViaMcp = await routeTools.call("resume_review_loop", { workSessionId: wsMcpRecover.id });
+    assert.equal(recoveredViaMcp.isError, undefined, `resume_review_loop must recover binding_verified cleanly: ${JSON.stringify(recoveredViaMcp)}`);
+    assert.equal(recoveredViaMcp.structuredContent.status, "active");
+    assert.equal(recoveredViaMcp.structuredContent.recoveredFromCheckpoint, "binding_verified");
+    assert.equal(reviewThreads.getById(pausedRecThread.id)?.conversationBindingStatus, "bound");
+    console.log("PASS scenario-17: MCP resume_review_loop & get_review_loop_status recovery reachability");
+  }
+
+  // =========================================================================
+  // SCENARIO 18 (P1 #8): Non-Redundant Qualification Bootstrap Policy in ReviewerTurnDispatcher
+  // =========================================================================
+  {
+    const wsNormalSup = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "owner-1",
+      title: "Normal supervisor gated on discovered_current",
+      ownerContextId: "v2:owner-1",
+      principalId: "owner-1",
+    });
+    const wsQualFixture = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "owner-1",
+      title: "Qualification fixture allowed to bootstrap on discovered_current",
+      ownerContextId: "v2:owner-1",
+      principalId: "owner-1",
+    });
+    const gateOutbox = createDispatchOutbox(db);
+    // Drain any pre-existing browser turn events in outbox
+    db.sqlite.prepare("delete from dispatch_outbox where event_type = 'reviewer.browser_turn.ready'").run();
+
+    const transitionedErrors = new Map<string, string>();
+    const createdFreshAttemptIds: string[] = [];
+    const gateDispatcher = createReviewerTurnDispatcher({
+      outbox: gateOutbox,
+      browser: {
+        ...browserController,
+        ensureProfileReady: async () => browserController.profiles.get("prof-real-1")!,
+        createFreshTurnTarget: async (opts: { attemptId: string }) => {
+          createdFreshAttemptIds.push(opts.attemptId);
+          throw new Error("sentinel_reached_create_fresh_turn_target");
+        },
+      } as any,
+      jobs: {
+        ...reviewBrowserJobs,
+        peekConversationPolicy: () => "fresh_ephemeral",
+        claim: (claimInput) => ({
+          attemptId: `att-${claimInput.messageId}`,
+          leaseToken: "lease-gate-test",
+          messageId: claimInput.messageId,
+          protocol: "kontrol.webui-supervisor-decision.v1",
+          workSessionId: claimInput.messageId === "msg-normal-sup" ? wsNormalSup.id : wsQualFixture.id,
+          prompt: "{}",
+          promptSha256: "a".repeat(64),
+          threadId: "thread-gate",
+          routeId: "route-gate",
+          routeEpoch: 1,
+          conversationPolicy: "fresh_ephemeral",
+          webuiProvider: "chatgpt",
+        } as any),
+        transition: (t) => {
+          if (t.errorCode) transitionedErrors.set(t.attemptId, t.errorCode);
+          return undefined as any;
+        },
+      },
+      requireQualifiedToolSurface: true,
+      checkToolSurfaceAssurance: () => "discovered_current",
+      isQualificationFixtureWorkSession: (wsId) => wsId === wsQualFixture.id,
+    });
+
+    const evNormal = gateOutbox.enqueue({
+      eventType: "reviewer.browser_turn.ready",
+      aggregateId: "msg-normal-sup",
+      payload: {
+        messageId: "msg-normal-sup",
+        profileId: "prof-real-1",
+        conversationPolicy: "fresh_ephemeral",
+      },
+    });
+    const evFixture = gateOutbox.enqueue({
+      eventType: "reviewer.browser_turn.ready",
+      aggregateId: "msg-fixture-sup",
+      payload: {
+        messageId: "msg-fixture-sup",
+        profileId: "prof-real-1",
+        conversationPolicy: "fresh_ephemeral",
+      },
+    });
+
+    gateDispatcher.start();
+    await gateDispatcher.drainOnce();
+    await gateDispatcher.stopAndDrain();
+    const normalRow = db.sqlite.prepare("select status, last_error from dispatch_outbox where id = ?").get(evNormal.id) as { status: string; last_error: string | null };
+    assert.equal(normalRow.status, "suspended", "ordinary production supervisor turn MUST suspend on discovered_current until qualified");
+    assert.match(normalRow.last_error ?? "", /webui_tool_surface_unavailable/);
+    assert.equal(transitionedErrors.get("att-msg-normal-sup"), "webui_tool_surface_unavailable");
+    assert.ok(!createdFreshAttemptIds.includes("att-msg-normal-sup"), "ordinary production supervisor turn must NOT reach browser launch before qualification");
+    assert.ok(createdFreshAttemptIds.includes("att-msg-fixture-sup"), "server-verified qualification fixture MUST bootstrap past gate on discovered_current");
+    console.log("PASS scenario-18: non-redundant qualification bootstrap policy (ordinary suspended, fixture bootstrapped)");
+  }
+
+  // =========================================================================
+  // SCENARIO 19 (P1 #9): Durable Post-Restart Supervisor Progression Enqueued Atomically
+  // =========================================================================
+  {
+    const reconcileRows = db.sqlite
+      .prepare("select count(*) as c from dispatch_outbox where event_type = 'supervisor.evaluation.reconcile' and json_extract(payload_json, '$.workSessionId') = ?")
+      .get(supWorkSessionId) as { c: number };
+    assert.ok(
+      reconcileRows.c >= 1,
+      "submit_supervisor_decision MUST durably enqueue supervisor.evaluation.reconcile inside its authoritative SQLite transaction",
+    );
+    console.log("PASS scenario-19: durable supervisor.evaluation.reconcile enqueued in commit transaction");
+  }
+
+  // =========================================================================
+  // SCENARIO 20 (Section 16): Read-Only Catalog Compatibility Diagnostic
+  // =========================================================================
+  {
+    const validCatalog = [
+      {
+        name: "provide_review_feedback",
+        inputSchema: {
+          type: "object",
+          properties: {
+            sessionId: { type: "string" },
+            verdict: { type: "string" },
+            deliveryId: { type: "string" },
+            settlementCapability: { type: "string" },
+            routeEpoch: { type: "number" },
+            handoffId: { type: "string" },
+            submissionId: { type: "string" },
+            reviewEpoch: { type: "number" },
+            diffSha256: { type: "string" },
+          },
+        },
+      },
+      {
+        name: "resolve_agent_message",
+        inputSchema: {
+          type: "object",
+          properties: {
+            sessionId: { type: "string" },
+            messageId: { type: "string" },
+            deliveryId: { type: "string" },
+            settlementCapability: { type: "string" },
+            routeEpoch: { type: "number" },
+            reply: { type: "string" },
+          },
+        },
+      },
+      {
+        name: "submit_supervisor_decision",
+        inputSchema: {
+          type: "object",
+          properties: {
+            decisionId: { type: "string" },
+            deliveryId: { type: "string" },
+            settlementCapability: { type: "string" },
+            routeEpoch: { type: "number" },
+            inputSha256: { type: "string" },
+            supervisorRevision: { type: "number" },
+            submissionId: { type: "string" },
+            reviewEpoch: { type: "number" },
+            decision: { type: "string" },
+          },
+        },
+      },
+      {
+        name: "get_supervisor_decision_input",
+        inputSchema: {
+          type: "object",
+          properties: {
+            decisionId: { type: "string" },
+            deliveryId: { type: "string" },
+            settlementCapability: { type: "string" },
+            routeEpoch: { type: "number" },
+          },
+        },
+      },
+      {
+        name: "acknowledge_human_approval_notice",
+        inputSchema: {
+          type: "object",
+          properties: {
+            deliveryId: { type: "string" },
+            approvalId: { type: "string" },
+            settlementCapability: { type: "string" },
+          },
+        },
+      },
+    ];
+    const okReport = evaluateCatalogCompatibility({
+      buildId: "build-cat-1",
+      toolSurfaceVersion: "1.0.4",
+      authenticatedRole: "client",
+      tools: validCatalog,
+    });
+    assert.deepEqual(okReport.missingRequiredFields, []);
+    assert.deepEqual(okReport.schemaValidationErrors, []);
+    assert.equal(okReport.toolCount, 5);
+    assert.ok(okReport.catalogSha256.length === 64);
+
+    const brokenReport = evaluateCatalogCompatibility({
+      buildId: "build-cat-1",
+      toolSurfaceVersion: "1.0.4",
+      authenticatedRole: "client",
+      tools: [
+        {
+          name: "provide_review_feedback",
+          inputSchema: {
+            type: "object",
+            patternProperties: { "^x-": { type: "string" } },
+            properties: { sessionId: { type: "string" } },
+          },
+        },
+        {
+          name: "provide_review_feedback",
+          inputSchema: { type: "object", properties: {} },
+        },
+      ],
+    });
+    assert.ok(brokenReport.missingRequiredFields.includes("provide_review_feedback.settlementCapability"));
+    assert.ok(brokenReport.schemaValidationErrors.some((e) => e.includes("duplicate tool name")));
+    assert.ok(brokenReport.schemaValidationErrors.some((e) => e.includes("patternProperties")));
+    console.log("PASS scenario-20: read-only MCP catalog compatibility diagnostic");
+  }
+
   // Also test Scenario 9: Restart persistence (close & reopen SQLite DB)
   await browserController.close();
   db.close();
@@ -1603,7 +2016,7 @@ try {
   assert.equal(postRestartWakes, 0, "post-restart retry MUST NOT fire duplicate supervisor wake or commit");
   console.log("PASS scenario-7&9: authoritative terminal closure & restart idempotency");
 
-  console.log("production-composition.test.ts: ALL 13 scenarios passed");
+  console.log("production-composition.test.ts: ALL 20 scenarios passed");
 } finally {
   try { db.close(); } catch { /* already closed */ }
   rmSync(stateDir, { recursive: true, force: true });

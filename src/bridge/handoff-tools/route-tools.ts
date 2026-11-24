@@ -12,7 +12,12 @@ import { z } from "zod/v4";
 import type { BridgeConfig } from "../context.js";
 import { registerMutationAppTool } from "../app-tool.js";
 import { forbidden, isReviewer, resolveVerifiedReviewerContext, reviewOwnerContextId, requireWorkSessionMutation, requireWorkSessionRead } from "../shared.js";
-import { materializeReviewRoute } from "../../review-routing/materializer.js";
+import {
+  classifyActivationCheckpoint,
+  materializeReviewRoute,
+  recoverPendingPinnedActivation,
+} from "../../review-routing/materializer.js";
+import { resolveConfiguredWebUiReturnPath } from "../../config.js";
 import { DEFAULT_REVIEW_LOOP_MAX_ROUNDS } from "../../review-routing/defaults.js";
 import { setRouteStatus } from "./shared.js";
 
@@ -84,6 +89,8 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
             reviewBrowserProfiles: config.reviewBrowserController?.profiles,
             reviewBrowserController: config.reviewBrowserController,
             providers: config.webuiProviders,
+            resolveDefaultReturnPath: (prov) =>
+              config.serverConfig ? resolveConfiguredWebUiReturnPath(config.serverConfig, prov) : {},
             eventStore: config.eventStore,
           },
           {
@@ -171,14 +178,72 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
     "resume_review_loop",
     {
       title: "Resume review loop",
-      description: "Resume a paused review route, rebuilding the next action from durable state. Does not replay a stale request.",
-      inputSchema: { workSessionId: z.string(), expectedRevision: z.number().int().min(1).optional(), clientMutationId: z.string().min(1).max(200).optional() },
-      outputSchema: { routeId: z.string(), status: z.string(), revision: z.number(), routeEpoch: z.number() },
+      description: "Resume an operator-paused review route, or recover an interrupted pinned native_cdp activation (binding_verified re-verifies exact stored conversation; binding_pending requires explicit targetId). Does not replay a stale request.",
+      inputSchema: {
+        workSessionId: z.string(),
+        expectedRevision: z.number().int().min(1).optional(),
+        targetId: z.string().min(1).optional().describe("Explicit browser targetId required only when recovering a binding_pending pinned activation."),
+        clientMutationId: z.string().min(1).max(200).optional(),
+      },
+      outputSchema: {
+        routeId: z.string(),
+        status: z.string(),
+        revision: z.number(),
+        routeEpoch: z.number(),
+        recoveredFromCheckpoint: z.enum(["binding_pending", "binding_verified"]).optional(),
+      },
       _meta: {},
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ workSessionId, expectedRevision }) => setRouteStatus(config, routes, workSessionId, expectedRevision, "active", "resume_review_loop"),
+    async ({ workSessionId, expectedRevision, targetId }) => {
+      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "resume_review_loop");
+      const access = requireWorkSessionMutation(config, workSessionId);
+      if (access) return access;
+      if (!routes) return { content: [{ type: "text" as const, text: "Review routing is unavailable." }], isError: true };
+      const existingRoute = routes.getRouteBySession(workSessionId);
+      const existingThread = existingRoute ? config.reviewThreads?.getForRoute(existingRoute.id, existingRoute.routeEpoch) : undefined;
+      const checkpoint = existingRoute ? classifyActivationCheckpoint(existingRoute, existingThread) : "not_applicable";
+      if (checkpoint === "binding_pending" || checkpoint === "binding_verified") {
+        if (expectedRevision !== undefined && existingRoute && existingRoute.revision !== expectedRevision) {
+          return {
+            content: [{ type: "text" as const, text: `Review route revision conflict; expected ${expectedRevision}, current ${existingRoute.revision}.` }],
+            isError: true,
+          };
+        }
+        if (!config.db || !config.reviewThreads || !config.reviewBrowserController) {
+          return {
+            content: [{ type: "text" as const, text: "Pinned activation recovery requires database, ReviewThreadStore, and ReviewerBrowserController." }],
+            isError: true,
+          };
+        }
+        try {
+          const recovered = await recoverPendingPinnedActivation({
+            database: config.db,
+            reviewRoutes: routes,
+            reviewThreads: config.reviewThreads,
+            reviewBrowserController: config.reviewBrowserController,
+            eventStore: config.eventStore,
+            workSessionId,
+            actingPrincipalId: config.principalId ?? existingRoute!.ownerPrincipalId,
+            ...(checkpoint === "binding_pending" ? { targetId } : {}),
+          });
+          return {
+            content: [{ type: "text" as const, text: `Recovered interrupted pinned activation from ${recovered.recoveredFrom}; review loop is now ${recovered.route.status}.` }],
+            structuredContent: {
+              routeId: recovered.route.id,
+              status: recovered.route.status,
+              revision: recovered.route.revision,
+              routeEpoch: recovered.route.routeEpoch,
+              recoveredFromCheckpoint: recovered.recoveredFrom,
+            },
+          };
+        } catch (error) {
+          return { content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }], isError: true };
+        }
+      }
+      return setRouteStatus(config, routes, workSessionId, expectedRevision, "active", "resume_review_loop");
+    },
   );
 
   registerAppTool(
@@ -206,6 +271,9 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
         webuiProvider: z.string().optional(),
         browserProfileId: z.string().optional(),
         webuiProjectBindingId: z.string().optional(),
+        expectedReturnPathPrincipalId: z.string().optional(),
+        expectedConnectorIdentity: z.string().optional(),
+        activationCheckpoint: z.string().optional(),
       },
       _meta: {},
       annotations: { readOnlyHint: true },
@@ -222,8 +290,9 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
         };
       }
       const thread = config.reviewThreads?.getForRoute(route.id, route.routeEpoch);
+      const activationCheckpoint = classifyActivationCheckpoint(route, thread);
       return {
-        content: [{ type: "text" as const, text: `Review loop ${route.status}; ${route.admittedReviewRounds}/${route.maxReviewRounds} rounds admitted, ${route.completedReviewRounds} completed${thread ? `; reviewer thread ${thread.status}` : ""}.` }],
+        content: [{ type: "text" as const, text: `Review loop ${route.status}; ${route.admittedReviewRounds}/${route.maxReviewRounds} rounds admitted, ${route.completedReviewRounds} completed${thread ? `; reviewer thread ${thread.status}` : ""}${activationCheckpoint !== "not_applicable" ? `; activationCheckpoint=${activationCheckpoint}` : ""}.` }],
         structuredContent: {
           configured: true,
           routeId: route.id,
@@ -242,6 +311,9 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
           webuiProvider: route.webuiProvider,
           browserProfileId: route.browserProfileId,
           webuiProjectBindingId: route.webuiProjectBindingId,
+          ...(route.expectedReturnPathPrincipalId ? { expectedReturnPathPrincipalId: route.expectedReturnPathPrincipalId } : {}),
+          ...(route.expectedConnectorIdentity ? { expectedConnectorIdentity: route.expectedConnectorIdentity } : {}),
+          ...(activationCheckpoint !== "not_applicable" ? { activationCheckpoint } : {}),
         },
       };
     },

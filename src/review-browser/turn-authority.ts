@@ -261,6 +261,7 @@ export function authorizeWebUiClientDelivery(input: {
   deliveryId?: string;
   settlementCapability?: string;
   authenticatedPrincipalId?: string;
+  authenticatedConnectorIdentity?: string;
   workSessionId: string;
   submissionId: string;
   reviewEpoch: number;
@@ -316,6 +317,14 @@ export function authorizeWebUiClientDelivery(input: {
       ok: false,
       code: "return_path_principal_mismatch",
       message: `Review route ${route.id} expects settlement from principal "${route.expectedReturnPathPrincipalId}", not "${principal}".`,
+    };
+  }
+  const effectiveConnector = input.authenticatedConnectorIdentity?.trim() || principal;
+  if (route.expectedConnectorIdentity && route.expectedConnectorIdentity !== effectiveConnector) {
+    return {
+      ok: false,
+      code: "return_path_connector_mismatch",
+      message: `Review route ${route.id} expects settlement from connector "${route.expectedConnectorIdentity}", not "${effectiveConnector}".`,
     };
   }
   if (!isProtocolPermittedForRoutePurpose(route.purpose ?? "review_loop", "review_handoff")) {
@@ -406,6 +415,7 @@ function authorizeScopedWebUiClientProtocolDelivery(input: {
   deliveryId?: string;
   settlementCapability?: string;
   authenticatedPrincipalId?: string;
+  authenticatedConnectorIdentity?: string;
   workSessionId?: string;
   resourceId: string;
   routeEpoch?: number;
@@ -459,6 +469,14 @@ function authorizeScopedWebUiClientProtocolDelivery(input: {
         ok: false,
         code: "return_path_principal_mismatch",
         message: `Review route ${route.id} expects settlement from principal "${route.expectedReturnPathPrincipalId}", not "${principal}".`,
+      };
+    }
+    const effectiveConnector = input.authenticatedConnectorIdentity?.trim() || principal;
+    if (route.expectedConnectorIdentity && route.expectedConnectorIdentity !== effectiveConnector) {
+      return {
+        ok: false,
+        code: "return_path_connector_mismatch",
+        message: `Review route ${route.id} expects settlement from connector "${route.expectedConnectorIdentity}", not "${effectiveConnector}".`,
       };
     }
     if (!isProtocolPermittedForRoutePurpose(route.purpose ?? "review_loop", input.expectedKind)) {
@@ -532,6 +550,7 @@ export function authorizeWebUiClientAgentMessageDelivery(input: {
   deliveryId?: string;
   settlementCapability?: string;
   authenticatedPrincipalId?: string;
+  authenticatedConnectorIdentity?: string;
   workSessionId: string;
   messageId: string;
   routeEpoch?: number;
@@ -554,6 +573,7 @@ export function authorizeWebUiClientSupervisorDelivery(input: {
   deliveryId?: string;
   settlementCapability?: string;
   authenticatedPrincipalId?: string;
+  authenticatedConnectorIdentity?: string;
   workSessionId: string;
   decisionId: string;
   routeEpoch?: number;
@@ -572,6 +592,7 @@ export function authorizeWebUiClientApprovalNoticeDelivery(input: {
   deliveryId?: string;
   settlementCapability?: string;
   authenticatedPrincipalId?: string;
+  authenticatedConnectorIdentity?: string;
   approvalId: string;
   allowAlreadySettled?: boolean;
 }): DurableTurnEnvelopeResult {

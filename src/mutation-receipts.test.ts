@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "./db/client.js";
-import { createMutationReceiptStore, retryableMutationValidationResult, runWithMutationReceipt, type MutationReceiptStore } from "./mutation-receipts.js";
+import {
+  createMutationReceiptStore,
+  createRuntimeLockGenerationLiveness,
+  retryableMutationValidationResult,
+  runWithMutationReceipt,
+  type MutationReceiptStore,
+} from "./mutation-receipts.js";
+import { processStartToken, runtimeLockPath } from "./runtime-lock.js";
 
 const stateDir = mkdtempSync(join(tmpdir(), "kontrol-mutation-receipts-"));
 let database = openDatabase(stateDir);
@@ -368,6 +375,132 @@ try {
     });
     assert.deepEqual(replayed, { recovered: true, count: 1 });
     assert.equal(recoveredExecutions, 1);
+  }
+
+  // P1 #5 regression: runtime.lock generation liveness distinguishes alive,
+  // terminated, and ambiguous ownership, and unfenced complete/abandon throws.
+  {
+    const lockDir = mkdtempSync(join(tmpdir(), "kontrol-receipt-lock-"));
+    try {
+      const writeLock = (generationId: string, pid = process.pid) => {
+        writeFileSync(
+          runtimeLockPath(lockDir),
+          JSON.stringify({
+            lockToken: `tok-${generationId}`,
+            launcher: "systemd",
+            launcherPid: pid,
+            launcherStartToken: processStartToken(pid),
+            generationId,
+            buildId: "build-test",
+            artifactPath: "/tmp/kontrol-test",
+            port: 7676,
+            acquiredAt: new Date().toISOString(),
+          }),
+          "utf8",
+        );
+      };
+
+      const ownerGen = "gen-lock-owner-1";
+      const currentGen = "gen-lock-current-2";
+      const foreignGen = "gen-lock-third-3";
+      const req = { action: "settle" };
+
+      const ownerStore = createMutationReceiptStore(database, { runtimeGenerationId: ownerGen });
+      const b1 = ownerStore.begin({
+        principalId: "conversation:lock-test",
+        operation: "lock_liveness_op",
+        clientMutationId: "mutation-lock-1",
+        request: req,
+      });
+      assert.equal(b1.kind, "new");
+      ownerStore.releaseExecution?.(b1.ownership.executionId);
+
+      // Unfenced complete() / abandon() without executionId MUST throw on schema 143:
+      assert.throws(
+        () => ownerStore.complete({
+          principalId: "conversation:lock-test",
+          operation: "lock_liveness_op",
+          clientMutationId: "mutation-lock-1",
+          request: req,
+          result: { ok: true },
+        }),
+        /requires the acquired executionId/i,
+        "unfenced complete() without executionId must fail closed when ownership columns exist",
+      );
+      assert.throws(
+        () => ownerStore.abandon({
+          principalId: "conversation:lock-test",
+          operation: "lock_liveness_op",
+          clientMutationId: "mutation-lock-1",
+          request: req,
+        }),
+        /requires the acquired executionId/i,
+        "unfenced abandon() without executionId must fail closed when ownership columns exist",
+      );
+
+      const lockBackedStore = createMutationReceiptStore(database, {
+        runtimeGenerationId: currentGen,
+        isGenerationAlive: createRuntimeLockGenerationLiveness(lockDir, currentGen),
+      });
+
+      // 1. Missing runtime.lock -> ambiguous -> preserve fence!
+      let lockExecs = 0;
+      const missingLockRes = await runWithMutationReceipt({
+        store: lockBackedStore,
+        principalId: "conversation:lock-test",
+        operation: "lock_liveness_op",
+        clientMutationId: "mutation-lock-1",
+        request: req,
+        reconcilePending: () => ({ kind: "retry" }),
+        execute: async () => { lockExecs += 1; return { ok: true }; },
+      });
+      assert.equal((missingLockRes as { isError?: boolean }).isError, true, "missing runtime.lock must preserve fence (ambiguous)");
+      assert.equal(lockExecs, 0);
+
+      // 2. Live runtime.lock owned by ownerGen -> alive -> deny takeover!
+      writeLock(ownerGen);
+      const aliveOwnerRes = await runWithMutationReceipt({
+        store: lockBackedStore,
+        principalId: "conversation:lock-test",
+        operation: "lock_liveness_op",
+        clientMutationId: "mutation-lock-1",
+        request: req,
+        reconcilePending: () => ({ kind: "retry" }),
+        execute: async () => { lockExecs += 1; return { ok: true }; },
+      });
+      assert.equal((aliveOwnerRes as { isError?: boolean }).isError, true, "live owner runtime.lock must deny takeover");
+      assert.equal(lockExecs, 0);
+
+      // 3. Live runtime.lock owned by unrelated third generation -> ambiguous -> preserve fence!
+      writeLock(foreignGen);
+      const thirdGenRes = await runWithMutationReceipt({
+        store: lockBackedStore,
+        principalId: "conversation:lock-test",
+        operation: "lock_liveness_op",
+        clientMutationId: "mutation-lock-1",
+        request: req,
+        reconcilePending: () => ({ kind: "retry" }),
+        execute: async () => { lockExecs += 1; return { ok: true }; },
+      });
+      assert.equal((thirdGenRes as { isError?: boolean }).isError, true, "unrelated live runtime.lock must preserve fence (ambiguous)");
+      assert.equal(lockExecs, 0);
+
+      // 4. Live runtime.lock owned by currentGen -> ownerGen is demonstrably terminated -> permit recovery!
+      writeLock(currentGen);
+      const recoveredLockRes = await runWithMutationReceipt({
+        store: lockBackedStore,
+        principalId: "conversation:lock-test",
+        operation: "lock_liveness_op",
+        clientMutationId: "mutation-lock-1",
+        request: req,
+        reconcilePending: () => ({ kind: "retry" }),
+        execute: async () => { lockExecs += 1; return { recoveredByLock: true }; },
+      });
+      assert.deepEqual(recoveredLockRes, { recoveredByLock: true }, "currentGen owning live runtime.lock proves prior generation terminated and permits safe takeover");
+      assert.equal(lockExecs, 1);
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
   }
 
   console.log("mutation-receipts.test.ts: all assertions passed");

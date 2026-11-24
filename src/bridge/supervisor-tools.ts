@@ -238,6 +238,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
           deliveryId: input.deliveryId,
           settlementCapability: input.settlementCapability,
           authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+          authenticatedConnectorIdentity: config.connectionContext?.connectorIdentity,
           workSessionId: existing.workSessionId,
           decisionId: existing.id,
           routeEpoch: input.routeEpoch,
@@ -358,6 +359,8 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       };
       const settlementPrincipal = config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
       const routeRow = config.reviewRoutes?.getRouteBySession(existing.workSessionId);
+      const observedConnector = config.connectionContext?.connectorIdentity?.trim()
+        || (deliveryScopedClient ? settlementPrincipal : `webui-reviewer:${routeRow?.webuiProvider ?? "chatgpt"}`);
       const commitResult = config.db.sqlite.transaction(() => {
         const committed = config.modelDecisions!.commitDecision({
           id: existing.id,
@@ -370,7 +373,11 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
           recordDeliverySettlementCommit(config.db!, {
             deliveryId: authorizedAttemptId,
             protocol: "kontrol.webui-supervisor-decision.v1",
+            authorityKind: deliveryScopedClient ? "delivery_scoped_client" : "authenticated_reviewer",
             principalId: settlementPrincipal,
+            connectorIdentity: observedConnector,
+            provider: routeRow?.webuiProvider ?? "chatgpt",
+            settlementMode: routeRow?.settlementMode ?? (deliveryScopedClient ? "delivery_scoped_client" : "reviewer_only"),
             ...(input.settlementCapability ? { capabilitySha256: sha256Hex(input.settlementCapability) } : {}),
             normalizedRequestSha256: hashNormalizedSettlementRequest("submit_supervisor_decision", input),
             resourceId: existing.id,
@@ -380,6 +387,17 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
             outcomeId: existing.id,
             result: replayResponse,
           });
+          // P1 #9: Persist durable reconciliation intent INSIDE the authoritative
+          // decision transaction so process crashes before onSupervisorResume
+          // still recover downstream progression automatically after restart.
+          if (!config.dispatchOutbox?.hasActive("supervisor.evaluation.reconcile", existing.supervisorRunId)) {
+            config.dispatchOutbox?.enqueue({
+              eventType: "supervisor.evaluation.reconcile",
+              aggregateId: existing.supervisorRunId,
+              aggregateRevision: existing.supervisorRevision,
+              payload: { workSessionId: existing.workSessionId },
+            });
+          }
         }
         return committed;
       })();

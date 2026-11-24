@@ -25,6 +25,11 @@ import {
 } from "../qualification/runtime-qualification.js";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import {
+  evaluateCatalogCompatibility,
+  type CatalogCompatibilityReport,
+} from "../mcp/catalog-compatibility.js";
+import { readMcpToolSurface } from "../mcp/tool-names.js";
+import {
   generateWebUiReviewerSecret,
   loadKontrolFiles,
   updateKontrolFilesAtomically,
@@ -938,11 +943,57 @@ export async function runWebUiQualify(
   }
 }
 
+export async function runWebUiCatalogCheck(
+  args: string[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<CatalogCompatibilityReport> {
+  const files = loadKontrolFiles(env);
+  const role = (readCliFlag(args, "--role") ?? "reviewer").trim().toLowerCase();
+  const host = files.config.host ?? "127.0.0.1";
+  const port = files.config.port ?? 7676;
+  const localHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  const mcpUrl = `http://${localHost}:${port}/mcp`;
+  const headers: Record<string, string> = {};
+  if (role === "webui") {
+    const secret = files.auth.webuiReviewerSecret?.trim();
+    if (!secret) throw new Error("Missing webuiReviewerSecret in ~/.kontrol/auth.json for --role webui.");
+    headers["x-kontrol-webui-reviewer-token"] = secret;
+  } else if (role === "client") {
+    const ownerToken = env.KONTROL_OWNER_TOKEN?.trim() || files.auth.ownerToken?.trim();
+    if (ownerToken) headers.authorization = `Bearer ${ownerToken}`;
+  } else {
+    const reviewerSecret = env.KONTROL_ACP_REVIEWER_SECRET || files.auth.tunnelReviewerSecret;
+    if (!reviewerSecret) throw new Error("Missing tunnelReviewerSecret / KONTROL_ACP_REVIEWER_SECRET for --role reviewer.");
+    headers["x-kontrol-reviewer-token"] = reviewerSecret;
+  }
+
+  const client = new Client({ name: "kontrol-webui-catalog-check", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), { requestInit: { headers } });
+  await client.connect(transport);
+  try {
+    const listed = await client.listTools();
+    const activeGen = resolveActiveGeneration({ stateDir: env.KONTROL_STATE_DIR?.trim() || undefined, env });
+    return evaluateCatalogCompatibility({
+      buildId: activeGen?.buildId ?? env.KONTROL_CLI_RESOLVED_BUILD_ID ?? "unknown",
+      toolSurfaceVersion: readMcpToolSurface().version,
+      authenticatedRole: role,
+      tools: (listed.tools ?? []) as Array<{ name: string; inputSchema?: Record<string, unknown> }>,
+    });
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+}
+
 export async function runWebUiCommand(args: string[]): Promise<void> {
   const sub = args[0] ?? "setup";
   if (sub === "tunnel-run") {
     const exitCode = await runWebUiTunnelRunner(args.slice(1));
     process.exitCode = exitCode;
+    return;
+  }
+  if (sub === "catalog-check") {
+    const report = await runWebUiCatalogCheck(args.slice(1), process.env);
+    console.log(JSON.stringify(report, null, 2));
     return;
   }
   if (sub === "qualify") {

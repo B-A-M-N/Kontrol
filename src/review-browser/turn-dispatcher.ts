@@ -215,12 +215,19 @@ export function createReviewerTurnDispatcher(input: {
     const isToolSurfaceIncompatible = (protocol: string, workSessionId: string): boolean => {
       if (input.checkToolSurfaceAssurance) {
         const assurance = input.checkToolSurfaceAssurance(protocol, workSessionId);
-        const isQualifiedFixtureBootstrap =
-          event.payload.qualificationBootstrap === true
-          && input.isQualificationFixtureWorkSession?.(workSessionId) === true;
+        // Server-verified qualification fixture authority (NEVER trusts an
+        // arbitrary outbox payload flag alone).
+        const isAuthorizedQualificationFixture =
+          input.isQualificationFixtureWorkSession?.(workSessionId) === true;
         if (input.requireQualifiedToolSurface) {
-          if (isQualifiedFixtureBootstrap) {
-            return assurance !== "qualified" && assurance !== "discovered_current";
+          // Under `webui_supervised`:
+          //  - Production semantic supervisor dispatch requires an actual
+          //    `qualified` round-trip receipt, except for a server-verified
+          //    qualification fixture establishing the first receipt on a
+          //    `discovered_current` catalog.
+          //  - Ordinary review-loop deliveries require at least `discovered_current`.
+          if (protocol === "kontrol.webui-supervisor-decision.v1" && !isAuthorizedQualificationFixture) {
+            return assurance !== "qualified";
           }
           return assurance !== "qualified" && assurance !== "discovered_current";
         }

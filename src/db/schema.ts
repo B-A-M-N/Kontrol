@@ -293,7 +293,11 @@ export const clientMutationReceipts = sqliteTable("client_mutation_receipts", {
 export const deliverySettlementCommits = sqliteTable("delivery_settlement_commits", {
   deliveryId: text("delivery_id").primaryKey(),
   protocol: text("protocol").notNull(),
+  authorityKind: text("authority_kind").notNull().default("authenticated_reviewer"),
   principalId: text("principal_id").notNull(),
+  connectorIdentity: text("connector_identity"),
+  provider: text("provider"),
+  settlementMode: text("settlement_mode"),
   capabilitySha256: text("capability_sha256"),
   normalizedRequestSha256: text("normalized_request_sha256").notNull(),
   resourceId: text("resource_id").notNull(),

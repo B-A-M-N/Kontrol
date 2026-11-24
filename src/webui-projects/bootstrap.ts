@@ -48,6 +48,7 @@ export interface CreateWebUiReviewBootstrapDeps {
   reviewThreads: ReviewThreadStore;
   reviewBrowserController?: import("../review-routing/activation-coordinator.js").ActivationBrowserControllerPort;
   providers?: Pick<WebUiProviderRegistry, "getCapabilities">;
+  resolveDefaultReturnPath?: (provider: string) => { authenticatedPrincipalId?: string; connectorIdentity?: string };
   allowAutoCreateProject?: boolean;
 }
 
@@ -237,6 +238,7 @@ export function createWebUiReviewBootstrap(
           reviewThreads: deps.reviewThreads,
           reviewBrowserController: deps.reviewBrowserController,
           providers,
+          resolveDefaultReturnPath: deps.resolveDefaultReturnPath,
         },
         {
           workSessionId,

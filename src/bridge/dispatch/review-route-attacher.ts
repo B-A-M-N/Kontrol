@@ -5,6 +5,7 @@
  * `ReviewRouteMaterializer` (`src/review-routing/materializer.ts`).
  */
 import type { BridgeConfig } from "../context.js";
+import { resolveConfiguredWebUiReturnPath } from "../../config.js";
 import { livePrincipalId, reviewClaimContextId, reviewOwnerContextId } from "../shared.js";
 import type { PreparedReviewRoutePlan } from "./review-route-planner.js";
 import {
@@ -76,6 +77,8 @@ export async function attachReviewRoute(
         reviewThreads: config.reviewThreads,
         reviewBrowserController: config.reviewBrowserController,
         providers: config.webuiProviders,
+        resolveDefaultReturnPath: (prov) =>
+          config.serverConfig ? resolveConfiguredWebUiReturnPath(config.serverConfig, prov) : {},
         eventStore: config.eventStore,
       },
       {

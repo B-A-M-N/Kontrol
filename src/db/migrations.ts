@@ -165,6 +165,7 @@ const migrations: Migration[] = [
   { version: 140, name: "explicit-review-delivery-settlement-mode", up: migrateReviewSettlementMode },
   { version: 141, name: "manual-auth-provider", up: migrateManualAuthProvider },
   { version: 142, name: "mutation-receipt-ownership-and-settlement-provenance", up: migrateMutationReceiptOwnershipAndSettlementProvenance },
+  { version: 143, name: "settlement-provenance-authority-and-connector", up: migrateSettlementProvenanceAuthorityAndConnector },
 ];
 
 function migrateReviewSettlementMode(sqlite: Database.Database): void {
@@ -199,6 +200,13 @@ function migrateMutationReceiptOwnershipAndSettlementProvenance(sqlite: Database
     create index if not exists delivery_settlement_commits_session_idx
       on delivery_settlement_commits(work_session_id, protocol, committed_at);
   `);
+}
+
+function migrateSettlementProvenanceAuthorityAndConnector(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "delivery_settlement_commits", "authority_kind", "text not null default 'authenticated_reviewer'");
+  addColumnIfMissing(sqlite, "delivery_settlement_commits", "connector_identity", "text");
+  addColumnIfMissing(sqlite, "delivery_settlement_commits", "provider", "text");
+  addColumnIfMissing(sqlite, "delivery_settlement_commits", "settlement_mode", "text");
 }
 
 function migrateWorkspaceGoals(sqlite: Database.Database): void {
@@ -2769,7 +2777,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits",
   column: string,
   definition: string,
 ): void {

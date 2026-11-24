@@ -33,6 +33,7 @@ import {
 import { mcpOwnerContextId } from "../mcp/owner-context.js";
 import { validateRouteProjectBinding } from "../webui-projects/validation.js";
 import { resolveReviewContextForWorkspace } from "../webui-projects/resolver.js";
+import { resolveConfiguredWebUiReturnPath } from "../config.js";
 import { findLatestDeliverySettlementCommitForSession } from "../review-browser/settlement-provenance.js";
 
 export function registerQualificationTools(server: McpServer, config: BridgeConfig): void {
@@ -341,6 +342,8 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
             reviewRoutes: config.reviewRoutes,
             reviewThreads: config.reviewThreads,
             reviewBrowserController: config.reviewBrowserController,
+            resolveDefaultReturnPath: (prov) =>
+              config.serverConfig ? resolveConfiguredWebUiReturnPath(config.serverConfig, prov) : {},
             eventStore: config.eventStore,
           },
           {
@@ -536,22 +539,21 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
           await new Promise((resolveWait) => setTimeout(resolveWait, Math.min(250, Math.max(25, deadline - Date.now()))));
         }
 
-        // Verify actual observed settlement provenance from immutable
-        // delivery_settlement_commits — never certify a mismatched principal/connector!
+        // Verify actual observed settlement provenance directly from immutable
+        // delivery_settlement_commits — NEVER infer or reconstruct connector
+        // identity from configuration or principal aliases!
         const observedCommit = settled
           ? findLatestDeliverySettlementCommitForSession(config.db, ws.id, protocol)
           : undefined;
         const observedPrincipal = observedCommit?.principalId;
-        const observedConnector = observedPrincipal
-          ? (effectiveSettlementMode === "reviewer_only"
-            ? `webui-reviewer:${effectiveProvider}`
-            : observedPrincipal)
-          : undefined;
+        const observedConnector = observedCommit?.connectorIdentity;
 
         let provenanceError: string | undefined;
         if (settled) {
           if (!observedCommit) {
             provenanceError = `Protocol ${protocol} settled without an immutable delivery_settlement_commits provenance record.`;
+          } else if (!observedConnector) {
+            provenanceError = `Protocol ${protocol} settled without persisted observed connectorIdentity provenance.`;
           } else if (requestedReturnPathPrincipalId && observedPrincipal !== requestedReturnPathPrincipalId) {
             provenanceError = `Observed settlement principal "${observedPrincipal}" does not match requested returnPathPrincipalId "${requestedReturnPathPrincipalId}".`;
           } else if (requestedConnectorIdentity && observedConnector !== requestedConnectorIdentity) {

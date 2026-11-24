@@ -120,6 +120,7 @@ export async function resolveAgentMessageAuthority(
       deliveryId,
       settlementCapability,
       authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+      authenticatedConnectorIdentity: config.connectionContext?.connectorIdentity,
       workSessionId: sessionId,
       messageId,
       routeEpoch,
@@ -209,10 +210,16 @@ export async function resolveAgentMessageAuthority(
       });
       if (deliveryId && config.db) {
         const routeRow = config.reviewRoutes?.getRouteBySession(sessionId);
+        const observedConnector = config.connectionContext?.connectorIdentity?.trim()
+          || (deliveryScopedClient ? resolvedPrincipalId : `webui-reviewer:${routeRow?.webuiProvider ?? "chatgpt"}`);
         recordDeliverySettlementCommit(config.db, {
           deliveryId,
           protocol: "kontrol.webui-agent-message.v1",
+          authorityKind: deliveryScopedClient ? "delivery_scoped_client" : "authenticated_reviewer",
           principalId: resolvedPrincipalId,
+          connectorIdentity: observedConnector,
+          provider: routeRow?.webuiProvider ?? "chatgpt",
+          settlementMode: routeRow?.settlementMode ?? (deliveryScopedClient ? "delivery_scoped_client" : "reviewer_only"),
           ...(settlementCapability ? { capabilitySha256: sha256Hex(settlementCapability) } : {}),
           normalizedRequestSha256: hashNormalizedSettlementRequest("resolve_agent_message", input),
           resourceId: messageId,

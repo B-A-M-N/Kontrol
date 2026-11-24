@@ -5,15 +5,16 @@
  * authoritative settlement SQLite transaction (atomically with review feedback,
  * consultation reply, supervisor decision, or human approval notice settlement).
  *
- * Enables two guarantees that cannot safely rely on active-route state or fuzzy
- * row matching:
- *  1. Historical result replay after terminal route/thread closure, browser
- *     restart, or route supersession — without weakening active-route guards
- *     for new mutations and without ever re-executing mutations or reopening
- *     closed routes.
- *  2. Exact authoritative crash reconciliation for abandoned pending mutation
- *     receipts, verified by immutable delivery ID, protocol, principal,
- *     capability digest, resource ID, route epoch, and normalized request hash.
+ * Enforces three strict invariants:
+ *  1. Conflicting duplicate commitments on the same deliveryId THROW inside
+ *     the transaction and roll back — never silently ignored.
+ *  2. Historical replay authorization derives its capability requirement
+ *     strictly from persisted provenance (`authorityKind === "delivery_scoped_client"`
+ *     or persisted `capabilitySha256`) — NEVER from whether the caller chose to
+ *     supply `settlementCapability`.
+ *  3. Observed `connectorIdentity`, `provider`, and `settlementMode` are stored
+ *     immutably at commit time so qualification certifies observed provenance
+ *     rather than reconstructing expected values from configuration.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { DatabaseHandle } from "../db/client.js";
@@ -31,10 +32,18 @@ export type SettlementOperationName =
   | "submit_supervisor_decision"
   | "acknowledge_human_approval_notice";
 
+export type SettlementAuthorityKind =
+  | "delivery_scoped_client"
+  | "authenticated_reviewer";
+
 export interface DeliverySettlementCommit {
   deliveryId: string;
   protocol: SettlementProtocol;
+  authorityKind: SettlementAuthorityKind;
   principalId: string;
+  connectorIdentity?: string;
+  provider?: string;
+  settlementMode?: "reviewer_only" | "delivery_scoped_client";
   capabilitySha256?: string;
   normalizedRequestSha256: string;
   resourceId: string;
@@ -152,10 +161,14 @@ export function hashNormalizedSettlementRequest(
   return sha256Hex(canonicalJson(normalizeSettlementRequest(operation, input)));
 }
 
-function rowToCommit(row: {
+interface SettlementCommitRow {
   delivery_id: string;
   protocol: string;
+  authority_kind?: string | null;
   principal_id: string;
+  connector_identity?: string | null;
+  provider?: string | null;
+  settlement_mode?: string | null;
   capability_sha256: string | null;
   normalized_request_sha256: string;
   resource_id: string;
@@ -165,11 +178,23 @@ function rowToCommit(row: {
   outcome_id: string;
   result_json: string;
   committed_at: string;
-}): DeliverySettlementCommit {
+}
+
+function rowToCommit(row: SettlementCommitRow): DeliverySettlementCommit {
+  const authorityKind: SettlementAuthorityKind =
+    row.authority_kind === "delivery_scoped_client" || Boolean(row.capability_sha256)
+      ? "delivery_scoped_client"
+      : "authenticated_reviewer";
   return {
     deliveryId: row.delivery_id,
     protocol: row.protocol as SettlementProtocol,
+    authorityKind,
     principalId: row.principal_id,
+    ...(row.connector_identity ? { connectorIdentity: row.connector_identity } : {}),
+    ...(row.provider ? { provider: row.provider } : {}),
+    ...(row.settlement_mode === "delivery_scoped_client" || row.settlement_mode === "reviewer_only"
+      ? { settlementMode: row.settlement_mode }
+      : {}),
     ...(row.capability_sha256 ? { capabilitySha256: row.capability_sha256 } : {}),
     normalizedRequestSha256: row.normalized_request_sha256,
     resourceId: row.resource_id,
@@ -182,39 +207,84 @@ function rowToCommit(row: {
   };
 }
 
+function assertSameSettlementCommit(
+  stored: DeliverySettlementCommit,
+  requested: Omit<DeliverySettlementCommit, "committedAt">,
+): void {
+  const same =
+    stored.deliveryId === requested.deliveryId
+    && stored.protocol === requested.protocol
+    && stored.authorityKind === requested.authorityKind
+    && stored.principalId === requested.principalId
+    && (stored.connectorIdentity ?? undefined) === (requested.connectorIdentity ?? undefined)
+    && (stored.provider ?? undefined) === (requested.provider ?? undefined)
+    && (stored.settlementMode ?? undefined) === (requested.settlementMode ?? undefined)
+    && (stored.capabilitySha256 ?? undefined) === (requested.capabilitySha256 ?? undefined)
+    && stored.normalizedRequestSha256 === requested.normalizedRequestSha256
+    && stored.resourceId === requested.resourceId
+    && stored.workSessionId === requested.workSessionId
+    && (stored.routeId ?? undefined) === (requested.routeId ?? undefined)
+    && stored.routeEpoch === requested.routeEpoch
+    && stored.outcomeId === requested.outcomeId
+    && canonicalJson(stored.result) === canonicalJson(requested.result);
+  if (!same) {
+    throw new Error(
+      `settlement_provenance_conflict: Delivery ${requested.deliveryId} already has a conflicting immutable settlement commitment.`,
+    );
+  }
+}
+
 /**
  * Persist an immutable delivery-to-outcome settlement record inside the
- * caller's authoritative SQLite transaction.
+ * caller's authoritative SQLite transaction. Throws on any conflicting
+ * duplicate commitment so the caller's transaction rolls back atomically.
  */
 export function recordDeliverySettlementCommit(
   database: DatabaseHandle,
-  commit: Omit<DeliverySettlementCommit, "committedAt"> & { committedAt?: string },
+  commit: Omit<DeliverySettlementCommit, "committedAt" | "authorityKind"> & {
+    authorityKind?: SettlementAuthorityKind;
+    committedAt?: string;
+  },
 ): { inserted: boolean; commit: DeliverySettlementCommit } {
   const committedAt = commit.committedAt ?? new Date().toISOString();
-  const resultJson = JSON.stringify(commit.result);
+  const authorityKind: SettlementAuthorityKind =
+    commit.authorityKind ?? (commit.capabilitySha256 ? "delivery_scoped_client" : "authenticated_reviewer");
+  const normalizedCommit: Omit<DeliverySettlementCommit, "committedAt"> = {
+    ...commit,
+    authorityKind,
+  };
+  const resultJson = JSON.stringify(normalizedCommit.result);
   const res = database.sqlite.prepare(`
     insert or ignore into delivery_settlement_commits (
-      delivery_id, protocol, principal_id, capability_sha256,
+      delivery_id, protocol, authority_kind, principal_id, connector_identity,
+      provider, settlement_mode, capability_sha256,
       normalized_request_sha256, resource_id, work_session_id,
       route_id, route_epoch, outcome_id, result_json, committed_at
-    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
-    commit.deliveryId,
-    commit.protocol,
-    commit.principalId,
-    commit.capabilitySha256 ?? null,
-    commit.normalizedRequestSha256,
-    commit.resourceId,
-    commit.workSessionId,
-    commit.routeId ?? null,
-    commit.routeEpoch,
-    commit.outcomeId,
+    normalizedCommit.deliveryId,
+    normalizedCommit.protocol,
+    normalizedCommit.authorityKind,
+    normalizedCommit.principalId,
+    normalizedCommit.connectorIdentity ?? null,
+    normalizedCommit.provider ?? null,
+    normalizedCommit.settlementMode ?? null,
+    normalizedCommit.capabilitySha256 ?? null,
+    normalizedCommit.normalizedRequestSha256,
+    normalizedCommit.resourceId,
+    normalizedCommit.workSessionId,
+    normalizedCommit.routeId ?? null,
+    normalizedCommit.routeEpoch,
+    normalizedCommit.outcomeId,
     resultJson,
     committedAt,
   );
-  const stored = getDeliverySettlementCommit(database, commit.deliveryId);
+  const stored = getDeliverySettlementCommit(database, normalizedCommit.deliveryId);
   if (!stored) {
-    throw new Error(`Failed to persist delivery settlement provenance for ${commit.deliveryId}.`);
+    throw new Error(`Failed to persist delivery settlement provenance for ${normalizedCommit.deliveryId}.`);
+  }
+  if (res.changes !== 1) {
+    assertSameSettlementCommit(stored, normalizedCommit);
   }
   return { inserted: res.changes === 1, commit: stored };
 }
@@ -225,13 +295,14 @@ export function getDeliverySettlementCommit(
 ): DeliverySettlementCommit | undefined {
   try {
     const row = database.sqlite.prepare(`
-      select delivery_id, protocol, principal_id, capability_sha256,
+      select delivery_id, protocol, authority_kind, principal_id, connector_identity,
+             provider, settlement_mode, capability_sha256,
              normalized_request_sha256, resource_id, work_session_id,
              route_id, route_epoch, outcome_id, result_json, committed_at
         from delivery_settlement_commits
        where delivery_id = ?
        limit 1
-    `).get(deliveryId) as Parameters<typeof rowToCommit>[0] | undefined;
+    `).get(deliveryId) as SettlementCommitRow | undefined;
     return row ? rowToCommit(row) : undefined;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -247,7 +318,8 @@ export function findLatestDeliverySettlementCommitForSession(
 ): DeliverySettlementCommit | undefined {
   try {
     const row = database.sqlite.prepare(`
-      select delivery_id, protocol, principal_id, capability_sha256,
+      select delivery_id, protocol, authority_kind, principal_id, connector_identity,
+             provider, settlement_mode, capability_sha256,
              normalized_request_sha256, resource_id, work_session_id,
              route_id, route_epoch, outcome_id, result_json, committed_at
         from delivery_settlement_commits
@@ -255,7 +327,7 @@ export function findLatestDeliverySettlementCommitForSession(
          and protocol = ?
        order by committed_at desc
        limit 1
-    `).get(workSessionId, protocol) as Parameters<typeof rowToCommit>[0] | undefined;
+    `).get(workSessionId, protocol) as SettlementCommitRow | undefined;
     return row ? rowToCommit(row) : undefined;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -280,14 +352,18 @@ export type HistoricalReplayAuthResult =
  * Authorize exact historical settlement replay after route/thread closure,
  * browser restart, or route supersession WITHOUT granting any new mutation
  * authority.
+ *
+ * Capability requirements are derived EXCLUSIVELY from the persisted
+ * `delivery_settlement_commits` authority (`authorityKind === "delivery_scoped_client"`
+ * or persisted `capabilitySha256`), NEVER from caller-supplied flags.
  */
 export function authorizeHistoricalSettlementReplay(input: {
   database: DatabaseHandle;
   operation: SettlementOperationName;
   deliveryId: string;
   authenticatedPrincipalId?: string;
+  authenticatedConnectorIdentity?: string;
   settlementCapability?: string;
-  requireCapability: boolean;
   expectedResourceId?: string;
   expectedWorkSessionId?: string;
   expectedRouteEpoch?: number;
@@ -314,8 +390,19 @@ export function authorizeHistoricalSettlementReplay(input: {
       message: `Delivery ${input.deliveryId} was settled by another authenticated principal and cannot be replayed by "${principal ?? "anonymous"}".`,
     };
   }
-  if (input.requireCapability) {
-    const cap = input.settlementCapability;
+  if (commit.connectorIdentity && input.authenticatedConnectorIdentity?.trim() && commit.connectorIdentity !== input.authenticatedConnectorIdentity.trim()) {
+    return {
+      ok: false,
+      kind: "forbidden",
+      code: "historical_replay_connector_mismatch",
+      message: `Delivery ${input.deliveryId} was settled by connector "${commit.connectorIdentity}", not "${input.authenticatedConnectorIdentity.trim()}".`,
+    };
+  }
+
+  // P0 #2: Derive capability requirement strictly from persisted provenance.
+  const requiresCapability = commit.authorityKind === "delivery_scoped_client" || commit.capabilitySha256 !== undefined;
+  if (requiresCapability) {
+    const cap = typeof input.settlementCapability === "string" ? input.settlementCapability : undefined;
     if (!cap || !commit.capabilitySha256) {
       return {
         ok: false,
@@ -334,6 +421,7 @@ export function authorizeHistoricalSettlementReplay(input: {
       };
     }
   }
+
   if (input.expectedWorkSessionId && commit.workSessionId !== input.expectedWorkSessionId) {
     return {
       ok: false,
