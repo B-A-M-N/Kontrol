@@ -39,12 +39,28 @@ export class CdpClient {
     const socket = new WebSocket(url);
     this.socket = socket;
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         try { socket.close(); } catch { /* best-effort cleanup of timed-out handshake */ }
         reject(new Error("Timed out connecting to the local Chromium CDP endpoint."));
       }, this.commandTimeoutMs);
-      socket.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
-      socket.addEventListener("error", () => { clearTimeout(timer); reject(new Error("Could not connect to the local Chromium CDP endpoint.")); }, { once: true });
+      socket.addEventListener("open", () => {
+        if (settled) {
+          try { socket.close(); } catch { /* ignore late open after timeout */ }
+          return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      }, { once: true });
+      socket.addEventListener("error", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error("Could not connect to the local Chromium CDP endpoint."));
+      }, { once: true });
     });
     socket.addEventListener("message", (event) => this.onMessage(event.data));
     socket.addEventListener("close", () => this.onClose());

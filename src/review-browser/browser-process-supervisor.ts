@@ -141,7 +141,11 @@ export function createBrowserProcessSupervisor(deps: BrowserProcessSupervisorDep
     } catch (error) {
       const failed = deps.profiles.get(profileId);
       if (failed?.generation === starting.generation) {
-        deps.profiles.transition({ profileId, expectedGeneration: starting.generation, status: "blocked" });
+        // A transient browser launch/attach failure is a process/CDP transport
+        // failure, NEVER an authentication block. Return status to "stopped" so
+        // subsequent ensureProfileReady/qualify calls can retry cleanly without
+        // falsely reporting auth_blocked.
+        deps.profiles.transition({ profileId, expectedGeneration: starting.generation, status: "stopped" });
       }
       throw error;
     }

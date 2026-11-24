@@ -315,9 +315,12 @@ export function createWebUiProjectService(deps: WebUiProjectServiceDeps): WebUiP
 
     const authAuthority = readProviderAuthAuthority(profile, provider);
 
-    // P1.15: Distinguish physical profile selection from provider-scoped authentication readiness.
+    // P1.15: Distinguish physical profile/CDP transport state from
+    // provider-scoped authentication readiness. A transient transport failure
+    // (e.g. CDP attach timeout leaving status="blocked" or "stopped") must NOT
+    // be misreported as an authentication block when authState is authenticated.
     if (options?.requireAuthenticated) {
-      if (authAuthority.authState === "auth_blocked" || profile.status === "blocked") {
+      if (authAuthority.authState === "auth_blocked") {
         return {
           ok: false,
           code: "webui_auth_blocked",
