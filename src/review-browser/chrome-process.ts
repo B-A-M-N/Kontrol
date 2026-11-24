@@ -584,7 +584,7 @@ export async function attachExistingOfficialChrome(options: AttachExistingChrome
       `No DevToolsActivePort found in ${userDataDir}; enable remote debugging in your running Chrome (chrome://inspect/#remote-debugging).`,
     );
   }
-  const cdp = await new CdpClient(endpoint, options.startupTimeoutMs ?? 30_000).connect();
+  const cdp = await new CdpClient(endpoint, options.startupTimeoutMs ?? 45_000).connect();
   let version: Record<string, unknown>;
   try {
     version = await cdp.send<Record<string, unknown>>("Browser.getVersion", {}, undefined, options.startupTimeoutMs ?? 30_000);
