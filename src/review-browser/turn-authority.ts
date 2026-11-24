@@ -311,6 +311,13 @@ export function authorizeWebUiClientDelivery(input: {
   if (route?.settlementMode !== "delivery_scoped_client") {
     return { ok: false, code: "delivery_client_settlement_disabled", message: "This review route is configured for reviewer-only settlement." };
   }
+  if (route.expectedReturnPathPrincipalId && route.expectedReturnPathPrincipalId !== principal) {
+    return {
+      ok: false,
+      code: "return_path_principal_mismatch",
+      message: `Review route ${route.id} expects settlement from principal "${route.expectedReturnPathPrincipalId}", not "${principal}".`,
+    };
+  }
   if (!isProtocolPermittedForRoutePurpose(route.purpose ?? "review_loop", "review_handoff")) {
     return {
       ok: false,
@@ -446,6 +453,13 @@ function authorizeScopedWebUiClientProtocolDelivery(input: {
       .where(eq(reviewRoutes.id, envelope.routeId)).get();
     if (route?.settlementMode !== "delivery_scoped_client") {
       return { ok: false, code: "delivery_client_settlement_disabled", message: "This review route is configured for reviewer-only settlement." };
+    }
+    if (route.expectedReturnPathPrincipalId && route.expectedReturnPathPrincipalId !== principal) {
+      return {
+        ok: false,
+        code: "return_path_principal_mismatch",
+        message: `Review route ${route.id} expects settlement from principal "${route.expectedReturnPathPrincipalId}", not "${principal}".`,
+      };
     }
     if (!isProtocolPermittedForRoutePurpose(route.purpose ?? "review_loop", input.expectedKind)) {
       return {

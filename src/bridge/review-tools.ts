@@ -9,6 +9,11 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { isAutomatedWebUiReviewer, resolveSupervisorActorKind } from "./context.js";
 import { authorizeWebUiClientDelivery, authorizeWebUiTurn } from "../review-browser/turn-authority.js";
+import {
+  hashNormalizedSettlementRequest,
+  recordDeliverySettlementCommit,
+  sha256Hex,
+} from "../review-browser/settlement-provenance.js";
 import type { Continuation } from "../continuation.js";
 import type { EventPredicate, EventStoreEvent } from "../event-log.js";
 import type { ReviewSubmissionDTO } from "../review-submission.js";
@@ -678,6 +683,50 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
             : reviewerId,
           acceptIncompleteCoverage,
           ...(preparedHandoff ? { preparedHandoff } : {}),
+          ...(deliveryId && config.db ? {
+            onBeforeCommit: (committed) => {
+              const committedResult = {
+                content: [{
+                  type: "text" as const,
+                  text: `Feedback recorded: ${verdict}. Session status: ${committed.status}.${committed.workerHandoff ? ` Atomic handoff to ${committed.workerHandoff.toAgent} (${committed.workerHandoff.status}).` : ""}`,
+                }],
+                structuredContent: {
+                  status: committed.status,
+                  verdict,
+                  submissionId: committed.submissionId,
+                  ...(committed.workerHandoff ? { handoff: committed.workerHandoff } : {}),
+                },
+              };
+              const normalizedInput = {
+                sessionId,
+                submissionId: targetSubmissionId,
+                reviewEpoch,
+                diffSha256,
+                handoffId: handoffId ?? committed.handoffId ?? "",
+                routeEpoch: routeEpoch ?? committed.routeEpoch ?? 1,
+                verdict,
+                comments,
+                requiredActions,
+                allowedNextActions,
+                acceptIncompleteCoverage,
+              };
+              recordDeliverySettlementCommit(config.db!, {
+                deliveryId,
+                protocol: "kontrol.review-browser-prompt.v1",
+                principalId: deliveryScopedClient
+                  ? (config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? reviewerPrincipalId)
+                  : reviewerPrincipalId,
+                ...(settlementCapability ? { capabilitySha256: sha256Hex(settlementCapability) } : {}),
+                normalizedRequestSha256: hashNormalizedSettlementRequest("provide_review_feedback", normalizedInput),
+                resourceId: handoffId ?? committed.handoffId ?? targetSubmissionId,
+                workSessionId: sessionId,
+                routeId: committed.routeId,
+                routeEpoch: routeEpoch ?? committed.routeEpoch ?? 1,
+                outcomeId: committed.feedbackId,
+                result: committedResult,
+              });
+            },
+          } : {}),
         });
 
         // The continuation.created event is emitted inside the workflow transaction

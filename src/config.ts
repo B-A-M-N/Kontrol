@@ -8,7 +8,7 @@ import type { LoggingConfig, LogFormat, LogLevel } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
 import type { PolicyConfig } from "./policy.js";
 import { loadPolicyConfig, policyCanAsk } from "./policy.js";
-import { kontrolSkillsDir, loadKontrolFiles } from "./user-config.js";
+import { kontrolSkillsDir, loadKontrolFiles, type WebUiProviderReturnPathConfig } from "./user-config.js";
 import { DEFAULT_DIRECT_APPROVAL_REATTACH_GRACE_MS } from "./policy-approval-defaults.js";
 import { parseIngressProfilesEnv, validateIngressProfiles } from "./ingress/validate.js";
 import { isUnspecifiedAddress } from "./ingress/host-policy.js";
@@ -73,6 +73,8 @@ export interface ServerConfig {
   webuiReturnPathPrincipalId?: string;
   /** Expected connector identity for configured delivery_scoped_client return path (KONTROL_WEBUI_CONNECTOR_IDENTITY). */
   webuiConnectorIdentity?: string;
+  /** Optional per-provider return-path overrides (`chatgpt`, `gemini`, etc.; KONTROL_WEBUI_RETURN_PATHS_JSON). */
+  webuiReturnPaths?: Record<string, WebUiProviderReturnPathConfig>;
   /** Additional operator-configured cloud-protected path globs (KONTROL_WEBUI_EXTRA_PROTECTED_PATHS). */
   webuiExtraProtectedPaths?: string[];
   /** Deployment profile parsed once at the config boundary. */
@@ -740,6 +742,26 @@ function parsePublicMcpConfig(env: NodeJS.ProcessEnv, authMode: AuthMode): Serve
   return { enabled: true, port, bindHost, edgeOAuthSurfaceMaxPerMinute, edgeMcpMaxPerMinute, edgeAuthorizeMaxAttemptsPerWindow };
 }
 
+/**
+ * Resolve configured WebUI return-path identity using strict precedence:
+ *   provider-specific override -> global default -> undefined.
+ */
+export function resolveConfiguredWebUiReturnPath(
+  config: Pick<ServerConfig, "webuiReturnPaths" | "webuiReturnPathPrincipalId" | "webuiConnectorIdentity">,
+  provider?: string,
+): { authenticatedPrincipalId?: string; connectorIdentity?: string } {
+  const normalizedProvider = provider?.trim().toLowerCase() || "chatgpt";
+  const perProvider = config.webuiReturnPaths?.[normalizedProvider];
+  return {
+    authenticatedPrincipalId: perProvider?.authenticatedPrincipalId?.trim()
+      || config.webuiReturnPathPrincipalId?.trim()
+      || undefined,
+    connectorIdentity: perProvider?.connectorIdentity?.trim()
+      || config.webuiConnectorIdentity?.trim()
+      || undefined,
+  };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const files = loadKontrolFiles(env);
   validateAcpSecrets(env);
@@ -884,6 +906,33 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     webuiProvider: (env.KONTROL_WEBUI_PROVIDER ?? files.config.webuiProvider ?? "").trim().toLowerCase() || undefined,
     webuiReturnPathPrincipalId: (env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID ?? files.config.webuiReturnPathPrincipalId ?? "").trim() || undefined,
     webuiConnectorIdentity: (env.KONTROL_WEBUI_CONNECTOR_IDENTITY ?? files.config.webuiConnectorIdentity ?? "").trim() || undefined,
+    webuiReturnPaths: (() => {
+      const merged: Record<string, WebUiProviderReturnPathConfig> = {};
+      const fromFile = files.config.webuiReturnPaths;
+      if (fromFile && typeof fromFile === "object") {
+        for (const [k, v] of Object.entries(fromFile)) {
+          const prov = k.trim().toLowerCase();
+          if (!prov || !v || typeof v !== "object") continue;
+          const principal = typeof v.authenticatedPrincipalId === "string" ? v.authenticatedPrincipalId.trim() || undefined : undefined;
+          const connector = typeof v.connectorIdentity === "string" ? v.connectorIdentity.trim() || undefined : undefined;
+          if (principal || connector) merged[prov] = { ...(principal ? { authenticatedPrincipalId: principal } : {}), ...(connector ? { connectorIdentity: connector } : {}) };
+        }
+      }
+      const envJson = env.KONTROL_WEBUI_RETURN_PATHS_JSON?.trim();
+      if (envJson) {
+        const parsed = JSON.parse(envJson) as Record<string, WebUiProviderReturnPathConfig>;
+        if (parsed && typeof parsed === "object") {
+          for (const [k, v] of Object.entries(parsed)) {
+            const prov = k.trim().toLowerCase();
+            if (!prov || !v || typeof v !== "object") continue;
+            const principal = typeof v.authenticatedPrincipalId === "string" ? v.authenticatedPrincipalId.trim() || undefined : undefined;
+            const connector = typeof v.connectorIdentity === "string" ? v.connectorIdentity.trim() || undefined : undefined;
+            if (principal || connector) merged[prov] = { ...(principal ? { authenticatedPrincipalId: principal } : {}), ...(connector ? { connectorIdentity: connector } : {}) };
+          }
+        }
+      }
+      return Object.keys(merged).length > 0 ? merged : undefined;
+    })(),
     webuiExtraProtectedPaths: env.KONTROL_WEBUI_EXTRA_PROTECTED_PATHS
       ? env.KONTROL_WEBUI_EXTRA_PROTECTED_PATHS.split(",").map((s) => s.trim()).filter(Boolean)
       : undefined,

@@ -33,6 +33,7 @@ import {
 import { mcpOwnerContextId } from "../mcp/owner-context.js";
 import { validateRouteProjectBinding } from "../webui-projects/validation.js";
 import { resolveReviewContextForWorkspace } from "../webui-projects/resolver.js";
+import { findLatestDeliverySettlementCommitForSession } from "../review-browser/settlement-provenance.js";
 
 export function registerQualificationTools(server: McpServer, config: BridgeConfig): void {
   const buildMetaPath = join(dirname(fileURLToPath(import.meta.url)), "..", "build-meta.json");
@@ -181,13 +182,18 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       },
       outputSchema: {
         protocol: z.string(),
+        deliveryId: z.string().optional(),
         workSessionId: z.string(),
         routeId: z.string().optional(),
+        routeEpoch: z.number().optional(),
         threadId: z.string().optional(),
         messageId: z.string().optional(),
         provider: z.string().optional(),
         settlementMode: z.string().optional(),
         conversationMode: z.string().optional(),
+        authenticatedSettlementPrincipalId: z.string().optional(),
+        authenticatedConnectorIdentity: z.string().optional(),
+        settlementOutcomeId: z.string().optional(),
         webuiProjectBindingId: z.string().optional(),
         webuiProjectBindingRevision: z.number().optional(),
         settled: z.boolean(),
@@ -203,6 +209,8 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       provider,
       conversationMode,
       settlementMode,
+      returnPathPrincipalId,
+      connectorIdentity,
       projectBindingId,
       projectBindingRevision,
       timeoutMs = 120_000,
@@ -318,8 +326,11 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         settlementMode ?? config.serverConfig?.webuiSettlementMode ?? "delivery_scoped_client";
       const effectiveConversationMode: "isolated_review" | "persistent_project_thread" | "pinned_conversation" =
         conversationMode ?? (verifiedBindingId ? "persistent_project_thread" : "isolated_review");
+      const requestedReturnPathPrincipalId = returnPathPrincipalId?.trim() || undefined;
+      const requestedConnectorIdentity = connectorIdentity?.trim() || undefined;
 
       let routeId: string | undefined;
+      let routeEpoch: number | undefined;
       let threadId: string | undefined;
       let messageId: string | undefined;
       try {
@@ -341,6 +352,8 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
             purpose: protocol === "kontrol.webui-supervisor-decision.v1" ? "supervisor_transport" : "review_loop",
             deliveryTransport: "native_cdp",
             settlementMode: effectiveSettlementMode,
+            ...(requestedReturnPathPrincipalId ? { expectedReturnPathPrincipalId: requestedReturnPathPrincipalId } : {}),
+            ...(requestedConnectorIdentity ? { expectedConnectorIdentity: requestedConnectorIdentity } : {}),
             browserProfileId: resolvedProfile.profileId,
             webuiProvider: effectiveProvider,
             ...(verifiedBindingId ? {
@@ -353,6 +366,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
           },
         );
         routeId = route.id;
+        routeEpoch = route.routeEpoch;
         if (!thread) {
           throw new Error(`Qualification fixture route ${route.id} failed to attach an automated review thread.`);
         }
@@ -500,11 +514,12 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
             routeEpoch: route.routeEpoch,
             revision: queuedMessage.revision,
             conversationPolicy: "fresh",
+            qualificationBootstrap: true,
           },
         });
 
         // Poll ONLY for durable authenticated settlement:
-        //   - agent_message / supervisor_decision settle to `settled`
+        //   - agent_message / supervisor_decision / human_approval_notice settle to `settled`
         //   - review_handoff settles to `feedback_committed`
         // Accepted prompt or browser generation alone is NEVER settlement.
         const deadline = Date.now() + timeoutMs;
@@ -521,21 +536,52 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
           await new Promise((resolveWait) => setTimeout(resolveWait, Math.min(250, Math.max(25, deadline - Date.now()))));
         }
 
+        // Verify actual observed settlement provenance from immutable
+        // delivery_settlement_commits — never certify a mismatched principal/connector!
+        const observedCommit = settled
+          ? findLatestDeliverySettlementCommitForSession(config.db, ws.id, protocol)
+          : undefined;
+        const observedPrincipal = observedCommit?.principalId;
+        const observedConnector = observedPrincipal
+          ? (effectiveSettlementMode === "reviewer_only"
+            ? `webui-reviewer:${effectiveProvider}`
+            : observedPrincipal)
+          : undefined;
+
+        let provenanceError: string | undefined;
+        if (settled) {
+          if (!observedCommit) {
+            provenanceError = `Protocol ${protocol} settled without an immutable delivery_settlement_commits provenance record.`;
+          } else if (requestedReturnPathPrincipalId && observedPrincipal !== requestedReturnPathPrincipalId) {
+            provenanceError = `Observed settlement principal "${observedPrincipal}" does not match requested returnPathPrincipalId "${requestedReturnPathPrincipalId}".`;
+          } else if (requestedConnectorIdentity && observedConnector !== requestedConnectorIdentity) {
+            provenanceError = `Observed settlement connector "${observedConnector}" does not match requested connectorIdentity "${requestedConnectorIdentity}".`;
+          }
+        }
+        if (provenanceError) {
+          settled = false;
+        }
+
         const detail = settled
-          ? `Protocol ${protocol} durably settled on thread ${thread.id}.`
-          : `Protocol ${protocol} did not reach authenticated settlement (lastStatus=${lastStatus}).`;
+          ? `Protocol ${protocol} durably settled on thread ${thread.id} by principal=${observedPrincipal} delivery=${observedCommit!.deliveryId}.`
+          : provenanceError ?? `Protocol ${protocol} did not reach authenticated settlement (lastStatus=${lastStatus}).`;
         return {
           content: [{ type: "text" as const, text: detail }],
           isError: !settled,
           structuredContent: {
             protocol,
+            ...(observedCommit?.deliveryId ? { deliveryId: observedCommit.deliveryId } : {}),
             workSessionId: ws.id,
             routeId,
+            ...(routeEpoch !== undefined ? { routeEpoch } : {}),
             threadId,
             messageId,
             provider: effectiveProvider,
             settlementMode: effectiveSettlementMode,
             conversationMode: effectiveConversationMode,
+            ...(observedPrincipal ? { authenticatedSettlementPrincipalId: observedPrincipal } : {}),
+            ...(observedConnector ? { authenticatedConnectorIdentity: observedConnector } : {}),
+            ...(observedCommit?.outcomeId ? { settlementOutcomeId: observedCommit.outcomeId } : {}),
             ...(verifiedBindingId ? { webuiProjectBindingId: verifiedBindingId } : {}),
             ...(verifiedBindingRevision !== undefined ? { webuiProjectBindingRevision: verifiedBindingRevision } : {}),
             settled,

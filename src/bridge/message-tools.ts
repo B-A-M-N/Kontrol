@@ -9,6 +9,11 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { isAutomatedWebUiReviewer } from "./context.js";
 import { authorizeWebUiClientAgentMessageDelivery, authorizeWebUiTurn } from "../review-browser/turn-authority.js";
+import {
+  hashNormalizedSettlementRequest,
+  recordDeliverySettlementCommit,
+  sha256Hex,
+} from "../review-browser/settlement-provenance.js";
 import { AGENT_MESSAGE_KINDS } from "../agent-messages.js";
 import { retryableMutationValidationResult } from "../mutation-receipts.js";
 import { registerMutationAppTool } from "./app-tool.js";
@@ -202,6 +207,25 @@ export async function resolveAgentMessageAuthority(
         aggregateRevision: accepted.replyRevision,
         payload: { replyId: accepted.id, messageId, workSessionId: sessionId },
       });
+      if (deliveryId && config.db) {
+        const routeRow = config.reviewRoutes?.getRouteBySession(sessionId);
+        recordDeliverySettlementCommit(config.db, {
+          deliveryId,
+          protocol: "kontrol.webui-agent-message.v1",
+          principalId: resolvedPrincipalId,
+          ...(settlementCapability ? { capabilitySha256: sha256Hex(settlementCapability) } : {}),
+          normalizedRequestSha256: hashNormalizedSettlementRequest("resolve_agent_message", input),
+          resourceId: messageId,
+          workSessionId: sessionId,
+          routeId: routeRow?.id,
+          routeEpoch: authorizedRouteEpoch ?? routeRow?.routeEpoch ?? 1,
+          outcomeId: accepted.id,
+          result: {
+            content: [{ type: "text", text: `Reply ${accepted.id} saved; awaiting agent acknowledgement.` }],
+            structuredContent: { messageId, replyId: accepted.id, status: accepted.status },
+          },
+        });
+      }
       return { accepted, event };
     }
     const resolution = config.agentMessages!.resolve(messageId);

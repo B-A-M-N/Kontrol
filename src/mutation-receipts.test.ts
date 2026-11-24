@@ -180,9 +180,18 @@ try {
   assert.equal(corruptExecutions, 0);
 
   const finalizationFailureStore: MutationReceiptStore = {
-    begin: () => ({ kind: "new" }),
+    runtimeGenerationId: "gen-finalization-failure-test",
+    begin: () => ({
+      kind: "new",
+      ownership: {
+        executionId: "mexec-finalization-failure-1",
+        runtimeGenerationId: "gen-finalization-failure-test",
+        acquiredAt: new Date().toISOString(),
+      },
+    }),
     complete: () => { throw new Error("database unavailable"); },
     abandon: () => {},
+    takeoverPending: () => ({ acquired: false }),
     resolvePending: () => false,
     reconcile: () => ({ deletedCompleted: 0, pendingSample: [], pendingHasMore: false }),
   };
@@ -213,6 +222,153 @@ try {
   const maintenance = store.reconcile({ retentionMs: 0, now: new Date(Date.now() + 1_000), limit: 10 });
   assert.ok(maintenance.deletedCompleted >= 1, "completed receipts are pruned only by the bounded retention pass");
   assert.ok(maintenance.pendingSample.some((receipt) => receipt.clientMutationId === "mutation-pending"), "pending receipts remain discoverable for reconciliation");
+
+  // P0 #2 regression: synchronization-barrier concurrent retry MUST NOT abandon
+  // or steal ownership of a still-executing pending receipt even when
+  // reconcilePending would return { kind: "retry" }.
+  {
+    let barrierExecutions = 0;
+    let enteredBarrier!: () => void;
+    const barrierEntered = new Promise<void>((resolve) => { enteredBarrier = resolve; });
+    let releaseBarrier!: () => void;
+    const barrierRelease = new Promise<void>((resolve) => { releaseBarrier = resolve; });
+
+    const originalPromise = runWithMutationReceipt({
+      store,
+      principalId: "conversation:barrier",
+      operation: "concurrent_settlement",
+      clientMutationId: "mutation-barrier-1",
+      request: { verdict: "approve" },
+      reconcilePending: () => ({ kind: "retry" }),
+      execute: async () => {
+        barrierExecutions += 1;
+        const ordinal = barrierExecutions;
+        enteredBarrier();
+        await barrierRelease;
+        return { ordinal };
+      },
+    });
+
+    await barrierEntered;
+
+    // 1. Concurrent retry on the SAME store while original is paused at barrier:
+    let retryReconcileCalls = 0;
+    const concurrentRetry = await runWithMutationReceipt({
+      store,
+      principalId: "conversation:barrier",
+      operation: "concurrent_settlement",
+      clientMutationId: "mutation-barrier-1",
+      request: { verdict: "approve" },
+      reconcilePending: () => {
+        retryReconcileCalls += 1;
+        return { kind: "retry" };
+      },
+      execute: async () => {
+        barrierExecutions += 1;
+        return { ordinal: barrierExecutions };
+      },
+    });
+    assert.equal((concurrentRetry as { isError?: boolean }).isError, true, "concurrent retry while live owner executes must be fenced");
+    assert.equal(retryReconcileCalls, 0, "reconcilePending MUST NOT even run while live owner is still executing");
+    assert.equal(barrierExecutions, 1, "original execution MUST be the sole execution");
+
+    // 2. Concurrent retry from a SECOND independent SQLite connection with a different generation ID:
+    const secondDb = openDatabase(stateDir);
+    try {
+      const secondStore = createMutationReceiptStore(secondDb, { runtimeGenerationId: "gen-second-connection" });
+      const secondConnRetry = await runWithMutationReceipt({
+        store: secondStore,
+        principalId: "conversation:barrier",
+        operation: "concurrent_settlement",
+        clientMutationId: "mutation-barrier-1",
+        request: { verdict: "approve" },
+        reconcilePending: () => ({ kind: "retry" }),
+        execute: async () => {
+          barrierExecutions += 1;
+          return { ordinal: barrierExecutions };
+        },
+      });
+      assert.equal((secondConnRetry as { isError?: boolean }).isError, true, "second SQLite connection MUST NOT steal live in-flight ownership");
+      assert.equal(barrierExecutions, 1);
+    } finally {
+      secondDb.close();
+    }
+
+    releaseBarrier();
+    const originalResult = await originalPromise;
+    assert.deepEqual(originalResult, { ordinal: 1 }, "original execution must complete cleanly without losing receipt ownership");
+    assert.equal(barrierExecutions, 1, "exactly one execution total");
+
+    // 3. Post-completion retry replays immutable result cleanly:
+    const replayAfterBarrier = await runWithMutationReceipt({
+      store,
+      principalId: "conversation:barrier",
+      operation: "concurrent_settlement",
+      clientMutationId: "mutation-barrier-1",
+      request: { verdict: "approve" },
+      execute: async () => {
+        barrierExecutions += 1;
+        return { ordinal: barrierExecutions };
+      },
+    });
+    assert.deepEqual(replayAfterBarrier, { ordinal: 1 });
+    assert.equal(barrierExecutions, 1);
+  }
+
+  // P0 #2 regression: runtime-generation takeover after owner generation dies!
+  {
+    const deadGen = "gen-crashed-dead-999";
+    const now = new Date().toISOString();
+    const req = { verdict: "changes_requested", comments: "Fix typo" };
+    // Simulate a dead process that inserted a pending receipt and crashed before commit:
+    const deadStore = createMutationReceiptStore(database, { runtimeGenerationId: deadGen });
+    const deadBegin = deadStore.begin({
+      principalId: "conversation:takeover",
+      operation: "crash_takeover",
+      clientMutationId: "mutation-takeover-1",
+      request: req,
+    });
+    assert.equal(deadBegin.kind, "new");
+    // Simulate process death by releasing in-process liveness tracking without completing the DB row:
+    deadStore.releaseExecution?.(deadBegin.ownership.executionId);
+    assert.ok(now);
+
+    // Live generation sees dead generation -> abandoned_owner -> atomic takeover -> executes ONCE:
+    const liveStore = createMutationReceiptStore(database, {
+      runtimeGenerationId: "gen-recovered-live-1000",
+      isGenerationAlive: (gen) => gen !== deadGen,
+    });
+    let recoveredExecutions = 0;
+    const recovered = await runWithMutationReceipt({
+      store: liveStore,
+      principalId: "conversation:takeover",
+      operation: "crash_takeover",
+      clientMutationId: "mutation-takeover-1",
+      request: req,
+      reconcilePending: () => ({ kind: "retry" }),
+      execute: async () => {
+        recoveredExecutions += 1;
+        return { recovered: true, count: recoveredExecutions };
+      },
+    });
+    assert.deepEqual(recovered, { recovered: true, count: 1 }, "new runtime generation must safely take over abandoned pending receipt and execute once");
+    assert.equal(recoveredExecutions, 1);
+
+    // Subsequent retry replays cleanly:
+    const replayed = await runWithMutationReceipt({
+      store: liveStore,
+      principalId: "conversation:takeover",
+      operation: "crash_takeover",
+      clientMutationId: "mutation-takeover-1",
+      request: req,
+      execute: async () => {
+        recoveredExecutions += 1;
+        return { recovered: true, count: recoveredExecutions };
+      },
+    });
+    assert.deepEqual(replayed, { recovered: true, count: 1 });
+    assert.equal(recoveredExecutions, 1);
+  }
 
   console.log("mutation-receipts.test.ts: all assertions passed");
 } finally {

@@ -16,7 +16,7 @@
  *    Project policy support + Project adapter + clean Project binding state.
  */
 import type { Request, Response } from "express";
-import type { ServerConfig } from "../config.js";
+import { resolveConfiguredWebUiReturnPath, type ServerConfig } from "../config.js";
 import type { DatabaseHandle } from "../db/client.js";
 import type { AgentRegistryManager } from "../acp-registry.js";
 import type { WebUiProjectService } from "../webui-projects/service.js";
@@ -117,12 +117,13 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
       requireAuthenticated: false,
       provider: requestedProvider,
     });
+    const configuredReturnPath = resolveConfiguredWebUiReturnPath(deps.config, requestedProvider);
     const requestedPrincipalId =
       (typeof req.query?.principalId === "string" ? req.query.principalId.trim() || undefined : undefined)
-      ?? (evaluatedSettlementMode === "delivery_scoped_client" ? deps.config.webuiReturnPathPrincipalId : undefined);
+      ?? (evaluatedSettlementMode === "delivery_scoped_client" ? configuredReturnPath.authenticatedPrincipalId : undefined);
     const requestedConnectorId =
       (typeof req.query?.connectorIdentity === "string" ? req.query.connectorIdentity.trim() || undefined : undefined)
-      ?? (evaluatedSettlementMode === "delivery_scoped_client" ? deps.config.webuiConnectorIdentity : undefined);
+      ?? (evaluatedSettlementMode === "delivery_scoped_client" ? configuredReturnPath.connectorIdentity : undefined);
     const toolSurfaceStatus = deps.toolSurfaceAuthority.inspectStatus(requestedProvider, {
       settlementMode: evaluatedSettlementMode,
       ...(requestedPrincipalId ? { authenticatedPrincipalId: requestedPrincipalId } : {}),

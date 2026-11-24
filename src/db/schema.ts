@@ -279,11 +279,32 @@ export const clientMutationReceipts = sqliteTable("client_mutation_receipts", {
   requestHash: text("request_hash").notNull(),
   status: text("status").notNull().default("pending"),
   resultJson: text("result_json"),
+  executionId: text("execution_id"),
+  runtimeGenerationId: text("runtime_generation_id"),
+  acquiredAt: text("acquired_at"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 }, (table) => [
   primaryKey({ columns: [table.principalId, table.operation, table.clientMutationId] }),
   index("client_mutation_receipts_updated_idx").on(table.updatedAt),
+]);
+
+/** Immutable authoritative provenance linking a browser delivery to its committed outcome. */
+export const deliverySettlementCommits = sqliteTable("delivery_settlement_commits", {
+  deliveryId: text("delivery_id").primaryKey(),
+  protocol: text("protocol").notNull(),
+  principalId: text("principal_id").notNull(),
+  capabilitySha256: text("capability_sha256"),
+  normalizedRequestSha256: text("normalized_request_sha256").notNull(),
+  resourceId: text("resource_id").notNull(),
+  workSessionId: text("work_session_id").notNull(),
+  routeId: text("route_id"),
+  routeEpoch: integer("route_epoch").notNull(),
+  outcomeId: text("outcome_id").notNull(),
+  resultJson: text("result_json").notNull(),
+  committedAt: text("committed_at").notNull(),
+}, (table) => [
+  index("delivery_settlement_commits_session_idx").on(table.workSessionId, table.protocol, table.committedAt),
 ]);
 
 export const workspaceGoals = sqliteTable(
@@ -1109,6 +1130,8 @@ export const reviewRoutes = sqliteTable("review_routes", {
   deliveryPolicy: text("delivery_policy").notNull().default("explicit_user_action"),
   deliveryTransport: text("delivery_transport").notNull().default("mcp_app"),
   settlementMode: text("settlement_mode").notNull().default("reviewer_only"),
+  expectedReturnPathPrincipalId: text("expected_return_path_principal_id"),
+  expectedConnectorIdentity: text("expected_connector_identity"),
   browserProfileId: text("browser_profile_id"),
   webuiProvider: text("webui_provider").notNull().default("chatgpt"),
   webuiProjectBindingId: text("webui_project_binding_id"),

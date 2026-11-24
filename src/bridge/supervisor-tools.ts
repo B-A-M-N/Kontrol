@@ -22,6 +22,11 @@ import { forbidden, isReviewer, requireWorkSessionMutation, workspaceAppModelAnd
 import { parseCloudSupervisorDecision } from "../supervisor-model/schema.js";
 import { CLOUD_SUPERVISOR_SYSTEM_INSTRUCTIONS } from "../supervisor-model/packet.js";
 import { authorizeWebUiClientSupervisorDelivery, authorizeWebUiTurn } from "../review-browser/turn-authority.js";
+import {
+  hashNormalizedSettlementRequest,
+  recordDeliverySettlementCommit,
+  sha256Hex,
+} from "../review-browser/settlement-provenance.js";
 import { evaluateSupervisorMutationAuthority } from "../supervisor/action-authority.js";
 import { normalizeWorkspaceSnapshotIdentity } from "../review-checkpoints.js";
 
@@ -340,20 +345,46 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
         return { content: [{ type: "text" as const, text: `Supervisor decision ${input.decisionId} is stale: mission state has already advanced.` }], isError: true };
       }
 
-      // Phase 2 (Authoritative commit): atomic compare-and-swap decision commit.
+      // Phase 2 (Authoritative commit): atomic compare-and-swap decision commit
+      // + immutable delivery settlement provenance inside ONE SQLite transaction.
       // Any post-commit failure is NEVER marked retryable.
-      const commitResult = config.modelDecisions.commitDecision({
-        id: existing.id,
-        expectedStates: ["pending", "dispatched"],
-        providerResponseId: authorizedAttemptId,
-        responseSha256,
-        normalizedDecision: parsed.decision,
-      });
+      const commitResponse = {
+        content: [{ type: "text" as const, text: `Supervisor decision ${existing.id} committed (${parsed.decision.decision}); supervisor notified for deterministic reconciliation.` }],
+        structuredContent: { status: "committed" as const, decisionId: existing.id, workSessionId: existing.workSessionId, decision: parsed.decision.decision },
+      };
+      const replayResponse = {
+        content: [{ type: "text" as const, text: `Supervisor decision ${existing.id} was already committed (idempotent replay).` }],
+        structuredContent: { status: "duplicate" as const, decisionId: existing.id, workSessionId: existing.workSessionId, decision: parsed.decision.decision },
+      };
+      const settlementPrincipal = config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
+      const routeRow = config.reviewRoutes?.getRouteBySession(existing.workSessionId);
+      const commitResult = config.db.sqlite.transaction(() => {
+        const committed = config.modelDecisions!.commitDecision({
+          id: existing.id,
+          expectedStates: ["pending", "dispatched"],
+          providerResponseId: authorizedAttemptId,
+          responseSha256,
+          normalizedDecision: parsed.decision,
+        });
+        if (committed.status === "committed") {
+          recordDeliverySettlementCommit(config.db!, {
+            deliveryId: authorizedAttemptId,
+            protocol: "kontrol.webui-supervisor-decision.v1",
+            principalId: settlementPrincipal,
+            ...(input.settlementCapability ? { capabilitySha256: sha256Hex(input.settlementCapability) } : {}),
+            normalizedRequestSha256: hashNormalizedSettlementRequest("submit_supervisor_decision", input),
+            resourceId: existing.id,
+            workSessionId: existing.workSessionId,
+            routeId: routeRow?.id,
+            routeEpoch: authorizedRouteEpoch ?? routeRow?.routeEpoch ?? 1,
+            outcomeId: existing.id,
+            result: replayResponse,
+          });
+        }
+        return committed;
+      })();
       if (commitResult.status === "already_committed") {
-        return {
-          content: [{ type: "text" as const, text: `Supervisor decision ${existing.id} was already committed (idempotent replay).` }],
-          structuredContent: { status: "duplicate" as const, decisionId: existing.id, workSessionId: existing.workSessionId, decision: parsed.decision.decision },
-        };
+        return replayResponse;
       }
       if (commitResult.status === "conflict") {
         return { content: [{ type: "text" as const, text: `Conflict: supervisor decision ${existing.id} was already committed with different content.` }], isError: true };
@@ -388,10 +419,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
       // P0-11: Wake the supervisor directly in addition to the durable event log.
       config.onSupervisorResume?.(existing.workSessionId);
 
-      return {
-        content: [{ type: "text" as const, text: `Supervisor decision ${existing.id} committed (${parsed.decision.decision}); supervisor notified for deterministic reconciliation.` }],
-        structuredContent: { status: "committed" as const, decisionId: existing.id, workSessionId: existing.workSessionId, decision: parsed.decision.decision },
-      };
+      return commitResponse;
     },
   );
 }

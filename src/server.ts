@@ -21,7 +21,7 @@ import express from "express";
 import type { Express, NextFunction, Request, Response } from "express";
 import * as z from "zod/v4";
 import { applyPatch, parsePatch } from "./apply-patch.js";
-import { loadConfig, type ServerConfig, type WidgetMode } from "./config.js";
+import { loadConfig, resolveConfiguredWebUiReturnPath, type ServerConfig, type WidgetMode } from "./config.js";
 import { createGoalStore } from "./goal-store.js";
 import {
   logEvent,
@@ -358,7 +358,9 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   const goalStore = createGoalStore(db);
   if (config.peer) restorePeerWorktreeOwners(config.stateDir);
   const qualificationEvidence = new McpQualificationEvidenceJournal(db.sqlite);
-  const mutationReceipts = createMutationReceiptStore(db);
+  const mutationReceipts = createMutationReceiptStore(db, {
+    runtimeGenerationId: config.launchGenerationId,
+  });
   const workspaceStore = createWorkspaceStore(db);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
   const reviewCheckpoints = createReviewCheckpointManager({
@@ -733,13 +735,15 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     resolveWorkSessionReturnPath: (workSessionId) => {
       const route = reviewRoutes.getRouteBySession(workSessionId);
       if (!route || route.deliveryTransport !== "native_cdp") return undefined;
+      const routeProvider = route.webuiProvider ?? "chatgpt";
+      const configured = resolveConfiguredWebUiReturnPath(config, routeProvider);
       return resolveReviewReturnPathIdentity({
-        provider: route.webuiProvider ?? "chatgpt",
+        provider: routeProvider,
         settlementMode: route.settlementMode,
         purpose: route.purpose,
         ...(route.settlementMode === "delivery_scoped_client" ? {
-          authenticatedPrincipalId: config.webuiReturnPathPrincipalId,
-          connectorIdentity: config.webuiConnectorIdentity,
+          authenticatedPrincipalId: route.expectedReturnPathPrincipalId ?? configured.authenticatedPrincipalId,
+          connectorIdentity: route.expectedConnectorIdentity ?? configured.connectorIdentity,
         } : {}),
       });
     },
@@ -757,6 +761,8 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     browser: reviewBrowserController,
     checkToolSurfaceAssurance: webuiToolSurfaceAuthority.checkAssurance,
     requireQualifiedToolSurface: config.deploymentProfile === "webui_supervised",
+    isQualificationFixtureWorkSession: (workSessionId) =>
+      workSessions.get(workSessionId)?.submittedBy === "webui-qualification",
   });
   reviewerTurnDispatcherRef = reviewerTurnDispatcher;
   reviewerTurnDispatcher.start();

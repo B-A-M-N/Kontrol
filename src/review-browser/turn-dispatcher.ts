@@ -124,6 +124,8 @@ export function createReviewerTurnDispatcher(input: {
    * `webui_reviewer_token` session discovers or acknowledges the current catalog.
    */
   requireQualifiedToolSurface?: boolean;
+  /** Narrow server-owned verifier identifying an authentic qualification fixture work session. */
+  isQualificationFixtureWorkSession?: (workSessionId: string) => boolean;
   /**
    * Optional per-profile concurrency cap. Fresh-context turns always serialize
    * per profile (at most 1 concurrent fresh-tab turn per profile); set to `1`
@@ -213,9 +215,16 @@ export function createReviewerTurnDispatcher(input: {
     const isToolSurfaceIncompatible = (protocol: string, workSessionId: string): boolean => {
       if (input.checkToolSurfaceAssurance) {
         const assurance = input.checkToolSurfaceAssurance(protocol, workSessionId);
-        return input.requireQualifiedToolSurface
-          ? (assurance !== "qualified" && assurance !== "discovered_current")
-          : assurance === "incompatible";
+        const isQualifiedFixtureBootstrap =
+          event.payload.qualificationBootstrap === true
+          && input.isQualificationFixtureWorkSession?.(workSessionId) === true;
+        if (input.requireQualifiedToolSurface) {
+          if (isQualifiedFixtureBootstrap) {
+            return assurance !== "qualified" && assurance !== "discovered_current";
+          }
+          return assurance !== "qualified" && assurance !== "discovered_current";
+        }
+        return assurance === "incompatible";
       }
       if (input.hasRequiredToolSurface) {
         return !input.hasRequiredToolSurface(protocol, workSessionId);

@@ -80,6 +80,8 @@ export interface MaterializeReviewRouteInput {
   purpose?: ReviewRoutePurpose;
   deliveryTransport?: ReviewDeliveryTransport;
   settlementMode?: ReviewSettlementMode;
+  expectedReturnPathPrincipalId?: string;
+  expectedConnectorIdentity?: string;
   browserProfileId?: string;
   webuiProvider?: WebUiProjectProvider;
   webuiProjectBindingId?: string;
@@ -223,6 +225,8 @@ export async function materializeReviewRoute(
       pinnedConversationId: normalizedSpec.transport === "mcp_app" ? normalizedSpec.pinnedConversationId : input.pinnedConversationId,
       deliveryTransport: normalizedSpec.transport,
       settlementMode: normalizedSpec.settlementMode,
+      expectedReturnPathPrincipalId: input.expectedReturnPathPrincipalId,
+      expectedConnectorIdentity: input.expectedConnectorIdentity,
       browserProfileId: normalizedSpec.transport === "native_cdp" ? normalizedSpec.browserProfileId : undefined,
       webuiProvider: normalizedSpec.transport === "native_cdp" ? normalizedSpec.provider : undefined,
       webuiProjectBindingId: normalizedSpec.transport === "native_cdp" ? normalizedSpec.projectBinding?.id : undefined,

@@ -473,15 +473,16 @@ export async function runWebUiStatus(
     ?? "chatgpt"
   ).trim().toLowerCase();
   const requestedMode = readCliFlag(args, "--mode");
+  const perProviderCfg = files.config.webuiReturnPaths?.[provider];
   const returnPathPrincipalId =
     readCliFlag(args, "--principal-id")
     ?? (settlementMode === "delivery_scoped_client"
-      ? (files.config.webuiReturnPathPrincipalId ?? env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID?.trim())
+      ? (perProviderCfg?.authenticatedPrincipalId ?? files.config.webuiReturnPathPrincipalId ?? env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID?.trim())
       : undefined);
   const connectorIdentity =
     readCliFlag(args, "--connector-id")
     ?? (settlementMode === "delivery_scoped_client"
-      ? (files.config.webuiConnectorIdentity ?? env.KONTROL_WEBUI_CONNECTOR_IDENTITY?.trim())
+      ? (perProviderCfg?.connectorIdentity ?? files.config.webuiConnectorIdentity ?? env.KONTROL_WEBUI_CONNECTOR_IDENTITY?.trim())
       : undefined);
 
   let qualified = false;
@@ -665,15 +666,16 @@ export async function runWebUiQualify(
     | "persistent_project_thread"
     | "pinned_conversation"
     | undefined;
+  const perProviderCfg = files.config.webuiReturnPaths?.[provider];
   const returnPathPrincipalId =
     readCliFlag(args, "--principal-id")
     ?? (settlementMode === "delivery_scoped_client"
-      ? (files.config.webuiReturnPathPrincipalId ?? env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID?.trim())
+      ? (perProviderCfg?.authenticatedPrincipalId ?? files.config.webuiReturnPathPrincipalId ?? env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID?.trim())
       : undefined);
   const connectorIdentity =
     readCliFlag(args, "--connector-id")
     ?? (settlementMode === "delivery_scoped_client"
-      ? (files.config.webuiConnectorIdentity ?? env.KONTROL_WEBUI_CONNECTOR_IDENTITY?.trim())
+      ? (perProviderCfg?.connectorIdentity ?? files.config.webuiConnectorIdentity ?? env.KONTROL_WEBUI_CONNECTOR_IDENTITY?.trim())
       : undefined);
   const includeApprovalNotice = args.includes("--include-approval-notice");
 
@@ -790,6 +792,8 @@ export async function runWebUiQualify(
       ...(includeApprovalNotice ? ["kontrol.human-approval-notice.v1" as const] : []),
     ];
 
+    const observedPrincipals = new Set<string>();
+    const observedConnectors = new Set<string>();
     for (const protocol of protocolsToQualify) {
       const probe = await client.callTool({
         name: "qualify_webui_turn_protocol",
@@ -818,8 +822,75 @@ export async function runWebUiQualify(
           + "Ensure the live authenticated native-CDP reviewer turn completes and settles.",
         );
       }
+      const obsPrincipal = typeof structured.authenticatedSettlementPrincipalId === "string" ? structured.authenticatedSettlementPrincipalId.trim() : "";
+      const obsConnector = typeof structured.authenticatedConnectorIdentity === "string" ? structured.authenticatedConnectorIdentity.trim() : "";
+      if (!obsPrincipal || typeof structured.deliveryId !== "string" || typeof structured.settlementOutcomeId !== "string") {
+        throw new Error(
+          `WebUI protocol qualification for ${protocol} lacked observed settlement provenance (deliveryId, authenticatedSettlementPrincipalId, settlementOutcomeId).`,
+        );
+      }
+      observedPrincipals.add(obsPrincipal);
+      if (obsConnector) observedConnectors.add(obsConnector);
       protocolEvidence[protocol] = structured;
     }
+
+    if (observedPrincipals.size !== 1) {
+      throw new Error(
+        `WebUI qualification settled across multiple principals (${[...observedPrincipals].join(", ")}); refusing to certify a mixed-identity receipt.`,
+      );
+    }
+    const verifiedObservedPrincipal = [...observedPrincipals][0]!;
+    const verifiedObservedConnector = observedConnectors.size === 1 ? [...observedConnectors][0]! : undefined;
+    if (returnPathPrincipalId && verifiedObservedPrincipal !== returnPathPrincipalId) {
+      throw new Error(
+        `WebUI qualification observed settlement principal "${verifiedObservedPrincipal}" does not match requested "${returnPathPrincipalId}".`,
+      );
+    }
+    if (connectorIdentity && verifiedObservedConnector && verifiedObservedConnector !== connectorIdentity) {
+      throw new Error(
+        `WebUI qualification observed connector "${verifiedObservedConnector}" does not match requested "${connectorIdentity}".`,
+      );
+    }
+
+    // Revalidate the complete runtime qualification subject AFTER all protocols
+    // completed so we NEVER certify a mixed-generation sequence (e.g. build,
+    // auth revision, project binding revision, or managed context changed mid-run).
+    const identityAfterTool = await client.callTool({
+      name: "get_runtime_qualification_identity",
+      arguments: {
+        workspaceId,
+        provider,
+        settlementMode,
+        ...(settlementMode === "delivery_scoped_client" ? {
+          returnPathPrincipalId: returnPathPrincipalId ?? verifiedObservedPrincipal,
+          ...(connectorIdentity ?? verifiedObservedConnector ? { connectorIdentity: connectorIdentity ?? verifiedObservedConnector } : {}),
+        } : {}),
+      },
+    });
+    const postIdentity = (identityAfterTool as { structuredContent?: {
+      buildId?: string;
+      serverVersion?: string;
+      toolSurfaceVersion?: string;
+      webuiSubject?: WebUiSubjectMaterial;
+      webuiSubjectFingerprint?: string;
+    } }).structuredContent;
+    if (!postIdentity?.buildId || !postIdentity.toolSurfaceVersion || !postIdentity.webuiSubject) {
+      throw new Error("Post-qualification runtime identity revalidation failed; refusing to record receipt.");
+    }
+    if (
+      postIdentity.buildId !== effectiveBuildId
+      || postIdentity.toolSurfaceVersion !== effectiveToolSurfaceVersion
+      || postIdentity.webuiSubject.browserAuthRevision !== scopedSubject.browserAuthRevision
+      || postIdentity.webuiSubject.webuiProjectBindingId !== scopedSubject.webuiProjectBindingId
+      || postIdentity.webuiSubject.webuiProjectBindingRevision !== scopedSubject.webuiProjectBindingRevision
+      || postIdentity.webuiSubject.managedContextSha256 !== scopedSubject.managedContextSha256
+    ) {
+      throw new Error(
+        "Runtime qualification subject drifted during the qualification sequence (build, auth revision, project binding revision, or managed context changed); refusing to certify a mixed-generation receipt.",
+      );
+    }
+    const finalSubject = postIdentity.webuiSubject;
+    const finalSubjectFp = postIdentity.webuiSubjectFingerprint ?? deriveWebUiSubjectFingerprint(finalSubject);
 
     const cfg = loadConfig(env);
     const db = openDatabase(cfg.stateDir);
@@ -830,21 +901,21 @@ export async function runWebUiQualify(
         buildId: effectiveBuildId,
         serverVersion: effectiveServerVersion,
         toolSurfaceVersion: effectiveToolSurfaceVersion,
-        subjectFingerprint: scopedSubjectFp,
+        subjectFingerprint: finalSubjectFp,
         status: "passed",
         workspaceSessionId: workspaceId,
-        browserProfileId: scopedSubject.browserProfileId,
-        browserAuthRevision: scopedSubject.browserAuthRevision,
-        webuiProjectBindingId: scopedSubject.webuiProjectBindingId,
-        webuiProjectBindingRevision: scopedSubject.webuiProjectBindingRevision,
+        browserProfileId: finalSubject.browserProfileId,
+        browserAuthRevision: finalSubject.browserAuthRevision,
+        webuiProjectBindingId: finalSubject.webuiProjectBindingId,
+        webuiProjectBindingRevision: finalSubject.webuiProjectBindingRevision,
         evidence: {
           provider,
           settlementMode,
           ...(requestedMode ? { conversationMode: requestedMode } : {}),
-          ...(returnPathPrincipalId ? { returnPathPrincipalId } : {}),
-          ...(connectorIdentity ? { connectorIdentity } : {}),
+          authenticatedSettlementPrincipalId: verifiedObservedPrincipal,
+          ...(verifiedObservedConnector ? { authenticatedConnectorIdentity: verifiedObservedConnector } : {}),
           protocols: protocolEvidence,
-          managedContextSha256: scopedSubject.managedContextSha256,
+          managedContextSha256: finalSubject.managedContextSha256,
           authenticatedSettlement: true,
         },
       });
@@ -852,6 +923,8 @@ export async function runWebUiQualify(
         qualified: true,
         provider,
         settlementMode,
+        authenticatedSettlementPrincipalId: verifiedObservedPrincipal,
+        ...(verifiedObservedConnector ? { authenticatedConnectorIdentity: verifiedObservedConnector } : {}),
         receiptId: receipt.id,
         buildId: receipt.buildId,
         subjectFingerprint: receipt.subjectFingerprint,

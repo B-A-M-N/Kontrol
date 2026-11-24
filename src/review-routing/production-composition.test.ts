@@ -59,6 +59,7 @@ import { registerWebUiSupervisorTools } from "../bridge/supervisor-tools.js";
 import { registerMessageTools } from "../bridge/message-tools.js";
 import { registerReviewTools } from "../bridge/review-tools.js";
 import type { BridgeConfig } from "../bridge/context.js";
+import { resolveConfiguredWebUiReturnPath } from "../config.js";
 import { createReviewWorkflowService } from "../review-workflow.js";
 import { createContinuationManager } from "../continuation.js";
 import { closeReviewAuthorityForTerminalSession } from "./terminal-cleanup.js";
@@ -965,6 +966,16 @@ try {
       eventStore,
       reviewRoutes,
       dispatchOutbox: outbox,
+      workspaces: { getWorkspace: () => ({ root: stateDir }) } as any,
+      reviewCheckpoints: {
+        checkpointCoverage: async () => ({
+          status: "complete" as const,
+          backend: "filesystem" as const,
+          uncoveredPaths: [],
+          reasons: [],
+          assessedAt: new Date().toISOString(),
+        }),
+      } as any,
     });
     const crashBridgeConfig: BridgeConfig = {
       ...clientBridgeConfig,
@@ -1093,7 +1104,7 @@ try {
       findings: [],
       uncertainty: [],
     };
-    // Simulate Boundary 1 (crash right after receipt begin, BEFORE DB commit):
+    // Simulate Boundary 1 (crash right after receipt begin in a dead generation, BEFORE DB commit):
     const preCommitBegin = mutationReceipts.begin({
       principalId: clientPrincipalKey,
       operation: "submit_supervisor_decision",
@@ -1101,20 +1112,25 @@ try {
       request: crashSupPayload1,
     });
     assert.equal(preCommitBegin.kind, "new");
+    // Simulate process death by clearing in-process live tracking & marking owner as dead generation:
+    mutationReceipts.releaseExecution?.(preCommitBegin.ownership.executionId);
+    db.sqlite.prepare("update client_mutation_receipts set runtime_generation_id = 'gen-dead-1' where client_mutation_id = ?")
+      .run(`delivery-settlement:${crashSupClaim1.attemptId}`);
     const wakesBeforeSupRetry = supervisorWakeCount;
     const recoveredPreCommitSup = await crashSupTools.call("submit_supervisor_decision", crashSupPayload1);
     assert.equal(recoveredPreCommitSup.isError, undefined, `pre-commit crash retry MUST commit cleanly: ${JSON.stringify(recoveredPreCommitSup)}`);
     assert.equal(recoveredPreCommitSup.structuredContent.status, "committed");
     assert.equal(supervisorWakeCount, wakesBeforeSupRetry + 1, "exactly one wake fired on pre-commit recovery");
 
-    // Simulate Boundary 3 (crash AFTER commit, BEFORE receipt completion): reset receipt back to 'pending' while decision is 'completed'!
+    // Simulate Boundary 3 (crash AFTER commit, BEFORE receipt completion): reset receipt back to 'pending' under a dead generation while decision + delivery_settlement_commits are committed!
     db.sqlite.prepare(
-      "update client_mutation_receipts set status = 'pending', result_json = null where client_mutation_id = ?",
+      "update client_mutation_receipts set status = 'pending', result_json = null, runtime_generation_id = 'gen-dead-2' where client_mutation_id = ?",
     ).run(`delivery-settlement:${crashSupClaim1.attemptId}`);
     const wakesBeforePostCommitSup = supervisorWakeCount;
     const reconciledPostCommitSup = await crashSupTools.call("submit_supervisor_decision", crashSupPayload1);
     assert.equal(reconciledPostCommitSup.isError, undefined, `post-commit crash retry MUST reconcile cleanly: ${JSON.stringify(reconciledPostCommitSup)}`);
     assert.equal(reconciledPostCommitSup.structuredContent.status, "duplicate");
+    assert.equal(supervisorWakeCount, wakesBeforePostCommitSup, "post-commit reconciliation MUST NOT fire a duplicate supervisor wake");
     const finalizedSupRow = db.sqlite.prepare("select status from client_mutation_receipts where client_mutation_id = ?")
       .get(`delivery-settlement:${crashSupClaim1.attemptId}`) as { status: string };
     assert.equal(finalizedSupRow.status, "completed", "post-commit reconciliation MUST finalize pending receipt to completed");
@@ -1124,7 +1140,6 @@ try {
     const replayAfterFinalizeSup = await crashSupTools.call("submit_supervisor_decision", crashSupPayload1);
     assert.equal(replayAfterFinalizeSup.isError, undefined);
     assert.equal(supervisorWakeCount, wakesBeforeReplaySup, "completed receipt replay MUST NOT fire another wake");
-    assert.ok(wakesBeforePostCommitSup >= wakesBeforeSupRetry + 1);
 
     // --- 11b: resolve_agent_message across Boundary 1 (before commit) & Boundary 3 (after commit before receipt completion) ---
     const crashConsultMsg = agentMessages.post({
@@ -1160,21 +1175,25 @@ try {
       routeEpoch: crashSupMat.route.routeEpoch,
       reply: "Yes, enable strict mode.",
     };
-    // Boundary 1 (pending receipt, uncommitted reply):
-    assert.equal(mutationReceipts.begin({
+    // Boundary 1 (pending receipt in dead generation, uncommitted reply):
+    const consultBegin = mutationReceipts.begin({
       principalId: clientPrincipalKey,
       operation: "resolve_agent_message",
       clientMutationId: `delivery-settlement:${crashConsultClaim.attemptId}`,
       request: crashConsultPayload,
-    }).kind, "new");
+    });
+    assert.equal(consultBegin.kind, "new");
+    mutationReceipts.releaseExecution?.(consultBegin.ownership.executionId);
+    db.sqlite.prepare("update client_mutation_receipts set runtime_generation_id = 'gen-dead-3' where client_mutation_id = ?")
+      .run(`delivery-settlement:${crashConsultClaim.attemptId}`);
     const recoveredConsult = await crashMsgTools.call("resolve_agent_message", crashConsultPayload);
     assert.equal(recoveredConsult.isError, undefined, `pre-commit consultation crash retry MUST succeed: ${JSON.stringify(recoveredConsult)}`);
     const repliesCountAfterCommit = (db.sqlite.prepare("select count(*) as c from agent_message_replies where message_id = ?").get(crashConsultMsg.id) as { c: number }).c;
     assert.equal(repliesCountAfterCommit, 1);
 
-    // Boundary 3 (committed reply, receipt still pending):
+    // Boundary 3 (committed reply, receipt still pending in dead generation):
     db.sqlite.prepare(
-      "update client_mutation_receipts set status = 'pending', result_json = null where client_mutation_id = ?",
+      "update client_mutation_receipts set status = 'pending', result_json = null, runtime_generation_id = 'gen-dead-4' where client_mutation_id = ?",
     ).run(`delivery-settlement:${crashConsultClaim.attemptId}`);
     const reconciledConsult = await crashMsgTools.call("resolve_agent_message", crashConsultPayload);
     assert.equal(reconciledConsult.isError, undefined, `post-commit consultation crash retry MUST reconcile: ${JSON.stringify(reconciledConsult)}`);
@@ -1237,21 +1256,25 @@ try {
       verdict: "changes_requested",
       comments: "Add edge-case test before approving.",
     };
-    // Boundary 1 (pending receipt, uncommitted feedback):
-    assert.equal(mutationReceipts.begin({
+    // Boundary 1 (pending receipt in dead generation, uncommitted feedback):
+    const fbBegin = mutationReceipts.begin({
       principalId: clientPrincipalKey,
       operation: "provide_review_feedback",
       clientMutationId: `delivery-settlement:${crashFbClaim.attemptId}`,
       request: crashFbPayload,
-    }).kind, "new");
+    });
+    assert.equal(fbBegin.kind, "new");
+    mutationReceipts.releaseExecution?.(fbBegin.ownership.executionId);
+    db.sqlite.prepare("update client_mutation_receipts set runtime_generation_id = 'gen-dead-5' where client_mutation_id = ?")
+      .run(`delivery-settlement:${crashFbClaim.attemptId}`);
     const recoveredFb = await crashRevTools.call("provide_review_feedback", crashFbPayload);
     assert.equal(recoveredFb.isError, undefined, `pre-commit feedback crash retry MUST succeed: ${JSON.stringify(recoveredFb)}`);
     const contCountAfterFb = (db.sqlite.prepare("select count(*) as c from continuations where session_id = ?").get(wsCrashFb.id) as { c: number }).c;
     assert.equal(contCountAfterFb, 1, "exactly one continuation created on changes_requested");
 
-    // Boundary 3 (committed feedback, receipt still pending):
+    // Boundary 3 (committed feedback + delivery_settlement_commits, receipt still pending in dead generation):
     db.sqlite.prepare(
-      "update client_mutation_receipts set status = 'pending', result_json = null where client_mutation_id = ?",
+      "update client_mutation_receipts set status = 'pending', result_json = null, runtime_generation_id = 'gen-dead-6' where client_mutation_id = ?",
     ).run(`delivery-settlement:${crashFbClaim.attemptId}`);
     const reconciledFb = await crashRevTools.call("provide_review_feedback", crashFbPayload);
     assert.equal(reconciledFb.isError, undefined, `post-commit feedback crash retry MUST reconcile: ${JSON.stringify(reconciledFb)}`);
@@ -1265,16 +1288,156 @@ try {
     const conflictingFbPayload = { ...crashFbPayload, verdict: "approve", comments: "Different verdict" };
     db.sqlite.prepare("delete from client_mutation_receipts where client_mutation_id = ?")
       .run(`delivery-settlement:${crashFbClaim.attemptId}`);
-    assert.equal(mutationReceipts.begin({
+    const confBegin = mutationReceipts.begin({
       principalId: clientPrincipalKey,
       operation: "provide_review_feedback",
       clientMutationId: `delivery-settlement:${crashFbClaim.attemptId}`,
       request: conflictingFbPayload,
-    }).kind, "new");
+    });
+    assert.equal(confBegin.kind, "new");
+    mutationReceipts.releaseExecution?.(confBegin.ownership.executionId);
+    db.sqlite.prepare("update client_mutation_receipts set runtime_generation_id = 'gen-dead-7' where client_mutation_id = ?")
+      .run(`delivery-settlement:${crashFbClaim.attemptId}`);
     const conflictFb = await crashRevTools.call("provide_review_feedback", conflictingFbPayload);
     assert.equal(conflictFb.isError, true, "conflicting post-commit pending receipt MUST fail closed with conflict");
     assert.match(conflictFb.content[0].text, /conflict/i);
-    console.log("PASS scenario-11: pending mutation receipt crash recovery across all 4 boundaries");
+
+    // Boundary 3c (P0 #4 — authoritative provenance required):
+    // If delivery_settlement_commits is absent, reconciliation MUST NOT guess from work_session_feedback comments!
+    db.sqlite.prepare("delete from delivery_settlement_commits where delivery_id = ?").run(crashFbClaim.attemptId);
+    db.sqlite.prepare("delete from client_mutation_receipts where client_mutation_id = ?").run(`delivery-settlement:${crashFbClaim.attemptId}`);
+    const noProvBegin = mutationReceipts.begin({
+      principalId: clientPrincipalKey,
+      operation: "provide_review_feedback",
+      clientMutationId: `delivery-settlement:${crashFbClaim.attemptId}`,
+      request: crashFbPayload,
+    });
+    assert.equal(noProvBegin.kind, "new");
+    mutationReceipts.releaseExecution?.(noProvBegin.ownership.executionId);
+    db.sqlite.prepare("update client_mutation_receipts set runtime_generation_id = 'gen-dead-8' where client_mutation_id = ?")
+      .run(`delivery-settlement:${crashFbClaim.attemptId}`);
+    const noProvRes = await crashRevTools.call("provide_review_feedback", crashFbPayload);
+    assert.equal(noProvRes.isError, true, "without delivery_settlement_commits provenance, reconciliation MUST stay uncertain instead of fuzzy-matching comments");
+
+    // =========================================================================
+    // SCENARIO 14 (P0 #3): Historical Settlement Replay After Terminal Approval,
+    // Terminal Rejection, Route Supersession, and Browser Generation Change
+    // =========================================================================
+    for (const terminalVerdict of ["approve", "reject"] as const) {
+      const wsTermReplay = workSessions.create({
+        workspaceSessionId: wsSessionId,
+        submittedBy: "owner-1",
+        title: `Terminal ${terminalVerdict} replay test`,
+        ownerContextId: "v2:owner-1",
+        principalId: "owner-1",
+      });
+      const matTerm = await materializeReviewRoute(
+        { database: db, reviewRoutes, reviewThreads, providers },
+        {
+          workSessionId: wsTermReplay.id,
+          enabled: true,
+          ownerPrincipalId: "owner-1",
+          ownerContextId: "v2:owner-1",
+          deliveryTransport: "native_cdp",
+          settlementMode: "delivery_scoped_client",
+          expectedReturnPathPrincipalId: "oauth-client:ocliv-chatgpt",
+          expectedConnectorIdentity: "oauth-client:ocliv-chatgpt",
+          mode: "isolated_review",
+          browserProfileId: "prof-real-1",
+          webuiProvider: "chatgpt",
+        },
+      );
+      const subTermRes = await reviewWorkflow.submitForReview({
+        workSessionId: wsTermReplay.id,
+        diff: `diff --git a/${terminalVerdict}.ts b/${terminalVerdict}.ts\n+export const v = "${terminalVerdict}";\n`,
+        message: `Terminal ${terminalVerdict} submission`,
+        snapshotKind: "filesystem",
+        snapshotRef: `fs:${createHash("sha256").update(terminalVerdict).digest("hex")}`,
+        invocationOrigin: "client",
+      });
+      const subTerm = workSessions.getSubmissions(wsTermReplay.id)[0]!;
+      const msgTerm = reviewThreads.listMessages(matTerm.thread!.id).find((m) => m.handoffId === subTermRes.handoffId)!;
+      const liveProf = browserController.profiles.get("prof-real-1")!;
+      const claimTerm = reviewBrowserJobs.claim({
+        messageId: msgTerm.id,
+        profileId: "prof-real-1",
+        browserGeneration: liveProf.generation,
+      })!;
+      const capTerm = (JSON.parse(claimTerm.prompt) as { settlementCapability: string }).settlementCapability;
+      reviewBrowserJobs.transition({ attemptId: claimTerm.attemptId, leaseToken: claimTerm.leaseToken, profileId: "prof-real-1", browserGeneration: liveProf.generation, nextStatus: "browser_ready" });
+      reviewBrowserJobs.transition({ attemptId: claimTerm.attemptId, leaseToken: claimTerm.leaseToken, profileId: "prof-real-1", browserGeneration: liveProf.generation, nextStatus: "dispatching" });
+      reviewBrowserJobs.transition({ attemptId: claimTerm.attemptId, leaseToken: claimTerm.leaseToken, profileId: "prof-real-1", browserGeneration: liveProf.generation, nextStatus: "prompt_accepted" });
+
+      const termPayload = {
+        sessionId: wsTermReplay.id,
+        submissionId: subTerm.id,
+        diffSha256: subTerm.diffSha256!,
+        reviewEpoch: subTerm.reviewEpoch,
+        handoffId: subTermRes.handoffId!,
+        routeEpoch: matTerm.route.routeEpoch,
+        deliveryId: claimTerm.attemptId,
+        settlementCapability: capTerm,
+        verdict: terminalVerdict,
+        comments: `Final ${terminalVerdict} verdict`,
+      };
+
+      // Wrong principal possessing the capability MUST be rejected by route expectedReturnPathPrincipalId (P0 #6 & P1 #7)!
+      const wrongPrincipalTools = createToolHarness({
+        ...crashBridgeConfig,
+        principalId: "oauth-client:other-connector",
+        connectionContext: {
+          ...crashBridgeConfig.connectionContext!,
+          authenticatedPrincipalId: "oauth-client:other-connector",
+          connectorIdentity: "oauth-client:other-connector",
+        },
+      } as unknown as BridgeConfig, registerReviewTools);
+      const wrongPrincipalRes = await wrongPrincipalTools.call("provide_review_feedback", termPayload);
+      assert.equal(wrongPrincipalRes.isError, true, "route-bound expectedReturnPathPrincipalId MUST reject settlement from another principal");
+      assert.match(wrongPrincipalRes.content[0].text, /return_path_principal_mismatch/i);
+
+      // Authorized principal commits terminal verdict -> route + thread close atomically!
+      const committedTerm = await crashRevTools.call("provide_review_feedback", termPayload);
+      assert.equal(committedTerm.isError, undefined, `terminal ${terminalVerdict} commit must succeed: ${JSON.stringify(committedTerm)}`);
+      assert.equal(reviewRoutes.getRouteBySession(wsTermReplay.id)?.status, "closed", "terminal verdict closes route atomically");
+      assert.equal(reviewThreads.getById(matTerm.thread!.id)?.status, "closed", "terminal verdict closes thread atomically");
+
+      // Simulate browser restart (generation bump) + delete mutation receipt cache to force historical provenance path!
+      db.sqlite.prepare("delete from client_mutation_receipts where client_mutation_id = ?").run(`delivery-settlement:${claimTerm.attemptId}`);
+      db.sqlite.prepare("update review_browser_profiles set generation = generation + 5 where id = ?").run("prof-real-1");
+
+      // Exact identical retry MUST replay cleanly even after terminal closure & browser generation change!
+      const replayedTerm = await crashRevTools.call("provide_review_feedback", termPayload);
+      assert.equal(replayedTerm.isError, undefined, `historical replay after terminal ${terminalVerdict} closure + browser restart MUST succeed: ${JSON.stringify(replayedTerm)}`);
+      assert.equal(replayedTerm.structuredContent.verdict, terminalVerdict);
+      assert.equal(reviewRoutes.getRouteBySession(wsTermReplay.id)?.status, "closed", "historical replay MUST NOT reopen closed route");
+
+      // Conflicting historical replay or wrong capability MUST still fail closed!
+      const wrongCapReplay = await crashRevTools.call("provide_review_feedback", {
+        ...termPayload,
+        settlementCapability: "A".repeat(43),
+      });
+      assert.equal(wrongCapReplay.isError, true, "wrong capability must be rejected on historical replay");
+      const conflictReplay = await crashRevTools.call("provide_review_feedback", {
+        ...termPayload,
+        comments: "Mutated comments on replay",
+      });
+      assert.equal(conflictReplay.isError, true, "divergent payload must conflict on historical replay");
+    }
+
+    // P1 #7: Per-provider return-path configuration resolution (ChatGPT vs Gemini independent identities)
+    const multiProviderCfg = {
+      webuiReturnPathPrincipalId: "oauth-client:global-default",
+      webuiConnectorIdentity: "oauth-client:global-default",
+      webuiReturnPaths: {
+        chatgpt: { authenticatedPrincipalId: "oauth-client:chatgpt-main", connectorIdentity: "oauth-client:chatgpt-main" },
+        gemini: { authenticatedPrincipalId: "oauth-client:gemini-main", connectorIdentity: "oauth-client:gemini-main" },
+      },
+    };
+    assert.equal(resolveConfiguredWebUiReturnPath(multiProviderCfg, "chatgpt").authenticatedPrincipalId, "oauth-client:chatgpt-main");
+    assert.equal(resolveConfiguredWebUiReturnPath(multiProviderCfg, "gemini").authenticatedPrincipalId, "oauth-client:gemini-main");
+    assert.equal(resolveConfiguredWebUiReturnPath(multiProviderCfg, "other").authenticatedPrincipalId, "oauth-client:global-default");
+
+    console.log("PASS scenario-11,14,15: crash recovery, historical terminal replay, strict provenance & per-provider return paths");
   }
 
   // =========================================================================

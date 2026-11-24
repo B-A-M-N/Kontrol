@@ -13,7 +13,7 @@ sqlite.pragma("foreign_keys = ON");
 try {
   migrateDatabase(sqlite);
   const schemaContract = inspectDatabaseSchemaContract(sqlite);
-  assert.equal(schemaContract.expectedTableCount, 62, "schema contract covers all Drizzle table mappings, including webui_project_bindings, review_browser_provider_auth, supervisor_decision_inputs, supervisor_model_decisions, reviewer contexts, ownership migrations, and runtime qualification receipts");
+  assert.equal(schemaContract.expectedTableCount, 63, "schema contract covers all Drizzle table mappings, including delivery_settlement_commits, webui_project_bindings, review_browser_provider_auth, supervisor_decision_inputs, supervisor_model_decisions, reviewer contexts, ownership migrations, and runtime qualification receipts");
   assert.deepEqual(schemaContract.missing, [], "all Drizzle tables and columns are present in migrated SQLite");
   assert.equal(schemaContract.appliedVersion, LATEST_SCHEMA_VERSION);
   const scheduledTargetColumns = sqlite.prepare("pragma table_info(scheduled_jobs)").all() as Array<{ name: string }>;

@@ -1,11 +1,8 @@
 /**
- * Mutation wrapper around registerAppTool (idempotency receipts)
- *
- * Extracted verbatim from the original acp-bridge.ts god module (P0 refactor):
- * this capability module owns one semantic slice of the reviewer/worker
- * control-plane API and receives the same typed BridgeConfig context.
+ * Mutation wrapper around registerAppTool (idempotency receipts, durable
+ * execution ownership, authoritative settlement provenance, and historical
+ * post-closure replay).
  */
-import { createHash } from "node:crypto";
 import { mutationPrincipalId, runWithMutationReceipt, type PendingReceiptReconciliation } from "../mutation-receipts.js";
 import type { BridgeConfig } from "./context.js";
 import { isAutomatedWebUiReviewer } from "./context.js";
@@ -17,6 +14,13 @@ import {
   authorizeWebUiClientSupervisorDelivery,
 } from "../review-browser/turn-authority.js";
 import type { DurableTurnEnvelope } from "../review-browser/turn-authority.js";
+import {
+  authorizeHistoricalSettlementReplay,
+  getDeliverySettlementCommit,
+  hashNormalizedSettlementRequest,
+  protocolForSettlementOperation,
+  type SettlementOperationName,
+} from "../review-browser/settlement-provenance.js";
 import { parseCloudSupervisorDecision } from "../supervisor-model/schema.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
@@ -34,6 +38,10 @@ const WEBUI_AUTOMATION_MUTATION_ALLOWLIST = new Set([
   "provide_review_feedback",
   "acknowledge_human_approval_notice",
 ]);
+
+function isSettlementOperation(name: string): name is SettlementOperationName {
+  return WEBUI_AUTOMATION_MUTATION_ALLOWLIST.has(name);
+}
 
 /**
  * Central automated-WebUI mutation capability check (P0).
@@ -56,13 +64,60 @@ export function assertWebUiAutomationMutationAllowed(
   return undefined;
 }
 
+function expectedReplayResourceId(name: SettlementOperationName, input: Record<string, unknown>): string | undefined {
+  if (name === "provide_review_feedback") {
+    return typeof input.handoffId === "string" ? input.handoffId : typeof input.submissionId === "string" ? input.submissionId : undefined;
+  }
+  if (name === "resolve_agent_message") return typeof input.messageId === "string" ? input.messageId : undefined;
+  if (name === "submit_supervisor_decision") return typeof input.decisionId === "string" ? input.decisionId : undefined;
+  return typeof input.approvalId === "string" ? input.approvalId : undefined;
+}
+
+/**
+ * Authoritative pending-receipt crash reconciliation.
+ *
+ * Called ONLY when the durable receipt owner belongs to a dead/former runtime
+ * generation (`disposition === "abandoned_owner"`). NEVER called while an
+ * active execution still holds ownership.
+ *
+ * Reconstructs committed outcomes exclusively from the immutable
+ * `delivery_settlement_commits` table written inside the authoritative SQLite
+ * transaction — NEVER from fuzzy feedback comments, reply text, or omitted-
+ * field wildcards, and NEVER fires duplicate supervisor/continuation wakes.
+ */
 async function reconcilePendingSettlement(
   config: BridgeConfig,
-  name: string,
+  name: SettlementOperationName,
   input: any,
+  principalId: string,
 ): Promise<PendingReceiptReconciliation<unknown>> {
   if (!config.db) return { kind: "uncertain" };
 
+  const deliveryId = typeof input?.deliveryId === "string" ? input.deliveryId.trim() : undefined;
+  if (deliveryId) {
+    const commit = getDeliverySettlementCommit(config.db, deliveryId);
+    if (commit) {
+      const expectedProtocol = protocolForSettlementOperation(name);
+      if (commit.protocol !== expectedProtocol || commit.principalId !== principalId) {
+        return {
+          kind: "conflict",
+          message: `Conflict: delivery ${deliveryId} was already committed under different protocol or principal provenance.`,
+        };
+      }
+      const expectedReqSha = hashNormalizedSettlementRequest(name, input);
+      if (commit.normalizedRequestSha256 !== expectedReqSha) {
+        return {
+          kind: "conflict",
+          message: `Conflict: delivery ${deliveryId} was already committed with different settlement content.`,
+        };
+      }
+      return { kind: "completed", result: commit.result };
+    }
+  }
+
+  // No immutable settlement provenance row exists for this delivery yet.
+  // Permit safe retry ONLY when durable authoritative state conclusively proves
+  // the mutation never committed and the target is still active.
   if (name === "submit_supervisor_decision") {
     if (!config.modelDecisions || typeof input?.decisionId !== "string") return { kind: "uncertain" };
     const existing = config.modelDecisions.getById(input.decisionId);
@@ -78,36 +133,6 @@ async function reconcilePendingSettlement(
       uncertainty: input.uncertainty ?? [],
     });
     if (!parsed.ok) return { kind: "retry" };
-    const expectedSha = createHash("sha256").update(JSON.stringify(parsed.decision)).digest("hex");
-
-    if (existing.dispatchState === "completed") {
-      if (existing.responseSha256 === expectedSha) {
-        const freshTargets = config.reviewBrowserJobs?.settleForSupervisorDecision({
-          decisionId: existing.id,
-          ...(typeof input.routeEpoch === "number" ? { routeEpoch: input.routeEpoch } : {}),
-        }) ?? [];
-        for (const target of freshTargets) {
-          await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
-        }
-        config.onSupervisorResume?.(existing.workSessionId);
-        return {
-          kind: "completed",
-          result: {
-            content: [{ type: "text", text: `Supervisor decision ${existing.id} committed (${parsed.decision.decision}); reconciled after interrupted completion.` }],
-            structuredContent: {
-              status: "duplicate" as const,
-              decisionId: existing.id,
-              workSessionId: existing.workSessionId,
-              decision: parsed.decision.decision,
-            },
-          },
-        };
-      }
-      return {
-        kind: "conflict",
-        message: `Conflict: supervisor decision ${existing.id} was already committed with different content.`,
-      };
-    }
     if (existing.dispatchState === "superseded" || existing.dispatchState === "failed") {
       return {
         kind: "stale",
@@ -120,6 +145,7 @@ async function reconcilePendingSettlement(
     if ((existing.dispatchState === "pending" || existing.dispatchState === "dispatched") && !existing.responseSha256) {
       return { kind: "retry" };
     }
+    // Committed without matching delivery_settlement_commits provenance -> refuse to guess!
     return { kind: "uncertain" };
   }
 
@@ -130,77 +156,32 @@ async function reconcilePendingSettlement(
     const existing = config.agentMessages.get(input.messageId);
     if (!existing || existing.workSessionId !== input.sessionId) return { kind: "uncertain" };
     const replyRow = config.db.sqlite.prepare(
-      "select id, body, status from agent_message_replies where message_id = ? and work_session_id = ? order by reply_revision desc limit 1",
-    ).get(input.messageId, input.sessionId) as { id: string; body: string; status: string } | undefined;
+      "select id from agent_message_replies where message_id = ? and work_session_id = ? limit 1",
+    ).get(input.messageId, input.sessionId) as { id: string } | undefined;
+    if (replyRow) return { kind: "uncertain" };
 
-    const requestedReply = typeof input.reply === "string" && input.reply.trim().length > 0 ? input.reply.trim() : undefined;
-    if (requestedReply) {
-      if (replyRow) {
-        if (replyRow.body === input.reply || replyRow.body.trim() === requestedReply) {
-          const route = config.reviewRoutes?.getRouteBySession(input.sessionId);
-          if (route?.deliveryTransport === "native_cdp") {
-            const freshTargets = config.reviewBrowserJobs?.settleForAgentMessage({
-              agentMessageId: input.messageId,
-              routeEpoch: typeof input.routeEpoch === "number" ? input.routeEpoch : route.routeEpoch,
-            }) ?? [];
-            for (const target of freshTargets) {
-              await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
-            }
-          }
-          return {
-            kind: "completed",
-            result: {
-              content: [{ type: "text", text: `Reply ${replyRow.id} saved; reconciled after interrupted completion.` }],
-              structuredContent: { messageId: input.messageId, replyId: replyRow.id, status: replyRow.status },
-            },
-          };
-        }
-        return {
-          kind: "conflict",
-          message: `Conflict: agent message ${input.messageId} already has a committed reply with different content.`,
-        };
-      }
-      const ws = config.workSessions.get(input.sessionId);
-      if (ws && TERMINAL_STATUSES.has(ws.status)) {
+    const ws = config.workSessions.get(input.sessionId);
+    if (ws && TERMINAL_STATUSES.has(ws.status)) {
+      return {
+        kind: "stale",
+        result: {
+          content: [{ type: "text", text: `Work session ${input.sessionId} is terminal (${ws.status}); consultation delivery is stale.` }],
+          isError: true as const,
+        },
+      };
+    }
+    if (deliveryId) {
+      const turn = config.db.sqlite.prepare("select state from review_browser_turns where id = ? limit 1")
+        .get(deliveryId) as { state?: string } | undefined;
+      if (turn?.state === "superseded" || turn?.state === "failed") {
         return {
           kind: "stale",
           result: {
-            content: [{ type: "text", text: `Work session ${input.sessionId} is terminal (${ws.status}); consultation delivery is stale.` }],
+            content: [{ type: "text", text: `Consultation delivery ${deliveryId} is already ${turn.state}.` }],
             isError: true as const,
           },
         };
       }
-      if (typeof input.deliveryId === "string") {
-        const turn = config.db.sqlite.prepare("select state from review_browser_turns where id = ? limit 1")
-          .get(input.deliveryId) as { state?: string } | undefined;
-        if (turn?.state === "superseded" || turn?.state === "failed") {
-          return {
-            kind: "stale",
-            result: {
-              content: [{ type: "text", text: `Consultation delivery ${input.deliveryId} is already ${turn.state}.` }],
-              isError: true as const,
-            },
-          };
-        }
-      }
-      if (existing.status === "open") return { kind: "retry" };
-      if (existing.status === "resolved") {
-        return {
-          kind: "conflict",
-          message: `Conflict: agent message ${input.messageId} was already resolved without this reply.`,
-        };
-      }
-      return { kind: "uncertain" };
-    }
-
-    if (existing.status === "resolved" && !replyRow) {
-      return {
-        kind: "completed",
-        result: {
-          content: [{ type: "text", text: `Resolved ${input.messageId}; reconciled after interrupted completion.` }],
-          structuredContent: { messageId: input.messageId, status: "resolved" },
-        },
-      };
     }
     if (existing.status === "open") return { kind: "retry" };
     return { kind: "uncertain" };
@@ -221,48 +202,13 @@ async function reconcilePendingSettlement(
     if (!targetSubmissionId) return { kind: "uncertain" };
 
     const fbRow = config.db.sqlite.prepare(
-      "select id, verdict, comments, required_actions_json, allowed_next_actions_json from work_session_feedback where submission_id = ? and work_session_id = ? limit 1",
-    ).get(targetSubmissionId, input.sessionId) as {
-      id: string;
-      verdict: string;
-      comments: string | null;
-      required_actions_json: string | null;
-      allowed_next_actions_json: string | null;
-    } | undefined;
-
+      "select id from work_session_feedback where submission_id = ? and work_session_id = ? limit 1",
+    ).get(targetSubmissionId, input.sessionId) as { id: string } | undefined;
     if (fbRow) {
-      const sameVerdict = fbRow.verdict === input.verdict;
-      const sameComments = (fbRow.comments ?? "") === (typeof input.comments === "string" ? input.comments : "");
-      const storedRequired = fbRow.required_actions_json ? JSON.parse(fbRow.required_actions_json) : [];
-      const storedAllowed = fbRow.allowed_next_actions_json ? JSON.parse(fbRow.allowed_next_actions_json) : [];
-      const sameRequired = input.requiredActions === undefined
-        ? true
-        : JSON.stringify(storedRequired) === JSON.stringify(input.requiredActions);
-      const sameAllowed = input.allowedNextActions === undefined
-        ? true
-        : JSON.stringify(storedAllowed) === JSON.stringify(input.allowedNextActions);
-      const sameActions = sameRequired && sameAllowed;
-      if (sameVerdict && sameComments && sameActions) {
-        const session = config.workSessions.get(input.sessionId);
-        const status = session?.status ?? (fbRow.verdict === "approve" ? "approved" : fbRow.verdict === "reject" ? "rejected" : "changes_requested");
-        return {
-          kind: "completed",
-          result: {
-            content: [{ type: "text", text: `Feedback recorded: ${fbRow.verdict}. Session status: ${status} (reconciled after interrupted completion).` }],
-            structuredContent: {
-              status,
-              verdict: fbRow.verdict,
-              submissionId: targetSubmissionId,
-            },
-          },
-        };
-      }
-      return {
-        kind: "conflict",
-        message: `Conflict: feedback for submission ${targetSubmissionId} was already committed with different verdict or content.`,
-      };
+      // Feedback row exists without matching delivery_settlement_commits provenance:
+      // refuse to guess from similar comments or omitted defaults!
+      return { kind: "uncertain" };
     }
-
     if (handoffRow?.status === "closed") {
       return {
         kind: "stale",
@@ -287,28 +233,20 @@ async function reconcilePendingSettlement(
   }
 
   if (name === "acknowledge_human_approval_notice") {
-    if (typeof input?.deliveryId !== "string" || typeof input?.approvalId !== "string") return { kind: "uncertain" };
+    if (!deliveryId || typeof input?.approvalId !== "string") return { kind: "uncertain" };
     const turn = config.db.sqlite.prepare("select state from review_browser_turns where id = ? limit 1")
-      .get(input.deliveryId) as { state?: string } | undefined;
+      .get(deliveryId) as { state?: string } | undefined;
     if (!turn) return { kind: "uncertain" };
-    if (turn.state === "settled") {
-      return {
-        kind: "completed",
-        result: {
-          content: [{ type: "text", text: `WebUI notice delivery acknowledged for ${input.approvalId} (reconciled).` }],
-          structuredContent: { deliveryId: input.deliveryId, approvalId: input.approvalId, settled: true as const },
-        },
-      };
-    }
     if (turn.state === "superseded" || turn.state === "failed") {
       return {
         kind: "stale",
         result: {
-          content: [{ type: "text", text: `Approval notice delivery ${input.deliveryId} is already ${turn.state}.` }],
+          content: [{ type: "text", text: `Approval notice delivery ${deliveryId} is already ${turn.state}.` }],
           isError: true as const,
         },
       };
     }
+    if (turn.state === "settled") return { kind: "uncertain" };
     return { kind: "retry" };
   }
 
@@ -326,17 +264,92 @@ export function registerMutationAppTool(
     const autoDenied = assertWebUiAutomationMutationAllowed(config, name);
     if (autoDenied) return autoDenied;
     const { clientMutationId, ...request } = input as { clientMutationId?: string } & Record<string, unknown>;
-    const deliveryId = typeof input?.deliveryId === "string" ? input.deliveryId : undefined;
+    const deliveryId = typeof input?.deliveryId === "string" ? input.deliveryId.trim() : undefined;
     const authenticatedPrincipalId = config.connectionContext?.authenticatedPrincipalId;
-    const deliveryScopedTool =
-      name === "provide_review_feedback"
-      || name === "resolve_agent_message"
-      || name === "submit_supervisor_decision"
-      || name === "acknowledge_human_approval_notice";
-    const deliveryScopedClient = deliveryScopedTool
+    const settlementOp = isSettlementOperation(name) ? name : undefined;
+    const deliveryScopedClient = Boolean(settlementOp)
       && config.principalRole === "client"
       && typeof input?.settlementCapability === "string"
       && Boolean(deliveryId && authenticatedPrincipalId);
+
+    const receiptPrincipalId = deliveryScopedClient
+      ? `authenticated-client:${authenticatedPrincipalId}`
+      : [mutationPrincipalId(config.principalId, config.principalRole), liveOwnerContextId(config)].filter(Boolean).join("|owner:");
+    const effectiveClientMutationId = deliveryScopedClient ? `delivery-settlement:${deliveryId}` : clientMutationId;
+
+    // P0 #3 (Historical Settlement Replay): separate immutable historical
+    // result replay from active-route new-mutation authorization. Runs BEFORE
+    // active-route checks so terminal closure, browser restart, or route
+    // supersession NEVER blocks exact authenticated replay of an already-
+    // committed settlement — and NEVER reopens routes or runs any mutation.
+    if (settlementOp && deliveryId && config.db) {
+      const effectiveSettlementPrincipal = deliveryScopedClient
+        ? authenticatedPrincipalId
+        : (authenticatedPrincipalId ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`);
+      const replayCheck = authorizeHistoricalSettlementReplay({
+        database: config.db,
+        operation: settlementOp,
+        deliveryId,
+        authenticatedPrincipalId: effectiveSettlementPrincipal,
+        settlementCapability: typeof input?.settlementCapability === "string" ? input.settlementCapability : undefined,
+        requireCapability: deliveryScopedClient,
+        expectedResourceId: expectedReplayResourceId(settlementOp, input),
+        expectedWorkSessionId: typeof input?.sessionId === "string" ? input.sessionId : undefined,
+        expectedRouteEpoch: typeof input?.routeEpoch === "number" ? input.routeEpoch : undefined,
+        requestInput: input,
+      });
+      if (replayCheck.ok) {
+        // If an abandoned pending receipt existed from a crash right after the
+        // authoritative commit, finalize it cleanly so future replays are cached.
+        if (config.mutationReceipts && effectiveClientMutationId) {
+          const probe = config.mutationReceipts.begin({
+            principalId: receiptPrincipalId,
+            operation: name,
+            clientMutationId: effectiveClientMutationId,
+            request,
+          });
+          if (probe.kind === "pending" && probe.disposition === "abandoned_owner") {
+            config.mutationReceipts.resolvePending({
+              principalId: receiptPrincipalId,
+              operation: name,
+              clientMutationId: effectiveClientMutationId,
+              request,
+              expectedExecutionId: probe.ownerExecutionId ?? null,
+              expectedRuntimeGenerationId: probe.ownerRuntimeGenerationId ?? null,
+              outcome: "complete",
+              result: replayCheck.commit.result,
+            });
+          } else if (probe.kind === "new") {
+            try {
+              config.mutationReceipts.complete({
+                principalId: receiptPrincipalId,
+                operation: name,
+                clientMutationId: effectiveClientMutationId,
+                request,
+                result: replayCheck.commit.result,
+                executionId: probe.ownership.executionId,
+              });
+            } catch {
+              config.mutationReceipts.releaseExecution?.(probe.ownership.executionId);
+            }
+          }
+        }
+        return replayCheck.commit.result;
+      }
+      if (replayCheck.kind === "conflict") {
+        return {
+          content: [{ type: "text" as const, text: replayCheck.message }],
+          isError: true as const,
+        };
+      }
+      if (replayCheck.kind === "forbidden") {
+        return {
+          content: [{ type: "text" as const, text: `Delivery replay authorization failed (${replayCheck.code}): ${replayCheck.message}` }],
+          isError: true as const,
+        };
+      }
+    }
+
     let deliveryAuthority: { kind: "delivery_scoped_webui"; principalId: string; deliveryId: string; envelope: DurableTurnEnvelope } | undefined;
     if (deliveryScopedClient) {
       let authorization;
@@ -345,7 +358,7 @@ export function registerMutationAppTool(
           || typeof input.reviewEpoch !== "number" || typeof input.diffSha256 !== "string"
           || typeof input.handoffId !== "string" || typeof input.routeEpoch !== "number") {
           return {
-            content: [{ type: "text" as const, text: "Delivery-scoped feedback requires the exact session, submission, review epoch, diff hash, handoff, route epoch, and settlement capability." }],
+            content: [{ type: "text", text: "Delivery-scoped feedback requires the exact session, submission, review epoch, diff hash, handoff, route epoch, and settlement capability." }],
             isError: true as const,
           };
         }
@@ -365,7 +378,7 @@ export function registerMutationAppTool(
       } else if (name === "resolve_agent_message") {
         if (!config.db || typeof input.sessionId !== "string" || typeof input.messageId !== "string") {
           return {
-            content: [{ type: "text" as const, text: "Delivery-scoped agent message settlement requires exact sessionId, messageId, deliveryId, and settlementCapability." }],
+            content: [{ type: "text", text: "Delivery-scoped agent message settlement requires exact sessionId, messageId, deliveryId, and settlementCapability." }],
             isError: true as const,
           };
         }
@@ -382,7 +395,7 @@ export function registerMutationAppTool(
       } else if (name === "acknowledge_human_approval_notice") {
         if (!config.db || typeof input.approvalId !== "string") {
           return {
-            content: [{ type: "text" as const, text: "Delivery-scoped approval-notice acknowledgement requires exact approvalId, deliveryId, and settlementCapability." }],
+            content: [{ type: "text", text: "Delivery-scoped approval-notice acknowledgement requires exact approvalId, deliveryId, and settlementCapability." }],
             isError: true as const,
           };
         }
@@ -397,14 +410,14 @@ export function registerMutationAppTool(
       } else {
         if (!config.db || typeof input.decisionId !== "string") {
           return {
-            content: [{ type: "text" as const, text: "Delivery-scoped supervisor settlement requires exact decisionId, deliveryId, and settlementCapability." }],
+            content: [{ type: "text", text: "Delivery-scoped supervisor settlement requires exact decisionId, deliveryId, and settlementCapability." }],
             isError: true as const,
           };
         }
         const decisionRow = config.modelDecisions?.getById(input.decisionId);
         if (!decisionRow) {
           return {
-            content: [{ type: "text" as const, text: `Supervisor decision ${input.decisionId} was not found.` }],
+            content: [{ type: "text", text: `Supervisor decision ${input.decisionId} was not found.` }],
             isError: true as const,
           };
         }
@@ -420,7 +433,7 @@ export function registerMutationAppTool(
         });
       }
       if (!authorization.ok) {
-        return { content: [{ type: "text" as const, text: `Delivery authorization failed (${authorization.code}): ${authorization.message}` }], isError: true as const };
+        return { content: [{ type: "text", text: `Delivery authorization failed (${authorization.code}): ${authorization.message}` }], isError: true as const };
       }
       deliveryAuthority = {
         kind: "delivery_scoped_webui",
@@ -429,19 +442,22 @@ export function registerMutationAppTool(
         envelope: authorization.envelope,
       };
     }
+
+    const effectiveSettlementPrincipal = deliveryScopedClient
+      ? authenticatedPrincipalId!
+      : (authenticatedPrincipalId ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`);
+
     return runWithMutationReceipt({
       store: config.mutationReceipts,
-      principalId: deliveryScopedClient
-        ? `authenticated-client:${authenticatedPrincipalId}`
-        : [mutationPrincipalId(config.principalId, config.principalRole), liveOwnerContextId(config)].filter(Boolean).join("|owner:"),
+      principalId: receiptPrincipalId,
       operation: name,
       // The same authenticated principal can safely retry a delivery after a
       // connector reconnect; changed verdict/content conflicts at this stable
       // per-delivery receipt key and can never create a second continuation.
-      clientMutationId: deliveryScopedClient ? `delivery-settlement:${deliveryId}` : clientMutationId,
+      clientMutationId: effectiveClientMutationId,
       request,
-      ...(deliveryScopedTool && config.db ? {
-        reconcilePending: () => reconcilePendingSettlement(config, name, input),
+      ...(settlementOp && config.db ? {
+        reconcilePending: () => reconcilePendingSettlement(config, settlementOp, input, effectiveSettlementPrincipal),
       } : {}),
       execute: async () => {
         try {
@@ -450,7 +466,7 @@ export function registerMutationAppTool(
           // Uncertain exception (possibly after an authoritative commit): NEVER
           // mark retryable and NEVER abandon the durable mutation receipt.
           return {
-            content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }],
+            content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
             isError: true as const,
           };
         }

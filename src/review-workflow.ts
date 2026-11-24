@@ -146,6 +146,21 @@ export interface ProvideFeedbackInput {
    * `continuation.ready` is enqueued.
    */
   preparedHandoff?: PreparedWorkSessionHandoff;
+  /**
+   * Optional transactional hook executed inside the authoritative feedback
+   * SQLite transaction (atomically with feedback, continuation, and terminal
+   * route closure) for persisting immutable delivery settlement provenance.
+   */
+  onBeforeCommit?: (committed: {
+    feedbackId: string;
+    status: string;
+    verdict: WorkflowVerdict;
+    submissionId: string;
+    handoffId?: string;
+    routeId?: string;
+    routeEpoch?: number;
+    workerHandoff?: ProvideFeedbackResult["workerHandoff"];
+  }) => void;
 }
 
 export interface ProvideFeedbackResult {
@@ -1223,6 +1238,18 @@ export function createReviewWorkflowService(
             continuationId: createdContinuation.id,
             revision: createdContinuation.reviewEpoch,
           },
+        });
+      }
+      if (input.onBeforeCommit) {
+        input.onBeforeCommit({
+          feedbackId: feedback.id,
+          status: nextStatus,
+          verdict: input.verdict,
+          submissionId: input.submissionId,
+          handoffId: committedHandoff?.id,
+          routeId: committedHandoff?.routeId,
+          routeEpoch: committedHandoff?.routeEpoch,
+          workerHandoff: committedWorkerHandoff,
         });
       }
       if (input.verdict !== "changes_requested") reviewRoutes?.closeThreadForSession(input.sessionId);

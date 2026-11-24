@@ -10,6 +10,11 @@ import { registerMutationAppTool } from "../app-tool.js";
 import { retryableMutationValidationResult } from "../../mutation-receipts.js";
 import { forbidden, isReviewer, reviewerThreadContextId } from "../shared.js";
 import { authorizeWebUiClientApprovalNoticeDelivery, authorizeWebUiTurn } from "../../review-browser/turn-authority.js";
+import {
+  hashNormalizedSettlementRequest,
+  recordDeliverySettlementCommit,
+  sha256Hex,
+} from "../../review-browser/settlement-provenance.js";
 import { ManualAuthenticationRequiredError } from "../../review-browser/browser-controller.js";
 
 export function registerReviewerBrowserTools(server: McpServer, config: BridgeConfig): void {
@@ -219,17 +224,38 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
         }
         routeEpoch = authz.routeEpoch;
       }
-      const freshTargets = config.reviewBrowserJobs.settleForHumanApprovalNotice({
-        approvalId,
-        routeEpoch,
-      });
-      for (const target of freshTargets) {
-        await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
-      }
-      return {
+      const ackResult = {
         content: [{ type: "text" as const, text: `WebUI notice delivery acknowledged for ${approvalId}; review thread active-turn fence released (no approval authority granted).` }],
         structuredContent: { deliveryId, approvalId, settled: true as const },
       };
+      const ackPrincipal = config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
+      const freshTargets = config.db.sqlite.transaction(() => {
+        const targets = config.reviewBrowserJobs!.settleForHumanApprovalNotice({
+          approvalId,
+          routeEpoch,
+        });
+        const turnRow = config.db!.sqlite.prepare(
+          "select rt.work_session_id as workSessionId, rt.route_id as routeId from review_browser_turns t join review_threads rt on rt.id = t.review_thread_id where t.id = ? limit 1",
+        ).get(deliveryId) as { workSessionId?: string; routeId?: string } | undefined;
+        recordDeliverySettlementCommit(config.db!, {
+          deliveryId,
+          protocol: "kontrol.human-approval-notice.v1",
+          principalId: ackPrincipal,
+          ...(settlementCapability ? { capabilitySha256: sha256Hex(settlementCapability) } : {}),
+          normalizedRequestSha256: hashNormalizedSettlementRequest("acknowledge_human_approval_notice", { deliveryId, approvalId }),
+          resourceId: approvalId,
+          workSessionId: turnRow?.workSessionId ?? "",
+          routeId: turnRow?.routeId,
+          routeEpoch,
+          outcomeId: approvalId,
+          result: ackResult,
+        });
+        return targets;
+      })();
+      for (const target of freshTargets) {
+        await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
+      }
+      return ackResult;
     },
   );
 

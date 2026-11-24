@@ -34,6 +34,11 @@ export interface KontrolServiceComponent {
   env?: Record<string, string>;
 }
 
+export interface WebUiProviderReturnPathConfig {
+  authenticatedPrincipalId?: string;
+  connectorIdentity?: string;
+}
+
 export interface KontrolUserConfig {
   host?: string;
   port?: number;
@@ -59,6 +64,8 @@ export interface KontrolUserConfig {
   webuiReturnPathPrincipalId?: string;
   /** Expected connector identity for configured delivery_scoped_client return path. */
   webuiConnectorIdentity?: string;
+  /** Optional provider-specific return-path overrides (e.g. chatgpt vs gemini). */
+  webuiReturnPaths?: Record<string, WebUiProviderReturnPathConfig>;
   /** Optional user-data-dir of an already-running official Chrome with loopback DevToolsActivePort (attach-only, never closes Chrome). */
   reviewBrowserAttachUserDataDir?: string;
   /** Default supervisor decision mode ("deterministic" | "webui_guarded"). */

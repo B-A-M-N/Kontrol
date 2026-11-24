@@ -37,6 +37,8 @@ export interface ReviewRoute {
   deliveryPolicy: "explicit_user_action" | "inbox_only";
   deliveryTransport: ReviewDeliveryTransport;
   settlementMode: ReviewSettlementMode;
+  expectedReturnPathPrincipalId?: string;
+  expectedConnectorIdentity?: string;
   browserProfileId?: string;
   webuiProvider?: WebUiProviderId;
   webuiProjectBindingId?: string;
@@ -92,6 +94,8 @@ export interface ConfigureReviewLoopInput {
   expectedRevision?: number;
   deliveryTransport?: ReviewDeliveryTransport;
   settlementMode?: ReviewSettlementMode;
+  expectedReturnPathPrincipalId?: string;
+  expectedConnectorIdentity?: string;
   browserProfileId?: string;
   webuiProvider?: WebUiProviderId;
   webuiProjectBindingId?: string;
@@ -184,6 +188,8 @@ function rowToRoute(row: ReviewRouteRow): ReviewRoute {
     deliveryPolicy: row.deliveryPolicy as "explicit_user_action" | "inbox_only",
     deliveryTransport: row.deliveryTransport as ReviewDeliveryTransport,
     settlementMode: (row.settlementMode ?? "reviewer_only") as ReviewSettlementMode,
+    expectedReturnPathPrincipalId: row.expectedReturnPathPrincipalId ?? undefined,
+    expectedConnectorIdentity: row.expectedConnectorIdentity ?? undefined,
     browserProfileId: row.browserProfileId ?? undefined,
     webuiProvider: (row.webuiProvider as WebUiProviderId | undefined) ?? "chatgpt",
     webuiProjectBindingId: row.webuiProjectBindingId ?? undefined,
@@ -440,6 +446,8 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
             deliveryPolicy: "explicit_user_action",
             deliveryTransport: requestedTransport,
             settlementMode: requestedSettlementMode,
+            expectedReturnPathPrincipalId: input.expectedReturnPathPrincipalId?.trim() || null,
+            expectedConnectorIdentity: input.expectedConnectorIdentity?.trim() || null,
             browserProfileId: requestedProfileId ?? null,
             webuiProvider: requestedProvider,
             webuiProjectBindingId: input.webuiProjectBindingId ?? null,
@@ -483,8 +491,16 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
           ? (input.webuiProjectBindingId || undefined)
           : existing.webuiProjectBindingId;
         assertProviderCapabilities(nextProvider, input.mode, nextSettlementMode, nextTransport, nextPurpose, Boolean(nextProjectBindingId));
+        const nextReturnPathPrincipalId = input.expectedReturnPathPrincipalId !== undefined
+          ? (input.expectedReturnPathPrincipalId.trim() || undefined)
+          : existing.expectedReturnPathPrincipalId;
+        const nextConnectorIdentity = input.expectedConnectorIdentity !== undefined
+          ? (input.expectedConnectorIdentity.trim() || undefined)
+          : existing.expectedConnectorIdentity;
         const changedTransport = nextTransport !== existing.deliveryTransport
           || nextSettlementMode !== (existing.settlementMode ?? "reviewer_only")
+          || (nextReturnPathPrincipalId ?? null) !== (existing.expectedReturnPathPrincipalId ?? null)
+          || (nextConnectorIdentity ?? null) !== (existing.expectedConnectorIdentity ?? null)
           || nextPurpose !== existing.purpose
           || nextProfileId !== existing.browserProfileId
           || nextProvider !== (existing.webuiProvider ?? "chatgpt");
@@ -532,6 +548,8 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
           purpose: nextPurpose,
           deliveryTransport: nextTransport,
           settlementMode: nextSettlementMode,
+          expectedReturnPathPrincipalId: nextReturnPathPrincipalId ?? null,
+          expectedConnectorIdentity: nextConnectorIdentity ?? null,
           browserProfileId: nextProfileId ?? null,
           webuiProvider: nextProvider,
           webuiProjectBindingId: nextProjectBindingId ?? null,
