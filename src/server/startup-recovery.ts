@@ -181,11 +181,14 @@ export interface UnroutedSessionClassification {
   openContinuations: number;
   holdsWorkspaceLease: boolean;
   recoverability: "awaiting_human_review" | "active_leased_worker" | "recoverable_attach_route" | "stale_unowned";
+  recommendedAction: "review_in_workspace_app_or_cancel" | "inspect_active_worker" | "attach_review_route_or_cancel" | "cancel_stale_session";
 }
 
 export interface WorkflowLifecycleRecoveryReport {
   activeRoutesOnTerminalSessions: number;
   pausedRoutesNeedingRecovery: number;
+  interruptedPinnedActivations: number;
+  operatorPausedRoutes: number;
   activeRoutesMissingThread: number;
   nonTerminalWithActiveRoute: number;
   nonTerminalUnrouted: {
@@ -217,6 +220,21 @@ export function inspectWorkflowLifecycleRecovery(db: DatabaseHandle, sampleLimit
   const pausedRoutesNeedingRecovery = (db.sqlite.prepare(`
     select count(*) as c from review_routes where status = 'paused'
   `).get() as { c: number }).c;
+
+  const interruptedPinnedActivations = (db.sqlite.prepare(`
+    select count(*) as c
+      from review_routes rr
+      join review_threads rt
+        on rt.route_id = rr.id
+       and rt.route_epoch = rr.route_epoch
+     where rr.status = 'paused'
+       and rr.delivery_transport = 'native_cdp'
+       and rr.mode = 'pinned_conversation'
+       and rt.status = 'paused'
+       and rt.conversation_binding_status in ('binding_pending', 'binding_verified')
+  `).get() as { c: number }).c;
+
+  const operatorPausedRoutes = Math.max(0, pausedRoutesNeedingRecovery - interruptedPinnedActivations);
 
   const activeRoutesMissingThread = (db.sqlite.prepare(`
     select count(*) as c
@@ -289,6 +307,14 @@ export function inspectWorkflowLifecycleRecovery(db: DatabaseHandle, sampleLimit
           : row.openContinuations > 0 || row.latestSubmissionStatus === "pending"
             ? "recoverable_attach_route"
             : "stale_unowned";
+    const recommendedAction: UnroutedSessionClassification["recommendedAction"] =
+      recoverability === "awaiting_human_review"
+        ? "review_in_workspace_app_or_cancel"
+        : recoverability === "active_leased_worker"
+          ? "inspect_active_worker"
+          : recoverability === "recoverable_attach_route"
+            ? "attach_review_route_or_cancel"
+            : "cancel_stale_session";
     return {
       workSessionId: row.id,
       workspaceSessionId: row.workspaceSessionId,
@@ -300,12 +326,15 @@ export function inspectWorkflowLifecycleRecovery(db: DatabaseHandle, sampleLimit
       openContinuations: row.openContinuations,
       holdsWorkspaceLease,
       recoverability,
+      recommendedAction,
     };
   });
 
   return {
     activeRoutesOnTerminalSessions,
     pausedRoutesNeedingRecovery,
+    interruptedPinnedActivations,
+    operatorPausedRoutes,
     activeRoutesMissingThread,
     nonTerminalWithActiveRoute,
     nonTerminalUnrouted: {

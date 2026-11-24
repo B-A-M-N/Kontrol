@@ -59,7 +59,15 @@ import { registerWebUiSupervisorTools } from "../bridge/supervisor-tools.js";
 import { registerMessageTools } from "../bridge/message-tools.js";
 import { registerReviewTools } from "../bridge/review-tools.js";
 import type { BridgeConfig } from "../bridge/context.js";
-import { materializeReviewRoute, validateExistingReviewRouteForDispatch } from "./materializer.js";
+import { createReviewWorkflowService } from "../review-workflow.js";
+import { createContinuationManager } from "../continuation.js";
+import { closeReviewAuthorityForTerminalSession } from "./terminal-cleanup.js";
+import {
+  classifyActivationCheckpoint,
+  materializeReviewRoute,
+  recoverPendingPinnedActivation,
+  validateExistingReviewRouteForDispatch,
+} from "./materializer.js";
 import { createWebUiToolSurfaceAuthority } from "../webui/tool-surface-authority.js";
 import { readMcpServerVersion } from "../mcp/tool-logging.js";
 import { deriveWebUiSubjectFingerprint } from "../qualification/runtime-qualification.js";
@@ -943,6 +951,452 @@ try {
     "workflow lifecycle invariant: zero active routes on terminal sessions immediately after normal cancellation",
   );
 
+  // =========================================================================
+  // SCENARIO 11 (P0 #6): Pending Mutation Receipt Crash Recovery Across All 4 Boundaries
+  // =========================================================================
+  {
+    const clientPrincipalKey = "authenticated-client:oauth-client:ocliv-chatgpt";
+    const continuationMgr = createContinuationManager(db);
+    const reviewWorkflow = createReviewWorkflowService({
+      db,
+      workSessions,
+      continuationManager: continuationMgr,
+      agentRegistry,
+      eventStore,
+      reviewRoutes,
+      dispatchOutbox: outbox,
+    });
+    const crashBridgeConfig: BridgeConfig = {
+      ...clientBridgeConfig,
+      reviewWorkflow,
+      onSupervisorResume: () => { supervisorWakeCount += 1; },
+    } as unknown as BridgeConfig;
+    const crashSupTools = createToolHarness(crashBridgeConfig, registerWebUiSupervisorTools);
+    const crashMsgTools = createToolHarness(crashBridgeConfig, registerMessageTools);
+    const crashRevTools = createToolHarness(crashBridgeConfig, registerReviewTools);
+
+    // --- 11a: submit_supervisor_decision across Boundary 1 (crash before commit) & Boundary 3 (crash after commit before receipt completion) ---
+    const wsCrashSup = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "owner-1",
+      title: "Crash recovery supervisor decision test",
+      ownerContextId: "v2:owner-1",
+      principalId: "owner-1",
+    });
+    const crashSupMission = missionLedger.createMission({
+      workSessionId: wsCrashSup.id,
+      workspaceSessionId: wsSessionId,
+      objective: "Verify supervisor crash recovery",
+      acceptanceCriteria: [{ description: "Passes crash recovery", verificationType: "manual_review" }],
+    });
+    const crashSupRun0 = supervisorRuns.create({
+      missionId: crashSupMission.id,
+      workSessionId: wsCrashSup.id,
+      workspaceSessionId: wsSessionId,
+      decisionMode: "webui_guarded",
+      maxCycles: 2,
+    });
+    const crashSupSub = workSessions.submitForReview({
+      workSessionId: wsCrashSup.id,
+      diff: "diff --git a/a.ts b/a.ts\n+export const crash = 1;\n",
+      message: "Crash test submission",
+      snapshotKind: "filesystem",
+      snapshotRef: `fs:${"1".repeat(64)}`,
+    });
+    const crashSupRun2 = supervisorRuns.transition({
+      id: crashSupRun0.id,
+      expectedStatus: crashSupRun0.status,
+      expectedRevision: crashSupRun0.revision,
+      nextStatus: "evaluation_pending",
+      lastSubmissionId: crashSupSub.id,
+    })!;
+    const crashSupMat = await materializeReviewRoute(
+      { database: db, reviewRoutes, reviewThreads, providers },
+      {
+        workSessionId: wsCrashSup.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "v2:owner-1",
+        deliveryTransport: "native_cdp",
+        settlementMode: "delivery_scoped_client",
+        purpose: "supervisor_transport",
+        mode: "isolated_review",
+        browserProfileId: "prof-real-1",
+        webuiProvider: "chatgpt",
+      },
+    );
+    const crashInputJson = JSON.stringify({ crash: 1, workSessionId: wsCrashSup.id });
+    const crashInputSha = createHash("sha256").update(crashInputJson).digest("hex");
+    const crashDec1 = modelDecisions.createOrGet({
+      supervisorRunId: crashSupRun2.id,
+      workSessionId: wsCrashSup.id,
+      missionId: crashSupMission.id,
+      supervisorRevision: crashSupRun2.revision,
+      cycleNumber: 1,
+      submissionId: crashSupSub.id,
+      reviewEpoch: crashSupSub.reviewEpoch,
+      snapshotKind: "filesystem",
+      snapshotRef: `fs:${"1".repeat(64)}`,
+      diffSha256: crashSupSub.diffSha256 ?? crashInputSha,
+      decisionMode: "webui_guarded",
+      provider: "chatgpt-webui",
+      endpointIdentity: "prof-real-1",
+      model: "webui-default",
+      promptSchemaVersion: "kontrol.webui-supervisor-decision.v1",
+      inputSha256: crashInputSha,
+      canonicalInputJson: crashInputJson,
+      logicalRequestKey: `crash-sup-1:${wsCrashSup.id}`,
+      inspectionComplete: true,
+      inputTruncated: false,
+    });
+    const crashSupMsg1 = reviewThreads.queueSupervisorDecision({
+      threadId: crashSupMat.thread!.id,
+      decisionId: crashDec1.id,
+      payload: {
+        decisionId: crashDec1.id,
+        workSessionId: wsCrashSup.id,
+        submissionId: crashSupSub.id,
+        reviewEpoch: crashSupSub.reviewEpoch,
+        inputSha256: crashInputSha,
+        supervisorRevision: crashSupRun2.revision,
+        inspectionComplete: true,
+        inputTruncated: false,
+      },
+    })!;
+    const crashSupClaim1 = reviewBrowserJobs.claim({
+      messageId: crashSupMsg1.id,
+      profileId: "prof-real-1",
+      browserGeneration: profileRow.generation,
+    })!;
+    const crashSupCap1 = (JSON.parse(crashSupClaim1.prompt) as { settlementCapability: string }).settlementCapability;
+    reviewBrowserJobs.transition({ attemptId: crashSupClaim1.attemptId, leaseToken: crashSupClaim1.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "browser_ready" });
+    reviewBrowserJobs.transition({ attemptId: crashSupClaim1.attemptId, leaseToken: crashSupClaim1.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "dispatching" });
+    reviewBrowserJobs.transition({ attemptId: crashSupClaim1.attemptId, leaseToken: crashSupClaim1.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "prompt_accepted" });
+    await crashSupTools.call("get_supervisor_decision_input", {
+      decisionId: crashDec1.id,
+      deliveryId: crashSupClaim1.attemptId,
+      settlementCapability: crashSupCap1,
+      routeEpoch: crashSupMat.route.routeEpoch,
+    });
+    const crashSupPayload1 = {
+      decisionId: crashDec1.id,
+      deliveryId: crashSupClaim1.attemptId,
+      settlementCapability: crashSupCap1,
+      routeEpoch: crashSupMat.route.routeEpoch,
+      inputSha256: crashInputSha,
+      supervisorRevision: crashSupRun2.revision,
+      submissionId: crashSupSub.id,
+      reviewEpoch: crashSupSub.reviewEpoch,
+      decision: "approval_pending",
+      summary: "Recovered after pre-commit crash",
+      reasons: ["All checks green"],
+      findings: [],
+      uncertainty: [],
+    };
+    // Simulate Boundary 1 (crash right after receipt begin, BEFORE DB commit):
+    const preCommitBegin = mutationReceipts.begin({
+      principalId: clientPrincipalKey,
+      operation: "submit_supervisor_decision",
+      clientMutationId: `delivery-settlement:${crashSupClaim1.attemptId}`,
+      request: crashSupPayload1,
+    });
+    assert.equal(preCommitBegin.kind, "new");
+    const wakesBeforeSupRetry = supervisorWakeCount;
+    const recoveredPreCommitSup = await crashSupTools.call("submit_supervisor_decision", crashSupPayload1);
+    assert.equal(recoveredPreCommitSup.isError, undefined, `pre-commit crash retry MUST commit cleanly: ${JSON.stringify(recoveredPreCommitSup)}`);
+    assert.equal(recoveredPreCommitSup.structuredContent.status, "committed");
+    assert.equal(supervisorWakeCount, wakesBeforeSupRetry + 1, "exactly one wake fired on pre-commit recovery");
+
+    // Simulate Boundary 3 (crash AFTER commit, BEFORE receipt completion): reset receipt back to 'pending' while decision is 'completed'!
+    db.sqlite.prepare(
+      "update client_mutation_receipts set status = 'pending', result_json = null where client_mutation_id = ?",
+    ).run(`delivery-settlement:${crashSupClaim1.attemptId}`);
+    const wakesBeforePostCommitSup = supervisorWakeCount;
+    const reconciledPostCommitSup = await crashSupTools.call("submit_supervisor_decision", crashSupPayload1);
+    assert.equal(reconciledPostCommitSup.isError, undefined, `post-commit crash retry MUST reconcile cleanly: ${JSON.stringify(reconciledPostCommitSup)}`);
+    assert.equal(reconciledPostCommitSup.structuredContent.status, "duplicate");
+    const finalizedSupRow = db.sqlite.prepare("select status from client_mutation_receipts where client_mutation_id = ?")
+      .get(`delivery-settlement:${crashSupClaim1.attemptId}`) as { status: string };
+    assert.equal(finalizedSupRow.status, "completed", "post-commit reconciliation MUST finalize pending receipt to completed");
+
+    // Simulate Boundary 4 (crash AFTER receipt completion, BEFORE response reached connector):
+    const wakesBeforeReplaySup = supervisorWakeCount;
+    const replayAfterFinalizeSup = await crashSupTools.call("submit_supervisor_decision", crashSupPayload1);
+    assert.equal(replayAfterFinalizeSup.isError, undefined);
+    assert.equal(supervisorWakeCount, wakesBeforeReplaySup, "completed receipt replay MUST NOT fire another wake");
+    assert.ok(wakesBeforePostCommitSup >= wakesBeforeSupRetry + 1);
+
+    // --- 11b: resolve_agent_message across Boundary 1 (before commit) & Boundary 3 (after commit before receipt completion) ---
+    const crashConsultMsg = agentMessages.post({
+      workSessionId: wsCrashSup.id,
+      runId: "run_crash_consult_1",
+      kind: "clarification_request",
+      author: "worker",
+      title: "Crash consult",
+      body: "Use strict mode?",
+      data: { expectsReply: true, resumeOnReply: true },
+    });
+    const queuedCrashConsult = reviewThreads.queueAgentMessage({
+      threadId: crashSupMat.thread!.id,
+      agentMessageId: crashConsultMsg.id,
+      kind: "clarification_request",
+      title: crashConsultMsg.title,
+      body: crashConsultMsg.body,
+    })!;
+    const crashConsultClaim = reviewBrowserJobs.claim({
+      messageId: queuedCrashConsult.id,
+      profileId: "prof-real-1",
+      browserGeneration: profileRow.generation,
+    })!;
+    const crashConsultCap = (JSON.parse(crashConsultClaim.prompt) as { settlementCapability: string }).settlementCapability;
+    reviewBrowserJobs.transition({ attemptId: crashConsultClaim.attemptId, leaseToken: crashConsultClaim.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "browser_ready" });
+    reviewBrowserJobs.transition({ attemptId: crashConsultClaim.attemptId, leaseToken: crashConsultClaim.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "dispatching" });
+    reviewBrowserJobs.transition({ attemptId: crashConsultClaim.attemptId, leaseToken: crashConsultClaim.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "prompt_accepted" });
+    const crashConsultPayload = {
+      sessionId: wsCrashSup.id,
+      messageId: crashConsultMsg.id,
+      deliveryId: crashConsultClaim.attemptId,
+      settlementCapability: crashConsultCap,
+      routeEpoch: crashSupMat.route.routeEpoch,
+      reply: "Yes, enable strict mode.",
+    };
+    // Boundary 1 (pending receipt, uncommitted reply):
+    assert.equal(mutationReceipts.begin({
+      principalId: clientPrincipalKey,
+      operation: "resolve_agent_message",
+      clientMutationId: `delivery-settlement:${crashConsultClaim.attemptId}`,
+      request: crashConsultPayload,
+    }).kind, "new");
+    const recoveredConsult = await crashMsgTools.call("resolve_agent_message", crashConsultPayload);
+    assert.equal(recoveredConsult.isError, undefined, `pre-commit consultation crash retry MUST succeed: ${JSON.stringify(recoveredConsult)}`);
+    const repliesCountAfterCommit = (db.sqlite.prepare("select count(*) as c from agent_message_replies where message_id = ?").get(crashConsultMsg.id) as { c: number }).c;
+    assert.equal(repliesCountAfterCommit, 1);
+
+    // Boundary 3 (committed reply, receipt still pending):
+    db.sqlite.prepare(
+      "update client_mutation_receipts set status = 'pending', result_json = null where client_mutation_id = ?",
+    ).run(`delivery-settlement:${crashConsultClaim.attemptId}`);
+    const reconciledConsult = await crashMsgTools.call("resolve_agent_message", crashConsultPayload);
+    assert.equal(reconciledConsult.isError, undefined, `post-commit consultation crash retry MUST reconcile: ${JSON.stringify(reconciledConsult)}`);
+    assert.equal(
+      (db.sqlite.prepare("select count(*) as c from agent_message_replies where message_id = ?").get(crashConsultMsg.id) as { c: number }).c,
+      1,
+      "post-commit consultation reconciliation MUST NOT create a duplicate reply",
+    );
+
+    // --- 11c: provide_review_feedback across Boundary 1, Boundary 3, and Conflicting Settlement ---
+    const wsCrashFb = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "owner-1",
+      title: "Crash recovery feedback test",
+      ownerContextId: "v2:owner-1",
+      principalId: "owner-1",
+    });
+    const crashFbMat = await materializeReviewRoute(
+      { database: db, reviewRoutes, reviewThreads, providers },
+      {
+        workSessionId: wsCrashFb.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "v2:owner-1",
+        deliveryTransport: "native_cdp",
+        settlementMode: "delivery_scoped_client",
+        mode: "isolated_review",
+        browserProfileId: "prof-real-1",
+        webuiProvider: "chatgpt",
+      },
+    );
+    const crashFbSubmitted = await reviewWorkflow.submitForReview({
+      workSessionId: wsCrashFb.id,
+      diff: "diff --git a/fb.ts b/fb.ts\n+export const fb = 1;\n",
+      message: "Feedback crash test",
+      snapshotKind: "filesystem",
+      snapshotRef: `fs:${"2".repeat(64)}`,
+      invocationOrigin: "client",
+    });
+    const crashFbSub = workSessions.getSubmissions(wsCrashFb.id)[0]!;
+    const crashFbMsg = reviewThreads.listMessages(crashFbMat.thread!.id).find((m) => m.handoffId === crashFbSubmitted.handoffId)!;
+    const crashFbClaim = reviewBrowserJobs.claim({
+      messageId: crashFbMsg.id,
+      profileId: "prof-real-1",
+      browserGeneration: profileRow.generation,
+    })!;
+    const crashFbCap = (JSON.parse(crashFbClaim.prompt) as { settlementCapability: string }).settlementCapability;
+    reviewBrowserJobs.transition({ attemptId: crashFbClaim.attemptId, leaseToken: crashFbClaim.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "browser_ready" });
+    reviewBrowserJobs.transition({ attemptId: crashFbClaim.attemptId, leaseToken: crashFbClaim.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "dispatching" });
+    reviewBrowserJobs.transition({ attemptId: crashFbClaim.attemptId, leaseToken: crashFbClaim.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "prompt_accepted" });
+    const crashFbPayload = {
+      sessionId: wsCrashFb.id,
+      submissionId: crashFbSub.id,
+      diffSha256: crashFbSub.diffSha256!,
+      reviewEpoch: crashFbSub.reviewEpoch,
+      handoffId: crashFbSubmitted.handoffId!,
+      routeEpoch: crashFbMat.route.routeEpoch,
+      deliveryId: crashFbClaim.attemptId,
+      settlementCapability: crashFbCap,
+      verdict: "changes_requested",
+      comments: "Add edge-case test before approving.",
+    };
+    // Boundary 1 (pending receipt, uncommitted feedback):
+    assert.equal(mutationReceipts.begin({
+      principalId: clientPrincipalKey,
+      operation: "provide_review_feedback",
+      clientMutationId: `delivery-settlement:${crashFbClaim.attemptId}`,
+      request: crashFbPayload,
+    }).kind, "new");
+    const recoveredFb = await crashRevTools.call("provide_review_feedback", crashFbPayload);
+    assert.equal(recoveredFb.isError, undefined, `pre-commit feedback crash retry MUST succeed: ${JSON.stringify(recoveredFb)}`);
+    const contCountAfterFb = (db.sqlite.prepare("select count(*) as c from continuations where session_id = ?").get(wsCrashFb.id) as { c: number }).c;
+    assert.equal(contCountAfterFb, 1, "exactly one continuation created on changes_requested");
+
+    // Boundary 3 (committed feedback, receipt still pending):
+    db.sqlite.prepare(
+      "update client_mutation_receipts set status = 'pending', result_json = null where client_mutation_id = ?",
+    ).run(`delivery-settlement:${crashFbClaim.attemptId}`);
+    const reconciledFb = await crashRevTools.call("provide_review_feedback", crashFbPayload);
+    assert.equal(reconciledFb.isError, undefined, `post-commit feedback crash retry MUST reconcile: ${JSON.stringify(reconciledFb)}`);
+    assert.equal(
+      (db.sqlite.prepare("select count(*) as c from continuations where session_id = ?").get(wsCrashFb.id) as { c: number }).c,
+      1,
+      "post-commit feedback reconciliation MUST NOT create a duplicate continuation",
+    );
+
+    // Boundary 3b (conflicting settlement already committed in DB while receipt is pending):
+    const conflictingFbPayload = { ...crashFbPayload, verdict: "approve", comments: "Different verdict" };
+    db.sqlite.prepare("delete from client_mutation_receipts where client_mutation_id = ?")
+      .run(`delivery-settlement:${crashFbClaim.attemptId}`);
+    assert.equal(mutationReceipts.begin({
+      principalId: clientPrincipalKey,
+      operation: "provide_review_feedback",
+      clientMutationId: `delivery-settlement:${crashFbClaim.attemptId}`,
+      request: conflictingFbPayload,
+    }).kind, "new");
+    const conflictFb = await crashRevTools.call("provide_review_feedback", conflictingFbPayload);
+    assert.equal(conflictFb.isError, true, "conflicting post-commit pending receipt MUST fail closed with conflict");
+    assert.match(conflictFb.content[0].text, /conflict/i);
+    console.log("PASS scenario-11: pending mutation receipt crash recovery across all 4 boundaries");
+  }
+
+  // =========================================================================
+  // SCENARIO 12 (P1 #7): Interrupted Pinned Activation Recovery vs Operator Pause
+  // =========================================================================
+  {
+    const wsInterrupt = workSessions.create({
+      workspaceSessionId: wsSessionId,
+      submittedBy: "owner-1",
+      title: "Interrupted pinned activation recovery test",
+      ownerContextId: "v2:owner-1",
+      principalId: "owner-1",
+    });
+    // Simulate a crash right AFTER bindConversationForActivation persisted `binding_verified`
+    // and BEFORE Stage 3 atomic activation CAS ran:
+    const interruptedMat = await materializeReviewRoute(
+      { database: db, reviewRoutes, reviewThreads, providers },
+      {
+        workSessionId: wsInterrupt.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "v2:owner-1",
+        deliveryTransport: "native_cdp",
+        mode: "pinned_conversation",
+        browserProfileId: "prof-real-1",
+        webuiProvider: "chatgpt",
+      },
+    );
+    const pausedInterruptRoute = reviewRoutes.setStatus({
+      workSessionId: wsInterrupt.id,
+      status: "paused",
+      expectedRevision: interruptedMat.route.revision,
+    });
+    const pausedInterruptThread = reviewThreads.getById(interruptedMat.thread!.id)!;
+    db.sqlite.prepare(
+      "update review_threads set conversation_binding_status = 'binding_pending' where id = ?",
+    ).run(pausedInterruptThread.id);
+    const boundVerified = await browserController.bindConversationForActivation({
+      pendingActivation: {
+        routeId: pausedInterruptRoute.id,
+        routeEpoch: pausedInterruptRoute.routeEpoch,
+        routeRevision: pausedInterruptRoute.revision,
+        threadId: pausedInterruptThread.id,
+        threadRevision: pausedInterruptThread.revision,
+        profileId: "prof-real-1",
+        principalId: "owner-1",
+        provider: "chatgpt",
+        workSessionId: wsInterrupt.id,
+      },
+      targetId: "tab-pinned-1",
+    });
+    assert.equal(boundVerified.status, "binding_verified", "Stage 2 bind MUST persist binding_verified (not bound) until Stage 3 CAS commits");
+    const afterCrashRoute = reviewRoutes.getRouteBySession(wsInterrupt.id)!;
+    const afterCrashThread = reviewThreads.getById(pausedInterruptThread.id)!;
+    assert.equal(afterCrashRoute.status, "paused");
+    assert.equal(afterCrashThread.status, "paused");
+    assert.equal(afterCrashThread.conversationBindingStatus, "binding_verified");
+    assert.equal(classifyActivationCheckpoint(afterCrashRoute, afterCrashThread), "binding_verified");
+    assert.ok(
+      inspectWorkflowLifecycleRecovery(db).interruptedPinnedActivations >= 1,
+      "diagnostics must distinguish interrupted pinned activations from intentional operator pauses",
+    );
+
+    // Recover interrupted activation WITHOUT supplying a new targetId — verifies exact stored conversation!
+    const recovered = await recoverPendingPinnedActivation({
+      database: db,
+      reviewRoutes,
+      reviewThreads,
+      reviewBrowserController: browserController,
+      eventStore,
+      workSessionId: wsInterrupt.id,
+      actingPrincipalId: "owner-1",
+    });
+    assert.equal(recovered.recoveredFrom, "binding_verified");
+    assert.equal(recovered.route.status, "active");
+    assert.equal(recovered.thread?.status, "active");
+    assert.equal(recovered.thread?.conversationBindingStatus, "bound", "Stage 3 activation CAS atomically promotes binding_verified -> bound");
+
+    // Now intentionally pause the already-activated route (operator pause):
+    const operatorPausedRoute = reviewRoutes.setStatus({
+      workSessionId: wsInterrupt.id,
+      status: "paused",
+      expectedRevision: recovered.route.revision,
+    });
+    const operatorPausedThread = reviewThreads.getById(pausedInterruptThread.id)!;
+    assert.equal(operatorPausedThread.conversationBindingStatus, "bound");
+    assert.equal(classifyActivationCheckpoint(operatorPausedRoute, operatorPausedThread), "operator_paused");
+    await assert.rejects(
+      () => recoverPendingPinnedActivation({
+        database: db,
+        reviewRoutes,
+        reviewThreads,
+        reviewBrowserController: browserController,
+        workSessionId: wsInterrupt.id,
+        actingPrincipalId: "owner-1",
+      }),
+      /route_activation_operator_paused/,
+      "activation recovery MUST NEVER hijack an intentional operator pause",
+    );
+    console.log("PASS scenario-12: interrupted pinned activation recovery vs intentional operator pause");
+  }
+
+  // =========================================================================
+  // SCENARIO 13 (P1 #10): Strict Schema-Aware Terminal Cleanup (No Silent Swallowing)
+  // =========================================================================
+  {
+    const strictDir = mkdtempSync(join(tmpdir(), "kontrol-strict-cleanup-"));
+    const strictDb = openDatabase(strictDir);
+    try {
+      strictDb.sqlite.exec("drop table review_thread_activations");
+      assert.throws(
+        () => closeReviewAuthorityForTerminalSession(strictDb, "ws_missing_table"),
+        /terminal_cleanup_schema_error/,
+        "full-schema database missing a required authority table MUST fail loudly and roll back instead of swallowing no-such-table",
+      );
+    } finally {
+      strictDb.close();
+      rmSync(strictDir, { recursive: true, force: true });
+    }
+    console.log("PASS scenario-13: strict schema-aware terminal cleanup");
+  }
+
   // Also test Scenario 9: Restart persistence (close & reopen SQLite DB)
   await browserController.close();
   db.close();
@@ -986,7 +1440,7 @@ try {
   assert.equal(postRestartWakes, 0, "post-restart retry MUST NOT fire duplicate supervisor wake or commit");
   console.log("PASS scenario-7&9: authoritative terminal closure & restart idempotency");
 
-  console.log("production-composition.test.ts: ALL 10 scenarios passed");
+  console.log("production-composition.test.ts: ALL 13 scenarios passed");
 } finally {
   try { db.close(); } catch { /* already closed */ }
   rmSync(stateDir, { recursive: true, force: true });

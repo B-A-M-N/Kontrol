@@ -270,6 +270,7 @@ export async function handleModernMcpHttpRequest(
               serverCatalogSha256: discovery.serverCatalogSha256,
               toolCount: discovery.toolCount,
               requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+              supportedProtocols: discovery.supportedProtocols,
               observedAt: discovery.observedAt,
               observedAtMs: Date.now(),
             });
@@ -289,6 +290,7 @@ export async function handleModernMcpHttpRequest(
               serverCatalogSha256: discovery.serverCatalogSha256,
               toolCount: discovery.toolCount,
               requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+              supportedProtocols: discovery.supportedProtocols,
               observedAt: discovery.observedAt,
               observedAtMs: Date.now(),
             });

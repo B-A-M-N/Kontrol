@@ -220,6 +220,7 @@ export function createMcpServer(
     serverCatalogSha256: string;
     toolCount: number;
     requiredProtocolToolsPresent: boolean;
+    supportedProtocols: string[];
     webuiAutomation: boolean;
     observedAt: string;
   }) => void,
@@ -351,11 +352,25 @@ export function createMcpServer(
             : [],
         );
         const requiredProtocolToolsPresent = requiredWebUiProtocolTools.every((name) => listedNames.has(name));
+        const supportedProtocols: string[] = [];
+        if (listedNames.has("get_review_submission") && listedNames.has("provide_review_feedback")) {
+          supportedProtocols.push("kontrol.review-browser-prompt.v1");
+        }
+        if (listedNames.has("resolve_agent_message")) {
+          supportedProtocols.push("kontrol.webui-agent-message.v1");
+        }
+        if (listedNames.has("get_supervisor_decision_input") && listedNames.has("submit_supervisor_decision")) {
+          supportedProtocols.push("kontrol.webui-supervisor-decision.v1");
+        }
+        if (listedNames.has("acknowledge_human_approval_notice")) {
+          supportedProtocols.push("kontrol.human-approval-notice.v1");
+        }
         onToolCatalogDiscovered(connectionContext?.mcpSessionId, {
           serverVersion: mcpToolSurface.version,
           serverCatalogSha256: toolCatalogFingerprint.sha256,
           toolCount: toolCatalogFingerprint.toolCount,
           requiredProtocolToolsPresent,
+          supportedProtocols,
           webuiAutomation: isWebUiAutomation,
           observedAt: new Date().toISOString(),
         });

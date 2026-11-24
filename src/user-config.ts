@@ -53,6 +53,12 @@ export interface KontrolUserConfig {
   webuiBrowserProfileId?: string;
   /** Default settlement mode for native_cdp WebUI supervision routes ("reviewer_only" | "delivery_scoped_client"). */
   webuiSettlementMode?: "reviewer_only" | "delivery_scoped_client";
+  /** Default WebUI provider ("chatgpt" | "gemini"). */
+  webuiProvider?: string;
+  /** Expected authenticated principal ID for configured delivery_scoped_client return path. */
+  webuiReturnPathPrincipalId?: string;
+  /** Expected connector identity for configured delivery_scoped_client return path. */
+  webuiConnectorIdentity?: string;
   /** Optional user-data-dir of an already-running official Chrome with loopback DevToolsActivePort (attach-only, never closes Chrome). */
   reviewBrowserAttachUserDataDir?: string;
   /** Default supervisor decision mode ("deterministic" | "webui_guarded"). */

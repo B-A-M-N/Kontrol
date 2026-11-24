@@ -10,7 +10,9 @@
  *   - `activation-coordinator.ts`: two-phase `PendingRouteActivation` handoff
  *   - `dispatch-validation.ts`: exact pre-dispatch route/thread revalidation
  */
+import { eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
+import { reviewThreads as reviewThreadsTable } from "../db/schema.js";
 import type { EventStore } from "../event-log.js";
 import type {
   ReviewDeliveryTransport,
@@ -43,7 +45,12 @@ export {
   type ValidateExistingRouteInput,
   type ValidateExistingRouteResult,
 } from "./dispatch-validation.js";
-export type { PendingRouteActivation } from "./activation-coordinator.js";
+export {
+  classifyActivationCheckpoint,
+  recoverPendingPinnedActivation,
+  type ActivationCheckpoint,
+  type PendingRouteActivation,
+} from "./activation-coordinator.js";
 
 export interface ReviewRouteMaterializerDeps {
   database?: DatabaseHandle;
@@ -264,6 +271,11 @@ export async function materializeReviewRoute(
         status: "paused",
         expectedRevision: persistedRoute.revision,
       });
+      if (needsExternalBrowserBinding && attachedThread && deps.database) {
+        deps.database.db.update(reviewThreadsTable).set({
+          conversationBindingStatus: "binding_pending",
+        }).where(eq(reviewThreadsTable.id, attachedThread.id)).run();
+      }
       if (attachedThread && deps.reviewThreads) {
         attachedThread = deps.reviewThreads.getById(attachedThread.id) ?? attachedThread;
       }
@@ -296,7 +308,7 @@ export async function materializeReviewRoute(
       workSessionId: input.workSessionId,
     };
     const activated = await activatePinnedBrowserRoute({
-      database: deps.database,
+      database: deps.database!,
       reviewRoutes: deps.reviewRoutes,
       reviewThreads: deps.reviewThreads,
       reviewBrowserController: deps.reviewBrowserController!,

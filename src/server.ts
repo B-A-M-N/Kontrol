@@ -60,6 +60,7 @@ import {
   createWebUiToolSurfaceAuthority,
   type WebUiModernCatalogEvent,
 } from "./webui/tool-surface-authority.js";
+import { resolveReviewReturnPathIdentity } from "./webui/return-path-identity.js";
 import { createWebUiReadinessHandler } from "./server/webui-readiness-controller.js";
 import { readMcpToolSurface } from "./mcp/tool-names.js";
 import {
@@ -728,6 +729,19 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
           toolSurfaceVersion: currentVersion,
         }),
       );
+    },
+    resolveWorkSessionReturnPath: (workSessionId) => {
+      const route = reviewRoutes.getRouteBySession(workSessionId);
+      if (!route || route.deliveryTransport !== "native_cdp") return undefined;
+      return resolveReviewReturnPathIdentity({
+        provider: route.webuiProvider ?? "chatgpt",
+        settlementMode: route.settlementMode,
+        purpose: route.purpose,
+        ...(route.settlementMode === "delivery_scoped_client" ? {
+          authenticatedPrincipalId: config.webuiReturnPathPrincipalId,
+          connectorIdentity: config.webuiConnectorIdentity,
+        } : {}),
+      });
     },
     resolveWorkSessionProvider: (workSessionId) => reviewRoutes.getRouteBySession(workSessionId)?.webuiProvider,
     resolveWorkSessionSettlementMode: (workSessionId) => reviewRoutes.getRouteBySession(workSessionId)?.settlementMode,

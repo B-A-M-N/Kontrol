@@ -60,6 +60,9 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       inputSchema: {
         workspaceId: z.string().optional().describe("Optional workspace session ID to scope the WebUI Project binding subject."),
         provider: z.string().optional().describe("Optional WebUI provider ID (e.g. 'chatgpt', 'gemini') to scope the WebUI qualification subject."),
+        settlementMode: z.enum(["reviewer_only", "delivery_scoped_client"]).optional().describe("Optional return-path settlement mode to bind into the WebUI qualification subject."),
+        returnPathPrincipalId: z.string().optional().describe("Optional authenticated client principal ID for delivery_scoped_client qualification."),
+        connectorIdentity: z.string().optional().describe("Optional connector identity for delivery_scoped_client qualification."),
       },
       outputSchema: {
         buildId: z.string(),
@@ -77,7 +80,19 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       _meta: {},
       annotations: { readOnlyHint: true },
     },
-    async ({ workspaceId, provider }: { workspaceId?: string; provider?: string }) => {
+    async ({
+      workspaceId,
+      provider,
+      settlementMode,
+      returnPathPrincipalId,
+      connectorIdentity,
+    }: {
+      workspaceId?: string;
+      provider?: string;
+      settlementMode?: "reviewer_only" | "delivery_scoped_client";
+      returnPathPrincipalId?: string;
+      connectorIdentity?: string;
+    }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "get_runtime_qualification_identity");
       const buildMeta = readBuildIdentity(buildMetaPath);
       const buildId = buildMeta.buildId ?? process.env.KONTROL_BUILD_ID ?? "unknown";
@@ -86,15 +101,30 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       const workspaceAppBuildId = buildMeta.workspaceAppBuildId;
       const schemaStatus = readLiveSchemaStatus(buildId);
       const normalizedProvider = provider?.trim().toLowerCase() || undefined;
+      const effectiveSettlementMode = settlementMode ?? config.serverConfig?.webuiSettlementMode;
+      const effectivePrincipalId = returnPathPrincipalId?.trim()
+        || (effectiveSettlementMode === "delivery_scoped_client" ? config.serverConfig?.webuiReturnPathPrincipalId : undefined);
+      const effectiveConnectorId = connectorIdentity?.trim()
+        || (effectiveSettlementMode === "delivery_scoped_client" ? config.serverConfig?.webuiConnectorIdentity : undefined);
       const webuiSubject: WebUiSubjectMaterial = config.db
         ? readCurrentWebUiSubjectMaterial(config.db.sqlite, {
             buildId,
             toolSurfaceVersion,
             ...(normalizedProvider ? { provider: normalizedProvider } : {}),
+            ...(effectiveSettlementMode ? { settlementMode: effectiveSettlementMode } : {}),
+            ...(effectivePrincipalId ? { returnPathPrincipalId: effectivePrincipalId } : {}),
+            ...(effectiveConnectorId ? { connectorIdentity: effectiveConnectorId } : {}),
             configuredProfileId: config.serverConfig?.webuiBrowserProfileId,
             workspaceSessionId: workspaceId,
           })
-        : { buildId, toolSurfaceVersion, ...(normalizedProvider ? { provider: normalizedProvider } : {}) };
+        : {
+            buildId,
+            toolSurfaceVersion,
+            ...(normalizedProvider ? { provider: normalizedProvider } : {}),
+            ...(effectiveSettlementMode ? { settlementMode: effectiveSettlementMode } : {}),
+            ...(effectivePrincipalId ? { returnPathPrincipalId: effectivePrincipalId } : {}),
+            ...(effectiveConnectorId ? { connectorIdentity: effectiveConnectorId } : {}),
+          };
       const webuiSubjectFingerprint = deriveWebUiSubjectFingerprint(webuiSubject);
       const approvalSubjectFingerprint = deriveApprovalSubjectFingerprint({
         buildId,
@@ -130,16 +160,21 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
     "qualify_webui_turn_protocol",
     {
       title: "Qualify WebUI turn protocol",
-      description: "Enqueue and settle one live WebUI turn protocol (agent message, review prompt, or supervisor decision) through the existing durable ReviewerJobStore / DispatchOutbox / ReviewerBrowserController broker.",
+      description: "Enqueue and settle one live WebUI turn protocol (agent message, review prompt, supervisor decision, or human approval notice) through the existing durable ReviewerJobStore / DispatchOutbox / ReviewerBrowserController broker.",
       inputSchema: {
         workspaceId: z.string().min(1),
         protocol: z.enum([
           "kontrol.webui-agent-message.v1",
           "kontrol.review-browser-prompt.v1",
           "kontrol.webui-supervisor-decision.v1",
+          "kontrol.human-approval-notice.v1",
         ]),
         profileId: z.string().optional(),
         provider: z.string().optional(),
+        conversationMode: z.enum(["isolated_review", "persistent_project_thread", "pinned_conversation"]).optional(),
+        settlementMode: z.enum(["reviewer_only", "delivery_scoped_client"]).optional(),
+        returnPathPrincipalId: z.string().optional(),
+        connectorIdentity: z.string().optional(),
         projectBindingId: z.string().optional(),
         projectBindingRevision: z.number().int().positive().optional(),
         timeoutMs: z.number().int().min(1_000).max(300_000).optional().default(120_000),
@@ -151,6 +186,8 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         threadId: z.string().optional(),
         messageId: z.string().optional(),
         provider: z.string().optional(),
+        settlementMode: z.string().optional(),
+        conversationMode: z.string().optional(),
         webuiProjectBindingId: z.string().optional(),
         webuiProjectBindingRevision: z.number().optional(),
         settled: z.boolean(),
@@ -164,14 +201,24 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       protocol,
       profileId,
       provider,
+      conversationMode,
+      settlementMode,
       projectBindingId,
       projectBindingRevision,
       timeoutMs = 120_000,
     }: {
       workspaceId: string;
-      protocol: "kontrol.webui-agent-message.v1" | "kontrol.review-browser-prompt.v1" | "kontrol.webui-supervisor-decision.v1";
+      protocol:
+        | "kontrol.webui-agent-message.v1"
+        | "kontrol.review-browser-prompt.v1"
+        | "kontrol.webui-supervisor-decision.v1"
+        | "kontrol.human-approval-notice.v1";
       profileId?: string;
       provider?: string;
+      conversationMode?: "isolated_review" | "persistent_project_thread" | "pinned_conversation";
+      settlementMode?: "reviewer_only" | "delivery_scoped_client";
+      returnPathPrincipalId?: string;
+      connectorIdentity?: string;
       projectBindingId?: string;
       projectBindingRevision?: number;
       timeoutMs?: number;
@@ -267,6 +314,11 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         principalId: config.principalId,
       });
 
+      const effectiveSettlementMode: "reviewer_only" | "delivery_scoped_client" =
+        settlementMode ?? config.serverConfig?.webuiSettlementMode ?? "delivery_scoped_client";
+      const effectiveConversationMode: "isolated_review" | "persistent_project_thread" | "pinned_conversation" =
+        conversationMode ?? (verifiedBindingId ? "persistent_project_thread" : "isolated_review");
+
       let routeId: string | undefined;
       let threadId: string | undefined;
       let messageId: string | undefined;
@@ -285,10 +337,10 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
             enabled: true,
             ownerPrincipalId: config.principalId ?? "reviewer",
             ownerContextId,
-            mode: verifiedBindingId ? "persistent_project_thread" : "isolated_review",
+            mode: effectiveConversationMode,
             purpose: protocol === "kontrol.webui-supervisor-decision.v1" ? "supervisor_transport" : "review_loop",
             deliveryTransport: "native_cdp",
-            settlementMode: protocol === "kontrol.review-browser-prompt.v1" ? "delivery_scoped_client" : "reviewer_only",
+            settlementMode: effectiveSettlementMode,
             browserProfileId: resolvedProfile.profileId,
             webuiProvider: effectiveProvider,
             ...(verifiedBindingId ? {
@@ -380,7 +432,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
             snapshotRef: `fs:${"0".repeat(64)}`,
             diffSha256: sub.diffSha256 ?? inputSha256,
             decisionMode: "webui_guarded",
-            provider: "chatgpt-webui",
+            provider: `${effectiveProvider}-webui`,
             endpointIdentity: resolvedProfile.profileId,
             model: "webui-default",
             promptSchemaVersion: "kontrol.webui-supervisor-decision.v1",
@@ -403,6 +455,16 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
               inspectionComplete: true,
               inputTruncated: false,
             },
+          });
+        } else if (protocol === "kontrol.human-approval-notice.v1") {
+          const noticeApprovalId = `qual_approval_${randomUUID()}`;
+          queuedMessage = config.reviewThreads.queueHumanApprovalNotice({
+            threadId: thread.id,
+            approvalId: noticeApprovalId,
+            workspaceSessionId: workspaceId,
+            workSessionId: ws.id,
+            title: "WebUI qualification human approval notice (carries zero approval authority)",
+            createdAt: new Date().toISOString(),
           });
         } else {
           // Exercise the real production reviewWorkflow.submitForReview path so
@@ -471,6 +533,9 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
             routeId,
             threadId,
             messageId,
+            provider: effectiveProvider,
+            settlementMode: effectiveSettlementMode,
+            conversationMode: effectiveConversationMode,
             ...(verifiedBindingId ? { webuiProjectBindingId: verifiedBindingId } : {}),
             ...(verifiedBindingRevision !== undefined ? { webuiProjectBindingRevision: verifiedBindingRevision } : {}),
             settled,

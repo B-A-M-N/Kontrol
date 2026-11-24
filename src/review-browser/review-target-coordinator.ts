@@ -73,6 +73,9 @@ export interface ReviewTargetCoordinator {
     pendingActivation: PendingRouteActivation;
     targetId: string;
   }): Promise<ReviewerTabBinding & { boundThreadRevision: number }>;
+  verifyBoundConversationForActivation(input: {
+    pendingActivation: PendingRouteActivation;
+  }): Promise<ReviewerTabBinding & { boundThreadRevision: number }>;
   requireBindingRecovery(reviewThreadId: string, reason: string): void;
   restoreThread(reviewThreadId: string): Promise<ProviderTurnHandle & { readiness?: { status: "ready" | "generation_active" } }>;
   createFreshTurnTarget(input: {
@@ -182,8 +185,8 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
     const chrome = supervisor.getProcess(profile.id);
     if (!chrome) throw new Error("Reviewer browser profile is not running.");
     const prior = thread.conversationBindingStatus;
-    if (prior === "bound" && thread.conversationFingerprint) {
-      throw new Error("This reviewer thread already owns a conversation; use exact restoration or authorized reattachment.");
+    if ((prior === "bound" || prior === "binding_verified") && thread.conversationFingerprint) {
+      throw new Error("This reviewer thread already owns a verified conversation; use exact restoration or activation verification.");
     }
     const revision = (thread.conversationBindingRevision ?? 0) + 1;
 
@@ -241,6 +244,7 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
       ...(canonical.projectId ? { projectKey: canonical.projectId } : {}),
       browserGeneration: profile.generation,
     };
+    const targetBindingStatus = pendingActivation ? "binding_verified" : "bound";
     const binding: ReviewerTabBinding = {
       profileId: profile.id,
       reviewThreadId: thread.id,
@@ -251,7 +255,7 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
       targetId: bindingInput.targetId,
       cdpSessionId: attachedSessionId,
       bindingRevision: revision,
-      status: "bound",
+      status: targetBindingStatus,
     };
 
     await chrome.cdp.send("Page.enable", {}, attachedSessionId);
@@ -320,7 +324,7 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
         conversationKey: canonical.conversationKey,
         conversationFingerprint: canonical.conversationFingerprint,
         conversationBindingRevision: revision,
-        conversationBindingStatus: "bound",
+        conversationBindingStatus: targetBindingStatus,
         conversationBindingAssurance: "browser_observed",
         bindingGeneration: (thread.bindingGeneration ?? 0) + 1,
         revision: nextThreadRevision,
@@ -384,6 +388,174 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
       },
       input.pendingActivation,
     );
+  }
+
+  async function verifyBoundConversationForActivation(input: {
+    pendingActivation: PendingRouteActivation;
+  }): Promise<ReviewerTabBinding & { boundThreadRevision: number }> {
+    const { pendingActivation } = input;
+    let profile = profiles.get(pendingActivation.profileId);
+    if (!profile || profile.ownerPrincipalId !== pendingActivation.principalId) {
+      throw new Error("Reviewer browser profile owner authorization failed.");
+    }
+    const thread = database.db.select().from(reviewThreads).where(eq(reviewThreads.id, pendingActivation.threadId)).get();
+    const route = thread ? database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, thread.routeId)).get() : undefined;
+    const ws = route
+      ? database.db.select({ status: workSessions.status }).from(workSessions).where(eq(workSessions.id, route.workSessionId)).get()
+      : undefined;
+    const provider = (route?.webuiProvider?.trim().toLowerCase() || "chatgpt") as WebUiBrowserProviderId;
+    if (
+      !thread
+      || !route
+      || route.id !== pendingActivation.routeId
+      || route.status !== "paused"
+      || route.routeEpoch !== pendingActivation.routeEpoch
+      || route.revision !== pendingActivation.routeRevision
+      || route.workSessionId !== pendingActivation.workSessionId
+      || route.deliveryTransport !== "native_cdp"
+      || route.mode !== "pinned_conversation"
+      || route.browserProfileId !== profile.id
+      || route.ownerPrincipalId !== pendingActivation.principalId
+      || provider !== pendingActivation.provider
+      || thread.status !== "paused"
+      || thread.routeEpoch !== pendingActivation.routeEpoch
+      || thread.revision !== pendingActivation.threadRevision
+      || thread.browserProfileId !== profile.id
+      || thread.conversationBindingStatus !== "binding_verified"
+      || !thread.conversationUrl
+      || !thread.conversationKey
+      || !thread.conversationFingerprint
+      || !ws
+      || TERMINAL_STATUSES.has(ws.status)
+    ) {
+      throw new Error("Pending route activation is not in a recoverable binding_verified state.");
+    }
+    const driver = providers.require(provider);
+    if (!driver.capabilities.supportsPinnedConversationBinding) {
+      throw new Error(`WebUI provider "${provider}" does not support pinned conversation binding.`);
+    }
+    let expectedProjectKey: string | undefined;
+    if (route.webuiProjectBindingId) {
+      const projBinding = database.db.select().from(webuiProjectBindings)
+        .where(eq(webuiProjectBindings.id, route.webuiProjectBindingId)).get();
+      if (!projBinding || projBinding.status !== "active" || !projBinding.webuiProjectKey) {
+        throw new Error("Bound WebUI Project is not active; cannot verify pinned activation conversation.");
+      }
+      expectedProjectKey = projBinding.webuiProjectKey;
+    }
+    const expectedIdentity = driver.canonicalConversationIdentity(thread.conversationUrl);
+    if (
+      !expectedIdentity
+      || expectedIdentity.provider !== provider
+      || expectedIdentity.conversationKey !== thread.conversationKey
+      || expectedIdentity.conversationFingerprint !== thread.conversationFingerprint
+    ) {
+      throw new Error("Saved pending-activation conversation identity does not match its canonical URL and fingerprint.");
+    }
+    if (expectedProjectKey && expectedIdentity.projectId !== expectedProjectKey) {
+      throw new ReviewerTargetError("project_conversation_mismatch", "Saved pending-activation conversation does not belong to the bound WebUI Project.");
+    }
+    if (!supervisor.hasProcess(profile.id)) profile = await supervisor.startProfile(profile.id);
+    const chrome = supervisor.getProcess(profile.id)!;
+    const allTargets = await discoverReviewerTargets(chrome.cdp);
+    let selected = thread.browserTargetId
+      ? allTargets.find((candidate) => candidate.targetId === thread.browserTargetId)
+      : undefined;
+    const selectedIdentity = selected ? driver.canonicalConversationIdentity(selected.url) : undefined;
+    if (selected && (!selectedIdentity || selectedIdentity.conversationFingerprint !== expectedIdentity.conversationFingerprint)) {
+      selected = undefined;
+    }
+    if (!selected) {
+      const matches = allTargets.filter(
+        (candidate) => driver.canonicalConversationIdentity(candidate.url)?.conversationFingerprint === expectedIdentity.conversationFingerprint,
+      );
+      if (matches.length > 1) {
+        throw new ReviewerTargetError("target_ambiguous", "More than one browser tab displays the pending-activation conversation.");
+      }
+      selected = matches[0];
+    }
+    if (!selected) {
+      const created = await chrome.cdp.send<{ targetId?: string }>("Target.createTarget", {
+        url: expectedIdentity.conversationUrl,
+        ...(chrome.attachedExternal ? { background: true } : {}),
+      });
+      if (!created.targetId) {
+        throw new ReviewerTargetError("no_target", "Chromium could not reopen the exact pending-activation conversation.");
+      }
+      selected = { targetId: created.targetId, url: expectedIdentity.conversationUrl, title: "" };
+    }
+    const attached = await chrome.cdp.send<{ sessionId?: string }>("Target.attachToTarget", { targetId: selected.targetId, flatten: true });
+    if (typeof attached.sessionId !== "string" || !attached.sessionId) {
+      throw new ReviewerTargetError("no_target", "Chromium did not attach a CDP session while verifying pending activation.");
+    }
+    const attachedSessionId = attached.sessionId;
+    await chrome.cdp.send("Page.enable", {}, attachedSessionId);
+    await chrome.cdp.send("Runtime.enable", {}, attachedSessionId);
+    const context: ProviderBrowserContext = {
+      profileId: profile.id,
+      browserGeneration: profile.generation,
+      cdp: chrome.cdp,
+      targetId: selected.targetId,
+      sessionId: attachedSessionId,
+    };
+    const restored = await driver.restoreConversation({
+      context,
+      conversationUrl: expectedIdentity.conversationUrl,
+      expectedConversationKey: expectedIdentity.conversationKey,
+      ...(expectedProjectKey ? { expectedProjectId: expectedProjectKey } : {}),
+    });
+    if (
+      !restored.ok
+      || !restored.observation
+      || restored.observation.conversationKey !== expectedIdentity.conversationKey
+      || restored.observation.conversationFingerprint !== thread.conversationFingerprint
+    ) {
+      await chrome.cdp.send("Target.detachFromTarget", { sessionId: attachedSessionId }).catch(() => undefined);
+      throw new Error(`Pending activation conversation could not be re-verified: ${restored.reason ?? "wrong_conversation"}.`);
+    }
+    auth.recordProviderAuthObservation(profile.id, provider, "authenticated", true);
+    profile = profiles.transition({
+      profileId: profile.id,
+      expectedGeneration: profile.generation,
+      status: restored.generationActive ? "busy" : "ready",
+    });
+    const nextThreadRevision = thread.revision + 1;
+    const updated = database.db.update(reviewThreads).set({
+      browserGeneration: profile.generation,
+      browserTargetId: selected.targetId,
+      browserCdpSessionId: attachedSessionId,
+      revision: nextThreadRevision,
+    }).where(and(
+      eq(reviewThreads.id, thread.id),
+      eq(reviewThreads.status, "paused"),
+      eq(reviewThreads.conversationBindingStatus, "binding_verified"),
+      eq(reviewThreads.revision, thread.revision),
+    )).run();
+    if (updated.changes !== 1) {
+      await chrome.cdp.send("Target.detachFromTarget", { sessionId: attachedSessionId }).catch(() => undefined);
+      throw new Error("Pending activation verification lost its thread revision compare-and-swap.");
+    }
+    bindings.set(thread.id, {
+      targetId: selected.targetId,
+      sessionId: attachedSessionId,
+      conversationUrl: expectedIdentity.conversationUrl,
+      conversationKey: expectedIdentity.conversationKey,
+      ...(expectedProjectKey ? { projectKey: expectedProjectKey } : {}),
+      browserGeneration: profile.generation,
+    });
+    return {
+      profileId: profile.id,
+      reviewThreadId: thread.id,
+      conversationUrl: expectedIdentity.conversationUrl,
+      conversationKey: expectedIdentity.conversationKey,
+      ...(expectedProjectKey ? { projectKey: expectedProjectKey } : {}),
+      browserGeneration: profile.generation,
+      targetId: selected.targetId,
+      cdpSessionId: attachedSessionId,
+      bindingRevision: thread.conversationBindingRevision ?? 1,
+      status: "binding_verified",
+      boundThreadRevision: nextThreadRevision,
+    };
   }
 
   function requireBindingRecovery(reviewThreadId: string, reason: string): void {
@@ -797,6 +969,7 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
     clearAllBindings: () => bindings.clear(),
     bindConversation,
     bindConversationForActivation,
+    verifyBoundConversationForActivation,
     requireBindingRecovery,
     restoreThread,
     createFreshTurnTarget,

@@ -95,7 +95,11 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
     const explicitMode = parseModeQuery(typeof req.query?.mode === "string" ? req.query.mode.trim() : undefined);
     const rawSettlementMode = typeof req.query?.settlementMode === "string" ? req.query.settlementMode.trim() : undefined;
     const evaluatedSettlementMode: "reviewer_only" | "delivery_scoped_client" =
-      rawSettlementMode === "delivery_scoped_client" ? "delivery_scoped_client" : "reviewer_only";
+      rawSettlementMode === "delivery_scoped_client"
+        ? "delivery_scoped_client"
+        : rawSettlementMode === "reviewer_only"
+          ? "reviewer_only"
+          : (deps.config.webuiSettlementMode ?? "reviewer_only");
 
     const providerCaps = providers.getCapabilities(requestedProvider);
     const providerSupportsNativeReview = Boolean(providerCaps?.supportsNativeReviewDelivery);
@@ -113,8 +117,12 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
       requireAuthenticated: false,
       provider: requestedProvider,
     });
-    const requestedPrincipalId = typeof req.query?.principalId === "string" ? req.query.principalId.trim() || undefined : undefined;
-    const requestedConnectorId = typeof req.query?.connectorIdentity === "string" ? req.query.connectorIdentity.trim() || undefined : undefined;
+    const requestedPrincipalId =
+      (typeof req.query?.principalId === "string" ? req.query.principalId.trim() || undefined : undefined)
+      ?? (evaluatedSettlementMode === "delivery_scoped_client" ? deps.config.webuiReturnPathPrincipalId : undefined);
+    const requestedConnectorId =
+      (typeof req.query?.connectorIdentity === "string" ? req.query.connectorIdentity.trim() || undefined : undefined)
+      ?? (evaluatedSettlementMode === "delivery_scoped_client" ? deps.config.webuiConnectorIdentity : undefined);
     const toolSurfaceStatus = deps.toolSurfaceAuthority.inspectStatus(requestedProvider, {
       settlementMode: evaluatedSettlementMode,
       ...(requestedPrincipalId ? { authenticatedPrincipalId: requestedPrincipalId } : {}),

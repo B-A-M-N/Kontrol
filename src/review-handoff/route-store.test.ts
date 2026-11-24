@@ -147,7 +147,7 @@ try {
     assert.throws(() => routes.configure({
       workSessionId, ownerPrincipalId: "user-a", ownerContextId: "owner-a",
       enabled: true, mode: "isolated_review", maxReviewRounds: 2,
-      purpose: "review_loop", deliveryTransport: "native_cdp", browserProfileId: "chatgpt-reviewer",
+      purpose: "review_loop", browserProfileId: "chatgpt-reviewer",
       settlementMode: "delivery_scoped_client", ...invalid,
     }), /delivery_scoped_client settlement requires native_cdp delivery with review_loop or supervisor_transport purpose/i);
   }

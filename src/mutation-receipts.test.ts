@@ -183,6 +183,7 @@ try {
     begin: () => ({ kind: "new" }),
     complete: () => { throw new Error("database unavailable"); },
     abandon: () => {},
+    resolvePending: () => false,
     reconcile: () => ({ deletedCompleted: 0, pendingSample: [], pendingHasMore: false }),
   };
   const finalizationFailure = await runWithMutationReceipt({

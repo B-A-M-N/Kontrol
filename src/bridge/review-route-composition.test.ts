@@ -947,7 +947,10 @@ try {
           reviewRoutes,
           reviewThreads,
           reviewBrowserController: {
-            bindConversation: async () => {
+            bindConversationForActivation: async () => {
+              throw new Error("injected_cdp_bind_failure");
+            },
+            verifyBoundConversationForActivation: async () => {
               throw new Error("injected_cdp_bind_failure");
             },
           },

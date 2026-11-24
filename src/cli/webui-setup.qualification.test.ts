@@ -68,6 +68,75 @@ try {
   } finally {
     rmSync(unconfiguredDir, { recursive: true, force: true });
   }
+
+  // P1 #9 regression: runWebUiStatus honors --provider, --settlement-mode, --principal-id, --connector-id,
+  // exposes all 8 readiness layers, and separates readyToQualify from qualifiedForProduction.
+  {
+    let probedUrl = "";
+    globalThis.fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/healthz")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      probedUrl = url;
+      return new Response(JSON.stringify({
+        ok: true,
+        ready: true,
+        qualified: false,
+        provider: "chatgpt",
+        mode: "persistent_project_thread",
+        settlementMode: "delivery_scoped_client",
+        buildId: "build-cli-1",
+        toolSurfaceVersion: "1.0.4+cli",
+        toolSurfaceAssurance: "discovered_current",
+        readinessLayers: {
+          browserTransportReady: true,
+          providerAuthReady: true,
+          toolSurfaceReady: true,
+          projectPolicyReady: true,
+          workerDispatchReady: true,
+        },
+        catalogAssurance: {
+          settlementMode: "delivery_scoped_client",
+          returnPathAuthenticated: true,
+          catalogDiscovered: true,
+          catalogCompatible: true,
+          protocolRoundTripQualified: false,
+          discoverySource: "live_session",
+          explicitCatalogAccepted: false,
+        },
+        signals: {},
+        failures: [],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const scopedStatus = await runWebUiStatus(env, [
+      "--provider", "chatgpt",
+      "--settlement-mode", "delivery_scoped_client",
+      "--mode", "persistent_project_thread",
+      "--principal-id", "oauth-client:ocliv",
+      "--connector-id", "oauth-client:ocliv",
+    ]);
+    assert.match(probedUrl, /provider=chatgpt/);
+    assert.match(probedUrl, /settlementMode=delivery_scoped_client/);
+    assert.match(probedUrl, /mode=persistent_project_thread/);
+    assert.match(probedUrl, /principalId=oauth-client%3Aocliv/);
+    assert.match(probedUrl, /connectorIdentity=oauth-client%3Aocliv/);
+    assert.equal(scopedStatus.provider, "chatgpt");
+    assert.equal(scopedStatus.settlementMode, "delivery_scoped_client");
+    assert.equal(scopedStatus.readyToQualify, true, "ready transport without receipt must report readyToQualify=true");
+    assert.equal(scopedStatus.qualified, false);
+    assert.equal(scopedStatus.qualifiedForProduction, false, "unqualified transport MUST report qualifiedForProduction=false");
+    assert.deepEqual(scopedStatus.readinessLayers, {
+      browserTransportReady: true,
+      providerAuthReady: true,
+      projectPolicyReady: true,
+      returnPathAuthenticated: true,
+      catalogDiscovered: true,
+      catalogCompatible: true,
+      protocolRoundTripQualified: false,
+      workerDispatchReady: true,
+    });
+  }
 } finally {
   globalThis.fetch = originalFetch;
   rmSync(dir, { recursive: true, force: true });

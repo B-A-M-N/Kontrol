@@ -67,6 +67,12 @@ export interface ServerConfig {
   webuiBrowserProfileId?: string;
   /** Default settlement mode for native_cdp WebUI routes (KONTROL_WEBUI_SETTLEMENT_MODE). */
   webuiSettlementMode?: "reviewer_only" | "delivery_scoped_client";
+  /** Default WebUI provider (KONTROL_WEBUI_PROVIDER). */
+  webuiProvider?: string;
+  /** Expected authenticated principal ID for configured delivery_scoped_client return path (KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID). */
+  webuiReturnPathPrincipalId?: string;
+  /** Expected connector identity for configured delivery_scoped_client return path (KONTROL_WEBUI_CONNECTOR_IDENTITY). */
+  webuiConnectorIdentity?: string;
   /** Additional operator-configured cloud-protected path globs (KONTROL_WEBUI_EXTRA_PROTECTED_PATHS). */
   webuiExtraProtectedPaths?: string[];
   /** Deployment profile parsed once at the config boundary. */
@@ -875,6 +881,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       if (raw === "reviewer_only" || raw === "delivery_scoped_client") return raw;
       throw new Error(`Invalid KONTROL_WEBUI_SETTLEMENT_MODE "${raw}": expected "reviewer_only" or "delivery_scoped_client".`);
     })(),
+    webuiProvider: (env.KONTROL_WEBUI_PROVIDER ?? files.config.webuiProvider ?? "").trim().toLowerCase() || undefined,
+    webuiReturnPathPrincipalId: (env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID ?? files.config.webuiReturnPathPrincipalId ?? "").trim() || undefined,
+    webuiConnectorIdentity: (env.KONTROL_WEBUI_CONNECTOR_IDENTITY ?? files.config.webuiConnectorIdentity ?? "").trim() || undefined,
     webuiExtraProtectedPaths: env.KONTROL_WEBUI_EXTRA_PROTECTED_PATHS
       ? env.KONTROL_WEBUI_EXTRA_PROTECTED_PATHS.split(",").map((s) => s.trim()).filter(Boolean)
       : undefined,

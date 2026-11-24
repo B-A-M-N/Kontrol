@@ -88,6 +88,7 @@ export interface McpHttpDeps {
     serverCatalogSha256?: string;
     toolCount?: number;
     requiredProtocolToolsPresent?: boolean;
+    supportedProtocols?: string[];
     observedAt: string;
     observedAtMs: number;
   }) => void;
@@ -128,6 +129,7 @@ export interface McpHttpDeps {
       serverCatalogSha256: string;
       toolCount: number;
       requiredProtocolToolsPresent: boolean;
+      supportedProtocols?: string[];
       webuiAutomation: boolean;
       observedAt: string;
     }) => void,

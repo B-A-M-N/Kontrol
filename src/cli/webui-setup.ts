@@ -379,13 +379,48 @@ export async function runWebUiEnable(
   };
 }
 
+function readCliFlag(args: string[], name: string): string | undefined {
+  const idx = args.indexOf(name);
+  if (idx !== -1 && idx + 1 < args.length) return args[idx + 1]?.trim() || undefined;
+  const eq = args.find((a) => a.startsWith(`${name}=`));
+  return eq ? eq.slice(name.length + 1).trim() || undefined : undefined;
+}
+
+function buildLoopbackProbeHeaders(
+  files: ReturnType<typeof loadKontrolFiles>,
+  env: NodeJS.ProcessEnv,
+): Record<string, string> | undefined {
+  const headers: Record<string, string> = {};
+  const webuiSecret = files.auth.webuiReviewerSecret?.trim();
+  if (webuiSecret && webuiSecret.length >= 32) {
+    headers["x-kontrol-webui-reviewer-token"] = webuiSecret;
+  }
+  const ownerToken = env.KONTROL_OWNER_TOKEN?.trim() || files.auth.ownerToken?.trim();
+  if (ownerToken) {
+    headers.authorization = `Bearer ${ownerToken}`;
+  }
+  const diagSecret = env.KONTROL_DIAGNOSTICS_SECRET?.trim();
+  if (diagSecret) {
+    headers["x-kontrol-diagnostics"] = diagSecret;
+  }
+  return Object.keys(headers).length > 0 ? headers : undefined;
+}
+
 export async function runWebUiStatus(
   env: NodeJS.ProcessEnv = process.env,
+  args: string[] = [],
 ): Promise<{
   activeBuildId?: string;
   activeGenerationSource?: string;
+  provider: string;
+  settlementMode: "reviewer_only" | "delivery_scoped_client";
+  mode?: string;
+  returnPathPrincipalId?: string;
+  connectorIdentity?: string;
   decisionMode: "deterministic" | "webui_guarded";
+  readyToQualify: boolean;
   qualified: boolean;
+  qualifiedForProduction: boolean;
   browserProfileId: string;
   secretConfigured: boolean;
   tunnelComponentConfigured: boolean;
@@ -395,9 +430,23 @@ export async function runWebUiStatus(
   webuiTransportReady: boolean;
   /** Compatibility alias for `serverReachable`. */
   serverOnline: boolean;
+  readinessLayers?: {
+    browserTransportReady: boolean;
+    providerAuthReady: boolean;
+    projectPolicyReady: boolean;
+    returnPathAuthenticated: boolean;
+    catalogDiscovered: boolean;
+    catalogCompatible: boolean;
+    protocolRoundTripQualified: boolean;
+    workerDispatchReady: boolean;
+  };
   readyz?: {
     ready: boolean;
+    provider?: string;
+    mode?: string;
+    settlementMode?: "reviewer_only" | "delivery_scoped_client";
     toolSurfaceAssurance?: "qualified" | "discovered_current" | "incompatible" | "unknown";
+    catalogAssurance?: Record<string, unknown>;
     signals?: Record<string, boolean>;
     failures?: string[];
     buildId?: string;
@@ -411,16 +460,45 @@ export async function runWebUiStatus(
   const activeGen = resolveActiveGeneration({ stateDir: env.KONTROL_STATE_DIR?.trim() || undefined, env })
     ?? resolveActiveGeneration({ stateDir: cfgForState?.stateDir, env });
   const decisionMode = files.config.supervisorDecisionMode ?? "deterministic";
+  const rawSettlement = readCliFlag(args, "--settlement-mode")
+    ?? files.config.webuiSettlementMode
+    ?? env.KONTROL_WEBUI_SETTLEMENT_MODE?.trim()
+    ?? "reviewer_only";
+  const settlementMode: "reviewer_only" | "delivery_scoped_client" =
+    rawSettlement === "delivery_scoped_client" ? "delivery_scoped_client" : "reviewer_only";
+  const provider = (
+    readCliFlag(args, "--provider")
+    ?? files.config.webuiProvider
+    ?? env.KONTROL_WEBUI_PROVIDER
+    ?? "chatgpt"
+  ).trim().toLowerCase();
+  const requestedMode = readCliFlag(args, "--mode");
+  const returnPathPrincipalId =
+    readCliFlag(args, "--principal-id")
+    ?? (settlementMode === "delivery_scoped_client"
+      ? (files.config.webuiReturnPathPrincipalId ?? env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID?.trim())
+      : undefined);
+  const connectorIdentity =
+    readCliFlag(args, "--connector-id")
+    ?? (settlementMode === "delivery_scoped_client"
+      ? (files.config.webuiConnectorIdentity ?? env.KONTROL_WEBUI_CONNECTOR_IDENTITY?.trim())
+      : undefined);
+
   let qualified = false;
   const browserProfileId = files.config.webuiBrowserProfileId ?? "none";
   const secretConfigured = Boolean(files.auth.webuiReviewerSecret && files.auth.webuiReviewerSecret.length >= 32);
+  const probeHeaders = buildLoopbackProbeHeaders(files, env);
   const webuiTunnel = (files.config.serviceComponents ?? []).find((c) => c.name === "webui-tunnel");
 
   const host = files.config.host ?? "127.0.0.1";
   const port = files.config.port ?? 7676;
   const localHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
   const healthzUrl = `http://${localHost}:${port}/healthz`;
-  const readyzUrl = `http://${localHost}:${port}/internal/webui-readyz`;
+  const readyzParams = new URLSearchParams({ provider, settlementMode });
+  if (requestedMode) readyzParams.set("mode", requestedMode);
+  if (returnPathPrincipalId) readyzParams.set("principalId", returnPathPrincipalId);
+  if (connectorIdentity) readyzParams.set("connectorIdentity", connectorIdentity);
+  const readyzUrl = `http://${localHost}:${port}/internal/webui-readyz?${readyzParams.toString()}`;
 
   // 1. Probe non-secret /healthz first so server reachability is independent of
   //    whether a local WebUI reviewer credential has been configured.
@@ -434,18 +512,32 @@ export async function runWebUiStatus(
 
   let webuiProbeAuthorized = false;
   let webuiTransportReady = false;
+  let readinessLayers: {
+    browserTransportReady: boolean;
+    providerAuthReady: boolean;
+    projectPolicyReady: boolean;
+    returnPathAuthenticated: boolean;
+    catalogDiscovered: boolean;
+    catalogCompatible: boolean;
+    protocolRoundTripQualified: boolean;
+    workerDispatchReady: boolean;
+  } | undefined;
   let readyz: {
     ready: boolean;
+    provider?: string;
+    mode?: string;
+    settlementMode?: "reviewer_only" | "delivery_scoped_client";
     toolSurfaceAssurance?: "qualified" | "discovered_current" | "incompatible" | "unknown";
+    catalogAssurance?: Record<string, unknown>;
     signals?: Record<string, boolean>;
     failures?: string[];
     buildId?: string;
     webuiSubjectFingerprint?: string;
   } | undefined;
-  if (secretConfigured) {
+  if (probeHeaders) {
     try {
       const res = await fetch(readyzUrl, {
-        headers: { "x-kontrol-webui-reviewer-token": files.auth.webuiReviewerSecret! },
+        headers: probeHeaders,
         signal: AbortSignal.timeout(1500),
       });
       serverReachable = true;
@@ -454,7 +546,11 @@ export async function runWebUiStatus(
         const json = await res.json() as any;
         readyz = {
           ready: json.ready === true,
+          provider: typeof json.provider === "string" ? json.provider : provider,
+          mode: typeof json.mode === "string" ? json.mode : requestedMode,
+          settlementMode: json.settlementMode === "delivery_scoped_client" ? "delivery_scoped_client" : "reviewer_only",
           toolSurfaceAssurance: typeof json.toolSurfaceAssurance === "string" ? json.toolSurfaceAssurance : undefined,
+          catalogAssurance: json.catalogAssurance && typeof json.catalogAssurance === "object" ? json.catalogAssurance : undefined,
           signals: json.signals,
           failures: json.failures,
           buildId: typeof json.buildId === "string" ? json.buildId : undefined,
@@ -483,6 +579,18 @@ export async function runWebUiStatus(
             qualified = false;
           }
         }
+        const rawLayers = json.readinessLayers && typeof json.readinessLayers === "object" ? json.readinessLayers : {};
+        const rawCatalog = json.catalogAssurance && typeof json.catalogAssurance === "object" ? json.catalogAssurance : {};
+        readinessLayers = {
+          browserTransportReady: rawLayers.browserTransportReady === true,
+          providerAuthReady: rawLayers.providerAuthReady === true,
+          projectPolicyReady: rawLayers.projectPolicyReady === true,
+          returnPathAuthenticated: rawCatalog.returnPathAuthenticated === true,
+          catalogDiscovered: rawCatalog.catalogDiscovered === true,
+          catalogCompatible: rawCatalog.catalogCompatible === true,
+          protocolRoundTripQualified: qualified || rawCatalog.protocolRoundTripQualified === true,
+          workerDispatchReady: rawLayers.workerDispatchReady === true,
+        };
       }
     } catch {
       // Leave serverReachable as observed from /healthz (or false if unreachable).
@@ -490,12 +598,21 @@ export async function runWebUiStatus(
   }
 
   const activeBuildId = readyz?.buildId ?? activeGen?.buildId ?? env.KONTROL_CLI_RESOLVED_BUILD_ID;
+  const readyToQualify = webuiTransportReady;
+  const qualifiedForProduction = readyToQualify && qualified;
 
   return {
     ...(activeBuildId ? { activeBuildId } : {}),
     ...(activeGen?.source ? { activeGenerationSource: activeGen.source } : {}),
+    provider: readyz?.provider ?? provider,
+    settlementMode: readyz?.settlementMode ?? settlementMode,
+    ...(readyz?.mode ?? requestedMode ? { mode: readyz?.mode ?? requestedMode } : {}),
+    ...(returnPathPrincipalId ? { returnPathPrincipalId } : {}),
+    ...(connectorIdentity ? { connectorIdentity } : {}),
     decisionMode,
+    readyToQualify,
     qualified,
+    qualifiedForProduction,
     browserProfileId,
     secretConfigured,
     tunnelComponentConfigured: Boolean(webuiTunnel),
@@ -504,6 +621,7 @@ export async function runWebUiStatus(
     webuiProbeAuthorized,
     webuiTransportReady,
     serverOnline: serverReachable,
+    ...(readinessLayers ? { readinessLayers } : {}),
     ...(readyz ? { readyz } : {}),
   };
 }
@@ -513,22 +631,58 @@ export async function runWebUiStatus(
  *
  * Uses the running Kontrol server's own durable WebUI-turn broker
  * (ReviewerJobStore / DispatchOutbox / ReviewerBrowserController) — never a
- * second broker — to qualify all three WebUI protocols:
+ * second broker — to qualify the WebUI protocols for the configured or
+ * requested provider and settlement mode:
  *   1. kontrol.webui-agent-message.v1
  *   2. kontrol.review-browser-prompt.v1
  *   3. kontrol.webui-supervisor-decision.v1
+ *   (and optionally 4. kontrol.human-approval-notice.v1 via --include-approval-notice)
  *
  * Binds the resulting `webui_round_trip` receipt to the running server's exact
- * buildId, toolSurfaceVersion, browserProfileId, browserAuthRevision,
- * webuiProjectBindingId, webuiProjectBindingRevision, and managedContextSha256.
+ * buildId, toolSurfaceVersion, provider, settlementMode, return-path identity,
+ * browserProfileId, browserAuthRevision, webuiProjectBindingId,
+ * webuiProjectBindingRevision, and managedContextSha256.
  */
 export async function runWebUiQualify(
   args: string[],
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<Record<string, unknown>> {
   const files = loadKontrolFiles(env);
-  if (!files.auth.webuiReviewerSecret || files.auth.webuiReviewerSecret.length < 32) {
-    throw new Error("Missing valid webuiReviewerSecret in ~/.kontrol/auth.json; run 'kontrol webui setup' first.");
+  const rawSettlement = readCliFlag(args, "--settlement-mode")
+    ?? files.config.webuiSettlementMode
+    ?? env.KONTROL_WEBUI_SETTLEMENT_MODE?.trim()
+    ?? "reviewer_only";
+  const settlementMode: "reviewer_only" | "delivery_scoped_client" =
+    rawSettlement === "delivery_scoped_client" ? "delivery_scoped_client" : "reviewer_only";
+  const provider = (
+    readCliFlag(args, "--provider")
+    ?? files.config.webuiProvider
+    ?? env.KONTROL_WEBUI_PROVIDER
+    ?? "chatgpt"
+  ).trim().toLowerCase();
+  const requestedMode = readCliFlag(args, "--mode") as
+    | "isolated_review"
+    | "persistent_project_thread"
+    | "pinned_conversation"
+    | undefined;
+  const returnPathPrincipalId =
+    readCliFlag(args, "--principal-id")
+    ?? (settlementMode === "delivery_scoped_client"
+      ? (files.config.webuiReturnPathPrincipalId ?? env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID?.trim())
+      : undefined);
+  const connectorIdentity =
+    readCliFlag(args, "--connector-id")
+    ?? (settlementMode === "delivery_scoped_client"
+      ? (files.config.webuiConnectorIdentity ?? env.KONTROL_WEBUI_CONNECTOR_IDENTITY?.trim())
+      : undefined);
+  const includeApprovalNotice = args.includes("--include-approval-notice");
+
+  const probeHeaders = buildLoopbackProbeHeaders(files, env);
+  if (settlementMode === "reviewer_only" && (!files.auth.webuiReviewerSecret || files.auth.webuiReviewerSecret.length < 32)) {
+    throw new Error("Missing valid webuiReviewerSecret in ~/.kontrol/auth.json; run 'kontrol webui setup' first or pass --settlement-mode delivery_scoped_client.");
+  }
+  if (!probeHeaders) {
+    throw new Error("Missing loopback readiness credential (webuiReviewerSecret, ownerToken, or diagnosticsSecret) in ~/.kontrol/auth.json.");
   }
   const reviewerSecret = env.KONTROL_ACP_REVIEWER_SECRET || files.auth.tunnelReviewerSecret;
   if (!reviewerSecret) {
@@ -537,16 +691,23 @@ export async function runWebUiQualify(
   const host = files.config.host ?? "127.0.0.1";
   const port = files.config.port ?? 7676;
   const localHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
-  const readyzUrl = `http://${localHost}:${port}/internal/webui-readyz`;
+  const readyzParams = new URLSearchParams({ provider, settlementMode });
+  if (requestedMode) readyzParams.set("mode", requestedMode);
+  if (returnPathPrincipalId) readyzParams.set("principalId", returnPathPrincipalId);
+  if (connectorIdentity) readyzParams.set("connectorIdentity", connectorIdentity);
+  const readyzUrl = `http://${localHost}:${port}/internal/webui-readyz?${readyzParams.toString()}`;
   const mcpUrl = `http://${localHost}:${port}/mcp`;
 
   const readyRes = await fetch(readyzUrl, {
-    headers: { "x-kontrol-webui-reviewer-token": files.auth.webuiReviewerSecret },
+    headers: probeHeaders,
     signal: AbortSignal.timeout(5_000),
   });
   const readyBody = await readyRes.json() as {
     ok?: boolean;
     ready?: boolean;
+    provider?: string;
+    mode?: string;
+    settlementMode?: "reviewer_only" | "delivery_scoped_client";
     buildId?: string;
     toolSurfaceVersion?: string;
     webuiSubjectFingerprint?: string;
@@ -555,19 +716,17 @@ export async function runWebUiQualify(
   };
   if (!readyRes.ok || readyBody.ready !== true) {
     throw new Error(
-      `Cannot run 'kontrol webui qualify': server WebUI transport is not ready:\n${(readyBody.failures ?? [`HTTP ${readyRes.status}`]).map((f) => `  - ${f}`).join("\n")}`,
+      `Cannot run 'kontrol webui qualify': server WebUI transport is not ready for provider=${provider} settlementMode=${settlementMode}:\n${(readyBody.failures ?? [`HTTP ${readyRes.status}`]).map((f) => `  - ${f}`).join("\n")}`,
     );
   }
   if (!readyBody.buildId || !readyBody.toolSurfaceVersion || !readyBody.webuiSubject) {
     throw new Error("Running server /internal/webui-readyz did not return buildId, toolSurfaceVersion, and webuiSubject.");
   }
   const subject = readyBody.webuiSubject;
-  const subjectFp = readyBody.webuiSubjectFingerprint ?? deriveWebUiSubjectFingerprint(subject);
 
-  const workspaceFlagIdx = args.indexOf("--workspace");
-  const workspacePath = (workspaceFlagIdx >= 0 && args[workspaceFlagIdx + 1])
-    ? args[workspaceFlagIdx + 1]!
-    : env.KONTROL_UAT_WORKSPACE || process.cwd();
+  const workspacePath = readCliFlag(args, "--workspace")
+    ?? env.KONTROL_UAT_WORKSPACE
+    ?? process.cwd();
 
   const client = new Client({ name: "kontrol-webui-qualify", version: "1.0.0" });
   const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
@@ -586,10 +745,16 @@ export async function runWebUiQualify(
     if (!workspaceId) throw new Error("open_workspace failed during webui qualify");
 
     // Scope the WebUI qualification subject to the EXACT opened workspace,
-    // not a globally-latest Project binding across unrelated workspaces.
+    // provider, settlement mode, and return-path identity.
     const identityTool = await client.callTool({
       name: "get_runtime_qualification_identity",
-      arguments: { workspaceId },
+      arguments: {
+        workspaceId,
+        provider,
+        settlementMode,
+        ...(returnPathPrincipalId ? { returnPathPrincipalId } : {}),
+        ...(connectorIdentity ? { connectorIdentity } : {}),
+      },
     });
     const liveIdentity = (identityTool as { structuredContent?: {
       buildId?: string;
@@ -604,8 +769,6 @@ export async function runWebUiQualify(
     const scopedSubject = liveIdentity?.webuiSubject ?? subject;
     const scopedSubjectFp = liveIdentity?.webuiSubjectFingerprint ?? deriveWebUiSubjectFingerprint(scopedSubject);
 
-    // Verify all three protocols are live on the running server's durable
-    // reviewer-browser controller & WebUI-turn broker.
     const routeCheck = await client.callTool({
       name: "get_reviewer_browser_status",
       arguments: { profileId: scopedSubject.browserProfileId },
@@ -615,18 +778,29 @@ export async function runWebUiQualify(
       throw new Error(`Browser profile ${scopedSubject.browserProfileId ?? "default"} is not authenticated for live WebUI qualification.`);
     }
 
-    // Exercise the live WebUI qualification probe for the 3 protocols via the
-    // running server's durable broker (never a second broker).
-    for (const protocol of [
+    const protocolsToQualify: Array<
+      | "kontrol.webui-agent-message.v1"
+      | "kontrol.review-browser-prompt.v1"
+      | "kontrol.webui-supervisor-decision.v1"
+      | "kontrol.human-approval-notice.v1"
+    > = [
       "kontrol.webui-agent-message.v1",
       "kontrol.review-browser-prompt.v1",
       "kontrol.webui-supervisor-decision.v1",
-    ]) {
+      ...(includeApprovalNotice ? ["kontrol.human-approval-notice.v1" as const] : []),
+    ];
+
+    for (const protocol of protocolsToQualify) {
       const probe = await client.callTool({
         name: "qualify_webui_turn_protocol",
         arguments: {
           workspaceId,
           protocol,
+          provider,
+          settlementMode,
+          ...(requestedMode ? { conversationMode: requestedMode } : {}),
+          ...(returnPathPrincipalId ? { returnPathPrincipalId } : {}),
+          ...(connectorIdentity ? { connectorIdentity } : {}),
           profileId: scopedSubject.browserProfileId,
           ...(scopedSubject.webuiProjectBindingId ? {
             projectBindingId: scopedSubject.webuiProjectBindingId,
@@ -640,8 +814,8 @@ export async function runWebUiQualify(
       const structured = (probe as { structuredContent?: Record<string, unknown>; isError?: boolean }).structuredContent;
       if ((probe as { isError?: boolean }).isError || structured?.settled !== true) {
         throw new Error(
-          `WebUI protocol qualification failed for ${protocol}: ${JSON.stringify(structured ?? probe)}. `
-          + "Ensure the live authenticated ChatGPT/native-CDP reviewer turn completes and settles.",
+          `WebUI protocol qualification failed for ${protocol} (provider=${provider}, settlementMode=${settlementMode}): ${JSON.stringify(structured ?? probe)}. `
+          + "Ensure the live authenticated native-CDP reviewer turn completes and settles.",
         );
       }
       protocolEvidence[protocol] = structured;
@@ -664,6 +838,11 @@ export async function runWebUiQualify(
         webuiProjectBindingId: scopedSubject.webuiProjectBindingId,
         webuiProjectBindingRevision: scopedSubject.webuiProjectBindingRevision,
         evidence: {
+          provider,
+          settlementMode,
+          ...(requestedMode ? { conversationMode: requestedMode } : {}),
+          ...(returnPathPrincipalId ? { returnPathPrincipalId } : {}),
+          ...(connectorIdentity ? { connectorIdentity } : {}),
           protocols: protocolEvidence,
           managedContextSha256: scopedSubject.managedContextSha256,
           authenticatedSettlement: true,
@@ -671,6 +850,8 @@ export async function runWebUiQualify(
       });
       return {
         qualified: true,
+        provider,
+        settlementMode,
         receiptId: receipt.id,
         buildId: receipt.buildId,
         subjectFingerprint: receipt.subjectFingerprint,
@@ -697,19 +878,27 @@ export async function runWebUiCommand(args: string[]): Promise<void> {
     return;
   }
   if (sub === "status") {
-    const status = await runWebUiStatus(process.env);
+    const status = await runWebUiStatus(process.env, args.slice(1));
     if (args.includes("--json")) {
       console.log(JSON.stringify(status, null, 2));
     } else {
       console.log("WebUI Supervision Status:");
       console.log(`  Active build:              ${status.activeBuildId ?? "unknown"}${status.activeGenerationSource ? ` (${status.activeGenerationSource})` : ""}`);
+      console.log(`  Provider / mode:           ${status.provider}${status.mode ? ` (${status.mode})` : ""} | settlement=${status.settlementMode}`);
+      if (status.returnPathPrincipalId || status.connectorIdentity) {
+        console.log(`  Return-path identity:      principal=${status.returnPathPrincipalId ?? "any"} connector=${status.connectorIdentity ?? "any"}`);
+      }
       console.log(`  Server:                    ${status.serverReachable ? "online" : "offline"}`);
-      console.log(`  WebUI reviewer credential: ${status.secretConfigured ? (status.webuiProbeAuthorized ? "configured (authorized)" : "configured (unauthorized)") : "not configured"}`);
+      console.log(`  WebUI reviewer credential: ${status.secretConfigured ? (status.webuiProbeAuthorized ? "configured (authorized)" : "configured (unauthorized)") : (status.webuiProbeAuthorized ? "owner/diagnostics probe authorized" : "not configured")}`);
       console.log(`  Browser profile:           ${status.browserProfileId}`);
       console.log(`  Decision mode:             ${status.decisionMode}`);
       console.log(`  Tunnel component:          configured=${status.tunnelComponentConfigured} required=${status.tunnelComponentRequired}`);
-      console.log(`  WebUI supervision:         ${status.webuiTransportReady ? "ready" : "unavailable"}`);
-      console.log(`  Qualification:             ${status.qualified ? "qualified" : "missing"}`);
+      console.log(`  Ready to qualify:          ${status.readyToQualify ? "yes" : "no"}`);
+      console.log(`  Qualified for production:  ${status.qualifiedForProduction ? "yes" : "no"} (receipt=${status.qualified ? "present" : "missing"})`);
+      if (status.readinessLayers) {
+        const l = status.readinessLayers;
+        console.log(`  Readiness layers:          browser=${l.browserTransportReady} auth=${l.providerAuthReady} project=${l.projectPolicyReady} returnPathAuth=${l.returnPathAuthenticated} catalogDiscovered=${l.catalogDiscovered} catalogCompatible=${l.catalogCompatible} qualified=${l.protocolRoundTripQualified} workers=${l.workerDispatchReady}`);
+      }
       if (status.readyz) {
         console.log(`  Readiness probe:           ${status.readyz.ready ? "READY" : "NOT READY"}`);
         if (status.readyz.toolSurfaceAssurance) {

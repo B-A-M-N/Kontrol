@@ -46,13 +46,7 @@ export interface CreateWebUiReviewBootstrapDeps {
   webuiProjectService: WebUiProjectService;
   reviewRoutes: ReviewRouteStore;
   reviewThreads: ReviewThreadStore;
-  reviewBrowserController?: Pick<
-    import("../review-browser/browser-controller.js").ReviewerBrowserController,
-    "bindConversation"
-  > & Partial<Pick<
-    import("../review-browser/browser-controller.js").ReviewerBrowserController,
-    "bindConversationForActivation"
-  >>;
+  reviewBrowserController?: import("../review-routing/activation-coordinator.js").ActivationBrowserControllerPort;
   providers?: Pick<WebUiProviderRegistry, "getCapabilities">;
   allowAutoCreateProject?: boolean;
 }

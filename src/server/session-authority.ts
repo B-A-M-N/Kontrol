@@ -413,13 +413,22 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     : (!workerClaims && !verifiedReviewer && !verifiedTunnelReviewer && !verifiedOAuthReviewer && authenticatedPrincipalId)
       ? explicitWebUiProvider
       : undefined;
-  const connectorHeader = req.header("x-kontrol-connector-id")?.trim();
+  // Server-derived connector identity:
+  // - Dedicated `webui_reviewer_token` connections are ALWAYS bound to
+  //   `webui-reviewer:<provider>`.
+  // - Trusted reviewer/tunnel boundaries may pass an explicit connector ID.
+  // - Generic OAuth/authenticated `client` connections ALWAYS derive their
+  //   connectorIdentity from their server-authenticated principal (e.g.
+  //   `oauth-client:<clientId>`), NEVER from an unsigned request header, so
+  //   client A cannot spoof client B's connector identity.
+  const trustedBoundary = verifiedWebUiReviewer || verifiedTunnelReviewer || verifiedReviewer;
+  const connectorHeader = trustedBoundary ? req.header("x-kontrol-connector-id")?.trim() : undefined;
   const connectorIdentity = verifiedWebUiReviewer
     ? `webui-reviewer:${webuiProvider ?? "chatgpt"}`
     : (connectorHeader && /^[A-Za-z0-9._:@/-]{1,128}$/.test(connectorHeader))
       ? connectorHeader
       : authenticatedPrincipalId
-        ? (webuiProvider ? `${authenticatedPrincipalId}@${webuiProvider}` : authenticatedPrincipalId)
+        ? authenticatedPrincipalId
         : undefined;
   const context: ConnectionContext = {
     authenticatedRole: workerClaims

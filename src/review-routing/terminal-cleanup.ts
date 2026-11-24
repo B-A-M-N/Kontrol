@@ -28,12 +28,32 @@ export interface TerminalReviewCleanupSummary {
   revokedSessionGrants: number;
 }
 
-function runIgnoringMissingTable(fn: () => { changes?: number | bigint }): number {
+function isFullTerminalCleanupSchema(database: DatabaseHandle): boolean {
+  try {
+    const row = database.sqlite.prepare(
+      "select max(version) as version from kontrol_schema_migrations",
+    ).get() as { version?: number | null } | undefined;
+    return typeof row?.version === "number" && row.version >= 141;
+  } catch {
+    return false;
+  }
+}
+
+function runCleanupStatement(
+  strictSchema: boolean,
+  tableLabel: string,
+  fn: () => { changes?: number | bigint },
+): number {
   try {
     return Number(fn().changes ?? 0);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (/no such table/i.test(message)) return 0;
+    if (!strictSchema && /no such table/i.test(message)) return 0;
+    if (strictSchema && /no such table/i.test(message)) {
+      throw new Error(
+        `terminal_cleanup_schema_error: Required review-authority table "${tableLabel}" is missing on a full-schema database (${message}).`,
+      );
+    }
     throw error;
   }
 }
@@ -43,7 +63,9 @@ export function closeReviewAuthorityForTerminalSession(
   workSessionId: string,
   now = new Date().toISOString(),
 ): TerminalReviewCleanupSummary {
-  const closedRoutes = runIgnoringMissingTable(() =>
+  const strictSchema = isFullTerminalCleanupSchema(database);
+
+  const closedRoutes = runCleanupStatement(strictSchema, "review_routes", () =>
     database.sqlite.prepare(`
       update review_routes
          set status = 'closed',
@@ -55,7 +77,7 @@ export function closeReviewAuthorityForTerminalSession(
     `).run(now, workSessionId),
   );
 
-  const closedThreads = runIgnoringMissingTable(() =>
+  const closedThreads = runCleanupStatement(strictSchema, "review_threads", () =>
     database.sqlite.prepare(`
       update review_threads
          set status = 'closed',
@@ -66,7 +88,7 @@ export function closeReviewAuthorityForTerminalSession(
     `).run(now, workSessionId),
   );
 
-  const revokedActivations = runIgnoringMissingTable(() =>
+  const revokedActivations = runCleanupStatement(strictSchema, "review_thread_activations", () =>
     database.sqlite.prepare(`
       update review_thread_activations
          set revoked_at = coalesce(revoked_at, ?)
@@ -79,7 +101,7 @@ export function closeReviewAuthorityForTerminalSession(
     `).run(now, workSessionId, workSessionId),
   );
 
-  const revokedReviewerContexts = runIgnoringMissingTable(() =>
+  const revokedReviewerContexts = runCleanupStatement(strictSchema, "reviewer_contexts", () =>
     database.sqlite.prepare(`
       update reviewer_contexts
          set revoked_at = coalesce(revoked_at, ?)
@@ -89,7 +111,7 @@ export function closeReviewAuthorityForTerminalSession(
     `).run(now, workSessionId),
   );
 
-  const closedHandoffs = runIgnoringMissingTable(() =>
+  const closedHandoffs = runCleanupStatement(strictSchema, "review_handoffs", () =>
     database.sqlite.prepare(`
       update review_handoffs
          set status = 'closed',
@@ -104,7 +126,7 @@ export function closeReviewAuthorityForTerminalSession(
     `).run(now, workSessionId),
   );
 
-  const supersededMessages = runIgnoringMissingTable(() =>
+  const supersededMessages = runCleanupStatement(strictSchema, "review_thread_messages", () =>
     database.sqlite.prepare(`
       update review_thread_messages
          set status = 'superseded',
@@ -115,7 +137,7 @@ export function closeReviewAuthorityForTerminalSession(
     `).run(now, workSessionId),
   );
 
-  const supersededTurns = runIgnoringMissingTable(() =>
+  const supersededTurns = runCleanupStatement(strictSchema, "review_browser_turns", () =>
     database.sqlite.prepare(`
       update review_browser_turns
          set state = 'superseded',
@@ -126,7 +148,7 @@ export function closeReviewAuthorityForTerminalSession(
     `).run(workSessionId),
   );
 
-  const revokedSessionGrants = runIgnoringMissingTable(() =>
+  const revokedSessionGrants = runCleanupStatement(strictSchema, "policy_approval_grants", () =>
     database.sqlite.prepare(`
       update policy_approval_grants
          set revoked_at = coalesce(revoked_at, ?)

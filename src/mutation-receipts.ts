@@ -24,6 +24,30 @@ export interface MutationReceiptStore {
     request: unknown;
   }): void;
   /**
+   * Resolve a previously pending mutation receipt after crash reconciliation
+   * has inspected durable authoritative state. Uses compare-and-swap on
+   * `status = 'pending'` and exact `request_hash`; returns true only if this
+   * call transitioned the pending row.
+   */
+  resolvePending(
+    input:
+      | {
+          principalId: string;
+          operation: string;
+          clientMutationId: string;
+          request: unknown;
+          outcome: "complete";
+          result: unknown;
+        }
+      | {
+          principalId: string;
+          operation: string;
+          clientMutationId: string;
+          request: unknown;
+          outcome: "abandon";
+        },
+  ): boolean;
+  /**
    * Reconcile durable receipts without guessing the outcome of a pending
    * mutation. Completed receipts are retained for a bounded period; pending
    * rows are reported and deliberately never deleted because their outcome is
@@ -31,6 +55,13 @@ export interface MutationReceiptStore {
    */
   reconcile(input?: { retentionMs?: number; limit?: number; now?: Date }): MutationReceiptMaintenance;
 }
+
+export type PendingReceiptReconciliation<T> =
+  | { kind: "completed"; result: T }
+  | { kind: "stale"; result: T }
+  | { kind: "conflict"; message: string }
+  | { kind: "retry" }
+  | { kind: "uncertain" };
 
 export interface MutationReceiptMaintenance {
   deletedCompleted: number;
@@ -169,6 +200,18 @@ export function createMutationReceiptStore(database: DatabaseHandle): MutationRe
       const result = abandonStatement.run(input.principalId, input.operation, input.clientMutationId, hash);
       if (result.changes !== 1) throw new Error("Mutation receipt could not be safely abandoned; operation outcome is unknown.");
     },
+    resolvePending(input) {
+      const hash = requestHash(input.operation, input.request);
+      if (input.outcome === "abandon") {
+        const result = abandonStatement.run(input.principalId, input.operation, input.clientMutationId, hash);
+        return result.changes === 1;
+      }
+      const now = new Date().toISOString();
+      const serialized = JSON.stringify(input.result);
+      if (typeof serialized !== "string") throw new Error("Mutation receipt result is not JSON-serializable.");
+      const result = completeStatement.run(serialized, now, input.principalId, input.operation, input.clientMutationId, hash);
+      return result.changes === 1;
+    },
     reconcile(input = {}) {
       const retentionMs = input.retentionMs ?? 30 * 24 * 60 * 60 * 1000;
       const limit = Math.max(1, Math.min(500, Math.trunc(input.limit ?? 100)));
@@ -210,12 +253,68 @@ export async function runWithMutationReceipt<T>(input: {
   operation: string;
   clientMutationId?: string;
   request: unknown;
+  reconcilePending?: () => Promise<PendingReceiptReconciliation<T>> | PendingReceiptReconciliation<T>;
   execute: () => Promise<T> | T;
 }): Promise<T> {
   if (!input.store || !input.clientMutationId) return unmarkRetryableMutationValidationResult(await input.execute());
-  const decision = input.store.begin(input);
+  let decision = input.store.begin(input);
   if (decision.kind === "disabled") return input.execute();
   if (decision.kind === "replay") return decision.result as T;
+  if (decision.kind === "pending" && input.reconcilePending) {
+    let reconciled: PendingReceiptReconciliation<T>;
+    try {
+      reconciled = await input.reconcilePending();
+    } catch {
+      reconciled = { kind: "uncertain" };
+    }
+    if (reconciled.kind === "completed" || reconciled.kind === "stale") {
+      const finalized = input.store.resolvePending({
+        principalId: input.principalId,
+        operation: input.operation,
+        clientMutationId: input.clientMutationId,
+        request: input.request,
+        outcome: "complete",
+        result: reconciled.result,
+      });
+      if (!finalized) {
+        const reread = input.store.begin(input);
+        if (reread.kind === "replay") return reread.result as T;
+      }
+      return unmarkRetryableMutationValidationResult(reconciled.result);
+    }
+    if (reconciled.kind === "conflict") {
+      const conflictResult = {
+        content: [{ type: "text", text: reconciled.message }],
+        isError: true,
+      } as T;
+      input.store.resolvePending({
+        principalId: input.principalId,
+        operation: input.operation,
+        clientMutationId: input.clientMutationId,
+        request: input.request,
+        outcome: "complete",
+        result: conflictResult,
+      });
+      return conflictResult;
+    }
+    if (reconciled.kind === "retry") {
+      const abandoned = input.store.resolvePending({
+        principalId: input.principalId,
+        operation: input.operation,
+        clientMutationId: input.clientMutationId,
+        request: input.request,
+        outcome: "abandon",
+      });
+      if (!abandoned) {
+        const reread = input.store.begin(input);
+        if (reread.kind === "replay") return reread.result as T;
+        return mutationReceiptResult({ kind: "pending" }) as T;
+      }
+      decision = input.store.begin(input);
+      if (decision.kind === "disabled") return input.execute();
+      if (decision.kind === "replay") return decision.result as T;
+    }
+  }
   if (decision.kind !== "new") return mutationReceiptResult(decision) as T;
 
   let result: T;

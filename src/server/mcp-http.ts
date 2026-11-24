@@ -1265,6 +1265,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               serverCatalogSha256: discovery.serverCatalogSha256,
               toolCount: discovery.toolCount,
               requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+              supportedProtocols: discovery.supportedProtocols,
               observedAt: discovery.observedAt,
               observedAtMs,
             };
@@ -1284,6 +1285,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 serverCatalogSha256: discovery.serverCatalogSha256,
                 toolCount: discovery.toolCount,
                 requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+                supportedProtocols: discovery.supportedProtocols,
                 observedAt: discovery.observedAt,
                 observedAtMs,
               });
@@ -1305,6 +1307,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 serverCatalogSha256: discovery.serverCatalogSha256,
                 toolCount: discovery.toolCount,
                 requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+                supportedProtocols: discovery.supportedProtocols,
                 observedAt: discovery.observedAt,
                 observedAtMs,
               });

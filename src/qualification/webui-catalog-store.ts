@@ -1,25 +1,24 @@
 /**
  * Durable WebUI MCP tool-catalog discovery store.
  *
- * Persists authenticated `webui_reviewer_token` `tools/list` observations in
- * one atomic mode-0600 file per normalized provider under
- * `<stateDir>/webui-catalog-discoveries/<provider>.json` so concurrent ChatGPT
- * and Gemini catalog observations can never race or overwrite each other.
+ * Persists authenticated `tools/list` observations in one atomic mode-0600 file
+ * per canonical catalog subject `(provider, settlementMode, connectorIdentity,
+ * authenticatedPrincipalId)` under `<stateDir>/webui-catalog-discoveries/` so
+ * concurrent connectors (even on the same provider & settlement mode) can never
+ * race or overwrite each other.
  *
  * Truthfulness invariants:
  * - Distinct from tunnel process liveness (tunnel up alone writes nothing here).
  * - Distinct from `webui_round_trip` qualification (this only records
  *   `discovered_current`, NEVER `qualified` or `toolCatalogAccepted`).
- * - Bound to exact `(provider, buildId, toolSurfaceVersion, serverCatalogSha256,
- *   authenticatedPrincipalId, browserProfileId)`: a new build, surface version,
- *   or missing/mismatched browserProfileId immediately invalidates prior durable
- *   discovery back to `unknown`.
- * - Stored outside SQLite so schema compatibility (e.g. rollback to schema 140)
- *   is never broken.
+ * - Bound to exact `(provider, settlementMode, connectorIdentity,
+ *   authenticatedPrincipalId, buildId, toolSurfaceVersion, serverCatalogSha256,
+ *   browserProfileId, supportedProtocols)`.
+ * - Stored outside SQLite so schema compatibility is never broken.
  */
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
 
 export type WebUiCatalogSettlementMode = "reviewer_only" | "delivery_scoped_client";
 
@@ -31,6 +30,7 @@ export interface DurableWebUiCatalogDiscovery {
   serverCatalogSha256: string;
   toolCount: number;
   requiredProtocolToolsPresent: boolean;
+  supportedProtocols?: string[];
   authenticatedPrincipalId: string;
   connectorIdentity?: string;
   browserProfileId?: string;
@@ -47,7 +47,11 @@ const DEFAULT_DURABLE_DISCOVERY_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
 
 export interface DurableWebUiCatalogStore {
   readonly filePath: string;
-  providerFilePath(provider: string, settlementMode?: WebUiCatalogSettlementMode): string;
+  providerFilePath(
+    provider: string,
+    settlementMode?: WebUiCatalogSettlementMode,
+    subject?: { authenticatedPrincipalId?: string; connectorIdentity?: string },
+  ): string;
   record(entry: DurableWebUiCatalogDiscovery): void;
   getMatching(input: {
     provider: string;
@@ -58,6 +62,7 @@ export interface DurableWebUiCatalogStore {
     authenticatedPrincipalId?: string;
     connectorIdentity?: string;
     browserProfileId?: string;
+    requiredProtocols?: readonly string[];
     maxAgeMs?: number;
     nowMs?: number;
   }): DurableWebUiCatalogDiscovery | undefined;
@@ -72,9 +77,33 @@ function normalizeSettlementMode(mode?: WebUiCatalogSettlementMode): WebUiCatalo
   return mode === "delivery_scoped_client" ? "delivery_scoped_client" : "reviewer_only";
 }
 
-function safeProviderFilename(provider: string, settlementMode: WebUiCatalogSettlementMode = "reviewer_only"): string {
+function subjectDigest(principalId: string, connectorIdentity: string): string {
+  return createHash("sha256")
+    .update(`${principalId}\u0000${connectorIdentity}`)
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function safeSubjectFilename(
+  provider: string,
+  settlementMode: WebUiCatalogSettlementMode = "reviewer_only",
+  subject?: { authenticatedPrincipalId?: string; connectorIdentity?: string },
+): string {
   const cleaned = normalizeProvider(provider).replace(/[^a-z0-9._-]+/g, "_").replace(/^\.+/, "") || "chatgpt";
-  return settlementMode === "delivery_scoped_client" ? `${cleaned}.delivery_scoped_client` : cleaned;
+  if (settlementMode === "reviewer_only") {
+    const principal = subject?.authenticatedPrincipalId?.trim() || "webui-reviewer";
+    const connector = subject?.connectorIdentity?.trim() || `webui-reviewer:${cleaned}`;
+    if (principal === "webui-reviewer" && connector === `webui-reviewer:${cleaned}`) {
+      return cleaned;
+    }
+    return `${cleaned}.reviewer_only.${subjectDigest(principal, connector)}`;
+  }
+  const principal = subject?.authenticatedPrincipalId?.trim() || "";
+  const connector = subject?.connectorIdentity?.trim() || principal;
+  if (!principal && !connector) {
+    return `${cleaned}.delivery_scoped_client`;
+  }
+  return `${cleaned}.delivery_scoped_client.${subjectDigest(principal, connector)}`;
 }
 
 function isValidEntry(value: unknown): value is DurableWebUiCatalogDiscovery {
@@ -86,6 +115,7 @@ function isValidEntry(value: unknown): value is DurableWebUiCatalogDiscovery {
     && typeof v.serverCatalogSha256 === "string" && /^[a-f0-9]{64}$/i.test(v.serverCatalogSha256)
     && typeof v.toolCount === "number" && Number.isInteger(v.toolCount) && v.toolCount > 0
     && v.requiredProtocolToolsPresent === true
+    && (v.supportedProtocols === undefined || (Array.isArray(v.supportedProtocols) && v.supportedProtocols.every((p) => typeof p === "string")))
     && typeof v.authenticatedPrincipalId === "string" && v.authenticatedPrincipalId.trim().length > 0
     && (v.browserProfileId === undefined || (typeof v.browserProfileId === "string" && v.browserProfileId.trim().length > 0))
     && typeof v.observedAt === "string" && v.observedAt.length > 0
@@ -95,8 +125,12 @@ function isValidEntry(value: unknown): value is DurableWebUiCatalogDiscovery {
 export function createDurableWebUiCatalogStore(stateDir: string): DurableWebUiCatalogStore {
   const dirPath = join(stateDir, "webui-catalog-discoveries");
 
-  function providerFilePath(provider: string, settlementMode: WebUiCatalogSettlementMode = "reviewer_only"): string {
-    return join(dirPath, `${safeProviderFilename(provider, normalizeSettlementMode(settlementMode))}.json`);
+  function providerFilePath(
+    provider: string,
+    settlementMode: WebUiCatalogSettlementMode = "reviewer_only",
+    subject?: { authenticatedPrincipalId?: string; connectorIdentity?: string },
+  ): string {
+    return join(dirPath, `${safeSubjectFilename(provider, normalizeSettlementMode(settlementMode), subject)}.json`);
   }
 
   function readProviderFile(path: string): DurableWebUiCatalogDiscovery | undefined {
@@ -115,30 +149,42 @@ export function createDurableWebUiCatalogStore(stateDir: string): DurableWebUiCa
     }
   }
 
-  function readAll(): Record<string, DurableWebUiCatalogDiscovery> {
-    const clean: Record<string, DurableWebUiCatalogDiscovery> = {};
+  function listAllEntries(): DurableWebUiCatalogDiscovery[] {
+    const entries: DurableWebUiCatalogDiscovery[] = [];
     try {
       for (const name of readdirSync(dirPath)) {
         if (!name.endsWith(".json")) continue;
         const entry = readProviderFile(join(dirPath, name));
-        if (entry) {
-          const mode = normalizeSettlementMode(entry.settlementMode);
-          const key = mode === "delivery_scoped_client"
-            ? `${normalizeProvider(entry.provider)}:delivery_scoped_client`
-            : normalizeProvider(entry.provider);
-          clean[key] = entry;
-        }
+        if (entry) entries.push(entry);
       }
     } catch {
       // Directory does not exist yet or is unreadable.
     }
+    return entries;
+  }
+
+  function readAll(): Record<string, DurableWebUiCatalogDiscovery> {
+    const clean: Record<string, DurableWebUiCatalogDiscovery> = {};
+    for (const entry of listAllEntries()) {
+      const mode = normalizeSettlementMode(entry.settlementMode);
+      const prov = normalizeProvider(entry.provider);
+      const key = mode === "delivery_scoped_client"
+        ? `${prov}:delivery_scoped_client:${entry.connectorIdentity ?? entry.authenticatedPrincipalId}`
+        : entry.authenticatedPrincipalId === "webui-reviewer" && (!entry.connectorIdentity || entry.connectorIdentity === `webui-reviewer:${prov}`)
+          ? prov
+          : `${prov}:reviewer_only:${entry.connectorIdentity ?? entry.authenticatedPrincipalId}`;
+      clean[key] = entry;
+    }
     return clean;
   }
 
-  function writeProvider(provider: string, entry: DurableWebUiCatalogDiscovery): void {
+  function writeSubject(provider: string, entry: DurableWebUiCatalogDiscovery): void {
     mkdirSync(dirPath, { recursive: true, mode: 0o700 });
     const mode = normalizeSettlementMode(entry.settlementMode);
-    const targetPath = providerFilePath(provider, mode);
+    const targetPath = providerFilePath(provider, mode, {
+      authenticatedPrincipalId: entry.authenticatedPrincipalId,
+      connectorIdentity: entry.connectorIdentity,
+    });
     const payload: DurableWebUiProviderFile = { version: 2, entry: { ...entry, settlementMode: mode } };
     const tmpPath = `${targetPath}.${process.pid}.${randomUUID()}.tmp`;
     writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
@@ -155,7 +201,7 @@ export function createDurableWebUiCatalogStore(stateDir: string): DurableWebUiCa
       const key = normalizeProvider(entry.provider);
       const mode = normalizeSettlementMode(entry.settlementMode);
       try {
-        writeProvider(key, {
+        writeSubject(key, {
           ...entry,
           provider: key,
           settlementMode: mode,
@@ -169,35 +215,53 @@ export function createDurableWebUiCatalogStore(stateDir: string): DurableWebUiCa
       if (!buildId || buildId === "unknown") return undefined;
       const key = normalizeProvider(input.provider);
       const mode = normalizeSettlementMode(input.settlementMode);
-      const entry = readProviderFile(providerFilePath(key, mode));
-      if (!entry || normalizeProvider(entry.provider) !== key) return undefined;
-      if (normalizeSettlementMode(entry.settlementMode) !== mode) return undefined;
-      if (entry.buildId !== buildId) return undefined;
-      if (entry.toolSurfaceVersion !== input.toolSurfaceVersion) return undefined;
-      if (!entry.requiredProtocolToolsPresent) return undefined;
-      if (mode === "reviewer_only") {
-        const expectedPrincipal = input.authenticatedPrincipalId ?? "webui-reviewer";
-        if (entry.authenticatedPrincipalId !== expectedPrincipal) return undefined;
-      } else {
-        if (!entry.authenticatedPrincipalId?.trim() || entry.authenticatedPrincipalId === "webui-reviewer") return undefined;
-        if (input.authenticatedPrincipalId && entry.authenticatedPrincipalId !== input.authenticatedPrincipalId) {
-          return undefined;
-        }
-        if (input.connectorIdentity && entry.connectorIdentity !== input.connectorIdentity) {
-          return undefined;
-        }
-      }
-      if (input.expectedCatalogSha256 && entry.serverCatalogSha256 !== input.expectedCatalogSha256) {
-        return undefined;
-      }
-      if (input.browserProfileId !== undefined && entry.browserProfileId !== input.browserProfileId) {
-        return undefined;
-      }
       const nowMs = input.nowMs ?? Date.now();
       const maxAgeMs = input.maxAgeMs ?? DEFAULT_DURABLE_DISCOVERY_MAX_AGE_MS;
-      if (entry.observedAtMs > nowMs + 5 * 60_000) return undefined;
-      if ((nowMs - entry.observedAtMs) > maxAgeMs) return undefined;
-      return entry;
+
+      const matches = listAllEntries().filter((entry) => {
+        if (normalizeProvider(entry.provider) !== key) return false;
+        if (normalizeSettlementMode(entry.settlementMode) !== mode) return false;
+        if (entry.buildId !== buildId) return false;
+        if (entry.toolSurfaceVersion !== input.toolSurfaceVersion) return false;
+        if (!entry.requiredProtocolToolsPresent) return false;
+        if (mode === "reviewer_only") {
+          const expectedPrincipal = input.authenticatedPrincipalId ?? "webui-reviewer";
+          if (entry.authenticatedPrincipalId !== expectedPrincipal) return false;
+          if (input.connectorIdentity && entry.connectorIdentity && entry.connectorIdentity !== input.connectorIdentity) {
+            return false;
+          }
+        } else {
+          if (!entry.authenticatedPrincipalId?.trim() || entry.authenticatedPrincipalId === "webui-reviewer") return false;
+          if (input.authenticatedPrincipalId && entry.authenticatedPrincipalId !== input.authenticatedPrincipalId) {
+            return false;
+          }
+          if (input.connectorIdentity && entry.connectorIdentity !== input.connectorIdentity) {
+            return false;
+          }
+        }
+        if (input.expectedCatalogSha256 && entry.serverCatalogSha256 !== input.expectedCatalogSha256) {
+          return false;
+        }
+        if (input.browserProfileId !== undefined && entry.browserProfileId !== input.browserProfileId) {
+          return false;
+        }
+        if (input.requiredProtocols && input.requiredProtocols.length > 0 && entry.supportedProtocols) {
+          const supported = new Set(entry.supportedProtocols);
+          if (!input.requiredProtocols.every((p) => supported.has(p))) return false;
+        }
+        if (entry.observedAtMs > nowMs + 5 * 60_000) return false;
+        if ((nowMs - entry.observedAtMs) > maxAgeMs) return false;
+        return true;
+      });
+
+      if (matches.length === 0) return undefined;
+      // Fail closed when multiple distinct delivery_scoped_client connectors
+      // exist for the same provider and the caller did not pin an exact subject.
+      if (mode === "delivery_scoped_client" && !input.authenticatedPrincipalId && !input.connectorIdentity && matches.length > 1) {
+        return undefined;
+      }
+      matches.sort((a, b) => b.observedAtMs - a.observedAtMs);
+      return matches[0];
     },
   };
 }

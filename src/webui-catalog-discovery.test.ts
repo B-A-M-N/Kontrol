@@ -517,6 +517,183 @@ try {
       assert.equal(clientReadyBefore.catalogAssurance.settlementMode, "delivery_scoped_client");
       assert.equal(clientReadyBefore.catalogAssurance.catalogDiscovered, false, "reviewer_only discovery must not bleed into delivery_scoped_client");
       assert.equal(clientReadyBefore.catalogAssurance.protocolRoundTripQualified, false);
+
+      // 11. Partitioned catalog storage + multi-connector disambiguation + protocol compatibility
+      //     + unsigned header spoofing resistance (P0 #4 & P1 #5):
+      {
+        const { createWebUiToolSurfaceAuthority } = await import("./webui/tool-surface-authority.js");
+        const { readMcpServerVersion } = await import("./mcp/tool-logging.js");
+        const { authenticatedConnection } = await import("./server/session-authority.js");
+        const partDir = join(root, "partitioned-connectors");
+        const partServerVersion = readMcpServerVersion();
+        const nowMs = Date.now();
+        const observedAt = new Date(nowMs).toISOString();
+
+        const auth1 = createWebUiToolSurfaceAuthority({
+          stateDir: partDir,
+          effectiveBuildId: "build-part-1",
+          webuiBrowserProfileId: "default-reviewer",
+          getMcpSessions: () => [],
+          hasCurrentWebUiRoundTripReceipt: () => false,
+        });
+
+        // Two distinct ChatGPT connectors under delivery_scoped_client:
+        auth1.recordModernCatalogEvent({
+          kind: "discovered_current",
+          provider: "chatgpt",
+          settlementMode: "delivery_scoped_client",
+          authenticatedPrincipalId: "oauth-client:connector-a",
+          connectorIdentity: "oauth-client:connector-a",
+          serverVersion: partServerVersion,
+          serverCatalogSha256: "a".repeat(64),
+          toolCount: 12,
+          requiredProtocolToolsPresent: true,
+          supportedProtocols: [
+            "kontrol.review-browser-prompt.v1",
+            "kontrol.webui-agent-message.v1",
+            "kontrol.webui-supervisor-decision.v1",
+          ],
+          observedAt,
+          observedAtMs: nowMs,
+        });
+        auth1.recordModernCatalogEvent({
+          kind: "discovered_current",
+          provider: "chatgpt",
+          settlementMode: "delivery_scoped_client",
+          authenticatedPrincipalId: "oauth-client:connector-b",
+          connectorIdentity: "oauth-client:connector-b",
+          serverVersion: partServerVersion,
+          serverCatalogSha256: "b".repeat(64),
+          toolCount: 8,
+          requiredProtocolToolsPresent: true,
+          // Connector B lacks supervisor decision tools!
+          supportedProtocols: [
+            "kontrol.review-browser-prompt.v1",
+            "kontrol.webui-agent-message.v1",
+          ],
+          observedAt,
+          observedAtMs: nowMs,
+        });
+
+        // Unconstrained query across two distinct delivery_scoped_client connectors MUST fail closed!
+        const ambiguous = auth1.inspectStatus("chatgpt", {
+          settlementMode: "delivery_scoped_client",
+        });
+        assert.equal(ambiguous.assurance, "unknown", "multiple distinct delivery_scoped_client connectors without explicit identity must fail closed");
+
+        // Exact connector A supports supervisor decisions:
+        const connASup = auth1.inspectStatus("chatgpt", {
+          settlementMode: "delivery_scoped_client",
+          authenticatedPrincipalId: "oauth-client:connector-a",
+          connectorIdentity: "oauth-client:connector-a",
+          requiredProtocolSet: ["kontrol.webui-supervisor-decision.v1"],
+        });
+        assert.equal(connASup.assurance, "discovered_current", "connector A must satisfy supervisor protocol");
+
+        // Exact connector B satisfies review prompt, but is INCOMPATIBLE for supervisor decisions:
+        const connBReview = auth1.inspectStatus("chatgpt", {
+          settlementMode: "delivery_scoped_client",
+          authenticatedPrincipalId: "oauth-client:connector-b",
+          connectorIdentity: "oauth-client:connector-b",
+          requiredProtocolSet: ["kontrol.review-browser-prompt.v1"],
+        });
+        assert.equal(connBReview.assurance, "discovered_current", "connector B must satisfy review prompt protocol");
+        const connBSup = auth1.inspectStatus("chatgpt", {
+          settlementMode: "delivery_scoped_client",
+          authenticatedPrincipalId: "oauth-client:connector-b",
+          connectorIdentity: "oauth-client:connector-b",
+          requiredProtocolSet: ["kontrol.webui-supervisor-decision.v1"],
+        });
+        assert.equal(connBSup.assurance, "incompatible", "connector B missing supervisor tools MUST report incompatible for supervisor protocol");
+
+        // Rejecting connector B's handshake must NOT poison connector A:
+        auth1.recordModernCatalogEvent({
+          kind: "handshake_rejected",
+          provider: "chatgpt",
+          settlementMode: "delivery_scoped_client",
+          authenticatedPrincipalId: "oauth-client:connector-b",
+          connectorIdentity: "oauth-client:connector-b",
+          serverVersion: partServerVersion,
+          observedAt,
+          observedAtMs: nowMs + 10,
+        });
+        assert.equal(
+          auth1.inspectStatus("chatgpt", {
+            settlementMode: "delivery_scoped_client",
+            authenticatedPrincipalId: "oauth-client:connector-b",
+            connectorIdentity: "oauth-client:connector-b",
+          }).assurance,
+          "incompatible",
+          "connector B handshake rejection marks connector B incompatible",
+        );
+        assert.equal(
+          auth1.inspectStatus("chatgpt", {
+            settlementMode: "delivery_scoped_client",
+            authenticatedPrincipalId: "oauth-client:connector-a",
+            connectorIdentity: "oauth-client:connector-a",
+          }).assurance,
+          "discovered_current",
+          "connector B handshake rejection MUST NOT affect connector A",
+        );
+
+        // Restart persistence: fresh authority instance recovers BOTH partitioned connectors independently!
+        const authAfterRestart = createWebUiToolSurfaceAuthority({
+          stateDir: partDir,
+          effectiveBuildId: "build-part-1",
+          webuiBrowserProfileId: "default-reviewer",
+          getMcpSessions: () => [],
+          hasCurrentWebUiRoundTripReceipt: () => false,
+        });
+        assert.equal(
+          authAfterRestart.inspectStatus("chatgpt", {
+            settlementMode: "delivery_scoped_client",
+            authenticatedPrincipalId: "oauth-client:connector-a",
+            connectorIdentity: "oauth-client:connector-a",
+            requiredProtocolSet: ["kontrol.webui-supervisor-decision.v1"],
+          }).assurance,
+          "discovered_current",
+          "connector A durable record must survive restart independently",
+        );
+        assert.equal(
+          authAfterRestart.inspectStatus("chatgpt", {
+            settlementMode: "delivery_scoped_client",
+            authenticatedPrincipalId: "oauth-client:connector-b",
+            connectorIdentity: "oauth-client:connector-b",
+            requiredProtocolSet: ["kontrol.webui-supervisor-decision.v1"],
+          }).assurance,
+          "incompatible",
+          "connector B durable supportedProtocols must enforce protocol incompatibility after restart",
+        );
+
+        // Security check: generic authenticated `client` cannot spoof connectorIdentity via unsigned header!
+        const fakeClientReq = {
+          header: (name: string) => {
+            const lower = name.toLowerCase();
+            if (lower === "x-kontrol-connector-id") return "spoofed-connector-id";
+            if (lower === "user-agent") return "openai-mcp/1.0";
+            return undefined;
+          },
+          auth: {
+            token: "tok_test",
+            clientId: "real-oauth-client",
+            scopes: ["mcp:tools"],
+          },
+        } as any;
+        const connResult = authenticatedConnection(fakeClientReq, {
+          config: {
+            ...config,
+            oauth: { ...config.oauth, enabled: true },
+          },
+          oauthEnabled: () => true,
+        } as any);
+        assert.equal(connResult.context.authenticatedRole, "client");
+        assert.equal(
+          connResult.context.connectorIdentity,
+          connResult.context.authenticatedPrincipalId,
+          "generic client connectorIdentity MUST be derived from server-authenticated principal, never spoofed header",
+        );
+        assert.notEqual(connResult.context.connectorIdentity, "spoofed-connector-id");
+      }
     } finally {
       dbReady.close();
     }

@@ -11,7 +11,7 @@ export interface ReviewerTabBinding {
   targetId?: string;
   cdpSessionId?: string;
   bindingRevision: number;
-  status: "unbound" | "provisioning" | "bound" | "detached" | "recovery_required";
+  status: "unbound" | "binding_pending" | "binding_verified" | "provisioning" | "bound" | "detached" | "recovery_required";
 }
 
 export interface BoundReviewerTarget {

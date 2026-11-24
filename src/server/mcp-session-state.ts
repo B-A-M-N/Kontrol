@@ -111,6 +111,7 @@ export interface McpSessionState {
     serverCatalogSha256: string;
     toolCount: number;
     requiredProtocolToolsPresent: boolean;
+    supportedProtocols?: string[];
     observedAt: string;
     observedAtMs: number;
   };
