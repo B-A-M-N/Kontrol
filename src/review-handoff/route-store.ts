@@ -8,6 +8,7 @@ import { handoffInitialStatus, type ReviewRouteMode } from "../review-thread/con
 import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-registry.js";
 import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
 import { isActionableReviewerContext } from "../review-routing/defaults.js";
+import { closeReviewAuthorityForTerminalSession } from "../review-routing/terminal-cleanup.js";
 
 export type { ReviewRouteMode };
 export type ReviewRoutePurpose = "review_loop" | "supervisor_transport";
@@ -395,8 +396,11 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
         purpose: ReviewRoutePurpose,
         hasProjectBinding: boolean,
       ): void => {
-        if (settlementMode === "delivery_scoped_client" && (transport !== "native_cdp" || purpose !== "review_loop")) {
-          throw new Error("delivery_scoped_client settlement requires native_cdp delivery and review_loop purpose.");
+        if (
+          settlementMode === "delivery_scoped_client"
+          && (transport !== "native_cdp" || (purpose !== "review_loop" && purpose !== "supervisor_transport"))
+        ) {
+          throw new Error("delivery_scoped_client settlement requires native_cdp delivery with review_loop or supervisor_transport purpose.");
         }
         if (transport !== "native_cdp") return;
         const capabilities = providers.getCapabilities(provider);
@@ -993,14 +997,7 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
     closeThreadForSession(workSessionId) {
       const now = new Date().toISOString();
       database.sqlite.transaction(() => {
-        const threads = database.db.select().from(reviewThreads).where(eq(reviewThreads.workSessionId, workSessionId)).all();
-        for (const thread of threads) {
-          database.db.update(reviewBrowserTurns).set({ state: "superseded", leaseTokenSha256: null, leaseExpiresAt: null })
-            .where(and(eq(reviewBrowserTurns.reviewThreadId, thread.id), sql`${reviewBrowserTurns.state} in ('leased', 'browser_ready', 'dispatching', 'prompt_accepted', 'model_generating', 'generation_finished', 'awaiting_feedback', 'uncertain')`)).run();
-          database.db.update(reviewThreads).set({ status: "closed", closedAt: now, revision: sql`${reviewThreads.revision} + 1` })
-            .where(eq(reviewThreads.id, thread.id)).run();
-          database.sqlite.prepare("update review_thread_activations set revoked_at = ? where thread_id = ? and consumed_at is null and revoked_at is null").run(now, thread.id);
-        }
+        closeReviewAuthorityForTerminalSession(database, workSessionId, now);
       })();
     },
 

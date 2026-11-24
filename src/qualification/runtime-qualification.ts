@@ -38,6 +38,9 @@ export interface WebUiSubjectMaterial {
   buildId: string;
   toolSurfaceVersion: string;
   provider?: string;
+  settlementMode?: "reviewer_only" | "delivery_scoped_client";
+  returnPathPrincipalId?: string;
+  connectorIdentity?: string;
   browserProfileId?: string;
   browserAuthRevision?: string;
   webuiProjectBindingId?: string;
@@ -46,10 +49,16 @@ export interface WebUiSubjectMaterial {
 }
 
 export function deriveWebUiSubjectFingerprint(material: WebUiSubjectMaterial): string {
+  const settlementMode = material.settlementMode === "delivery_scoped_client"
+    ? "delivery_scoped_client"
+    : undefined;
   return subjectFingerprint("webui_round_trip", {
     buildId: material.buildId,
     toolSurfaceVersion: material.toolSurfaceVersion,
     provider: material.provider?.trim().toLowerCase() || "chatgpt",
+    ...(settlementMode ? { settlementMode } : {}),
+    ...(material.returnPathPrincipalId?.trim() ? { returnPathPrincipalId: material.returnPathPrincipalId.trim() } : {}),
+    ...(material.connectorIdentity?.trim() ? { connectorIdentity: material.connectorIdentity.trim() } : {}),
     browserProfileId: material.browserProfileId,
     browserAuthRevision: material.browserAuthRevision,
     webuiProjectBindingId: material.webuiProjectBindingId,

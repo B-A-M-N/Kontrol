@@ -7,6 +7,7 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import type { BridgeConfig } from "../context.js";
 import { registerMutationAppTool } from "../app-tool.js";
+import { retryableMutationValidationResult } from "../../mutation-receipts.js";
 import { forbidden, isReviewer, reviewerThreadContextId } from "../shared.js";
 import { authorizeWebUiClientApprovalNoticeDelivery, authorizeWebUiTurn } from "../../review-browser/turn-authority.js";
 import { ManualAuthenticationRequiredError } from "../../review-browser/browser-controller.js";
@@ -159,7 +160,7 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
     } catch (error) { return { content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }], isError: true }; }
   });
 
-  registerAppTool(
+  registerMutationAppTool(
     server,
     "acknowledge_human_approval_notice",
     {
@@ -169,6 +170,7 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
         deliveryId: z.string().min(1),
         approvalId: z.string().min(1),
         settlementCapability: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional().describe("Opaque capability included only in the exact browser-delivered human-approval-notice packet. Authorizes notice acknowledgment ONLY (zero policy approval authority)."),
+        clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: {
         deliveryId: z.string(),
@@ -178,11 +180,16 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
       _meta: {},
       annotations: { readOnlyHint: false },
     },
+    config,
     async ({ deliveryId, approvalId, settlementCapability }: { deliveryId: string; approvalId: string; settlementCapability?: string }) => {
+      const retryableValidationError = (text: string) => retryableMutationValidationResult({
+        content: [{ type: "text" as const, text }],
+        isError: true as const,
+      });
       const deliveryScopedClient = config.principalRole === "client" && Boolean(settlementCapability);
-      if (!deliveryScopedClient && !isReviewer(config.principalRole)) return forbidden(config.principalRole, "acknowledge_human_approval_notice");
+      if (!deliveryScopedClient && !isReviewer(config.principalRole)) return retryableMutationValidationResult(forbidden(config.principalRole, "acknowledge_human_approval_notice"));
       if (!config.db || !config.reviewBrowserJobs) {
-        return { content: [{ type: "text" as const, text: "Review browser turn storage is unavailable." }], isError: true };
+        return retryableValidationError("Review browser turn storage is unavailable.");
       }
       let routeEpoch: number;
       if (deliveryScopedClient) {
@@ -195,7 +202,7 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
           allowAlreadySettled: true,
         });
         if (!authz.ok) {
-          return { content: [{ type: "text" as const, text: `${authz.code}: ${authz.message}` }], isError: true };
+          return retryableValidationError(`${authz.code}: ${authz.message}`);
         }
         routeEpoch = authz.envelope.routeEpoch;
       } else {
@@ -208,7 +215,7 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
           allowAlreadySettled: true,
         });
         if (!authz.ok) {
-          return { content: [{ type: "text" as const, text: `${authz.code}: ${authz.message}` }], isError: true };
+          return retryableValidationError(`${authz.code}: ${authz.message}`);
         }
         routeEpoch = authz.routeEpoch;
       }

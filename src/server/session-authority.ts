@@ -395,8 +395,7 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
   }
 
   const label = conversationId(req);
-  const webuiProvider = (() => {
-    if (!verifiedWebUiReviewer) return undefined;
+  const explicitWebUiProvider = (() => {
     const explicit = req.header("x-kontrol-webui-provider")?.trim().toLowerCase();
     if (explicit && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(explicit)) return explicit;
     if (clientPlatformHint) {
@@ -404,8 +403,24 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
       if (/\bchatgpt\b|\bopenai\b/i.test(clientPlatformHint)) return "chatgpt";
       if (/\bclaude\b|\banthropic\b/i.test(clientPlatformHint)) return "claude";
     }
-    return "chatgpt";
+    return undefined;
   })();
+  // Dedicated `webui_reviewer_token` connections default to ChatGPT when no
+  // explicit provider header/hint is present; generic authenticated `client`
+  // connections NEVER default to a provider without positive attribution.
+  const webuiProvider = verifiedWebUiReviewer
+    ? (explicitWebUiProvider ?? "chatgpt")
+    : (!workerClaims && !verifiedReviewer && !verifiedTunnelReviewer && !verifiedOAuthReviewer && authenticatedPrincipalId)
+      ? explicitWebUiProvider
+      : undefined;
+  const connectorHeader = req.header("x-kontrol-connector-id")?.trim();
+  const connectorIdentity = verifiedWebUiReviewer
+    ? `webui-reviewer:${webuiProvider ?? "chatgpt"}`
+    : (connectorHeader && /^[A-Za-z0-9._:@/-]{1,128}$/.test(connectorHeader))
+      ? connectorHeader
+      : authenticatedPrincipalId
+        ? (webuiProvider ? `${authenticatedPrincipalId}@${webuiProvider}` : authenticatedPrincipalId)
+        : undefined;
   const context: ConnectionContext = {
     authenticatedRole: workerClaims
       ? "worker"
@@ -425,7 +440,8 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
               ? "oauth"
               : "anonymous",
     authenticatedPrincipalId,
-    ...(verifiedWebUiReviewer ? { webuiAutomation: true, webuiProvider } : {}),
+    ...(verifiedWebUiReviewer ? { webuiAutomation: true, webuiProvider } : webuiProvider ? { webuiProvider } : {}),
+    ...(connectorIdentity ? { connectorIdentity } : {}),
     ...(trustedOwnerContextId ? { trustedOwnerContextId } : {}),
     ...(reviewerContextId ? { reviewerContextId } : {}),
     ...(reviewerContextScope ? { reviewerContextScope } : {}),

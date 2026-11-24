@@ -12,7 +12,10 @@ import {
   reviewThreadMessages,
   reviewThreads,
   webuiProjectBindings,
+  workSessions,
 } from "../db/schema.js";
+import type { PendingRouteActivation } from "../review-routing/activation-coordinator.js";
+import { TERMINAL_STATUSES } from "../review-workflow.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import { BrowserReadinessError, type BrowserReadiness } from "./chatgpt-page-driver.js";
 import type {
@@ -66,6 +69,10 @@ export interface ReviewTargetCoordinator {
     targetId: string;
     principalId: string;
   }): Promise<ReviewerTabBinding>;
+  bindConversationForActivation(input: {
+    pendingActivation: PendingRouteActivation;
+    targetId: string;
+  }): Promise<ReviewerTabBinding & { boundThreadRevision: number }>;
   requireBindingRecovery(reviewThreadId: string, reason: string): void;
   restoreThread(reviewThreadId: string): Promise<ProviderTurnHandle & { readiness?: { status: "ready" | "generation_active" } }>;
   createFreshTurnTarget(input: {
@@ -95,12 +102,15 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
     }
   }
 
-  async function bindConversation(bindingInput: {
-    profileId: string;
-    reviewThreadId: string;
-    targetId: string;
-    principalId: string;
-  }): Promise<ReviewerTabBinding> {
+  async function bindConversationInternal(
+    bindingInput: {
+      profileId: string;
+      reviewThreadId: string;
+      targetId: string;
+      principalId: string;
+    },
+    pendingActivation?: PendingRouteActivation,
+  ): Promise<ReviewerTabBinding & { boundThreadRevision: number }> {
     let profile = profiles.get(bindingInput.profileId);
     if (!profile || profile.ownerPrincipalId !== bindingInput.principalId) {
       throw new Error("Reviewer browser profile owner authorization failed.");
@@ -110,7 +120,35 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
     const route = database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, thread.routeId)).get();
     const actorAuthorizedForThread = thread.reviewerPrincipalId === bindingInput.principalId
       || (thread.reviewerPrincipalId === "webui-reviewer" && route?.ownerPrincipalId === bindingInput.principalId);
-    if (
+    if (pendingActivation) {
+      // Explicitly authorized pending-activation binding: verify EVERY field of
+      // the pending activation record and reject terminal work sessions.
+      const provider = (route?.webuiProvider?.trim().toLowerCase() || "chatgpt") as WebUiBrowserProviderId;
+      const ws = route
+        ? database.db.select({ status: workSessions.status }).from(workSessions).where(eq(workSessions.id, route.workSessionId)).get()
+        : undefined;
+      if (
+        !route
+        || route.id !== pendingActivation.routeId
+        || route.status !== "paused"
+        || route.routeEpoch !== pendingActivation.routeEpoch
+        || route.revision !== pendingActivation.routeRevision
+        || route.workSessionId !== pendingActivation.workSessionId
+        || route.deliveryTransport !== "native_cdp"
+        || route.browserProfileId !== profile.id
+        || provider !== pendingActivation.provider
+        || thread.id !== pendingActivation.threadId
+        || thread.status !== "paused"
+        || thread.routeEpoch !== pendingActivation.routeEpoch
+        || thread.revision !== pendingActivation.threadRevision
+        || thread.browserProfileId !== profile.id
+        || !actorAuthorizedForThread
+        || !ws
+        || TERMINAL_STATUSES.has(ws.status)
+      ) {
+        throw new Error("Pending route activation is stale, mismatched, or ineligible for browser binding.");
+      }
+    } else if (
       !route
       || route.status !== "active"
       || route.routeEpoch !== thread.routeEpoch
@@ -250,7 +288,23 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
       expectedGeneration: profile.generation,
       status: restored.generationActive ? "busy" : "ready",
     });
+    const nextThreadRevision = thread.revision + 1;
     const committed = database.sqlite.transaction(() => {
+      if (pendingActivation) {
+        // Re-validate pending activation currency inside SQLite before committing binding.
+        const currentRoute = database.db.select().from(reviewRoutes).where(eq(reviewRoutes.id, pendingActivation.routeId)).get();
+        const currentWs = database.db.select({ status: workSessions.status }).from(workSessions).where(eq(workSessions.id, pendingActivation.workSessionId)).get();
+        if (
+          !currentRoute
+          || currentRoute.status !== "paused"
+          || currentRoute.routeEpoch !== pendingActivation.routeEpoch
+          || currentRoute.revision !== pendingActivation.routeRevision
+          || !currentWs
+          || TERMINAL_STATUSES.has(currentWs.status)
+        ) {
+          return "pending_activation_stale" as const;
+        }
+      }
       const activeTurn = database.sqlite.prepare(`select id from review_browser_turns
         where review_thread_id = ? and state in
           ('leased', 'browser_ready', 'dispatching', 'prompt_accepted', 'model_generating', 'generation_finished', 'awaiting_feedback', 'uncertain')
@@ -269,18 +323,24 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
         conversationBindingStatus: "bound",
         conversationBindingAssurance: "browser_observed",
         bindingGeneration: (thread.bindingGeneration ?? 0) + 1,
-        revision: thread.revision + 1,
-      }).where(and(eq(reviewThreads.id, thread.id), eq(reviewThreads.revision, thread.revision))).run();
+        revision: nextThreadRevision,
+      }).where(and(
+        eq(reviewThreads.id, thread.id),
+        eq(reviewThreads.revision, thread.revision),
+        eq(reviewThreads.status, pendingActivation ? "paused" : "active"),
+      )).run();
       if (updated.changes !== 1) return "thread_revision_conflict" as const;
-      const messages = database.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.threadId, thread.id)).all();
-      for (const message of messages) {
-        if (message.status === "queued") {
-          deps.dispatchOutbox?.enqueue({
-            eventType: "reviewer.browser_turn.ready",
-            aggregateId: message.id,
-            aggregateRevision: message.revision,
-            payload: { messageId: message.id, threadId: thread.id, profileId: profile.id, provider: driver.provider, routeEpoch: thread.routeEpoch, revision: message.revision },
-          });
+      if (!pendingActivation) {
+        const messages = database.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.threadId, thread.id)).all();
+        for (const message of messages) {
+          if (message.status === "queued") {
+            deps.dispatchOutbox?.enqueue({
+              eventType: "reviewer.browser_turn.ready",
+              aggregateId: message.id,
+              aggregateRevision: message.revision,
+              payload: { messageId: message.id, threadId: thread.id, profileId: profile.id, provider: driver.provider, routeEpoch: thread.routeEpoch, revision: message.revision },
+            });
+          }
         }
       }
       return "committed" as const;
@@ -288,6 +348,7 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
     if (committed !== "committed") {
       await chrome.cdp.send("Target.detachFromTarget", { sessionId: boundTarget.sessionId }).catch(() => undefined);
       if (committed === "active_turn") throw new Error("Reviewer conversation binding is fenced by an active browser turn.");
+      if (committed === "pending_activation_stale") throw new Error("Pending route activation changed or session became terminal before browser binding committed.");
       throw new Error("Reviewer conversation binding lost its thread revision compare-and-swap.");
     }
     bindings.set(thread.id, boundTarget);
@@ -297,7 +358,32 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
       deps.dispatchOutbox?.resumeSuspended(REVIEW_TURN_EVENT, "profileId", profile.id, AUTH_SUSPENSION_PREFIX);
     }
     deps.dispatchOutbox?.resumeSuspended(REVIEW_TURN_EVENT, "threadId", thread.id, BINDING_SUSPENSION_PREFIX);
+    return { ...binding, boundThreadRevision: nextThreadRevision };
+  }
+
+  async function bindConversation(bindingInput: {
+    profileId: string;
+    reviewThreadId: string;
+    targetId: string;
+    principalId: string;
+  }): Promise<ReviewerTabBinding> {
+    const { boundThreadRevision: _ignored, ...binding } = await bindConversationInternal(bindingInput, undefined);
     return binding;
+  }
+
+  async function bindConversationForActivation(input: {
+    pendingActivation: PendingRouteActivation;
+    targetId: string;
+  }): Promise<ReviewerTabBinding & { boundThreadRevision: number }> {
+    return bindConversationInternal(
+      {
+        profileId: input.pendingActivation.profileId,
+        reviewThreadId: input.pendingActivation.threadId,
+        targetId: input.targetId,
+        principalId: input.pendingActivation.principalId,
+      },
+      input.pendingActivation,
+    );
   }
 
   function requireBindingRecovery(reviewThreadId: string, reason: string): void {
@@ -710,6 +796,7 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
     clearBindingsForProfile,
     clearAllBindings: () => bindings.clear(),
     bindConversation,
+    bindConversationForActivation,
     requireBindingRecovery,
     restoreThread,
     createFreshTurnTarget,

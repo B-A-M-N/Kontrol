@@ -1,13 +1,15 @@
 /**
- * Authoritative provider-scoped WebUI MCP tool-surface assurance state machine.
+ * Authoritative provider- and return-path-scoped WebUI MCP tool-surface
+ * assurance state machine.
  *
  * Extracted from `src/server.ts` so the server composition root wires this
  * authority rather than owning provider-scoped catalog state transitions.
  *
- * Separates three distinct facts honestly per WebUI provider (`chatgpt`, `gemini`, ...):
- *  1. Live/durable authenticated `webui_reviewer_token` `tools/list` discovery (`discovered_current`)
- *  2. Explicit optional Kontrol catalog-ack extension (`qualified` + `explicitCatalogAccepted: true`)
- *  3. Real provider-bound `webui_round_trip` qualification receipt (`qualified` + `qualifiedByReceipt: true`)
+ * Separates distinct facts honestly per `(provider, settlementMode, returnPathIdentity)`:
+ *  1. `returnPathAuthenticated`: authenticated connector/principal observed for the exact return path
+ *  2. `catalogDiscovered` / `catalogCompatible`: exact return path fetched a current compatible `tools/list`
+ *  3. `explicitCatalogAccepted`: optional Kontrol catalog-ack extension accepted
+ *  4. `protocolRoundTripQualified`: real current-build `webui_round_trip` receipt bound to the exact provider + settlementMode + return-path subject
  */
 import { readMcpServerVersion } from "../mcp/tool-logging.js";
 import type { McpSessionState } from "../server/mcp-session-state.js";
@@ -16,12 +18,19 @@ import {
   type DurableWebUiCatalogStore,
   type WebUiCatalogSettlementMode,
 } from "../qualification/webui-catalog-store.js";
+import {
+  resolveReviewReturnPathIdentity,
+  type ReviewReturnPathIdentity,
+} from "./return-path-identity.js";
+import type { ReviewRoutePurpose } from "../review-handoff/route-store.js";
 
+export type { ReviewReturnPathIdentity } from "./return-path-identity.js";
 export type WebUiToolSurfaceAssurance = "qualified" | "discovered_current" | "incompatible" | "unknown";
 
 export interface WebUiToolSurfaceStatus {
   provider: string;
   settlementMode: WebUiCatalogSettlementMode;
+  returnPathIdentity: ReviewReturnPathIdentity;
   assurance: WebUiToolSurfaceAssurance;
   explicitCatalogAccepted: boolean;
   discoveredCurrent: boolean;
@@ -38,6 +47,7 @@ export interface WebUiModernCatalogEvent {
   provider?: string;
   settlementMode?: WebUiCatalogSettlementMode;
   authenticatedPrincipalId?: string;
+  connectorIdentity?: string;
   serverVersion: string;
   serverCatalogSha256?: string;
   toolCount?: number;
@@ -47,18 +57,24 @@ export interface WebUiModernCatalogEvent {
 }
 
 interface ModernWebUiCatalogRecord {
+  authenticatedPrincipalId?: string;
+  connectorIdentity?: string;
   discovered?: {
     status: "discovered_current";
     serverVersion: string;
     serverCatalogSha256: string;
     toolCount: number;
     requiredProtocolToolsPresent: boolean;
+    authenticatedPrincipalId?: string;
+    connectorIdentity?: string;
     observedAt: string;
     observedAtMs: number;
   };
   handshakeStatus?: "accepted" | "rejected";
   handshakeVersion?: string;
   handshakeObservedAtMs?: number;
+  handshakePrincipalId?: string;
+  handshakeConnectorIdentity?: string;
 }
 
 export interface WebUiToolSurfaceAuthorityDeps {
@@ -66,18 +82,33 @@ export interface WebUiToolSurfaceAuthorityDeps {
   effectiveBuildId?: string;
   webuiBrowserProfileId?: string;
   getMcpSessions: () => Iterable<McpSessionState>;
-  hasCurrentWebUiRoundTripReceipt: (currentVersion: string, provider: string) => boolean;
+  hasCurrentWebUiRoundTripReceipt: (
+    currentVersion: string,
+    provider: string,
+    options?: {
+      settlementMode?: WebUiCatalogSettlementMode;
+      authenticatedPrincipalId?: string;
+      connectorIdentity?: string;
+    },
+  ) => boolean;
   resolveWorkSessionProvider: (workSessionId: string) => string | undefined;
   resolveWorkSessionSettlementMode?: (workSessionId: string) => WebUiCatalogSettlementMode | undefined;
   onSurfaceAvailable?: (provider: string) => void;
   discoveryMaxAgeMs?: number;
 }
 
+export interface WebUiToolSurfaceInspectOptions {
+  settlementMode?: WebUiCatalogSettlementMode;
+  purpose?: ReviewRoutePurpose;
+  authenticatedPrincipalId?: string;
+  connectorIdentity?: string;
+}
+
 export interface WebUiToolSurfaceAuthority {
   readonly durableStore: DurableWebUiCatalogStore;
   normalizeProvider(provider?: string): string;
   recordModernCatalogEvent(event: WebUiModernCatalogEvent): void;
-  inspectStatus(provider?: string, options?: { settlementMode?: WebUiCatalogSettlementMode }): WebUiToolSurfaceStatus;
+  inspectStatus(provider?: string, options?: WebUiToolSurfaceInspectOptions): WebUiToolSurfaceStatus;
   checkAssurance(protocol?: string, workSessionId?: string): WebUiToolSurfaceAssurance;
 }
 
@@ -120,11 +151,13 @@ export function createWebUiToolSurfaceAuthority(
   const makeStatus = (
     provider: string,
     settlementMode: WebUiCatalogSettlementMode,
+    returnPathIdentity: ReviewReturnPathIdentity,
     fields: {
       assurance: WebUiToolSurfaceAssurance;
       explicitCatalogAccepted: boolean;
       discoveredCurrent: boolean;
       qualifiedByReceipt: boolean;
+      returnPathAuthenticated: boolean;
       discoverySource: "live_session" | "durable_record" | "none";
     },
   ): WebUiToolSurfaceStatus => {
@@ -132,20 +165,27 @@ export function createWebUiToolSurfaceAuthority(
     return {
       provider,
       settlementMode,
-      ...fields,
+      returnPathIdentity,
+      assurance: fields.assurance,
+      explicitCatalogAccepted: fields.explicitCatalogAccepted,
+      discoveredCurrent: fields.discoveredCurrent,
+      qualifiedByReceipt: fields.qualifiedByReceipt,
       catalogDiscovered,
       catalogCompatible: fields.assurance !== "incompatible" && catalogDiscovered,
-      returnPathAuthenticated: catalogDiscovered,
+      returnPathAuthenticated: fields.returnPathAuthenticated,
       protocolRoundTripQualified: fields.qualifiedByReceipt,
+      discoverySource: fields.discoverySource,
     };
   };
 
   const inspectStatus = (
     provider = "chatgpt",
-    options?: { settlementMode?: WebUiCatalogSettlementMode },
+    options?: WebUiToolSurfaceInspectOptions,
   ): WebUiToolSurfaceStatus => {
     const normProvider = normalizeWebUiProvider(provider);
     const settlementMode = normalizeSettlementMode(options?.settlementMode);
+    const expectedPrincipal = options?.authenticatedPrincipalId?.trim() || undefined;
+    const expectedConnector = options?.connectorIdentity?.trim() || undefined;
     const now = Date.now();
     const currentVersion = readMcpServerVersion();
     const expectedSha = authoritativeCatalog?.version === currentVersion
@@ -155,13 +195,29 @@ export function createWebUiToolSurfaceAuthority(
     const matchingSessions = [...deps.getMcpSessions()].filter((s) => {
       if (s.closed) return false;
       if (settlementMode === "delivery_scoped_client") {
-        return s.authenticatedRole === "client"
-          && Boolean(s.authenticatedPrincipalId?.trim())
-          && (!s.webuiProvider || normalizeWebUiProvider(s.webuiProvider) === normProvider);
+        // An unattributed authenticated client MUST NEVER qualify a provider.
+        const sessionProvider = s.webuiProvider?.trim().toLowerCase();
+        if (
+          s.authenticatedRole !== "client"
+          || !s.authenticatedPrincipalId?.trim()
+          || !sessionProvider
+          || sessionProvider !== normProvider
+        ) {
+          return false;
+        }
+        if (expectedPrincipal && s.authenticatedPrincipalId !== expectedPrincipal) return false;
+        if (expectedConnector && s.connectorIdentity !== expectedConnector) return false;
+        return true;
       }
-      return s.authSource === "webui_reviewer_token"
-        && s.authenticatedPrincipalId === "webui-reviewer"
-        && normalizeWebUiProvider(s.webuiProvider) === normProvider;
+      if (
+        s.authSource !== "webui_reviewer_token"
+        || s.authenticatedPrincipalId !== "webui-reviewer"
+        || normalizeWebUiProvider(s.webuiProvider) !== normProvider
+      ) {
+        return false;
+      }
+      if (expectedConnector && s.connectorIdentity && s.connectorIdentity !== expectedConnector) return false;
+      return true;
     });
     const currentSessions = matchingSessions.filter((s) => !s.toolSurfaceVersion || s.toolSurfaceVersion === currentVersion);
     const handshakes = currentSessions
@@ -169,23 +225,92 @@ export function createWebUiToolSurfaceAuthority(
       .filter((h): h is NonNullable<typeof h> => Boolean(h));
 
     const recentModern = recentModernCatalogByScope.get(recordKey(normProvider, settlementMode)) ?? {};
+    const modernMatchesIdentity = (principalId?: string, connectorId?: string): boolean => {
+      if (settlementMode === "delivery_scoped_client") {
+        if (!principalId?.trim() || principalId === "webui-reviewer") return false;
+      }
+      if (expectedPrincipal && principalId !== expectedPrincipal) return false;
+      if (expectedConnector && connectorId !== expectedConnector) return false;
+      return true;
+    };
+
     const modernHandshakeFresh = Boolean(
       recentModern.handshakeStatus
       && recentModern.handshakeVersion === currentVersion
       && recentModern.handshakeObservedAtMs !== undefined
-      && (now - recentModern.handshakeObservedAtMs) <= discoveryMaxAgeMs,
+      && (now - recentModern.handshakeObservedAtMs) <= discoveryMaxAgeMs
+      && modernMatchesIdentity(recentModern.handshakePrincipalId, recentModern.handshakeConnectorIdentity),
     );
+
+    const durableMatch = durableStore.getMatching({
+      provider: normProvider,
+      settlementMode,
+      buildId: deps.effectiveBuildId,
+      toolSurfaceVersion: currentVersion,
+      expectedCatalogSha256: expectedSha,
+      ...(settlementMode === "reviewer_only"
+        ? { authenticatedPrincipalId: "webui-reviewer" }
+        : expectedPrincipal
+          ? { authenticatedPrincipalId: expectedPrincipal }
+          : {}),
+      ...(expectedConnector ? { connectorIdentity: expectedConnector } : {}),
+      browserProfileId: deps.webuiBrowserProfileId,
+      nowMs: now,
+    });
+
+    const modernDiscovery = recentModern.discovered
+      && (now - recentModern.discovered.observedAtMs) <= discoveryMaxAgeMs
+      && modernMatchesIdentity(
+        recentModern.discovered.authenticatedPrincipalId,
+        recentModern.discovered.connectorIdentity,
+      )
+      ? recentModern.discovered
+      : undefined;
+
+    const observedPrincipal =
+      expectedPrincipal
+      ?? currentSessions[0]?.authenticatedPrincipalId
+      ?? modernDiscovery?.authenticatedPrincipalId
+      ?? durableMatch?.authenticatedPrincipalId;
+    const observedConnector =
+      expectedConnector
+      ?? currentSessions[0]?.connectorIdentity
+      ?? modernDiscovery?.connectorIdentity
+      ?? durableMatch?.connectorIdentity;
+
+    const returnPathIdentity = resolveReviewReturnPathIdentity({
+      provider: normProvider,
+      settlementMode,
+      purpose: options?.purpose,
+      authenticatedPrincipalId: observedPrincipal,
+      connectorIdentity: observedConnector,
+    });
+
+    // Separate authentication fact from catalog discovery fact:
+    // an authenticated session can exist before tools/list is discovered.
+    const returnPathAuthenticated =
+      matchingSessions.length > 0
+      || Boolean(modernDiscovery)
+      || Boolean(modernHandshakeFresh)
+      || Boolean(durableMatch);
+
+    const receiptOptions = {
+      settlementMode,
+      authenticatedPrincipalId: returnPathIdentity.authenticatedPrincipalId || undefined,
+      connectorIdentity: returnPathIdentity.connectorIdentity || undefined,
+    };
 
     // 1. Explicit catalog-ack mismatch ALWAYS remains incompatible for this scope.
     if (
       handshakes.some((h) => h.status === "rejected")
       || (modernHandshakeFresh && recentModern.handshakeStatus === "rejected")
     ) {
-      return makeStatus(normProvider, settlementMode, {
+      return makeStatus(normProvider, settlementMode, returnPathIdentity, {
         assurance: "incompatible",
         explicitCatalogAccepted: false,
         discoveredCurrent: false,
         qualifiedByReceipt: false,
+        returnPathAuthenticated,
         discoverySource: "none",
       });
     }
@@ -198,11 +323,6 @@ export function createWebUiToolSurfaceAuthority(
         recentAtMs: Math.max(s.toolCatalogDiscovery!.observedAtMs, s.lastTransportActivityAt),
       }))
       .filter((entry) => (now - entry.recentAtMs) <= discoveryMaxAgeMs);
-
-    const modernDiscovery = recentModern.discovered
-      && (now - recentModern.discovered.observedAtMs) <= discoveryMaxAgeMs
-      ? recentModern.discovered
-      : undefined;
 
     const allRecentDiscoveries = [
       ...statefulDiscoveries.map((e) => e.discovery),
@@ -217,11 +337,12 @@ export function createWebUiToolSurfaceAuthority(
           || (expectedSha !== undefined && d.serverCatalogSha256 !== expectedSha),
       )
     ) {
-      return makeStatus(normProvider, settlementMode, {
+      return makeStatus(normProvider, settlementMode, returnPathIdentity, {
         assurance: "incompatible",
         explicitCatalogAccepted: false,
         discoveredCurrent: false,
         qualifiedByReceipt: false,
+        returnPathAuthenticated,
         discoverySource: "none",
       });
     }
@@ -231,11 +352,12 @@ export function createWebUiToolSurfaceAuthority(
       handshakes.some((h) => h.status === "accepted")
       || (modernHandshakeFresh && recentModern.handshakeStatus === "accepted")
     ) {
-      return makeStatus(normProvider, settlementMode, {
+      return makeStatus(normProvider, settlementMode, returnPathIdentity, {
         assurance: "qualified",
         explicitCatalogAccepted: true,
         discoveredCurrent: true,
         qualifiedByReceipt: false,
+        returnPathAuthenticated: true,
         discoverySource: "live_session",
       });
     }
@@ -249,43 +371,36 @@ export function createWebUiToolSurfaceAuthority(
         && (expectedSha === undefined || d.serverCatalogSha256 === expectedSha),
     );
     if (hasCurrentDiscovery) {
-      const receiptQualified = deps.hasCurrentWebUiRoundTripReceipt(currentVersion, normProvider);
-      return makeStatus(normProvider, settlementMode, {
+      const receiptQualified = deps.hasCurrentWebUiRoundTripReceipt(currentVersion, normProvider, receiptOptions);
+      return makeStatus(normProvider, settlementMode, returnPathIdentity, {
         assurance: receiptQualified ? "qualified" : "discovered_current",
         explicitCatalogAccepted: false,
         discoveredCurrent: true,
         qualifiedByReceipt: receiptQualified,
+        returnPathAuthenticated: true,
         discoverySource: "live_session",
       });
     }
 
-    // 5. Durable restart-safe catalog discovery (exact buildId + toolSurfaceVersion + provider + settlementMode match).
-    const durableMatch = durableStore.getMatching({
-      provider: normProvider,
-      settlementMode,
-      buildId: deps.effectiveBuildId,
-      toolSurfaceVersion: currentVersion,
-      expectedCatalogSha256: expectedSha,
-      ...(settlementMode === "reviewer_only" ? { authenticatedPrincipalId: "webui-reviewer" } : {}),
-      browserProfileId: deps.webuiBrowserProfileId,
-      nowMs: now,
-    });
+    // 5. Durable restart-safe catalog discovery (exact buildId + toolSurfaceVersion + provider + settlementMode + return-path identity).
     if (durableMatch) {
-      const receiptQualified = deps.hasCurrentWebUiRoundTripReceipt(currentVersion, normProvider);
-      return makeStatus(normProvider, settlementMode, {
+      const receiptQualified = deps.hasCurrentWebUiRoundTripReceipt(currentVersion, normProvider, receiptOptions);
+      return makeStatus(normProvider, settlementMode, returnPathIdentity, {
         assurance: receiptQualified ? "qualified" : "discovered_current",
         explicitCatalogAccepted: false,
         discoveredCurrent: true,
         qualifiedByReceipt: receiptQualified,
+        returnPathAuthenticated: true,
         discoverySource: "durable_record",
       });
     }
 
-    return makeStatus(normProvider, settlementMode, {
+    return makeStatus(normProvider, settlementMode, returnPathIdentity, {
       assurance: "unknown",
       explicitCatalogAccepted: false,
       discoveredCurrent: false,
       qualifiedByReceipt: false,
+      returnPathAuthenticated,
       discoverySource: "none",
     });
   };
@@ -294,9 +409,27 @@ export function createWebUiToolSurfaceAuthority(
     durableStore,
     normalizeProvider: normalizeWebUiProvider,
     recordModernCatalogEvent(event) {
-      const normProvider = normalizeWebUiProvider(event.provider);
       const settlementMode = normalizeSettlementMode(event.settlementMode);
+      // Delivery-scoped client discovery REQUIRES explicit positive provider
+      // attribution and an authenticated non-reviewer client principal.
+      if (settlementMode === "delivery_scoped_client") {
+        if (
+          !event.provider?.trim()
+          || !event.authenticatedPrincipalId?.trim()
+          || event.authenticatedPrincipalId.trim() === "webui-reviewer"
+        ) {
+          return;
+        }
+      }
+      const normProvider = normalizeWebUiProvider(event.provider);
+      const principalId = event.authenticatedPrincipalId?.trim() || "webui-reviewer";
+      const connectorIdentity = event.connectorIdentity?.trim()
+        || (settlementMode === "reviewer_only"
+          ? `webui-reviewer:${normProvider}`
+          : `${principalId}@${normProvider}`);
       const providerRecord = getOrCreateRecord(normProvider, settlementMode);
+      providerRecord.authenticatedPrincipalId = principalId;
+      providerRecord.connectorIdentity = connectorIdentity;
       if (event.kind === "discovered_current" && event.serverCatalogSha256 && event.toolCount !== undefined) {
         if (event.requiredProtocolToolsPresent && settlementMode === "reviewer_only") {
           recordCatalogReference(event.serverVersion, event.serverCatalogSha256, event.toolCount);
@@ -307,6 +440,8 @@ export function createWebUiToolSurfaceAuthority(
           serverCatalogSha256: event.serverCatalogSha256,
           toolCount: event.toolCount,
           requiredProtocolToolsPresent: Boolean(event.requiredProtocolToolsPresent),
+          authenticatedPrincipalId: principalId,
+          connectorIdentity,
           observedAt: event.observedAt,
           observedAtMs: event.observedAtMs,
         };
@@ -320,7 +455,8 @@ export function createWebUiToolSurfaceAuthority(
               serverCatalogSha256: event.serverCatalogSha256,
               toolCount: event.toolCount,
               requiredProtocolToolsPresent: true,
-              authenticatedPrincipalId: event.authenticatedPrincipalId?.trim() || "webui-reviewer",
+              authenticatedPrincipalId: principalId,
+              connectorIdentity,
               ...(deps.webuiBrowserProfileId ? { browserProfileId: deps.webuiBrowserProfileId } : {}),
               observedAt: event.observedAt,
               observedAtMs: event.observedAtMs,
@@ -332,6 +468,8 @@ export function createWebUiToolSurfaceAuthority(
         providerRecord.handshakeStatus = event.kind === "handshake_accepted" ? "accepted" : "rejected";
         providerRecord.handshakeVersion = event.serverVersion;
         providerRecord.handshakeObservedAtMs = event.observedAtMs;
+        providerRecord.handshakePrincipalId = principalId;
+        providerRecord.handshakeConnectorIdentity = connectorIdentity;
         if (event.kind === "handshake_accepted") {
           deps.onSurfaceAvailable?.(normProvider);
         }

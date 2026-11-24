@@ -32,6 +32,7 @@ export interface DurableWebUiCatalogDiscovery {
   toolCount: number;
   requiredProtocolToolsPresent: boolean;
   authenticatedPrincipalId: string;
+  connectorIdentity?: string;
   browserProfileId?: string;
   observedAt: string;
   observedAtMs: number;
@@ -55,6 +56,7 @@ export interface DurableWebUiCatalogStore {
     toolSurfaceVersion: string;
     expectedCatalogSha256?: string;
     authenticatedPrincipalId?: string;
+    connectorIdentity?: string;
     browserProfileId?: string;
     maxAgeMs?: number;
     nowMs?: number;
@@ -176,8 +178,14 @@ export function createDurableWebUiCatalogStore(stateDir: string): DurableWebUiCa
       if (mode === "reviewer_only") {
         const expectedPrincipal = input.authenticatedPrincipalId ?? "webui-reviewer";
         if (entry.authenticatedPrincipalId !== expectedPrincipal) return undefined;
-      } else if (input.authenticatedPrincipalId && entry.authenticatedPrincipalId !== input.authenticatedPrincipalId) {
-        return undefined;
+      } else {
+        if (!entry.authenticatedPrincipalId?.trim() || entry.authenticatedPrincipalId === "webui-reviewer") return undefined;
+        if (input.authenticatedPrincipalId && entry.authenticatedPrincipalId !== input.authenticatedPrincipalId) {
+          return undefined;
+        }
+        if (input.connectorIdentity && entry.connectorIdentity !== input.connectorIdentity) {
+          return undefined;
+        }
       }
       if (input.expectedCatalogSha256 && entry.serverCatalogSha256 !== input.expectedCatalogSha256) {
         return undefined;

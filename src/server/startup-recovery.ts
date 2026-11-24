@@ -16,6 +16,7 @@ import { createSupervisorRuns } from "../supervisor-runs.js";
 
 import { createPolicyEngine } from "../policy.js";
 import { isActionableReviewerContext } from "../review-routing/defaults.js";
+import { closeReviewAuthorityForTerminalSession } from "../review-routing/terminal-cleanup.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
 
 type ApprovalRequestManager = ReturnType<typeof createApprovalRequestManager>;
@@ -145,64 +146,8 @@ export function reconcileTerminalWorkSessionRoutesPage(
   const now = new Date().toISOString();
   for (const row of rows) {
     const changed = db.sqlite.transaction(() => {
-      const routeRes = db.sqlite.prepare(`
-        update review_routes
-           set status = 'closed',
-               route_epoch = route_epoch + 1,
-               revision = revision + 1,
-               updated_at = ?
-         where id = ? and status in ('active', 'paused') and revision = ?
-      `).run(now, row.id, row.revision);
-      if (routeRes.changes !== 1) return false;
-
-      db.sqlite.prepare(`
-        update review_threads
-           set status = 'closed',
-               revision = revision + 1
-         where route_id = ? and status != 'closed'
-      `).run(row.id);
-
-      db.sqlite.prepare(`
-        update review_thread_activations
-           set revoked_at = coalesce(revoked_at, ?)
-         where route_id = ? and revoked_at is null
-      `).run(now, row.id);
-
-      db.sqlite.prepare(`
-        update review_handoffs
-           set status = 'closed',
-               claimed_by_principal_id = null,
-               claimed_by_owner_context_id = null,
-               claim_expires_at = null,
-               completed_at = coalesce(completed_at, ?),
-               revision = revision + 1
-         where route_id = ? and status not in ('closed', 'feedback_committed')
-      `).run(now, row.id);
-
-      db.sqlite.prepare(`
-        update review_thread_messages
-           set status = 'superseded',
-               revision = revision + 1,
-               updated_at = ?
-         where work_session_id = ? and status in ('queued', 'presenting', 'presented')
-      `).run(now, row.work_session_id);
-
-      db.sqlite.prepare(`
-        update review_browser_turns
-           set state = 'superseded',
-               lease_token_sha256 = null,
-               lease_expires_at = null
-         where review_thread_id in (select id from review_threads where route_id = ?)
-           and state in ('leased', 'browser_ready', 'dispatching', 'prompt_accepted', 'model_generating', 'generation_finished', 'awaiting_feedback', 'uncertain')
-      `).run(row.id);
-
-      db.sqlite.prepare(`
-        update policy_approval_grants
-           set revoked_at = coalesce(revoked_at, ?)
-         where scope = 'work_session' and scope_id = ? and revoked_at is null
-      `).run(now, row.work_session_id);
-
-      return true;
+      const summary = closeReviewAuthorityForTerminalSession(db, row.work_session_id, now);
+      return summary.closedRoutes > 0;
     })();
 
     if (changed) {
@@ -225,6 +170,19 @@ export function reconcileTerminalWorkSessionRoutesPage(
   return { examined: rows.length, reconciled, ...(rows.length === limit && last ? { nextAfterId: last.id } : {}) };
 }
 
+export interface UnroutedSessionClassification {
+  workSessionId: string;
+  workspaceSessionId: string;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+  latestRunStatus?: string;
+  latestSubmissionStatus?: string;
+  openContinuations: number;
+  holdsWorkspaceLease: boolean;
+  recoverability: "awaiting_human_review" | "active_leased_worker" | "recoverable_attach_route" | "stale_unowned";
+}
+
 export interface WorkflowLifecycleRecoveryReport {
   activeRoutesOnTerminalSessions: number;
   pausedRoutesNeedingRecovery: number;
@@ -235,14 +193,17 @@ export interface WorkflowLifecycleRecoveryReport {
     awaitingReview: number;
     inProgress: number;
     oldestCreatedAt?: string;
+    sample: UnroutedSessionClassification[];
   };
 }
 
 /**
  * Read-only diagnostic projection of workflow lifecycle consistency.
- * Never mutates or cancels non-terminal historical sessions.
+ * Classifies unrouted non-terminal historical sessions by execution ownership,
+ * submission state, continuation, workspace lease, and recoverability without
+ * blindly mutating or cancelling them.
  */
-export function inspectWorkflowLifecycleRecovery(db: DatabaseHandle): WorkflowLifecycleRecoveryReport {
+export function inspectWorkflowLifecycleRecovery(db: DatabaseHandle, sampleLimit = 50): WorkflowLifecycleRecoveryReport {
   const terminalList = [...TERMINAL_STATUSES];
   const placeholders = terminalList.map(() => "?").join(", ");
   const activeRoutesOnTerminalSessions = (db.sqlite.prepare(`
@@ -293,6 +254,55 @@ export function inspectWorkflowLifecycleRecovery(db: DatabaseHandle): WorkflowLi
     oldestCreatedAt: string | null;
   };
 
+  const sampleRows = db.sqlite.prepare(`
+    select ws.id, ws.workspace_session_id as workspaceSessionId, ws.status,
+           ws.created_at as createdAt, ws.updated_at as updatedAt,
+           (select ar.status from acp_runs ar where ar.work_session_id = ws.id order by ar.created_at desc limit 1) as latestRunStatus,
+           (select rs.status from work_session_submissions rs where rs.work_session_id = ws.id order by rs.submission_number desc limit 1) as latestSubmissionStatus,
+           (select count(*) from continuations c where c.session_id = ws.id and c.status in ('pending', 'claimed')) as openContinuations,
+           (select count(*) from workspace_leases wl where wl.work_session_id = ws.id) as activeLeases
+      from work_sessions ws
+      left join review_routes rr on rr.work_session_id = ws.id
+     where ws.status not in (${placeholders})
+       and rr.id is null
+     order by ws.updated_at desc
+     limit ?
+  `).all(...terminalList, sampleLimit) as Array<{
+    id: string;
+    workspaceSessionId: string;
+    status: string;
+    createdAt: string;
+    updatedAt: string;
+    latestRunStatus: string | null;
+    latestSubmissionStatus: string | null;
+    openContinuations: number;
+    activeLeases: number;
+  }>;
+
+  const sample: UnroutedSessionClassification[] = sampleRows.map((row) => {
+    const holdsWorkspaceLease = row.activeLeases > 0;
+    const recoverability: UnroutedSessionClassification["recoverability"] =
+      row.status === "awaiting_review" && row.latestSubmissionStatus === "pending"
+        ? "awaiting_human_review"
+        : holdsWorkspaceLease && (row.latestRunStatus === "running" || row.latestRunStatus === "dispatched")
+          ? "active_leased_worker"
+          : row.openContinuations > 0 || row.latestSubmissionStatus === "pending"
+            ? "recoverable_attach_route"
+            : "stale_unowned";
+    return {
+      workSessionId: row.id,
+      workspaceSessionId: row.workspaceSessionId,
+      status: row.status,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      ...(row.latestRunStatus ? { latestRunStatus: row.latestRunStatus } : {}),
+      ...(row.latestSubmissionStatus ? { latestSubmissionStatus: row.latestSubmissionStatus } : {}),
+      openContinuations: row.openContinuations,
+      holdsWorkspaceLease,
+      recoverability,
+    };
+  });
+
   return {
     activeRoutesOnTerminalSessions,
     pausedRoutesNeedingRecovery,
@@ -303,6 +313,7 @@ export function inspectWorkflowLifecycleRecovery(db: DatabaseHandle): WorkflowLi
       awaitingReview: unrouted.awaitingReview ?? 0,
       inProgress: unrouted.inProgress ?? 0,
       ...(unrouted.oldestCreatedAt ? { oldestCreatedAt: unrouted.oldestCreatedAt } : {}),
+      sample,
     },
   };
 }

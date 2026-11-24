@@ -60,7 +60,9 @@ export const supervisedMissionOptionsSchema = z.object({
   decisionMode: z.enum(["deterministic", "webui_guarded", "cloud_guarded"]).optional().transform((value) =>
     value === "cloud_guarded" ? "webui_guarded" as const : value,
   ),
+  webuiProvider: z.string().min(1).optional().describe("WebUI provider for webui_guarded supervision (e.g. chatgpt or gemini)."),
   webuiConversationMode: z.enum(["isolated_review", "persistent_project_thread", "pinned_conversation"]).optional().describe("Conversation mode for WebUI review routing. Omit to let the canonical workspace/Project resolver select persistent_project_thread for verified bound Projects or isolated_review when unbound."),
+  webuiSettlementMode: z.enum(["reviewer_only", "delivery_scoped_client"]).optional().describe("Settlement mode for the WebUI supervisor transport return path. Omit to inherit configured return-path settlement mode."),
   pinnedTargetId: z.string().min(1).optional().describe("Required when webuiConversationMode is pinned_conversation: exact browser targetId of the verified Project conversation to bind before worker dispatch."),
   workflowMode: z.enum(["direct", "kontrol_enforced"]).optional(),
 }).superRefine((data, ctx) => {

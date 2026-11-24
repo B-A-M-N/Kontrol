@@ -80,11 +80,23 @@ try {
   const existingSupervisor = createUpdateFixture("wsess-route-update-supervisor", {
     purpose: "supervisor_transport", deliveryTransport: "native_cdp", browserProfileId: "supervisor-profile",
   });
-  assert.throws(() => routes.configure({
+  const updatedSupervisor = routes.configure({
     workSessionId: existingSupervisor.workSessionId, ownerPrincipalId: "user-a", ownerContextId: "owner-a",
     enabled: true, mode: "isolated_review", maxReviewRounds: 2,
     settlementMode: "delivery_scoped_client", expectedRevision: existingSupervisor.revision,
-  }), /delivery_scoped_client settlement requires native_cdp delivery and review_loop purpose/i, "supervisor routes remain ineligible");
+  });
+  assert.equal(updatedSupervisor.purpose, "supervisor_transport");
+  assert.equal(updatedSupervisor.settlementMode, "delivery_scoped_client", "native_cdp supervisor_transport routes are eligible for delivery_scoped_client settlement");
+  assert.throws(() => routes.createHandoff({
+    routeId: updatedSupervisor.id,
+    workSessionId: updatedSupervisor.workSessionId,
+    submissionId: "sub-sup-forbidden",
+    reviewEpoch: 1,
+    snapshotKind: "git",
+    snapshotRef: "ref-sup-forbidden",
+    diffSha256: "f".repeat(64),
+    roundNumber: 1,
+  }), /purpose="review_loop"/i, "supervisor_transport routes still forbid ordinary review handoffs");
   const existingGemini = createUpdateFixture("wsess-route-update-gemini", {
     deliveryTransport: "mcp_app", webuiProvider: "gemini",
   });
@@ -129,7 +141,7 @@ try {
   assert.equal(futureGeminiRoute.settlementMode, "delivery_scoped_client", "providers declaring both implemented capabilities become eligible without provider-name checks");
   for (const [workSessionId, invalid] of [
     ["wsess-client-route-mcp", { deliveryTransport: "mcp_app" }],
-    ["wsess-client-route-supervisor", { purpose: "supervisor_transport" }],
+    ["wsess-client-route-manual", { deliveryTransport: "manual" }],
   ] as const) {
     db.sqlite.prepare("insert into work_sessions (id, workspace_session_id, submitted_by, status, created_at, updated_at) values (?, 'ws-route', 'tester', 'in_progress', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run(workSessionId);
     assert.throws(() => routes.configure({
@@ -137,7 +149,7 @@ try {
       enabled: true, mode: "isolated_review", maxReviewRounds: 2,
       purpose: "review_loop", deliveryTransport: "native_cdp", browserProfileId: "chatgpt-reviewer",
       settlementMode: "delivery_scoped_client", ...invalid,
-    }), /delivery_scoped_client settlement requires native_cdp delivery and review_loop purpose/i);
+    }), /delivery_scoped_client settlement requires native_cdp delivery with review_loop or supervisor_transport purpose/i);
   }
 
   // P0 invariant: active mcp_app route without an active current-epoch thread

@@ -30,7 +30,9 @@ export interface BeginMissionInput {
   autonomyMode?: AutonomyMode;
   approvalMode?: ApprovalMode;
   decisionMode?: SupervisorDecisionMode;
+  webuiProvider?: import("../webui-projects/types.js").WebUiProjectProvider;
   webuiConversationMode?: import("../webui-projects/types.js").WebUiConversationMode;
+  webuiSettlementMode?: "reviewer_only" | "delivery_scoped_client";
   pinnedTargetId?: string;
   workflowMode?: "direct" | "kontrol_enforced";
   workOrder?: WorkOrderInput;

@@ -51,6 +51,8 @@ export interface KontrolUserConfig {
   acpKnownAgents?: Array<{ name: string; url: string; description?: string }>;
   /** Default reviewer Chrome profile ID for WebUI-guarded supervision (P0). */
   webuiBrowserProfileId?: string;
+  /** Default settlement mode for native_cdp WebUI supervision routes ("reviewer_only" | "delivery_scoped_client"). */
+  webuiSettlementMode?: "reviewer_only" | "delivery_scoped_client";
   /** Optional user-data-dir of an already-running official Chrome with loopback DevToolsActivePort (attach-only, never closes Chrome). */
   reviewBrowserAttachUserDataDir?: string;
   /** Default supervisor decision mode ("deterministic" | "webui_guarded"). */

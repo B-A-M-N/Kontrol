@@ -17,6 +17,7 @@ import {
 } from "./context.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { registerMutationAppTool } from "./app-tool.js";
+import { retryableMutationValidationResult } from "../mutation-receipts.js";
 import { forbidden, isReviewer, requireWorkSessionMutation, workspaceAppModelAndAppMeta } from "./shared.js";
 import { parseCloudSupervisorDecision } from "../supervisor-model/schema.js";
 import { CLOUD_SUPERVISOR_SYSTEM_INSTRUCTIONS } from "../supervisor-model/packet.js";
@@ -201,17 +202,26 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
     },
     config,
     async (input) => {
+      const retryableValidationError = (text: string) => retryableMutationValidationResult({
+        content: [{ type: "text" as const, text }],
+        isError: true as const,
+      });
+
+      // Phase 1 (Pre-commit): authenticate exact delivery, validate structure,
+      // check phase guard, and verify canonical input delivery BEFORE any durable
+      // mutation. All pre-commit rejections are marked retryable so a corrected
+      // follow-up call on the same deliveryId is never poisoned by the receipt.
       const deliveryScopedClient = config.principalRole === "client" && Boolean(input.settlementCapability);
-      if (!deliveryScopedClient && !isReviewer(config.principalRole)) return forbidden(config.principalRole, "submit_supervisor_decision");
+      if (!deliveryScopedClient && !isReviewer(config.principalRole)) return retryableMutationValidationResult(forbidden(config.principalRole, "submit_supervisor_decision"));
       if (!config.modelDecisions) {
-        return { content: [{ type: "text" as const, text: "Supervisor decision store is unavailable." }], isError: true };
+        return retryableValidationError("Supervisor decision store is unavailable.");
       }
       const existing = config.modelDecisions.getById(input.decisionId);
       if (!existing) {
-        return { content: [{ type: "text" as const, text: `Supervisor decision ${input.decisionId} was not found.` }], isError: true };
+        return retryableValidationError(`Supervisor decision ${input.decisionId} was not found.`);
       }
       if (!config.db) {
-        return { content: [{ type: "text" as const, text: "Database handle is required for WebUI turn authority." }], isError: true };
+        return retryableValidationError("Database handle is required for WebUI turn authority.");
       }
 
       // P0-2 (fresh context authority): authorize the exact durable browser turn.
@@ -229,7 +239,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
           allowAlreadySettled: existing.dispatchState === "completed",
         });
         if (!auth.ok) {
-          return { content: [{ type: "text" as const, text: `Forbidden (${auth.code}): ${auth.message}` }], isError: true };
+          return retryableValidationError(`Forbidden (${auth.code}): ${auth.message}`);
         }
         authorizedAttemptId = auth.envelope.attemptId;
         authorizedRouteEpoch = auth.envelope.routeEpoch;
@@ -244,7 +254,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
           allowAlreadySettled: existing.dispatchState === "completed",
         });
         if (!turn.ok) {
-          return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true };
+          return retryableValidationError(`Forbidden (${turn.code}): ${turn.message}`);
         }
         authorizedAttemptId = turn.attemptId;
         authorizedRouteEpoch = turn.routeEpoch;
@@ -252,7 +262,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
 
       // Exact state binding: reject stale tabs, wrong submissions, or superseded decisions.
       if (existing.dispatchState === "superseded") {
-        return { content: [{ type: "text" as const, text: `Supervisor decision ${input.decisionId} is already superseded.` }], isError: true };
+        return retryableValidationError(`Supervisor decision ${input.decisionId} is already superseded.`);
       }
       if (
         existing.inputSha256 !== input.inputSha256
@@ -260,7 +270,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
         || existing.submissionId !== input.submissionId
         || existing.reviewEpoch !== input.reviewEpoch
       ) {
-        return { content: [{ type: "text" as const, text: `Supervisor decision ${input.decisionId} binding mismatch (inputSha256, revision, submissionId, or reviewEpoch does not match).` }], isError: true };
+        return retryableValidationError(`Supervisor decision ${input.decisionId} binding mismatch (inputSha256, revision, submissionId, or reviewEpoch does not match).`);
       }
 
       const parsed = parseCloudSupervisorDecision({
@@ -274,7 +284,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
         uncertainty: input.uncertainty ?? [],
       });
       if (!parsed.ok) {
-        return { content: [{ type: "text" as const, text: parsed.message }], isError: true };
+        return retryableValidationError(parsed.message);
       }
 
       const responseSha256 = createHash("sha256").update(JSON.stringify(parsed.decision)).digest("hex");
@@ -288,6 +298,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
             structuredContent: { status: "duplicate" as const, decisionId: existing.id, workSessionId: existing.workSessionId, decision: parsed.decision.decision },
           };
         }
+        // Post-commit conflicting content is NOT retryable — finalize as conflict.
         return { content: [{ type: "text" as const, text: `Supervisor decision ${existing.id} was already committed with different content.` }], isError: true };
       }
 
@@ -301,7 +312,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
         mutation: "semantic_decision",
       });
       if (!phaseDecision.allowed) {
-        return { content: [{ type: "text" as const, text: `Forbidden (${phaseDecision.code}): ${phaseDecision.reason}` }], isError: true };
+        return retryableValidationError(`Forbidden (${phaseDecision.code}): ${phaseDecision.reason}`);
       }
 
       // P0-4: Automatic approval recommendation requires durable canonical input
@@ -311,13 +322,9 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
           existing.inputDeliveredSha256 !== existing.inputSha256
           || existing.inputDeliveryAttemptId !== authorizedAttemptId
         ) {
-          return {
-            content: [{
-              type: "text" as const,
-              text: `Approval rejected (fail-closed): exact canonical input was not durably delivered for delivery ${authorizedAttemptId}. Call get_supervisor_decision_input first.`,
-            }],
-            isError: true,
-          };
+          return retryableValidationError(
+            `Approval rejected (fail-closed): exact canonical input was not durably delivered for delivery ${authorizedAttemptId}. Call get_supervisor_decision_input first.`,
+          );
         }
       }
 
@@ -333,7 +340,8 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
         return { content: [{ type: "text" as const, text: `Supervisor decision ${input.decisionId} is stale: mission state has already advanced.` }], isError: true };
       }
 
-      // P0-3: Atomic compare-and-swap decision commit.
+      // Phase 2 (Authoritative commit): atomic compare-and-swap decision commit.
+      // Any post-commit failure is NEVER marked retryable.
       const commitResult = config.modelDecisions.commitDecision({
         id: existing.id,
         expectedStates: ["pending", "dispatched"],
@@ -351,7 +359,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
         return { content: [{ type: "text" as const, text: `Conflict: supervisor decision ${existing.id} was already committed with different content.` }], isError: true };
       }
       if (commitResult.status !== "committed") {
-        return { content: [{ type: "text" as const, text: `Supervisor decision ${existing.id} could not be committed (state: ${commitResult.status}).` }], isError: true };
+        return retryableValidationError(`Supervisor decision ${existing.id} could not be committed (state: ${commitResult.status}).`);
       }
 
       // Settle any active WebUI browser turn for this decision and close its

@@ -72,6 +72,10 @@ export interface ReviewerBrowserController {
     targets: Array<{ targetId: string; url: string; title: string }>;
   }>;
   bindConversation(input: { profileId: string; reviewThreadId: string; targetId: string; principalId: string }): Promise<ReviewerTabBinding>;
+  bindConversationForActivation(input: {
+    pendingActivation: import("../review-routing/activation-coordinator.js").PendingRouteActivation;
+    targetId: string;
+  }): Promise<ReviewerTabBinding & { boundThreadRevision: number }>;
   requireBindingRecovery(reviewThreadId: string, reason: string): void;
   restoreThread(reviewThreadId: string): Promise<ProviderTurnHandle & { readiness?: { status: "ready" | "generation_active" } }>;
   createFreshTurnTarget(input: {
@@ -174,6 +178,7 @@ export function createReviewerBrowserController(input: {
     beginManualAuthentication: auth.beginManualAuthentication,
     completeManualAuthentication: auth.completeManualAuthentication,
     bindConversation: targetCoordinator.bindConversation,
+    bindConversationForActivation: targetCoordinator.bindConversationForActivation,
     requireBindingRecovery: targetCoordinator.requireBindingRecovery,
     restoreThread: targetCoordinator.restoreThread,
     createFreshTurnTarget: targetCoordinator.createFreshTurnTarget,

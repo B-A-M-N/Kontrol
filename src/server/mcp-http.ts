@@ -1059,6 +1059,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 approvalCorrelationId: connectionContext.reviewerContextId,
                 workSessionId: connectionContext.workSessionId,
                 ...(connectionContext.webuiProvider ? { webuiProvider: connectionContext.webuiProvider } : {}),
+                ...(connectionContext.connectorIdentity ? { connectorIdentity: connectionContext.connectorIdentity } : {}),
                 createdAt: Date.now(),
                 lastTransportActivityAt: Date.now(),
                 lastApplicationActivityAt: Date.now(),
@@ -1278,6 +1279,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 provider: eventProvider,
                 settlementMode: "reviewer_only",
                 authenticatedPrincipalId: state.authenticatedPrincipalId,
+                connectorIdentity: state.connectorIdentity,
                 serverVersion: discovery.serverVersion,
                 serverCatalogSha256: discovery.serverCatalogSha256,
                 toolCount: discovery.toolCount,
@@ -1290,12 +1292,15 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               discovery.requiredProtocolToolsPresent
               && state.authenticatedRole === "client"
               && Boolean(state.authenticatedPrincipalId?.trim())
+              && Boolean(state.webuiProvider?.trim())
             ) {
+              const clientProvider = state.webuiProvider!.trim().toLowerCase();
               deps.onWebUiModernCatalogEvent?.({
                 kind: "discovered_current",
-                provider: eventProvider,
+                provider: clientProvider,
                 settlementMode: "delivery_scoped_client",
                 authenticatedPrincipalId: state.authenticatedPrincipalId,
+                connectorIdentity: state.connectorIdentity,
                 serverVersion: discovery.serverVersion,
                 serverCatalogSha256: discovery.serverCatalogSha256,
                 toolCount: discovery.toolCount,
@@ -1303,7 +1308,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 observedAt: discovery.observedAt,
                 observedAtMs,
               });
-              deps.onWebUiToolSurfaceQualified?.(eventProvider);
+              deps.onWebUiToolSurfaceQualified?.(clientProvider);
             }
             logEvent(config.logging, "info", "mcp_tool_catalog_discovered", {
               sessionIdPrefix: sessionIdPrefix(catalogSessionId),

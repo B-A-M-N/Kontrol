@@ -263,6 +263,28 @@ export async function handleModernMcpHttpRequest(
             deps.onWebUiModernCatalogEvent?.({
               kind: "discovered_current",
               provider: connectionContext.webuiProvider || "chatgpt",
+              settlementMode: "reviewer_only",
+              authenticatedPrincipalId: connectionContext.authenticatedPrincipalId,
+              connectorIdentity: connectionContext.connectorIdentity,
+              serverVersion: discovery.serverVersion,
+              serverCatalogSha256: discovery.serverCatalogSha256,
+              toolCount: discovery.toolCount,
+              requiredProtocolToolsPresent: discovery.requiredProtocolToolsPresent,
+              observedAt: discovery.observedAt,
+              observedAtMs: Date.now(),
+            });
+          } else if (
+            discovery.requiredProtocolToolsPresent
+            && connectionContext.authenticatedRole === "client"
+            && Boolean(connectionContext.authenticatedPrincipalId?.trim())
+            && Boolean(connectionContext.webuiProvider?.trim())
+          ) {
+            deps.onWebUiModernCatalogEvent?.({
+              kind: "discovered_current",
+              provider: connectionContext.webuiProvider!.trim().toLowerCase(),
+              settlementMode: "delivery_scoped_client",
+              authenticatedPrincipalId: connectionContext.authenticatedPrincipalId,
+              connectorIdentity: connectionContext.connectorIdentity,
               serverVersion: discovery.serverVersion,
               serverCatalogSha256: discovery.serverCatalogSha256,
               toolCount: discovery.toolCount,

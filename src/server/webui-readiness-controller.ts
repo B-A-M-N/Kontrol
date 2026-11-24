@@ -36,7 +36,15 @@ export interface WebUiReadinessControllerDeps {
   effectiveBuildId?: string;
   workspaceAppBuildId?: string;
   currentToolSurfaceVersion: () => string;
-  currentWebUiSubjectMaterial: (provider?: string, workspaceSessionId?: string) => WebUiSubjectMaterial;
+  currentWebUiSubjectMaterial: (
+    provider?: string,
+    workspaceSessionId?: string,
+    options?: {
+      settlementMode?: "reviewer_only" | "delivery_scoped_client";
+      returnPathPrincipalId?: string;
+      connectorIdentity?: string;
+    },
+  ) => WebUiSubjectMaterial;
   qualificationReceipts: RuntimeQualificationReceiptStore;
   toolSurfaceAuthority: WebUiToolSurfaceAuthority;
   webuiProjectService: WebUiProjectService;
@@ -105,8 +113,12 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
       requireAuthenticated: false,
       provider: requestedProvider,
     });
+    const requestedPrincipalId = typeof req.query?.principalId === "string" ? req.query.principalId.trim() || undefined : undefined;
+    const requestedConnectorId = typeof req.query?.connectorIdentity === "string" ? req.query.connectorIdentity.trim() || undefined : undefined;
     const toolSurfaceStatus = deps.toolSurfaceAuthority.inspectStatus(requestedProvider, {
       settlementMode: evaluatedSettlementMode,
+      ...(requestedPrincipalId ? { authenticatedPrincipalId: requestedPrincipalId } : {}),
+      ...(requestedConnectorId ? { connectorIdentity: requestedConnectorId } : {}),
     });
     const toolSurfaceAssurance = toolSurfaceStatus.assurance;
 
@@ -129,7 +141,13 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
     const aliveAgents = deps.agentRegistry ? deps.agentRegistry.listAlive() : [];
     const atLeastOneDispatchableWorker = aliveAgents.some((a) => a.role === "agent" && a.alive);
 
-    const webuiSubject = deps.currentWebUiSubjectMaterial(requestedProvider, requestedWorkspaceSessionId);
+    const webuiSubject = deps.currentWebUiSubjectMaterial(requestedProvider, requestedWorkspaceSessionId, {
+      settlementMode: evaluatedSettlementMode,
+      ...(evaluatedSettlementMode === "delivery_scoped_client" ? {
+        returnPathPrincipalId: toolSurfaceStatus.returnPathIdentity.authenticatedPrincipalId || requestedPrincipalId,
+        connectorIdentity: toolSurfaceStatus.returnPathIdentity.connectorIdentity || requestedConnectorId,
+      } : {}),
+    });
     const webuiSubjectFp = deps.effectiveBuildId ? deriveWebUiSubjectFingerprint(webuiSubject) : undefined;
     const toolSurfaceVersion = deps.currentToolSurfaceVersion();
     const qualifiedByReceipt = Boolean(
@@ -166,6 +184,7 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
 
     const catalogAssurance = {
       settlementMode: evaluatedSettlementMode,
+      returnPathIdentity: toolSurfaceStatus.returnPathIdentity,
       catalogDiscovered: toolSurfaceStatus.catalogDiscovered,
       catalogCompatible: toolSurfaceStatus.catalogCompatible,
       returnPathAuthenticated: toolSurfaceStatus.returnPathAuthenticated,

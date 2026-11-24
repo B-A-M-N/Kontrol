@@ -21,6 +21,43 @@ export interface VerifiedProjectBindingRef {
   contextPolicySha256?: string;
 }
 
+export type NativeReviewPurpose = "review_loop" | "supervisor_transport";
+
+export type ReviewDeliveryMessageKind =
+  | "review_handoff"
+  | "supervisor_decision"
+  | "agent_message"
+  | "human_approval_notice";
+
+/**
+ * Protocol-level route-purpose authority table:
+ *  - `review_loop`: review feedback, consultation, approval-notice acknowledgment.
+ *  - `supervisor_transport`: semantic supervisor decision, consultation, approval-notice acknowledgment.
+ *
+ * A supervisor capability must NEVER authorize ordinary review feedback, and an
+ * ordinary review capability must NEVER authorize a semantic supervisor decision.
+ */
+export function isProtocolPermittedForRoutePurpose(
+  purpose: NativeReviewPurpose | string,
+  messageKind: ReviewDeliveryMessageKind,
+): boolean {
+  if (purpose === "review_loop") {
+    return (
+      messageKind === "review_handoff"
+      || messageKind === "agent_message"
+      || messageKind === "human_approval_notice"
+    );
+  }
+  if (purpose === "supervisor_transport") {
+    return (
+      messageKind === "supervisor_decision"
+      || messageKind === "agent_message"
+      || messageKind === "human_approval_notice"
+    );
+  }
+  return false;
+}
+
 export type ReviewRouteSpec =
   | {
     transport: "mcp_app";
@@ -36,7 +73,7 @@ export type ReviewRouteSpec =
   }
   | {
     transport: "native_cdp";
-    purpose: "review_loop" | "supervisor_transport";
+    purpose: NativeReviewPurpose;
     settlementMode: "delivery_scoped_client" | "reviewer_only";
     provider: WebUiProviderId;
     browserProfileId: string;
@@ -116,8 +153,12 @@ export function normalizeAndValidateReviewRouteSpec(
   if (!browserProfileId) {
     throw new Error("Native CDP review delivery requires an explicitly selected browser profile.");
   }
-  if (spec.settlementMode === "delivery_scoped_client" && spec.purpose !== "review_loop") {
-    throw new Error("delivery_scoped_client settlement requires native_cdp delivery and review_loop purpose.");
+  if (
+    spec.settlementMode === "delivery_scoped_client"
+    && spec.purpose !== "review_loop"
+    && spec.purpose !== "supervisor_transport"
+  ) {
+    throw new Error("delivery_scoped_client settlement requires native_cdp delivery with review_loop or supervisor_transport purpose.");
   }
   const capabilities = providers.getCapabilities(provider);
   if (!capabilities?.supportsNativeReviewDelivery) {

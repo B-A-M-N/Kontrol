@@ -83,6 +83,7 @@ export interface McpHttpDeps {
     provider?: string;
     settlementMode?: "reviewer_only" | "delivery_scoped_client";
     authenticatedPrincipalId?: string;
+    connectorIdentity?: string;
     serverVersion: string;
     serverCatalogSha256?: string;
     toolCount?: number;

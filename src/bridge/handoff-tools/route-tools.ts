@@ -11,7 +11,7 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import type { BridgeConfig } from "../context.js";
 import { registerMutationAppTool } from "../app-tool.js";
-import { forbidden, isReviewer, resolveVerifiedReviewerContext, reviewClaimContextId, reviewOwnerContextId, reviewerThreadContextId, requireWorkSessionMutation, requireWorkSessionRead } from "../shared.js";
+import { forbidden, isReviewer, resolveVerifiedReviewerContext, reviewOwnerContextId, requireWorkSessionMutation, requireWorkSessionRead } from "../shared.js";
 import { materializeReviewRoute } from "../../review-routing/materializer.js";
 import { DEFAULT_REVIEW_LOOP_MAX_ROUNDS } from "../../review-routing/defaults.js";
 import { setRouteStatus } from "./shared.js";
@@ -95,8 +95,6 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
             reviewerPrincipalId: ownerPrincipalId,
             resolveVerifiedReviewerContext: (resolvedMode) =>
               resolveVerifiedReviewerContext(config, resolvedMode),
-            resolveReviewerContextId: (resolvedMode) =>
-              reviewClaimContextId(config, resolvedMode) ?? reviewerThreadContextId(config) ?? ownerContextId,
             mode,
             deliveryTransport,
             settlementMode,

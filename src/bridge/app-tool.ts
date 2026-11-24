@@ -11,6 +11,7 @@ import { isAutomatedWebUiReviewer } from "./context.js";
 import { liveOwnerContextId } from "./shared.js";
 import {
   authorizeWebUiClientAgentMessageDelivery,
+  authorizeWebUiClientApprovalNoticeDelivery,
   authorizeWebUiClientDelivery,
   authorizeWebUiClientSupervisorDelivery,
 } from "../review-browser/turn-authority.js";
@@ -68,7 +69,8 @@ export function registerMutationAppTool(
     const deliveryScopedTool =
       name === "provide_review_feedback"
       || name === "resolve_agent_message"
-      || name === "submit_supervisor_decision";
+      || name === "submit_supervisor_decision"
+      || name === "acknowledge_human_approval_notice";
     const deliveryScopedClient = deliveryScopedTool
       && config.principalRole === "client"
       && typeof input?.settlementCapability === "string"
@@ -113,6 +115,21 @@ export function registerMutationAppTool(
           workSessionId: input.sessionId,
           messageId: input.messageId,
           routeEpoch: typeof input.routeEpoch === "number" ? input.routeEpoch : undefined,
+          allowAlreadySettled: true,
+        });
+      } else if (name === "acknowledge_human_approval_notice") {
+        if (!config.db || typeof input.approvalId !== "string") {
+          return {
+            content: [{ type: "text" as const, text: "Delivery-scoped approval-notice acknowledgement requires exact approvalId, deliveryId, and settlementCapability." }],
+            isError: true as const,
+          };
+        }
+        authorization = authorizeWebUiClientApprovalNoticeDelivery({
+          database: config.db,
+          deliveryId,
+          settlementCapability: input.settlementCapability,
+          authenticatedPrincipalId,
+          approvalId: input.approvalId,
           allowAlreadySettled: true,
         });
       } else {
@@ -165,6 +182,8 @@ export function registerMutationAppTool(
         try {
           return await handler(input, deliveryAuthority);
         } catch (error) {
+          // Uncertain exception (possibly after an authoritative commit): NEVER
+          // mark retryable and NEVER abandon the durable mutation receipt.
           return {
             content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }],
             isError: true as const,

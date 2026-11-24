@@ -270,6 +270,10 @@ function stripComments(source: string): string {
 
   const ratchets: Array<[string, number]> = [
     ["review-browser/browser-controller.ts", 260],
+    ["review-routing/materializer.ts", 360],
+    ["review-routing/activation-coordinator.ts", 280],
+    ["review-routing/effective-route-resolver.ts", 340],
+    ["review-routing/dispatch-validation.ts", 260],
     ["review-thread/job-store/attempt-settlement.ts", 220],
     ["review-workflow/review-claim-authority.ts", 160],
     ["deployment/types.ts", 210],

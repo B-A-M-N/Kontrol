@@ -8,6 +8,7 @@
  */
 import { randomUUID } from "node:crypto";
 import { eq, desc } from "drizzle-orm";
+import { closeReviewAuthorityForTerminalSession } from "../review-routing/terminal-cleanup.js";
 import type { DatabaseHandle } from "../db/client.js";
 import {
   workSessions,
@@ -288,31 +289,41 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
 
     updateStatus(id: string, status: WorkSessionStatus): void {
       const now = new Date().toISOString();
-      const runtimeState = isTerminalStatus(status)
+      const terminal = isTerminalStatus(status);
+      const runtimeState = terminal
         ? "archived"
         : status === "awaiting_review" || status === "review_in_progress"
           ? "parked"
           : status === "changes_requested"
             ? "detached"
             : "pending";
-      db.db
-        .update(workSessions)
-        .set({
-          status,
-          runtimeState,
-          runtimeClassifiedAt: now,
-          updatedAt: now,
-          // P0: terminal_at is set once and never overwritten — retention ages
-          // from the real terminal moment.
-          ...(isTerminalStatus(status) ? { terminalAt: now } : {}),
-        })
-        .where(eq(workSessions.id, id))
-        .run();
-      if (isTerminalStatus(status)) {
+      // Atomically persist the terminal work-session transition alongside
+      // lease cleanup fencing and complete review route/thread/turn/grant
+      // closure in ONE SQLite transaction so a terminal session can never
+      // retain an active route, thread, browser turn, or session authority.
+      db.sqlite.transaction(() => {
+        db.db
+          .update(workSessions)
+          .set({
+            status,
+            runtimeState,
+            runtimeClassifiedAt: now,
+            updatedAt: now,
+            // P0: terminal_at is set once and never overwritten — retention ages
+            // from the real terminal moment.
+            ...(terminal ? { terminalAt: now } : {}),
+          })
+          .where(eq(workSessions.id, id))
+          .run();
+        if (terminal) {
+          markWorkspaceLeaseCleanupPending(id);
+          closeReviewAuthorityForTerminalSession(db, id, now);
+        }
+      })();
+      if (terminal) {
         // Fence the checkout lease until owned child processes are confirmed
         // stopped. Without an onTerminal observer there is nothing to confirm
         // against, so release immediately (legacy behavior for bare stores).
-        markWorkspaceLeaseCleanupPending(id);
         if (!onTerminal) {
           releaseWorkspaceLeasesForSession(id);
         } else {

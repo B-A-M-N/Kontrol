@@ -49,7 +49,10 @@ export interface CreateWebUiReviewBootstrapDeps {
   reviewBrowserController?: Pick<
     import("../review-browser/browser-controller.js").ReviewerBrowserController,
     "bindConversation"
-  >;
+  > & Partial<Pick<
+    import("../review-browser/browser-controller.js").ReviewerBrowserController,
+    "bindConversationForActivation"
+  >>;
   providers?: Pick<WebUiProviderRegistry, "getCapabilities">;
   allowAutoCreateProject?: boolean;
 }

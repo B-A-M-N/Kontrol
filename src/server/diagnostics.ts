@@ -60,6 +60,7 @@ export interface DiagnosticsDeps {
   };
   readonly logicalContinuity: { size(): number; snapshot(): unknown };
   readonly startupRecovery: Record<string, unknown>;
+  readonly workflowLifecycleRecovery?: () => unknown;
   readonly databaseIntegrity: unknown;
   readonly maintenanceStats: Record<string, unknown>;
   snapshotStoreDiagnostics(): Promise<Record<string, unknown>>;
@@ -406,6 +407,7 @@ export async function handleDiagnostics(deps: DiagnosticsDeps, req: Request, res
       totalMcpSessions,
       mcpSessionMetrics: mcpMetrics,
       startupRecovery: deps.startupRecovery,
+      ...(deps.workflowLifecycleRecovery ? { workflowLifecycleRecovery: deps.workflowLifecycleRecovery() } : {}),
       databaseIntegrity: deps.databaseIntegrity,
       maintenance: { ...deps.maintenanceStats },
       snapshotStore: await deps.snapshotStoreDiagnostics(),

@@ -46,6 +46,7 @@ function missionControl(config: BridgeConfig) {
       buildPacket: (workSessionId, detail) => supervisorPacket(config, workSessionId, detail),
       verificationOptions: () => config.serverConfig ? { ...missionVerificationOptionsFromConfig(config.serverConfig) } : undefined,
       webuiReviewBootstrap: config.webuiReviewBootstrap,
+      resolveWebUiSettlementMode: () => config.serverConfig?.webuiSettlementMode ?? "reviewer_only",
     },
   });
 }

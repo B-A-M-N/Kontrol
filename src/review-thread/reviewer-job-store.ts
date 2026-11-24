@@ -16,6 +16,7 @@ import {
   type TurnConversationPolicy,
 } from "./conversation-policy.js";
 import { createBrowserAttemptSettlement } from "./job-store/attempt-settlement.js";
+import { isProtocolPermittedForRoutePurpose, type ReviewDeliveryMessageKind } from "../review-routing/spec.js";
 
 const ACTIVE = ["leased", "browser_ready", "dispatching", "prompt_accepted", "model_generating", "generation_finished", "awaiting_feedback", "uncertain"] as const;
 const ACTIVE_SQL = sql`${reviewBrowserTurns.state} in (${sql.join(ACTIVE.map((status) => sql`${status}`), sql`, `)})`;
@@ -572,13 +573,16 @@ export function createReviewerJobStore(
             : supervisorJob
               ? "kontrol.webui-supervisor-decision.v1"
               : "kontrol.review-browser-prompt.v1";
+        const messageKindForPurpose: ReviewDeliveryMessageKind = humanApprovalNotice
+          ? "human_approval_notice"
+          : consultation
+            ? "agent_message"
+            : supervisorJob
+              ? "supervisor_decision"
+              : "review_handoff";
+        const routePurpose = route.purpose ?? "review_loop";
         const settlementCapability = route.settlementMode === "delivery_scoped_client"
-          && (
-            protocol === "kontrol.review-browser-prompt.v1"
-            || protocol === "kontrol.webui-agent-message.v1"
-            || protocol === "kontrol.webui-supervisor-decision.v1"
-            || protocol === "kontrol.human-approval-notice.v1"
-          )
+          && isProtocolPermittedForRoutePurpose(routePurpose, messageKindForPurpose)
           ? randomBytes(32).toString("base64url")
           : undefined;
         const settlementCapabilitySha256 = settlementCapability ? sha256(settlementCapability) : null;

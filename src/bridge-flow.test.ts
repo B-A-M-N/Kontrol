@@ -443,9 +443,9 @@ try {
     },
   });
   const reviewerOwnerAServer = fakeServer();
-  registerBridgeTools(reviewerOwnerAServer as any, { ...config, principalRole: "reviewer", connectionContext: { trustedOwnerContextId: "v2:context:owner-a" } });
+  registerBridgeTools(reviewerOwnerAServer as any, { ...config, principalRole: "reviewer", connectionContext: { authenticatedPrincipalId: "owner-a", trustedOwnerContextId: "v2:context:owner-a" } });
   const reviewerOwnerBServer = fakeServer();
-  registerBridgeTools(reviewerOwnerBServer as any, { ...config, principalRole: "reviewer", connectionContext: { trustedOwnerContextId: "v2:context:owner-b" } });
+  registerBridgeTools(reviewerOwnerBServer as any, { ...config, principalRole: "reviewer", connectionContext: { authenticatedPrincipalId: "owner-b", trustedOwnerContextId: "v2:context:owner-b" } });
   const reviewerTransportAServer = fakeServer();
   registerBridgeTools(reviewerTransportAServer as any, { ...config, principalRole: "reviewer", connectionContext: { transportSessionId: "transport-a", mcpSessionId: "transport-a" } });
   const reviewerTransportBServer = fakeServer();

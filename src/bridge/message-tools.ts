@@ -10,6 +10,7 @@ import type { BridgeConfig } from "./context.js";
 import { isAutomatedWebUiReviewer } from "./context.js";
 import { authorizeWebUiClientAgentMessageDelivery, authorizeWebUiTurn } from "../review-browser/turn-authority.js";
 import { AGENT_MESSAGE_KINDS } from "../agent-messages.js";
+import { retryableMutationValidationResult } from "../mutation-receipts.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { forbidden, isReviewer, requireWorkerDeliveryBinding, requireWorkSessionMutation, requireWorkSessionRead, workspaceAppModelAndAppMeta } from "./shared.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
@@ -97,12 +98,17 @@ export async function resolveAgentMessageAuthority(
   config: BridgeConfig,
   input: { sessionId: string; messageId: string; deliveryId?: string; settlementCapability?: string; routeEpoch?: number; reply?: string },
 ) {
+  const retryableValidationError = (text: string) => retryableMutationValidationResult({
+    content: [{ type: "text" as const, text }],
+    isError: true as const,
+  });
   const { sessionId, messageId, deliveryId, settlementCapability, routeEpoch, reply } = input;
   const deliveryScopedClient = config.principalRole === "client" && Boolean(settlementCapability);
   let resolvedPrincipalId = config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
+  let authorizedRouteEpoch: number | undefined = routeEpoch;
   if (deliveryScopedClient) {
     if (!config.db || !deliveryId) {
-      return { content: [{ type: "text" as const, text: "Forbidden: delivery-scoped agent message settlement requires exact deliveryId and settlementCapability." }], isError: true as const };
+      return retryableValidationError("Forbidden: delivery-scoped agent message settlement requires exact deliveryId and settlementCapability.");
     }
     const auth = authorizeWebUiClientAgentMessageDelivery({
       database: config.db,
@@ -115,16 +121,17 @@ export async function resolveAgentMessageAuthority(
       allowAlreadySettled: true,
     });
     if (!auth.ok) {
-      return { content: [{ type: "text" as const, text: `Forbidden (${auth.code}): ${auth.message}` }], isError: true as const };
+      return retryableValidationError(`Forbidden (${auth.code}): ${auth.message}`);
     }
+    authorizedRouteEpoch = auth.envelope.routeEpoch;
     resolvedPrincipalId = config.connectionContext?.authenticatedPrincipalId ?? config.principalId ?? "delivery-scoped-client";
   } else {
     if (!isReviewer(config.principalRole)) {
-      return forbidden(config.principalRole, "resolve_agent_message");
+      return retryableMutationValidationResult(forbidden(config.principalRole, "resolve_agent_message"));
     }
     if (deliveryId || isAutomatedWebUiReviewer(config)) {
       if (!deliveryId || !config.db) {
-        return { content: [{ type: "text" as const, text: "Forbidden: automated WebUI message settlement requires an exact deliveryId." }], isError: true as const };
+        return retryableValidationError("Forbidden: automated WebUI message settlement requires an exact deliveryId.");
       }
       const turn = authorizeWebUiTurn({
         database: config.db,
@@ -136,19 +143,26 @@ export async function resolveAgentMessageAuthority(
         allowAlreadySettled: true,
       });
       if (!turn.ok) {
-        return { content: [{ type: "text" as const, text: `Forbidden (${turn.code}): ${turn.message}` }], isError: true as const };
+        return retryableValidationError(`Forbidden (${turn.code}): ${turn.message}`);
       }
+      authorizedRouteEpoch = turn.routeEpoch;
     } else {
       const access = requireWorkSessionMutation(config, sessionId);
-      if (access) return access;
+      if (access) return retryableMutationValidationResult(access);
     }
   }
   if (!config.agentMessages) {
-    return { content: [{ type: "text" as const, text: "Agent-message store unavailable." }], isError: true as const };
+    return retryableValidationError("Agent-message store unavailable.");
   }
   const existing = config.agentMessages.get(messageId);
   if (!existing || existing.workSessionId !== sessionId) {
-    return { content: [{ type: "text" as const, text: "Message not found for this session." }], isError: true as const };
+    return retryableValidationError("Message not found for this session.");
+  }
+  if (reply !== undefined && !reply.trim()) {
+    return retryableValidationError("Consultation reply must not be empty or whitespace-only.");
+  }
+  if ((deliveryScopedClient || deliveryId) && !reply?.trim()) {
+    return retryableValidationError("Browser-delivered consultation settlement requires a non-empty reply answering the worker's clarification or blocker.");
   }
   const commit = () => {
     if (reply && reply.trim()) {
@@ -205,7 +219,10 @@ export async function resolveAgentMessageAuthority(
   if ("accepted" in committed && committed.accepted) {
     const route = config.reviewRoutes?.getRouteBySession(sessionId);
     if (route?.deliveryTransport === "native_cdp") {
-      const freshTargets = config.reviewBrowserJobs?.settleForAgentMessage({ agentMessageId: messageId, routeEpoch: route.routeEpoch }) ?? [];
+      const freshTargets = config.reviewBrowserJobs?.settleForAgentMessage({
+        agentMessageId: messageId,
+        routeEpoch: authorizedRouteEpoch ?? route.routeEpoch,
+      }) ?? [];
       for (const target of freshTargets) {
         await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
       }

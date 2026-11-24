@@ -38,8 +38,10 @@ export interface McpSessionState {
   /** Stable authenticated principal used to namespace durable owner identity. */
   authenticatedPrincipalId?: string;
   authSource: "oauth" | "reviewer_token" | "webui_reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
-  /** Trusted WebUI host/provider scope for authenticated `webui_reviewer_token` sessions (e.g. "chatgpt", "gemini"). */
+  /** Trusted WebUI host/provider scope for authenticated WebUI sessions (e.g. "chatgpt", "gemini"). */
   webuiProvider?: string;
+  /** Canonical authenticated connector identity derived from existing connection auth metadata. */
+  connectorIdentity?: string;
   /**
    * Listener that created this session; sessions never migrate between
    * listeners. REQUIRED (P2-1): the fence in mcp-http.ts compares

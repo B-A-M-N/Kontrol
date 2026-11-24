@@ -31,6 +31,7 @@ import {
 } from "../db/schema.js";
 import type { WebUiTurnProtocol } from "../review-thread/reviewer-job-store.js";
 import { validateRouteProjectBinding } from "../webui-projects/validation.js";
+import { isProtocolPermittedForRoutePurpose } from "../review-routing/spec.js";
 
 export const WEBUI_TURN_SETTLEMENT_STATES = new Set([
   "prompt_accepted",
@@ -310,6 +311,13 @@ export function authorizeWebUiClientDelivery(input: {
   if (route?.settlementMode !== "delivery_scoped_client") {
     return { ok: false, code: "delivery_client_settlement_disabled", message: "This review route is configured for reviewer-only settlement." };
   }
+  if (!isProtocolPermittedForRoutePurpose(route.purpose ?? "review_loop", "review_handoff")) {
+    return {
+      ok: false,
+      code: "route_purpose_protocol_forbidden",
+      message: `Route purpose "${route.purpose ?? "review_loop"}" does not permit ordinary review_handoff client settlement.`,
+    };
+  }
   if (envelope.messageKind !== "review_handoff"
     || envelope.workSessionId !== input.workSessionId
     || envelope.resourceId !== input.handoffId
@@ -438,6 +446,13 @@ function authorizeScopedWebUiClientProtocolDelivery(input: {
       .where(eq(reviewRoutes.id, envelope.routeId)).get();
     if (route?.settlementMode !== "delivery_scoped_client") {
       return { ok: false, code: "delivery_client_settlement_disabled", message: "This review route is configured for reviewer-only settlement." };
+    }
+    if (!isProtocolPermittedForRoutePurpose(route.purpose ?? "review_loop", input.expectedKind)) {
+      return {
+        ok: false,
+        code: "route_purpose_protocol_forbidden",
+        message: `Route purpose "${route.purpose ?? "review_loop"}" does not permit ${input.expectedKind} client settlement.`,
+      };
     }
     if (envelope.messageKind !== input.expectedKind) {
       return { ok: false, code: "protocol_mismatch", message: `Delivery capability is bound to ${envelope.messageKind}, not ${input.expectedKind}.` };

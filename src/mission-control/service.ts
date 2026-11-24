@@ -55,6 +55,8 @@ export interface MissionControlPorts {
    * and attaches native_cdp route + automated `webui-reviewer` thread.
    */
   webuiReviewBootstrap?: import("../webui-projects/types.js").WebUiReviewBootstrap;
+  /** Resolve the configured return-path settlement mode for a WebUI supervisor route. */
+  resolveWebUiSettlementMode?: (provider: string) => "reviewer_only" | "delivery_scoped_client";
 }
 
 export interface MissionControlDeps {
@@ -129,6 +131,7 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
           workspaceSessionId: input.workspaceSessionId,
           operatorPrincipalId: caller.principalId ?? "",
           ownerContextId: caller.ownerContextId ?? caller.principalId,
+          provider: input.webuiProvider,
           conversationMode: input.webuiConversationMode,
           pinnedTargetId: input.pinnedTargetId,
         });
@@ -191,9 +194,13 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
         missionLedger.createWorkOrder(mission.id, created.id, input.workOrder ?? { objectiveForThisTurn: input.objective });
         if (effectiveDecisionMode === "webui_guarded" && ports.webuiReviewBootstrap && webuiPlan !== undefined) {
           try {
+            const resolvedSettlementMode =
+              input.webuiSettlementMode
+              ?? ports.resolveWebUiSettlementMode?.(webuiPlan.provider)
+              ?? "reviewer_only";
             await ports.webuiReviewBootstrap.attachToWorkSession(created.id, webuiPlan, {
               purpose: "supervisor_transport",
-              settlementMode: "reviewer_only",
+              settlementMode: resolvedSettlementMode,
             });
           } catch (bootstrapError) {
             const msg = errorText(bootstrapError);

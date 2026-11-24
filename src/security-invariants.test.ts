@@ -161,8 +161,10 @@ import { openDatabase } from "./db/client.js";
 {
   const { readFileSync } = await import("node:fs");
   const app = readFileSync(new URL("./ui/workspace-app.tsx", import.meta.url), "utf8");
+  const approvalController = readFileSync(new URL("./ui/features/approvals/approval-surface-controller.ts", import.meta.url), "utf8");
   assert.match(app, /any tool result that carries a workspace ID bootstraps/, "APPROVAL-01: result-derived activation must exist in ontoolresult");
-  assert.match(app, /structured\.status === "approval_required"/, "APPROVAL-01: approval_required results merge into the approval center directly");
+  assert.match(app, /handleApprovalRequiredToolResult\(/, "APPROVAL-01: ontoolresult delegates approval_required results to approval surface controller");
+  assert.match(approvalController, /structured\.status !== "approval_required"/, "APPROVAL-01: approval_required results merge into the approval center directly");
   // The structural claim is the fallback; the behavioral proof is
   // workspace-app.dom.test.tsx's fresh-iframe block (release-blocking).
 }

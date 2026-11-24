@@ -1,0 +1,993 @@
+/**
+ * Production Composition Integration Suite (Audit Section 11).
+ *
+ * Exercises REAL production boundaries together — substituting ONLY external
+ * CDP transport and external coding-agent HTTP dispatch:
+ *  1. Pinned activation: real `ReviewTargetCoordinator` + fake CDP completes `paused -> bound -> active`;
+ *     arbitrary operator-paused routes remain rejected by `bindConversation`.
+ *  2. Failed activation: real `ReviewTargetCoordinator` rejects bad target -> route stays `paused`,
+ *     non-dispatchable, emits `review.route.activation_failed`, and recovers on valid retry.
+ *  3. Supervisor delivery: starts through `MissionControlService.begin` (`begin_supervised_work`),
+ *     creates the real `supervisor_transport` + `delivery_scoped_client` route, mints a real
+ *     capability, retrieves canonical input via `get_supervisor_decision_input`, settles via
+ *     `submit_supervisor_decision`, advances the real supervisor state machine, and enforces
+ *     cross-protocol isolation (supervisor capability cannot settle review feedback & vice versa).
+ *  4. Receipt retry (no receipt poisoning) with REAL `MutationReceiptStore` + `registerMutationAppTool`:
+ *     - approval_pending before `get_supervisor_decision_input` -> abandoned -> retrieve input -> resubmit succeeds
+ *     - invalid decision structure -> abandoned -> corrected structure succeeds
+ *     - invalid consultation reply -> abandoned -> valid reply succeeds
+ *     - wrong protocol capability -> remains forbidden
+ *     - identical successful settlement retry -> idempotent replay
+ *     - conflicting successful settlement retry -> rejected
+ *  5. Return-path discovery: unrelated authenticated client cannot qualify ChatGPT or Gemini;
+ *     `returnPathAuthenticated` and `catalogDiscovered` are tracked distinctly; reviewer-token
+ *     receipt does not qualify `delivery_scoped_client`.
+ *  6. Provider isolation: Gemini evidence cannot qualify ChatGPT, and ChatGPT evidence cannot qualify Gemini.
+ *  7. Terminal session: `workSessions.updateStatus(..., "cancelled" | "failed")` atomically closes
+ *     route, thread, handoffs, browser turns, messages, activations, and work-session grants in ONE transaction.
+ *  8. Consultation: exact `resolve_agent_message` with `settlementCapability` wakes waiting worker once.
+ *  9. Restart: close & reopen SQLite -> no duplicate decision/reply/continuation; terminal closure & receipts survive.
+ * 10. Reviewer context: fabricated string context ID cannot activate an interactive `mcp_app` route;
+ *     `requireInteractiveReviewerContext: false` without verified context stays `paused` (non-dispatchable).
+ */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { McpServer } from "@modelcontextprotocol/server";
+import { openDatabase } from "../db/client.js";
+import { createWorkSessionManager } from "../work-sessions.js";
+import { createEventStore } from "../event-log.js";
+import { createDispatchOutbox } from "../dispatch-outbox.js";
+import { createMutationReceiptStore } from "../mutation-receipts.js";
+import { createReviewRouteStore } from "../review-handoff/route-store.js";
+import { createReviewThreadStore } from "../review-thread/thread-store.js";
+import { createReviewerJobStore } from "../review-thread/reviewer-job-store.js";
+import { createReviewerBrowserController } from "../review-browser/browser-controller.js";
+import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-registry.js";
+import { createWebUiProjectBindingStore } from "../webui-projects/store.js";
+import { createWebUiProjectService } from "../webui-projects/service.js";
+import { createWebUiReviewBootstrap } from "../webui-projects/bootstrap.js";
+import { createMissionLedger } from "../mission-ledger.js";
+import { createSupervisorRuns } from "../supervisor-runs.js";
+import { createSupervisorModelDecisionStore } from "../supervisor-model/decision-store.js";
+import { createMissionControlService } from "../mission-control/service.js";
+import { createAgentMessageManager } from "../agent-messages.js";
+import { createAgentRegistryManager } from "../acp-registry.js";
+import { registerWebUiSupervisorTools } from "../bridge/supervisor-tools.js";
+import { registerMessageTools } from "../bridge/message-tools.js";
+import { registerReviewTools } from "../bridge/review-tools.js";
+import type { BridgeConfig } from "../bridge/context.js";
+import { materializeReviewRoute, validateExistingReviewRouteForDispatch } from "./materializer.js";
+import { createWebUiToolSurfaceAuthority } from "../webui/tool-surface-authority.js";
+import { readMcpServerVersion } from "../mcp/tool-logging.js";
+import { deriveWebUiSubjectFingerprint } from "../qualification/runtime-qualification.js";
+import { RuntimeQualificationReceiptStore } from "../qualification/runtime-receipts.js";
+import { inspectWorkflowLifecycleRecovery } from "../server/startup-recovery.js";
+import type { McpSessionState } from "../server/mcp-session-state.js";
+
+const stateDir = mkdtempSync(join(tmpdir(), "kontrol-prod-composition-"));
+let db = openDatabase(stateDir);
+
+function createFakeCdpTransport(targets: Array<{ targetId: string; url: string; title: string }>) {
+  const attachedSessions = new Map<string, string>();
+  let seq = 0;
+  return {
+    send: async <T = Record<string, unknown>>(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<T> => {
+      if (method === "Target.getTargets") {
+        return {
+          targetInfos: targets.map((t) => ({ targetId: t.targetId, type: "page", title: t.title, url: t.url })),
+        } as unknown as T;
+      }
+      if (method === "Target.attachToTarget") {
+        const sid = `cdp-sess-${++seq}`;
+        attachedSessions.set(sid, String(params?.targetId ?? ""));
+        return { sessionId: sid } as unknown as T;
+      }
+      if (method === "Target.detachFromTarget") {
+        if (params?.sessionId) attachedSessions.delete(String(params.sessionId));
+        return {} as unknown as T;
+      }
+      if (method === "Page.enable" || method === "Runtime.enable") {
+        return {} as unknown as T;
+      }
+      if (method === "Runtime.evaluate") {
+        const targetId = sessionId ? attachedSessions.get(sessionId) : undefined;
+        const target = targets.find((t) => t.targetId === targetId) ?? targets[0];
+        const expr = String(params?.expression ?? "");
+        if (expr.includes("location.href") || expr.includes("composer") || expr.includes("authenticated")) {
+          const url = target?.url ?? "https://chatgpt.com/c/69000000-0000-4000-8000-000000000001";
+          const keyMatch = /\/c\/([a-z0-9-]+)/i.exec(url);
+          return {
+            result: {
+              value: {
+                status: "ready",
+                url,
+                conversationKey: keyMatch?.[1],
+                authenticated: true,
+                composerVisible: true,
+                generationActive: false,
+                loginRequired: false,
+                verificationRequired: false,
+                messageCount: 1,
+                turnCount: 1,
+              },
+            },
+          } as unknown as T;
+        }
+        return { result: { value: true } } as unknown as T;
+      }
+      return {} as unknown as T;
+    },
+    close: async () => undefined,
+  };
+}
+
+function createToolHarness(config: BridgeConfig, registerFn: (server: McpServer, cfg: BridgeConfig) => void) {
+  const handlers = new Map<string, (args: Record<string, unknown>) => Promise<any>>();
+  const fakeServer = {
+    registerTool: (name: string, _def: unknown, cb: (args: Record<string, unknown>) => Promise<any>) => {
+      handlers.set(name, cb);
+    },
+  } as unknown as McpServer;
+  registerFn(fakeServer, config);
+  return {
+    call: async (name: string, args: Record<string, unknown>) => {
+      const fn = handlers.get(name);
+      if (!fn) throw new Error(`Tool ${name} not registered in harness`);
+      return fn(args);
+    },
+  };
+}
+
+try {
+  const providers = createDefaultWebUiProviderRegistry();
+  const outbox = createDispatchOutbox(db);
+  const eventStore = createEventStore(db);
+  const workSessions = createWorkSessionManager(db);
+  const reviewRoutes = createReviewRouteStore(db, { providers });
+  const reviewThreads = createReviewThreadStore(db);
+  const reviewBrowserJobs = createReviewerJobStore(db);
+  const mutationReceipts = createMutationReceiptStore(db);
+  const missionLedger = createMissionLedger(db);
+  const supervisorRuns = createSupervisorRuns(db);
+  const modelDecisions = createSupervisorModelDecisionStore(db);
+  const agentMessages = createAgentMessageManager(db);
+  const agentRegistry = createAgentRegistryManager(db);
+
+  // Seed workspace project + workspace session
+  const wsProjectId = "wproj_prod_comp";
+  const wsSessionId = "ws_prod_comp";
+  const now = new Date().toISOString();
+  db.sqlite.prepare("insert into workspace_projects (id, canonical_root, created_at, last_used_at) values (?, ?, ?, ?)").run(
+    wsProjectId, "/tmp/kontrol-prod-comp", now, now,
+  );
+  db.sqlite.prepare("insert into workspace_sessions (id, project_id, root, created_at, last_used_at) values (?, ?, ?, ?, ?)").run(
+    wsSessionId, wsProjectId, "/tmp/kontrol-prod-comp", now, now,
+  );
+
+  // =========================================================================
+  // SCENARIO 1 & 2: Pinned Activation & Failed Activation with REAL ReviewTargetCoordinator + fake CDP
+  // =========================================================================
+  const pinnedUrl = "https://chatgpt.com/c/69000000-0000-4000-8000-000000000001";
+  const fakeCdpTargets = [{ targetId: "tab-pinned-1", url: pinnedUrl, title: "Pinned Review Chat" }];
+  const fakeCdp = createFakeCdpTransport(fakeCdpTargets);
+  const browserController = createReviewerBrowserController({
+    database: db,
+    stateDir,
+    dispatchOutbox: outbox,
+    providers,
+    launchControlled: async () => ({
+      pid: process.pid,
+      port: 0,
+      cdp: fakeCdp as any,
+      launchDiagnostics: {
+        product: "Google Chrome",
+        diagnostic: "fake-cdp",
+        remoteDebuggingEnabled: true,
+      },
+      close: async () => undefined,
+    }) as any,
+  });
+
+  browserController.createProfile({ profileId: "prof-real-1", ownerPrincipalId: "owner-1", mode: "headed" });
+  await browserController.startProfile("prof-real-1");
+
+  const wsPinned = workSessions.create({
+    workspaceSessionId: wsSessionId,
+    submittedBy: "owner-1",
+    title: "Real pinned activation test",
+    ownerContextId: "v2:owner-1",
+    principalId: "owner-1",
+  });
+
+  // Scenario 2 FIRST: invalid targetId fails cleanly via REAL ReviewTargetCoordinator -> route stays paused & non-dispatchable
+  await assert.rejects(
+    () => materializeReviewRoute(
+      {
+        database: db,
+        reviewRoutes,
+        reviewThreads,
+        reviewBrowserController: browserController,
+        providers,
+        eventStore,
+      },
+      {
+        workSessionId: wsPinned.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "v2:owner-1",
+        deliveryTransport: "native_cdp",
+        webuiProvider: "chatgpt",
+        browserProfileId: "prof-real-1",
+        mode: "pinned_conversation",
+        pinnedTargetId: "tab-does-not-exist",
+      },
+    ),
+    /no longer available|no_target/i,
+    "real ReviewTargetCoordinator must reject missing target during activation",
+  );
+  const pausedRoute = reviewRoutes.getRouteBySession(wsPinned.id)!;
+  assert.equal(pausedRoute.status, "paused", "failed pinned activation leaves route paused (non-dispatchable)");
+  const pausedThread = reviewThreads.getForRoute(pausedRoute.id, pausedRoute.routeEpoch)!;
+  assert.equal(pausedThread.status, "paused", "failed pinned activation leaves thread paused");
+  assert.equal(
+    validateExistingReviewRouteForDispatch({ database: db, reviewRoutes, reviewThreads, providers, route: pausedRoute }).ok,
+    false,
+    "paused route after failed activation must not pass dispatch validation",
+  );
+  assert.throws(
+    () => reviewRoutes.createHandoff({
+      routeId: pausedRoute.id,
+      workSessionId: wsPinned.id,
+      submissionId: "sub-paused",
+      reviewEpoch: 1,
+      snapshotKind: "git",
+      snapshotRef: "ref-paused",
+      diffSha256: "a".repeat(64),
+      roundNumber: 1,
+    }),
+    /paused/i,
+    "paused route cannot accept handoffs",
+  );
+  assert.ok(
+    eventStore.getLatestEventByTypesForSession(wsPinned.id, ["review.route.activation_failed"]),
+    "failed activation must emit review.route.activation_failed",
+  );
+
+  // Also verify direct `bindConversation` CANNOT bind an operator-paused route (only authorized PendingRouteActivation can!)
+  await assert.rejects(
+    () => browserController.bindConversation({
+      profileId: "prof-real-1",
+      reviewThreadId: pausedThread.id,
+      targetId: "tab-pinned-1",
+      principalId: "owner-1",
+    }),
+    /not eligible for browser binding/i,
+    "ordinary bindConversation must NEVER bind an arbitrary paused route",
+  );
+
+  // Scenario 1: Now recover / activate through materializeReviewRoute with REAL ReviewTargetCoordinator + valid targetId!
+  const activatedPinned = await materializeReviewRoute(
+    {
+      database: db,
+      reviewRoutes,
+      reviewThreads,
+      reviewBrowserController: browserController,
+      providers,
+      eventStore,
+    },
+    {
+      workSessionId: wsPinned.id,
+      enabled: true,
+      ownerPrincipalId: "owner-1",
+      ownerContextId: "v2:owner-1",
+      deliveryTransport: "native_cdp",
+      webuiProvider: "chatgpt",
+      browserProfileId: "prof-real-1",
+      mode: "pinned_conversation",
+      pinnedTargetId: "tab-pinned-1",
+    },
+  );
+  assert.equal(activatedPinned.route.status, "active", "real ReviewTargetCoordinator + materializer must complete paused -> bound -> active");
+  assert.equal(activatedPinned.thread?.status, "active", "thread must be atomically activated with route");
+  assert.equal(activatedPinned.thread?.conversationBindingStatus, "bound", "thread must carry verified durable conversation binding");
+  assert.equal(activatedPinned.thread?.conversationUrl, pinnedUrl);
+  assert.equal(
+    validateExistingReviewRouteForDispatch({ database: db, reviewRoutes, reviewThreads, providers, route: activatedPinned.route }).ok,
+    true,
+    "activated pinned route must pass full dispatch validation",
+  );
+  console.log("PASS scenario-1&2: real ReviewTargetCoordinator pinned activation & failed-activation recovery");
+
+  // =========================================================================
+  // SCENARIO 3 & 4: Delivery-Scoped Supervisor via begin_supervised_work + Receipt Poisoning Prevention
+  // =========================================================================
+  const projectStore = createWebUiProjectBindingStore(db);
+  const projectService = createWebUiProjectService({
+    database: db,
+    store: projectStore,
+    defaultBrowserProfileId: "prof-real-1",
+    providers,
+  });
+  const webuiReviewBootstrap = createWebUiReviewBootstrap({
+    database: db,
+    webuiProjectService: projectService,
+    reviewRoutes,
+    reviewThreads,
+    reviewBrowserController: browserController,
+    providers,
+    allowAutoCreateProject: false,
+  });
+
+  const missionService = createMissionControlService({
+    workSessions,
+    missionLedger,
+    supervisorRuns,
+    defaultDecisionMode: "webui_guarded",
+    eventStore,
+    workspaces: {} as any,
+    reviewCheckpoints: {} as any,
+    reviewWorkflow: { provideFeedback: async () => ({} as any) },
+    ports: {
+      selectAgent: async () => ({ name: "codex-test" }),
+      captureBaseline: async () => ({ baselineKind: "git", baselineRef: "base-sha-1", baselineCommit: "base-sha-1" }),
+      acquireCheckoutLease: async () => undefined,
+      renderMissionPrompt: (_wsId, obj) => obj,
+      dispatchWorker: async () => ({ status: "running", runId: "run_sup_comp_1" }),
+      buildPacket: async () => ({ ok: true }),
+      verificationOptions: () => undefined,
+      webuiReviewBootstrap,
+      resolveWebUiSettlementMode: () => "delivery_scoped_client",
+    },
+  });
+
+  const startedMission = await missionService.begin(
+    {
+      workspaceSessionId: wsSessionId,
+      objective: "Verify delivery-scoped semantic supervision end-to-end",
+      acceptanceCriteria: [{ description: "Criterion passes", verificationType: "manual_review", priority: "required" }],
+      decisionMode: "webui_guarded",
+      webuiConversationMode: "isolated_review",
+      webuiSettlementMode: "delivery_scoped_client",
+    },
+    { principalId: "owner-1", ownerContextId: "v2:owner-1" },
+  );
+  assert.equal(startedMission.kind, "started", `begin_supervised_work must succeed (got ${JSON.stringify(startedMission)})`);
+  if (startedMission.kind !== "started") throw new Error("unreachable");
+
+  const supWorkSessionId = startedMission.workSessionId;
+  const supRoute = reviewRoutes.getRouteBySession(supWorkSessionId)!;
+  assert.equal(supRoute.purpose, "supervisor_transport");
+  assert.equal(supRoute.settlementMode, "delivery_scoped_client", "begin_supervised_work must materialize delivery_scoped_client supervisor route");
+  assert.equal(supRoute.status, "active");
+  const supThread = reviewThreads.getForRoute(supRoute.id, supRoute.routeEpoch)!;
+  assert.equal(supThread.status, "active");
+
+  // Create a worker submission and advance supervisor run to evaluation_pending
+  const supSubmission = workSessions.submitForReview({
+    workSessionId: supWorkSessionId,
+    diff: "+export const ok = true;\n",
+    diffSha256: "b".repeat(64),
+    snapshotKind: "git",
+    snapshotRef: "head-sha-1",
+    snapshotCommit: "head-sha-1",
+    message: "Initial implementation",
+  });
+  const supRun = supervisorRuns.getByWorkSession(supWorkSessionId)!;
+  const supRunAwaitingModel = supervisorRuns.transition({
+    id: supRun.id,
+    expectedStatus: "worker_active",
+    expectedRevision: supRun.revision,
+    nextStatus: "evaluation_pending",
+  })!;
+  assert.ok(supRunAwaitingModel, "supervisor run must transition to evaluation_pending");
+
+  const mission = missionLedger.getMissionByWorkSession(supWorkSessionId)!;
+  const canonicalInputJson = JSON.stringify({
+    missionId: mission.id,
+    submissionId: supSubmission.id,
+    reviewEpoch: supSubmission.reviewEpoch,
+    objective: "Verify delivery-scoped semantic supervision end-to-end",
+  });
+  const inputSha256 = createHash("sha256").update(canonicalInputJson).digest("hex");
+  const decisionRec = modelDecisions.createOrGet({
+    supervisorRunId: supRun.id,
+    workSessionId: supWorkSessionId,
+    missionId: mission.id,
+    supervisorRevision: supRunAwaitingModel.revision,
+    cycleNumber: 1,
+    submissionId: supSubmission.id,
+    reviewEpoch: supSubmission.reviewEpoch,
+    snapshotKind: "git",
+    snapshotRef: "head-sha-1",
+    diffSha256: "b".repeat(64),
+    decisionMode: "webui_guarded",
+    provider: "chatgpt",
+    endpointIdentity: "webui-browser:prof-real-1",
+    model: "chatgpt-webui",
+    promptSchemaVersion: "v1",
+    inputSha256,
+    canonicalInputJson,
+    logicalRequestKey: `sup:${supRun.id}:${supRunAwaitingModel.revision}`,
+    inspectionComplete: true,
+    inputTruncated: false,
+  });
+
+  const supMsg = reviewThreads.queueSupervisorDecision({
+    threadId: supThread.id,
+    decisionId: decisionRec.id,
+    payload: {
+      version: 1,
+      decisionId: decisionRec.id,
+      inputSha256,
+      supervisorRevision: supRunAwaitingModel.revision,
+      submissionId: supSubmission.id,
+      reviewEpoch: supSubmission.reviewEpoch,
+      inspectionComplete: true,
+      inputTruncated: false,
+    },
+  });
+  assert.ok(supMsg, "supervisor decision message must queue on supervisor_transport thread");
+
+  const profileRow = browserController.profiles.get("prof-real-1")!;
+  const supClaim = reviewBrowserJobs.claim({
+    messageId: supMsg!.id,
+    profileId: "prof-real-1",
+    browserGeneration: profileRow.generation,
+  });
+  assert.ok(supClaim, "supervisor decision browser turn must claim");
+  assert.equal(supClaim!.protocol, "kontrol.webui-supervisor-decision.v1");
+  const parsedSupPrompt = JSON.parse(supClaim!.prompt) as { settlementCapability?: string; deliveryId?: string; routeEpoch?: number };
+  assert.ok(parsedSupPrompt.settlementCapability, "supervisor_transport + delivery_scoped_client MUST mint settlementCapability");
+
+  // Transition browser turn to prompt_accepted so it is settleable
+  reviewBrowserJobs.transition({ attemptId: supClaim!.attemptId, leaseToken: supClaim!.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "browser_ready" });
+  reviewBrowserJobs.transition({ attemptId: supClaim!.attemptId, leaseToken: supClaim!.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "dispatching" });
+  reviewBrowserJobs.transition({ attemptId: supClaim!.attemptId, leaseToken: supClaim!.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "prompt_accepted" });
+
+  let supervisorWakeCount = 0;
+  const clientBridgeConfig: BridgeConfig = {
+    db,
+    principalRole: "client",
+    principalId: "oauth-client:ocliv-chatgpt",
+    connectionContext: {
+      authenticatedRole: "client",
+      authSource: "oauth",
+      authenticatedPrincipalId: "oauth-client:ocliv-chatgpt",
+      webuiProvider: "chatgpt",
+      connectorIdentity: "ocliv-chatgpt",
+    },
+    workSessions,
+    missionLedger,
+    supervisorRuns,
+    modelDecisions,
+    reviewRoutes,
+    reviewThreads,
+    reviewBrowserJobs,
+    reviewBrowserController: browserController,
+    agentMessages,
+    agentRegistry,
+    dispatchOutbox: outbox,
+    eventStore,
+    mutationReceipts,
+    onSupervisorResume: () => { supervisorWakeCount += 1; },
+  } as unknown as BridgeConfig;
+
+  const supTools = createToolHarness(clientBridgeConfig, registerWebUiSupervisorTools);
+  const msgTools = createToolHarness(clientBridgeConfig, registerMessageTools);
+  const revTools = createToolHarness(clientBridgeConfig, registerReviewTools);
+
+  // Cross-protocol isolation: supervisor capability MUST NOT authorize provide_review_feedback!
+  const crossFeedbackAttempt = await revTools.call("provide_review_feedback", {
+    sessionId: supWorkSessionId,
+    verdict: "approve",
+    comments: "Attempting cross-protocol misuse",
+    deliveryId: supClaim!.attemptId,
+    settlementCapability: parsedSupPrompt.settlementCapability,
+    submissionId: supSubmission.id,
+    reviewEpoch: supSubmission.reviewEpoch,
+    diffSha256: "b".repeat(64),
+    handoffId: decisionRec.id,
+    routeEpoch: supRoute.routeEpoch,
+  });
+  assert.equal(crossFeedbackAttempt.isError, true, "supervisor capability must NEVER authorize provide_review_feedback");
+
+  // Receipt Poisoning Test 4a: Attempt approval_pending BEFORE calling get_supervisor_decision_input -> rejected & ABANDONED (not poisoned)
+  const prematureApproval = await supTools.call("submit_supervisor_decision", {
+    decisionId: decisionRec.id,
+    deliveryId: supClaim!.attemptId,
+    settlementCapability: parsedSupPrompt.settlementCapability,
+    routeEpoch: supRoute.routeEpoch,
+    inputSha256,
+    supervisorRevision: supRunAwaitingModel.revision,
+    submissionId: supSubmission.id,
+    reviewEpoch: supSubmission.reviewEpoch,
+    decision: "approval_pending",
+    summary: "Premature approval before retrieving canonical input",
+    reasons: ["Trying before get_supervisor_decision_input"],
+    findings: [],
+    uncertainty: [],
+  });
+  assert.equal(prematureApproval.isError, true);
+  assert.match(prematureApproval.content[0].text, /get_supervisor_decision_input/i);
+
+  // Receipt Poisoning Test 4b: Invalid decision structure (malformed finding schema) -> rejected & ABANDONED
+  const invalidStruct = await supTools.call("submit_supervisor_decision", {
+    decisionId: decisionRec.id,
+    deliveryId: supClaim!.attemptId,
+    settlementCapability: parsedSupPrompt.settlementCapability,
+    routeEpoch: supRoute.routeEpoch,
+    inputSha256,
+    supervisorRevision: supRunAwaitingModel.revision,
+    submissionId: supSubmission.id,
+    reviewEpoch: supSubmission.reviewEpoch,
+    decision: "correction_pending",
+    summary: "Malformed finding structure",
+    reasons: ["Bad structure"],
+    findings: [{ severity: "invalid_severity_level" }],
+    uncertainty: [],
+  });
+  assert.equal(invalidStruct.isError, true);
+
+  // Retrieve canonical input using delivery_scoped_client capability
+  const fetchedInput = await supTools.call("get_supervisor_decision_input", {
+    decisionId: decisionRec.id,
+    deliveryId: supClaim!.attemptId,
+    settlementCapability: parsedSupPrompt.settlementCapability,
+    routeEpoch: supRoute.routeEpoch,
+  });
+  assert.equal(fetchedInput.isError, undefined, `get_supervisor_decision_input must succeed: ${JSON.stringify(fetchedInput)}`);
+  assert.equal(fetchedInput.structuredContent.inputSha256, inputSha256);
+
+  // Now submit valid approval_pending on the EXACT SAME deliveryId (proves earlier pre-commit rejections did NOT poison receipt!)
+  const validDecisionPayload = {
+    decisionId: decisionRec.id,
+    deliveryId: supClaim!.attemptId,
+    settlementCapability: parsedSupPrompt.settlementCapability,
+    routeEpoch: supRoute.routeEpoch,
+    inputSha256,
+    supervisorRevision: supRunAwaitingModel.revision,
+    submissionId: supSubmission.id,
+    reviewEpoch: supSubmission.reviewEpoch,
+    decision: "approval_pending",
+    summary: "All criteria satisfied after canonical inspection",
+    reasons: ["Canonical input verified"],
+    findings: [],
+    uncertainty: [],
+  };
+  const committedSup = await supTools.call("submit_supervisor_decision", validDecisionPayload);
+  assert.equal(committedSup.isError, undefined, `resubmitted valid decision must succeed: ${JSON.stringify(committedSup)}`);
+  assert.equal(committedSup.structuredContent.status, "committed");
+  assert.equal(supervisorWakeCount, 1, "exactly one supervisor wake event fired");
+  assert.equal(modelDecisions.getById(decisionRec.id)?.dispatchState, "completed");
+
+  // Identical retry -> idempotent replay (no second wake!)
+  const replayedSup = await supTools.call("submit_supervisor_decision", validDecisionPayload);
+  assert.equal(replayedSup.isError, undefined);
+  assert.equal(supervisorWakeCount, 1, "identical retry must replay receipt without firing a second wake");
+
+  // Conflicting retry -> rejected by mutation receipt!
+  const conflictingSup = await supTools.call("submit_supervisor_decision", {
+    ...validDecisionPayload,
+    decision: "awaiting_human",
+    summary: "Conflicting retry verdict",
+  });
+  assert.equal(conflictingSup.isError, true, "conflicting retry on same deliveryId must be rejected");
+  assert.equal(supervisorWakeCount, 1);
+
+  // =========================================================================
+  // SCENARIO 8 & 4c: Consultation reply receipt retry + single worker wake + cross-protocol check
+  // =========================================================================
+  const consultMsg = agentMessages.post({
+    workSessionId: supWorkSessionId,
+    runId: "run_sup_comp_1",
+    kind: "clarification_request",
+    author: "worker",
+    title: "Need API decision",
+    body: "Should we return 200 or 202?",
+    data: { expectsReply: true, resumeOnReply: true },
+  });
+  agentMessages.waitForReply({
+    messageId: consultMsg.id,
+    workSessionId: supWorkSessionId,
+    runId: "run_sup_comp_1",
+    attempt: 1,
+    expectsReply: true,
+    resumeOnReply: true,
+  });
+  const queuedConsult = reviewThreads.queueAgentMessage({
+    threadId: supThread.id,
+    agentMessageId: consultMsg.id,
+    kind: "clarification_request",
+    title: consultMsg.title,
+    body: consultMsg.body,
+  });
+  assert.ok(queuedConsult, "consultation message must queue after supervisor turn settled");
+  const consultClaim = reviewBrowserJobs.claim({
+    messageId: queuedConsult!.id,
+    profileId: "prof-real-1",
+    browserGeneration: profileRow.generation,
+  });
+  assert.ok(consultClaim);
+  const consultPrompt = JSON.parse(consultClaim!.prompt) as { settlementCapability?: string };
+  assert.ok(consultPrompt.settlementCapability);
+  reviewBrowserJobs.transition({ attemptId: consultClaim!.attemptId, leaseToken: consultClaim!.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "browser_ready" });
+  reviewBrowserJobs.transition({ attemptId: consultClaim!.attemptId, leaseToken: consultClaim!.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "dispatching" });
+  reviewBrowserJobs.transition({ attemptId: consultClaim!.attemptId, leaseToken: consultClaim!.leaseToken, profileId: "prof-real-1", browserGeneration: profileRow.generation, nextStatus: "prompt_accepted" });
+
+  // Wrong protocol capability: using consultation capability on submit_supervisor_decision MUST remain forbidden
+  const wrongProtoSup = await supTools.call("submit_supervisor_decision", {
+    ...validDecisionPayload,
+    deliveryId: consultClaim!.attemptId,
+    settlementCapability: consultPrompt.settlementCapability,
+  });
+  assert.equal(wrongProtoSup.isError, true, "consultation capability must be forbidden for supervisor decisions");
+
+  // Invalid consultation reply (blank whitespace) -> rejected & abandoned (does NOT poison receipt!)
+  const blankReply = await msgTools.call("resolve_agent_message", {
+    sessionId: supWorkSessionId,
+    messageId: consultMsg.id,
+    deliveryId: consultClaim!.attemptId,
+    settlementCapability: consultPrompt.settlementCapability,
+    routeEpoch: supRoute.routeEpoch,
+    reply: "   ",
+  });
+  assert.equal(blankReply.isError, true);
+
+  // Corrected valid consultation reply succeeds on the EXACT same deliveryId and enqueues ONE agent.reply.ready wake
+  const validReplyPayload = {
+    sessionId: supWorkSessionId,
+    messageId: consultMsg.id,
+    deliveryId: consultClaim!.attemptId,
+    settlementCapability: consultPrompt.settlementCapability,
+    routeEpoch: supRoute.routeEpoch,
+    reply: "Return 202 Accepted with polling location.",
+  };
+  const resolvedConsult = await msgTools.call("resolve_agent_message", validReplyPayload);
+  assert.equal(resolvedConsult.isError, undefined, `valid consultation reply must succeed: ${JSON.stringify(resolvedConsult)}`);
+  const outboxWakes = db.sqlite.prepare("select count(*) as c from dispatch_outbox where event_type = 'agent.reply.ready'").get() as { c: number };
+  assert.equal(outboxWakes.c, 1, "exact consultation reply must wake waiting worker exactly once");
+
+  // Identical consultation retry -> idempotent replay (still 1 wake!)
+  const replayedConsult = await msgTools.call("resolve_agent_message", validReplyPayload);
+  assert.equal(replayedConsult.isError, undefined);
+  assert.equal((db.sqlite.prepare("select count(*) as c from dispatch_outbox where event_type = 'agent.reply.ready'").get() as { c: number }).c, 1);
+
+  // Conflicting consultation retry -> rejected
+  const conflictingConsult = await msgTools.call("resolve_agent_message", {
+    ...validReplyPayload,
+    reply: "Actually return 500 instead.",
+  });
+  assert.equal(conflictingConsult.isError, true, "conflicting consultation retry must be rejected");
+  console.log("PASS scenario-3,4,8: delivery-scoped supervisor + receipt retry safety + consultation wake");
+
+  // =========================================================================
+  // SCENARIO 5 & 6: Return-Path Identity Discovery & Provider Isolation
+  // =========================================================================
+  const receiptStore = new RuntimeQualificationReceiptStore(db.db);
+  const currentVersion = readMcpServerVersion();
+  const buildId = "build-prod-comp-001";
+  const sessions = new Map<string, McpSessionState>();
+  const sha = "c".repeat(64);
+  const authority = createWebUiToolSurfaceAuthority({
+    stateDir,
+    effectiveBuildId: buildId,
+    webuiBrowserProfileId: "prof-real-1",
+    getMcpSessions: () => sessions.values(),
+    hasCurrentWebUiRoundTripReceipt: (ver, provider, opts) => {
+      const fp = deriveWebUiSubjectFingerprint({
+        buildId,
+        toolSurfaceVersion: ver,
+        provider,
+        browserProfileId: "prof-real-1",
+        ...(opts?.settlementMode ? { settlementMode: opts.settlementMode } : {}),
+        ...(opts?.settlementMode === "delivery_scoped_client" ? {
+          returnPathPrincipalId: opts.authenticatedPrincipalId,
+          connectorIdentity: opts.connectorIdentity,
+        } : {}),
+      });
+      return Boolean(receiptStore.current({
+        kind: "webui_round_trip",
+        buildId,
+        subjectFingerprint: fp,
+        toolSurfaceVersion: ver,
+      }));
+    },
+    resolveWorkSessionProvider: () => "chatgpt",
+    resolveWorkSessionSettlementMode: () => "delivery_scoped_client",
+  });
+
+  // Unrelated authenticated client WITH NO provider attribution MUST NOT qualify ChatGPT or Gemini!
+  sessions.set("sess-unrelated", {
+    sessionId: "sess-unrelated",
+    sessionLabel: "unrelated-cli",
+    logicalClientId: "unrelated-cli",
+    identitySource: "oauth",
+    authenticatedRole: "client",
+    authenticatedPrincipalId: "oauth-client:unrelated-script",
+    authSource: "oauth",
+    listenerKind: "owner",
+    createdAt: Date.now(),
+    lastTransportActivityAt: Date.now(),
+    lastApplicationActivityAt: Date.now(),
+    inFlightRequests: 0,
+    requestCount: 2,
+    notificationCount: 0,
+    toolCallCount: 0,
+    resourceReadCount: 0,
+    activeLongPollCount: 0,
+    activeSseStreams: 0,
+    transportAttached: false,
+    activePolicyWaiters: 0,
+    closing: false,
+    closed: false,
+    endRecorded: false,
+    durableWorkerSession: false,
+    toolSurfaceVersion: currentVersion,
+    toolCatalogDiscovery: {
+      status: "discovered_current",
+      serverVersion: currentVersion,
+      serverCatalogSha256: sha,
+      toolCount: 40,
+      requiredProtocolToolsPresent: true,
+      observedAt: now,
+      observedAtMs: Date.now(),
+    },
+  });
+  // Also attempt modern event with no provider -> ignored
+  authority.recordModernCatalogEvent({
+    kind: "discovered_current",
+    settlementMode: "delivery_scoped_client",
+    authenticatedPrincipalId: "oauth-client:unrelated-script",
+    serverVersion: currentVersion,
+    serverCatalogSha256: sha,
+    toolCount: 40,
+    requiredProtocolToolsPresent: true,
+    observedAt: now,
+    observedAtMs: Date.now(),
+  });
+
+  const chatgptUnrelated = authority.inspectStatus("chatgpt", { settlementMode: "delivery_scoped_client" });
+  const geminiUnrelated = authority.inspectStatus("gemini", { settlementMode: "delivery_scoped_client" });
+  assert.equal(chatgptUnrelated.catalogDiscovered, false, "unattributed authenticated client MUST NOT qualify ChatGPT");
+  assert.equal(chatgptUnrelated.returnPathAuthenticated, false);
+  assert.equal(geminiUnrelated.catalogDiscovered, false, "unattributed authenticated client MUST NOT qualify Gemini");
+  assert.equal(geminiUnrelated.returnPathAuthenticated, false);
+
+  // Authenticated Gemini client connected BEFORE tools/list -> returnPathAuthenticated=true, catalogDiscovered=false!
+  sessions.set("sess-gemini-prelist", {
+    ...sessions.get("sess-unrelated")!,
+    sessionId: "sess-gemini-prelist",
+    authenticatedPrincipalId: "oauth-client:ocliv-gemini",
+    webuiProvider: "gemini",
+    connectorIdentity: "ocliv-gemini",
+    toolCatalogDiscovery: undefined,
+  });
+  const geminiPreList = authority.inspectStatus("gemini", { settlementMode: "delivery_scoped_client" });
+  assert.equal(geminiPreList.returnPathAuthenticated, true, "authenticated provider-scoped client establishes returnPathAuthenticated");
+  assert.equal(geminiPreList.catalogDiscovered, false, "returnPathAuthenticated MUST remain distinct from catalogDiscovered");
+
+  // Gemini catalog discovery qualifies Gemini ONLY — NEVER ChatGPT!
+  authority.recordModernCatalogEvent({
+    kind: "discovered_current",
+    provider: "gemini",
+    settlementMode: "delivery_scoped_client",
+    authenticatedPrincipalId: "oauth-client:ocliv-gemini",
+    connectorIdentity: "ocliv-gemini",
+    serverVersion: currentVersion,
+    serverCatalogSha256: sha,
+    toolCount: 40,
+    requiredProtocolToolsPresent: true,
+    observedAt: now,
+    observedAtMs: Date.now(),
+  });
+  assert.equal(authority.inspectStatus("gemini", { settlementMode: "delivery_scoped_client" }).catalogDiscovered, true);
+  assert.equal(authority.inspectStatus("chatgpt", { settlementMode: "delivery_scoped_client" }).catalogDiscovered, false, "Gemini catalog MUST NOT qualify ChatGPT");
+
+  // Reviewer-token webui_round_trip receipt for ChatGPT MUST NOT qualify ChatGPT delivery_scoped_client!
+  const chatgptReviewerFp = deriveWebUiSubjectFingerprint({
+    buildId,
+    toolSurfaceVersion: currentVersion,
+    provider: "chatgpt",
+    browserProfileId: "prof-real-1",
+    settlementMode: "reviewer_only",
+  });
+  receiptStore.record({
+    kind: "webui_round_trip",
+    buildId,
+    serverVersion: currentVersion,
+    status: "passed",
+    subjectFingerprint: chatgptReviewerFp,
+    toolSurfaceVersion: currentVersion,
+    evidence: {
+      provider: "chatgpt",
+      settlementMode: "reviewer_only",
+      authenticatedSettlement: true,
+      protocols: {
+        "kontrol.webui-agent-message.v1": { settled: true },
+        "kontrol.review-browser-prompt.v1": { settled: true },
+        "kontrol.webui-supervisor-decision.v1": { settled: true },
+      },
+    },
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+  authority.recordModernCatalogEvent({
+    kind: "discovered_current",
+    provider: "chatgpt",
+    settlementMode: "delivery_scoped_client",
+    authenticatedPrincipalId: "oauth-client:ocliv-chatgpt",
+    connectorIdentity: "ocliv-chatgpt",
+    serverVersion: currentVersion,
+    serverCatalogSha256: sha,
+    toolCount: 40,
+    requiredProtocolToolsPresent: true,
+    observedAt: now,
+    observedAtMs: Date.now(),
+  });
+  const chatgptDeliveryStatus = authority.inspectStatus("chatgpt", { settlementMode: "delivery_scoped_client" });
+  assert.equal(chatgptDeliveryStatus.catalogDiscovered, true);
+  assert.equal(chatgptDeliveryStatus.protocolRoundTripQualified, false, "reviewer_only receipt MUST NOT qualify delivery_scoped_client");
+  assert.equal(chatgptDeliveryStatus.assurance, "discovered_current");
+
+  // Unrelated principal filter MUST fail closed when querying exact return-path identity
+  assert.equal(
+    authority.inspectStatus("chatgpt", {
+      settlementMode: "delivery_scoped_client",
+      authenticatedPrincipalId: "oauth-client:different-client",
+    }).catalogDiscovered,
+    false,
+    "different authenticatedPrincipalId cannot inherit another client's discovery",
+  );
+  console.log("PASS scenario-5&6: return-path identity scoping & strict provider/settlement isolation");
+
+  // =========================================================================
+  // SCENARIO 10: Fabricated Reviewer Context Rejected & requireInteractiveReviewerContext=false Stays Paused
+  // =========================================================================
+  const wsForged = workSessions.create({
+    workspaceSessionId: wsSessionId,
+    submittedBy: "owner-1",
+    title: "Fabricated context test",
+    ownerContextId: "principal:forged|mcp-session:fake",
+    principalId: "owner-1",
+  });
+  await assert.rejects(
+    () => materializeReviewRoute(
+      { database: db, reviewRoutes, reviewThreads, providers },
+      {
+        workSessionId: wsForged.id,
+        enabled: true,
+        ownerPrincipalId: "owner-1",
+        ownerContextId: "principal:forged|mcp-session:fake",
+        reviewerPrincipalId: "owner-1",
+        reviewerContextId: "principal:forged|mcp-session:fake",
+        deliveryTransport: "mcp_app",
+        mode: "isolated_review",
+      },
+    ),
+    /mcp_app_reviewer_context_required/,
+    "fabricated raw context string MUST NOT activate an interactive mcp_app route",
+  );
+
+  // Even with requireInteractiveReviewerContext: false, missing VerifiedReviewerContext MUST stay paused (non-dispatchable)!
+  const deferredMcp = await materializeReviewRoute(
+    { database: db, reviewRoutes, reviewThreads, providers },
+    {
+      workSessionId: wsForged.id,
+      enabled: true,
+      ownerPrincipalId: "owner-1",
+      ownerContextId: "pending-owner",
+      deliveryTransport: "mcp_app",
+      mode: "isolated_review",
+      requireInteractiveReviewerContext: false,
+    },
+  );
+  assert.equal(deferredMcp.route.status, "paused", "requireInteractiveReviewerContext=false without VerifiedReviewerContext MUST remain paused, never active");
+  assert.equal(deferredMcp.thread, undefined, "paused pending-activation route must not attach an active thread");
+  assert.equal(
+    validateExistingReviewRouteForDispatch({ database: db, reviewRoutes, reviewThreads, providers, route: deferredMcp.route }).ok,
+    false,
+    "paused pending-activation route must not be dispatchable",
+  );
+  console.log("PASS scenario-10: strict VerifiedReviewerContext enforcement");
+
+  // =========================================================================
+  // SCENARIO 7 & 9: Authoritative Terminal Closure in Normal Transition + Restart Persistence
+  // =========================================================================
+  const wsTermActive = workSessions.create({
+    workspaceSessionId: wsSessionId,
+    submittedBy: "owner-1",
+    title: "Authoritative terminal closure test",
+    ownerContextId: "v2:owner-1",
+    principalId: "owner-1",
+  });
+  const termMat = await materializeReviewRoute(
+    { database: db, reviewRoutes, reviewThreads, providers },
+    {
+      workSessionId: wsTermActive.id,
+      enabled: true,
+      ownerPrincipalId: "owner-1",
+      ownerContextId: "v2:owner-1",
+      reviewerPrincipalId: "owner-1",
+      verifiedReviewerContext: {
+        principalId: "owner-1",
+        contextId: "principal:owner-1|mcp-session:live-1",
+        source: "transport_session",
+        authenticated: true,
+      },
+      deliveryTransport: "mcp_app",
+      mode: "isolated_review",
+    },
+  );
+  const termHandoff = reviewRoutes.createHandoff({
+    routeId: termMat.route.id,
+    workSessionId: wsTermActive.id,
+    submissionId: "sub-term-auth",
+    reviewEpoch: 1,
+    snapshotKind: "git",
+    snapshotRef: "ref-term-auth",
+    diffSha256: "d".repeat(64),
+    roundNumber: 1,
+  });
+  assert.equal(termHandoff.status, "awaiting_attachment");
+
+  // Trigger NORMAL runtime terminal transition (no startup reconciliation!)
+  workSessions.updateStatus(wsTermActive.id, "cancelled");
+  assert.equal(reviewRoutes.getRouteBySession(wsTermActive.id)?.status, "closed", "normal terminal transition MUST atomically close route");
+  assert.equal(reviewThreads.getById(termMat.thread!.id)?.status, "closed", "normal terminal transition MUST atomically close thread");
+  assert.equal(reviewRoutes.getHandoffById(termHandoff.id)?.status, "closed", "normal terminal transition MUST atomically close open handoff");
+  assert.equal(
+    inspectWorkflowLifecycleRecovery(db).activeRoutesOnTerminalSessions,
+    0,
+    "workflow lifecycle invariant: zero active routes on terminal sessions immediately after normal cancellation",
+  );
+
+  // Also test Scenario 9: Restart persistence (close & reopen SQLite DB)
+  await browserController.close();
+  db.close();
+  db = openDatabase(stateDir);
+  const reopenedRoutes = createReviewRouteStore(db, { providers });
+  const reopenedDecisions = createSupervisorModelDecisionStore(db);
+  const reopenedReceipts = createMutationReceiptStore(db);
+  const reopenedWorkSessions = createWorkSessionManager(db);
+  const reopenedSupRuns = createSupervisorRuns(db);
+  const reopenedLedger = createMissionLedger(db);
+  const reopenedEvents = createEventStore(db);
+
+  assert.equal(reopenedRoutes.getRouteBySession(wsTermActive.id)?.status, "closed", "terminal route closure survives restart");
+  assert.equal(reopenedRoutes.getRouteBySession(wsForged.id)?.status, "paused", "paused pending-activation route survives restart non-dispatchable");
+  assert.equal(reopenedDecisions.getById(decisionRec.id)?.dispatchState, "completed", "committed supervisor decision survives restart");
+
+  let postRestartWakes = 0;
+  const postRestartConfig: BridgeConfig = {
+    db,
+    principalRole: "client",
+    principalId: "oauth-client:ocliv-chatgpt",
+    connectionContext: {
+      authenticatedRole: "client",
+      authSource: "oauth",
+      authenticatedPrincipalId: "oauth-client:ocliv-chatgpt",
+      webuiProvider: "chatgpt",
+      connectorIdentity: "ocliv-chatgpt",
+    },
+    workSessions: reopenedWorkSessions,
+    missionLedger: reopenedLedger,
+    supervisorRuns: reopenedSupRuns,
+    modelDecisions: reopenedDecisions,
+    reviewRoutes: reopenedRoutes,
+    eventStore: reopenedEvents,
+    mutationReceipts: reopenedReceipts,
+    onSupervisorResume: () => { postRestartWakes += 1; },
+  } as unknown as BridgeConfig;
+  const postRestartSupTools = createToolHarness(postRestartConfig, registerWebUiSupervisorTools);
+  const replayAfterRestart = await postRestartSupTools.call("submit_supervisor_decision", validDecisionPayload);
+  assert.equal(replayAfterRestart.isError, undefined, "post-restart identical retry replays completed receipt");
+  assert.equal(postRestartWakes, 0, "post-restart retry MUST NOT fire duplicate supervisor wake or commit");
+  console.log("PASS scenario-7&9: authoritative terminal closure & restart idempotency");
+
+  console.log("production-composition.test.ts: ALL 10 scenarios passed");
+} finally {
+  try { db.close(); } catch { /* already closed */ }
+  rmSync(stateDir, { recursive: true, force: true });
+}

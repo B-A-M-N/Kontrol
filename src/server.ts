@@ -432,16 +432,37 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   const qualificationReceipts = new RuntimeQualificationReceiptStore(db.db);
   const effectiveBuildId = buildMeta.buildId ?? config.expectedBuildId;
   const currentToolSurfaceVersion = () => readMcpToolSurface().version;
-  const currentWebUiSubjectMaterial = (provider?: string, workspaceSessionId?: string) => readCurrentWebUiSubjectMaterial(db.sqlite, {
-    buildId: effectiveBuildId ?? "unknown",
-    toolSurfaceVersion: currentToolSurfaceVersion(),
-    ...(provider ? { provider } : {}),
-    configuredProfileId: config.webuiBrowserProfileId,
-    ...(workspaceSessionId ? { workspaceSessionId } : {}),
+  const currentWebUiSubjectMaterial = (
+    provider?: string,
+    workspaceSessionId?: string,
+    options?: {
+      settlementMode?: "reviewer_only" | "delivery_scoped_client";
+      returnPathPrincipalId?: string;
+      connectorIdentity?: string;
+    },
+  ) => ({
+    ...readCurrentWebUiSubjectMaterial(db.sqlite, {
+      buildId: effectiveBuildId ?? "unknown",
+      toolSurfaceVersion: currentToolSurfaceVersion(),
+      ...(provider ? { provider } : {}),
+      configuredProfileId: config.webuiBrowserProfileId,
+      ...(workspaceSessionId ? { workspaceSessionId } : {}),
+    }),
+    ...(options?.settlementMode ? { settlementMode: options.settlementMode } : {}),
+    ...(options?.returnPathPrincipalId ? { returnPathPrincipalId: options.returnPathPrincipalId } : {}),
+    ...(options?.connectorIdentity ? { connectorIdentity: options.connectorIdentity } : {}),
   });
-  const currentWebUiSubjectFingerprint = (provider?: string, workspaceSessionId?: string) => {
+  const currentWebUiSubjectFingerprint = (
+    provider?: string,
+    workspaceSessionId?: string,
+    options?: {
+      settlementMode?: "reviewer_only" | "delivery_scoped_client";
+      returnPathPrincipalId?: string;
+      connectorIdentity?: string;
+    },
+  ) => {
     if (!effectiveBuildId) return undefined;
-    return deriveWebUiSubjectFingerprint(currentWebUiSubjectMaterial(provider, workspaceSessionId));
+    return deriveWebUiSubjectFingerprint(currentWebUiSubjectMaterial(provider, workspaceSessionId, options));
   };
   const currentApprovalSubjectFingerprint = () => {
     if (!effectiveBuildId) return undefined;
@@ -689,8 +710,14 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     effectiveBuildId,
     webuiBrowserProfileId: config.webuiBrowserProfileId,
     getMcpSessions: () => mcpSessions.values(),
-    hasCurrentWebUiRoundTripReceipt: (currentVersion, provider) => {
-      const webuiSubjectFp = currentWebUiSubjectFingerprint(provider);
+    hasCurrentWebUiRoundTripReceipt: (currentVersion, provider, receiptOptions) => {
+      const webuiSubjectFp = currentWebUiSubjectFingerprint(provider, undefined, receiptOptions ? {
+        settlementMode: receiptOptions.settlementMode,
+        ...(receiptOptions.settlementMode === "delivery_scoped_client" ? {
+          returnPathPrincipalId: receiptOptions.authenticatedPrincipalId,
+          connectorIdentity: receiptOptions.connectorIdentity,
+        } : {}),
+      } : undefined);
       return Boolean(
         effectiveBuildId
         && webuiSubjectFp
@@ -1205,7 +1232,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     mcpConnectionMetrics,
     logicalContinuity,
     startupRecovery,
-    workflowLifecycleRecovery: inspectWorkflowLifecycleRecovery(db),
+    workflowLifecycleRecovery: () => inspectWorkflowLifecycleRecovery(db),
     databaseIntegrity,
     maintenanceStats,
     snapshotStoreDiagnostics,
