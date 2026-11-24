@@ -9,9 +9,61 @@ import type { ReviewerBrowserMode } from "./profile-store.js";
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const activeProfileLocks = new Set<string>();
 
+export type ReviewerBrowserOwnership =
+  | "controller_owned"
+  | "operator_owned_persistent";
+
+export type CdpAttachFailureCode =
+  | "cdp_consent_required"
+  | "cdp_endpoint_missing"
+  | "cdp_transport_failed";
+
+export interface CdpAttachDiagnostic {
+  code: CdpAttachFailureCode;
+  message: string;
+  observedAt: string;
+}
+
+/**
+ * Classify loopback CDP attach failures without leaking local paths or tokens.
+ * Chrome 136+ `chrome://inspect/#remote-debugging` prompts per WebSocket
+ * connection and either times out awaiting the operator's click or closes/403s
+ * when denied; surface that explicitly as a recoverable operator-consent state.
+ */
+export function classifyCdpAttachError(error: unknown): CdpAttachDiagnostic {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const normalized = raw.toLowerCase();
+  const observedAt = new Date().toISOString();
+  if (/no devtoolsactiveport found/i.test(raw)) {
+    return {
+      code: "cdp_endpoint_missing",
+      message: "Chrome DevToolsActivePort was not found; enable remote debugging in your running Chrome (chrome://inspect/#remote-debugging).",
+      observedAt,
+    };
+  }
+  if (
+    /timed out|timeout|403|forbidden|rejected|denied|closed before|consent|allow/i.test(normalized)
+  ) {
+    return {
+      code: "cdp_consent_required",
+      message: "Chrome remote-debugging connection was not approved before timeout or was declined; click Allow in Chrome and retry.",
+      observedAt,
+    };
+  }
+  return {
+    code: "cdp_transport_failed",
+    message: raw
+      .replace(/ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\/devtools\/browser\/[A-Za-z0-9_-]+/gi, "ws://127.0.0.1:[port]/devtools/browser/[redacted]")
+      .replace(/\/(?:home|Users|tmp|var|private)\/[^\s:'"`]+/g, "[local-path]")
+      .slice(0, 240) || "CDP browser attach failed.",
+    observedAt,
+  };
+}
+
 export interface OwnedChrome {
   profileDirectory: string;
   generation: number;
+  ownership?: ReviewerBrowserOwnership;
   browserPid?: number;
   processStartIdentity?: string;
   bootIdentity?: string;
@@ -507,6 +559,7 @@ export async function launchOrReconnectChrome(options: ChromeProcessOptions): Pr
     return {
       profileDirectory,
       generation: options.generation,
+      ownership: "controller_owned",
       browserPid,
       processStartIdentity: startIdentity,
       bootIdentity: bootId,
@@ -604,6 +657,7 @@ export async function attachExistingOfficialChrome(options: AttachExistingChrome
   return {
     profileDirectory: userDataDir,
     generation: options.generation,
+    ownership: "operator_owned_persistent",
     version,
     launchDiagnostics: {
       product: String(version.product ?? "unknown"),

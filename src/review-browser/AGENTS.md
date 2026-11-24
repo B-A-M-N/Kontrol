@@ -29,7 +29,10 @@ Review workflow stores own submissions, reviewer claims, and verdict authority. 
 - Never accept credentials, recovery codes, OTPs, or cookies through MCP; a blocked handoff preserves the review route and queued packet.
 - Manual authentication and controlled review must share the profile ownership lock and cannot overlap. The default manual-auth executable must be official Chrome; arbitrary Chromium is not a silent fallback.
 - Manual authentication verifies the selected executable reports the official Google Chrome product, including explicitly configured paths. Store only bounded, redacted stderr diagnostics and report browser product plus whether CDP was enabled for that launch.
-- Clean controller shutdown closes the owned controlled Chrome process so its loopback CDP endpoint does not outlive Kontrol. Health reports process, CDP, authentication, binding, and dispatch states independently.
+- Browser ownership is explicit (`ReviewerBrowserOwnership = "controller_owned" | "operator_owned_persistent"`):
+  - `controller_owned`: Kontrol launches and owns a dedicated Chromium profile with `--remote-debugging-port=0` on loopback; clean controller shutdown closes that owned Chrome process so its loopback CDP endpoint does not outlive Kontrol.
+  - `operator_owned_persistent`: Kontrol attaches detach-only to an operator's already-running official Chrome via `DevToolsActivePort` (`reviewBrowserAttachUserDataDir`). Core shutdown/restarts detach cleanly without closing or signalling the operator's browser and without mutating durable auth state. Chrome's per-connection remote-debugging consent prompt is NEVER automated or bypassed; if consent times out or is declined, health surfaces `consentRequired: true` (`cdp_consent_required`) as a recoverable operator-action state.
+- Health reports ownership, process, CDP, consent/attach diagnostic, authentication, binding, and dispatch states independently.
 - `open_reviewer_browser_login` is compatibility-only and returns `manual_authentication_required`; it never opens an identity-provider page under CDP.
 - DOM selectors and generation observation stay inside `chatgpt-page-driver.ts`.
 - The native Chromium controller uses the built-in WebSocket CDP client; do not add Playwright, ActiveTab imports, or a separate browser worker.

@@ -78,8 +78,15 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
     description: "Report separate browser-process, CDP, authentication, exact-binding, and dispatch states for an owned reviewer profile.",
     inputSchema: { profileId: z.string() },
     outputSchema: {
+      browserOwnership: z.enum(["controller_owned", "operator_owned_persistent"]).optional(),
       browserProcess: z.enum(["running", "manual_authentication", "ownership_unknown", "not_attached", "stopped"]),
       cdpConnection: z.enum(["connected", "disconnected", "disabled", "not_attached"]),
+      consentRequired: z.boolean().optional(),
+      attachDiagnostic: z.object({
+        code: z.enum(["cdp_consent_required", "cdp_endpoint_missing", "cdp_transport_failed"]),
+        message: z.string(),
+        observedAt: z.string(),
+      }).optional(),
       authState: z.string(), lastVerifiedAt: z.string().optional(), browserProduct: z.string().optional(),
       remoteDebuggingEnabled: z.boolean().optional(), browserLaunchDiagnostic: z.string().optional(),
       bindings: z.object({ bound: z.number(), recoveryRequired: z.number(), other: z.number() }),
@@ -187,7 +194,7 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
         settled: z.literal(true),
       },
       _meta: {},
-      annotations: { readOnlyHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     config,
     async ({ deliveryId, approvalId, settlementCapability }: { deliveryId: string; approvalId: string; settlementCapability?: string }) => {

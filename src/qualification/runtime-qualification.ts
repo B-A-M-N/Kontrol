@@ -103,6 +103,8 @@ export function deriveNativeSurfaceSubjectFingerprint(input: {
   });
 }
 
+export type ReviewedTaskExecutionMode = "direct_reviewer" | "webui_supervised";
+
 export function deriveAgentSubjectFingerprint(
   kind: "reviewed_task_real_agent" | "worker_cancellation" | "worker_handoff" | "agent_message_round_trip",
   input: {
@@ -113,8 +115,17 @@ export function deriveAgentSubjectFingerprint(
     provider?: string;
     model?: string;
     providerConfigSha256?: string;
+    /** Only used for `reviewed_task_real_agent` to distinguish direct-reviewer
+     * qualification from genuine browser-supervised (`webui_supervised`) qualification. */
+    executionMode?: ReviewedTaskExecutionMode;
+    reviewerProvider?: string;
+    deliveryTransport?: string;
+    settlementMode?: "reviewer_only" | "delivery_scoped_client";
+    authenticatedReturnPathPrincipal?: string;
+    connectorIdentity?: string;
   },
 ): string {
+  const isWebUiSupervised = kind === "reviewed_task_real_agent" && input.executionMode === "webui_supervised";
   return subjectFingerprint(kind, {
     buildId: input.buildId,
     agentRegistrationId: input.agentId,
@@ -123,6 +134,14 @@ export function deriveAgentSubjectFingerprint(
     provider: input.provider,
     model: input.model,
     providerConfigSha256: input.providerConfigSha256,
+    ...(isWebUiSupervised ? {
+      executionMode: "webui_supervised",
+      reviewerProvider: input.reviewerProvider?.trim().toLowerCase() || "chatgpt",
+      deliveryTransport: input.deliveryTransport?.trim() || "native_cdp",
+      settlementMode: input.settlementMode ?? "delivery_scoped_client",
+      authenticatedReturnPathPrincipal: input.authenticatedReturnPathPrincipal?.trim() || undefined,
+      connectorIdentity: input.connectorIdentity?.trim() || undefined,
+    } : {}),
   });
 }
 

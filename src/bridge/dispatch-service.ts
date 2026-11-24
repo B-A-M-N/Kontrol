@@ -84,6 +84,9 @@ export interface CanonicalDispatchIntentV2 {
     transport: "mcp_app" | "native_cdp" | "manual" | null;
     provider: string | null;
     conversationMode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation" | null;
+    settlementMode: "reviewer_only" | "delivery_scoped_client" | null;
+    expectedReturnPathPrincipalId: string | null;
+    expectedConnectorIdentity: string | null;
     maxRounds: number | null;
     pinnedTargetId: string | null;
   } | null;
@@ -163,6 +166,9 @@ export function canonicalIntentFingerprint(input: {
       transport: input.review.transport ?? null,
       provider: input.review.provider?.trim().toLowerCase() || null,
       conversationMode: input.review.conversationMode ?? null,
+      settlementMode: input.review.settlementMode ?? null,
+      expectedReturnPathPrincipalId: normalizeOptionalString(input.review.expectedReturnPathPrincipalId),
+      expectedConnectorIdentity: normalizeOptionalString(input.review.expectedConnectorIdentity),
       maxRounds: typeof input.review.maxRounds === "number" && Number.isFinite(input.review.maxRounds)
         ? input.review.maxRounds
         : null,
@@ -175,6 +181,9 @@ export function canonicalIntentFingerprint(input: {
       normalizedReview.transport !== null
       || normalizedReview.provider !== null
       || normalizedReview.conversationMode !== null
+      || normalizedReview.settlementMode !== null
+      || normalizedReview.expectedReturnPathPrincipalId !== null
+      || normalizedReview.expectedConnectorIdentity !== null
       || normalizedReview.maxRounds !== null
       || normalizedReview.pinnedTargetId !== null
     ),
@@ -286,6 +295,9 @@ export interface DurableDispatchResult {
   agentId?: string;
   reviewRouteId?: string;
   reviewDeliveryTransport?: "mcp_app" | "native_cdp" | "manual";
+  reviewSettlementMode?: "reviewer_only" | "delivery_scoped_client";
+  reviewReturnPathPrincipalId?: string;
+  reviewConnectorIdentity?: string;
   reviewThreadId?: string;
   webuiProvider?: string;
   webuiProjectBindingId?: string;

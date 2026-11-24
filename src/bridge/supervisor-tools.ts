@@ -213,7 +213,7 @@ export function registerWebUiSupervisorTools(server: McpServer, config: BridgeCo
         decision: z.string(),
       },
       _meta: workspaceAppModelAndAppMeta(),
-      annotations: { readOnlyHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     config,
     async (input) => {
@@ -476,7 +476,7 @@ export function registerSupervisorAdminTools(server: McpServer, config: BridgeCo
       inputSchema: { workSessionId: z.string(), expectedRevision: z.number().int().positive(), clientMutationId: z.string().min(1).max(200).optional() },
       outputSchema: { packet: z.unknown() },
       _meta: workspaceAppModelAndAppMeta(),
-      annotations: { readOnlyHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     config,
     async ({ workSessionId, expectedRevision }) => {
@@ -502,7 +502,7 @@ export function registerSupervisorAdminTools(server: McpServer, config: BridgeCo
       inputSchema: { workSessionId: z.string(), expectedRevision: z.number().int().positive(), clientMutationId: z.string().min(1).max(200).optional() },
       outputSchema: { packet: z.unknown() },
       _meta: workspaceAppModelAndAppMeta(),
-      annotations: { readOnlyHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     config,
     async ({ workSessionId, expectedRevision }) => {
@@ -529,7 +529,7 @@ export function registerSupervisorAdminTools(server: McpServer, config: BridgeCo
       inputSchema: { workSessionId: z.string(), expectedRevision: z.number().int().positive(), clientMutationId: z.string().min(1).max(200).optional() },
       outputSchema: { redriven: z.number(), packet: z.unknown() },
       _meta: workspaceAppModelAndAppMeta(),
-      annotations: { readOnlyHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     config,
     async ({ workSessionId, expectedRevision }) => {

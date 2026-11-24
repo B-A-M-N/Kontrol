@@ -37,13 +37,22 @@ import { resolveActiveGeneration } from "../deployment/active-generation.js";
 import { readBuildIdentity } from "../runtime-identity.js";
 import { readMcpServerVersion } from "../mcp/tool-logging.js";
 import { readMcpToolSurface } from "../mcp/tool-names.js";
+import { loadKontrolFiles } from "../user-config.js";
+import {
+  inspectQualificationAttempt,
+  QualificationProgressReporter,
+  type QualificationAttemptInspection,
+} from "./qualification-progress.js";
 
 function usage(): never {
   console.log(
-    "usage: kontrol qualify status [--json]"
+    "usage: kontrol qualify status [--json] [--reviewed-mode <direct_reviewer|webui_supervised>]"
+    + " | kontrol qualify inspect <workSessionId|routeId> [--json]"
+    + " | kontrol qualify resume <workSessionId> [--timeout-ms <ms>] [--json]"
+    + " | kontrol qualify cancel <workSessionId> [--json]"
     + " | kontrol qualify import <receipt.json>"
     + " | kontrol qualify list [kind]"
-    + " | kontrol qualify reviewed-task [--workspace <path>]"
+    + " | kontrol qualify reviewed-task [--workspace <path>] [--webui-supervised] [--webui-provider <chatgpt|gemini>] [--settlement-mode <delivery_scoped_client|reviewer_only>] [--principal-id <id>] [--connector-id <id>] [--mode <mode>]"
     + " | kontrol qualify human-controls [--workspace <path>]"
     + " | kontrol qualify cancellation [--workspace <path>] [--agent <name>]"
     + " | kontrol qualify handoff [--workspace <path>] --from <agentA> --to <agentB>"
@@ -140,6 +149,7 @@ function recomputeSubjectFingerprintIfBound(raw: Record<string, unknown>, kind: 
     && (raw.agentId || raw.provider || raw.model)
   ) {
     const exec = (evidence.execution && typeof evidence.execution === "object" ? evidence.execution : {}) as Record<string, unknown>;
+    const isWebUiSupervised = kind === "reviewed_task_real_agent" && evidence.webuiSupervised === true;
     return deriveAgentSubjectFingerprint(kind, {
       buildId,
       agentId: raw.agentId ? String(raw.agentId) : undefined,
@@ -150,6 +160,18 @@ function recomputeSubjectFingerprintIfBound(raw: Record<string, unknown>, kind: 
       provider: raw.provider ? String(raw.provider) : undefined,
       model: raw.model ? String(raw.model) : undefined,
       providerConfigSha256: raw.providerConfigSha256 ? String(raw.providerConfigSha256) : undefined,
+      ...(isWebUiSupervised ? {
+        executionMode: "webui_supervised" as const,
+        reviewerProvider: typeof evidence.webuiProvider === "string" ? evidence.webuiProvider : "chatgpt",
+        deliveryTransport: "native_cdp",
+        settlementMode: evidence.settlementMode === "reviewer_only" ? "reviewer_only" as const : "delivery_scoped_client" as const,
+        authenticatedReturnPathPrincipal: typeof evidence.authenticatedSettlementPrincipalId === "string"
+          ? evidence.authenticatedSettlementPrincipalId
+          : undefined,
+        connectorIdentity: typeof evidence.authenticatedConnectorIdentity === "string"
+          ? evidence.authenticatedConnectorIdentity
+          : undefined,
+      } : {}),
     });
   }
   return undefined;
@@ -2133,16 +2155,35 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
   const webuiSettlementMode = (flagValue(args, "--settlement-mode") === "reviewer_only"
     ? "reviewer_only"
     : "delivery_scoped_client") as "reviewer_only" | "delivery_scoped_client";
+  const files = loadKontrolFiles(process.env);
+  const perProviderCfg = files.config.webuiReturnPaths?.[webuiProvider];
+  const requestedReturnPathPrincipalId =
+    flagValue(args, "--principal-id")
+    ?? (webuiSettlementMode === "delivery_scoped_client"
+      ? (perProviderCfg?.authenticatedPrincipalId ?? files.config.webuiReturnPathPrincipalId ?? process.env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID?.trim())
+      : undefined);
+  const requestedConnectorIdentity =
+    flagValue(args, "--connector-id")
+    ?? (webuiSettlementMode === "delivery_scoped_client"
+      ? (perProviderCfg?.connectorIdentity ?? files.config.webuiConnectorIdentity ?? process.env.KONTROL_WEBUI_CONNECTOR_IDENTITY?.trim())
+      : undefined);
+  const progress = new QualificationProgressReporter({ json: args.includes("--json") });
   const ws = prepareQualificationWorkspace(args, "reviewed-task");
   const workspacePath = ws.workspacePath;
   const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
   const expectedProvider = flagValue(args, "--provider") ?? process.env.KONTROL_HERMES_EXPECTED_PROVIDER;
   const expectedModel = flagValue(args, "--model") ?? process.env.KONTROL_HERMES_EXPECTED_MODEL;
+  const submissionTimeoutMs = Number(flagValue(args, "--timeout-ms") ?? 900_000);
+  const settlementTimeoutMs = Number(flagValue(args, "--settlement-timeout-ms") ?? 600_000);
   const { client, config } = await connectReviewerMcp();
   let qualificationWorkSessionId: string | undefined;
   let primaryError: unknown;
 
   try {
+    progress.emit("core_readiness", "started", `Checking agent ${agentName} availability`, {
+      agentName,
+      ...(webuiSupervised ? { provider: webuiProvider, settlementMode: webuiSettlementMode } : {}),
+    });
     const discovered = await callMcpTool(client, "discover_agents", {});
     const agentList = (discovered.agents ?? discovered.data ?? discovered) as Array<Record<string, unknown>> | undefined;
     const candidate = Array.isArray(agentList)
@@ -2157,10 +2198,99 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       );
     }
 
+    progress.emit("workspace", "started", `Opening disposable qualification workspace ${workspacePath}`, { agentName });
     const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
     if (!workspaceId) throw new Error("open_workspace did not return a workspaceId");
-    const serverId = await fetchLiveServerIdentity(client, workspaceId);
+    const serverId = await fetchLiveServerIdentity(client, workspaceId, webuiSupervised ? webuiProvider : undefined);
+    progress.emit("workspace", "ok", `Workspace opened on build=${serverId.buildId}`, { workspaceId, agentName });
+
+    // Strict 5-step live preflight BEFORE dispatching Hermes into --webui-supervised.
+    if (webuiSupervised) {
+      const localHost = config.host === "0.0.0.0" || config.host === "::" ? "127.0.0.1" : config.host;
+      const probeHeaders: Record<string, string> = {};
+      const webuiSecret = files.auth.webuiReviewerSecret || process.env.KONTROL_WEBUI_REVIEWER_SECRET;
+      const ownerTok = files.auth.ownerToken || process.env.KONTROL_OAUTH_OWNER_TOKEN;
+      const diagSecret = process.env.KONTROL_DIAGNOSTICS_SECRET;
+      if (webuiSecret) probeHeaders["x-kontrol-webui-reviewer-token"] = webuiSecret;
+      else if (ownerTok) probeHeaders["authorization"] = `Bearer ${ownerTok}`;
+      else if (diagSecret) probeHeaders["x-kontrol-diagnostics-token"] = diagSecret;
+
+      const readyzParams = new URLSearchParams({ provider: webuiProvider, settlementMode: webuiSettlementMode });
+      if (webuiMode) readyzParams.set("mode", webuiMode);
+      if (requestedReturnPathPrincipalId) readyzParams.set("principalId", requestedReturnPathPrincipalId);
+      if (requestedConnectorIdentity) readyzParams.set("connectorIdentity", requestedConnectorIdentity);
+
+      progress.emit("return_path_identity", "started", `Preflighting /internal/webui-readyz for provider=${webuiProvider} settlementMode=${webuiSettlementMode}`, {
+        workspaceId,
+        provider: webuiProvider,
+        settlementMode: webuiSettlementMode,
+        ...(requestedReturnPathPrincipalId ? { principalId: requestedReturnPathPrincipalId } : {}),
+        ...(requestedConnectorIdentity ? { connectorIdentity: requestedConnectorIdentity } : {}),
+      });
+      if (Object.keys(probeHeaders).length === 0) {
+        throw new Error("Missing loopback readiness credential (webuiReviewerSecret, ownerToken, or diagnosticsSecret) for --webui-supervised preflight.");
+      }
+      const readyRes = await fetch(`http://${localHost}:${config.port}/internal/webui-readyz?${readyzParams.toString()}`, {
+        headers: probeHeaders,
+        signal: AbortSignal.timeout(5_000),
+      });
+      const readyBody = await readyRes.json().catch(() => ({})) as {
+        ready?: boolean;
+        failures?: string[];
+        webuiSubject?: { browserProfileId?: string };
+      };
+      if (!readyRes.ok || readyBody.ready !== true) {
+        const failureText = (readyBody.failures ?? [`HTTP ${readyRes.status}`]).join("; ");
+        progress.emit("catalog_compatibility", "failed", `WebUI preflight blocked before worker dispatch: ${failureText}`, {
+          workspaceId,
+          provider: webuiProvider,
+          settlementMode: webuiSettlementMode,
+        });
+        throw new Error(`--webui-supervised preflight failed before worker dispatch: ${failureText}`);
+      }
+      progress.emit("catalog_compatibility", "ok", "Return-path identity and connector catalog preflight passed", {
+        workspaceId,
+        provider: webuiProvider,
+        settlementMode: webuiSettlementMode,
+      });
+
+      const browserProfileId = String(
+        readyBody.webuiSubject?.browserProfileId
+        ?? (serverId.webuiSubject?.browserProfileId ?? config.webuiBrowserProfileId ?? "default-reviewer"),
+      );
+      progress.emit("browser_process", "started", `Verifying live browser health for profile=${browserProfileId}`, {
+        workspaceId,
+        provider: webuiProvider,
+      });
+      const browserHealth = await callMcpTool(client, "inspect_reviewer_browser_health", { profileId: browserProfileId });
+      const cdpConn = String(browserHealth.cdpConnection ?? "unknown");
+      const authState = String(browserHealth.authState ?? "unknown");
+      const browserOwnership = String(browserHealth.browserOwnership ?? "unknown");
+      const consentRequired = browserHealth.consentRequired === true;
+      const attachDiag = browserHealth.attachDiagnostic as { code?: string; message?: string } | undefined;
+      if (consentRequired) {
+        progress.emit("browser_process", "blocked", `Chrome remote-debugging consent required: ${attachDiag?.message ?? "click Allow in Chrome"}`, {
+          workspaceId,
+          provider: webuiProvider,
+        });
+        throw new Error(`--webui-supervised preflight blocked: Chrome remote-debugging consent required (${attachDiag?.message ?? "click Allow in Chrome and retry"}).`);
+      }
+      if (authState !== "authenticated") {
+        progress.emit("browser_auth", "blocked", `Browser profile ${browserProfileId} is not authenticated (authState=${authState}, cdp=${cdpConn}, ownership=${browserOwnership})`, {
+          workspaceId,
+          provider: webuiProvider,
+        });
+        throw new Error(
+          `--webui-supervised preflight blocked: browser profile "${browserProfileId}" authState=${authState} (expected authenticated; ownership=${browserOwnership}, cdp=${cdpConn}). `
+          + "Sign into the provider in Chrome and run complete_reviewer_browser_auth before dispatching Hermes.",
+        );
+      }
+      progress.emit("browser_auth", "ok", `Browser profile ${browserProfileId} ready (ownership=${browserOwnership}, cdp=${cdpConn}, authState=${authState})`, {
+        workspaceId,
+        provider: webuiProvider,
+      });
+    }
 
     const approvedAgentPermissions: Array<{ approvalId: string; title?: string; optionId: string }> = [];
     const resolvedPermissionIds = new Set<string>();
@@ -2170,7 +2300,12 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       number: number,
       options?: { approveFixturePermissions?: boolean; timeoutMs?: number },
     ) => {
-      const deadline = Date.now() + (options?.timeoutMs ?? 900_000);
+      const deadline = Date.now() + (options?.timeoutMs ?? submissionTimeoutMs);
+      progress.emit(number === 1 ? "worker_execution" : "worker_continuation", "started", `Waiting for submission #${number} from ${agentName}`, {
+        workspaceId,
+        workSessionId,
+        agentName,
+      });
       while (Date.now() < deadline) {
         if (options?.approveFixturePermissions) {
           const pending = await callMcpTool(client, "list_pending_approvals", { workspaceId }).catch(() => ({ approvals: [] }));
@@ -2183,7 +2318,14 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
             const title = typeof appr.title === "string" ? appr.title : "";
             const apprPath = typeof appr.path === "string" ? appr.path : "";
             const targetsFixture = title.includes(workspacePath) || apprPath.startsWith(workspacePath) || title.includes("math.js") || title.includes("npm test");
-            if (!targetsFixture) continue;
+            if (!targetsFixture) {
+              progress.emit("blocked", "waiting", `Non-fixture approval ${apprId} requires explicit human review (${title || "untitled"})`, {
+                workspaceId,
+                workSessionId,
+                approvalId: apprId,
+              });
+              continue;
+            }
             const opts = Array.isArray(appr.options) ? appr.options as Array<{ id?: string; effect?: string }> : [];
             const allowOpt = opts.find((o) => o.id === "allow_once" || o.effect === "approve");
             const decision = allowOpt?.id ?? "approve";
@@ -2215,8 +2357,8 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
             await callMcpTool(client, "provide_policy_approval", {
               approvalId: apprId,
               decision,
-              scope: "once",
-              reason: "Reviewed-task qualification approved fixture edit/test permission.",
+              scope: "work_session",
+              reason: "Reviewed-task qualification approved bounded fixture edit/test permission for this qualification work session.",
               ...(presWorkspaceId && pres?.deliveryCorrelationId && presCorrId ? {
                 workspaceId: presWorkspaceId,
                 uiGeneration: "qualify-reviewed-task-v1",
@@ -2227,13 +2369,39 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
             });
             resolvedPermissionIds.add(apprId);
             approvedAgentPermissions.push({ approvalId: apprId, ...(title ? { title } : {}), optionId: decision });
+            progress.emit("worker_continuation", "ok", `Granted bounded session-scoped fixture permission (${title || apprId})`, {
+              workspaceId,
+              workSessionId,
+              approvalId: apprId,
+            });
           }
         }
         const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+        const wsStatus = String(snap.status ?? "");
         const sub = snap.latestSubmission as Record<string, unknown> | undefined;
+        if (["failed", "failed_protocol", "cancelled", "rejected"].includes(wsStatus)) {
+          progress.emit("failed", "failed", `Work session terminated with status=${wsStatus} while awaiting submission #${number}`, {
+            workspaceId,
+            workSessionId,
+            agentName,
+          });
+          throw new Error(`Work session ${workSessionId} terminated with status=${wsStatus} before submission #${number}.`);
+        }
         if (snap.status === "awaiting_review" && sub && Number(sub.submissionNumber ?? 1) === number) {
+          progress.emit("submission", "ok", `Captured submission #${number}`, {
+            workspaceId,
+            workSessionId,
+            submissionId: String(sub.submissionId ?? ""),
+            agentName,
+          });
           return { snap, sub };
         }
+        progress.emit(
+          number === 1 ? "worker_execution" : "worker_continuation",
+          "waiting",
+          `Worker active (workSessionStatus=${wsStatus}, submissions=${sub ? Number(sub.submissionNumber ?? 0) : 0}/${number})`,
+          { workspaceId, workSessionId, agentName },
+        );
         await sleep(2_000);
       }
       throw new Error(`Timed out waiting for submission #${number} on ${workSessionId}`);
@@ -2245,6 +2413,11 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       "Do not declare the task completed and do not request policy approvals.",
     ].join(" ");
 
+    progress.emit("work_session", "started", `Dispatching ${agentName} via submit_to_coding_agent`, {
+      workspaceId,
+      agentName,
+      ...(webuiSupervised ? { provider: webuiProvider, settlementMode: webuiSettlementMode } : {}),
+    });
     const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
       task: firstTask,
       taskKind: "implementation",
@@ -2256,7 +2429,10 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
         review: {
           transport: "native_cdp",
           provider: webuiProvider,
+          settlementMode: webuiSettlementMode,
           ...(webuiMode ? { conversationMode: webuiMode } : {}),
+          ...(requestedReturnPathPrincipalId ? { expectedReturnPathPrincipalId: requestedReturnPathPrincipalId } : {}),
+          ...(requestedConnectorIdentity ? { expectedConnectorIdentity: requestedConnectorIdentity } : {}),
         },
       } : {}),
       clientMutationId: `qualify-reviewed-first-${Date.now()}`,
@@ -2264,10 +2440,72 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
     const workSessionId = String(dispatched.workSessionId ?? "");
     if (!workSessionId) throw new Error("submit_to_coding_agent returned no workSessionId");
     qualificationWorkSessionId = workSessionId;
-    if (webuiSupervised && dispatched.reviewDeliveryTransport !== "native_cdp") {
-      throw new Error(
-        `Browser-supervised qualification requires native_cdp review transport (got ${String(dispatched.reviewDeliveryTransport ?? "none")}).`,
-      );
+    const reviewRouteId = typeof dispatched.reviewRouteId === "string" ? dispatched.reviewRouteId : undefined;
+    progress.emit("work_session", "ok", `Created work session and dispatched ${agentName}`, {
+      workspaceId,
+      workSessionId,
+      ...(reviewRouteId ? { routeId: reviewRouteId } : {}),
+      agentName,
+    });
+    if (webuiSupervised) {
+      if (dispatched.reviewDeliveryTransport !== "native_cdp") {
+        throw new Error(
+          `Browser-supervised qualification requires native_cdp review transport (got ${String(dispatched.reviewDeliveryTransport ?? "none")}).`,
+        );
+      }
+      // Verify the persisted durable route matches requested provider, mode,
+      // settlementMode, and return-path identity before waiting on the worker.
+      const dbRouteCheck = openDatabase(config.stateDir);
+      try {
+        const persistedRoute = dbRouteCheck.sqlite.prepare(`
+          select id, mode, delivery_transport as deliveryTransport, settlement_mode as settlementMode,
+                 webui_provider as webuiProvider, expected_return_path_principal_id as expectedReturnPathPrincipalId,
+                 expected_connector_identity as expectedConnectorIdentity
+            from review_routes
+           where work_session_id = ?
+           order by created_at desc
+           limit 1
+        `).get(workSessionId) as Record<string, unknown> | undefined;
+        if (!persistedRoute) {
+          throw new Error(`Expected persisted review_routes row for ${workSessionId}, found none.`);
+        }
+        if (String(persistedRoute.webuiProvider ?? "").toLowerCase() !== webuiProvider) {
+          throw new Error(`Persisted route provider "${String(persistedRoute.webuiProvider)}" does not match requested "${webuiProvider}".`);
+        }
+        if (webuiMode && String(persistedRoute.mode ?? "") !== webuiMode) {
+          throw new Error(`Persisted route mode "${String(persistedRoute.mode)}" does not match requested "${webuiMode}".`);
+        }
+        if (String(persistedRoute.settlementMode ?? "") !== webuiSettlementMode) {
+          throw new Error(`Persisted route settlementMode "${String(persistedRoute.settlementMode)}" does not match requested "${webuiSettlementMode}".`);
+        }
+        if (
+          requestedReturnPathPrincipalId
+          && String(persistedRoute.expectedReturnPathPrincipalId ?? "") !== requestedReturnPathPrincipalId
+        ) {
+          throw new Error(
+            `Persisted route expectedReturnPathPrincipalId "${String(persistedRoute.expectedReturnPathPrincipalId ?? "")}" does not match requested "${requestedReturnPathPrincipalId}".`,
+          );
+        }
+        if (
+          requestedConnectorIdentity
+          && String(persistedRoute.expectedConnectorIdentity ?? "") !== requestedConnectorIdentity
+        ) {
+          throw new Error(
+            `Persisted route expectedConnectorIdentity "${String(persistedRoute.expectedConnectorIdentity ?? "")}" does not match requested "${requestedConnectorIdentity}".`,
+          );
+        }
+        progress.emit("route", "ok", `Persisted route verified (mode=${String(persistedRoute.mode)} settlementMode=${String(persistedRoute.settlementMode)})`, {
+          workspaceId,
+          workSessionId,
+          routeId: String(persistedRoute.id),
+          provider: webuiProvider,
+          settlementMode: webuiSettlementMode,
+          ...(typeof persistedRoute.expectedReturnPathPrincipalId === "string" ? { principalId: persistedRoute.expectedReturnPathPrincipalId } : {}),
+          ...(typeof persistedRoute.expectedConnectorIdentity === "string" ? { connectorIdentity: persistedRoute.expectedConnectorIdentity } : {}),
+        });
+      } finally {
+        dbRouteCheck.close();
+      }
     }
 
     const first = await waitForSubmission(workSessionId, 1);
@@ -2295,8 +2533,15 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
 
     let firstSettlementCommit: Record<string, unknown> | undefined;
     let secondSettlementCommit: Record<string, unknown> | undefined;
-    const waitForSettlementCommitCount = async (expectedCount: number, timeoutMs = 600_000) => {
+    const waitForSettlementCommitCount = async (expectedCount: number, timeoutMs = settlementTimeoutMs) => {
       const deadline = Date.now() + timeoutMs;
+      progress.emit("browser_delivery", "started", `Waiting for WebUI browser delivery + settlement commit #${expectedCount}`, {
+        workspaceId,
+        workSessionId,
+        ...(reviewRouteId ? { routeId: reviewRouteId } : {}),
+        provider: webuiProvider,
+        settlementMode: webuiSettlementMode,
+      });
       while (Date.now() < deadline) {
         const dbCheck = openDatabase(config.stateDir);
         try {
@@ -2310,7 +2555,59 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
                and protocol = 'kontrol.review-browser-prompt.v1'
              order by committed_at asc
           `).all(workSessionId) as Array<Record<string, unknown>>;
-          if (rows.length >= expectedCount) return rows;
+          if (rows.length >= expectedCount) {
+            const latest = rows[expectedCount - 1]!;
+            progress.emit("settlement", "ok", `Committed WebUI settlement #${expectedCount}`, {
+              workspaceId,
+              workSessionId,
+              deliveryId: String(latest.deliveryId ?? ""),
+              settlementCommitId: String(latest.outcomeId ?? latest.deliveryId ?? ""),
+              principalId: String(latest.principalId ?? ""),
+              ...(typeof latest.connectorIdentity === "string" ? { connectorIdentity: latest.connectorIdentity } : {}),
+            });
+            return rows;
+          }
+          const latestTurn = reviewRouteId
+            ? (dbCheck.sqlite.prepare(`
+                select t.id, t.state, t.error_code as errorCode
+                  from review_browser_turns t
+                  join review_threads rt on rt.id = t.review_thread_id
+                 where rt.route_id = ?
+                 order by t.created_at desc
+                 limit 1
+              `).get(reviewRouteId) as { id?: string; state?: string; errorCode?: string } | undefined)
+            : undefined;
+          if (latestTurn?.state === "blocked_auth") {
+            progress.emit("browser_auth", "blocked", `Browser turn ${latestTurn.id} blocked on auth (${latestTurn.errorCode ?? "auth"})`, {
+              workspaceId,
+              workSessionId,
+              deliveryId: latestTurn.id,
+            });
+            throw new Error(`WebUI browser turn ${latestTurn.id} is blocked on provider authentication (${latestTurn.errorCode ?? "auth"}).`);
+          }
+          if (latestTurn?.state === "uncertain") {
+            progress.emit("blocked", "blocked", `Browser turn ${latestTurn.id} is uncertain; inspect conversation before retrying`, {
+              workspaceId,
+              workSessionId,
+              deliveryId: latestTurn.id,
+            });
+            throw new Error(`WebUI browser turn ${latestTurn.id} entered uncertain state; run 'kontrol qualify inspect ${workSessionId}' and reconcile before retrying.`);
+          }
+          const phase = latestTurn?.state && ["prompt_accepted", "model_generating", "generation_finished", "awaiting_feedback"].includes(latestTurn.state)
+            ? "settlement"
+            : "browser_delivery";
+          progress.emit(
+            phase,
+            "waiting",
+            latestTurn
+              ? `Browser turn state=${latestTurn.state}${latestTurn.errorCode ? ` (${latestTurn.errorCode})` : ""}; awaiting settlement #${expectedCount}`
+              : `Awaiting browser delivery dispatch for settlement #${expectedCount}`,
+            {
+              workspaceId,
+              workSessionId,
+              ...(latestTurn?.id ? { deliveryId: latestTurn.id } : {}),
+            },
+          );
         } finally {
           dbCheck.close();
         }
@@ -2504,6 +2801,14 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       dbVerify.close();
     }
 
+    const observedSettlementMode = String(secondSettlementCommit?.settlementMode ?? firstSettlementCommit?.settlementMode ?? webuiSettlementMode) === "reviewer_only"
+      ? "reviewer_only" as const
+      : "delivery_scoped_client" as const;
+    const observedSettlementPrincipal = String(secondSettlementCommit?.principalId ?? firstSettlementCommit?.principalId ?? "").trim() || undefined;
+    const observedConnectorIdentity = typeof (secondSettlementCommit?.connectorIdentity ?? firstSettlementCommit?.connectorIdentity) === "string"
+      ? String(secondSettlementCommit?.connectorIdentity ?? firstSettlementCommit?.connectorIdentity).trim() || undefined
+      : undefined;
+
     const subjectFingerprint = deriveAgentSubjectFingerprint("reviewed_task_real_agent", {
       buildId: serverId.buildId,
       agentId: String(exec1.agentId),
@@ -2512,6 +2817,22 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       provider: typeof exec1.provider === "string" ? exec1.provider : undefined,
       model: typeof exec1.model === "string" ? exec1.model : undefined,
       providerConfigSha256: typeof exec1.providerConfigSha256 === "string" ? exec1.providerConfigSha256 : undefined,
+      ...(webuiSupervised ? {
+        executionMode: "webui_supervised" as const,
+        reviewerProvider: webuiProvider,
+        deliveryTransport: "native_cdp",
+        settlementMode: observedSettlementMode,
+        authenticatedReturnPathPrincipal: observedSettlementPrincipal,
+        connectorIdentity: observedConnectorIdentity,
+      } : {
+        executionMode: "direct_reviewer" as const,
+      }),
+    });
+    progress.emit("terminal_verification", "ok", `Verified 2-round execution & recording ${webuiSupervised ? "webui_supervised" : "direct_reviewer"} receipt`, {
+      workspaceId,
+      workSessionId,
+      agentName,
+      ...(webuiSupervised ? { provider: webuiProvider, settlementMode: observedSettlementMode } : {}),
     });
 
     const receiptPath = join(config.stateDir, "qualification", "reviewed-task-uat-receipt.json");
@@ -2633,6 +2954,29 @@ export async function runQualifyStatus(
 
   const db = openDatabase(effectiveStateDir);
   try {
+    const requestedReviewedMode = flagValue(args, "--reviewed-mode");
+    const reviewedTaskMode = requestedReviewedMode === "webui_supervised"
+      ? "webui_supervised" as const
+      : requestedReviewedMode === "direct_reviewer"
+        ? "direct_reviewer" as const
+        : undefined;
+    const files = loadKontrolFiles(env);
+    const effectiveWebUiProvider = (flagValue(args, "--provider") ?? env.KONTROL_WEBUI_PROVIDER ?? "chatgpt").trim().toLowerCase();
+    const perProviderCfg = files.config.webuiReturnPaths?.[effectiveWebUiProvider];
+    const effectiveSettlementMode = (flagValue(args, "--settlement-mode") === "reviewer_only"
+      ? "reviewer_only"
+      : (files.config.webuiSettlementMode ?? "delivery_scoped_client")) as "reviewer_only" | "delivery_scoped_client";
+    const effectiveReturnPathPrincipalId =
+      flagValue(args, "--principal-id")
+      ?? (effectiveSettlementMode === "delivery_scoped_client"
+        ? (perProviderCfg?.authenticatedPrincipalId ?? files.config.webuiReturnPathPrincipalId ?? env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID?.trim())
+        : undefined);
+    const effectiveConnectorIdentity =
+      flagValue(args, "--connector-id")
+      ?? (effectiveSettlementMode === "delivery_scoped_client"
+        ? (perProviderCfg?.connectorIdentity ?? files.config.webuiConnectorIdentity ?? env.KONTROL_WEBUI_CONNECTOR_IDENTITY?.trim())
+        : undefined);
+
     const status = evaluateOperationalQualification({
       db,
       buildIdentity: { buildId, workspaceAppBuildId: buildMeta?.workspaceAppBuildId },
@@ -2641,6 +2985,10 @@ export async function runQualifyStatus(
       requireAgentMessageReceipt: env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
       configuredProfileId: config.webuiBrowserProfileId,
       webuiProvider: flagValue(args, "--provider") ?? env.KONTROL_WEBUI_PROVIDER,
+      webuiSettlementMode: effectiveSettlementMode,
+      webuiReturnPathPrincipalId: effectiveReturnPathPrincipalId,
+      webuiConnectorIdentity: effectiveConnectorIdentity,
+      reviewedTaskMode,
       workspaceSessionId: flagValue(args, "--workspace-session") ?? env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID,
       targetAgentName: flagValue(args, "--agent") ?? env.KONTROL_QUALIFY_AGENT,
       handoffFrom: flagValue(args, "--from") ?? env.KONTROL_QUALIFY_HANDOFF_FROM,
@@ -2653,6 +3001,85 @@ export async function runQualifyStatus(
     };
   } finally {
     db.close();
+  }
+}
+
+export function runQualifyInspect(
+  queryId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): QualificationAttemptInspection {
+  const config = loadQualificationConfig(env);
+  return inspectQualificationAttempt(config.stateDir, queryId);
+}
+
+export async function runQualifyResume(
+  workSessionId: string,
+  args: string[] = [],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<QualificationAttemptInspection> {
+  const config = loadQualificationConfig(env);
+  const timeoutMs = Number(flagValue(args, "--timeout-ms") ?? 300_000);
+  const progress = new QualificationProgressReporter({ json: args.includes("--json") });
+  const initial = inspectQualificationAttempt(config.stateDir, workSessionId);
+  if (!initial.found) {
+    throw new Error(initial.recommendedAction);
+  }
+  if (initial.hasUncertainBrowserTurn) {
+    progress.emit("blocked", "blocked", initial.recommendedAction, {
+      workSessionId: initial.workSession?.id,
+      ...(initial.route ? { routeId: initial.route.id } : {}),
+    });
+    throw new Error(initial.recommendedAction);
+  }
+  const deadline = Date.now() + timeoutMs;
+  let current = initial;
+  while (Date.now() < deadline) {
+    current = inspectQualificationAttempt(config.stateDir, workSessionId);
+    const ids = {
+      ...(current.workSession ? { workSessionId: current.workSession.id, workspaceId: current.workSession.workspaceSessionId } : {}),
+      ...(current.route ? { routeId: current.route.id, provider: current.route.webuiProvider, settlementMode: current.route.settlementMode } : {}),
+      ...(current.browserTurns.length > 0 ? { deliveryId: current.browserTurns[current.browserTurns.length - 1]!.id } : {}),
+    };
+    if (current.derivedPhase === "completed") {
+      progress.emit("completed", "ok", current.recommendedAction, ids);
+      return current;
+    }
+    if (current.derivedPhase === "failed" || current.derivedPhase === "blocked") {
+      progress.emit(current.derivedPhase, current.derivedPhase === "blocked" ? "blocked" : "failed", current.recommendedAction, ids);
+      return current;
+    }
+    progress.emit(
+      current.derivedPhase,
+      "waiting",
+      `${current.recommendedAction} (submissions=${current.submissions.length}, settlements=${current.settlementCommits.length})`,
+      ids,
+    );
+    await sleep(2_000);
+  }
+  progress.emit("failed", "failed", `Timed out resuming qualification observation for ${workSessionId} after ${timeoutMs}ms`, {
+    workSessionId: current.workSession?.id,
+  });
+  return current;
+}
+
+export async function runQualifyCancel(
+  workSessionId: string,
+): Promise<{ workSessionId: string; cancelled: boolean; inspection: QualificationAttemptInspection }> {
+  const { client, config } = await connectReviewerMcp();
+  try {
+    await cleanupQualificationWorkSession({
+      client,
+      stateDir: config.stateDir,
+      workSessionId,
+      label: "qualify-cancel",
+    });
+    return {
+      workSessionId,
+      cancelled: true,
+      inspection: inspectQualificationAttempt(config.stateDir, workSessionId),
+    };
+  } finally {
+    await client.close().catch(() => undefined);
   }
 }
 
@@ -2831,6 +3258,46 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
         : "";
       console.log(`${item.kind.padEnd(28)} ${label}${avail}`);
     }
+    if (status.reviewedTaskModes) {
+      console.log("");
+      console.log(`  reviewed_task (direct_reviewer)  ${status.reviewedTaskModes.directReviewer.state.toUpperCase()}`);
+      console.log(`  reviewed_task (webui_supervised) ${status.reviewedTaskModes.webuiSupervised.state.toUpperCase()}`);
+    }
+    return;
+  }
+  if (sub === "inspect" && value) {
+    const inspected = runQualifyInspect(value, process.env);
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(inspected, null, 2));
+    } else {
+      console.log(`qualification attempt: ${inspected.queryId}`);
+      console.log(`found:                 ${inspected.found}`);
+      console.log(`derived phase:         ${inspected.derivedPhase}`);
+      if (inspected.workSession) {
+        console.log(`workSession:           ${inspected.workSession.id} (status=${inspected.workSession.status}, agent=${inspected.workSession.agentName ?? "none"})`);
+      }
+      if (inspected.route) {
+        console.log(`route:                 ${inspected.route.id} (transport=${inspected.route.deliveryTransport}, mode=${inspected.route.mode}, settlementMode=${inspected.route.settlementMode}, principal=${inspected.route.expectedReturnPathPrincipalId ?? "none"}, connector=${inspected.route.expectedConnectorIdentity ?? "none"})`);
+      }
+      console.log(`submissions:           ${inspected.submissions.length}`);
+      console.log(`browser turns:         ${inspected.browserTurns.map((t) => `${t.id}:${t.state}${t.errorCode ? `(${t.errorCode})` : ""}`).join(", ") || "none"}`);
+      console.log(`settlement commits:    ${inspected.settlementCommits.length}`);
+      console.log(`pending approvals:     ${inspected.pendingApprovals.length}`);
+      console.log(`recommended action:    ${inspected.recommendedAction}`);
+    }
+    if (!inspected.found) process.exitCode = 1;
+    return;
+  }
+  if (sub === "resume" && value) {
+    const resumed = await runQualifyResume(value, args.slice(2), process.env);
+    console.log(JSON.stringify(resumed, null, 2));
+    if (resumed.derivedPhase === "failed" || resumed.derivedPhase === "blocked") {
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (sub === "cancel" && value) {
+    console.log(JSON.stringify(await runQualifyCancel(value), null, 2));
     return;
   }
   if (sub === "import" && value) {

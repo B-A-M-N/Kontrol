@@ -58,6 +58,7 @@ export interface ReviewTargetCoordinatorDeps {
   supervisor: BrowserProcessSupervisor;
   auth: BrowserAuthCoordinator;
   dispatchOutbox?: DispatchOutbox;
+  freshTurnAuthTimeoutMs?: number;
 }
 
 export interface ReviewTargetCoordinator {
@@ -871,7 +872,7 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
         targetId,
         sessionId,
       };
-      const authDeadline = Date.now() + 10_000;
+      const authDeadline = Date.now() + (deps.freshTurnAuthTimeoutMs ?? 25_000);
       let authentication = await driver.inspectAuthentication({ context });
       while (
         authentication.state !== "authenticated"
@@ -883,18 +884,28 @@ export function createReviewTargetCoordinator(deps: ReviewTargetCoordinatorDeps)
         authentication = await driver.inspectAuthentication({ context });
       }
       if (authentication.state !== "authenticated") {
-        const failedAuthState: ReviewerBrowserAuthState =
-          authentication.state === "verification_required" || authentication.state === "auth_blocked"
-            ? "auth_blocked"
-            : "manual_auth_required";
-        auth.recordProviderAuthObservation(profile.id, provider, failedAuthState, false);
-        throw new BrowserReadinessError(
+        if (
           authentication.state === "verification_required"
-            ? "verification_required"
-            : authentication.state === "auth_blocked"
-              ? "identity_provider_rejected"
-              : "login_required",
-        );
+          || authentication.state === "auth_blocked"
+          || authentication.state === "login_required"
+        ) {
+          const failedAuthState: ReviewerBrowserAuthState =
+            authentication.state === "verification_required" || authentication.state === "auth_blocked"
+              ? "auth_blocked"
+              : "manual_auth_required";
+          auth.recordProviderAuthObservation(profile.id, provider, failedAuthState, false);
+          throw new BrowserReadinessError(
+            authentication.state === "verification_required"
+              ? "verification_required"
+              : authentication.state === "auth_blocked"
+                ? "identity_provider_rejected"
+                : "login_required",
+          );
+        }
+        // Page never presented a login wall or verification challenge; the
+        // composer simply did not finish hydrating before the deadline. Do NOT
+        // poison durable provider auth_state to manual_auth_required.
+        throw new BrowserReadinessError("composer_unavailable");
       }
       if (projectBinding) {
         const observed = await driver.openProjectComposer({ context, binding: projectBinding, authRevision: projectBinding.verifiedAuthRevision });

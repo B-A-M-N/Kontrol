@@ -520,7 +520,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         }).optional(),
       },
       _meta: workspaceAppModelAndAppMeta(),
-      annotations: { readOnlyHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     config,
     async ({ sessionId, verdict, comments, requiredActions, allowedNextActions, reviewerId, deliveryId, settlementCapability, submissionId, diffSha256, reviewEpoch, routeEpoch, handoffId, acceptIncompleteCoverage, handoff, clientMutationId }, invocationAuthority) => {

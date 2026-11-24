@@ -7,12 +7,15 @@ import type { DatabaseHandle } from "../db/client.js";
 import { reviewBrowserTurns, reviewThreads } from "../db/schema.js";
 import {
   attachExistingOfficialChrome,
+  classifyCdpAttachError,
   inspectChromeProfileOwner,
   inspectOwnedProcess,
   launchManualAuthenticationChrome,
   launchOrReconnectChrome,
+  type CdpAttachDiagnostic,
   type ManualChromeAuthentication,
   type OwnedChrome,
+  type ReviewerBrowserOwnership,
 } from "./chrome-process.js";
 import type {
   ReviewerBrowserMode,
@@ -35,6 +38,7 @@ export interface BrowserProcessSupervisorDeps {
 }
 
 export interface BrowserProcessSupervisor {
+  readonly ownership: ReviewerBrowserOwnership;
   readonly attachUserDataDir?: string;
   readonly launchControlled: typeof launchOrReconnectChrome;
   readonly launchManual: typeof launchManualAuthenticationChrome;
@@ -45,6 +49,7 @@ export interface BrowserProcessSupervisor {
   setProcess(profileId: string, chrome: OwnedChrome): void;
   deleteProcess(profileId: string): void;
   hasProcess(profileId: string): boolean;
+  getLastAttachDiagnostic(profileId: string): CdpAttachDiagnostic | undefined;
   getManualProcess(profileId: string): ManualChromeAuthentication | undefined;
   setManualProcess(profileId: string, manual: ManualChromeAuthentication): void;
   deleteManualProcess(profileId: string): void;
@@ -63,11 +68,15 @@ export function createBrowserProcessSupervisor(deps: BrowserProcessSupervisorDep
   const processes = new Map<string, OwnedChrome>();
   const manualProcesses = new Map<string, ManualChromeAuthentication>();
   const profileFlights = new Map<string, { operation: string; promise: Promise<unknown> }>();
+  const attachDiagnostics = new Map<string, CdpAttachDiagnostic>();
 
   const launchControlled = deps.launchControlled ?? launchOrReconnectChrome;
   const launchManual = deps.launchManualAuthentication ?? launchManualAuthenticationChrome;
   const attachExisting = deps.attachExisting ?? attachExistingOfficialChrome;
   const attachUserDataDir = deps.attachUserDataDir?.trim() || undefined;
+  const ownership: ReviewerBrowserOwnership = attachUserDataDir
+    ? "operator_owned_persistent"
+    : "controller_owned";
 
   const activeTurnCount = (profileId: string): number => deps.database.db.select({ id: reviewBrowserTurns.id })
     .from(reviewBrowserTurns)
@@ -126,6 +135,7 @@ export function createBrowserProcessSupervisor(deps: BrowserProcessSupervisorDep
             environment: deps.environment,
           });
       processes.set(profileId, chrome);
+      attachDiagnostics.delete(profileId);
       return deps.profiles.transition({
         profileId,
         expectedGeneration: starting.generation,
@@ -139,6 +149,9 @@ export function createBrowserProcessSupervisor(deps: BrowserProcessSupervisorDep
         },
       });
     } catch (error) {
+      if (attachUserDataDir) {
+        attachDiagnostics.set(profileId, classifyCdpAttachError(error));
+      }
       const failed = deps.profiles.get(profileId);
       if (failed?.generation === starting.generation) {
         // A transient browser launch/attach failure is a process/CDP transport
@@ -175,7 +188,11 @@ export function createBrowserProcessSupervisor(deps: BrowserProcessSupervisorDep
     }
     const chrome = processes.get(profileId);
     if (chrome) {
-      await chrome.close();
+      if (chrome.ownership === "operator_owned_persistent" || chrome.attachedExternal) {
+        await chrome.detach();
+      } else {
+        await chrome.close();
+      }
       processes.delete(profileId);
     }
     deps.onProfileStopped?.(profileId);
@@ -241,7 +258,11 @@ export function createBrowserProcessSupervisor(deps: BrowserProcessSupervisorDep
       manualProcesses.delete(profileId);
     }
     for (const [profileId, chrome] of processes) {
-      await chrome.close();
+      if (chrome.ownership === "operator_owned_persistent" || chrome.attachedExternal) {
+        await chrome.detach();
+      } else {
+        await chrome.close();
+      }
       processes.delete(profileId);
       const profile = deps.profiles.get(profileId);
       if (profile && profile.status !== "stopped") {
@@ -252,6 +273,7 @@ export function createBrowserProcessSupervisor(deps: BrowserProcessSupervisorDep
 
   void reviewThreads;
   return {
+    ownership,
     attachUserDataDir,
     launchControlled,
     launchManual,
@@ -259,9 +281,13 @@ export function createBrowserProcessSupervisor(deps: BrowserProcessSupervisorDep
     chromePath: deps.chromePath,
     environment: deps.environment,
     getProcess: (id) => processes.get(id),
-    setProcess: (id, chrome) => { processes.set(id, chrome); },
+    setProcess: (id, chrome) => {
+      attachDiagnostics.delete(id);
+      processes.set(id, chrome);
+    },
     deleteProcess: (id) => { processes.delete(id); },
     hasProcess: (id) => processes.has(id),
+    getLastAttachDiagnostic: (id) => attachDiagnostics.get(id),
     getManualProcess: (id) => manualProcesses.get(id),
     setManualProcess: (id, manual) => { manualProcesses.set(id, manual); },
     deleteManualProcess: (id) => { manualProcesses.delete(id); },

@@ -6,13 +6,20 @@
 import { eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import { reviewBrowserTurns, reviewThreads } from "../db/schema.js";
-import { inspectOwnedProcess } from "./chrome-process.js";
+import {
+  inspectOwnedProcess,
+  type CdpAttachDiagnostic,
+  type ReviewerBrowserOwnership,
+} from "./chrome-process.js";
 import type { ReviewerBrowserProfileStore } from "./profile-store.js";
 import type { BrowserProcessSupervisor } from "./browser-process-supervisor.js";
 
 export interface BrowserHealthReport {
+  browserOwnership: ReviewerBrowserOwnership;
   browserProcess: "running" | "manual_authentication" | "ownership_unknown" | "not_attached" | "stopped";
   cdpConnection: "connected" | "disconnected" | "disabled" | "not_attached";
+  consentRequired?: boolean;
+  attachDiagnostic?: CdpAttachDiagnostic;
   authState: string;
   manualAuthProvider?: string;
   lastVerifiedAt?: string;
@@ -61,11 +68,16 @@ export function createBrowserHealthProjector(deps: {
         "leased", "browser_ready", "dispatching", "prompt_accepted",
         "model_generating", "generation_finished", "awaiting_feedback",
       ]);
+      const attachDiagnostic = deps.supervisor.getLastAttachDiagnostic(profileId);
+      const consentRequired = cdpConnection !== "connected" && attachDiagnostic?.code === "cdp_consent_required";
       return {
+        browserOwnership: chrome?.ownership ?? deps.supervisor.ownership,
         browserProcess: manualAuthentication ? "manual_authentication" as const
           : manualOwner === "unknown" ? "ownership_unknown" as const
             : chrome ? "running" as const : profile.status === "stopped" ? "stopped" as const : "not_attached" as const,
         cdpConnection,
+        ...(consentRequired ? { consentRequired: true } : {}),
+        ...(cdpConnection !== "connected" && attachDiagnostic ? { attachDiagnostic } : {}),
         authState: profile.authState,
         ...(profile.manualAuthProvider ? { manualAuthProvider: profile.manualAuthProvider } : {}),
         ...(profile.lastVerifiedAt ? { lastVerifiedAt: profile.lastVerifiedAt } : {}),

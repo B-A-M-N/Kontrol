@@ -159,13 +159,15 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
         }
         const body = (document.body?.innerText || '').toLowerCase();
         const visible = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
-        const composer = [...document.querySelectorAll('#prompt-textarea,[data-testid="prompt-textarea"],[contenteditable="true"][role="textbox"]')].some(visible);
+        const composerNodes = [...document.querySelectorAll('#prompt-textarea,[data-testid="prompt-textarea"],[contenteditable="true"][role="textbox"]')];
+        const composer = composerNodes.some(visible);
+        const loginCtaVisible = [...document.querySelectorAll('[data-testid="login-button"],[data-testid="signup-button"],a[href*="/auth/login" i],button[data-testid*="login" i]')].some(visible);
         const acctEl = document.querySelector('[data-testid="profile-button"][data-account-id],[data-testid="account-switcher"][data-account-id]');
         const rawAcct = (acctEl?.getAttribute('data-account-id') || '').trim();
         const safeAccountId = rawAcct && !rawAcct.includes('@') ? rawAcct.slice(0, 128) : '';
         return {
           url: u.href,
-          loginRequired: /^\\/(auth\\/(login|signin)|login)/.test(u.pathname),
+          loginRequired: /^\\/(auth\\/(login|signin)|login)/.test(u.pathname) || (!composer && loginCtaVisible),
           verificationRequired: ['verify you are human', 'security check', 'complete the captcha'].some(x => body.includes(x)),
           unsupportedBrowser: ['insecure browser', 'unsupported browser', 'browser may not be secure'].some(x => body.includes(x)),
           authenticated: composer,
@@ -262,13 +264,13 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
     }
     return {
       provider: "chatgpt",
-      state: navigationUnconfirmed ? "unknown" : "login_required",
+      state: "unknown",
       accountIdentityAssurance: "unverified",
       canonicalOrigin: "https://chatgpt.com",
       observedUrl: val.url,
       identityProviderRedirect,
       navigationUnconfirmed,
-      reason: navigationUnconfirmed ? "navigation_unconfirmed" : "session_not_authenticated",
+      reason: navigationUnconfirmed ? "navigation_unconfirmed" : "composer_not_ready",
     };
   }
 

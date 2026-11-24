@@ -16,6 +16,9 @@ import {
 export interface AttachedReviewRouteSummary {
   reviewRouteId: string;
   reviewDeliveryTransport: "mcp_app" | "native_cdp" | "manual";
+  reviewSettlementMode?: "reviewer_only" | "delivery_scoped_client";
+  reviewReturnPathPrincipalId?: string;
+  reviewConnectorIdentity?: string;
   reviewThreadId?: string;
   webuiProvider?: string;
   webuiProjectBindingId?: string;
@@ -64,6 +67,9 @@ export async function attachReviewRoute(
     return {
       reviewRouteId: liveRoute.id,
       reviewDeliveryTransport: liveRoute.deliveryTransport,
+      reviewSettlementMode: liveRoute.settlementMode,
+      ...(liveRoute.expectedReturnPathPrincipalId ? { reviewReturnPathPrincipalId: liveRoute.expectedReturnPathPrincipalId } : {}),
+      ...(liveRoute.expectedConnectorIdentity ? { reviewConnectorIdentity: liveRoute.expectedConnectorIdentity } : {}),
       ...(rechecked.thread ? { reviewThreadId: rechecked.thread.id } : plan.threadId ? { reviewThreadId: plan.threadId } : {}),
       ...(liveRoute.webuiProvider ? { webuiProvider: liveRoute.webuiProvider } : {}),
       ...(liveRoute.webuiProjectBindingId ? { webuiProjectBindingId: liveRoute.webuiProjectBindingId } : {}),
@@ -116,6 +122,9 @@ export async function attachReviewRoute(
     return {
       reviewRouteId: route.id,
       reviewDeliveryTransport: "native_cdp",
+      reviewSettlementMode: route.settlementMode,
+      ...(route.expectedReturnPathPrincipalId ? { reviewReturnPathPrincipalId: route.expectedReturnPathPrincipalId } : {}),
+      ...(route.expectedConnectorIdentity ? { reviewConnectorIdentity: route.expectedConnectorIdentity } : {}),
       ...(thread ? { reviewThreadId: thread.id } : {}),
       webuiProvider: route.webuiProvider ?? bp.provider,
       ...(route.webuiProjectBindingId ? { webuiProjectBindingId: route.webuiProjectBindingId } : {}),

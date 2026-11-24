@@ -14,6 +14,7 @@ import {
   deriveNativeSurfaceSubjectFingerprint,
   deriveWebUiSubjectFingerprint,
   readCurrentWebUiSubjectMaterial,
+  type ReviewedTaskExecutionMode,
 } from "./runtime-qualification.js";
 
 export const DEFAULT_REQUIRED_QUALIFICATION_KINDS: readonly QualificationKind[] = [
@@ -47,12 +48,23 @@ export interface OperationalQualificationItem {
   reason?: string;
 }
 
+export interface ReviewedTaskModeQualificationStatus {
+  state: OperationalQualificationItemState;
+  expectedSubjectFingerprint: string;
+  receiptId?: string;
+  reason?: string;
+}
+
 export interface OperationalQualificationStatus {
   buildId: string;
   toolSurfaceVersion: string;
   deploymentProfile?: string;
   qualified: boolean;
   items: OperationalQualificationItem[];
+  reviewedTaskModes?: {
+    directReviewer: ReviewedTaskModeQualificationStatus;
+    webuiSupervised: ReviewedTaskModeQualificationStatus;
+  };
 }
 
 export interface EvaluateOperationalQualificationInput {
@@ -68,6 +80,10 @@ export interface EvaluateOperationalQualificationInput {
   requirePersistentReviewLoop?: boolean;
   configuredProfileId?: string;
   webuiProvider?: string;
+  webuiSettlementMode?: "reviewer_only" | "delivery_scoped_client";
+  webuiReturnPathPrincipalId?: string;
+  webuiConnectorIdentity?: string;
+  reviewedTaskMode?: ReviewedTaskExecutionMode;
   workspaceSessionId?: string;
   targetAgentName?: string;
   handoffFrom?: string;
@@ -296,6 +312,8 @@ export function evaluateOperationalQualification(
       }
       const targetWorker = resolveTargetWorker(kind, latestReceipt?.agentId);
       const targetMeta = targetWorker ? registry!.getAgentAdapterMetadata(targetWorker.id) : undefined;
+      const requireWebUiReviewedMode = kind === "reviewed_task_real_agent"
+        && (input.reviewedTaskMode === "webui_supervised" || input.deploymentProfile === "webui_supervised");
       return deriveAgentSubjectFingerprint(kind, {
         buildId,
         agentId: targetWorker?.id ?? latestReceipt?.agentId,
@@ -304,6 +322,14 @@ export function evaluateOperationalQualification(
         provider: targetMeta?.provider,
         model: targetMeta?.model,
         providerConfigSha256: targetMeta?.providerConfigSha256,
+        ...(requireWebUiReviewedMode ? {
+          executionMode: "webui_supervised" as const,
+          reviewerProvider: input.webuiProvider?.trim().toLowerCase() || "chatgpt",
+          deliveryTransport: "native_cdp",
+          settlementMode: input.webuiSettlementMode ?? "delivery_scoped_client",
+          authenticatedReturnPathPrincipal: input.webuiReturnPathPrincipalId,
+          connectorIdentity: input.webuiConnectorIdentity,
+        } : {}),
       });
     };
 
@@ -446,12 +472,84 @@ export function evaluateOperationalQualification(
       .filter((item) => item.required)
       .every((item) => item.state === "qualified");
 
+    // Always project both reviewed_task_real_agent execution modes independently
+    // so direct-reviewer receipts never mask an unqualified WebUI-supervised path.
+    const recentReviewedReceipts = store.list("reviewed_task_real_agent", 20);
+    const reviewedWorker = resolveTargetWorker("reviewed_task_real_agent", recentReviewedReceipts[0]?.agentId);
+    const reviewedMeta = reviewedWorker ? registry!.getAgentAdapterMetadata(reviewedWorker.id) : undefined;
+    const directSubjectFp = deriveAgentSubjectFingerprint("reviewed_task_real_agent", {
+      buildId,
+      agentId: reviewedWorker?.id ?? recentReviewedReceipts[0]?.agentId,
+      agentGeneration: reviewedMeta?.adapterGeneration,
+      runtimeGeneration: reviewedMeta?.runtimeGeneration,
+      provider: reviewedMeta?.provider,
+      model: reviewedMeta?.model,
+      providerConfigSha256: reviewedMeta?.providerConfigSha256,
+      executionMode: "direct_reviewer",
+    });
+    const webuiSupervisedSubjectFp = deriveAgentSubjectFingerprint("reviewed_task_real_agent", {
+      buildId,
+      agentId: reviewedWorker?.id ?? recentReviewedReceipts[0]?.agentId,
+      agentGeneration: reviewedMeta?.adapterGeneration,
+      runtimeGeneration: reviewedMeta?.runtimeGeneration,
+      provider: reviewedMeta?.provider,
+      model: reviewedMeta?.model,
+      providerConfigSha256: reviewedMeta?.providerConfigSha256,
+      executionMode: "webui_supervised",
+      reviewerProvider: input.webuiProvider?.trim().toLowerCase() || "chatgpt",
+      deliveryTransport: "native_cdp",
+      settlementMode: input.webuiSettlementMode ?? "delivery_scoped_client",
+      authenticatedReturnPathPrincipal: input.webuiReturnPathPrincipalId,
+      connectorIdentity: input.webuiConnectorIdentity,
+    });
+    const directCurrent = store.current({
+      kind: "reviewed_task_real_agent",
+      buildId,
+      subjectFingerprint: directSubjectFp,
+      toolSurfaceVersion,
+      at: input.at,
+    });
+    const webuiSupervisedCurrent = store.current({
+      kind: "reviewed_task_real_agent",
+      buildId,
+      subjectFingerprint: webuiSupervisedSubjectFp,
+      toolSurfaceVersion,
+      at: input.at,
+    });
+    const hasPriorDirect = recentReviewedReceipts.some((r) => {
+      try { return (JSON.parse(r.evidenceJson) as { webuiSupervised?: boolean }).webuiSupervised !== true; } catch { return true; }
+    });
+    const hasPriorWebUi = recentReviewedReceipts.some((r) => {
+      try { return (JSON.parse(r.evidenceJson) as { webuiSupervised?: boolean }).webuiSupervised === true; } catch { return false; }
+    });
+    const reviewedTaskModes = {
+      directReviewer: directCurrent
+        ? { state: "qualified" as const, expectedSubjectFingerprint: directSubjectFp, receiptId: directCurrent.id }
+        : {
+            state: hasPriorDirect ? "stale" as const : "missing" as const,
+            expectedSubjectFingerprint: directSubjectFp,
+            reason: hasPriorDirect
+              ? `no current passed direct_reviewer receipt for build=${buildId}`
+              : "no direct_reviewer receipt",
+          },
+      webuiSupervised: webuiSupervisedCurrent
+        ? { state: "qualified" as const, expectedSubjectFingerprint: webuiSupervisedSubjectFp, receiptId: webuiSupervisedCurrent.id }
+        : {
+            state: hasPriorWebUi ? "stale" as const : "missing" as const,
+            expectedSubjectFingerprint: webuiSupervisedSubjectFp,
+            reason: hasPriorWebUi
+              ? `no current passed webui_supervised receipt for build=${buildId}`
+              : "no webui_supervised receipt (direct_reviewer receipts do not satisfy WebUI-supervised qualification)",
+          },
+    };
+
     return {
       buildId,
       toolSurfaceVersion,
       ...(input.deploymentProfile ? { deploymentProfile: input.deploymentProfile } : {}),
       qualified,
       items,
+      reviewedTaskModes,
     };
   } finally {
     registry?.close();

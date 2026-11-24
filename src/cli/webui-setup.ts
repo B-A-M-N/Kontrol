@@ -37,6 +37,7 @@ import {
   writeKontrolConfig,
   type KontrolServiceComponent,
 } from "../user-config.js";
+import { QualificationProgressReporter } from "./qualification-progress.js";
 
 const WEBUI_TUNNEL_PASSTHROUGH_ENV = [
   "PATH",
@@ -684,6 +685,7 @@ export async function runWebUiQualify(
       ? (perProviderCfg?.connectorIdentity ?? files.config.webuiConnectorIdentity ?? env.KONTROL_WEBUI_CONNECTOR_IDENTITY?.trim())
       : undefined);
   const includeApprovalNotice = args.includes("--include-approval-notice");
+  const progress = new QualificationProgressReporter({ json: args.includes("--json") });
 
   const probeHeaders = buildLoopbackProbeHeaders(files, env);
   if (settlementMode === "reviewer_only" && (!files.auth.webuiReviewerSecret || files.auth.webuiReviewerSecret.length < 32)) {
@@ -706,6 +708,12 @@ export async function runWebUiQualify(
   const readyzUrl = `http://${localHost}:${port}/internal/webui-readyz?${readyzParams.toString()}`;
   const mcpUrl = `http://${localHost}:${port}/mcp`;
 
+  progress.emit("core_readiness", "started", `Checking /internal/webui-readyz for provider=${provider} settlementMode=${settlementMode}`, {
+    provider,
+    settlementMode,
+    ...(returnPathPrincipalId ? { principalId: returnPathPrincipalId } : {}),
+    ...(connectorIdentity ? { connectorIdentity } : {}),
+  });
   const readyRes = await fetch(readyzUrl, {
     headers: probeHeaders,
     signal: AbortSignal.timeout(5_000),
@@ -723,6 +731,10 @@ export async function runWebUiQualify(
     failures?: string[];
   };
   if (!readyRes.ok || readyBody.ready !== true) {
+    progress.emit("core_readiness", "failed", `WebUI readiness failed: ${(readyBody.failures ?? [`HTTP ${readyRes.status}`]).join("; ")}`, {
+      provider,
+      settlementMode,
+    });
     throw new Error(
       `Cannot run 'kontrol webui qualify': server WebUI transport is not ready for provider=${provider} settlementMode=${settlementMode}:\n${(readyBody.failures ?? [`HTTP ${readyRes.status}`]).map((f) => `  - ${f}`).join("\n")}`,
     );
@@ -731,6 +743,12 @@ export async function runWebUiQualify(
     throw new Error("Running server /internal/webui-readyz did not return buildId, toolSurfaceVersion, and webuiSubject.");
   }
   const subject = readyBody.webuiSubject;
+  progress.emit("return_path_identity", "ok", `Core ready (build=${readyBody.buildId}); return-path verified for settlementMode=${settlementMode}`, {
+    provider,
+    settlementMode,
+    ...(returnPathPrincipalId ? { principalId: returnPathPrincipalId } : {}),
+    ...(connectorIdentity ? { connectorIdentity } : {}),
+  });
 
   const workspacePath = readCliFlag(args, "--workspace")
     ?? env.KONTROL_UAT_WORKSPACE
@@ -748,9 +766,11 @@ export async function runWebUiQualify(
   await client.connect(transport);
   const protocolEvidence: Record<string, unknown> = {};
   try {
+    progress.emit("workspace", "started", `Opening workspace ${workspacePath}`);
     const opened = await client.callTool({ name: "open_workspace", arguments: { path: workspacePath } });
     const workspaceId = (opened as { structuredContent?: { workspaceId?: string } }).structuredContent?.workspaceId;
     if (!workspaceId) throw new Error("open_workspace failed during webui qualify");
+    progress.emit("workspace", "ok", "Workspace opened", { workspaceId });
 
     // Scope the WebUI qualification subject to the EXACT opened workspace,
     // provider, settlement mode, and return-path identity.
@@ -777,14 +797,48 @@ export async function runWebUiQualify(
     const scopedSubject = liveIdentity?.webuiSubject ?? subject;
     const scopedSubjectFp = liveIdentity?.webuiSubjectFingerprint ?? deriveWebUiSubjectFingerprint(scopedSubject);
 
+    progress.emit("browser_process", "started", `Inspecting reviewer browser health for profile=${scopedSubject.browserProfileId ?? "default"}`, {
+      workspaceId,
+      provider,
+    });
     const routeCheck = await client.callTool({
       name: "inspect_reviewer_browser_health",
       arguments: { profileId: scopedSubject.browserProfileId },
     });
     const routeStatus = (routeCheck as { structuredContent?: Record<string, unknown> }).structuredContent;
-    if (!routeStatus || routeStatus.authState !== "authenticated") {
-      throw new Error(`Browser profile ${scopedSubject.browserProfileId ?? "default"} is not authenticated for live WebUI qualification.`);
+    const browserOwnership = typeof routeStatus?.browserOwnership === "string" ? routeStatus.browserOwnership : "unknown";
+    const browserProcess = typeof routeStatus?.browserProcess === "string" ? routeStatus.browserProcess : "unknown";
+    const cdpConnection = typeof routeStatus?.cdpConnection === "string" ? routeStatus.cdpConnection : "unknown";
+    const consentRequired = routeStatus?.consentRequired === true;
+    const attachDiag = routeStatus?.attachDiagnostic as { code?: string; message?: string } | undefined;
+    if (consentRequired) {
+      progress.emit("browser_process", "blocked", `Chrome remote-debugging consent required: ${attachDiag?.message ?? "click Allow in Chrome and retry"}`, {
+        workspaceId,
+        provider,
+      });
+    } else {
+      progress.emit("browser_process", cdpConnection === "connected" ? "ok" : "waiting", `Browser ownership=${browserOwnership} process=${browserProcess} cdp=${cdpConnection}`, {
+        workspaceId,
+        provider,
+      });
     }
+    if (!routeStatus || routeStatus.authState !== "authenticated") {
+      const authState = String(routeStatus?.authState ?? "unknown");
+      progress.emit("browser_auth", "blocked", `Browser profile ${scopedSubject.browserProfileId ?? "default"} authState=${authState} (expected authenticated)`, {
+        workspaceId,
+        provider,
+      });
+      throw new Error(
+        `Browser profile ${scopedSubject.browserProfileId ?? "default"} is not authenticated for live WebUI qualification (authState=${authState}, cdp=${cdpConnection}${consentRequired ? ", consentRequired=true" : ""}).`
+        + (authState === "manual_auth_required"
+          ? " Verify your Chrome tab is signed into the provider and run complete_reviewer_browser_auth."
+          : ""),
+      );
+    }
+    progress.emit("browser_auth", "ok", `Browser profile ${scopedSubject.browserProfileId ?? "default"} authenticated`, {
+      workspaceId,
+      provider,
+    });
 
     const protocolsToQualify: Array<
       | "kontrol.webui-agent-message.v1"
@@ -800,7 +854,14 @@ export async function runWebUiQualify(
 
     const observedPrincipals = new Set<string>();
     const observedConnectors = new Set<string>();
-    for (const protocol of protocolsToQualify) {
+    for (let idx = 0; idx < protocolsToQualify.length; idx += 1) {
+      const protocol = protocolsToQualify[idx]!;
+      progress.emit(
+        "browser_delivery",
+        "started",
+        `Dispatching live protocol probe ${idx + 1}/${protocolsToQualify.length}: ${protocol} (waiting for browser delivery + authenticated MCP settlement)`,
+        { workspaceId, provider, settlementMode },
+      );
       const probe = await client.callTool({
         name: "qualify_webui_turn_protocol",
         arguments: {
@@ -823,6 +884,12 @@ export async function runWebUiQualify(
       }));
       const structured = (probe as { structuredContent?: Record<string, unknown>; isError?: boolean }).structuredContent;
       if ((probe as { isError?: boolean }).isError || structured?.settled !== true) {
+        progress.emit("settlement", "failed", `Protocol probe ${protocol} did not settle: ${JSON.stringify(structured ?? probe).slice(0, 300)}`, {
+          workspaceId,
+          provider,
+          settlementMode,
+          ...(typeof structured?.deliveryId === "string" ? { deliveryId: structured.deliveryId } : {}),
+        });
         throw new Error(
           `WebUI protocol qualification failed for ${protocol} (provider=${provider}, settlementMode=${settlementMode}): ${JSON.stringify(structured ?? probe)}. `
           + "Ensure the live authenticated native-CDP reviewer turn completes and settles.",
@@ -838,6 +905,15 @@ export async function runWebUiQualify(
       observedPrincipals.add(obsPrincipal);
       if (obsConnector) observedConnectors.add(obsConnector);
       protocolEvidence[protocol] = structured;
+      progress.emit("settlement", "ok", `Protocol probe ${idx + 1}/${protocolsToQualify.length} settled: ${protocol}`, {
+        workspaceId,
+        provider,
+        settlementMode,
+        deliveryId: structured.deliveryId,
+        settlementCommitId: structured.settlementOutcomeId,
+        principalId: obsPrincipal,
+        ...(obsConnector ? { connectorIdentity: obsConnector } : {}),
+      });
     }
 
     if (observedPrincipals.size !== 1) {
@@ -924,6 +1000,13 @@ export async function runWebUiQualify(
           managedContextSha256: finalSubject.managedContextSha256,
           authenticatedSettlement: true,
         },
+      });
+      progress.emit("completed", "ok", `Recorded webui_round_trip qualification receipt ${receipt.id}`, {
+        workspaceId,
+        provider,
+        settlementMode,
+        principalId: verifiedObservedPrincipal,
+        ...(verifiedObservedConnector ? { connectorIdentity: verifiedObservedConnector } : {}),
       });
       return {
         qualified: true,

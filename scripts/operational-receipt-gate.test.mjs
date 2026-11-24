@@ -69,6 +69,33 @@ const strictEvidenceByKind = {
     staleSourceRejected: true,
     destinationSubmissionId: "sub-dst-2",
   },
+  native_surface_round_trip: {
+    capabilityNegotiated: true,
+    protocolVersion: 1,
+    adapterEventProjected: true,
+    adapterEventSource: "live_adapter",
+    agentId: "agent-native-1",
+    agentIdentityAuthoritative: true,
+    sanitizationVerified: true,
+    approvalLifecycle: {
+      approvalId: "appr-native-1",
+      sawPresented: true,
+      sawAcknowledged: true,
+      decisionCommitted: true,
+    },
+    hostReplyAccepted: true,
+    hostReplyDelivered: true,
+    hostReplyAcknowledged: true,
+    replyId: "reply-native-1",
+    replyMessageId: "msg-native-1",
+    acknowledgedRunId: "run-native-1",
+    acknowledgedAttempt: 1,
+    acknowledgedAt: "2026-11-21T20:02:00.000Z",
+    nonNativeClientIsolated: true,
+    cursorReplayRecovered: true,
+    naturalAgentCompletionVerified: true,
+    postCompletionStatus: "awaiting_review",
+  },
 };
 
 try {
@@ -84,9 +111,11 @@ try {
   const {
     deriveAgentSubjectFingerprint,
     deriveApprovalSubjectFingerprint,
+    deriveNativeSurfaceSubjectFingerprint,
     deriveWebUiSubjectFingerprint,
     readCurrentWebUiSubjectMaterial,
   } = await import("../src/qualification/runtime-qualification.js");
+  const { DEFAULT_REQUIRED_QUALIFICATION_KINDS } = await import("../src/qualification/operational-status.js");
   const { loadConfig } = await import("../src/config.js");
   const { openDatabase } = await import("../src/db/client.js");
   const config = loadConfig(env);
@@ -131,7 +160,7 @@ try {
   assert.match(staleRun.stdout, /\[operational-receipts\] STALE webui_round_trip/,
     "legacy_import or mismatched-subject receipt must report STALE, not PASS");
 
-  // 2. Seed exact current subject fingerprints with strict evidence for all five required kinds.
+  // 2. Seed exact current subject fingerprints with strict evidence for every required kind.
   const db2 = openDatabase(config.stateDir);
   const store2 = new RuntimeQualificationReceiptStore(db2.db);
   const subjects = {
@@ -140,7 +169,11 @@ try {
     reviewed_task_real_agent: deriveAgentSubjectFingerprint("reviewed_task_real_agent", { buildId: "build-test" }),
     worker_cancellation: deriveAgentSubjectFingerprint("worker_cancellation", { buildId: "build-test" }),
     worker_handoff: deriveAgentSubjectFingerprint("worker_handoff", { buildId: "build-test" }),
+    native_surface_round_trip: deriveNativeSurfaceSubjectFingerprint({ buildId: "build-test", toolSurfaceVersion: "surface-v1" }),
   };
+  for (const requiredKind of DEFAULT_REQUIRED_QUALIFICATION_KINDS) {
+    assert.ok(subjects[requiredKind], `fixture must seed required qualification kind ${requiredKind}`);
+  }
   for (const [kind, fp] of Object.entries(subjects)) {
     store2.record({
       kind,
