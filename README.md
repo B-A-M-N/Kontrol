@@ -305,6 +305,44 @@ can use the server concurrently. Workspace and review continuity is carried by
 explicit durable IDs rather than by assuming that separate transports belong to
 one conversation.
 
+### Release Qualification & Production Acceptance
+
+Release progression is governed by candidate-bound, HMAC-signed evidence stored
+under `<stateDir>/qualification/` rather than caller-supplied flags. Deployment
+eligibility is evaluated separately from live operational qualification:
+
+```bash
+# 1. Verify a clean immutable candidate against the full regression suite
+kontrol qualify verify-candidate --artifact <candidate-path> --json
+
+# 2. Run candidate-local Hermes provider preflight (isolated profile + filtered env)
+kontrol qualify provider-preflight --artifact <candidate-path> --json
+
+# 3. Inspect candidate release state (BUILT → VERIFIED → DEPLOYMENT_ELIGIBLE → ...)
+kontrol qualify release-status --artifact <candidate-path> --json
+
+# 4. Inspect live server-projected operational qualification after controlled deployment
+kontrol qualify status --json
+
+# 5. Record authenticated human operator acceptance once operationally qualified
+kontrol qualify accept --confirmation-id <id> --json
+```
+
+- **Evidence authenticity**: test reports, Hermes preflight receipts, deployment
+  admissions, and production acceptances are sealed with a service-owned `0600`
+  HMAC key and bound to the candidate's `buildId` and `contentSha256`.
+- **Qualification windows**: an active qualification window binds to the
+  deployment transaction ID, candidate digest, and required qualification kinds.
+  While active (or if expired or invalid), Kontrol fails closed on unrelated
+  ordinary and autonomous dispatch while permitting inspection, cancellation,
+  cleanup, recovery, and required qualification workflows.
+- **Production acceptance**: `kontrol qualify accept` (and the
+  `accept_production_release` MCP tool) requires an authenticated human operator,
+  rejects automated WebUI reviewers, and revalidates artifact integrity, schema
+  contract, candidate test/preflight evidence, live operational receipts, and
+  window state before transitioning the window. Acceptance does not survive a
+  runtime configuration or generation change.
+
 ## Peer Integration
 
 An opt-in peer integration lets an independently authenticated remote peer — the
