@@ -2,6 +2,7 @@
  * Live `kontrol qualify cancellation` workflow.
  */
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { signWorkerToken, TOKEN_TTL_MS } from "../../../acp-worker-token.mjs";
@@ -18,6 +19,7 @@ export interface CancellationFenceEvidence {
   agentId: string;
   operation: "post_agent_message";
   rejectionCode:
+    | "worker_attempt_token_fenced"
     | "worker_session_cancelled"
     | "worker_token_revoked"
     | "stale_worker_attempt"
@@ -38,6 +40,8 @@ export function classifyStaleCancellationProbeOutcome(input: {
   text: string;
   structuredCode?: string;
   httpStatus?: number;
+  /** True only when the server's own `worker_attempt_token_fenced` event for this exact (session, run, attempt) was observed after the probe. */
+  serverFenceEventObserved?: boolean;
 }): { accepted: true; rejectionCode: CancellationFenceEvidence["rejectionCode"] } | { accepted: false; reason: string } {
   const combined = `${input.structuredCode ?? ""} ${input.text}`.trim();
   if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|fetch failed|socket hang up|network|\b50[0234]\b/i.test(combined)) {
@@ -52,6 +56,13 @@ export function classifyStaleCancellationProbeOutcome(input: {
   if (!input.isError && input.httpStatus !== 403 && input.httpStatus !== 409) {
     return { accepted: false, reason: `non_rejection_response: ${combined.slice(0, 140)}` };
   }
+  // The server demotes a fenced (cancelled/superseded) v2 worker token to an unauthenticated client,
+  // so the visible message is only a role error. It is accepted solely with the server's own fence event.
+  if (/requires a different role \(current: client\)/i.test(combined)) {
+    return input.serverFenceEventObserved
+      ? { accepted: true, rejectionCode: "worker_attempt_token_fenced" }
+      : { accepted: false, reason: `role_rejection_without_server_fence_event: ${combined.slice(0, 140)}` };
+  }
   if (/(worker_session_cancelled|session.*cancel|cancel(?:led|ling))/i.test(combined)) {
     return { accepted: true, rejectionCode: "worker_session_cancelled" };
   }
@@ -65,6 +76,34 @@ export function classifyStaleCancellationProbeOutcome(input: {
     return { accepted: true, rejectionCode: "work_session_terminal" };
   }
   return { accepted: false, reason: `non_specific_rejection: ${combined.slice(0, 140)}` };
+}
+
+/**
+ * Look for the server's own `worker_attempt_token_fenced` event (exact session/run/attempt)
+ * emitted after the probe. Fails closed (false) when the journal is unreadable.
+ */
+export function observeServerFenceEvent(input: { workSessionId: string; runId: string; attemptNumber: number; sinceIso: string }): boolean {
+  try {
+    const out = execFileSync(
+      "journalctl",
+      ["--user", "-u", "kontrol-core.service", "--since", input.sinceIso, "-o", "cat", "--no-pager"],
+      { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024 * 1024 },
+    );
+    return out.split("\n").some((line) => {
+      if (!line.includes("worker_attempt_token_fenced")) return false;
+      try {
+        const ev = JSON.parse(line) as Record<string, unknown>;
+        return ev.event === "worker_attempt_token_fenced"
+          && ev.workSessionId === input.workSessionId
+          && ev.runId === input.runId
+          && Number(ev.attemptNumber) === input.attemptNumber;
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
 }
 
 export async function runQualifyCancellation(args: string[]): Promise<Record<string, unknown>> {
@@ -192,6 +231,7 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
         });
         try {
           budget.assertNotExpired("cancellation");
+          const probeStartedIso = new Date(Date.now() - 2_000).toISOString().replace("T", " ").slice(0, 19);
           await staleClient.connect(staleTransport);
           const probe = await staleClient.callTool({
             name: "post_agent_message",
@@ -203,7 +243,14 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
           const text = ((probe as { content?: Array<{ text?: string }> }).content ?? [])
             .map((c) => c.text ?? "")
             .join(" ");
-          const classified = classifyStaleCancellationProbeOutcome({ isError: isErr, text, structuredCode });
+          await sleep(500);
+          const serverFenceEventObserved = observeServerFenceEvent({
+            workSessionId,
+            runId: runRow.run_id,
+            attemptNumber: probeAttemptNumber,
+            sinceIso: probeStartedIso,
+          });
+          const classified = classifyStaleCancellationProbeOutcome({ isError: isErr, text, structuredCode, serverFenceEventObserved });
           if (!classified.accepted) {
             throw new Error(`Stale worker probe rejected as non-authoritative (${classified.reason})`);
           }

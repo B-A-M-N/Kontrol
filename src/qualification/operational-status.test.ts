@@ -463,6 +463,12 @@ try {
   assert.equal(classifyStaleCancellationProbeOutcome({ isError: true, text: "503 Service Unavailable ECONNREFUSED" }).accepted, false);
   const specificOk = classifyStaleCancellationProbeOutcome({ isError: true, text: "worker_session_cancelled: work session is cancelled", httpStatus: 403 });
   assert.equal(specificOk.accepted, true);
+  // Server demotes a fenced worker token to client: role error is accepted ONLY with the server's own fence event.
+  const roleMsg = "Forbidden: post_agent_message requires a different role (current: client).";
+  assert.equal(classifyStaleCancellationProbeOutcome({ isError: true, text: roleMsg }).accepted, false, "role error without server fence event must not qualify");
+  const fenced = classifyStaleCancellationProbeOutcome({ isError: true, text: roleMsg, serverFenceEventObserved: true });
+  assert.equal(fenced.accepted, true);
+  if (fenced.accepted) assert.equal(fenced.rejectionCode, "worker_attempt_token_fenced");
   if (specificOk.accepted) assert.equal(specificOk.rejectionCode, "worker_session_cancelled");
 } finally {
   db.close();
