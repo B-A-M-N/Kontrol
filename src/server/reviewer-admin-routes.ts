@@ -16,13 +16,13 @@ import { ReviewerTransportConfigRegistry } from "../reviewer-invocation/transpor
 export interface ReviewerAdminRoutesDeps {
   db: DatabaseHandle;
   config: Pick<ServerConfig, "stateDir" | "tunnelReviewerSecret" | "authMode">;
-  /** Authenticate owner/operator request; returns principalId or undefined. */
-  authenticateOwner: (req: Request) => { principalId: string } | undefined;
+  /** Authenticate owner/operator request; returns server-derived principalId or undefined. */
+  authenticateOwner: (req: Request) => Promise<{ principalId: string } | undefined> | { principalId: string } | undefined;
 }
 
 export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutesDeps): void {
-  app.post("/api/reviewer/credentials/redeem", (req: Request, res: Response) => {
-    const auth = deps.authenticateOwner(req);
+  app.post("/api/reviewer/credentials/redeem", async (req: Request, res: Response) => {
+    const auth = await deps.authenticateOwner(req);
     if (!auth) {
       res.status(401).json({ ok: false, code: "unauthorized", message: "Owner authentication required." });
       return;
@@ -58,8 +58,8 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
     });
   });
 
-  app.post("/api/reviewer/credentials/transport-secret", (req: Request, res: Response) => {
-    const auth = deps.authenticateOwner(req);
+  app.post("/api/reviewer/credentials/transport-secret", async (req: Request, res: Response) => {
+    const auth = await deps.authenticateOwner(req);
     if (!auth) {
       res.status(401).json({ ok: false, code: "unauthorized", message: "Owner authentication required." });
       return;

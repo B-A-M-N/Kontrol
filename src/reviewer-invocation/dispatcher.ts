@@ -107,7 +107,8 @@ export function createReviewerInvocationDispatcher(deps: {
     },
   });
 
-  // Production Email relay adapter resolving per-installation config from `reviewer_transport_configs`.
+  // Production Email relay adapter (K-WAKE-R5-015: explicitly supports the single
+  // global relay profile `"global"` / `"default"` and fails closed on unknown profile IDs).
   const emailRelayTransport = createEmailRelayTransport({
     sendEmail: async (message) => {
       const apiUrl = process.env.KONTROL_EMAIL_RELAY_API_URL?.trim();

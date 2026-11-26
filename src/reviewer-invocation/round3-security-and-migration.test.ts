@@ -376,17 +376,17 @@ try {
     workspaceSessionId: ws.id,
     decisionMode: "webui_guarded",
   });
-  supervisorRuns.transition({
+  const evalRun = supervisorRuns.transition({
     id: supRun.id,
     expectedStatus: supRun.status,
     expectedRevision: supRun.revision,
     nextStatus: "evaluation_pending",
-  });
+  })!;
   const decRow = modelDecisions.createOrGet({
     supervisorRunId: supRun.id,
     workSessionId: supSess.id,
     missionId: supMission.id,
-    supervisorRevision: supRun.revision,
+    supervisorRevision: evalRun.revision,
     cycleNumber: 1,
     submissionId: "sub_sup_1",
     reviewEpoch: 1,

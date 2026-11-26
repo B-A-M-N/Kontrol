@@ -415,6 +415,18 @@ try {
     });
     assert.equal(pkt2Res.isError, undefined);
 
+    // K-WAKE-R5-007: Inspect required changed file `app.ts` in Round 2 snapshot before approving!
+    const r2FileRes = await extClient.client.callTool({
+      name: "read_review_snapshot",
+      arguments: {
+        invocationId: inv2Id,
+        fencingToken: fence2,
+        snapshotRef: snap2.snapshotRef,
+        relativePath: "app.ts",
+      },
+    });
+    assert.equal(r2FileRes.isError, undefined);
+
     // K-WAKE-R2-007: Terminal approval commits feedback + invocation settlement ATOMICALLY
     // and terminal cleanup MUST NOT cancel the settling invocation!
     const v2Res = await extClient.client.callTool({

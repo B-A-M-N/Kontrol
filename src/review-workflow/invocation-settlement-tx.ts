@@ -12,8 +12,10 @@ import type { ReviewRouteStore } from "../review-handoff/route-store.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
 import type { SupervisorActorKind } from "../supervisor/action-authority.js";
 import { authorizeReviewerInvocationOperation } from "../reviewer-invocation/authority.js";
-import { CLOUD_EGRESS_POLICY_VERSION } from "../reviewer-invocation/claim-service.js";
-import { isByteRangeFullyCovered } from "../reviewer-invocation/inspection-service.js";
+import {
+  evaluateCanonicalInspectionEvidence,
+  loadClaimInspectionEvidence,
+} from "../reviewer-invocation/inspection-manifest.js";
 import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
 import type { InvocationSettlementReceipt } from "../reviewer-invocation/types.js";
 import { WorkflowError, type InvocationSettlementContext } from "./types.js";
@@ -117,73 +119,31 @@ export function settleInvocationInFeedbackTx(input: {
       409,
     );
   }
-  // K-WAKE-R4-012: Revalidate server-observed inspection completeness INSIDE
-  // the canonical feedback commit transaction before committing automated approval!
+  // K-WAKE-R4-012 & K-WAKE-R5-008: Revalidate server-observed inspection completeness
+  // INSIDE the canonical feedback commit transaction using the SINGLE shared
+  // `evaluateCanonicalInspectionEvidence` authority (including requiredSnapshotFiles
+  // and manifestSha256)!
   if (input.verdict === "approve") {
-    const receipts = db.sqlite.prepare(`
-      select inspection_kind as inspectionKind,
-             packet_sha256 as packetSha256,
-             cloud_egress_policy_version as cloudEgressPolicyVersion,
-             relative_path as relativePath,
-             byte_offset as byteOffset,
-             byte_length as byteLength,
-             total_bytes as totalBytes,
-             omitted,
-             incomplete,
-             reason
-        from reviewer_invocation_inspections
-       where invocation_id = ?
-         and claim_generation = ?
-         and enrollment_generation = ?
-    `).all(liveInv.id, liveInv.claimGeneration, liveAuth.enrollment.generation) as Array<{
-      inspectionKind: string;
-      packetSha256?: string | null;
-      cloudEgressPolicyVersion?: string | null;
-      relativePath?: string | null;
-      byteOffset?: number | null;
-      byteLength?: number | null;
-      totalBytes?: number | null;
-      omitted: number;
-      incomplete: number;
-      reason?: string | null;
-    }>;
-    const validPacket = receipts.some((r) =>
-      r.inspectionKind === "packet"
-      && !r.omitted
-      && !r.incomplete
-      && r.cloudEgressPolicyVersion === CLOUD_EGRESS_POLICY_VERSION
-      && (!invCtx.packetSha256 || r.packetSha256 === invCtx.packetSha256),
+    const receipts = loadClaimInspectionEvidence(
+      db,
+      liveInv.id,
+      liveInv.claimGeneration,
+      liveAuth.enrollment.generation,
     );
-    if (!validPacket) {
+    const evaluated = evaluateCanonicalInspectionEvidence({
+      receipts,
+      expectedPacketSha256: invCtx.packetSha256,
+      expectedManifestSha256: invCtx.inspectionManifestSha256,
+      changedFilePaths: invCtx.changedFilePaths,
+      uncoveredPaths: invCtx.uncoveredPaths,
+      requiredSnapshotFiles: invCtx.requiredSnapshotFiles,
+    });
+    if (!evaluated.complete) {
       throw new WorkflowError(
-        "Automated approval rejected at commit: missing valid canonical packet inspection receipt for current claim and egress policy.",
+        `Automated approval rejected at commit: ${evaluated.reason}`,
         "conflict",
         409,
       );
-    }
-    if (receipts.some((r) => Boolean(r.omitted) || (Boolean(r.incomplete) && r.reason !== "paginated_partial_read"))) {
-      throw new WorkflowError(
-        "Automated approval rejected at commit: server-observed inspection recorded omission or failed read.",
-        "conflict",
-        409,
-      );
-    }
-    const partial = new Map<string, { totalBytes: number; ranges: Array<{ offset: number; length: number }> }>();
-    for (const r of receipts) {
-      if (r.inspectionKind !== "snapshot_file" || !r.relativePath) continue;
-      if (typeof r.totalBytes !== "number" || typeof r.byteOffset !== "number" || typeof r.byteLength !== "number") continue;
-      const entry = partial.get(r.relativePath) ?? { totalBytes: r.totalBytes, ranges: [] };
-      entry.ranges.push({ offset: r.byteOffset, length: r.byteLength });
-      partial.set(r.relativePath, entry);
-    }
-    for (const [path, info] of partial.entries()) {
-      if (!isByteRangeFullyCovered(info.ranges, info.totalBytes)) {
-        throw new WorkflowError(
-          `Automated approval rejected at commit: paginated inspection of "${path}" is incomplete.`,
-          "conflict",
-          409,
-        );
-      }
     }
   }
   // Mark invocation settled BEFORE workSessions.submitFeedback triggers

@@ -6,7 +6,8 @@
  * than direct database administration. Never accepts raw credentials in argv
  * and never prints raw bearer tokens to stdout by default.
  */
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -15,7 +16,6 @@ import { loadConfig } from "../config.js";
 export interface ReviewerCliDeps {
   baseUrl?: string;
   stateDir?: string;
-  reviewerSecret?: string;
   ownerToken?: string;
   stdinText?: string;
   fetchImpl?: typeof fetch;
@@ -43,13 +43,27 @@ function readStdinSync(): string {
 
 function buildAuthHeaders(deps: ReviewerCliDeps): Record<string, string> {
   const headers: Record<string, string> = { "content-type": "application/json" };
-  if (deps.reviewerSecret) {
-    headers["x-kontrol-reviewer-secret"] = deps.reviewerSecret;
-    headers["x-kontrol-role"] = "reviewer";
-  } else if (deps.ownerToken) {
+  // K-WAKE-R5-006: Unified canonical owner authentication for both HTTP admin & MCP.
+  if (deps.ownerToken) {
     headers.authorization = `Bearer ${deps.ownerToken}`;
   }
   return headers;
+}
+
+/** K-WAKE-R5-012: Crash-safe atomic 0600 file write rejecting symlinks. */
+function writeProtectedTokenAtomically(targetPath: string, token: string): void {
+  if (existsSync(targetPath)) {
+    const st = lstatSync(targetPath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write credential to symlink target: ${targetPath}`);
+    }
+  }
+  mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${targetPath}.tmp-${randomBytes(8).toString("hex")}`;
+  writeFileSync(tmpPath, `${token}\n`, { mode: 0o600, flag: "wx" });
+  chmodSync(tmpPath, 0o600);
+  renameSync(tmpPath, targetPath);
+  chmodSync(targetPath, 0o600);
 }
 
 async function callLocalMcpTool(
@@ -82,23 +96,24 @@ export async function runReviewerCli(args: string[], customDeps?: ReviewerCliDep
 
   let baseUrl = customDeps?.baseUrl;
   let stateDir = customDeps?.stateDir;
-  let reviewerSecret = customDeps?.reviewerSecret;
-  if (!baseUrl || !stateDir) {
+  let ownerToken = customDeps?.ownerToken;
+  if (!baseUrl || !stateDir || !ownerToken) {
     try {
       const cfg = loadConfig(process.env);
       baseUrl = baseUrl ?? `http://${cfg.host === "0.0.0.0" ? "127.0.0.1" : cfg.host}:${cfg.port}`;
       stateDir = stateDir ?? cfg.stateDir;
-      reviewerSecret = reviewerSecret ?? cfg.tunnelReviewerSecret;
+      ownerToken = ownerToken ?? cfg.oauth.ownerToken;
     } catch {
       baseUrl = baseUrl ?? "http://127.0.0.1:7676";
       stateDir = stateDir ?? join(process.env.HOME ?? "/tmp", ".kontrol");
+      ownerToken = ownerToken ?? process.env.KONTROL_OAUTH_OWNER_TOKEN?.trim();
     }
   }
   const deps: ReviewerCliDeps = {
     ...customDeps,
     baseUrl,
     stateDir,
-    reviewerSecret,
+    ownerToken,
   };
   const fetchFn = deps.fetchImpl ?? fetch;
 
@@ -132,9 +147,7 @@ export async function runReviewerCli(args: string[], customDeps?: ReviewerCliDep
       }
       const enrollmentId = String(body.enrollmentId);
       const outFile = readFlag(rest, "--out-file") ?? join(stateDir, "reviewer-credentials", `${enrollmentId}.token`);
-      mkdirSync(dirname(outFile), { recursive: true, mode: 0o700 });
-      writeFileSync(outFile, `${body.credentialToken}\n`, { mode: 0o600 });
-      chmodSync(outFile, 0o600);
+      writeProtectedTokenAtomically(outFile, body.credentialToken);
 
       // Never print raw credentialToken! Emit redacted receipt only.
       const receipt = {

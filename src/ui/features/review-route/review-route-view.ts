@@ -8,6 +8,7 @@ import { getFeedbackHost } from "../feedback-host.js";
 import {
   getReviewRouteUiState,
   reconcileReviewRoute,
+  submitExternalInvocationRecovery,
   submitReviewRouteMutation,
 } from "./review-route-controller.js";
 
@@ -244,4 +245,78 @@ export function renderReviewRoutePanel(container: HTMLElement, view: WorkSession
   }
 
   if (isReviewRouteConfigOpen(view.workSessionId)) container.append(renderConfigPanel(view, submitting || !allowed));
+
+  // K-WAKE-R5-018: Authoritative external reviewer invocation lifecycle projection.
+  // Explicitly distinguishes trigger acceptance (`accepted`) from authenticated
+  // reviewer pickup (`picked_up`), inspection (`inspecting`), settlement (`settled`),
+  // and uncertain/blocked recovery states — never displays green completion on HTTP 200.
+  if (route.enrollmentId || (route.externalInvocations && route.externalInvocations.length > 0)) {
+    const extSection = element("div", { className: "external-reviewer-lifecycle" });
+    extSection.append(element("div", {
+      className: "session-controls-header",
+      text: `External reviewer · ${route.reviewerTransport ?? "isolated_invocation"}${route.enrollmentId ? ` (${route.enrollmentId})` : ""}`,
+    }));
+    const invs = route.externalInvocations ?? [];
+    if (invs.length === 0) {
+      extSection.append(element("div", {
+        className: "session-control-status muted",
+        text: "Awaiting worker submission to admit external invocation.",
+      }));
+    }
+    for (const inv of invs) {
+      const stageLabel =
+        inv.state === "pending" ? "Awaiting pickup"
+          : inv.state === "dispatched" ? "Trigger dispatched — awaiting pickup"
+            : inv.state === "accepted" ? "Trigger accepted — awaiting authenticated pickup"
+              : inv.state === "picked_up" ? "Claimed by authenticated reviewer"
+                : inv.state === "inspecting" ? "Inspecting canonical packet & snapshot"
+                  : inv.state === "settled" ? "Canonical verdict committed"
+                    : inv.state === "uncertain" ? "Uncertain — operator reconciliation required"
+                      : inv.state;
+      const toneClass = inv.state === "settled"
+        ? "session-control-status"
+        : (inv.state === "uncertain" || inv.state.startsWith("blocked_"))
+          ? "session-control-status warning"
+          : "session-control-status muted";
+      const card = element("div", { className: "external-invocation-card" });
+      card.append(element("div", {
+        className: toneClass,
+        text: `${inv.resourceKind ?? "review"} (${inv.invocationId}) · ${stageLabel}`,
+      }));
+      if (inv.blockerReason || inv.blockerCode) {
+        card.append(element("div", {
+          className: "session-control-status warning",
+          text: `Blocker: ${inv.blockerReason ?? inv.blockerCode}`,
+        }));
+      }
+      if (inv.pickupDeadlineAt && (inv.state === "pending" || inv.state === "accepted")) {
+        card.append(element("div", {
+          className: "session-control-status muted",
+          text: `Pickup deadline: ${inv.pickupDeadlineAt}`,
+        }));
+      }
+      if (allowed && inv.availableActions && inv.availableActions.length > 0) {
+        const actionsRow = element("div", { className: "external-invocation-actions" });
+        for (const action of inv.availableActions) {
+          const btn = element("button", {
+            className: "session-control-btn",
+            type: "button",
+            text: action.replace(/_/g, " "),
+          });
+          btn.addEventListener("click", () => {
+            void submitExternalInvocationRecovery(
+              view,
+              inv.invocationId,
+              action,
+              action === "confirm_absent_and_retry" ? "Operator confirmed absence via Workspace App." : undefined,
+            );
+          });
+          actionsRow.append(btn);
+        }
+        card.append(actionsRow);
+      }
+      extSection.append(card);
+    }
+    container.append(extSection);
+  }
 }

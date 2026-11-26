@@ -21,6 +21,11 @@ export type ProtocolPacketReadResult =
   | {
       ok: true;
       canonicalPacket: Record<string, unknown>;
+      /** Hash of the underlying canonical resource (e.g., supervisor `inputSha256`). */
+      canonicalResourceSha256: string;
+      /** Hash of the immutable protocol envelope (excludes mutable status). */
+      canonicalPacketSha256: string;
+      /** Backwards-compatible alias for canonicalPacketSha256. */
       canonicalSha256: string;
       liveStatus: string;
     }
@@ -80,8 +85,15 @@ export function createInvocationProtocolPacketReader(deps: {
       ...(msg.data ? { data: msg.data } : {}),
       createdAt: msg.createdAt,
     };
-    const canonicalSha256 = createHash("sha256").update(JSON.stringify(canonicalPacket)).digest("hex");
-    return { ok: true, canonicalPacket, canonicalSha256, liveStatus: msg.status };
+    const canonicalPacketSha256 = createHash("sha256").update(JSON.stringify(canonicalPacket)).digest("hex");
+    return {
+      ok: true,
+      canonicalPacket,
+      canonicalResourceSha256: canonicalPacketSha256,
+      canonicalPacketSha256,
+      canonicalSha256: canonicalPacketSha256,
+      liveStatus: msg.status,
+    };
   }
 
   function readSupervisorDecision(
@@ -142,8 +154,15 @@ export function createInvocationProtocolPacketReader(deps: {
       inputSha256: dec.inputSha256,
       evaluationInput,
     };
-    const canonicalSha256 = createHash("sha256").update(JSON.stringify(canonicalPacket)).digest("hex");
-    return { ok: true, canonicalPacket, canonicalSha256, liveStatus: dec.dispatchState };
+    const canonicalPacketSha256 = createHash("sha256").update(JSON.stringify(canonicalPacket)).digest("hex");
+    return {
+      ok: true,
+      canonicalPacket,
+      canonicalResourceSha256: dec.inputSha256,
+      canonicalPacketSha256,
+      canonicalSha256: canonicalPacketSha256,
+      liveStatus: dec.dispatchState,
+    };
   }
 
   function readApprovalNotice(
@@ -187,8 +206,15 @@ export function createInvocationProtocolPacketReader(deps: {
       ...(appr.expiresAt ? { expiresAt: appr.expiresAt } : {}),
       noticeOnly: true,
     };
-    const canonicalSha256 = createHash("sha256").update(JSON.stringify(canonicalPacket)).digest("hex");
-    return { ok: true, canonicalPacket, canonicalSha256, liveStatus: appr.status };
+    const canonicalPacketSha256 = createHash("sha256").update(JSON.stringify(canonicalPacket)).digest("hex");
+    return {
+      ok: true,
+      canonicalPacket,
+      canonicalResourceSha256: canonicalPacketSha256,
+      canonicalPacketSha256,
+      canonicalSha256: canonicalPacketSha256,
+      liveStatus: appr.status,
+    };
   }
 
   function readForInvocation(

@@ -145,20 +145,10 @@ export const WEBUI_AUTOMATION_TOOL_NAMES = new Set([
  * and event-driven reviewers. Never exposes shell, arbitrary writes, agent
  * dispatch, policy approvals, or administrative operations.
  */
-export const INVOCATION_REVIEWER_TOOL_NAMES = new Set([
-  "claim_next_review",
-  "claim_review_invocation",
-  "get_review_packet",
-  "get_review_submission",
-  "read_review_snapshot",
-  "renew_review_claim",
-  "submit_review_verdict",
-  "resolve_consultation",
-  "submit_invocation_supervisor_decision",
-  "acknowledge_approval_notice",
-  "report_review_blocker",
-  "release_review_claim",
-]);
+import { CANONICAL_INVOCATION_REVIEWER_TOOL_NAMES } from "../reviewer-invocation/catalog-descriptor.js";
+
+/** Narrow MCP tool catalog for external reviewer invocation sessions (K-WAKE-010, K-WAKE-R5-016). */
+export const INVOCATION_REVIEWER_TOOL_NAMES: ReadonlySet<string> = CANONICAL_INVOCATION_REVIEWER_TOOL_NAMES;
 const toolSchemaCacheByConfig = new WeakMap<ServerConfig, Map<string, unknown>>();
 
 function isZodSchema(value: unknown): value is { safeParse: (input: unknown) => unknown } {

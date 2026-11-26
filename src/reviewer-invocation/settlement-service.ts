@@ -25,12 +25,15 @@ import type { ReviewWorkflowService } from "../review-workflow/types.js";
 import type { SupervisorRuns } from "../supervisor-runs.js";
 import { evaluateSupervisorMutationAuthority } from "../supervisor/action-authority.js";
 import type { SupervisorModelDecisionStore } from "../supervisor-model/decision-store.js";
+import { parseCloudSupervisorDecision } from "../supervisor-model/schema.js";
+import type { CloudSupervisorDecision } from "../supervisor-model/types.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
 import {
   authorizeReviewerInvocationOperation,
   authorizeSettlementReceiptRead,
 } from "./authority.js";
 import type { createInvocationInspectionService } from "./inspection-service.js";
+import { deriveRequiredInspectionFiles } from "./inspection-manifest.js";
 import { ReviewerInvocationStore } from "./invocation-store.js";
 import type { InvocationSettlementReceipt } from "./types.js";
 
@@ -219,16 +222,29 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
         };
       }
 
+      // K-WAKE-R5-007: Derive canonical required-inspection manifest from submission
+      // metadata and enforce it in BOTH preflight AND the atomic commit transaction!
+      const changedFilePaths = latest.files?.map((f) => f.path) ?? [];
+      const uncoveredPaths = latest.coverage?.uncoveredPaths ?? [];
+      const requiredSnapshotFiles = deriveRequiredInspectionFiles({
+        changedFilePaths,
+        uncoveredPaths,
+      });
+      let inspectionManifestSha256: string | undefined;
+
       if (input.verdict === "approve") {
         const completeness = deps.inspectionService.evaluateApprovalInspectionCompleteness({
           invocationId: inv.id,
           claimGeneration: inv.claimGeneration,
-          changedFilePaths: latest.files?.map((f) => f.path),
-          uncoveredPaths: latest.coverage?.uncoveredPaths,
+          expectedPacketSha256: input.packetSha256,
+          changedFilePaths,
+          uncoveredPaths,
+          requiredSnapshotFiles,
         });
         if (!completeness.complete) {
           return { ok: false, code: "inspection_incomplete", message: completeness.reason };
         }
+        inspectionManifestSha256 = completeness.manifestSha256;
       }
 
       try {
@@ -252,6 +268,10 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
             packetSha256: input.packetSha256,
             requestFingerprint,
             connectorIdentity: auth.connectorIdentity,
+            requiredSnapshotFiles,
+            changedFilePaths,
+            uncoveredPaths,
+            inspectionManifestSha256,
           },
         });
         const receipt = result.settlementReceipt ?? invocations.getSettlementReceipt(inv.id);
@@ -319,8 +339,14 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
         };
       }
 
-      if (!deps.agentMessages) {
-        return { ok: false, code: "consultation_authority_unavailable", message: "Agent message authority is unavailable." };
+      // K-WAKE-R5-009: Both agentMessages AND durable dispatchOutbox are REQUIRED
+      // for externally settled consultations so worker reply delivery can never be omitted.
+      if (!deps.agentMessages || !deps.dispatchOutbox) {
+        return {
+          ok: false,
+          code: "consultation_authority_unavailable",
+          message: "Canonical consultation authority (agentMessages + dispatchOutbox) is required.",
+        };
       }
 
       const now = input.now ?? new Date();
@@ -352,82 +378,93 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
         return { ok: false, code: "resource_id_missing", message: "Consultation invocation is missing resourceId (agentMessageId)." };
       }
 
-      // K-WAKE-R4-002: Delegate to shared canonical consultation reply commit service
-      // so reply + reply_accepted event + `agent.reply.ready` outbox + invocation
-      // settlement + receipt all commit atomically in ONE SQLite transaction!
-      const replyCommit = commitCanonicalConsultationReply(
-        {
-          db: deps.db,
-          agentMessages: deps.agentMessages,
-          agentRegistry: deps.agentRegistry,
-          eventStore: deps.eventStore,
-          dispatchOutbox: deps.dispatchOutbox,
-        },
-        {
-          messageId,
-          workSessionId: preAuth.invocation.workSessionId,
-          body: input.replyBody,
-          reviewerPrincipalId: preAuth.principalId,
-          onBeforeCommit: ({ reply }) => {
-            const auth = authorizeReviewerInvocationOperation({
-              db: deps.db,
-              reviewRoutes: deps.reviewRoutes,
-              workspaces: deps.workspaces,
-              principalRole: input.principalRole,
-              authenticatedPrincipalId: input.authenticatedPrincipalId,
-              connectionContext: input.connectionContext,
-              requestedEnrollmentId: input.requestedEnrollmentId,
-              invocationId: input.invocationId,
-              fencingToken: input.fencingToken,
-              operation: "resolve_consultation",
-              now,
-            });
-            if (!auth.ok || !auth.invocation) {
-              authCheckFailure = { ok: false, code: !auth.ok ? auth.code : "unknown", message: !auth.ok ? auth.message : "Unauthorized." };
-              throw new Error(authCheckFailure.message);
-            }
-            const inv = auth.invocation;
-            const settled = invocations.markSettled(inv.id, input.fencingToken, now, auth.enrollment.generation);
-            if (!settled) {
-              authCheckFailure = { ok: false, code: "claim_invalid", message: "Unable to mark consultation invocation settled." };
-              throw new Error(authCheckFailure.message);
-            }
-            const receipt: InvocationSettlementReceipt = {
-              invocationId: inv.id,
-              enrollmentId: auth.enrollment.id,
-              enrollmentGeneration: auth.enrollment.generation,
-              protocol: "kontrol.webui-agent-message.v1",
-              resourceKind: "consultation",
-              resourceId: messageId,
-              routeEpoch: inv.routeEpoch,
-              feedbackId: reply.id,
-              verdict: "replied",
-              requestFingerprint,
-              actorKind: "external_invocation_reviewer",
-              committedAt: now.toISOString(),
-            };
-            invocations.recordSettlementReceipt(receipt);
-            committedResult = {
-              ok: true,
-              settled: true,
-              idempotentReplay: false,
-              invocationId: inv.id,
-              replyId: reply.id,
-              receipt,
-            };
+      // K-WAKE-R4-002 & K-WAKE-R5-009: Delegate to shared canonical consultation reply
+      // commit service; catch transactional hook rollbacks cleanly into structured errors.
+      try {
+        const replyCommit = commitCanonicalConsultationReply(
+          {
+            db: deps.db,
+            agentMessages: deps.agentMessages,
+            agentRegistry: deps.agentRegistry,
+            eventStore: deps.eventStore,
+            dispatchOutbox: deps.dispatchOutbox,
           },
-        },
-      );
-      if (authCheckFailure) return authCheckFailure;
-      if (!replyCommit.ok) return { ok: false, code: replyCommit.code, message: replyCommit.message };
-      return committedResult ?? { ok: false, code: "settlement_failed", message: "Consultation settlement did not produce a receipt." };
+          {
+            messageId,
+            workSessionId: preAuth.invocation.workSessionId,
+            body: input.replyBody,
+            reviewerPrincipalId: preAuth.principalId,
+            onBeforeCommit: ({ reply }) => {
+              const auth = authorizeReviewerInvocationOperation({
+                db: deps.db,
+                reviewRoutes: deps.reviewRoutes,
+                workspaces: deps.workspaces,
+                principalRole: input.principalRole,
+                authenticatedPrincipalId: input.authenticatedPrincipalId,
+                connectionContext: input.connectionContext,
+                requestedEnrollmentId: input.requestedEnrollmentId,
+                invocationId: input.invocationId,
+                fencingToken: input.fencingToken,
+                operation: "resolve_consultation",
+                now,
+              });
+              if (!auth.ok || !auth.invocation) {
+                authCheckFailure = { ok: false, code: !auth.ok ? auth.code : "unknown", message: !auth.ok ? auth.message : "Unauthorized." };
+                throw new Error(authCheckFailure.message);
+              }
+              const inv = auth.invocation;
+              const settled = invocations.markSettled(inv.id, input.fencingToken, now, auth.enrollment.generation);
+              if (!settled) {
+                authCheckFailure = { ok: false, code: "claim_invalid", message: "Unable to mark consultation invocation settled." };
+                throw new Error(authCheckFailure.message);
+              }
+              const receipt: InvocationSettlementReceipt = {
+                invocationId: inv.id,
+                enrollmentId: auth.enrollment.id,
+                enrollmentGeneration: auth.enrollment.generation,
+                protocol: "kontrol.webui-agent-message.v1",
+                resourceKind: "consultation",
+                resourceId: messageId,
+                routeEpoch: inv.routeEpoch,
+                feedbackId: reply.id,
+                verdict: "replied",
+                requestFingerprint,
+                actorKind: "external_invocation_reviewer",
+                committedAt: now.toISOString(),
+              };
+              invocations.recordSettlementReceipt(receipt);
+              committedResult = {
+                ok: true,
+                settled: true,
+                idempotentReplay: false,
+                invocationId: inv.id,
+                replyId: reply.id,
+                receipt,
+              };
+            },
+          },
+        );
+        if (authCheckFailure) return authCheckFailure;
+        if (!replyCommit.ok) return { ok: false, code: replyCommit.code, message: replyCommit.message };
+        if (!replyCommit.outboxEnqueued) {
+          return { ok: false, code: "consultation_delivery_not_enqueued", message: "Worker reply delivery was not durably enqueued." };
+        }
+        return committedResult ?? { ok: false, code: "settlement_failed", message: "Consultation settlement did not produce a receipt." };
+      } catch (error) {
+        if (authCheckFailure) return authCheckFailure;
+        return {
+          ok: false,
+          code: "consultation_commit_failed",
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
     },
 
     /**
-     * K-WAKE-R3-016 & K-WAKE-R4-003: Commit supervisor decision through the
-     * REQUIRED canonical `modelDecisions` store inside the SAME SQLite
-     * transaction as invocation settlement + durable `supervisor.evaluation.reconcile`
-     * outbox admission so the supervisor runtime advances durably!
+     * K-WAKE-R3-016, R4-003, R5-002 & R5-003: Commit supervisor decision through
+     * the REQUIRED canonical `parseCloudSupervisorDecision` schema + `modelDecisions`
+     * store inside ONE SQLite transaction with freshness checks, input-delivery
+     * verification, and durable `supervisor.evaluation.reconcile` outbox admission!
      */
     submitSupervisorDecision(input: {
       principalRole?: string;
@@ -436,31 +473,68 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
       requestedEnrollmentId?: string;
       invocationId: string;
       fencingToken: string;
-      decision: "approve" | "request_correction" | "escalate_human";
+      decision: "approve" | "request_correction" | "escalate_human" | "approval_pending" | "correction_pending" | "awaiting_human";
       rationale: string;
       requiredActions?: string[];
+      reasons?: string[];
+      findings?: unknown[];
+      uncertainty?: unknown[];
       now?: Date;
     }):
-      | { ok: true; settled: true; idempotentReplay: boolean; invocationId: string; decision: string; effectiveDecision: "approve_ready" | "request_correction" | "escalate_human"; decisionId: string; receipt: InvocationSettlementReceipt }
+      | { ok: true; settled: true; idempotentReplay: boolean; invocationId: string; decision: string; effectiveDecision: CloudSupervisorDecision["decision"]; decisionId: string; receipt: InvocationSettlementReceipt }
       | { ok: false; code: string; message: string } {
-      const normalizedAction: "approve_ready" | "request_correction" | "escalate_human" | undefined =
-        input.decision === "approve" ? "approve_ready"
-          : input.decision === "request_correction" ? "request_correction"
-            : input.decision === "escalate_human" ? "escalate_human"
+      const canonicalDecisionName: CloudSupervisorDecision["decision"] | undefined =
+        input.decision === "approve" || input.decision === "approval_pending" ? "approval_pending"
+          : input.decision === "request_correction" || input.decision === "correction_pending" ? "correction_pending"
+            : input.decision === "escalate_human" || input.decision === "awaiting_human" ? "awaiting_human"
               : undefined;
-      if (!normalizedAction) {
+      if (!canonicalDecisionName) {
         return {
           ok: false,
           code: "unsupported_supervisor_decision",
-          message: `Unsupported supervisor decision "${String(input.decision)}". Allowed: approve, request_correction, escalate_human.`,
+          message: `Unsupported supervisor decision "${String(input.decision)}". Allowed: approve/approval_pending, request_correction/correction_pending, escalate_human/awaiting_human.`,
         };
       }
+      const normalizedReasons = (input.reasons && input.reasons.length > 0)
+        ? input.reasons
+        : (canonicalDecisionName === "correction_pending"
+          ? ((input.requiredActions && input.requiredActions.length > 0) ? input.requiredActions : [input.rationale])
+          : [input.rationale]);
+      const parsed = parseCloudSupervisorDecision({
+        decision: canonicalDecisionName,
+        summary: input.rationale,
+        reasons: normalizedReasons,
+        findings: input.findings ?? [],
+        ...(canonicalDecisionName === "correction_pending" && input.requiredActions && input.requiredActions.length > 0
+          ? {
+              workOrder: {
+                objectiveForThisTurn: input.rationale,
+                requiredActions: input.requiredActions,
+                requiredFindingIds: [],
+                acceptanceCriterionIds: [],
+                prohibitedActions: [],
+                requiredVerification: [],
+                expectedDeliverables: [],
+                contextReferences: [],
+              },
+            }
+          : {}),
+        uncertainty: input.uncertainty ?? [],
+      });
+      if (!parsed.ok) {
+        return {
+          ok: false,
+          code: "invalid_supervisor_decision",
+          message: parsed.message,
+        };
+      }
+      const canonicalDecision: CloudSupervisorDecision = parsed.decision;
       const requestFingerprint = computeRequestFingerprint({
         op: "submit_supervisor_decision",
         invocationId: input.invocationId,
-        decision: normalizedAction,
-        rationale: input.rationale,
-        requiredActions: input.requiredActions ?? [],
+        decision: canonicalDecision.decision,
+        summary: canonicalDecision.summary,
+        reasons: canonicalDecision.reasons,
       });
       const replay = checkAuthorizedReplay({
         principalRole: input.principalRole,
@@ -479,7 +553,7 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
           idempotentReplay: true,
           invocationId: replay.receipt.invocationId,
           decision: replay.receipt.verdict,
-          effectiveDecision: (replay.receipt.verdict as "approve_ready" | "request_correction" | "escalate_human"),
+          effectiveDecision: replay.receipt.verdict as CloudSupervisorDecision["decision"],
           decisionId: replay.receipt.resourceId,
           receipt: replay.receipt,
         };
@@ -532,23 +606,42 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
           return { ok: false as const, code: "resource_id_missing", message: "Supervisor decision invocation is missing canonical decisionId (resourceId)." };
         }
 
-        const normalizedPayload = {
-          decision: normalizedAction,
-          summary: input.rationale,
-          ...(input.requiredActions && input.requiredActions.length > 0 ? { requiredActions: input.requiredActions } : {}),
-        };
-        const responseSha256 = createHash("sha256").update(JSON.stringify(normalizedPayload)).digest("hex");
-
         const existingDecision = deps.modelDecisions!.getById(decisionId);
         if (!existingDecision || existingDecision.workSessionId !== inv.workSessionId) {
           return { ok: false as const, code: "decision_not_found", message: `Canonical supervisor decision ${decisionId} not found for work session ${inv.workSessionId}.` };
         }
+        // K-WAKE-R5-003: Verify exact supervisor revision & submission freshness!
+        if (!activeRun || activeRun.revision !== existingDecision.supervisorRevision) {
+          deps.modelDecisions!.markSuperseded(existingDecision.id, "Supervisor run revision advanced before external decision commit.");
+          return { ok: false as const, code: "decision_stale", message: `Supervisor decision ${decisionId} is stale: supervisor revision has advanced.` };
+        }
+        if (session?.latestSubmission) {
+          if (
+            session.latestSubmission.id !== existingDecision.submissionId
+            || session.latestSubmission.reviewEpoch !== existingDecision.reviewEpoch
+          ) {
+            deps.modelDecisions!.markSuperseded(existingDecision.id, "Submission or reviewEpoch advanced before external decision commit.");
+            return { ok: false as const, code: "decision_stale", message: `Supervisor decision ${decisionId} is stale: submission or review epoch has advanced.` };
+          }
+        }
+        // K-WAKE-R5-003: Approval recommendation requires durable input-delivery evidence!
+        if (canonicalDecision.decision === "approval_pending") {
+          if (!existingDecision.inputDeliveredSha256 || existingDecision.inputDeliveredSha256 !== existingDecision.inputSha256) {
+            return {
+              ok: false as const,
+              code: "supervisor_input_not_delivered",
+              message: `Approval rejected (fail-closed): canonical supervisor evaluation input has not been delivered for decision ${decisionId}. Call get_review_packet first.`,
+            };
+          }
+        }
+
+        const responseSha256 = createHash("sha256").update(JSON.stringify(canonicalDecision)).digest("hex");
         const committed = deps.modelDecisions!.commitDecision({
           id: decisionId,
           expectedStates: ["pending", "dispatched"],
           providerResponseId: `invocation:${inv.id}`,
           responseSha256,
-          normalizedDecision: normalizedPayload as never,
+          normalizedDecision: canonicalDecision,
         });
         if (committed.status !== "committed") {
           return {
@@ -572,7 +665,7 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
           submissionId: inv.submissionId,
           reviewEpoch: inv.reviewEpoch,
           routeEpoch: inv.routeEpoch,
-          verdict: normalizedAction,
+          verdict: canonicalDecision.decision,
           requestFingerprint,
           actorKind: "external_invocation_reviewer",
           committedAt: now.toISOString(),
@@ -600,8 +693,8 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
               invocationId: inv.id,
               decisionId,
               supervisorRunId: activeRun?.id,
-              decision: normalizedAction,
-              rationale: input.rationale,
+              decision: canonicalDecision.decision,
+              rationale: canonicalDecision.summary,
               requiredActions: input.requiredActions ?? [],
               actorKind: "external_invocation_reviewer",
               enrollmentId: auth.enrollment.id,
@@ -614,8 +707,8 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
           settled: true as const,
           idempotentReplay: false,
           invocationId: inv.id,
-          decision: normalizedAction,
-          effectiveDecision: normalizedAction,
+          decision: canonicalDecision.decision,
+          effectiveDecision: canonicalDecision.decision,
           decisionId,
           receipt,
         };

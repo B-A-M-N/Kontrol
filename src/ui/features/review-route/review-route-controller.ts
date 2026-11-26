@@ -7,7 +7,7 @@
  */
 import { AmbiguousMutationError, callServerToolChecked, getStructuredContent } from "../../server-tool-call.js";
 import { getFeedbackHost } from "../feedback-host.js";
-import type { WorkSessionViewState } from "../../session-view-types.js";
+import type { ExternalInvocationProjection, WorkSessionViewState } from "../../session-view-types.js";
 
 export type ReviewRouteUiState = "idle" | "submitting" | "outcome_unknown";
 
@@ -30,6 +30,10 @@ export interface ReviewLoopStatus {
   maxReviewRounds?: number;
   deliveryTransport?: string;
   browserProfileId?: string;
+  reviewerTransport?: string;
+  invocationMode?: string;
+  enrollmentId?: string;
+  externalInvocations?: ExternalInvocationProjection[];
 }
 
 /** Apply an authoritative route projection to the view. */
@@ -51,7 +55,40 @@ export function applyReviewLoopStatus(view: WorkSessionViewState, status: Review
     ...(status.routeEpoch !== undefined ? { routeEpoch: status.routeEpoch } : {}),
     ...(status.deliveryTransport ? { deliveryTransport: status.deliveryTransport } : {}),
     ...(status.browserProfileId ? { browserProfileId: status.browserProfileId } : {}),
+    ...(status.reviewerTransport ? { reviewerTransport: status.reviewerTransport } : {}),
+    ...(status.invocationMode ? { invocationMode: status.invocationMode } : {}),
+    ...(status.enrollmentId ? { enrollmentId: status.enrollmentId } : {}),
+    ...(Array.isArray(status.externalInvocations) ? { externalInvocations: status.externalInvocations } : {}),
   };
+}
+
+/** K-WAKE-R5-018: Invoke server-authorized recovery action for an external reviewer invocation. */
+export async function submitExternalInvocationRecovery(
+  view: WorkSessionViewState,
+  invocationId: string,
+  action: string,
+  inspectionNote?: string,
+): Promise<void> {
+  const host = getFeedbackHost();
+  if (!host.getApp() || !host.uiMutationsAllowed()) return;
+  try {
+    await callServerToolChecked({
+      name: "reconcile_reviewer_invocation",
+      arguments: {
+        invocationId,
+        action,
+        ...(inspectionNote ? { inspectionNote } : {}),
+      },
+    });
+    await reconcileReviewRouteStatus(view);
+    view.notice = { tone: "info", message: `External invocation recovery (${action}) applied.` };
+  } catch (error) {
+    view.notice = {
+      tone: "error",
+      message: `External invocation recovery failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  host.scheduleRender();
 }
 
 /** Authoritative reconciliation probe. Never sends the original mutation. */

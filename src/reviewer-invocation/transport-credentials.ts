@@ -7,8 +7,8 @@
  * explicitly provisioned for that exact owner, transportConfigId, provider
  * adapter, destination origin, and `reviewer_trigger` purpose.
  */
-import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export interface TransportCredentialReference {
@@ -58,7 +58,27 @@ export class ScopedTransportCredentialStore {
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new Error("root is not an object");
       }
-      return parsed as Record<string, StoredTransportCredentialEntry>;
+      const validated: Record<string, StoredTransportCredentialEntry> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (!v || typeof v !== "object" || Array.isArray(v)) {
+          throw new Error(`entry "${k}" is not an object`);
+        }
+        const e = v as Record<string, unknown>;
+        if (
+          typeof e.id !== "string"
+          || typeof e.ownerPrincipalId !== "string"
+          || typeof e.transportConfigId !== "string"
+          || typeof e.providerAdapterId !== "string"
+          || typeof e.permittedOrigin !== "string"
+          || e.permittedPurpose !== "reviewer_trigger"
+          || typeof e.generation !== "number"
+          || typeof e.secretValue !== "string"
+        ) {
+          throw new Error(`entry "${k}" failed runtime schema validation`);
+        }
+        validated[k] = e as unknown as StoredTransportCredentialEntry;
+      }
+      return validated;
     } catch (error) {
       throw new TransportCredentialStoreError(
         "corrupted_store",
@@ -69,13 +89,18 @@ export class ScopedTransportCredentialStore {
 
   private writeAll(entries: Record<string, StoredTransportCredentialEntry>): void {
     mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    writeFileSync(this.filePath, JSON.stringify(entries, null, 2), { mode: 0o600 });
+    const tmpPath = `${this.filePath}.tmp-${randomBytes(8).toString("hex")}`;
+    writeFileSync(tmpPath, JSON.stringify(entries, null, 2), { mode: 0o600, flag: "wx" });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, this.filePath);
     chmodSync(this.filePath, 0o600);
   }
 
   /**
    * Provision or rotate a destination-bound transport credential secret.
    * Returns only the redacted metadata reference (never the secret value).
+   * K-WAKE-R5-012: Prevents silent rebinding of an existing credential ID to a
+   * different transportConfigId, providerAdapterId, or permittedOrigin.
    */
   put(input: {
     id?: string;
@@ -91,8 +116,19 @@ export class ScopedTransportCredentialStore {
     const all = this.readAll();
     const id = input.id?.trim() || `tcred_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const existing = all[id];
-    if (existing && existing.ownerPrincipalId !== input.ownerPrincipalId) {
-      throw new Error(`transport_credential_owner_mismatch: Credential "${id}" belongs to another principal.`);
+    if (existing) {
+      if (existing.ownerPrincipalId !== input.ownerPrincipalId) {
+        throw new Error(`transport_credential_owner_mismatch: Credential "${id}" belongs to another principal.`);
+      }
+      if (
+        existing.transportConfigId !== input.transportConfigId
+        || existing.providerAdapterId !== input.providerAdapterId
+        || existing.permittedOrigin !== parsedOrigin
+      ) {
+        throw new Error(
+          `transport_credential_rebind_forbidden: Credential "${id}" is already bound to (${existing.transportConfigId}, ${existing.providerAdapterId}, ${existing.permittedOrigin}) and cannot be silently rebound.`,
+        );
+      }
     }
     const entry: StoredTransportCredentialEntry = {
       id,

@@ -365,21 +365,36 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     expectedBuildId: deploymentContext.expectedBuildId ?? (buildMeta.buildId ? brandBuildId(buildMeta.buildId) : undefined),
     stateAccess: config.stateAccess,
   });
-  // K-WAKE-R4-005 & R4-006: Owner-only local HTTP routes for credential exchange
-  // redemption and scoped transport credential provisioning (never mounted on public listener).
+  // K-WAKE-R4-005, R4-006 & K-WAKE-R5-005: Owner-only local HTTP routes for
+  // credential exchange redemption and scoped transport credential provisioning.
+  // NEVER accepts reviewer secrets, external `krv_` tokens, worker tokens, or
+  // unsigned `x-kontrol-principal-id` headers; authenticates strictly via
+  // configured owner token or verified OAuth owner access token.
   app.use("/api/reviewer", express.json({ limit: 64 * 1024 }));
   mountReviewerAdminRoutes(app, {
     db,
     config,
-    authenticateOwner: (req) => {
-      const providedSecret = req.header("x-kontrol-reviewer-secret")?.trim() ?? "";
-      const expectedSecret = config.tunnelReviewerSecret?.trim() || config.acpReviewerSecret?.trim() || "";
-      if (providedSecret && expectedSecret && providedSecret.length === expectedSecret.length) {
-        const a = Buffer.from(providedSecret, "utf8");
-        const b = Buffer.from(expectedSecret, "utf8");
+    authenticateOwner: async (req) => {
+      const authHeader = req.header("authorization")?.trim() ?? "";
+      if (!authHeader.startsWith("Bearer ")) return undefined;
+      const token = authHeader.slice("Bearer ".length).trim();
+      if (!token || token.startsWith("krv_")) return undefined;
+      const expectedOwnerToken = config.oauth.ownerToken?.trim() ?? "";
+      if (expectedOwnerToken && token.length === expectedOwnerToken.length) {
+        const a = Buffer.from(token, "utf8");
+        const b = Buffer.from(expectedOwnerToken, "utf8");
         if (timingSafeEqual(a, b)) {
-          const principalId = req.header("x-kontrol-principal-id")?.trim() || "owner";
-          return { principalId };
+          return { principalId: "owner" };
+        }
+      }
+      if (oauthProvider) {
+        try {
+          const verified = await oauthProvider.verifyAccessToken(token);
+          if (verified && verified.clientId) {
+            return { principalId: "owner" };
+          }
+        } catch {
+          return undefined;
         }
       }
       return undefined;

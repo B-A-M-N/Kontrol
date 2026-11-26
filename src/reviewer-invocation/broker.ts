@@ -191,10 +191,14 @@ export function createReviewerInvocationBroker(deps: {
         };
       }
 
-      // K-WAKE-R3-018 & K-WAKE-R4-014: Full pre-transmission dispatch authorization
-      // (enrollment liveness + transport match, live route epoch/state, active transport config).
+      // K-WAKE-R3-018, R4-014 & R5-014: Full fail-closed pre-transmission dispatch
+      // authorization when DB authority is present.
       const checkDispatchAuthority = (): { ok: true } | { ok: false; code: string; reason: string } => {
         if (!deps.db) return { ok: true };
+        const isPushTransport = invocation.transport !== "scheduled_pull" && invocation.transport !== "manual";
+        if (isPushTransport && !invocation.enrollmentId) {
+          return { ok: false, code: "enrollment_missing_before_dispatch", reason: `Outbound ${invocation.transport} invocation ${invocation.id} has no assigned enrollmentId.` };
+        }
         if (invocation.enrollmentId) {
           const enrRow = deps.db.sqlite.prepare(
             "select status, expires_at as expiresAt, transport, owner_principal_id as ownerPrincipalId, transport_config_id as transportConfigId from external_reviewer_enrollments where id = ? limit 1",

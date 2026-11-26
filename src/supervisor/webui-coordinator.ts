@@ -31,6 +31,7 @@ import { buildCloudSupervisorInput } from "../supervisor-model/packet.js";
 import type { DatabaseHandle } from "../db/client.js";
 import { createReviewerInvocationBroker } from "../reviewer-invocation/broker.js";
 import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
+import { createInvocationProtocolPacketReader } from "../reviewer-invocation/protocol-packet-reader.js";
 import { deriveContextPolicyFromRouteMode, deriveInvocationMode } from "../reviewer-invocation/types.js";
 import { reconcileCloudDecision } from "../supervisor-model/reconcile.js";
 import type { EligibleAcpAgent } from "../supervisor-model/types.js";
@@ -220,6 +221,18 @@ export function createWebUiSupervisorCoordinator(deps: WebUiSupervisorCoordinato
         );
         if (isExternalRoute && deps.db) {
           decisionStore.recordDispatched(decisionRow.id);
+          const workspaceSessionId = workSessions.get(workSessionId)?.workspaceSessionId ?? "";
+          // K-WAKE-R5-001: Compute and persist the exact canonical protocol packet
+          // hash at admission so coordinator and packet reader agree 100%.
+          const admittedPacket = createInvocationProtocolPacketReader({
+            db: deps.db,
+            modelDecisions: decisionStore,
+          }).readSupervisorDecision({
+            resourceId: decisionRow.id,
+            protocol: "kontrol.webui-supervisor-decision.v1",
+            workSessionId,
+            workspaceSessionId,
+          });
           createReviewerInvocationBroker({
             db: deps.db,
             invocations: new ReviewerInvocationStore(deps.db),
@@ -231,10 +244,10 @@ export function createWebUiSupervisorCoordinator(deps: WebUiSupervisorCoordinato
             resourceId: decisionRow.id,
             resourceRevision: built.supervisorRevision,
             workSessionId,
-            workspaceSessionId: workSessions.get(workSessionId)?.workspaceSessionId ?? "",
+            workspaceSessionId,
             submissionId: built.submissionId,
             reviewEpoch: built.reviewEpoch,
-            packetSha256: built.input.inputSha256,
+            packetSha256: admittedPacket.ok ? admittedPacket.canonicalPacketSha256 : built.input.inputSha256,
             protocol: "kontrol.webui-supervisor-decision.v1",
             purpose: "supervisor_transport",
             enrollmentId: route.enrollmentId,

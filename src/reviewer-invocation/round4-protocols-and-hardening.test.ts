@@ -268,19 +268,19 @@ try {
       workspaceSessionId: ws.id,
       decisionMode: "webui_guarded",
     });
-    supervisorRuns.transition({
+    const evalRun = supervisorRuns.transition({
       id: supRun.id,
       expectedStatus: supRun.status,
       expectedRevision: supRun.revision,
       nextStatus: "evaluation_pending",
-    });
+    })!;
     const evalInputJson = JSON.stringify({ objective: "R4 supervisor test", failingCriteria: ["unit-tests"] });
     const evalInputSha = createHash("sha256").update(evalInputJson).digest("hex");
     const decRow = modelDecisions.createOrGet({
       supervisorRunId: supRun.id,
       workSessionId: sess.id,
       missionId: supMission.id,
-      supervisorRevision: supRun.revision,
+      supervisorRevision: evalRun.revision,
       cycleNumber: 1,
       submissionId: "sub_r4_1",
       reviewEpoch: 1,
@@ -468,8 +468,8 @@ try {
     db,
     config,
     authenticateOwner: (req) => {
-      if (req.header("x-kontrol-reviewer-secret") === "r4-owner-secret-1234") {
-        return { principalId: req.header("x-kontrol-principal-id") || "owner-r4" };
+      if (req.header("authorization") === "Bearer r4-owner-token-1234") {
+        return { principalId: "owner-r4" };
       }
       return undefined;
     },
@@ -486,7 +486,7 @@ try {
       {
         baseUrl: adminUrl,
         stateDir,
-        reviewerSecret: "wrong-secret",
+        ownerToken: "wrong-token",
         stdinText: exchange.exchangeHandle,
         stdout: (s) => wrongOwnerOut.push(s),
         stderr: (s) => wrongOwnerOut.push(s),
@@ -502,7 +502,7 @@ try {
       {
         baseUrl: adminUrl,
         stateDir,
-        reviewerSecret: "r4-owner-secret-1234",
+        ownerToken: "r4-owner-token-1234",
         stdinText: exchange.exchangeHandle,
         stdout: (s) => cliOut.push(s),
         stderr: (s) => cliOut.push(s),
@@ -763,7 +763,7 @@ try {
     assert.equal(subj1.enrollmentId, enr.id);
     assert.equal(subj1.transportConfigId, cfg.id);
     assert.ok(subj1.reviewerCatalogFingerprint, "catalog fingerprint derived automatically from runtime");
-    assert.equal(subj1.cloudEgressPolicyVersion, "cloud-egress:v1");
+    assert.equal(subj1.cloudEgressPolicyVersion, "cloud-egress:v2");
     const fp1 = deriveWebUiSubjectFingerprint(subj1);
 
     // Disabling transport config invalidates qualification fingerprint!

@@ -26,7 +26,13 @@ import type { WorkspaceRegistry } from "../workspaces.js";
 import { authorizeReviewerInvocationOperation } from "./authority.js";
 import { CLOUD_EGRESS_POLICY_VERSION, projectExternalReviewPacket } from "./claim-service.js";
 import { ReviewerInvocationStore } from "./invocation-store.js";
+import {
+  evaluateCanonicalInspectionEvidence,
+  isByteRangeFullyCovered,
+} from "./inspection-manifest.js";
 import { createInvocationProtocolPacketReader, type InvocationProtocolPacketReader } from "./protocol-packet-reader.js";
+export { isByteRangeFullyCovered };
+import { createSupervisorModelDecisionStore } from "../supervisor-model/decision-store.js";
 import type { InvocationInspectionReceipt } from "./types.js";
 
 export interface ExtendedInspectionReceipt extends InvocationInspectionReceipt {
@@ -58,25 +64,6 @@ export interface InspectionServiceDeps {
     } | undefined;
   };
   extraProtectedPaths?: readonly string[];
-}
-
-/** Merge inspected byte ranges and check whether `[0, totalBytes)` is fully covered. */
-export function isByteRangeFullyCovered(
-  ranges: ReadonlyArray<{ offset: number; length: number }>,
-  totalBytes: number,
-): boolean {
-  if (totalBytes <= 0) return true;
-  const sorted = ranges
-    .filter((r) => r.length > 0 && r.offset >= 0)
-    .map((r) => ({ start: r.offset, end: Math.min(totalBytes, r.offset + r.length) }))
-    .sort((a, b) => a.start - b.start);
-  let coveredUntil = 0;
-  for (const seg of sorted) {
-    if (seg.start > coveredUntil) return false;
-    if (seg.end > coveredUntil) coveredUntil = seg.end;
-    if (coveredUntil >= totalBytes) return true;
-  }
-  return coveredUntil >= totalBytes;
 }
 
 export function createInvocationInspectionService(deps: InspectionServiceDeps) {
@@ -214,8 +201,14 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
           });
           return built;
         }
-        // K-WAKE-R4-013: Verify immutable canonical packet hash against persisted invocation hash.
-        if (updated.packetSha256 && updated.packetSha256 !== built.canonicalSha256) {
+        // K-WAKE-R4-013 & K-WAKE-R5-001: Verify immutable canonical packet hash
+        // against persisted invocation hash (accepting exact envelope hash or
+        // legacy canonical resource hash).
+        if (
+          updated.packetSha256
+          && updated.packetSha256 !== built.canonicalPacketSha256
+          && updated.packetSha256 !== built.canonicalResourceSha256
+        ) {
           recordReceipt({
             invocationId: updated.id,
             claimGeneration: updated.claimGeneration,
@@ -232,16 +225,10 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
             message: `Canonical ${updated.resourceKind} packet hash does not match invocation packetSha256.`,
           };
         }
-        if (!updated.packetSha256) {
-          deps.db.sqlite.prepare(
-            "update reviewer_invocations set packet_sha256 = ? where id = ? and packet_sha256 is null",
-          ).run(built.canonicalSha256, updated.id);
-        }
-        const canonicalSha = built.canonicalSha256;
-        const externalPacket = sanitizeCloudReviewPayload({
-          ...built.canonicalPacket,
-          liveStatus: built.liveStatus,
-        });
+        const canonicalSha = built.canonicalPacketSha256;
+        // K-WAKE-R5-011: Keep mutable `liveStatus` OUT of the immutable external
+        // packet representation so externalPacketSha256 never drifts on status changes.
+        const externalPacket = sanitizeCloudReviewPayload(built.canonicalPacket);
         const externalSha = createHash("sha256").update(JSON.stringify(externalPacket)).digest("hex");
         const receipt = recordReceipt({
           invocationId: updated.id,
@@ -256,6 +243,14 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
           omitted: false,
           incomplete: false,
         });
+        // K-WAKE-R5-003: Record canonical supervisor input-delivery evidence
+        // bound to exact decisionId, inputSha256, invocation, claim & enrollment.
+        if (updated.resourceKind === "supervisor_decision" && updated.resourceId) {
+          createSupervisorModelDecisionStore(deps.db).recordInputDelivery(updated.resourceId, {
+            inputSha256: built.canonicalResourceSha256,
+            attemptId: `invocation:${updated.id}:claim:${updated.claimGeneration}:enr:${auth.enrollment.generation}`,
+          });
+        }
         return {
           ok: true,
           invocationId: updated.id,
@@ -601,6 +596,7 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
     evaluateApprovalInspectionCompleteness(input: {
       invocationId: string;
       claimGeneration: number;
+      expectedPacketSha256?: string;
       changedFilePaths?: readonly string[];
       uncoveredPaths?: readonly string[];
       requiredSnapshotFiles?: readonly string[];
@@ -608,95 +604,14 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
       | { complete: true; manifestSha256: string; packetReceiptId: string; externalPacketSha256?: string; cloudEgressPolicyVersion: string }
       | { complete: false; reason: string } {
       const receipts = listReceiptsForClaim(input.invocationId, input.claimGeneration);
-      const validPacketReceipt = receipts.find((r) =>
-        r.inspectionKind === "packet"
-        && !r.incomplete
-        && !r.omitted
-        && r.cloudEgressPolicyVersion === CLOUD_EGRESS_POLICY_VERSION,
-      );
-      if (!validPacketReceipt) {
-        return {
-          complete: false,
-          reason: "Server has not observed a valid canonical review packet inspection under current egress policy; call get_review_packet before approving.",
-        };
-      }
-      if (receipts.some((r) => r.omitted)) {
-        return {
-          complete: false,
-          reason: "Automated approval denied: server-observed inspection omitted cloud-protected paths; human review required.",
-        };
-      }
-      const hardIncomplete = receipts.find((r) =>
-        r.incomplete && r.reason !== "paginated_partial_read",
-      );
-      if (hardIncomplete) {
-        return {
-          complete: false,
-          reason: `Automated approval denied: required inspection was incomplete or failed (${hardIncomplete.reason ?? "incomplete"}); human review required.`,
-        };
-      }
-      // Check paginated file coverage: every partially-read file must have full `[0, totalBytes)` coverage.
-      const partialByPath = new Map<string, { totalBytes: number; ranges: Array<{ offset: number; length: number }> }>();
-      const completeReadPaths = new Set<string>();
-      for (const r of receipts) {
-        if (r.inspectionKind !== "snapshot_file" || !r.relativePath) continue;
-        if (!r.incomplete && !r.omitted) {
-          completeReadPaths.add(r.relativePath);
-        }
-        if (r.totalBytes === undefined || r.byteOffset === undefined || r.byteLength === undefined) continue;
-        const entry = partialByPath.get(r.relativePath) ?? { totalBytes: r.totalBytes, ranges: [] };
-        entry.ranges.push({ offset: r.byteOffset, length: r.byteLength });
-        partialByPath.set(r.relativePath, entry);
-      }
-      for (const [path, info] of partialByPath.entries()) {
-        if (!isByteRangeFullyCovered(info.ranges, info.totalBytes)) {
-          return {
-            complete: false,
-            reason: `Automated approval denied: paginated snapshot inspection of "${path}" is incomplete (not all byte ranges retrieved).`,
-          };
-        }
-        completeReadPaths.add(path);
-      }
-
-      // K-WAKE-R4-011: Verify EVERY required snapshot file in the canonical manifest was actually inspected!
-      const requiredFiles = [...new Set((input.requiredSnapshotFiles ?? []).map((p) => p.trim()).filter(Boolean))].sort();
-      for (const reqPath of requiredFiles) {
-        if (isCloudProtectedPath(reqPath, deps.extraProtectedPaths)) {
-          return {
-            complete: false,
-            reason: `Automated approval denied: required evidence path "${reqPath}" is cloud-protected; human review required.`,
-          };
-        }
-        if (!completeReadPaths.has(reqPath)) {
-          return {
-            complete: false,
-            reason: `Automated approval denied: required snapshot file "${reqPath}" has not been inspected in this claim.`,
-          };
-        }
-      }
-
-      const allPaths = [
-        ...(input.changedFilePaths ?? []),
-        ...(input.uncoveredPaths ?? []),
-      ];
-      if (allPaths.some((p) => isCloudProtectedPath(p, deps.extraProtectedPaths))) {
-        return {
-          complete: false,
-          reason: "Automated approval denied: submission touches cloud-protected paths that cannot be exposed to external reviewers; human review required.",
-        };
-      }
-      const manifestSha256 = createHash("sha256").update(JSON.stringify({
-        policyVersion: CLOUD_EGRESS_POLICY_VERSION,
-        packetSha256: validPacketReceipt.packetSha256 ?? "",
-        requiredSnapshotFiles: requiredFiles,
-      })).digest("hex");
-      return {
-        complete: true,
-        manifestSha256,
-        packetReceiptId: validPacketReceipt.id,
-        externalPacketSha256: validPacketReceipt.externalPacketSha256,
-        cloudEgressPolicyVersion: CLOUD_EGRESS_POLICY_VERSION,
-      };
+      return evaluateCanonicalInspectionEvidence({
+        receipts,
+        expectedPacketSha256: input.expectedPacketSha256,
+        changedFilePaths: input.changedFilePaths,
+        uncoveredPaths: input.uncoveredPaths,
+        requiredSnapshotFiles: input.requiredSnapshotFiles,
+        extraProtectedPaths: deps.extraProtectedPaths,
+      });
     },
   };
 }

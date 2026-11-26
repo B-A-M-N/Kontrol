@@ -26,6 +26,10 @@ export interface InvocationSettlementContext {
   packetSha256: string;
   requestFingerprint: string;
   connectorIdentity: string;
+  requiredSnapshotFiles?: readonly string[];
+  changedFilePaths?: readonly string[];
+  uncoveredPaths?: readonly string[];
+  inspectionManifestSha256?: string;
 }
 
 export type WorkflowVerdict = "approve" | "changes_requested" | "reject";

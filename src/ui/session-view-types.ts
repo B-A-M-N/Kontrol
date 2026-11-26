@@ -285,6 +285,24 @@ export interface ExecutionView {
   executionState: "starting" | "running" | "awaiting_review" | "cancelling" | "detached" | "terminal";
 }
 
+export interface ExternalInvocationProjection {
+  invocationId: string;
+  protocol?: string;
+  resourceKind?: string;
+  transport: string;
+  invocationMode?: string;
+  enrollmentId?: string;
+  state: string;
+  pickedUpAt?: string;
+  inspectedAt?: string;
+  settledAt?: string;
+  pickupDeadlineAt?: string;
+  claimLeaseExpiresAt?: string;
+  blockerCode?: string;
+  blockerReason?: string;
+  availableActions?: string[];
+}
+
 export interface WorkSessionViewState {
   workspaceSessionId: string;
   workSessionId: string;
@@ -321,6 +339,10 @@ export interface WorkSessionViewState {
     revision?: number;
     deliveryTransport?: string;
     browserProfileId?: string;
+    reviewerTransport?: string;
+    invocationMode?: string;
+    enrollmentId?: string;
+    externalInvocations?: ExternalInvocationProjection[];
     conversation?: {
       key?: string;
       url?: string;
