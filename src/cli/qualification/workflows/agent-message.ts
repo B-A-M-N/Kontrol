@@ -30,6 +30,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
       agentName,
       dispatchIntent: "required_delegate",
       completionPolicy: "agent_completion",
+      qualificationKind: "agent_message_round_trip",
       clientMutationId: `qualify-msg-${Date.now()}`,
     });
     const workSessionId = String(dispatched.workSessionId ?? "");
@@ -161,6 +162,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
         agentName,
         dispatchIntent: "required_delegate",
         completionPolicy: "agent_completion",
+        qualificationKind: "agent_message_round_trip",
         clientMutationId: `qualify-msg-sleep-${Date.now()}`,
       });
       const sleepSessionId = String(sleepDispatched.workSessionId ?? "");

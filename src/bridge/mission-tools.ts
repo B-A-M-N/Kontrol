@@ -5,9 +5,12 @@
  * this capability module owns one semantic slice of the reviewer/worker
  * control-plane API and receives the same typed BridgeConfig context.
  */
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { selectHealthyAgent } from "../acp-gateway.js";
+import { checkQualificationWindowDispatchAdmission } from "../deployment/qualification-window.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { missionVerificationOptionsFromConfig } from "./verification-options.js";
 import { criterionUpdateSchema, dispatchAgentTask, findingSchema, findingUpdateSchema, supervisedMissionOptionsSchema, supervisorPacket, workOrderSchema } from "./context.js";
@@ -115,6 +118,16 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
     config,
     async ({ workspaceSessionId, objective, ...rest }: any) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "begin_supervised_work");
+      const windowAdmission = checkQualificationWindowDispatchAdmission({
+        stateDir: config.serverConfig?.stateDir,
+        db: config.db,
+        serverConfig: config.serverConfig,
+        buildMetaPath: join(dirname(fileURLToPath(import.meta.url)), "..", "build-meta.json"),
+        isAutonomous: true,
+      });
+      if (!windowAdmission.allowed) {
+        return textError(windowAdmission.reason ?? "Supervised work is blocked by the active qualification window.");
+      }
       const result = await missionControl(config).begin(
         { workspaceSessionId, objective, ...rest },
         { ownerContextId: liveOwnerContextId(config) ?? config.principalId, principalId: livePrincipalId(config) },

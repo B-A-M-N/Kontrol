@@ -3,7 +3,10 @@
  * review-route & mission preflight, session admission, lease acquisition,
  * replay/reconciliation, and ACP launch.
  */
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { callRemoteAgent } from "../../acp-gateway.js";
+import { checkQualificationWindowDispatchAdmission } from "../../deployment/qualification-window.js";
 import type { BridgeConfig } from "../context.js";
 import { deriveStableDispatchKey } from "../dispatch-identity.js";
 import {
@@ -36,6 +39,19 @@ export async function dispatchToRegisteredAgent(
   input: DurableDispatchInput,
 ): Promise<DurableDispatchResult> {
   const { task, workspaceSessionId, agentName, participantId } = input;
+
+  const windowAdmission = checkQualificationWindowDispatchAdmission({
+    stateDir: config.serverConfig?.stateDir,
+    db: config.db,
+    serverConfig: config.serverConfig,
+    buildMetaPath: join(dirname(fileURLToPath(import.meta.url)), "..", "..", "build-meta.json"),
+    qualificationKind: input.qualificationKind,
+    isAutonomous: false,
+  });
+  if (!windowAdmission.allowed) {
+    const text = windowAdmission.reason ?? "Dispatch is blocked by the active qualification window.";
+    return { status: "failed", workspaceSessionId, error: text, isError: true, text };
+  }
 
   const target = await resolveDispatchTarget(config, {
     workspaceSessionId,

@@ -4,13 +4,16 @@
 import { runQualifyCancel, runQualifyInspect, runQualifyResolveDraft, runQualifyResume } from "./lifecycle.js";
 import { importQualificationReceipt, listQualificationReceipts } from "./receipt-import.js";
 import { runQualifyStatus } from "./status.js";
-import { flagValue } from "./context.js";
+import { connectReviewerMcp, createBudgetedMcpCaller, flagValue } from "./context.js";
+import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "./deadline-policy.js";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveActiveGeneration } from "../../deployment/active-generation.js";
 import { projectReleaseState } from "../../release-states.js";
 import { readReleaseEvidence } from "../../release-evidence.js";
+import { runCandidateVerification } from "../../candidate-verification.js";
 import { runQualifyAgentMessage } from "./workflows/agent-message.js";
 import { runQualifyCancellation } from "./workflows/cancellation.js";
 import { runQualifyFederation } from "./workflows/federation.js";
@@ -26,6 +29,8 @@ function usage(): never {
     "  kontrol qualify status [--profile <name>] [--provider <chatgpt|gemini|claude>] [--settlement-mode <delivery_scoped_client|reviewer_only>] [--principal-id <id>] [--connector-id <id>] [--reviewed-mode <direct_reviewer|webui_supervised>] [--agent <name>] [--from <agent>] [--to <agent>] [--json]",
     "  kontrol qualify release-status [--artifact <path>] [--json]",
     "  kontrol qualify provider-preflight [--artifact <path>] [--state-dir <path>] [--json]",
+    "  kontrol qualify verify-candidate [--artifact <path>] [--state-dir <path>] [--json]",
+    "  kontrol qualify accept --confirmation-id <id> [--deployment-id <id>] [--profile <name>] [--provider <chatgpt|gemini|claude>] [--json]",
     "  kontrol qualify inspect <workSessionId|routeId> [--json]",
     "  kontrol qualify resolve-draft <workSessionId|routeId> [--attempt <id>] [--draft-sha256 <sha>] [--action <confirmed_draft_removed|confirmed_current_draft_retained>] --evidence <note> [--resume] [--json]",
     "  kontrol qualify resume <workSessionId|routeId> [--timeout-ms <ms>] [--json]",
@@ -72,6 +77,49 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
     }
     return;
   }
+  if (sub === "accept") {
+    const confirmationId = flagValue(args, "--confirmation-id");
+    if (!confirmationId) throw new Error("accept requires --confirmation-id <id>");
+    const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
+    const { client } = await connectReviewerMcp(budget);
+    try {
+      const callBudgeted = createBudgetedMcpCaller(budget);
+      const res = await callBudgeted(client, "accept_production_release", {
+        confirmationId,
+        ...(flagValue(args, "--deployment-id") ? { deploymentId: flagValue(args, "--deployment-id") } : {}),
+        ...(flagValue(args, "--profile") ? { deploymentProfile: flagValue(args, "--profile") } : {}),
+        ...(flagValue(args, "--provider") ? { provider: flagValue(args, "--provider") } : {}),
+      }, { phase: "admission" });
+      if (args.includes("--json")) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`production acceptance: ${res.accepted === true ? "ACCEPTED" : "REJECTED"}`);
+        if (Array.isArray(res.blockers)) {
+          for (const blocker of res.blockers) console.log(`  - ${String(blocker)}`);
+        }
+      }
+      if (res.accepted !== true) process.exitCode = 1;
+      return;
+    } finally {
+      await client.close();
+    }
+  }
+  if (sub === "verify-candidate") {
+    const verifyEnv: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env));
+    const active = resolveActiveGeneration({ env: verifyEnv });
+    const artifact = flagValue(args, "--artifact") ?? active?.artifactPath;
+    const stateDir = flagValue(args, "--state-dir") ?? (verifyEnv.KONTROL_STATE_DIR?.trim() || active?.stateDir);
+    if (!artifact || !stateDir) throw new Error("verify-candidate requires --artifact and --state-dir or a resolvable active generation");
+    const repoRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+    const result = await runCandidateVerification({ artifactPath: artifact, stateDir, repoRoot, env: verifyEnv });
+    if (args.includes("--json")) console.log(JSON.stringify(result, null, 2));
+    else {
+      console.log(`verification: ${result.status.toUpperCase()}`);
+      for (const blocker of result.blockers) console.log(`  - ${blocker}`);
+    }
+    if (result.status !== "passed") process.exitCode = 1;
+    return;
+  }
   if (sub === "provider-preflight") {
     const preflightEnv: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env));
     const active = resolveActiveGeneration({ env: preflightEnv });
@@ -79,18 +127,17 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
     const stateDir = flagValue(args, "--state-dir") ?? (preflightEnv.KONTROL_STATE_DIR?.trim() || active?.stateDir);
     if (!artifact || !stateDir) throw new Error("provider-preflight requires --artifact and --state-dir or a resolvable active generation");
     const repoRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
-    const script = join(repoRoot, "scripts", "hermes-provider-preflight.mjs");
-    const result = spawnSync(process.execPath, ["--import", "tsx", script, "--artifact", artifact, "--state-dir", stateDir], {
+    const candidateScript = join(artifact, "scripts", "hermes-provider-preflight.mjs");
+    const script = existsSync(candidateScript) ? candidateScript : join(repoRoot, "scripts", "hermes-provider-preflight.mjs");
+    const result = spawnSync(process.execPath, [script, "--artifact", artifact, "--state-dir", stateDir], {
       encoding: "utf8",
       env: preflightEnv,
       timeout: 180_000,
     });
     if (result.error) throw result.error;
-    if (result.status !== 0) {
-      console.error(result.stderr || result.stdout || "provider preflight failed");
-      process.exit(result.status ?? 1);
-    }
     process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    if (result.status !== 0) process.exitCode = result.status;
     return;
   }
   if (sub === "release-status") {
@@ -101,7 +148,13 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
     if (!artifactPath) throw new Error("release-status requires --artifact or a resolvable active generation");
     const stateDir = cliEnv.KONTROL_STATE_DIR?.trim() || active?.stateDir || "";
     const evidence = await readReleaseEvidence({ artifactPath, stateDir, env: cliEnv });
-    const report = projectReleaseState({ artifactPath, stateDir, env: cliEnv, evidence });
+    const report = projectReleaseState({
+      artifactPath,
+      stateDir,
+      env: cliEnv,
+      evidence,
+      runtimePrerequisites: evidence.runtimePrerequisites,
+    });
     const output = { ...report, evidenceDiagnostics: evidence.diagnostics };
     if (args.includes("--json")) {
       console.log(JSON.stringify(output, null, 2));

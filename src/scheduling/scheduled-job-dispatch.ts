@@ -7,7 +7,10 @@
  * invoked by the Kontrol-owned runtime, not by an untrusted MCP caller.
  */
 import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { callRemoteAgent, probeAgent, selectHealthyAgent } from "../acp-gateway.js";
+import { checkQualificationWindowDispatchAdmission } from "../deployment/qualification-window.js";
 import type { ReadOnlyExecutionReceipt } from "../acp-gateway.js";
 import type { BridgeConfig } from "../bridge/context.js";
 import { acquireCheckoutModifyLease, buildWorkSessionTaskContract, checkoutLeaseMetadata, classifyWorkSessionTaskKind, workSessionInstructions } from "../bridge/shared.js";
@@ -66,6 +69,22 @@ export async function dispatchScheduledJob(
   job: ScheduledJob,
   options: ScheduledDispatchOptions = {},
 ): Promise<ScheduledDispatchResult> {
+  const windowAdmission = checkQualificationWindowDispatchAdmission({
+    stateDir: config.serverConfig?.stateDir,
+    db: config.db,
+    serverConfig: config.serverConfig,
+    buildMetaPath: join(dirname(fileURLToPath(import.meta.url)), "..", "build-meta.json"),
+    isAutonomous: true,
+  });
+  if (!windowAdmission.allowed) {
+    return {
+      status: "blocked",
+      blockerKind: "temporary_dependency",
+      failureClass: "qualification_window_restricted",
+      reason: windowAdmission.reason ?? "Autonomous scheduled dispatch is blocked by the active qualification window.",
+      probeResult: { qualificationWindowPosture: windowAdmission.posture },
+    };
+  }
   const workspaceSessionId = job.projectId;
   let workspace: ReturnType<BridgeConfig["workspaces"]["getWorkspace"]>;
   try {

@@ -12,6 +12,7 @@ import { dispatchToRegisteredAgent } from "./dispatch-service.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { supervisedMissionOptionsSchema, workOrderSchema } from "./context.js";
 import { forbidden, isReviewer, resolveDelegationContext, workspaceAppModelAndAppMeta } from "./shared.js";
+import { QUALIFICATION_KINDS } from "../qualification/runtime-receipts.js";
 import { z } from "zod/v4";
 
 export function registerDelegationTools(server: McpServer, config: BridgeConfig): void {
@@ -47,6 +48,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
           workOrder: workOrderSchema.optional(),
         }).optional().describe("Optional durable mission contract. When present, WebUI approval is mission-gated rather than only snapshot-gated."),
         clientMutationId: z.string().min(1).max(200).optional(),
+        qualificationKind: z.enum([...QUALIFICATION_KINDS] as [typeof QUALIFICATION_KINDS[number], ...typeof QUALIFICATION_KINDS[number][]]).optional().describe("Optional required qualification workflow kind when dispatching inside an active qualification window."),
       },
       outputSchema: {
         runId: z.string().optional(),
@@ -75,7 +77,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ task, dispatchIntent = "optional_assist", workspaceId, workspaceSessionId, workSessionId, sessionId, agentName, completionPolicy, workflowMode, taskKind, review, missionContract, clientMutationId }) => {
+    async ({ task, dispatchIntent = "optional_assist", workspaceId, workspaceSessionId, workSessionId, sessionId, agentName, completionPolicy, workflowMode, taskKind, review, missionContract, clientMutationId, qualificationKind }) => {
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "submit_to_coding_agent");
       }
@@ -98,6 +100,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         review,
         mission: missionContract,
         clientMutationId,
+        qualificationKind,
       });
       if (result.status === "unavailable") {
         if (dispatchIntent === "optional_assist") {

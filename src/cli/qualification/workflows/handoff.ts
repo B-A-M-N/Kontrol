@@ -46,6 +46,7 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
       agentName: fromAgent,
       dispatchIntent: "required_delegate",
       completionPolicy: "webui_approval_required",
+      qualificationKind: "worker_handoff",
       clientMutationId: `qualify-handoff-start-${Date.now()}`,
     });
     const workSessionId = String(dispatched.workSessionId ?? "");

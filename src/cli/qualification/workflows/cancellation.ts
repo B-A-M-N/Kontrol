@@ -176,6 +176,7 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
       agentName,
       dispatchIntent: "required_delegate",
       completionPolicy: "webui_approval_required",
+      qualificationKind: "worker_cancellation",
       clientMutationId: `qualify-cancel-${Date.now()}`,
     }, { phase: "admission" });
     const workSessionId = String(dispatched.workSessionId ?? "");

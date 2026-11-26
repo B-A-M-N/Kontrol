@@ -179,6 +179,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       agentName,
       dispatchIntent: "required_delegate",
       completionPolicy: "agent_completion",
+      qualificationKind: "native_surface_round_trip",
       clientMutationId: `qualify-ns-dispatch-${Date.now()}`,
     });
     const workSessionId = String(dispatched.workSessionId ?? "");

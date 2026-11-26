@@ -18,6 +18,13 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { isSameArtifactTrack } from "./deployment/active-generation.js";
 import {
+  closeQualificationWindow,
+  openQualificationWindow,
+  type QualificationWindowPolicy,
+} from "./deployment/qualification-window.js";
+import { DEFAULT_REQUIRED_QUALIFICATION_KINDS } from "./qualification/operational-status.js";
+import { writeDeploymentAdmissionEvidence } from "./release-evidence.js";
+import {
   loadRollbackCapsule,
   rollbackCapsuleDir,
   rollbackCapsuleManifestPath,
@@ -1495,6 +1502,13 @@ async function executeRollbackFromCapsule(input: {
     verifyAuxiliariesActive(manifestFromUnitSnapshot(paths, capsule.unitSnapshot), dependencies);
     try { installProductionCliLauncher(paths); } catch { /* best-effort */ }
     record = updateDeploymentRecord(paths, record, { stage: "commit", outcome: "rolled_back" });
+    try {
+      closeQualificationWindow({
+        stateDir: paths.stateDir,
+        deploymentId: record.deploymentId,
+        reason: "deployment rolled back",
+      });
+    } catch { /* best-effort: rollback already restored previous generation */ }
     return record;
   } catch (rollbackError) {
     const rollbackReason = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
@@ -1568,6 +1582,13 @@ async function executeLegacyRollbackWithoutCapsule(input: {
     verifyAuxiliariesActive(previousManifest, dependencies);
     try { installProductionCliLauncher(paths); } catch { /* best-effort */ }
     record = updateDeploymentRecord(paths, record, { stage: "commit", outcome: "rolled_back" });
+    try {
+      closeQualificationWindow({
+        stateDir: paths.stateDir,
+        deploymentId: record.deploymentId,
+        reason: "legacy deployment rolled back",
+      });
+    } catch { /* best-effort: rollback already restored previous generation */ }
     return { record, limitation };
   } catch (rollbackError) {
     const rollbackReason = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
@@ -1584,7 +1605,15 @@ async function upgrade(
   paths: ServicePaths,
   dependencies: ServiceCommandDependencies,
   env: NodeJS.ProcessEnv = process.env,
-  options: { transactionId?: string } = {},
+  options: {
+    transactionId?: string;
+    qualificationWindow?: {
+      confirmationId: string;
+      expiresAt: string;
+      requiredQualificationKinds?: QualificationWindowPolicy["requiredQualificationKinds"];
+      failureDisposition?: QualificationWindowPolicy["failureDisposition"];
+    };
+  } = {},
 ): Promise<void> {
   requireSystemd(dependencies);
   assertNotInKontrolServiceCgroup(paths, "upgrade", dependencies);
@@ -1676,6 +1705,46 @@ async function upgrade(
       try { installProductionCliLauncher(paths); } catch { /* best-effort */ }
       try { retireStaleTmuxGeneration(paths.stateDir, candidate); } catch { /* best-effort */ }
       updateDeploymentRecord(paths, record, { stage: "commit", outcome: "committed" });
+      if (candidate.contentSha256) {
+        try {
+          writeDeploymentAdmissionEvidence({
+            stateDir: paths.stateDir,
+            buildId: candidate.buildId,
+            contentSha256: candidate.contentSha256,
+            executionId: `deploy-${deploymentId}`,
+            evidence: {
+              deploymentId,
+              admittedAt: new Date().toISOString(),
+              rollbackCapsuleValidated: true,
+            },
+          });
+        } catch { /* best-effort evidence publication */ }
+        const windowOpt = options.qualificationWindow ?? (
+          env.KONTROL_QUALIFICATION_WINDOW_CONFIRMATION_ID && env.KONTROL_QUALIFICATION_WINDOW_EXPIRES_AT
+            ? {
+                confirmationId: env.KONTROL_QUALIFICATION_WINDOW_CONFIRMATION_ID,
+                expiresAt: env.KONTROL_QUALIFICATION_WINDOW_EXPIRES_AT,
+              }
+            : undefined
+        );
+        if (windowOpt) {
+          openQualificationWindow({
+            stateDir: paths.stateDir,
+            policy: {
+              candidateBuildId: candidate.buildId,
+              candidateContentSha256: candidate.contentSha256,
+              deploymentId,
+              requiredQualificationKinds: windowOpt.requiredQualificationKinds ?? [...DEFAULT_REQUIRED_QUALIFICATION_KINDS],
+              expiresAt: windowOpt.expiresAt,
+              failureDisposition: windowOpt.failureDisposition ?? "retain_restricted_pending_operator",
+            },
+            authorization: {
+              operatorConfirmed: true,
+              confirmationId: windowOpt.confirmationId,
+            },
+          });
+        }
+      }
       try {
         markMigrationRollbackWindowComplete(paths.stateDir, deploymentId);
       } catch {

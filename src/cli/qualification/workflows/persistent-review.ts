@@ -76,6 +76,7 @@ export async function runQualifyPersistentReviewLoop(args: string[]): Promise<Re
       task,
       workspaceId,
       dispatchIntent: "required_delegate",
+      qualificationKind: "persistent_review_loop",
       ...(agentName ? { agentName } : {}),
       review: {
         provider: requestedProvider,

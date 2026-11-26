@@ -7,6 +7,7 @@
  */
 import type { BridgeConfig } from "../../bridge/context.js";
 import { inspectDatabaseSchemaContract, LATEST_SCHEMA_VERSION } from "../../db/migrations.js";
+import { checkQualificationWindowDispatchAdmission } from "../../deployment/qualification-window.js";
 import { mcpOwnerContextId } from "../../mcp/owner-context.js";
 import { readMcpToolSurface } from "../../mcp/tool-names.js";
 import { resolveDefaultConversationMode } from "../../review-routing/defaults.js";
@@ -135,6 +136,11 @@ export function createProtocolQualificationLifecycle(config: BridgeConfig, build
   async function admitRun(
     args: AdmitProtocolQualificationArgs,
   ): Promise<{ ok: true; run: WebUiQualificationRun; idempotentReplay?: boolean } | { ok: false; error: string }> {
+    const qualificationKind = args.protocol === "kontrol.human-approval-notice.v1" ? "workspace_app_human_control" : "webui_round_trip";
+    const windowAdmission = checkQualificationWindowDispatchAdmission({
+      stateDir: config.serverConfig?.stateDir, db: config.db, serverConfig: config.serverConfig, buildMetaPath, qualificationKind, isAutonomous: false,
+    });
+    if (!windowAdmission.allowed) return { ok: false, error: windowAdmission.reason ?? "WebUI qualification run is blocked by the qualification window state." };
     if (!config.db || !config.reviewRoutes || !config.reviewThreads || !config.dispatchOutbox) {
       return { ok: false, error: "WebUI review-thread broker is unavailable on this server." };
     }

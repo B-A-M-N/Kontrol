@@ -14,6 +14,7 @@ import { resolveQualificationContext } from "../../qualification/qualification-c
 import { readBuildIdentity, type BuildIdentity } from "../../runtime-identity.js";
 import {
   connectReviewerMcp,
+  createBudgetedMcpCaller,
   fetchLiveServerIdentity,
   flagValue,
 } from "./context.js";
@@ -131,6 +132,9 @@ export async function runQualifyStatus(
   assessmentMode: "live_authenticated" | "offline_artifact";
   identitySource: "authenticated_mcp" | "artifact_build_meta" | "explicit_override";
   identityDiagnostics: string[];
+  projectionSource?: "server_live_projection" | "local_db_fallback";
+  schemaContractOk?: boolean;
+  runtimeConfigFingerprint?: string;
 }> {
   const config = loadConfig(env);
   const active = resolveActiveGeneration({ stateDir: env.KONTROL_STATE_DIR?.trim() || undefined, env })
@@ -184,37 +188,112 @@ export async function runQualifyStatus(
   });
 
   let live: LiveQualificationIdentity | undefined;
+  let serverProjection: (OperationalQualificationStatus & {
+    workspaceAppBuildId?: string;
+    schemaContractOk?: boolean;
+    runtimeConfigFingerprint?: string;
+  }) | undefined;
   if (!hasExplicitIdentityOverride(args, env) && serverReadiness === "READY") {
     const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
     const { client } = await connectReviewerMcp(budget);
     try {
-      const observed = await fetchLiveServerIdentity(
-        client,
-        budget,
-        flagValue(args, "--workspace-session") ?? env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID,
-        flagValue(args, "--provider"),
-        {
-          conversationMode: requestedMode,
-          settlementMode: requestedSettlement === "reviewer_only"
-            ? "reviewer_only"
-            : requestedSettlement === "delivery_scoped_client"
-              ? "delivery_scoped_client"
-              : undefined,
-          returnPathPrincipalId: flagValue(args, "--principal-id"),
-          connectorIdentity: flagValue(args, "--connector-id"),
-        },
-      );
-      live = {
-        buildId: observed.buildId,
-        toolSurfaceVersion: observed.toolSurfaceVersion,
-        workspaceAppBuildId: observed.workspaceAppBuildId,
-      };
+      const callBudgeted = createBudgetedMcpCaller(budget);
+      try {
+        const projected = await callBudgeted(client, "get_operational_qualification_status", {
+          ...(flagValue(args, "--profile") ? { deploymentProfile: flagValue(args, "--profile") } : {}),
+          ...(flagValue(args, "--workspace-session") ?? env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID
+            ? { workspaceId: flagValue(args, "--workspace-session") ?? env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID }
+            : {}),
+          ...(flagValue(args, "--provider") ? { provider: flagValue(args, "--provider") } : {}),
+          ...(requestedMode ? { conversationMode: requestedMode } : {}),
+          ...(requestedSettlement === "reviewer_only" || requestedSettlement === "delivery_scoped_client"
+            ? { settlementMode: requestedSettlement }
+            : {}),
+          ...(flagValue(args, "--principal-id") ? { returnPathPrincipalId: flagValue(args, "--principal-id") } : {}),
+          ...(flagValue(args, "--connector-id") ? { connectorIdentity: flagValue(args, "--connector-id") } : {}),
+          ...(reviewedTaskMode ? { reviewedTaskMode } : {}),
+          ...(flagValue(args, "--agent") ?? env.KONTROL_QUALIFY_AGENT
+            ? { targetAgentName: flagValue(args, "--agent") ?? env.KONTROL_QUALIFY_AGENT }
+            : {}),
+          ...(flagValue(args, "--from") ?? env.KONTROL_QUALIFY_HANDOFF_FROM
+            ? { handoffFrom: flagValue(args, "--from") ?? env.KONTROL_QUALIFY_HANDOFF_FROM }
+            : {}),
+          ...(flagValue(args, "--to") ?? env.KONTROL_QUALIFY_HANDOFF_TO
+            ? { handoffTo: flagValue(args, "--to") ?? env.KONTROL_QUALIFY_HANDOFF_TO }
+            : {}),
+        }, { phase: "admission" });
+        if (typeof projected.buildId === "string" && typeof projected.toolSurfaceVersion === "string" && Array.isArray(projected.items)) {
+          live = {
+            buildId: projected.buildId,
+            toolSurfaceVersion: projected.toolSurfaceVersion,
+            workspaceAppBuildId: typeof projected.workspaceAppBuildId === "string" ? projected.workspaceAppBuildId : undefined,
+            schemaContractOk: typeof projected.schemaContractOk === "boolean" ? projected.schemaContractOk : undefined,
+          };
+          serverProjection = {
+            buildId: projected.buildId,
+            toolSurfaceVersion: projected.toolSurfaceVersion,
+            deploymentProfile: typeof projected.deploymentProfile === "string" ? projected.deploymentProfile : undefined,
+            qualified: projected.qualified === true,
+            items: projected.items as OperationalQualificationStatus["items"],
+            ...(projected.reviewedTaskModes && typeof projected.reviewedTaskModes === "object"
+              ? { reviewedTaskModes: projected.reviewedTaskModes as OperationalQualificationStatus["reviewedTaskModes"] }
+              : {}),
+            workspaceAppBuildId: live.workspaceAppBuildId,
+            schemaContractOk: live.schemaContractOk,
+            runtimeConfigFingerprint: typeof projected.runtimeConfigFingerprint === "string" ? projected.runtimeConfigFingerprint : undefined,
+          };
+        }
+      } catch {
+        // Older live builds do not yet expose get_operational_qualification_status;
+        // fall back to authenticated identity + local DB evaluation.
+      }
+      if (!live) {
+        const observed = await fetchLiveServerIdentity(
+          client,
+          budget,
+          flagValue(args, "--workspace-session") ?? env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID,
+          flagValue(args, "--provider"),
+          {
+            conversationMode: requestedMode,
+            settlementMode: requestedSettlement === "reviewer_only"
+              ? "reviewer_only"
+              : requestedSettlement === "delivery_scoped_client"
+                ? "delivery_scoped_client"
+                : undefined,
+            returnPathPrincipalId: flagValue(args, "--principal-id"),
+            connectorIdentity: flagValue(args, "--connector-id"),
+          },
+        );
+        live = {
+          buildId: observed.buildId,
+          toolSurfaceVersion: observed.toolSurfaceVersion,
+          workspaceAppBuildId: observed.workspaceAppBuildId,
+        };
+      }
     } finally {
       await client.close();
     }
   }
 
   const identity = resolveQualificationIdentity({ args, env, active, buildMeta, live });
+  if (serverProjection) {
+    return {
+      buildId: serverProjection.buildId,
+      toolSurfaceVersion: serverProjection.toolSurfaceVersion,
+      ...(serverProjection.deploymentProfile ? { deploymentProfile: serverProjection.deploymentProfile } : {}),
+      qualified: serverProjection.qualified,
+      items: serverProjection.items,
+      ...(serverProjection.reviewedTaskModes ? { reviewedTaskModes: serverProjection.reviewedTaskModes } : {}),
+      serverReadiness,
+      ...(active?.source ? { activeGenerationSource: active.source } : {}),
+      assessmentMode: identity.assessmentMode,
+      identitySource: identity.identitySource,
+      identityDiagnostics: identity.diagnostics,
+      projectionSource: "server_live_projection",
+      ...(serverProjection.schemaContractOk !== undefined ? { schemaContractOk: serverProjection.schemaContractOk } : {}),
+      ...(serverProjection.runtimeConfigFingerprint ? { runtimeConfigFingerprint: serverProjection.runtimeConfigFingerprint } : {}),
+    };
+  }
   const db = inspectDatabase(effectiveStateDir);
   try {
     const status = evaluateOperationalQualification({
@@ -230,6 +309,7 @@ export async function runQualifyStatus(
       assessmentMode: identity.assessmentMode,
       identitySource: identity.identitySource,
       identityDiagnostics: identity.diagnostics,
+      projectionSource: "local_db_fallback",
     };
   } finally {
     db.close();

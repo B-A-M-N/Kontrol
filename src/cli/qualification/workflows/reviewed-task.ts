@@ -157,6 +157,7 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       agentName,
       dispatchIntent: "required_delegate",
       completionPolicy: "webui_approval_required",
+      qualificationKind: "reviewed_task_real_agent",
       ...(webuiSupervised ? {
         review: {
           transport: "native_cdp",

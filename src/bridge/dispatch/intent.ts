@@ -4,6 +4,7 @@
  */
 import { createHash } from "node:crypto";
 import type { MissionCriterionInput, WorkOrderInput } from "../../mission-ledger.js";
+import type { QualificationKind } from "../../qualification/runtime-receipts.js";
 import type { ApprovalMode, AutonomyMode, SupervisorDecisionMode } from "../../supervisor-runs.js";
 import type { DispatchReviewOptions } from "./review-route-planner.js";
 
@@ -199,6 +200,8 @@ export interface DurableDispatchInput {
   submittedBy?: string;
   allowNonReviewSessionReuse?: boolean;
   clientMutationId?: string;
+  /** Optional explicit qualification workflow kind (K-154-008). */
+  qualificationKind?: QualificationKind;
   /** Optional enrolled federated participant ID to receive this work session (F-001). */
   participantId?: string;
   mission?: {

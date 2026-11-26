@@ -1,41 +1,216 @@
 /**
- * Qualification-window authority (K-152-003).
+ * Qualification-window authority (K-152-003, K-154-008, K-154-009).
  *
  * A qualification window is an explicitly authorized, time-bounded state that
  * permits required qualification workflows after a controlled deployment while
- * restricting unrelated autonomous dispatch. It persists beside existing
- * deployment state; it does not create a parallel lifecycle store and it never
- * performs a deployment itself.
+ * restricting unrelated autonomous dispatch. It persists atomically beside
+ * existing deployment state, binds to deployment transaction ID, candidate
+ * digest, and canonical qualification contract, and fails closed on invalid or
+ * expired state.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import type { QualificationKind } from "../qualification/runtime-receipts.js";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import type { ServerConfig } from "../config.js";
+import type { DatabaseHandle } from "../db/client.js";
+import { readProductionAcceptanceEvidence, providerPreflightEvidencePath } from "../release-evidence.js";
+import { readEvidenceEnvelope, verifyEvidence } from "../evidence-envelope.js";
+import { readBuildIdentity } from "../runtime-identity.js";
+import type { ProviderPreflightEvidence } from "../release-states.js";
+import {
+  QUALIFICATION_KINDS,
+  type QualificationKind,
+} from "../qualification/runtime-receipts.js";
+import type { OperationalQualificationStatus } from "../qualification/operational-status.js";
+import { projectLiveOperationalQualification } from "../qualification/live-projection.js";
 
 export interface QualificationWindowPolicy {
   candidateBuildId: string;
+  candidateContentSha256: string;
   deploymentId: string;
   requiredQualificationKinds: QualificationKind[];
   expiresAt: string;
   failureDisposition: "rollback" | "retain_restricted_pending_operator";
 }
 
+export type QualificationWindowStatus = "active" | "accepted" | "closed";
+
 export interface QualificationWindowRecord extends QualificationWindowPolicy {
   version: 1;
+  status: QualificationWindowStatus;
   openedAt: string;
   authorization: {
     operatorConfirmed: true;
     confirmationId: string;
   };
+  acceptedAt?: string;
+  acceptanceExecutionId?: string;
+  acceptedRuntimeConfigFingerprint?: string;
+  closedAt?: string;
+  closedReason?: string;
 }
 
 export type QualificationWindowPosture =
   | "qualification_only"
   | "pending_operator"
   | "expired"
+  | "invalid"
+  | "accepted"
   | "closed";
+
+export type QualificationWindowReadResult =
+  | { status: "none" }
+  | { status: "valid"; record: QualificationWindowRecord }
+  | { status: "invalid"; reason: string };
+
+const VALID_KINDS = new Set<string>(QUALIFICATION_KINDS);
+const HEX_DIGEST_RE = /^[a-f0-9]{16,64}$/;
 
 export function qualificationWindowPath(stateDir: string): string {
   return join(stateDir, "qualification-window.json");
+}
+
+function qualificationWindowLockPath(stateDir: string): string {
+  return join(stateDir, ".qualification-window.lock");
+}
+
+function withQualificationWindowLock<T>(stateDir: string, fn: () => T): T {
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const lockPath = qualificationWindowLockPath(stateDir);
+  let fd: number | undefined;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== "EEXIST") throw error;
+      // Check for stale lock (> 30s old)
+      try {
+        const stat = lstatSync(lockPath);
+        if (Date.now() - stat.mtimeMs > 30_000) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // Lock was released concurrently; retry
+        continue;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+  if (fd === undefined) {
+    throw new Error("Timed out acquiring qualification window lock.");
+  }
+  try {
+    writeFileSync(fd, `${process.pid}\n`);
+    return fn();
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+    try { unlinkSync(lockPath); } catch { /* ignore */ }
+  }
+}
+
+function writeWindowAtomic(path: string, record: QualificationWindowRecord): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const suffix = createHash("sha256").update(`${process.pid}:${Date.now()}:${Math.random()}`).digest("hex").slice(0, 10);
+  const tempPath = `${path}.${process.pid}.${suffix}.tmp`;
+  writeFileSync(tempPath, JSON.stringify(record, null, 2), { mode: 0o600 });
+  renameSync(tempPath, path);
+  chmodSync(path, 0o600);
+}
+
+function normalizeRequiredKinds(kinds: readonly QualificationKind[]): QualificationKind[] {
+  if (!Array.isArray(kinds) || kinds.length === 0) {
+    throw new Error("Qualification window requires at least one required qualification kind.");
+  }
+  const seen = new Set<QualificationKind>();
+  for (const kind of kinds) {
+    if (typeof kind !== "string" || !VALID_KINDS.has(kind)) {
+      throw new Error(`Qualification window contains unknown qualification kind: ${String(kind)}`);
+    }
+    seen.add(kind as QualificationKind);
+  }
+  return [...seen].sort() as QualificationKind[];
+}
+
+function validateRecordShape(raw: unknown): { ok: true; record: QualificationWindowRecord } | { ok: false; reason: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, reason: "qualification window is not a JSON object" };
+  }
+  const parsed = raw as Partial<QualificationWindowRecord>;
+  if (parsed.version !== 1) return { ok: false, reason: "unsupported qualification window version" };
+  if (parsed.status !== "active" && parsed.status !== "accepted" && parsed.status !== "closed") {
+    return { ok: false, reason: `invalid qualification window status: ${String(parsed.status)}` };
+  }
+  if (parsed.authorization?.operatorConfirmed !== true
+    || typeof parsed.authorization.confirmationId !== "string"
+    || !/^[A-Za-z0-9._:/-]{4,128}$/.test(parsed.authorization.confirmationId.trim())) {
+    return { ok: false, reason: "invalid operator authorization in qualification window" };
+  }
+  if (typeof parsed.candidateBuildId !== "string" || !parsed.candidateBuildId.trim()) {
+    return { ok: false, reason: "missing candidateBuildId in qualification window" };
+  }
+  if (typeof parsed.candidateContentSha256 !== "string" || !HEX_DIGEST_RE.test(parsed.candidateContentSha256)) {
+    return { ok: false, reason: "missing or invalid candidateContentSha256 in qualification window" };
+  }
+  if (typeof parsed.deploymentId !== "string" || !parsed.deploymentId.trim()) {
+    return { ok: false, reason: "missing deploymentId in qualification window" };
+  }
+  if (!Array.isArray(parsed.requiredQualificationKinds) || parsed.requiredQualificationKinds.length === 0) {
+    return { ok: false, reason: "missing requiredQualificationKinds in qualification window" };
+  }
+  for (const kind of parsed.requiredQualificationKinds) {
+    if (typeof kind !== "string" || !VALID_KINDS.has(kind)) {
+      return { ok: false, reason: `invalid qualification kind in window: ${String(kind)}` };
+    }
+  }
+  if (typeof parsed.expiresAt !== "string" || !Number.isFinite(Date.parse(parsed.expiresAt))) {
+    return { ok: false, reason: "invalid expiresAt timestamp in qualification window" };
+  }
+  if (typeof parsed.openedAt !== "string" || !Number.isFinite(Date.parse(parsed.openedAt))) {
+    return { ok: false, reason: "invalid openedAt timestamp in qualification window" };
+  }
+  if (parsed.failureDisposition !== "rollback" && parsed.failureDisposition !== "retain_restricted_pending_operator") {
+    return { ok: false, reason: "invalid failureDisposition in qualification window" };
+  }
+  return { ok: true, record: parsed as QualificationWindowRecord };
+}
+
+export function readQualificationWindowState(stateDir: string): QualificationWindowReadResult {
+  const path = qualificationWindowPath(stateDir);
+  if (!existsSync(path)) return { status: "none" };
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile()) {
+      return { status: "invalid", reason: "qualification window path is not a regular file" };
+    }
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    const validated = validateRecordShape(parsed);
+    if (!validated.ok) return { status: "invalid", reason: validated.reason };
+    return { status: "valid", record: validated.record };
+  } catch (error) {
+    return {
+      status: "invalid",
+      reason: `unreadable qualification window: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+export function readQualificationWindow(stateDir: string): QualificationWindowRecord | undefined {
+  const state = readQualificationWindowState(stateDir);
+  return state.status === "valid" ? state.record : undefined;
 }
 
 export function openQualificationWindow(input: {
@@ -44,79 +219,210 @@ export function openQualificationWindow(input: {
   authorization: { operatorConfirmed: boolean; confirmationId?: string };
   now?: Date;
 }): QualificationWindowRecord {
-  if (!input.authorization.operatorConfirmed || !input.authorization.confirmationId?.trim()) {
+  const confirmationId = input.authorization.confirmationId?.trim() ?? "";
+  if (!input.authorization.operatorConfirmed || !confirmationId) {
     throw new Error("Qualification window requires explicit operator confirmation with a confirmationId.");
   }
-  if (!/^[A-Za-z0-9._:/-]{4,128}$/.test(input.authorization.confirmationId.trim())) {
+  if (!/^[A-Za-z0-9._:/-]{4,128}$/.test(confirmationId)) {
     throw new Error("Qualification window confirmationId is invalid.");
   }
-  const expiresAt = Date.parse(input.policy.expiresAt);
-  if (!Number.isFinite(expiresAt) || expiresAt <= (input.now?.getTime() ?? Date.now())) {
-    throw new Error("Qualification window expiresAt must be a future timestamp.");
+  if (!input.policy.candidateBuildId?.trim()) {
+    throw new Error("Qualification window requires candidateBuildId.");
   }
-  if (input.policy.requiredQualificationKinds.length === 0) {
-    throw new Error("Qualification window requires at least one required qualification kind.");
+  if (!input.policy.candidateContentSha256 || !HEX_DIGEST_RE.test(input.policy.candidateContentSha256)) {
+    throw new Error("Qualification window requires a valid candidateContentSha256 digest.");
   }
-  const record: QualificationWindowRecord = {
-    version: 1,
-    ...input.policy,
-    openedAt: (input.now ?? new Date()).toISOString(),
-    authorization: {
-      operatorConfirmed: true,
-      confirmationId: input.authorization.confirmationId.trim(),
-    },
-  };
-  mkdirSync(input.stateDir, { recursive: true, mode: 0o700 });
-  writeFileSync(qualificationWindowPath(input.stateDir), JSON.stringify(record, null, 2), { mode: 0o600 });
-  return record;
+  if (!input.policy.deploymentId?.trim()) {
+    throw new Error("Qualification window requires a deploymentId.");
+  }
+  const nowMs = input.now?.getTime() ?? Date.now();
+  const expiresAtMs = Date.parse(input.policy.expiresAt);
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
+    throw new Error("Qualification window expiresAt must be a valid future timestamp.");
+  }
+  const normalizedKinds = normalizeRequiredKinds(input.policy.requiredQualificationKinds);
+
+  return withQualificationWindowLock(input.stateDir, () => {
+    const existing = readQualificationWindowState(input.stateDir);
+    if (existing.status === "invalid") {
+      throw new Error(`Refusing to overwrite invalid qualification window (${existing.reason}); inspect or explicitly close it first.`);
+    }
+    if (existing.status === "valid" && existing.record.status === "active") {
+      throw new Error(
+        `Refusing to overwrite active qualification window for deployment ${existing.record.deploymentId} (candidate ${existing.record.candidateBuildId}); accept, roll back, or explicitly close it first.`,
+      );
+    }
+    const record: QualificationWindowRecord = {
+      version: 1,
+      status: "active",
+      candidateBuildId: input.policy.candidateBuildId.trim(),
+      candidateContentSha256: input.policy.candidateContentSha256,
+      deploymentId: input.policy.deploymentId.trim(),
+      requiredQualificationKinds: normalizedKinds,
+      expiresAt: input.policy.expiresAt,
+      failureDisposition: input.policy.failureDisposition,
+      openedAt: (input.now ?? new Date()).toISOString(),
+      authorization: {
+        operatorConfirmed: true,
+        confirmationId,
+      },
+    };
+    writeWindowAtomic(qualificationWindowPath(input.stateDir), record);
+    return record;
+  });
 }
 
-export function readQualificationWindow(stateDir: string): QualificationWindowRecord | undefined {
-  const path = qualificationWindowPath(stateDir);
-  if (!existsSync(path)) return undefined;
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as QualificationWindowRecord;
-    if (parsed?.version !== 1
-      || parsed.authorization?.operatorConfirmed !== true
-      || typeof parsed.authorization.confirmationId !== "string"
-      || typeof parsed.candidateBuildId !== "string"
-      || typeof parsed.deploymentId !== "string"
-      || !Array.isArray(parsed.requiredQualificationKinds)
-      || typeof parsed.expiresAt !== "string"
-      || !["rollback", "retain_restricted_pending_operator"].includes(parsed.failureDisposition)) {
-      return undefined;
+export function transitionQualificationWindowOnAcceptance(input: {
+  stateDir: string;
+  candidateBuildId: string;
+  candidateContentSha256: string;
+  deploymentId?: string;
+  acceptanceExecutionId: string;
+  runtimeConfigFingerprint?: string;
+  now?: Date;
+}): { transitioned: boolean; record?: QualificationWindowRecord } {
+  return withQualificationWindowLock(input.stateDir, () => {
+    const existing = readQualificationWindowState(input.stateDir);
+    if (existing.status === "none") return { transitioned: false };
+    if (existing.status === "invalid") {
+      throw new Error(`Cannot accept release while qualification window is invalid: ${existing.reason}`);
     }
-    return parsed;
-  } catch {
-    return undefined;
-  }
+    const current = existing.record;
+    if (current.status === "closed") return { transitioned: false, record: current };
+    if (current.candidateBuildId !== input.candidateBuildId
+      || current.candidateContentSha256 !== input.candidateContentSha256) {
+      throw new Error(
+        `Qualification window is bound to candidate ${current.candidateBuildId}/${current.candidateContentSha256}, not ${input.candidateBuildId}/${input.candidateContentSha256}.`,
+      );
+    }
+    if (input.deploymentId && current.deploymentId !== input.deploymentId) {
+      throw new Error(
+        `Qualification window is bound to deployment ${current.deploymentId}, not ${input.deploymentId}.`,
+      );
+    }
+    if (current.status === "accepted") {
+      return { transitioned: false, record: current };
+    }
+    const updated: QualificationWindowRecord = {
+      ...current,
+      status: "accepted",
+      acceptedAt: (input.now ?? new Date()).toISOString(),
+      acceptanceExecutionId: input.acceptanceExecutionId,
+      ...(input.runtimeConfigFingerprint ? { acceptedRuntimeConfigFingerprint: input.runtimeConfigFingerprint } : {}),
+    };
+    writeWindowAtomic(qualificationWindowPath(input.stateDir), updated);
+    return { transitioned: true, record: updated };
+  });
+}
+
+export function closeQualificationWindow(input: {
+  stateDir: string;
+  reason: string;
+  deploymentId?: string;
+  candidateBuildId?: string;
+  now?: Date;
+}): { closed: boolean; record?: QualificationWindowRecord } {
+  return withQualificationWindowLock(input.stateDir, () => {
+    const existing = readQualificationWindowState(input.stateDir);
+    if (existing.status === "none") return { closed: false };
+    if (existing.status === "invalid") {
+      // Explicit operator/rollback close removes the corrupt file? Better: fail unless forced.
+      throw new Error(`Cannot close invalid qualification window without inspection: ${existing.reason}`);
+    }
+    const current = existing.record;
+    if (current.status === "closed") return { closed: false, record: current };
+    if (input.deploymentId && current.deploymentId !== input.deploymentId) {
+      return { closed: false, record: current };
+    }
+    if (input.candidateBuildId && current.candidateBuildId !== input.candidateBuildId) {
+      return { closed: false, record: current };
+    }
+    const updated: QualificationWindowRecord = {
+      ...current,
+      status: "closed",
+      closedAt: (input.now ?? new Date()).toISOString(),
+      closedReason: input.reason,
+    };
+    writeWindowAtomic(qualificationWindowPath(input.stateDir), updated);
+    return { closed: true, record: updated };
+  });
+}
+
+export interface QualificationWindowEvaluation {
+  posture: QualificationWindowPosture;
+  allowsQualificationWorkflows: boolean;
+  allowsUnrelatedAutonomousDispatch: boolean;
+  restrictsDispatch: boolean;
+  missingQualificationKinds?: QualificationKind[];
+  pendingOperatorReason?: string;
 }
 
 export function evaluateQualificationWindow(input: {
   window?: QualificationWindowRecord;
+  windowState?: QualificationWindowReadResult;
   activeBuildId?: string;
-  passedQualificationKinds: readonly QualificationKind[];
+  activeContentSha256?: string;
+  passedQualificationKinds?: readonly QualificationKind[];
+  operationalStatus?: OperationalQualificationStatus;
+  acceptanceVerified?: boolean;
   now?: Date;
-}): {
-  posture: QualificationWindowPosture;
-  allowsQualificationWorkflows: boolean;
-  allowsUnrelatedAutonomousDispatch: boolean;
-  pendingOperatorReason?: string;
-} {
-  const window = input.window;
-  if (!window) {
+}): QualificationWindowEvaluation {
+  if (input.windowState?.status === "invalid") {
+    return {
+      posture: "invalid",
+      allowsQualificationWorkflows: false,
+      allowsUnrelatedAutonomousDispatch: false,
+      restrictsDispatch: true,
+      pendingOperatorReason: `qualification window invalid (fail-closed): ${input.windowState.reason}`,
+    };
+  }
+  const window = input.windowState?.status === "valid" ? input.windowState.record : input.window;
+  if (!window || window.status === "closed") {
     return {
       posture: "closed",
       allowsQualificationWorkflows: false,
+      allowsUnrelatedAutonomousDispatch: true,
+      restrictsDispatch: false,
+    };
+  }
+
+  if (window.status === "accepted") {
+    if (input.acceptanceVerified === true
+      && (!input.activeBuildId || input.activeBuildId === window.candidateBuildId)
+      && (!input.activeContentSha256 || input.activeContentSha256 === window.candidateContentSha256)) {
+      return {
+        posture: "accepted",
+        allowsQualificationWorkflows: true,
+        allowsUnrelatedAutonomousDispatch: true,
+        restrictsDispatch: false,
+      };
+    }
+    return {
+      posture: "pending_operator",
+      allowsQualificationWorkflows: false,
       allowsUnrelatedAutonomousDispatch: false,
+      restrictsDispatch: true,
+      pendingOperatorReason: "production acceptance could not be verified for the active generation/configuration",
+    };
+  }
+
+  const expiresAtMs = Date.parse(window.expiresAt);
+  if (!Number.isFinite(expiresAtMs)) {
+    return {
+      posture: "invalid",
+      allowsQualificationWorkflows: false,
+      allowsUnrelatedAutonomousDispatch: false,
+      restrictsDispatch: true,
+      pendingOperatorReason: "qualification window has an invalid expiresAt timestamp",
     };
   }
   const now = (input.now ?? new Date()).getTime();
-  if (now >= Date.parse(window.expiresAt)) {
+  if (now >= expiresAtMs) {
     return {
       posture: "expired",
       allowsQualificationWorkflows: false,
       allowsUnrelatedAutonomousDispatch: false,
+      restrictsDispatch: true,
       pendingOperatorReason: `qualification window expired at ${window.expiresAt}`,
     };
   }
@@ -125,16 +431,47 @@ export function evaluateQualificationWindow(input: {
       posture: "pending_operator",
       allowsQualificationWorkflows: false,
       allowsUnrelatedAutonomousDispatch: false,
-      pendingOperatorReason: `running build ${String(input.activeBuildId)} is not the window candidate ${window.candidateBuildId}`,
+      restrictsDispatch: true,
+      pendingOperatorReason: `qualification window build mismatch: running build ${String(input.activeBuildId)} is not the window candidate ${window.candidateBuildId}`,
     };
   }
-  const passed = new Set(input.passedQualificationKinds);
-  const missing = window.requiredQualificationKinds.filter((kind) => !passed.has(kind));
-  if (missing.length === 0) {
+  if (input.activeContentSha256 && input.activeContentSha256 !== window.candidateContentSha256) {
     return {
       posture: "pending_operator",
       allowsQualificationWorkflows: false,
       allowsUnrelatedAutonomousDispatch: false,
+      restrictsDispatch: true,
+      pendingOperatorReason: `running artifact digest ${input.activeContentSha256} does not match window candidate digest ${window.candidateContentSha256}`,
+    };
+  }
+
+  // Derive completion from actual current-generation receipts when operationalStatus is provided.
+  let passed: Set<QualificationKind>;
+  let contractSatisfied = true;
+  if (input.operationalStatus) {
+    if (input.operationalStatus.buildId !== window.candidateBuildId) {
+      passed = new Set();
+      contractSatisfied = false;
+    } else {
+      passed = new Set(
+        input.operationalStatus.items
+          .filter((item) => item.state === "qualified")
+          .map((item) => item.kind),
+      );
+      contractSatisfied = input.operationalStatus.qualified === true;
+    }
+  } else {
+    passed = new Set(input.passedQualificationKinds ?? []);
+  }
+
+  const missing = window.requiredQualificationKinds.filter((kind) => !passed.has(kind));
+  if (missing.length === 0 && contractSatisfied) {
+    return {
+      posture: "pending_operator",
+      allowsQualificationWorkflows: false,
+      allowsUnrelatedAutonomousDispatch: false,
+      restrictsDispatch: true,
+      missingQualificationKinds: [],
       pendingOperatorReason: "all required qualification kinds passed; operator acceptance required",
     };
   }
@@ -142,5 +479,150 @@ export function evaluateQualificationWindow(input: {
     posture: "qualification_only",
     allowsQualificationWorkflows: true,
     allowsUnrelatedAutonomousDispatch: false,
+    restrictsDispatch: true,
+    missingQualificationKinds: missing,
+  };
+}
+
+export interface DispatchWindowAdmissionResult {
+  allowed: boolean;
+  posture: QualificationWindowPosture;
+  reason?: string;
+}
+
+/**
+ * Canonical dispatch admission gate for qualification windows (K-154-008).
+ *
+ * - Returns `{ allowed: true, posture: "closed" }` when no window file exists.
+ * - Fails closed when the window file is corrupt/invalid.
+ * - During an active window, permits ONLY explicit required qualification
+ *   workflows and denies unrelated ordinary or autonomous dispatch.
+ * - Retains restriction on expiry and across restarts.
+ * - Releases restriction on acceptance ONLY when signed acceptance evidence is
+ *   authentic and matches the active build, digest, and runtime configuration.
+ */
+export function checkQualificationWindowDispatchAdmission(input: {
+  stateDir?: string;
+  db?: DatabaseHandle;
+  serverConfig?: ServerConfig;
+  buildMetaPath?: string;
+  activeBuildId?: string;
+  activeContentSha256?: string;
+  toolSurfaceVersion?: string;
+  qualificationKind?: QualificationKind;
+  isAutonomous?: boolean;
+  now?: Date;
+}): DispatchWindowAdmissionResult {
+  if (!input.stateDir) {
+    return { allowed: true, posture: "closed" };
+  }
+  const windowState = readQualificationWindowState(input.stateDir);
+  if (windowState.status === "none") {
+    return { allowed: true, posture: "closed" };
+  }
+  if (windowState.status === "invalid") {
+    return {
+      allowed: false,
+      posture: "invalid",
+      reason: `Qualification window state is invalid (fail-closed): ${windowState.reason}`,
+    };
+  }
+  const record = windowState.record;
+  if (record.status === "closed") {
+    return { allowed: true, posture: "closed" };
+  }
+
+  const preflightEnv = readEvidenceEnvelope<ProviderPreflightEvidence>(
+    providerPreflightEvidencePath(input.stateDir, record.candidateBuildId),
+  );
+  const preflightPayload = preflightEnv && preflightEnv.producer === "hermes-provider-preflight"
+    && preflightEnv.candidateBuildId === record.candidateBuildId
+    && preflightEnv.contentSha256 === record.candidateContentSha256
+    ? verifyEvidence(input.stateDir, preflightEnv)
+    : undefined;
+
+  const projection = input.db
+    ? projectLiveOperationalQualification({
+        db: input.db,
+        serverConfig: input.serverConfig,
+        buildMetaPath: input.buildMetaPath,
+        buildIdOverride: input.activeBuildId,
+        contentSha256Override: input.activeContentSha256,
+        toolSurfaceVersionOverride: input.toolSurfaceVersion,
+        providerConfigFingerprint: preflightPayload?.providerConfigFingerprint,
+      })
+    : undefined;
+
+  const buildMetaFallback = !projection && input.buildMetaPath ? readBuildIdentity(input.buildMetaPath) : undefined;
+  const activeBuildId = input.activeBuildId ?? projection?.buildId ?? buildMetaFallback?.buildId ?? process.env.KONTROL_BUILD_ID;
+  const activeContentSha256 = input.activeContentSha256 ?? projection?.contentSha256 ?? buildMetaFallback?.contentSha256;
+
+  if (record.status === "accepted") {
+    const acceptanceEnvelope = readProductionAcceptanceEvidence(
+      input.stateDir,
+      record.candidateBuildId,
+      record.candidateContentSha256,
+    );
+    const acceptance = acceptanceEnvelope?.payload;
+    const runtimeFingerprintMatches =
+      !projection
+      || !record.acceptedRuntimeConfigFingerprint
+      || (
+        acceptance?.runtimeConfigFingerprint === projection.runtimeConfigFingerprint
+        && record.acceptedRuntimeConfigFingerprint === projection.runtimeConfigFingerprint
+      );
+    const acceptanceVerified = Boolean(
+      acceptance
+      && acceptance.decision === "accepted"
+      && acceptance.operatorAuthenticated === true
+      && activeBuildId === record.candidateBuildId
+      && (!activeContentSha256 || activeContentSha256 === record.candidateContentSha256)
+      && (!acceptance.deploymentId || acceptance.deploymentId === record.deploymentId)
+      && runtimeFingerprintMatches,
+    );
+    const evaluated = evaluateQualificationWindow({
+      windowState,
+      activeBuildId,
+      activeContentSha256,
+      acceptanceVerified,
+      now: input.now,
+    });
+    if (evaluated.posture === "accepted") {
+      return { allowed: true, posture: "accepted" };
+    }
+    return {
+      allowed: false,
+      posture: evaluated.posture,
+      reason: evaluated.pendingOperatorReason ?? "Production acceptance is no longer valid; dispatch remains restricted.",
+    };
+  }
+
+  const evaluated = evaluateQualificationWindow({
+    windowState,
+    activeBuildId,
+    activeContentSha256,
+    operationalStatus: projection,
+    now: input.now,
+  });
+
+  if (evaluated.posture === "qualification_only") {
+    if (
+      !input.isAutonomous
+      && input.qualificationKind
+      && record.requiredQualificationKinds.includes(input.qualificationKind)
+    ) {
+      return { allowed: true, posture: "qualification_only" };
+    }
+    return {
+      allowed: false,
+      posture: "qualification_only",
+      reason: `Active qualification window (${record.deploymentId}) restricts dispatch to required qualification workflows (${record.requiredQualificationKinds.join(", ")}); unrelated dispatch is denied until operator acceptance.`,
+    };
+  }
+
+  return {
+    allowed: false,
+    posture: evaluated.posture,
+    reason: evaluated.pendingOperatorReason ?? "Qualification window restricts dispatch pending operator action.",
   };
 }

@@ -1,12 +1,8 @@
 #!/usr/bin/env node
-/** Candidate-local Hermes provider preflight (K-153).
- *
- * Uses the adapter's own credential resolution and native ACP runner. Emits
- * candidate-bound evidence only; never prints or persists credential values.
- */
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+/** Candidate-local Hermes provider preflight with production launch isolation. */
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -17,6 +13,9 @@ import {
   resolveProviderCredentialEnvironment,
 } from "./lib/hermes-provider-credentials.mjs";
 import { hermesAcpCandidates, selectHermesAcpEntry } from "./lib/hermes-acp-entry.mjs";
+import { parseHermesModelConfig, projectHermesProfile } from "./lib/hermes-profile-projection.mjs";
+import { readOnlyWorkerEnvironment } from "./lib/read-only-execution.mjs";
+import { classifyHermesStopReason } from "./lib/hermes-stop-reason.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
@@ -39,35 +38,51 @@ if (!candidateBuildId || !/^[a-f0-9]{16,64}$/.test(recordedDigest)) {
   process.exit(1);
 }
 
+let integrity;
+let envelopes;
+try {
+  const integrityPath = existsSync(join(root, "release-integrity.js"))
+    ? join(root, "release-integrity.js")
+    : join(root, "dist", "release-integrity.js");
+  const envelopesPath = existsSync(join(root, "evidence-envelope.js"))
+    ? join(root, "evidence-envelope.js")
+    : join(root, "dist", "evidence-envelope.js");
+  integrity = await import(pathToFileURL(integrityPath).href);
+  envelopes = await import(pathToFileURL(envelopesPath).href);
+} catch {
+  integrity = undefined;
+  envelopes = undefined;
+}
 let contentSha256 = recordedDigest;
 let artifactVerified = false;
-try {
-  const { verifyArtifactContent } = await import(pathToFileURL(join(root, "src", "release-integrity.ts")).href);
-  const verification = verifyArtifactContent(artifactPath);
+if (integrity) {
+  const verification = integrity.verifyArtifactContent(artifactPath);
   artifactVerified = verification.ok === true && verification.contentSha256 === recordedDigest;
   if (verification.contentSha256) contentSha256 = verification.contentSha256;
-} catch {
-  artifactVerified = false;
 }
 
-function parseProfile(profileHome) {
-  const configPath = join(profileHome, "config.yaml");
-  if (!existsSync(configPath)) return { provider: undefined, model: undefined };
-  const text = readFileSync(configPath, "utf8");
-  const provider = /(?:^|\n)\s{0,4}provider:\s*["']?([^\s"']+)["']?/.exec(text)?.[1];
-  const model = /(?:^|\n)\s{0,4}default:\s*["']?([^\s"']+)["']?/.exec(text)?.[1];
-  return { provider, model };
-}
-
-const profileHome = resolve(
+const sourceProfileHome = resolve(
   process.env.KONTROL_HERMES_PROFILE_HOME
   || process.env.HERMES_HOME
   || join(homedir(), ".hermes"),
 );
-const { provider, model } = parseProfile(profileHome);
-const providerConfigFingerprint = createHash("sha256").update(`${provider ?? ""}\n${model ?? ""}`).digest("hex");
-const childEnv = Object.fromEntries(Object.entries(process.env));
-const credentialSource = createProviderCredentialSource({ env: childEnv, operatorHermesHome: profileHome });
+const isolatedHome = mkdtempSync(join(tmpdir(), "kontrol-preflight-home-"));
+const isolatedWorkspace = mkdtempSync(join(tmpdir(), "kontrol-preflight-workspace-"));
+let projected;
+try {
+  projected = projectHermesProfile(sourceProfileHome, isolatedHome);
+} catch {
+  projected = [];
+}
+const configPath = join(isolatedHome, "config.yaml");
+const configBytes = existsSync(configPath) ? readFileSync(configPath) : Buffer.alloc(0);
+const { provider, model } = configBytes.length > 0
+  ? parseHermesModelConfig(configBytes.toString("utf8"))
+  : { provider: undefined, model: undefined };
+const providerConfigFingerprint = createHash("sha256").update(configBytes).digest("hex");
+const childEnv = readOnlyWorkerEnvironment(process.env);
+const credentialEnv = Object.fromEntries(Object.entries(process.env));
+const credentialSource = createProviderCredentialSource({ env: credentialEnv, operatorHermesHome: sourceProfileHome });
 
 const evidence = {
   candidateBuildId,
@@ -84,22 +99,31 @@ const evidence = {
 function finish(outcome, blockerCode) {
   evidence.outcome = outcome;
   if (blockerCode) evidence.blockerCode = blockerCode;
-  const dir = join(stateDir, "qualification");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = join(dir, `provider-preflight-${candidateBuildId}.json`);
-  writeFileSync(path, JSON.stringify(evidence, null, 2), { mode: 0o600 });
+  else delete evidence.blockerCode;
+  const path = join(stateDir, "qualification", `provider-preflight-${candidateBuildId}.json`);
+  if (envelopes) {
+    const envelope = envelopes.signEvidence(stateDir, {
+      producer: "hermes-provider-preflight",
+      candidateBuildId,
+      contentSha256,
+      executionId: `preflight-${providerConfigFingerprint.slice(0, 12)}`,
+      observedAt: new Date().toISOString(),
+      payload: evidence,
+    });
+    envelopes.writeEvidenceAtomic(path, envelope);
+  }
+  rmSync(isolatedHome, { recursive: true, force: true });
+  rmSync(isolatedWorkspace, { recursive: true, force: true });
   console.log(JSON.stringify({ ...evidence, evidencePath: path }, null, 2));
-  process.exit(0);
+  process.exit(outcome === "passed" ? 0 : 3);
 }
 
+if (!integrity || !envelopes) finish("blocked", "candidate_authority_unavailable");
 if (!artifactVerified) finish("blocked", "artifact_verification_failed");
+if (!projected.includes("config.yaml")) finish("blocked", "provider_not_configured");
 
 const credential = inspectProviderCredential({ provider, source: credentialSource });
-const readiness = buildWorkerReadiness({
-  transportReady: true,
-  runtimeReady: true,
-  credential,
-});
+const readiness = buildWorkerReadiness({ transportReady: true, runtimeReady: true, credential });
 if (!readiness.dispatchable) finish("blocked", readiness.blockerCode);
 
 let credentialEnvironment;
@@ -114,10 +138,10 @@ try {
 }
 
 const candidates = hermesAcpCandidates({
-  hermesAcpBin: process.env.HERMES_ACP_BIN,
-  hermesBin: process.env.HERMES_BIN || "hermes",
-  hermesBinPath: process.env.HERMES_BIN_PATH,
-  hermesBinExplicit: Boolean(process.env.HERMES_BIN || process.env.HERMES_BIN_PATH),
+  hermesAcpBin: childEnv.HERMES_ACP_BIN,
+  hermesBin: childEnv.HERMES_BIN || "hermes",
+  hermesBinPath: childEnv.HERMES_BIN_PATH,
+  hermesBinExplicit: Boolean(childEnv.HERMES_BIN || childEnv.HERMES_BIN_PATH),
 });
 const selection = selectHermesAcpEntry(candidates, (entry) => spawnSync(
   entry.command,
@@ -126,31 +150,30 @@ const selection = selectHermesAcpEntry(candidates, (entry) => spawnSync(
 ));
 if (!selection.entry) finish("blocked", "transport_not_ready");
 
-const hermesRoot = process.env.HERMES_AGENT_ROOT
-  || dirname(dirname(resolve(selection.entry.command)));
 const runner = join(root, "scripts", "hermes-native-runner.py");
 if (!existsSync(runner)) finish("blocked", "runtime_not_ready");
 
+const challenge = `KONTROL_PREFLIGHT_${randomBytes(12).toString("hex").toUpperCase()}`;
 const spec = {
   command: selection.entry.command,
   args: selection.entry.args,
-  cwd: hermesRoot,
-  task: "Reply with exactly: OK",
+  cwd: isolatedWorkspace,
+  task: `Reply with exactly: ${challenge}`,
   runId: `preflight_${createHash("sha256").update(candidateBuildId).digest("hex").slice(0, 12)}`,
   workSessionId: `preflight-${candidateBuildId}`,
   agentId: "provider-preflight",
-  workspaceRoot: hermesRoot,
+  workspaceRoot: isolatedWorkspace,
   providerGeneration: candidateBuildId,
   maxRunSeconds: 90,
 };
 const inferenceEnv = {
   ...childEnv,
   ...credentialEnvironment,
-  HERMES_AGENT_ROOT: hermesRoot,
-  HERMES_HOME: profileHome,
+  HERMES_AGENT_ROOT: root,
+  HERMES_HOME: isolatedHome,
   PYTHONDONTWRITEBYTECODE: "1",
-  PYTHONPATH: [join(hermesRoot, "venv", "lib", "python3.13", "site-packages"), process.env.PYTHONPATH].filter(Boolean).join(":"),
-  KONTROL_MCP_URL: process.env.KONTROL_MCP_URL ?? "http://127.0.0.1:1/mcp",
+  PYTHONPATH: [join(root, "venv", "lib", "python3.13", "site-packages"), childEnv.PYTHONPATH].filter(Boolean).join(":"),
+  KONTROL_MCP_URL: childEnv.KONTROL_MCP_URL ?? "http://127.0.0.1:1/mcp",
   KONTROL_HERMES_NATIVE_INPUT: JSON.stringify(spec),
 };
 const child = spawnSync(process.env.HERMES_NATIVE_PYTHON || "python3", [runner], {
@@ -159,15 +182,18 @@ const child = spawnSync(process.env.HERMES_NATIVE_PYTHON || "python3", [runner],
   env: inferenceEnv,
   stdio: ["ignore", "pipe", "pipe"],
 });
-const lines = `${child.stdout ?? ""}\n${child.stderr ?? ""}`.split("\n").filter(Boolean);
-let completed = false;
+let completed;
 let failed = false;
-for (const line of lines) {
+for (const line of `${child.stdout ?? ""}\n${child.stderr ?? ""}`.split("\n").filter(Boolean)) {
   try {
     const event = JSON.parse(line);
-    if (event.type === "complete") completed = true;
     if (event.type === "error") failed = true;
-  } catch { /* adapter diagnostics are not JSON */ }
+    if (event.type === "complete") completed = event;
+  } catch { /* non-JSON diagnostics are ignored */ }
 }
-if (completed && !failed && child.status === 0) finish("passed");
+const stopReason = classifyHermesStopReason(completed?.stopReason);
+const response = typeof completed?.responseText === "string" ? completed.responseText : "";
+if (completed && !failed && stopReason.status === "completed" && response.includes(challenge) && child.status === 0) {
+  finish("passed");
+}
 finish("blocked", failed ? "inference_failed" : "inference_unverified");

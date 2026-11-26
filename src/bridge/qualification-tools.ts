@@ -24,6 +24,7 @@ import { resolveWebUiSubjectMaterialForContext } from "../qualification/subject-
 import type { WebUiConversationMode } from "../webui-projects/types.js";
 import { createProtocolQualificationLifecycle } from "../qualification/protocol/lifecycle.js";
 import { projectRedactedBrowserHealth } from "../review-browser/browser-health-projector.js";
+import { registerQualificationGovernanceTools } from "./qualification-governance-tools.js";
 
 export type {
   WebUiQualificationProtocol,
@@ -190,6 +191,8 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       };
     },
   );
+
+  registerQualificationGovernanceTools(server, config, buildMetaPath);
 
   registerAppTool(
     server,

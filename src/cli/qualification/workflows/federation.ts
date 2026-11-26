@@ -253,6 +253,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
         dispatchIntent: "required_delegate",
         completionPolicy: "webui_approval_required",
         taskKind: "implementation",
+        qualificationKind: "multi_participant_federation",
         review: { transport: "manual" },
         task: "Inspect math.js and math.test.js. Do NOT edit any file yet — report the exact bug in add(a, b) and finish your turn so the independent federated reviewer can inspect and issue changes_requested.",
         clientMutationId: `fed-agent-round1-${runTag}`,
