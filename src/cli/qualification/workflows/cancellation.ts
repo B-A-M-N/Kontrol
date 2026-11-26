@@ -2,13 +2,14 @@
  * Live `kontrol qualify cancellation` workflow.
  */
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { signWorkerToken, TOKEN_TTL_MS } from "../../../acp-worker-token.mjs";
-import { openDatabase } from "../../../db/client.js";
+import { openDatabase, type DatabaseHandle } from "../../../db/client.js";
 import { deriveAgentSubjectFingerprint } from "../../../qualification/runtime-qualification.js";
-import { callMcpTool, connectReviewerMcp, fetchLiveServerIdentity, flagValue, sleep } from "../context.js";
+import { budgetedConnect, callMcpTool, connectReviewerMcp, createBudgetedMcpCaller, fetchLiveServerIdentity, flagValue, sleep } from "../context.js";
 import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 import { importQualificationReceipt } from "../receipt-import.js";
 
@@ -107,26 +108,76 @@ export function observeServerFenceEvent(input: { workSessionId: string; runId: s
   }
 }
 
+/**
+ * K-150-008: authoritative durable fence lookup. The journal remains operator
+ * diagnostics only; qualification correctness never depends on its access,
+ * retention, clock alignment, or textual interpretation.
+ */
+export function fenceEventIdFor(input: {
+  workSessionId: string;
+  runId: string;
+  attemptNumber: number;
+  probeCorrelationId: string;
+}): string {
+  return `worker_fence_${createHash("sha256")
+    .update(`${input.workSessionId}|${input.runId}|${input.attemptNumber}|${input.probeCorrelationId}`)
+    .digest("hex").slice(0, 32)}`;
+}
+
+export function observeDurableFenceEvent(input: {
+  database: DatabaseHandle;
+  workSessionId: string;
+  runId: string;
+  attemptNumber: number;
+  probeCorrelationId: string;
+  agentId: string;
+  operation: string;
+}): boolean {
+  try {
+    const row = input.database.sqlite.prepare(
+      "select payload from event_log where id = ? and type = 'worker.attempt_token_fenced' limit 1",
+    ).get(fenceEventIdFor(input)) as { payload: string } | undefined;
+    if (!row) return false;
+    try {
+        const ev = JSON.parse(row.payload) as Record<string, unknown>;
+        return ev.event === "worker_attempt_token_fenced"
+          && ev.workSessionId === input.workSessionId
+          && ev.runId === input.runId
+        && Number(ev.attemptNumber) === input.attemptNumber
+        && ev.probeCorrelationId === input.probeCorrelationId
+        && ev.agentId === input.agentId
+        && ev.principalId === input.agentId
+        && ev.operation === input.operation
+        && ev.rejectionCode === "worker_attempt_token_fenced";
+    } catch {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+}
+
 export async function runQualifyCancellation(args: string[]): Promise<Record<string, unknown>> {
   const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
   const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
   const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
-  const { client, config } = await connectReviewerMcp();
+  const callBudgeted = createBudgetedMcpCaller(budget);
+  const { client, config } = await connectReviewerMcp(budget);
 
   try {
     budget.assertNotExpired("admission");
-    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath }, { budget, phase: "admission" });
+    const opened = await callBudgeted(client, "open_workspace", { path: workspacePath }, { phase: "admission" });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
-    const serverId = await fetchLiveServerIdentity(client, workspaceId);
+    const serverId = await fetchLiveServerIdentity(client, budget, workspaceId);
 
-    const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
+    const dispatched = await callBudgeted(client, "submit_to_coding_agent", {
       task: "Run a long-running hold check (`npm run uat:hold` or sleep 60) so cancellation can be qualified while active.",
       workspaceId,
       agentName,
       dispatchIntent: "required_delegate",
       completionPolicy: "webui_approval_required",
       clientMutationId: `qualify-cancel-${Date.now()}`,
-    }, { budget, phase: "admission" });
+    }, { phase: "admission" });
     const workSessionId = String(dispatched.workSessionId ?? "");
     if (!workSessionId) throw new Error("submit_to_coding_agent returned no workSessionId");
 
@@ -142,7 +193,7 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
     let execution: Record<string, unknown> | undefined;
     while (budget.nowMs() < activeDeadline) {
       budget.assertNotExpired("execution");
-      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId }, { budget, phase: "execution" });
+      const snap = await callBudgeted(client, "get_work_session_snapshot", { sessionId: workSessionId }, { phase: "execution" });
       noteState(snap.status);
       execution = snap.execution as Record<string, unknown> | undefined;
       if (snap.status === "in_progress" && execution?.executionState === "running") {
@@ -155,16 +206,16 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
       throw new Error(`Worker never reached active running state on ${workSessionId} (observed: ${observedStates.join(" -> ")})`);
     }
 
-    await callMcpTool(client, "cancel_work_session", {
+    await callBudgeted(client, "cancel_work_session", {
       sessionId: workSessionId,
       clientMutationId: `qualify-cancel-stop-${Date.now()}`,
-    }, { budget, phase: "cancellation" });
+    }, { phase: "cancellation" });
 
     const terminalDeadline = budget.phaseDeadlineMs("cancellation");
     let reachedCancelled = false;
     while (budget.nowMs() < terminalDeadline) {
       budget.assertNotExpired("cancellation");
-      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId }, { budget, phase: "cancellation" });
+      const snap = await callBudgeted(client, "get_work_session_snapshot", { sessionId: workSessionId }, { phase: "cancellation" });
       noteState(snap.status);
       if (snap.status === "cancelled") {
         reachedCancelled = true;
@@ -226,18 +277,22 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
           exp: Date.now() + TOKEN_TTL_MS,
         }, agentSecret);
         const mcpUrl = process.env.KONTROL_UAT_URL ?? `http://127.0.0.1:${config.port}/mcp`;
+        const fenceProbeCorrelationId = randomUUID();
         const staleClient = new Client({ name: "kontrol-qualify-stale-probe", version: "1.0.0" });
         const staleTransport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
-          requestInit: { headers: { "x-kontrol-worker-token": staleToken } },
+          requestInit: { headers: {
+            "x-kontrol-worker-token": staleToken,
+            "x-kontrol-fence-probe": fenceProbeCorrelationId,
+          } },
         });
         try {
           budget.assertNotExpired("cancellation");
-          const probeStartedIso = `@${Math.floor((Date.now() - 2_000) / 1000)}`;
-          await staleClient.connect(staleTransport);
-          const probe = await staleClient.callTool({
-            name: "post_agent_message",
-            arguments: { sessionId: workSessionId, kind: "note", title: "stale", body: "must fail" },
-          });
+          await budgetedConnect(staleClient, staleTransport, budget, "cancellation");
+          // The stale probe intentionally expects an error, so consume the raw
+          // result but keep the call inside the shared run budget.
+          const probe = await callMcpTool(staleClient, "post_agent_message", {
+            sessionId: workSessionId, kind: "note", title: "stale", body: "must fail",
+          }, { budget, phase: "cancellation", raw: true });
           const isErr = Boolean((probe as { isError?: boolean }).isError);
           const sc = (probe as { structuredContent?: Record<string, unknown> }).structuredContent;
           const structuredCode = typeof sc?.code === "string" ? sc.code : typeof sc?.error === "string" ? sc.error : undefined;
@@ -245,11 +300,14 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
             .map((c) => c.text ?? "")
             .join(" ");
           await sleep(500);
-          const serverFenceEventObserved = observeServerFenceEvent({
+          const serverFenceEventObserved = observeDurableFenceEvent({
+            database: dbCancel,
             workSessionId,
             runId: runRow.run_id,
             attemptNumber: probeAttemptNumber,
-            sinceIso: probeStartedIso,
+            probeCorrelationId: fenceProbeCorrelationId,
+            agentId: probeAgentId,
+            operation: "worker_attempt_token_validation",
           });
           const classified = classifyStaleCancellationProbeOutcome({ isError: isErr, text, structuredCode, serverFenceEventObserved });
           if (!classified.accepted) {

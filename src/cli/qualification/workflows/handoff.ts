@@ -15,27 +15,31 @@ import {
   fetchLiveServerIdentity,
   flagValue,
   sleep,
+  createBudgetedMcpCaller,
 } from "../context.js";
 import { prepareQualificationWorkspace } from "../fixture-workspace.js";
 import { cleanupQualificationWorkSession } from "../lifecycle.js";
 import { importQualificationReceipt } from "../receipt-import.js";
+import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 
 export async function runQualifyHandoff(args: string[]): Promise<Record<string, unknown>> {
+  const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
+  const callBudgeted = createBudgetedMcpCaller(budget);
   const ws = prepareQualificationWorkspace(args, "handoff");
   const workspacePath = ws.workspacePath;
   const fromAgent = flagValue(args, "--from") ?? "cli-coding-agent";
   const toAgent = flagValue(args, "--to") ?? "hermes-agent";
-  const { client, config } = await connectReviewerMcp();
+  const { client, config } = await connectReviewerMcp(budget);
   let qualificationWorkSessionId: string | undefined;
   let primaryError: unknown;
 
   try {
-    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    const opened = await callBudgeted(client, "open_workspace", { path: workspacePath });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
-    const serverId = await fetchLiveServerIdentity(client, workspaceId);
+    const serverId = await fetchLiveServerIdentity(client, budget, workspaceId);
     const sourceNonce = `HANDOFF_SOURCE_NONCE_${randomUUID()}`;
 
-    const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
+    const dispatched = await callBudgeted(client, "submit_to_coding_agent", {
       task: `Do NOT modify any files. Read math.js, include the exact verification token ${sourceNonce} in your final response, and finish your turn so Kontrol captures submission #1.`,
       taskKind: "implementation",
       workspaceId,
@@ -50,7 +54,7 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
     const waitSub = async (num: number) => {
       const deadline = Date.now() + 600_000;
       while (Date.now() < deadline) {
-        const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+        const snap = await callBudgeted(client, "get_work_session_snapshot", { sessionId: workSessionId });
         const sub = snap.latestSubmission as Record<string, unknown> | undefined;
         if (snap.status === "awaiting_review" && sub && Number(sub.submissionNumber) === num) return { snap, sub };
         if (["failed", "failed_protocol", "cancelled", "rejected"].includes(String(snap.status ?? ""))) {
@@ -110,8 +114,9 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
       workSessionId,
       String(first.sub.submissionId),
       Number(first.sub.reviewEpoch ?? 1),
+      budget,
     );
-    await callMcpTool(client, "provide_review_feedback", {
+    await callBudgeted(client, "provide_review_feedback", {
       sessionId: workSessionId,
       submissionId: String(first.sub.submissionId),
       diffSha256: String(first.sub.diffSha256 ?? ""),
@@ -140,8 +145,9 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
       workSessionId,
       String(second.sub.submissionId),
       Number(second.sub.reviewEpoch ?? 2),
+      budget,
     ).catch(() => undefined);
-    await callMcpTool(client, "provide_review_feedback", {
+    await callBudgeted(client, "provide_review_feedback", {
       sessionId: workSessionId,
       submissionId: String(second.sub.submissionId),
       diffSha256: String(second.sub.diffSha256 ?? ""),
@@ -338,6 +344,7 @@ export async function runQualifyHandoff(args: string[]): Promise<Record<string, 
     try {
       await cleanupQualificationWorkSession({
         client,
+        budget,
         stateDir: config.stateDir,
         workSessionId: qualificationWorkSessionId,
         label: "handoff",

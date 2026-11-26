@@ -20,7 +20,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
@@ -423,6 +423,60 @@ try {
     continuationId: contId,
   });
   assert.equal(ackedCont.executionGeneration, 2, "F-022: continuation ack must advance executionGeneration to 2");
+
+  // K-150-002: a REAL authenticated MCP participant can complete an authorized `write` through the
+  // registered schema (execution envelope fields are declared), while stale/missing envelopes are rejected.
+  {
+    const mutEnroll = await callOk(operator, "request_participant_enrollment", {
+      displayName: "HTTP Mutator",
+      transportType: "mcp_only",
+      principalId: "federated-agent:http-mutator",
+      advertisedCapabilities: ["task:execute", "workspace:inspect", "workspace:mutate"],
+      requestedWorkspaceIds: [workspaceId],
+      clientMutationId: "http-enroll-mutator-1",
+    });
+    const mutatorId = String((mutEnroll.participant as Record<string, unknown>).participantId);
+    const mutatorToken = await exchangeCredentialOnce(srv.origin, await callOk(operator, "approve_participant_enrollment", {
+      participantId: mutatorId,
+      grantedCapabilities: ["task:execute", "workspace:inspect", "workspace:mutate"],
+      workspaceScopeKind: "selected",
+      allowedWorkspaceIds: [workspaceId],
+    }));
+    const mutator = await connectMcp(srv.url, "fed-http-mutator", {
+      "x-kontrol-participant-id": mutatorId,
+      "x-kontrol-participant-token": mutatorToken,
+    });
+    clientsToClose.push(mutator);
+    const writeTool = (await mutator.listTools()).tools.find((t) => t.name === "write");
+    assert.ok(writeTool, "participant with workspace:mutate must see write");
+    const props = Object.keys((writeTool!.inputSchema as { properties?: Record<string, unknown> }).properties ?? {});
+    for (const field of ["workSessionId", "assignmentId", "executionGeneration"]) {
+      assert.ok(props.includes(field), `K-150-002: registered write schema must declare ${field}`);
+    }
+    const mutDelegated = await callOk(operator, "delegate_subtask", {
+      parentWorkSessionId: parentSession.id,
+      targetParticipantId: mutatorId,
+      task: "Envelope write probe: create envelope-probe.txt under the exact execution identity.",
+      completionPolicy: "webui_approval_required",
+      clientMutationId: "http-delegate-mutator-1",
+    });
+    const mutSessionId = String(mutDelegated.childWorkSessionId ?? "");
+    const mutClaim = await callOk(mutator, "claim_assigned_task", { workSessionId: mutSessionId });
+    const mutEnv = mutClaim.envelope as Record<string, unknown>;
+    const writeArgs = { workspaceId, path: "envelope-probe.txt", content: "probe\n" };
+    assert.match(await callErr(mutator, "write", writeArgs), /execution identity|generation|stale/i, "missing envelope must fail closed");
+    assert.match(await callErr(mutator, "write", { ...writeArgs, workSessionId: mutSessionId, assignmentId: String(mutEnv.assignmentId), executionGeneration: 99 }), /generation|stale/i, "stale generation must fail closed");
+    const okWrite = await callOk(mutator, "write", {
+      ...writeArgs,
+      workSessionId: mutSessionId,
+      assignmentId: String(mutEnv.assignmentId),
+      executionGeneration: Number(mutEnv.executionGeneration),
+    });
+    assert.ok(okWrite, "current-generation participant write must succeed through the registered schema");
+    assert.equal(readFileSync(join(workspaceRoot, "envelope-probe.txt"), "utf8"), "probe\n");
+    // Unresolvable process / handoff resources are denied rather than treated as unscoped (K-150-003).
+    assert.match(await callErr(mutator, "poll_process", { workspaceId, sessionId: "proc_does_not_exist" }), /forbidden|not permitted|capability|process/i);
+  }
 
   // Old generation 1 is now fenced!
   const oldGenErr = await callErr(worker, "submit_for_review", {

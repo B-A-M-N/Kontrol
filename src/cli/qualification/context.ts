@@ -23,7 +23,29 @@ export function loadQualificationConfig(env: NodeJS.ProcessEnv = process.env): R
   return { ...config, stateDir: effectiveStateDir };
 }
 
-export async function connectReviewerMcp(): Promise<{
+/** Bound connection establishment itself; a stalled handshake cannot outlive the run. */
+export async function budgetedConnect(
+  client: Client,
+  transport: StreamableHTTPClientTransport,
+  budget: QualificationRunBudget,
+  phase: QualificationBudgetPhase,
+): Promise<void> {
+  budget.assertNotExpired(phase);
+  const timeoutMs = budget.callTimeoutMs(10_000);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      client.connect(transport),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`MCP connection establishment timed out after ${timeoutMs}ms (${phase})`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function connectReviewerMcp(budget: QualificationRunBudget): Promise<{
   client: Client;
   config: ReturnType<typeof loadConfig>;
   mcpUrl: string;
@@ -41,7 +63,7 @@ export async function connectReviewerMcp(): Promise<{
       },
     },
   });
-  await client.connect(transport);
+  await budgetedConnect(client, transport, budget, "admission");
   return { client, config, mcpUrl };
 }
 
@@ -54,6 +76,7 @@ export async function connectParticipantMcp(
   mcpUrl: string,
   participantId: string,
   participantToken: string,
+  budget: QualificationRunBudget,
   clientName = "kontrol-qualify-participant",
 ): Promise<Client> {
   const client = new Client({ name: clientName, version: "1.0.0" });
@@ -67,7 +90,7 @@ export async function connectParticipantMcp(
       },
     },
   });
-  await client.connect(transport);
+  await budgetedConnect(client, transport, budget, "admission");
   return client;
 }
 
@@ -79,6 +102,8 @@ export async function callMcpTool(
     timeoutMs?: number;
     budget?: QualificationRunBudget;
     phase?: QualificationBudgetPhase;
+    /** Return the raw tool result (including isError) instead of throwing. */
+    raw?: boolean;
   },
 ): Promise<Record<string, unknown>> {
   let effectiveTimeoutMs = options?.timeoutMs;
@@ -105,7 +130,7 @@ export async function callMcpTool(
   } else {
     res = await callPromise;
   }
-  if ((res as { isError?: boolean }).isError) {
+  if (!options?.raw && (res as { isError?: boolean }).isError) {
     const msg = ((res as { content?: Array<{ text?: string }> }).content ?? []).map((c) => c.text ?? "").join(" ");
     throw new Error(`${name}: ${msg || "tool error"}`);
   }
@@ -128,6 +153,7 @@ export interface LiveServerIdentity {
  */
 export async function fetchLiveServerIdentity(
   client: Client,
+  budget: QualificationRunBudget,
   workspaceId?: string,
   provider?: string,
   options?: {
@@ -137,14 +163,15 @@ export async function fetchLiveServerIdentity(
     connectorIdentity?: string;
   },
 ): Promise<LiveServerIdentity> {
-  const id = await callMcpTool(client, "get_runtime_qualification_identity", {
+  const callBudgeted = createBudgetedMcpCaller(budget);
+  const id = await callBudgeted(client, "get_runtime_qualification_identity", {
     ...(workspaceId ? { workspaceId } : {}),
     ...(provider ? { provider } : {}),
     ...(options?.conversationMode ? { conversationMode: options.conversationMode } : {}),
     ...(options?.settlementMode ? { settlementMode: options.settlementMode } : {}),
     ...(options?.returnPathPrincipalId ? { returnPathPrincipalId: options.returnPathPrincipalId } : {}),
     ...(options?.connectorIdentity ? { connectorIdentity: options.connectorIdentity } : {}),
-  });
+  }, { phase: "admission" });
   const buildId = String(id.buildId ?? "");
   const serverVersion = String(id.serverVersion ?? "");
   const toolSurfaceVersion = String(id.toolSurfaceVersion ?? "");
@@ -166,15 +193,34 @@ export async function fetchLiveServerIdentity(
   };
 }
 
+/**
+ * K-150-007: the only budgeted MCP call surface for qualification workflows.
+ * A caller-supplied budget can never override the run's budget.
+ */
+export function createBudgetedMcpCaller(budget: QualificationRunBudget) {
+  return (
+    client: Client,
+    name: string,
+    args: Record<string, unknown>,
+    options?: { timeoutMs?: number; phase?: QualificationBudgetPhase },
+  ): Promise<Record<string, unknown>> => callMcpTool(client, name, args, {
+    budget,
+    phase: options?.phase ?? "execution",
+    ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+  });
+}
+
 export async function claimPendingReviewHandoffIfPresent(
   client: Client,
   stateDir: string,
   workSessionId: string,
   submissionId: string,
   reviewEpoch: number,
+  budget: QualificationRunBudget,
   reviewThreadId?: string,
 ): Promise<void> {
   const db = inspectDatabase(stateDir);
+  const callBudgeted = createBudgetedMcpCaller(budget);
   let handoff: { id: string; revision: number; status: string } | undefined;
   try {
     handoff = db.sqlite.prepare(
@@ -184,7 +230,7 @@ export async function claimPendingReviewHandoffIfPresent(
     db.close();
   }
   if (handoff && ["ready", "queued", "awaiting_attachment"].includes(handoff.status)) {
-    await callMcpTool(client, "claim_review_handoff", {
+    await callBudgeted(client, "claim_review_handoff", {
       handoffId: handoff.id,
       expectedRevision: handoff.revision,
       ...(reviewThreadId ? { reviewThreadId } : {}),

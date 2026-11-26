@@ -70,6 +70,8 @@ export interface ExternalDeploymentWorkerLaunch {
 export interface ServiceCommandDependencies {
   /** Test seam for selecting an immutable checkout or installed candidate. */
   currentArtifactPath?: () => string;
+  /** Test seam for the exact CLI entry point performing a promotion. */
+  executingCliPath?: () => string;
   /** Test seam for the systemd control boundary. */
   systemctl?: (paths: ServicePaths, args: string[]) => void;
   /** Test seam for the Linux/systemd availability check. */

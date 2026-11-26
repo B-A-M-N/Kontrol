@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -425,6 +426,49 @@ function restoreMemberEnablement(
   if (enable.length > 0) systemctl(paths, ["enable", ...enable], dependencies);
   summary.enabled.push(...enable);
   return summary;
+}
+
+/**
+ * K-150-008 / stale-release promotion invariant: the CLI performing the
+ * promotion must itself belong to the candidate release. Refuse before any
+ * unit, installed pointer, or environment byte is changed.
+ */
+export interface ReleasePromotionIdentity {
+  executingEntryPath: string;
+  executingImplementationRoot: string;
+  intendedCandidateRoot: string;
+}
+
+export function assertExecutingCliMatchesCandidate(
+  dependencies: ServiceCommandDependencies,
+  candidate: ServiceBuild,
+): void {
+  const executingEntryPath = dependencies.executingCliPath?.()
+    ?? join((dependencies.currentArtifactPath?.() ?? compiledArtifactPath()), "cli.js");
+  const executingImplementationRoot = dirname(realpathSync(resolve(executingEntryPath)));
+  const intendedCandidateRoot = dependencies.currentArtifactPath
+    ? resolve(dependencies.currentArtifactPath())
+    : executingImplementationRoot;
+  const identity: ReleasePromotionIdentity = { executingEntryPath, executingImplementationRoot, intendedCandidateRoot };
+  for (const root of [identity.executingImplementationRoot, identity.intendedCandidateRoot]) {
+    if (!existsSync(join(root, "build-meta.json"))) {
+      throw new Error(`Release promotion identity has no immutable metadata: ${root}`);
+    }
+    // Metadata claims are not proof: verify the actual artifact tree bytes.
+    assertArtifactContent(root);
+  }
+  const executing = readServiceBuild(identity.executingImplementationRoot);
+  const intended = readServiceBuild(identity.intendedCandidateRoot);
+  if (intended.buildId !== candidate.buildId || intended.contentSha256 !== candidate.contentSha256) {
+    throw new Error(
+      `Refusing stale CLI promotion: intended candidate ${intended.buildId} (${intended.contentSha256}) does not match selected candidate ${candidate.buildId} (${candidate.contentSha256}).`,
+    );
+  }
+  if (executing.buildId !== candidate.buildId || executing.contentSha256 !== candidate.contentSha256) {
+    throw new Error(
+      `Refusing stale CLI promotion: executing build ${executing.buildId} (${executing.contentSha256}) does not match candidate ${candidate.buildId} (${candidate.contentSha256}).`,
+    );
+  }
 }
 
 export function readServiceBuild(artifactPath: string): ServiceBuild {
@@ -1548,6 +1592,9 @@ async function upgrade(
   if (!previous) throw new Error(`No installed Kontrol service at ${paths.statePath}; run \`kontrol service install\` first.`);
   await withDeploymentLock(paths, "upgrade", async (_lock, deploymentId) => {
     const build = readServiceBuild(dependencies.currentArtifactPath?.() ?? compiledArtifactPath());
+    // Stale-release CLI invariant: reject before snapshots, unit writes or
+    // installed-pointer mutation when the executing CLI is not this candidate.
+    assertExecutingCliMatchesCandidate(dependencies, build);
     const upgradeComponents = readServiceComponents(env);
     requireTunnelReviewerWiring(upgradeComponents, env);
     // Gates before mutation: a rejected candidate leaves no trace.

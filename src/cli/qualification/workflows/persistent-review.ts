@@ -18,6 +18,7 @@ import {
   fetchLiveServerIdentity,
   flagValue,
   sleep,
+  createBudgetedMcpCaller,
 } from "../context.js";
 import {
   verifyPersistentReviewLoopCausalChain,
@@ -30,6 +31,7 @@ import {
   isRecoverableQualificationBlockerError,
 } from "../lifecycle.js";
 import { importQualificationReceipt } from "../receipt-import.js";
+import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 
 export {
   verifyPersistentReviewLoopCausalChain,
@@ -38,6 +40,8 @@ export {
 };
 
 export async function runQualifyPersistentReviewLoop(args: string[]): Promise<Record<string, unknown>> {
+  const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
+  const callBudgeted = createBudgetedMcpCaller(budget);
   const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? process.cwd());
   const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT;
   const keepOnFailure = args.includes("--keep-on-failure");
@@ -49,15 +53,15 @@ export async function runQualifyPersistentReviewLoop(args: string[]): Promise<Re
       : undefined;
   const timeoutMs = Number(flagValue(args, "--timeout-ms") ?? 600_000);
   const progress = new QualificationProgressReporter({ json: args.includes("--json") });
-  const { client, config } = await connectReviewerMcp();
+  const { client, config } = await connectReviewerMcp(budget);
   let qualificationWorkSessionId: string | undefined;
   let primaryError: unknown;
 
   try {
-    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    const opened = await callBudgeted(client, "open_workspace", { path: workspacePath });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
     if (!workspaceId) throw new Error("open_workspace returned no workspaceId");
-    const serverId = await fetchLiveServerIdentity(client, workspaceId, requestedProvider, {
+    const serverId = await fetchLiveServerIdentity(client, budget, workspaceId, requestedProvider, {
       conversationMode: requestedMode,
     });
 
@@ -68,7 +72,7 @@ export async function runQualifyPersistentReviewLoop(args: string[]): Promise<Re
       `When review feedback requests changes, update "${markerFile}" as requested and call submit_for_review again.`,
     ].join(" ");
 
-    const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
+    const dispatched = await callBudgeted(client, "submit_to_coding_agent", {
       task,
       workspaceId,
       dispatchIntent: "required_delegate",
@@ -142,7 +146,7 @@ export async function runQualifyPersistentReviewLoop(args: string[]): Promise<Re
       requestedMode,
     );
 
-    const finalIdentity = await fetchLiveServerIdentity(client, workspaceId, chain.webuiProvider, {
+    const finalIdentity = await fetchLiveServerIdentity(client, budget, workspaceId, chain.webuiProvider, {
       conversationMode: chain.conversationMode,
       settlementMode: chain.settlementMode === "reviewer_only" ? "reviewer_only" : "delivery_scoped_client",
       returnPathPrincipalId: chain.principalId,

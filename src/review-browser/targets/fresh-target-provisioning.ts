@@ -99,10 +99,17 @@ export function createFreshTargetProvisioning(
     });
     const targetId = typeof created.targetId === "string" ? created.targetId : "";
     if (!targetId) throw new BrowserReadinessError("browser_transport_failed");
+    // K-151-004: ownership identity is issued by the lifecycle authority,
+    // never constructed by the provisioning caller from a target ID.
+    const provisioning = lifecycleAuthority.createProvisioningTarget({
+      profileId: profile.id,
+      browserGeneration: profile.generation,
+      targetId,
+    });
     const attached = await chrome.cdp.send<{ sessionId?: string }>("Target.attachToTarget", { targetId, flatten: true });
     const sessionId = typeof attached.sessionId === "string" ? attached.sessionId : "";
     if (!sessionId) {
-      await lifecycleAuthority.disposeFailedProvisioningTarget(profile.id, targetId);
+      await lifecycleAuthority.disposeFailedProvisioningTarget(profile.id, targetId, undefined, provisioning.provisioningId);
       throw new BrowserReadinessError("browser_transport_failed");
     }
     let committed = false;
@@ -197,6 +204,7 @@ export function createFreshTargetProvisioning(
           deps.dispatchOutbox?.resumeSuspended(REVIEW_TURN_EVENT, "profileId", profile.id, AUTH_SUSPENSION_PREFIX);
         }
         committed = true;
+        lifecycleAuthority.markProvisioningTargetExposed(profile.id, targetId, "interactive");
         markOwnedTransient(profile.id, targetId);
         const finalTarget = { ...target, browserGeneration: profile.generation };
         return { provider, target: finalTarget, context: { ...context, browserGeneration: profile.generation }, driver, targetOwnership: "owned_transient" };
@@ -216,7 +224,7 @@ export function createFreshTargetProvisioning(
       throw new BrowserReadinessError(verifiedAuthentication.state === "verification_required" ? "verification_required" : "composer_unavailable");
     } finally {
       if (!committed) {
-        await lifecycleAuthority.disposeFailedProvisioningTarget(profile.id, targetId, sessionId);
+        await lifecycleAuthority.disposeFailedProvisioningTarget(profile.id, targetId, sessionId, provisioning.provisioningId);
       }
     }
   }

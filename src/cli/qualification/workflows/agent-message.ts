@@ -5,23 +5,26 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { openDatabase } from "../../../db/client.js";
 import { deriveAgentSubjectFingerprint } from "../../../qualification/runtime-qualification.js";
-import { callMcpTool, connectReviewerMcp, fetchLiveServerIdentity, flagValue, sleep } from "../context.js";
+import { callMcpTool, connectReviewerMcp, fetchLiveServerIdentity, flagValue, sleep, createBudgetedMcpCaller } from "../context.js";
 import { cleanupQualificationWorkSession } from "../lifecycle.js";
 import { importQualificationReceipt } from "../receipt-import.js";
+import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 
 export async function runQualifyAgentMessage(args: string[]): Promise<Record<string, unknown>> {
+  const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
+  const callBudgeted = createBudgetedMcpCaller(budget);
   const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
   const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
-  const { client, config } = await connectReviewerMcp();
+  const { client, config } = await connectReviewerMcp(budget);
   const createdSessionIds: string[] = [];
   let primaryError: unknown;
 
   try {
-    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    const opened = await callBudgeted(client, "open_workspace", { path: workspacePath });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
-    const serverId = await fetchLiveServerIdentity(client, workspaceId);
+    const serverId = await fetchLiveServerIdentity(client, budget, workspaceId);
 
-    const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
+    const dispatched = await callBudgeted(client, "submit_to_coding_agent", {
       task: "Run these shell commands in a SINGLE shell call using the narrow worker-control CLI (`KONTROL_WORKER_CONTROL_FILE` and `KONTROL_MCP_URL` are already set in your environment): 1) `MSG_JSON=$(kontrol worker ask --kind clarification_request --title \"Target environment\" --body \"Which environment should we target?\")` and extract `structuredContent.messageId` via node; 2) `REPLY_JSON=$(kontrol worker await-reply --message-id \"$MSG_ID\" --timeout-ms 120000)` and extract `structuredContent.replyId` and `structuredContent.replyRevision`; 3) `kontrol worker ack --reply-id \"$REPLY_ID\" --reply-revision \"$REPLY_REV\"`; then finish your turn immediately.",
       workspaceId,
       agentName,
@@ -37,7 +40,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
     let postedAt: string | undefined;
     let execution: Record<string, unknown> | undefined;
     while (Date.now() < deadline) {
-      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+      const snap = await callBudgeted(client, "get_work_session_snapshot", { sessionId: workSessionId });
       execution = snap.execution as Record<string, unknown> | undefined;
       const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
       const open = msgs.find((m) => m.status === "open");
@@ -50,7 +53,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
     }
     if (!messageId) throw new Error(`Worker did not post an agent message on ${workSessionId}`);
 
-    const resolved = await callMcpTool(client, "resolve_agent_message", {
+    const resolved = await callBudgeted(client, "resolve_agent_message", {
       sessionId: workSessionId,
       messageId,
       reply: "Use staging.",
@@ -62,7 +65,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
     const ackDeadline = Date.now() + 600_000;
     let acknowledged = false;
     while (Date.now() < ackDeadline) {
-      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+      const snap = await callBudgeted(client, "get_work_session_snapshot", { sessionId: workSessionId });
       execution = (snap.execution as Record<string, unknown> | undefined) ?? execution;
       const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
       const target = msgs.find((m) => m.messageId === messageId);
@@ -119,6 +122,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
     }
     await cleanupQualificationWorkSession({
       client,
+      budget,
       stateDir: config.stateDir,
       workSessionId,
       label: "agent-message-phase-1",
@@ -151,7 +155,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
 
     let sleepingResumeEvidence: Record<string, unknown> | undefined;
     if (targetAdvertisesSleepingResume || args.includes("--with-sleeping-resume")) {
-      const sleepDispatched = await callMcpTool(client, "submit_to_coding_agent", {
+      const sleepDispatched = await callBudgeted(client, "submit_to_coding_agent", {
         task: "Run this shell command using the narrow worker-control CLI (`KONTROL_WORKER_CONTROL_FILE` and `KONTROL_MCP_URL` are already set in your environment): on attempt 1, run `kontrol worker ask --kind clarification_request --resume-on-reply --title \"Sleeping resume region\" --body \"Which region for sleeping resume?\"`, then exit your turn immediately without running `kontrol worker await-reply` so ReplyDispatcher resumes you on attempt 2. When resumed on attempt 2 with the reviewer reply ID and revision in the continuation prompt, run `kontrol worker ack --reply-id <replyId> --reply-revision <replyRevision>` and finish your turn.",
         workspaceId,
         agentName,
@@ -165,7 +169,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
       let originalAttempt = 1;
       const sleepDeadline = Date.now() + 300_000;
       while (Date.now() < sleepDeadline) {
-        const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: sleepSessionId });
+        const snap = await callBudgeted(client, "get_work_session_snapshot", { sessionId: sleepSessionId });
         const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
         const open = msgs.find((m) => m.status === "open");
         if (open && typeof open.messageId === "string") {
@@ -176,7 +180,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
       }
       if (!sleepMsgId) throw new Error(`Sleeping-resume worker did not post a clarification on ${sleepSessionId}`);
 
-      const sleepResolved = await callMcpTool(client, "resolve_agent_message", {
+      const sleepResolved = await callBudgeted(client, "resolve_agent_message", {
         sessionId: sleepSessionId,
         messageId: sleepMsgId,
         reply: "Use us-central1.",
@@ -188,7 +192,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
       let sleepAcked = false;
       const sleepAckDeadline = Date.now() + 240_000;
       while (Date.now() < sleepAckDeadline) {
-        const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: sleepSessionId });
+        const snap = await callBudgeted(client, "get_work_session_snapshot", { sessionId: sleepSessionId });
         const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
         const target = msgs.find((m) => m.messageId === sleepMsgId);
         if (target?.replyStatus === "acknowledged") {
@@ -200,6 +204,7 @@ export async function runQualifyAgentMessage(args: string[]): Promise<Record<str
       if (!sleepAcked) throw new Error(`Sleeping-resume worker did not acknowledge reply ${sleepReplyId}`);
       await cleanupQualificationWorkSession({
         client,
+        budget,
         stateDir: config.stateDir,
         workSessionId: sleepSessionId,
         label: "agent-message-phase-2",

@@ -10,6 +10,7 @@ import {
   type QualificationAttemptInspection,
 } from "../qualification-progress.js";
 import { connectReviewerMcp, flagValue, loadQualificationConfig, sleep } from "./context.js";
+import { createQualificationRunBudget, resolveQualificationDeadlinePolicy, type QualificationRunBudget } from "./deadline-policy.js";
 
 export const TERMINAL_QUALIFICATION_SESSION_STATUSES = new Set([
   "completed",
@@ -143,10 +144,12 @@ export async function cleanupQualificationWorkSession(input: {
   workSessionId: string | undefined;
   label: string;
   timeoutMs?: number;
+  budget?: QualificationRunBudget;
 }): Promise<void> {
   const { client, stateDir, workSessionId, label } = input;
   if (!workSessionId) return;
-  const timeoutMs = input.timeoutMs ?? 30_000;
+  input.budget?.assertNotExpired("cleanup");
+  const timeoutMs = input.budget?.reserveCleanupMs() ?? input.timeoutMs ?? 30_000;
   const checkReleased = (): { terminal: boolean; leaseGone: boolean; status?: string } => {
     const db = openDatabase(stateDir);
     try {
@@ -201,6 +204,7 @@ export async function runQualifyResume(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<QualificationAttemptInspection> {
   const config = loadQualificationConfig(env);
+  const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
   const timeoutMs = Number(flagValue(args, "--timeout-ms") ?? 300_000);
   const progress = new QualificationProgressReporter({ json: args.includes("--json") });
   const initial = inspectQualificationAttempt(config.stateDir, workSessionId);
@@ -253,6 +257,7 @@ export async function runQualifyResolveDraft(
   recovered: Record<string, unknown>;
   resumed?: QualificationAttemptInspection;
 }> {
+  const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
   const initial = runQualifyInspect(queryId, env);
   if (!initial.found) throw new Error(initial.recommendedAction);
   const blockedTurn = [...initial.browserTurns].reverse().find((t) => t.state === "blocked_browser");
@@ -269,7 +274,7 @@ export async function runQualifyResolveDraft(
   if (inspectionEvidence.trim().length < 12) {
     throw new Error("--evidence '<concise inspection note (>=12 chars)>' is required for authorized draft recovery.");
   }
-  const { client } = await connectReviewerMcp();
+  const { client } = await connectReviewerMcp(budget);
   let recovered: Record<string, unknown>;
   try {
     const res = await client.callTool({
@@ -299,11 +304,14 @@ export async function runQualifyResolveDraft(
 
 export async function runQualifyCancel(
   workSessionId: string,
+  args: string[] = [],
 ): Promise<{ workSessionId: string; cancelled: boolean; inspection: QualificationAttemptInspection }> {
-  const { client, config } = await connectReviewerMcp();
+  const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
+  const { client, config } = await connectReviewerMcp(budget);
   try {
     await cleanupQualificationWorkSession({
       client,
+      budget,
       stateDir: config.stateDir,
       workSessionId,
       label: "qualify-cancel",

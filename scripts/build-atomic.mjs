@@ -225,6 +225,7 @@ try {
     "hermes-acp-entry.mjs",
     "execution-identity.mjs",
     "hermes-profile-projection.mjs",
+    "hermes-provider-credentials.mjs",
     "hermes-python-runtime.mjs",
     "hermes-stop-reason.mjs",
     "managed-agent-process.mjs",

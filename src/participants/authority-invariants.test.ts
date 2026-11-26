@@ -32,6 +32,7 @@ import {
   evaluateParticipantToolBoundary,
   PARTICIPANT_TOOL_AUTHORITY_CONTRACTS,
 } from "./tool-authority-contract.js";
+import { resolveProcessResource, resolveWorkspacePathResource } from "./resource-resolvers.js";
 import { PARTICIPANT_CAPABILITY_SET, type ParticipantCapability } from "./types.js";
 import { canParticipantAccessWorkspace } from "./workspace-authority.js";
 
@@ -675,6 +676,31 @@ try {
     });
     assert.equal(reassignedMut.allowed, false, `K-149-001: reassigned old worker MUST NOT invoke ${mutTool}`);
   }
+
+  // K-150-003: path resolution is authoritative even when a workspace ID is supplied.
+  const scopedPath = resolveWorkspacePathResource(db, "subdir/file.txt", ws1.id);
+  assert.equal(scopedPath.resolved, true, "a relative path inside the supplied workspace must resolve");
+  const escapingPath = resolveWorkspacePathResource(db, "../outside.txt", ws1.id);
+  assert.equal(escapingPath.resolved, false, "parent traversal out of the workspace must be denied");
+  const unknownWorkspace = resolveWorkspacePathResource(db, "file.txt", "ws-does-not-exist");
+  assert.equal(unknownWorkspace.resolved, false, "an unknown supplied workspace must be denied");
+  const derivedPath = resolveWorkspacePathResource(db, join(dir, "nested", "file.txt"), undefined);
+  assert.equal(derivedPath.resolved, true, "an absolute path under a known root must resolve without a supplied ID");
+
+  // K-151-006: process control is bound to the generation that launched it.
+  const processOwner = {
+    workspaceId: "ws-inv-1", workSessionId: "ws-inv-1", ownerId: "participant-1",
+    assignmentId: "assign-1", executionGeneration: 1,
+  };
+  const processBase = {
+    processSessionId: "proc-1",
+    suppliedWorkspaceId: "ws-inv-1",
+    suppliedWorkSessionId: "ws-inv-1",
+    lookup: () => processOwner,
+  } as const;
+  assert.equal(resolveProcessResource({ ...processBase, expectedAssignmentId: "assign-1", expectedExecutionGeneration: 1 }).resolved, true);
+  assert.equal(resolveProcessResource({ ...processBase, expectedAssignmentId: "assign-2", expectedExecutionGeneration: 1 }).resolved, false, "a different assignment must not inherit process control");
+  assert.equal(resolveProcessResource({ ...processBase, expectedAssignmentId: "assign-1", expectedExecutionGeneration: 2 }).resolved, false, "a newer generation must not inherit an older process");
 
   // (j) K-149-002: Missing required resource identifiers fail closed (open_workspace, read, poll_process, handoff_work_session)
   const missingOpenPath = evaluateParticipantToolBoundary({

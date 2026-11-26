@@ -99,6 +99,8 @@ export function createDatabaseIntegrityMonitor(
   let scanGenerationCounter = 0;
   let activeGeneration = 0;
   let activeChild: ChildProcess | undefined;
+  type TerminationOutcome = { confirmedExit: boolean; escalatedToSigkill: boolean };
+  let activeTermination: { generation: number; promise: Promise<TerminationOutcome> } | undefined;
   let activeScanRunning = false;
   let stopped = false;
   const activeTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -142,6 +144,7 @@ export function createDatabaseIntegrityMonitor(
     // the current generation's single-flight lock or child reference.
     if (generation !== activeGeneration) return;
     activeChild = undefined;
+    if (activeTermination?.generation === generation) activeTermination = undefined;
     activeScanRunning = false;
   };
 
@@ -183,7 +186,12 @@ export function createDatabaseIntegrityMonitor(
       try {
         child.kill("SIGTERM");
       } catch {
-        finish(true);
+        // A thrown signal request is NOT exit evidence. Only a positively absent
+        // process (or one already known to have exited) may release the fence.
+        const confirmedGone = child.pid === undefined
+          || child.exitCode !== null
+          || child.signalCode !== null;
+        finish(confirmedGone);
       }
     });
 
@@ -238,10 +246,17 @@ export function createDatabaseIntegrityMonitor(
       recordProjection(generation, startedAt, result);
     };
 
+    const terminateForGeneration = (): Promise<TerminationOutcome> => {
+      if (activeTermination?.generation === generation) return activeTermination.promise;
+      const promise = terminateAndAwaitExit(child);
+      activeTermination = { generation, promise };
+      return promise;
+    };
+
     const escalateTermination = (): void => {
       if (terminating) return;
       terminating = true;
-      void terminateAndAwaitExit(child).then(({ confirmedExit }) => {
+      void terminateForGeneration().then(({ confirmedExit }) => {
         clearTrackedTimer(scanDeadlineTimer);
         clearTrackedTimer(postIpcGraceTimer);
         if (confirmedExit) {
@@ -335,7 +350,10 @@ export function createDatabaseIntegrityMonitor(
     if (child) {
       child.removeAllListeners("message");
       child.removeAllListeners("error");
-      const { confirmedExit } = await terminateAndAwaitExit(child);
+      const termination = activeTermination?.generation === gen
+        ? activeTermination.promise
+        : terminateAndAwaitExit(child);
+      const { confirmedExit } = await termination;
       if (confirmedExit) {
         if (gen === activeGeneration) {
           databaseIntegrity.processLifecycle = "terminated_abnormally";

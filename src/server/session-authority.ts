@@ -314,6 +314,41 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
         agentId: workerClaims.agentId,
         ...requestLogFields(req, config),
       });
+      // K-150-008: the authoritative fence receipt is a durable event, not the
+      // operator journal. The id is deterministic so a retried probe cannot
+      // create a second, ambiguous authority record.
+      const probeCorrelationId = req.header("x-kontrol-fence-probe") ?? requestId ?? randomUUID();
+      const fenceEventId = `worker_fence_${createHash("sha256")
+        .update(`${workerClaims.workSessionId}|${workerClaims.runId}|${workerClaims.attemptNumber}|${probeCorrelationId}`)
+        .digest("hex").slice(0, 32)}`;
+      const fencePayload = {
+        event: "worker_attempt_token_fenced",
+        workSessionId: workerClaims.workSessionId,
+        runId: workerClaims.runId,
+        attemptNumber: workerClaims.attemptNumber,
+        agentId: workerClaims.agentId,
+        principalId: workerClaims.agentId,
+        operation: "worker_attempt_token_validation",
+        rejectionCode: "worker_attempt_token_fenced",
+        probeCorrelationId,
+        requestId,
+        observedAt: new Date().toISOString(),
+      };
+      try {
+        // K-151-009: use the canonical event store so durable sequencing,
+        // subscriber notification and idempotent replay are preserved.
+        deps.eventStore.appendEvent({
+          id: fenceEventId,
+          type: "worker.attempt_token_fenced",
+          sessionId: workerClaims.workSessionId,
+          payload: fencePayload,
+        }, { publish: true });
+      } catch (error) {
+        logEvent(config.logging, "warn", "worker_fence_event_persistence_failed", {
+          requestId,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+      }
       workerClaims = undefined;
     }
   }

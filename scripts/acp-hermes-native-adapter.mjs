@@ -26,6 +26,7 @@ import { formatHermesAcpAttempts, hermesAcpCandidates, selectHermesAcpEntry } fr
 import { classifyHermesStopReason } from "./lib/hermes-stop-reason.mjs";
 import { hermesPythonRuntimeRootFor, isSystemHermesPath } from "./lib/hermes-python-runtime.mjs";
 import { parseHermesModelConfig, projectHermesProfile } from "./lib/hermes-profile-projection.mjs";
+import { buildWorkerReadiness, createProviderCredentialSource, inspectProviderCredential, resolveProviderCredentialEnvironment, resolveProviderCredentialGrant } from "./lib/hermes-provider-credentials.mjs";
 import { acknowledgeAdapterDispatchReceipt, adapterDispatchFingerprint, findAdapterDispatchReceipt, isTerminalAdapterDispatchStatus, loadAdapterDispatchReceipts, reconcileAdapterDispatchReceipts, recordAdapterDispatchReceipt } from "./lib/adapter-dispatch-receipts.mjs";
 const readOnlyModuleUrl = process.env.KONTROL_ARTIFACT_PATH
   ? pathToFileURL(resolve(process.env.KONTROL_ARTIFACT_PATH, "read-only-execution.mjs"))
@@ -227,6 +228,50 @@ function effectiveProviderProfile(sessionHome) {
   const text = readFileSync(join(sessionHome, "config.yaml"), "utf8");
   const { provider, model } = parseHermesModelConfig(text);
   return { provider, model, configSha256: providerConfigFingerprint(sessionHome) };
+}
+const providerCredentialSource = createProviderCredentialSource();
+function currentProviderName(sessionHome) {
+  try { return effectiveProviderProfile(sessionHome ?? resolveHermesProfileSource())?.provider; } catch { return undefined; }
+}
+/**
+ * K-151-001: confined launches never place credential VALUES in Bubblewrap
+ * arguments. The value goes to a 0600 read-only bind mount and a trusted
+ * bootstrap reads it immediately before spawning the inference client.
+ */
+function projectConfinedProviderCredential(run, executionMode) {
+  const grant = resolveProviderCredentialGrant({
+    provider: currentProviderName(run.hermesSessionHome),
+    executionMode,
+    source: providerCredentialSource,
+  });
+  if (grant.protectedCredentials.length === 0) return { env: {}, bindFiles: [] };
+  if (grant.protectedCredentials.length !== 1) {
+    throw Object.assign(new Error("Multiple provider credentials cannot be projected into one confined launch."), { code: "provider_credential_unavailable" });
+  }
+  const entry = grant.protectedCredentials[0];
+  if (!/^[A-Z][A-Z0-9_]{0,127}$/.test(entry.envVar)) {
+    throw Object.assign(new Error("Unsafe provider credential variable name."), { code: "provider_credential_unavailable" });
+  }
+  const dir = join(run.readOnlyRuntimeProjection, "provider-credentials");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const hostPath = join(dir, entry.envVar);
+  writeFileSync(hostPath, entry.value, { mode: 0o600, encoding: "utf8" });
+  const sandboxPath = `/opt/kontrol/provider-credentials/${entry.envVar}`;
+  return {
+    env: {
+      KONTROL_PROVIDER_CREDENTIAL_ENV_VAR: entry.envVar,
+      KONTROL_PROVIDER_CREDENTIAL_FILE: sandboxPath,
+    },
+    bindFiles: [{ source: hostPath, target: sandboxPath }],
+  };
+}
+
+function hermesProviderCredentialEnv(run, executionMode) {
+  return resolveProviderCredentialEnvironment({
+    provider: currentProviderName(run.hermesSessionHome),
+    executionMode,
+    source: providerCredentialSource,
+  });
 }
 const active = new Map();
 const ownedProcesses = new Map();
@@ -439,7 +484,14 @@ async function handle(req, res) {
     } catch {
       providerProfile = { configured: false };
     }
-    const ready = reconciliationComplete && !degraded && !shuttingDown && !providerQualificationMismatch;
+    const providerCredential = inspectProviderCredential({ provider: providerProfile?.provider ?? undefined, source: providerCredentialSource });
+    const transportReady = reconciliationComplete && !shuttingDown;
+    const workerReadiness = buildWorkerReadiness({
+      transportReady,
+      runtimeReady: !degraded && !providerQualificationMismatch,
+      credential: providerCredential,
+    });
+    const ready = workerReadiness.dispatchable;
     return writeJson(res, ready ? 200 : 503, {
       ok: ready,
       ready,
@@ -455,6 +507,7 @@ async function handle(req, res) {
       ...(adapterBuildIdentity.contentSha256 ? { contentSha256: adapterBuildIdentity.contentSha256 } : {}),
       ...(adapterBuildIdentity.artifactPath ? { artifactPath: adapterBuildIdentity.artifactPath } : {}),
       providerProfile: providerProfile ?? { configured: false },
+      workerReadiness,
       executionCapabilities: {
         read_only_audit: {
           supported: true,
@@ -566,6 +619,15 @@ async function handle(req, res) {
   }
   if (body.smoke_test) {
     return writeJson(res, 202, { run_id: "hermes-native-smoke", smoke_test: true, native: true, accepted: true, status: "completed" });
+  }
+  // K-150-001: fail fast, before any resource is acquired, when the configured provider has no usable credential.
+  const credentialPreflight = buildWorkerReadiness({
+    transportReady: true,
+    runtimeReady: !degraded,
+    credential: inspectProviderCredential({ provider: currentProviderName(), source: providerCredentialSource }),
+  });
+  if (!credentialPreflight.dispatchable) {
+    return writeJson(res, 503, { error: { code: credentialPreflight.blockerCode, message: `Worker admission blocked: ${credentialPreflight.blockerCode}.` } });
   }
   const task = extractTask(body.input);
   if (!task.trim()) {
@@ -823,6 +885,10 @@ async function handle(req, res) {
       const sandboxBindFiles = workerControlFile
         ? [...hermesRuntimeBindFiles, { source: workerControlFile, target: "/opt/kontrol/worker-control/credential" }]
         : hermesRuntimeBindFiles;
+      const credentialProjection = projectConfinedProviderCredential(
+        run,
+        run.execution.networkPolicy === "host" ? "host_network" : "read_only_no_network",
+      );
       const configuredToolchains = (process.env.KONTROL_VERIFY_TOOLCHAIN_PATHS ?? "").split(delimiter).filter(Boolean).map((path) => resolve(path));
       const pythonUsesSystemRuntime = pythonExecutable.startsWith("/usr/") || pythonExecutable.startsWith("/bin/");
       run.readOnlySandbox = buildReadOnlySandboxCommand({
@@ -835,6 +901,7 @@ async function handle(req, res) {
         args: ["/opt/kontrol/hermes-runtime/hermes-native-runner.py"],
         env: {
           ...readOnlyWorkerEnvironment(process.env),
+          ...credentialProjection.env,
           HERMES_AGENT_ROOT: "/opt/kontrol/hermes-runtime",
           HERMES_HOME: run.hermesSessionHome ? "/opt/kontrol/hermes-session" : "/tmp/home/.hermes",
           ...(hermesPythonRuntimeRoot ? { PYTHONHOME: hermesPythonRuntimeRoot } : {}),
@@ -870,7 +937,7 @@ async function handle(req, res) {
           { source: run.readOnlyRuntimeProjection, target: "/opt/kontrol/hermes-runtime" },
           { source: HERMES_ACP_PYTHON_SITE_ROOT, target: "/opt/kontrol/hermes-python-packages" },
         ],
-        bindFiles: sandboxBindFiles,
+        bindFiles: [...sandboxBindFiles, ...credentialProjection.bindFiles],
       });
       run.readOnlyBindMounts = [
         { source: run.readOnlyRuntimeProjection, target: "/opt/kontrol/hermes-runtime" },
@@ -977,6 +1044,9 @@ async function handle(req, res) {
       if (error?.code === "sandbox_unavailable") {
         return writeJson(res, 503, { error: { code: "sandbox_unavailable", message: error.message } });
       }
+      if (error?.code === "provider_credential_unavailable") {
+        return writeJson(res, 503, { error: { code: "provider_credential_unavailable", message: error.message } });
+      }
       throw error;
     }
   }
@@ -986,6 +1056,7 @@ async function handle(req, res) {
     args: run.readOnlySandbox?.args ?? [RUNNER],
     env: run.readOnlySandbox?.env ?? {
       ...safeEnv(),
+      ...hermesProviderCredentialEnv(run, "interactive_native"),
       HERMES_AGENT_ROOT,
       ...(run.hermesSessionHome ? { HERMES_HOME: run.hermesSessionHome } : {}),
       PYTHONDONTWRITEBYTECODE: "1",

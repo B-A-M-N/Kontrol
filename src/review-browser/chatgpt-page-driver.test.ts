@@ -87,7 +87,7 @@ function makeMockCdp(state: MockPageState) {
         // combined composer + send control inspection (K-148-004/005)
         if (expr.includes("send_control_obstructed")) {
           if (!state.composerReady) return { result: { value: { ok: false, reason: "composer_disabled", text: insertedText } } };
-          return { result: { value: state.sendReady ? { ok: true, x: 42, y: 84, hidden: false, text: insertedText } : { ok: false, reason: "send_control_ambiguous", text: insertedText } } };
+          return { result: { value: state.sendReady ? { ok: true, x: 42, y: 84, hidden: false, documentVisibility: "visible", conversationUrl: state.url, text: insertedText } : { ok: false, reason: "send_control_ambiguous", text: insertedText } } };
         }
         // composer preparation
         if (expr.includes("composer_not_unique")) {
@@ -99,7 +99,7 @@ function makeMockCdp(state: MockPageState) {
         }
         // send button coordinates
         if (expr.includes("send-button")) {
-          return { result: { value: state.sendReady ? { ok: true, x: 42, y: 84, hidden: false, text: insertedText } : { ok: false } } };
+          return { result: { value: state.sendReady ? { ok: true, x: 42, y: 84, hidden: false, documentVisibility: "visible", conversationUrl: state.url, text: insertedText } : { ok: false } } };
         }
         // post-send acceptance observer
         if (expr.includes("new Promise(resolve")) {

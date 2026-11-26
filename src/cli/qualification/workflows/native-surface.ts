@@ -22,6 +22,7 @@ import {
   flagValue,
   loadQualificationConfig,
   sleep,
+  createBudgetedMcpCaller,
 } from "../context.js";
 import {
   cleanupQualificationWorkSession,
@@ -123,6 +124,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
   const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
   const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
   const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
+  const callBudgeted = createBudgetedMcpCaller(budget);
   const config = loadQualificationConfig();
   const reviewerSecret = process.env.KONTROL_ACP_REVIEWER_SECRET || config.acpReviewerSecret;
   if (!reviewerSecret) throw new Error("KONTROL_ACP_REVIEWER_SECRET is required for live native-surface qualification.");
@@ -167,11 +169,11 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       throw new Error(`Non-native client B unexpectedly received ${NATIVE_SURFACE_DISPATCH_TOOL}`);
     }
 
-    const opened = await callMcpTool(clientA, "open_workspace", { path: workspacePath });
+    const opened = await callBudgeted(clientA, "open_workspace", { path: workspacePath });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
-    const serverId = await fetchLiveServerIdentity(clientA, workspaceId);
+    const serverId = await fetchLiveServerIdentity(clientA, budget, workspaceId);
 
-    const dispatched = await callMcpTool(clientA, "submit_to_coding_agent", {
+    const dispatched = await callBudgeted(clientA, "submit_to_coding_agent", {
       task: "Run these shell commands in a SINGLE shell call using the narrow worker-control CLI (`KONTROL_WORKER_CONTROL_FILE` and `KONTROL_MCP_URL` are already set in your environment): 1) `MSG_JSON=$(kontrol worker ask --kind clarification_request --title \"Native surface check\" --body \"Confirm native-surface check?\")` and extract `structuredContent.messageId` via node; 2) `REPLY_JSON=$(kontrol worker await-reply --message-id \"$MSG_ID\" --timeout-ms 120000)` and extract `structuredContent.replyId` and `structuredContent.replyRevision`; 3) `kontrol worker ack --reply-id \"$REPLY_ID\" --reply-revision \"$REPLY_REV\"`; then finish your turn immediately.",
       workspaceId,
       agentName,
@@ -188,7 +190,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     let snapRunId: string | undefined;
     const deadline = Date.now() + 300_000;
     while (Date.now() < deadline) {
-      const snap = await callMcpTool(clientA, "get_work_session_snapshot", { sessionId: workSessionId });
+      const snap = await callBudgeted(clientA, "get_work_session_snapshot", { sessionId: workSessionId });
       execution = snap.execution as Record<string, unknown> | undefined;
       if (typeof snap.runId === "string") snapRunId = snap.runId;
       const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
@@ -202,8 +204,8 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     if (!messageId) throw new Error(`Worker did not post clarification message on ${workSessionId}`);
 
     const [eventsA, eventsB] = await Promise.all([
-      callMcpTool(clientA, "await_work_session_events", { sessionId: workSessionId, afterSeq: 0, timeoutMs: 2_000 }),
-      callMcpTool(clientB, "await_work_session_events", { sessionId: workSessionId, afterSeq: 0, timeoutMs: 2_000 }),
+      callBudgeted(clientA, "await_work_session_events", { sessionId: workSessionId, afterSeq: 0, timeoutMs: 2_000 }),
+      callBudgeted(clientB, "await_work_session_events", { sessionId: workSessionId, afterSeq: 0, timeoutMs: 2_000 }),
     ]);
     const actionsA = (eventsA.nativeSurfaceActions as NativeSurfaceAction[] | undefined) ?? [];
     if (actionsA.length === 0) throw new Error("Client A did not receive projected nativeSurfaceActions");
@@ -253,7 +255,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       : typeof eventsA.lastSeq === "number"
         ? eventsA.lastSeq
         : 0;
-    await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
+    await callBudgeted(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
       hostAction: {
         action: "kontrol.reviewer.note",
         text: rawControlNote,
@@ -262,7 +264,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       workspaceId,
       clientMutationId: `qualify-ns-sanitize-${Date.now()}`,
     });
-    const noteEvents = await callMcpTool(clientA, "await_work_session_events", {
+    const noteEvents = await callBudgeted(clientA, "await_work_session_events", {
       sessionId: workSessionId,
       afterSeq: lastCursorBeforeNote,
       timeoutMs: 2_000,
@@ -286,7 +288,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       throw new Error(`Projected nativeSurfaceAction failed terminal sanitization check: ${JSON.stringify(sanitizedText)}`);
     }
 
-    const replyRes = await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
+    const replyRes = await callBudgeted(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
       hostAction: {
         action: "kontrol.message.reply",
         agent: agentName,
@@ -304,7 +306,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     const ackDeadline = budget.phaseDeadlineMs("execution");
     while (budget.nowMs() < ackDeadline) {
       budget.assertNotExpired("execution");
-      const snap = await callMcpTool(clientA, "get_work_session_snapshot", { sessionId: workSessionId }, { budget, phase: "execution" });
+      const snap = await callBudgeted(clientA, "get_work_session_snapshot", { sessionId: workSessionId }, { phase: "execution" });
       const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
       if (msgs.find((m) => m.messageId === messageId)?.replyStatus === "acknowledged") {
         acked = true;
@@ -371,7 +373,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
 
     const approvalProbe = `kontrol-native-surface-policy-${Date.now()}`;
     const approvalCommand = `printf '%s\\n' '${approvalProbe}'`;
-    const effectivePolicy = await callMcpTool(clientA, "describe_effective_policy", {
+    const effectivePolicy = await callBudgeted(clientA, "describe_effective_policy", {
       workspaceId,
       tool: "bash",
       command: approvalCommand,
@@ -396,7 +398,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       throw new Error(classifiedBash.message);
     }
     const approvalId = classifiedBash.approvalId;
-    const wsPoll = await callMcpTool(clientA, "await_workspace_events", {
+    const wsPoll = await callBudgeted(clientA, "await_workspace_events", {
       workspaceId,
       afterSeq: workspaceCursorBeforeApproval,
       timeoutMs: 0,
@@ -412,7 +414,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     if (!pres?.workspaceId || !pres.reviewerContextId || !pres.deliveryCorrelationId) {
       throw new Error(`approval.open for ${approvalId} is missing presentation metadata`);
     }
-    const presented = await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
+    const presented = await callBudgeted(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
       hostAction: {
         action: "kontrol.approval.present",
         approvalId,
@@ -425,7 +427,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     });
     const presCorrId = String((presented.presentation as Record<string, unknown> | undefined)?.presentationCorrelationId ?? "");
     if (!presCorrId) throw new Error("kontrol.approval.present did not return presentationCorrelationId");
-    await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
+    await callBudgeted(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
       hostAction: {
         action: "kontrol.approval.acknowledge",
         approvalId,
@@ -437,7 +439,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       },
       workspaceId,
     });
-    await callMcpTool(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
+    await callBudgeted(clientA, NATIVE_SURFACE_DISPATCH_TOOL, {
       hostAction: {
         action: "tui.select_permission",
         agent: agentName,
@@ -451,7 +453,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       workspaceId,
       clientMutationId: `qualify-ns-approve-${Date.now()}`,
     });
-    const approvalStatusAfter = await callMcpTool(clientA, "get_approval_status", { approvalId });
+    const approvalStatusAfter = await callBudgeted(clientA, "get_approval_status", { approvalId });
     const effectiveApprovalStatus =
       (approvalStatusAfter.approval as Record<string, unknown> | undefined)?.status
       ?? approvalStatusAfter.status;
@@ -463,7 +465,7 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
 
     const clientA2 = await makeClient(`qualify-ns-a2-${Date.now()}`, true);
     try {
-      const replay = await callMcpTool(clientA2, "await_work_session_events", { sessionId: workSessionId, afterSeq: 0, timeoutMs: 2_000 });
+      const replay = await callBudgeted(clientA2, "await_work_session_events", { sessionId: workSessionId, afterSeq: 0, timeoutMs: 2_000 });
       const replayActions = (replay.nativeSurfaceActions as NativeSurfaceAction[] | undefined) ?? [];
       const store = new NativeSurfaceStore();
       store.applyMany(replayActions);

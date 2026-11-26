@@ -17,7 +17,7 @@ import { loadKontrolFiles } from "../../../user-config.js";
 import { deriveAgentSubjectFingerprint } from "../../../qualification/runtime-qualification.js";
 import { QualificationProgressReporter } from "../../qualification-progress.js";
 import {
-  callMcpTool,
+  createBudgetedMcpCaller,
   claimPendingReviewHandoffIfPresent,
   connectReviewerMcp,
   fetchLiveServerIdentity,
@@ -79,9 +79,10 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
   const expectedModel = flagValue(args, "--model") ?? process.env.KONTROL_HERMES_EXPECTED_MODEL;
   const deadlinePolicy = resolveQualificationDeadlinePolicy(args);
   const budget = createQualificationRunBudget(deadlinePolicy);
-  const submissionTimeoutMs = Math.min(deadlinePolicy.executionMs, budget.remainingMs());
-  const settlementTimeoutMs = Math.min(deadlinePolicy.reviewMs, budget.remainingMs());
-  const { client, config } = await connectReviewerMcp();
+  const callBudgeted = createBudgetedMcpCaller(budget);
+  const submissionAllowance = () => Math.min(deadlinePolicy.executionMs, budget.callTimeoutMs());
+  const settlementAllowance = () => Math.min(deadlinePolicy.reviewMs, budget.callTimeoutMs());
+  const { client, config } = await connectReviewerMcp(budget);
   let qualificationWorkSessionId: string | undefined;
   let primaryError: unknown;
 
@@ -90,7 +91,7 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       agentName,
       ...(webuiSupervised ? { provider: webuiProvider, settlementMode: webuiSettlementMode } : {}),
     });
-    const discovered = await callMcpTool(client, "discover_agents", {});
+    const discovered = await callBudgeted(client, "discover_agents", {});
     const agentList = (discovered.agents ?? discovered.data ?? discovered) as Array<Record<string, unknown>> | undefined;
     const candidate = Array.isArray(agentList)
       ? agentList.find((a) => a.name === agentName || a.id === agentName)
@@ -103,11 +104,12 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
     }
 
     progress.emit("workspace", "started", `Opening disposable qualification workspace ${workspacePath}`, { agentName });
-    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    const opened = await callBudgeted(client, "open_workspace", { path: workspacePath });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
     if (!workspaceId) throw new Error("open_workspace did not return a workspaceId");
     const serverId = await fetchLiveServerIdentity(
       client,
+      budget,
       workspaceId,
       webuiSupervised ? webuiProvider : undefined,
       webuiSupervised ? {
@@ -148,7 +150,7 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       agentName,
       ...(webuiSupervised ? { provider: webuiProvider, settlementMode: webuiSettlementMode } : {}),
     });
-    const dispatched = await callMcpTool(client, "submit_to_coding_agent", {
+    const dispatched = await callBudgeted(client, "submit_to_coding_agent", {
       task: firstTask,
       taskKind: "implementation",
       workspaceId,
@@ -195,11 +197,12 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
 
     const first = await waitForQualificationSubmission({
       client,
+      budget,
       workspaceId,
       workSessionId,
       agentName,
       submissionNumber: 1,
-      timeoutMs: submissionTimeoutMs,
+      timeoutMs: submissionAllowance(),
       progress,
     });
     const submission1 = first.sub;
@@ -219,7 +222,7 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       );
     }
 
-    const review1 = await callMcpTool(client, "get_review_submission", { sessionId: workSessionId });
+    const review1 = await callBudgeted(client, "get_review_submission", { sessionId: workSessionId });
     const firstSubmissionId = String(review1.submissionId ?? submission1.submissionId ?? "");
     if (!firstSubmissionId) throw new Error("Submission #1 is missing submissionId");
     const firstEpoch = Number(review1.reviewEpoch ?? submission1.reviewEpoch ?? 1);
@@ -235,13 +238,13 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
         provider: webuiProvider,
         settlementMode: webuiSettlementMode,
         expectedCount: 1,
-        timeoutMs: settlementTimeoutMs,
+        timeoutMs: settlementAllowance(),
         progress,
       });
       firstSettlementCommit = commitsAfterRound1[0];
     } else {
-      await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, firstSubmissionId, firstEpoch);
-      const claimedSnap1 = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+      await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, firstSubmissionId, firstEpoch, budget, undefined);
+      const claimedSnap1 = await callBudgeted(client, "get_work_session_snapshot", { sessionId: workSessionId });
       const reviewerActions = (claimedSnap1.reviewerActions ?? {}) as Record<string, { enabled?: boolean }>;
       for (const action of ["approve", "requestChanges", "reject"]) {
         if (reviewerActions[action]?.enabled !== true) {
@@ -251,7 +254,7 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       if (reviewerActions.handoff?.enabled !== false) {
         throw new Error("standalone handoff action must be fenced while awaiting review without changes_requested");
       }
-      await callMcpTool(client, "provide_review_feedback", {
+      await callBudgeted(client, "provide_review_feedback", {
         sessionId: workSessionId,
         submissionId: firstSubmissionId,
         diffSha256: String(review1.diffSha256 ?? submission1.diffSha256 ?? ""),
@@ -265,11 +268,12 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
 
     const second = await waitForQualificationSubmission({
       client,
+      budget,
       workspaceId,
       workSessionId,
       agentName,
       submissionNumber: 2,
-      timeoutMs: submissionTimeoutMs,
+      timeoutMs: submissionAllowance(),
       progress,
       approveFixturePermissions: { fixtureContract, resolvedPermissionIds, approvedAgentPermissions },
     });
@@ -285,7 +289,7 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       throw new Error(`Continuation execution identity drifted (turn1=${JSON.stringify(exec1)}, turn2=${JSON.stringify(exec2)})`);
     }
 
-    const review2 = await callMcpTool(client, "get_review_submission", { sessionId: workSessionId });
+    const review2 = await callBudgeted(client, "get_review_submission", { sessionId: workSessionId });
     const patch2 = String(review2.patch ?? "");
     if (!/add\(a,\s*b\)/.test(patch2) || !/a\s*\+\s*b/.test(patch2)) {
       throw new Error(`Submission #2 diff does not contain the expected add(a, b) fix:\n${patch2}`);
@@ -304,19 +308,19 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
         provider: webuiProvider,
         settlementMode: webuiSettlementMode,
         expectedCount: 2,
-        timeoutMs: settlementTimeoutMs,
+        timeoutMs: settlementAllowance(),
         progress,
       });
       secondSettlementCommit = commitsAfterRound2[1];
       const approveDeadline = Date.now() + 60_000;
       while (Date.now() < approveDeadline) {
-        const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+        const snap = await callBudgeted(client, "get_work_session_snapshot", { sessionId: workSessionId });
         if (snap.status === "approved") break;
         await sleep(1_500);
       }
     } else {
-      await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, secondReviewSubId, secondEpoch);
-      await callMcpTool(client, "provide_review_feedback", {
+      await claimPendingReviewHandoffIfPresent(client, config.stateDir, workSessionId, secondReviewSubId, secondEpoch, budget, undefined);
+      await callBudgeted(client, "provide_review_feedback", {
         sessionId: workSessionId,
         submissionId: secondReviewSubId,
         diffSha256: String(review2.diffSha256 ?? second.sub.diffSha256 ?? ""),
@@ -326,7 +330,7 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
       });
     }
 
-    const final = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+    const final = await callBudgeted(client, "get_work_session_snapshot", { sessionId: workSessionId });
     if (final.status !== "approved") throw new Error(`Expected approved terminal status, got ${String(final.status)}`);
     const latestSub = final.latestSubmission as Record<string, unknown> | undefined;
     if (latestSub?.status !== "reviewed") throw new Error(`Expected latestSubmission.status === 'reviewed', got ${String(latestSub?.status)}`);

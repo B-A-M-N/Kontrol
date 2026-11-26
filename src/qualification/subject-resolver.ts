@@ -91,6 +91,8 @@ export function resolveQualificationSubject(input: {
   kind: QualificationKind;
   latestReceipt?: QualificationReceipt;
   subjectOverride?: string;
+  /** Explicit execution mode for reviewed_task_real_agent subject derivation. */
+  executionMode?: "direct_reviewer" | "webui_supervised";
 }): ResolvedQualificationSubject {
   const { db, registry, aliveWorkers, buildId, workspaceAppBuildId, toolSurfaceVersion, context, kind, latestReceipt } = input;
 
@@ -225,8 +227,10 @@ export function resolveQualificationSubject(input: {
     return undefined;
   })();
   const targetMeta = targetWorker ? registry.getAgentAdapterMetadata(targetWorker.id) : undefined;
-  const requireWebUiReviewedMode = kind === "reviewed_task_real_agent"
-    && (context.reviewedTaskMode === "webui_supervised" || context.deploymentProfile === "webui_supervised");
+  const contextRequiresWebUi = context.reviewedTaskMode === "webui_supervised"
+    || context.deploymentProfile === "webui_supervised";
+  const reviewedMode = input.executionMode ?? (contextRequiresWebUi ? "webui_supervised" : "direct_reviewer");
+  const requireWebUiReviewedMode = kind === "reviewed_task_real_agent" && reviewedMode === "webui_supervised";
 
   const agentInput = {
     buildId,
@@ -236,14 +240,18 @@ export function resolveQualificationSubject(input: {
     provider: targetMeta?.provider,
     model: targetMeta?.model,
     providerConfigSha256: targetMeta?.providerConfigSha256,
-    ...(requireWebUiReviewedMode
+    ...(kind === "reviewed_task_real_agent"
       ? {
-          executionMode: "webui_supervised" as const,
-          reviewerProvider: context.webuiProvider,
-          deliveryTransport: "native_cdp",
-          settlementMode: context.webuiSettlementMode,
-          authenticatedReturnPathPrincipal: context.webuiReturnPathPrincipalId,
-          connectorIdentity: context.webuiConnectorIdentity,
+          executionMode: reviewedMode,
+          ...(requireWebUiReviewedMode
+            ? {
+                reviewerProvider: context.webuiProvider,
+                deliveryTransport: "native_cdp",
+                settlementMode: context.webuiSettlementMode,
+                authenticatedReturnPathPrincipal: context.webuiReturnPathPrincipalId,
+                connectorIdentity: context.webuiConnectorIdentity,
+              }
+            : {}),
         }
       : {}),
   };

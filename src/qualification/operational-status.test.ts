@@ -445,16 +445,19 @@ try {
   // 10. K-149-006: Monotonic QualificationRunBudget enforces bounded phase & call timeouts across phases
   let fakeClock = 1_000;
   const budget = createQualificationRunBudget(
-    resolveQualificationDeadlinePolicy(["--timeout-ms", "15000", "--settlement-timeout-ms", "10000", "--absolute-timeout-ms", "20000"]),
+    resolveQualificationDeadlinePolicy(
+      ["--timeout-ms", "15000", "--settlement-timeout-ms", "10000", "--absolute-timeout-ms", "20000"],
+      { KONTROL_QUALIFY_CLEANUP_TIMEOUT_MS: "5000" },
+    ),
     () => fakeClock,
   );
-  // absolute = max(execution + review, requested) = 25_000
-  assert.equal(budget.remainingMs(), 25_000);
+  // absolute = max(execution + review + cleanup, requested) = 30_000
+  assert.equal(budget.remainingMs(), 30_000);
   assert.equal(budget.phaseDeadlineMs("execution"), 16_000);
-  fakeClock = 25_000;
+  fakeClock = 30_000;
   assert.equal(budget.remainingMs(), 1_000);
   assert.equal(budget.callTimeoutMs(60_000), 1_000, "K-149-006: call timeout must clamp to remaining absolute budget");
-  fakeClock = 26_001;
+  fakeClock = 31_001;
   assert.throws(() => budget.assertNotExpired("review"), /absolute deadline.*exhausted/i);
 
   // 11. K-149-007: Typed stale-cancellation fence classifier rejects generic auth/malformed/5xx and accepts specific cancellation rejections

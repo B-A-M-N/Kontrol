@@ -24,7 +24,12 @@ import { SqliteWorkspaceStore } from "../workspace-store.js";
 import type { CdpClient } from "./cdp-client.js";
 import { Script } from "node:vm";
 import { ChatGptPageDriver } from "./chatgpt-page-driver.js";
-import { buildComposerSendInspectionExpression, inspectComposerDraft } from "./chatgpt/composer-observer.js";
+import {
+  buildComposerSendInspectionExpression,
+  inspectComposerDraft,
+  observeFinalPreSendSnapshot,
+} from "./chatgpt/composer-observer.js";
+import { parseFinalPreSendSnapshot } from "./chatgpt/final-observation.js";
 import { observeComposerDraft } from "./draft-observation.js";
 import { createReviewerTurnDispatcher } from "./dispatch/dispatcher.js";
 import { promptNormalizedSha256 } from "./prompt-digest.js";
@@ -112,7 +117,7 @@ function makeSurfaceCdp(surface: MockBrowserSurface): CdpClient {
           if (surface.sendState === "ambiguous") return { result: { value: { ok: false, reason: "send_control_ambiguous", text: surface.composerText } } };
           if (surface.sendState === "obstructed") return { result: { value: { ok: false, reason: "send_control_obstructed", text: surface.composerText } } };
           if (surface.sendState === "disabled") return { result: { value: { ok: false, reason: "send_control_disabled", text: surface.composerText } } };
-          return { result: { value: { ok: true, x: 500, y: 400, hidden: surface.hidden, text: surface.composerText } } };
+          return { result: { value: { ok: true, x: 500, y: 400, hidden: surface.hidden, documentVisibility: surface.hidden ? "hidden" : "visible", conversationUrl: surface.url, text: surface.composerText } } };
         }
         if (expr.includes("e.focus()")) {
           if (surface.composerText.trim()) {
@@ -745,6 +750,44 @@ try {
     console.log("PASS B15: K-148-004/K-149-004 pre-send & onBeforeSend mutations rejected with zero Send clicks; post-dispatch failure preserves uncertainty");
   }
 
+  // ── B15b (K-150-005): final observation requires explicit visibility and exact conversation identity.
+  {
+    const makeObsCdp = (value: Record<string, unknown>): CdpClient => ({
+      async send(method: string) {
+        if (method === "Runtime.evaluate") return { result: { value } };
+        return {};
+      },
+    } as unknown as CdpClient);
+    const valid = { ok: true, x: 20, y: 30, hidden: false, documentVisibility: "visible", conversationUrl: "https://chatgpt.com/c/conv_b15b", text: "KONTROL_B15B" };
+    const noVisibility: Record<string, unknown> = { ...valid };
+    delete noVisibility.documentVisibility;
+    const missing = await observeFinalPreSendSnapshot(makeObsCdp(noVisibility), "s-b15b", "KONTROL_B15B", "att-b15b");
+    assert.equal(missing.ok, false);
+    assert.equal(missing.reason, "visibility_observation_malformed", "K-150-005: absent visibility must never be read as visible");
+
+    const navigated = await observeFinalPreSendSnapshot(
+      makeObsCdp({ ...valid, conversationUrl: "https://chatgpt.com/c/conv_other" }),
+      "s-b15b", "KONTROL_B15B", "att-b15b", "conv_b15b",
+    );
+    assert.equal(navigated.ok, false);
+    assert.equal(navigated.reason, "wrong_conversation", "K-150-005: navigation to another conversation during the boundary must be rejected");
+
+    const exact = await observeFinalPreSendSnapshot(makeObsCdp(valid), "s-b15b", "KONTROL_B15B", "att-b15b", "conv_b15b");
+    assert.equal(exact.ok, true);
+    assert.equal(exact.conversationKey, "conv_b15b");
+    assert.equal(exact.documentVisibility, "visible");
+    // K-151-007: fresh destinations are bound too, not merely "some non-empty URL".
+    const freshBase = { ok: true, x: 20, y: 30, hidden: false, documentVisibility: "visible", text: "KONTROL_B15C" };
+    const home = { kind: "fresh_provider_home" as const, expectedOrigin: "https://chatgpt.com", expectedRoute: "/" };
+    assert.equal(parseFinalPreSendSnapshot({ ...freshBase, conversationUrl: "https://chatgpt.com/c/existing-conversation" }, "KONTROL_B15C", "att", home).reason, "wrong_conversation", "fresh home must not drift into an existing conversation");
+    const project = { kind: "fresh_project" as const, projectKey: "g-projalpha01", projectUrl: "https://chatgpt.com/g/g-projalpha01/project" };
+    assert.equal(parseFinalPreSendSnapshot({ ...freshBase, conversationUrl: "https://chatgpt.com/g/g-otherproject/project" }, "KONTROL_B15C", "att", project).reason, "wrong_conversation", "fresh Project must not drift into an unrelated Project");
+    assert.equal(parseFinalPreSendSnapshot({ ...freshBase, conversationUrl: "https://chatgpt.com/g/g-projalpha01/project" }, "KONTROL_B15C", "att", project).ok, true);
+    console.log("PASS B15b: K-150-005 explicit visibility and exact final conversation identity");
+
+
+  }
+
   // ── B16 (K-148-005): Real DOM execution of buildComposerSendInspectionExpression
   //    (multiple composers, unscoped Send button, horizontally offscreen, null hit test,
   //     detached Send button, and bare-boolean malformed observer rejection).
@@ -828,7 +871,19 @@ try {
           getProcess: () => ({
             cdp: {
               async send(method: string, params: Record<string, unknown> = {}) {
-                if (method === "Target.closeTarget") closedTargets.push(String(params.targetId));
+                if (method === "Target.closeTarget") {
+                  closedTargets.push(String(params.targetId));
+                  return { success: true };
+                }
+                if (method === "Target.getTargets") {
+                  return { targetInfos: [...ownedMap.get(profileId)!].map((targetId) => ({ targetId })) };
+                }
+                if (method === "Target.attachToTarget") {
+                  return { sessionId: `session-${String(params.targetId)}` };
+                }
+                if (method === "Runtime.evaluate") {
+                  return { result: { value: { ok: true, composerEmpty: true, generationActive: false, unresolvedSubmission: false } } };
+                }
                 return {};
               },
             },
@@ -895,6 +950,111 @@ try {
     const failedClose = await failCloseAuthority.requestDisposal({ profileId, targetId: "tgt_wd_failclose" });
     assert.equal(failedClose.closed, false);
     assert.equal(ownedMap.get(profileId)!.has("tgt_wd_failclose"), true, "K-149-003: failed Target.closeTarget MUST keep ownership tracked");
+    // K-150-004: a human draft inserted AFTER the last durable observation MUST retain the target.
+    const wdLateDraft = seedWatchdogTurn("late", "tgt_wd_late_draft", "state = 'settled', submitted_at = ?", [new Date().toISOString()]);
+    ownedMap.get(profileId)!.add("tgt_wd_late_draft");
+    const draftInsertedAuthority = createTargetLifecycleAuthority(
+      {
+        database: db,
+        supervisor: {
+          getProcess: () => ({
+            cdp: {
+              async send(method: string) {
+                if (method === "Target.getTargets") return { targetInfos: [{ targetId: "tgt_wd_late_draft" }] };
+                if (method === "Target.attachToTarget") return { sessionId: "session-late" };
+                if (method === "Runtime.evaluate") {
+                  return { result: { value: { ok: true, composerEmpty: false, generationActive: false, unresolvedSubmission: false } } };
+                }
+                if (method === "Target.closeTarget") throw new Error("must_not_close");
+                return {};
+              },
+            },
+          }),
+        } as unknown as Parameters<typeof createTargetLifecycleAuthority>[0]["supervisor"],
+      },
+      { bindings: new Map(), ownedTransientTargets: ownedMap },
+    );
+    const lateDraftDecision = await draftInsertedAuthority.requestDisposal({
+      profileId, targetId: wdLateDraft.targetId, attemptId: wdLateDraft.attemptId,
+    });
+    assert.equal(lateDraftDecision.closed, false, "K-150-004: late human draft must retain the target");
+    assert.match(lateDraftDecision.reason, /current_state_retained:composer_not_empty/);
+    assert.equal(ownedMap.get(profileId)!.has("tgt_wd_late_draft"), true);
+
+    // K-151-003: two open targets — the empty tab's observation must never clear the foreign-draft tab.
+    const sessionClosed: string[] = [];
+    const emptyTarget = "tgt_session_empty";
+    const foreignTarget = "tgt_session_foreign";
+    const wdSessionEmpty = seedWatchdogTurn("sess_emp", emptyTarget, "state = 'settled', submitted_at = ?", [new Date().toISOString()]);
+    const wdSessionForeign = seedWatchdogTurn("sess_for", foreignTarget, "state = 'settled', submitted_at = ?", [new Date().toISOString()]);
+    ownedMap.get(profileId)!.add(emptyTarget);
+    ownedMap.get(profileId)!.add(foreignTarget);
+    const sessionAuthority = createTargetLifecycleAuthority(
+      {
+        database: db,
+        supervisor: {
+          getProcess: () => ({
+            cdp: {
+              async send(method: string, params: Record<string, unknown> = {}, sessionId?: string) {
+                if (method === "Target.getTargets") return { targetInfos: [{ targetId: emptyTarget }, { targetId: foreignTarget }] };
+                if (method === "Target.attachToTarget") return { sessionId: `obs-${String(params.targetId)}` };
+                if (method === "Target.detachFromTarget") return {};
+                if (method === "Runtime.evaluate") {
+                  return { result: { value: {
+                    ok: true,
+                    composerEmpty: sessionId === `obs-${emptyTarget}`,
+                    generationActive: false,
+                    unresolvedSubmission: false,
+                    conversationUrl: "https://chatgpt.com/",
+                  } } };
+                }
+                if (method === "Target.closeTarget") {
+                  sessionClosed.push(String(params.targetId));
+                  return { success: true };
+                }
+                return {};
+              },
+            },
+          }),
+        } as unknown as Parameters<typeof createTargetLifecycleAuthority>[0]["supervisor"],
+      },
+      { bindings: new Map(), ownedTransientTargets: ownedMap },
+    );
+    const foreignDecision = await sessionAuthority.requestDisposal({ profileId, targetId: foreignTarget, attemptId: wdSessionForeign.attemptId });
+    assert.equal(foreignDecision.closed, false, "K-151-003: foreign-draft target must retain even when another tab is empty");
+    assert.match(foreignDecision.reason, /current_state_retained:composer_not_empty/);
+    const emptyDecision = await sessionAuthority.requestDisposal({ profileId, targetId: emptyTarget, attemptId: wdSessionEmpty.attemptId });
+    assert.equal(emptyDecision.closed, true);
+    assert.deepEqual(sessionClosed, [emptyTarget], "K-151-003: only the session-scoped observed empty target may be closed");
+
+    // K-151-004: an arbitrary provisioning description is not an ownership capability.
+    const provisionClosed: string[] = [];
+    const provisioningAuthority = createTargetLifecycleAuthority(
+      {
+        database: db,
+        supervisor: {
+          getProcess: () => ({
+            cdp: {
+              async send(method: string, params: Record<string, unknown> = {}) {
+                if (method === "Target.detachFromTarget") return {};
+                if (method === "Target.closeTarget") {
+                  provisionClosed.push(String(params.targetId));
+                  return { success: true };
+                }
+                return {};
+              },
+            },
+          }),
+        } as unknown as Parameters<typeof createTargetLifecycleAuthority>[0]["supervisor"],
+      },
+      { bindings: new Map(), ownedTransientTargets: ownedMap },
+    );
+    const provisioned = provisioningAuthority.createProvisioningTarget({ profileId, browserGeneration: 1, targetId: "tgt_provisioned" });
+    assert.equal(await provisioningAuthority.disposeFailedProvisioningTarget(profileId, "tgt_provisioned", undefined, "attach_failed:tgt_provisioned"), false, "a description string must not authorize destruction");
+    assert.deepEqual(provisionClosed, []);
+    assert.equal(await provisioningAuthority.disposeFailedProvisioningTarget(profileId, "tgt_provisioned", undefined, provisioned.provisioningId), true);
+    assert.deepEqual(provisionClosed, ["tgt_provisioned"]);
+
     console.log("PASS B17: K-148-006 + K-149-003 TargetLifecycleAuthority protects uncertain/draft/foreign/generating/operator targets, disposes settled ephemeral turns, and preserves ownership on close failure");
   }
 

@@ -5,7 +5,8 @@
  */
 import type { Client } from "@modelcontextprotocol/client";
 import type { QualificationProgressReporter } from "../qualification-progress.js";
-import { callMcpTool, sleep } from "./context.js";
+import { createBudgetedMcpCaller, sleep } from "./context.js";
+import type { QualificationRunBudget } from "./deadline-policy.js";
 import { matchesFixturePermissionContract, type FixturePermissionContract } from "./fixture-workspace.js";
 
 export interface FixtureApprovedPermissionRecord {
@@ -18,6 +19,7 @@ export interface FixtureApprovedPermissionRecord {
 
 export async function processMatchingFixturePermissions(input: {
   client: Client;
+  budget: QualificationRunBudget;
   workspaceId: string;
   workSessionId: string;
   fixtureContract: FixturePermissionContract;
@@ -25,7 +27,8 @@ export async function processMatchingFixturePermissions(input: {
   approvedAgentPermissions: FixtureApprovedPermissionRecord[];
   progress: QualificationProgressReporter;
 }): Promise<void> {
-  const pending = await callMcpTool(input.client, "list_pending_approvals", { workspaceId: input.workspaceId })
+  const callBudgeted = createBudgetedMcpCaller(input.budget);
+  const pending = await callBudgeted(input.client, "list_pending_approvals", { workspaceId: input.workspaceId })
     .catch(() => ({ approvals: [] }));
   const approvals = (pending.approvals as Array<Record<string, unknown>> | undefined) ?? [];
   for (const appr of approvals) {
@@ -55,7 +58,7 @@ export async function processMatchingFixturePermissions(input: {
       : input.workspaceId;
     let presCorrId: string | undefined;
     if (presWorkspaceId && pres?.reviewerContextId && pres.deliveryCorrelationId) {
-      const presented = await callMcpTool(input.client, "report_approval_presentation", {
+      const presented = await callBudgeted(input.client, "report_approval_presentation", {
         approvalId: apprId,
         workspaceId: presWorkspaceId,
         reviewerContextId: pres.reviewerContextId,
@@ -64,7 +67,7 @@ export async function processMatchingFixturePermissions(input: {
       });
       presCorrId = String((presented.presentation as Record<string, unknown> | undefined)?.presentationCorrelationId ?? "");
       if (presCorrId) {
-        await callMcpTool(input.client, "acknowledge_approval_presentation", {
+        await callBudgeted(input.client, "acknowledge_approval_presentation", {
           approvalId: apprId,
           workspaceId: presWorkspaceId,
           reviewerContextId: pres.reviewerContextId,
@@ -74,7 +77,7 @@ export async function processMatchingFixturePermissions(input: {
         });
       }
     }
-    await callMcpTool(input.client, "provide_policy_approval", {
+    await callBudgeted(input.client, "provide_policy_approval", {
       approvalId: apprId,
       decision,
       scope: "work_session",
@@ -105,6 +108,7 @@ export async function processMatchingFixturePermissions(input: {
 
 export async function waitForQualificationSubmission(input: {
   client: Client;
+  budget: QualificationRunBudget;
   workspaceId: string;
   workSessionId: string;
   agentName: string;
@@ -117,6 +121,7 @@ export async function waitForQualificationSubmission(input: {
     approvedAgentPermissions: FixtureApprovedPermissionRecord[];
   };
 }): Promise<{ snap: Record<string, unknown>; sub: Record<string, unknown> }> {
+  const callBudgeted = createBudgetedMcpCaller(input.budget);
   const deadline = Date.now() + input.timeoutMs;
   input.progress.emit(
     input.submissionNumber === 1 ? "worker_execution" : "worker_continuation",
@@ -132,6 +137,7 @@ export async function waitForQualificationSubmission(input: {
     if (input.approveFixturePermissions) {
       await processMatchingFixturePermissions({
         client: input.client,
+        budget: input.budget,
         workspaceId: input.workspaceId,
         workSessionId: input.workSessionId,
         fixtureContract: input.approveFixturePermissions.fixtureContract,
@@ -140,7 +146,7 @@ export async function waitForQualificationSubmission(input: {
         progress: input.progress,
       });
     }
-    const snap = await callMcpTool(input.client, "get_work_session_snapshot", { sessionId: input.workSessionId });
+    const snap = await callBudgeted(input.client, "get_work_session_snapshot", { sessionId: input.workSessionId });
     const wsStatus = String(snap.status ?? "");
     const sub = snap.latestSubmission as Record<string, unknown> | undefined;
     if (["failed", "failed_protocol", "cancelled", "rejected"].includes(wsStatus)) {

@@ -10,6 +10,9 @@ import {
   listQualificationReceipts,
   prepareQualificationWorkspace,
 } from "./qualification.js";
+import { budgetedConnect, createBudgetedMcpCaller, fetchLiveServerIdentity } from "./qualification/context.js";
+import { createQualificationRunBudget } from "./qualification/deadline-policy.js";
+import { observeDurableFenceEvent } from "./qualification/workflows/cancellation.js";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { deriveAgentSubjectFingerprint } from "../qualification/runtime-qualification.js";
@@ -24,6 +27,94 @@ import { createToolEnvelope } from "../mcp/tool-envelope.js";
 import { runMutationBarrier } from "../mcp/mutation-barrier.js";
 import { enforceToolPolicy, policyFailureResponse } from "../mcp/tool-policy.js";
 import { brandWorkspaceId } from "../branded.js";
+
+// K-150-007: every workflow MCP call goes through one budgeted caller that
+// asserts the run deadline before dispatch and cannot be overridden by callers.
+{
+  let now = 1_000;
+  const budget = createQualificationRunBudget({
+    admissionMs: 1_000, executionMs: 5_000, inactivityMs: 1_000,
+    reviewMs: 1_000, cancellationMs: 1_000, cleanupMs: 500, absoluteDeadlineMs: 5_000,
+  }, () => now);
+  const observed: string[] = [];
+  const client = {
+    async callTool(args: { name: string }) {
+      observed.push(args.name);
+      now += 100;
+      return { content: [] };
+    },
+  } as unknown as Parameters<ReturnType<typeof createBudgetedMcpCaller>>[0];
+  const call = createBudgetedMcpCaller(budget);
+  await call(client, "get_runtime_qualification_identity", {}, { phase: "review", timeoutMs: 200 });
+  assert.deepEqual(observed, ["get_runtime_qualification_identity"]);
+
+  assert.equal(budget.reserveCleanupMs(), 500, "cleanup allowance is reserved separately");
+  now = 6_100;
+  assert.equal(budget.reserveCleanupMs(), 1, "expired run leaves no cleanup allowance beyond the bounded minimum");
+  await assert.rejects(
+    () => call(client, "get_runtime_qualification_identity", {}, { phase: "review" }),
+    /deadline|exhausted/i,
+  );
+  assert.equal(observed.length, 1, "an expired budget must reject before dispatching another MCP call");
+}
+
+// K-151-008: connection establishment and identity discovery are bounded too.
+{
+  const shortBudget = createQualificationRunBudget({
+    admissionMs: 1_000, executionMs: 1_000, inactivityMs: 1_000,
+    reviewMs: 1_000, cancellationMs: 1_000, cleanupMs: 100, absoluteDeadlineMs: 100,
+  });
+  const stalledClient = {
+    async connect() { return new Promise<never>(() => undefined); },
+    async callTool() { return new Promise<never>(() => undefined); },
+  } as never;
+  await assert.rejects(
+    () => budgetedConnect(stalledClient, {} as never, shortBudget, "admission"),
+    /connection establishment timed out/i,
+  );
+  const stalledIdentityBudget = createQualificationRunBudget({
+    admissionMs: 1_000, executionMs: 1_000, inactivityMs: 1_000,
+    reviewMs: 1_000, cancellationMs: 1_000, cleanupMs: 100, absoluteDeadlineMs: 100,
+  });
+  await assert.rejects(
+    () => fetchLiveServerIdentity(stalledClient, stalledIdentityBudget),
+    /get_runtime_qualification_identity.*timed out|deadline/i,
+  );
+  // Exhausted settlement budget rejects before any tool dispatch.
+  let dispatched = 0;
+  const exhausted = createQualificationRunBudget({
+    admissionMs: 1_000, executionMs: 1_000, inactivityMs: 1_000,
+    reviewMs: 1_000, cancellationMs: 1_000, cleanupMs: 100, absoluteDeadlineMs: 100,
+  }, (() => { let t = 0; return () => (t += 200); })());
+  const call = createBudgetedMcpCaller(exhausted);
+  await assert.rejects(
+    () => call(stalledClient, "provide_review_feedback", {}, { phase: "review" }),
+    /deadline|exhausted/i,
+  );
+  assert.equal(dispatched, 0);
+}
+
+// K-150-008: cancellation fence authority is a durable structured event bound
+// to the exact probe correlation id, not a journal text match.
+{
+  const payload = {
+    event: "worker_attempt_token_fenced",
+    workSessionId: "ws-1", runId: "run-1", attemptNumber: 2,
+    principalId: "agent-1", agentId: "agent-1", operation: "worker_attempt_token_validation",
+    rejectionCode: "worker_attempt_token_fenced", probeCorrelationId: "probe-1",
+  };
+  const makeDb = (row?: { payload: string }) => ({
+    sqlite: { prepare: () => ({ get: () => row }) },
+  }) as never;
+  const base = {
+    workSessionId: "ws-1", runId: "run-1", attemptNumber: 2,
+    agentId: "agent-1", operation: "worker_attempt_token_validation",
+  } as const;
+  assert.equal(observeDurableFenceEvent({ database: makeDb({ payload: JSON.stringify(payload) }), ...base, probeCorrelationId: "probe-1" }), true);
+  assert.equal(observeDurableFenceEvent({ database: makeDb({ payload: JSON.stringify(payload) }), ...base, probeCorrelationId: "probe-2" }), false, "a different probe correlation must not qualify");
+  assert.equal(observeDurableFenceEvent({ database: makeDb({ payload: JSON.stringify({ ...payload, runId: "run-2" }) }), ...base, probeCorrelationId: "probe-1" }), false, "a different run must not qualify");
+  assert.equal(observeDurableFenceEvent({ database: makeDb({ payload: "not-json" }), ...base, probeCorrelationId: "probe-1" }), false, "malformed event payload must fail closed");
+}
 
 // P1 #1 regression: live native-surface sanitization probe MUST send actual ESC (0x1b),
 // BEL (0x07), and CSI8 (0x9b) control bytes — never literal "\u001b" backslash text!

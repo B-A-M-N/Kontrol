@@ -43,6 +43,9 @@ export interface StartCommandInput {
   workSessionId?: string;
   /** Authenticated principal for output-only recovery after a transport reconnect. */
   principalId?: string;
+  /** Exact participant execution identity that launched this process (K-151-006). */
+  assignmentId?: string;
+  executionGeneration?: number;
   command: string;
   /** True only for the narrow read-only shell inspection allowlist. */
   readOnlyInspection?: boolean;
@@ -77,6 +80,8 @@ export interface WriteStdinInput {
   ownerId?: string;
   workSessionId?: string;
   principalId?: string;
+  assignmentId?: string;
+  executionGeneration?: number;
   recoveryCapability?: string;
   chars?: string;
   columns?: number;
@@ -124,6 +129,8 @@ interface ProcessSession {
   ownerId: string;
   workSessionId?: string;
   principalId?: string;
+  assignmentId?: string;
+  executionGeneration?: number;
   recoveryCapability?: string;
   recoveryCapabilityHash?: string;
   command: string;
@@ -226,6 +233,20 @@ export function processEnvironment(additionalKeys?: Iterable<string>): Record<st
 
 export class ProcessSessionManager {
   private readonly sessions = new Map<string, ProcessSession>();
+
+  /** Ownership facts for the participant authorization boundary; never exposes recovery capabilities. */
+  describeOwnership(sessionId: string): { workspaceId: string; workSessionId?: string; ownerId: string; principalId?: string; assignmentId?: string; executionGeneration?: number } | undefined {
+    const session = this.sessions.get(sessionId);
+    if (!session) return undefined;
+    return {
+      workspaceId: session.workspaceId,
+      ...(session.workSessionId ? { workSessionId: session.workSessionId } : {}),
+      ownerId: session.ownerId,
+      ...(session.principalId ? { principalId: session.principalId } : {}),
+      ...(session.assignmentId ? { assignmentId: session.assignmentId } : {}),
+      ...(session.executionGeneration !== undefined ? { executionGeneration: session.executionGeneration } : {}),
+    };
+  }
   private readonly fencedWorkSessions = new Set<string>();
   private readonly launches = new Map<string, LaunchRecord>();
   private readonly maxBufferCharacters: number;
@@ -641,6 +662,8 @@ export class ProcessSessionManager {
       ownerId: input.ownerId,
       workSessionId: input.workSessionId,
       principalId: input.principalId,
+      assignmentId: input.assignmentId,
+      executionGeneration: input.executionGeneration,
       command: input.command,
       startedAt: Date.now(),
       columns: terminalSize(input.columns, DEFAULT_COLUMNS),

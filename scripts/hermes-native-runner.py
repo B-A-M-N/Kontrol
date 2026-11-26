@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -248,6 +249,26 @@ async def main() -> int:
         return 3
 
     env = dict(os.environ)
+    # K-151-001: the trusted bootstrap resolves the protected credential from
+    # the read-only descriptor immediately before spawning the inference client.
+    # The value never travels through Bubblewrap arguments or public health.
+    credential_file = env.pop("KONTROL_PROVIDER_CREDENTIAL_FILE", None)
+    credential_name = env.pop("KONTROL_PROVIDER_CREDENTIAL_ENV_VAR", None)
+    if credential_file or credential_name:
+        if not credential_name or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,127}", credential_name):
+            emit({"type": "error", "error": "invalid provider credential contract"})
+            return 4
+        try:
+            source = Path(credential_file or "")
+            if source.is_symlink() or not source.is_file() or source.stat().st_size > 16 * 1024:
+                raise ValueError("invalid descriptor")
+            value = source.read_text(encoding="utf-8").strip()
+            if not value:
+                raise ValueError("empty credential")
+            env[credential_name] = value
+        except Exception:
+            emit({"type": "error", "error": "provider credential projection failed"})
+            return 4
     profile_source = env.pop("KONTROL_HERMES_PROFILE_SOURCE", None)
     if profile_source:
         hermes_home = Path(env.get("HERMES_HOME") or (Path.home() / ".hermes"))

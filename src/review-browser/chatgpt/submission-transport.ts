@@ -36,6 +36,13 @@ function rejectFromSnapshot(
   return undefined;
 }
 
+function submissionDestination(draft: PreparedPromptDraft) {
+  if (!draft.isFresh) return { kind: "bound_conversation" as const, conversationKey: draft.conversationKey };
+  const url = new URL(draft.conversationUrl || "https://chatgpt.com/");
+  if (draft.projectKey) return { kind: "fresh_project" as const, projectKey: draft.projectKey, projectUrl: draft.conversationUrl || url.href };
+  return { kind: "fresh_provider_home" as const, expectedOrigin: url.origin, expectedRoute: url.pathname };
+}
+
 export async function dispatchChatGptPreparedDraft(
   cdp: CdpClient,
   target: BoundReviewerTarget,
@@ -65,13 +72,14 @@ export async function dispatchChatGptPreparedDraft(
   }
 
   // 3. Final atomic page observation immediately before persisting `onBeforeSend` (K-148-004).
-  const snapshot = await observeFinalPreSendSnapshot(cdp, target.sessionId, draft.promptText, draft.attemptId);
+  const expectedDestination = submissionDestination(draft);
+  const snapshot = await observeFinalPreSendSnapshot(cdp, target.sessionId, draft.promptText, draft.attemptId, expectedDestination);
   const preRejection = rejectFromSnapshot(snapshot);
   if (preRejection) return preRejection;
 
   // 4. Commit irreversible submission boundary, then revalidate immediately before CDP mouse dispatch (K-149-004).
   await input.onBeforeSend?.();
-  const postBoundary = await observeFinalPreSendSnapshot(cdp, target.sessionId, draft.promptText, draft.attemptId);
+  const postBoundary = await observeFinalPreSendSnapshot(cdp, target.sessionId, draft.promptText, draft.attemptId, expectedDestination);
   const postRejection = rejectFromSnapshot(postBoundary, false);
   if (postRejection) return postRejection;
 

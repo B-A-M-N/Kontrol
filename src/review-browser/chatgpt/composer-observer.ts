@@ -17,6 +17,7 @@ import type { CdpClient } from "../cdp-client.js";
 import { observeComposerDraft } from "../draft-observation.js";
 import { normalizePromptText } from "../prompt-digest.js";
 import type { ComposerDraftObservation } from "../turn-types.js";
+import { parseFinalPreSendSnapshot, type ExpectedSubmissionDestination, type FinalPreSendSnapshot } from "./final-observation.js";
 import { CHATGPT_COMPOSERS, CHATGPT_SENDS, evaluateChatGpt } from "./page-readiness.js";
 
 export interface ActionableSendControl {
@@ -27,14 +28,6 @@ export interface ActionableSendControl {
   reason?: string;
 }
 
-export interface FinalPreSendSnapshot {
-  ok: boolean;
-  reason?: string;
-  observedDraft: ComposerDraftObservation;
-  x?: number;
-  y?: number;
-  hidden?: boolean;
-}
 
 /**
  * Pure browser-side evaluation expression shared by `locateActionableSendControl`
@@ -106,7 +99,7 @@ export function buildComposerSendInspectionExpression(options: {
     }
     const hidden = document.visibilityState !== 'visible';
     if (hidden) {
-      return { ok: true, x, y, hidden: true${options.includeText ? ", text" : ""} };
+      return { ok: true, x, y, hidden: true, conversationUrl: document.URL, documentVisibility: document.visibilityState${options.includeText ? ", text" : ""} };
     }
     if (typeof document.elementFromPoint !== 'function') {
       return { ok: false, reason: 'send_control_hit_test_unavailable'${options.includeText ? ", text" : ""} };
@@ -118,7 +111,7 @@ export function buildComposerSendInspectionExpression(options: {
     if (hit !== btn && !btn.contains(hit)) {
       return { ok: false, reason: 'send_control_obstructed'${options.includeText ? ", text" : ""} };
     }
-    return { ok: true, x, y, hidden: false${options.includeText ? ", text" : ""} };
+    return { ok: true, x, y, hidden: false, conversationUrl: document.URL, documentVisibility: document.visibilityState${options.includeText ? ", text" : ""} };
   })()`;
 }
 
@@ -228,76 +221,23 @@ export async function locateActionableSendControl(
 }
 
 /**
- * Single final pre-send atomic observation (K-148-004, K-148-005):
- * Collects unique editable composer text, structurally associated Send control
- * geometry, viewport bounds (horizontal & vertical), visibility state, and
- * non-null `elementFromPoint` hit-test evidence in ONE page evaluation right
- * before committing `onBeforeSend` and dispatching CDP mouse events.
+ * Single final pre-send atomic observation: one page evaluation, parsed by the
+ * dedicated final-observation authority (K-150-005).
  */
 export async function observeFinalPreSendSnapshot(
   cdp: CdpClient,
   sessionId: string,
   expectedPrompt: string,
   attemptId?: string,
+  expectedDestination?: string | ExpectedSubmissionDestination,
 ): Promise<FinalPreSendSnapshot> {
   try {
     const raw = await evaluateChatGpt<unknown>(
       cdp,
       sessionId,
-      buildComposerSendInspectionExpression({
-        includeText: true,
-        allowScrollIntoView: false,
-      }),
+      buildComposerSendInspectionExpression({ includeText: true, allowScrollIntoView: false }),
     );
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      return {
-        ok: false,
-        reason: "composer_observation_malformed",
-        observedDraft: { kind: "unavailable", reason: "composer_observation_malformed" },
-      };
-    }
-    const obj = raw as {
-      ok?: unknown;
-      reason?: unknown;
-      text?: unknown;
-      x?: unknown;
-      y?: unknown;
-      hidden?: unknown;
-    };
-    const observedDraft: ComposerDraftObservation = typeof obj.text === "string"
-      ? observeComposerDraft(obj.text, expectedPrompt, attemptId)
-      : {
-          kind: "unavailable",
-          reason: typeof obj.reason === "string" && obj.reason ? obj.reason : "composer_observation_malformed",
-        };
-    if (obj.ok !== true) {
-      return {
-        ok: false,
-        reason: typeof obj.reason === "string" && obj.reason ? obj.reason : "send_control_ambiguous",
-        observedDraft,
-      };
-    }
-    if (typeof obj.text !== "string") {
-      return {
-        ok: false,
-        reason: "composer_observation_malformed",
-        observedDraft: { kind: "unavailable", reason: "composer_observation_malformed" },
-      };
-    }
-    if (typeof obj.x !== "number" || !Number.isFinite(obj.x) || typeof obj.y !== "number" || !Number.isFinite(obj.y)) {
-      return {
-        ok: false,
-        reason: "send_control_observation_malformed",
-        observedDraft,
-      };
-    }
-    return {
-      ok: true,
-      observedDraft,
-      x: obj.x,
-      y: obj.y,
-      hidden: obj.hidden === true,
-    };
+    return parseFinalPreSendSnapshot(raw, expectedPrompt, attemptId, expectedDestination);
   } catch {
     return {
       ok: false,

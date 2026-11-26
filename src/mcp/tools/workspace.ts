@@ -95,6 +95,8 @@ export interface WorkspaceToolsDeps {
   readonly recordPublicationIntent?: (input: { jobId: string; intent: Record<string, unknown> }) => void;
   readonly recordPublicationReceipt?: (input: { jobId: string; receipt: Record<string, unknown> }) => void;
   readonly recordPublicationFailure?: (input: { jobId: string; receiptId: string; outcome: "rejected" | "conflict"; reason: string }) => void;
+  /** Final-boundary participant execution revalidation (K-151-005). */
+  readonly revalidateParticipantExecution?: () => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
   readonly scheduledJobFor?: (workSessionId: string) => {
     id: string;
     activeDispatchAttemptId?: string;
@@ -223,6 +225,7 @@ export function registerWorkspaceTools(
     recordPublicationReceipt,
     recordPublicationFailure,
     scheduledJobFor,
+    revalidateParticipantExecution: deps.revalidateParticipantExecution,
   })) {
     registeredToolNames.add(name);
   }

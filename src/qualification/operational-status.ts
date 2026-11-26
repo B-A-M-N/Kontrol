@@ -9,7 +9,6 @@ import {
   type QualificationReceipt,
 } from "./runtime-receipts.js";
 import {
-  deriveAgentSubjectFingerprint,
   type ReviewedTaskExecutionMode,
 } from "./runtime-qualification.js";
 import { normalizeQualificationContext } from "./qualification-context.js";
@@ -276,7 +275,7 @@ export function evaluateOperationalQualification(
       return aliveWorkers.find((a) => a.id === ref || a.name === ref);
     };
 
-    const resolveSubjectFor = (kind: QualificationKind, latestReceipt?: QualificationReceipt) =>
+    const resolveSubjectFor = (kind: QualificationKind, latestReceipt?: QualificationReceipt, executionMode?: "direct_reviewer" | "webui_supervised") =>
       resolveQualificationSubject({
         db: input.db,
         registry: registry!,
@@ -288,6 +287,7 @@ export function evaluateOperationalQualification(
         kind,
         latestReceipt,
         subjectOverride: input.subjectOverrides?.[kind],
+        ...(executionMode ? { executionMode } : {}),
       });
 
     const isAvailableToExecute = (kind: QualificationKind): boolean => {
@@ -451,33 +451,11 @@ export function evaluateOperationalQualification(
     // Always project both reviewed_task_real_agent execution modes independently
     // so direct-reviewer receipts never mask an unqualified WebUI-supervised path.
     const recentReviewedReceipts = store.list("reviewed_task_real_agent", 20);
-    const reviewedWorker = resolveTargetWorker("reviewed_task_real_agent", recentReviewedReceipts[0]?.agentId);
-    const reviewedMeta = reviewedWorker ? registry!.getAgentAdapterMetadata(reviewedWorker.id) : undefined;
-    const directSubjectFp = deriveAgentSubjectFingerprint("reviewed_task_real_agent", {
-      buildId,
-      agentId: reviewedWorker?.id ?? recentReviewedReceipts[0]?.agentId,
-      agentGeneration: reviewedMeta?.adapterGeneration,
-      runtimeGeneration: reviewedMeta?.runtimeGeneration,
-      provider: reviewedMeta?.provider,
-      model: reviewedMeta?.model,
-      providerConfigSha256: reviewedMeta?.providerConfigSha256,
-      executionMode: "direct_reviewer",
-    });
-    const webuiSupervisedSubjectFp = deriveAgentSubjectFingerprint("reviewed_task_real_agent", {
-      buildId,
-      agentId: reviewedWorker?.id ?? recentReviewedReceipts[0]?.agentId,
-      agentGeneration: reviewedMeta?.adapterGeneration,
-      runtimeGeneration: reviewedMeta?.runtimeGeneration,
-      provider: reviewedMeta?.provider,
-      model: reviewedMeta?.model,
-      providerConfigSha256: reviewedMeta?.providerConfigSha256,
-      executionMode: "webui_supervised",
-      reviewerProvider: input.webuiProvider?.trim().toLowerCase() || "chatgpt",
-      deliveryTransport: "native_cdp",
-      settlementMode: input.webuiSettlementMode ?? "delivery_scoped_client",
-      authenticatedReturnPathPrincipal: input.webuiReturnPathPrincipalId,
-      connectorIdentity: input.webuiConnectorIdentity,
-    });
+    // K-150-009: both execution-mode subjects come from the one canonical resolver.
+    const directReviewedSubject = resolveSubjectFor("reviewed_task_real_agent", recentReviewedReceipts[0], "direct_reviewer");
+    const webuiSupervisedSubject = resolveSubjectFor("reviewed_task_real_agent", recentReviewedReceipts[0], "webui_supervised");
+    const directSubjectFp = directReviewedSubject.expectedSubjectFingerprint;
+    const webuiSupervisedSubjectFp = webuiSupervisedSubject.expectedSubjectFingerprint;
     const directCurrent = store.current({
       kind: "reviewed_task_real_agent",
       buildId,

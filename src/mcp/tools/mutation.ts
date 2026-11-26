@@ -90,6 +90,8 @@ export interface MutationToolsDeps {
   readonly recordPublicationIntent?: (input: { jobId: string; intent: Record<string, unknown> }) => void;
   readonly recordPublicationReceipt?: (input: { jobId: string; receipt: Record<string, unknown> }) => void;
   readonly recordPublicationFailure?: (input: { jobId: string; receiptId: string; outcome: "rejected" | "conflict"; reason: string }) => void;
+  /** Final-boundary participant execution revalidation (K-151-005). */
+  readonly revalidateParticipantExecution?: () => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
   readonly scheduledJobFor?: (workSessionId: string) => {
     id: string;
     activeDispatchAttemptId?: string;
@@ -220,6 +222,16 @@ export function registerMutationTools(
   const { config, workspaces, reviewCheckpoints, policyEngine, policyEnforcer, connectionContext, workSessions, trackToolEvent, prepareForMutation, scheduledExecutionPolicyFor, recordPublicationIntent, recordPublicationReceipt, recordPublicationFailure, scheduledJobFor } = deps;
   const scheduledExecutionPolicy = (workSessionId: string | undefined) =>
     workSessionId && scheduledExecutionPolicyFor ? scheduledExecutionPolicyFor(workSessionId) : undefined;
+  // K-151-005: the final authority check runs INSIDE the mutation lock, after
+  // policy and approval acquisition, against this request's immutable envelope.
+  const participantMutationDenied = async () => {
+    const result = await deps.revalidateParticipantExecution?.();
+    if (!result || result.allowed) return undefined;
+    return {
+      content: [textBlock(result.reason ?? "Forbidden: participant execution authority changed before mutation.")],
+      isError: true,
+    };
+  };
   const names: string[] = [];
   const registeredTool = (name: string): string => {
     names.push(name);
@@ -445,6 +457,8 @@ export function registerMutationTools(
         // Bounded scheduled writes route through the publisher for atomic
         // replacement, symlink-escape rejection, and read-back verification.
         mutation = await withFileMutationLock<LockedToolMutation<Awaited<ReturnType<typeof writeFileTool>>>>([resolvedPath, workspaceMutationLockKey(workspace.root)], async (): Promise<LockedToolMutation<Awaited<ReturnType<typeof writeFileTool>>>> => {
+          const denied = await participantMutationDenied();
+          if (denied) return { response: denied, contentSha256: undefined };
           const receipt = await publishScheduledArtifact({
             jobId: activeJob.id,
             workSessionId: connectionContext?.workSessionId ?? "",
@@ -480,6 +494,8 @@ export function registerMutationTools(
         });
       } else {
         mutation = await withFileMutationLock<LockedToolMutation<Awaited<ReturnType<typeof writeFileTool>>>>([resolvedPath, workspaceMutationLockKey(workspace.root)], async (): Promise<LockedToolMutation<Awaited<ReturnType<typeof writeFileTool>>>> => {
+          const denied = await participantMutationDenied();
+          if (denied) return { response: denied, contentSha256: undefined };
           const versionConflict = await checkFileVersion(
             writeTool,
             workspaceId,

@@ -148,7 +148,7 @@ function createStatefulChatGptCdp(tab: SimulatedDomTab): CdpClient {
           if (tab.sendControlState === "ambiguous") {
             return { result: { value: { ok: false, reason: "send_control_ambiguous", text: tab.composerText } } };
           }
-          return { result: { value: { ok: true, x: 420, y: 680, hidden: false, text: tab.composerText } } };
+          return { result: { value: { ok: true, x: 420, y: 680, hidden: false, documentVisibility: "visible", conversationUrl: tab.url, text: tab.composerText } } };
         }
 
         // 6. Fresh post-send DOM user-message observation (K-002)

@@ -12,6 +12,8 @@ export interface AgentProbeResult {
   failureCategory?: "unsupported_transport" | "unreachable" | "unauthorized" | "not_ready" | "protocol_incompatible" | "http_error";
   error?: string;
   note?: string;
+  /** Typed readiness blocker reported by the adapter (e.g. `provider_credential_unavailable`). */
+  blockerCode?: string;
   executionCapabilities?: Record<string, unknown>;
 }
 
@@ -40,18 +42,26 @@ export async function probeAgent(url: string, sharedSecret?: string): Promise<Ag
     if (health.status === 401 || health.status === 403) {
       return { healthy: false, status, checkedAt, failureCategory: "unauthorized", note: "health endpoint rejected adapter credentials" };
     }
-    if (health.ok) {
+    // K-151-002: a blocked Hermes adapter answers HTTP 503 with a structured
+    // readiness body. Parse it in both the ok and 503 branches, never collapse
+    // it to a generic http_error.
+    if (health.ok || health.status === 503) {
       try {
         const payload: unknown = await health.clone().json();
         if (payload && typeof payload === "object" && !Array.isArray(payload)) {
           const body = payload as Record<string, unknown>;
           if (body.ready === false || body.ok === false) {
-            return { healthy: false, status, checkedAt, failureCategory: "not_ready", note: "health endpoint reports not ready" };
+            const readiness = body.workerReadiness && typeof body.workerReadiness === "object" ? body.workerReadiness as Record<string, unknown> : undefined;
+            const blockerCode = typeof readiness?.blockerCode === "string" && /^[a-z_]{1,64}$/.test(readiness.blockerCode) ? readiness.blockerCode : undefined;
+            return { healthy: false, status, checkedAt, failureCategory: "not_ready", ...(blockerCode ? { blockerCode } : {}), note: blockerCode ? `health endpoint reports not ready (${blockerCode})` : "health endpoint reports not ready" };
           }
           const value = body.executionCapabilities;
           if (value && typeof value === "object" && !Array.isArray(value)) executionCapabilities = value as Record<string, unknown>;
         }
       } catch { /* authenticated dispatch lookup below proves the protocol */ }
+      if (health.status === 503) {
+        return { healthy: false, status, checkedAt, failureCategory: "not_ready", note: "health endpoint returned 503 without structured readiness" };
+      }
     } else if (health.status !== 404 && health.status !== 405) {
       return { healthy: false, status, checkedAt, failureCategory: "http_error", note: "health endpoint returned an unexpected status" };
     }

@@ -61,6 +61,10 @@ export function registerProcessControlTools(
         cmd: z.string().min(1).describe("Shell command to execute."),
         approvalResumeId: approvalResumeIdSchema,
         clientMutationId: clientMutationIdSchema,
+        // K-151-006: recorded with the process so later generation-crossing
+        // control can be denied at the canonical resolver.
+        assignmentId: z.string().min(1).optional(),
+        executionGeneration: z.number().int().positive().optional(),
         tty: z
           .boolean()
           .optional()
@@ -91,7 +95,7 @@ export function registerProcessControlTools(
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, cmd, approvalResumeId, clientMutationId, tty, agentPty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens }) => {
+    async ({ workspaceId, cmd, approvalResumeId, clientMutationId, tty, agentPty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens, assignmentId, executionGeneration }) => {
       const startedAt = performance.now();
       const blocked = await runMutationBarrier(prepareForMutation, workspaceId, "exec_command");
       if (blocked) return blocked;
@@ -151,6 +155,8 @@ export function registerProcessControlTools(
           ownerId: processSessionOwnerId(connectionContext),
           workSessionId: connectionContext?.workSessionId,
           principalId: connectionContext?.authenticatedPrincipalId,
+          ...(typeof assignmentId === "string" && assignmentId ? { assignmentId } : {}),
+          ...(typeof executionGeneration === "number" && Number.isSafeInteger(executionGeneration) ? { executionGeneration } : {}),
           ...(agentPty ? {
             agentPtyBinding: {
               workspaceSessionId: connectionContext!.workspaceSessionId!,

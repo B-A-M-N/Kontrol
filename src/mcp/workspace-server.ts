@@ -81,6 +81,8 @@ import { mcpOwnerContextId } from "./owner-context.js";
 import { peerAllowedToolNames, peerToolProfileKey } from "../peer/tool-profile.js";
 import { authorizeParticipantOperation } from "../participants/authorization-service.js";
 import { evaluateParticipantToolBoundary } from "../participants/tool-authority-contract.js";
+import { currentParticipantRequest, runWithParticipantRequest } from "./participant-request-context.js";
+import { stripInjectedEnvelope, withExecutionEnvelopeSchema } from "../participants/execution-envelope-schema.js";
 import { allowedToolsForParticipantCapabilities } from "../participants/capability-policy.js";
 import { createParticipantStore } from "../participants/store.js";
 
@@ -339,8 +341,13 @@ export function createMcpServer(
     && (!isWebUiAutomation || WEBUI_AUTOMATION_TOOL_NAMES.has(name))
     && (!isParticipantConnection || canParticipantSeeToolLive(name));
   const registerTool = server.registerTool.bind(server);
-  server.registerTool = ((name: string, definition: any, callback: any) => {
+  server.registerTool = ((name: string, rawDefinition: any, callback: any) => {
     const key = `${toolRegistrationProfile}:${name}`;
+    // K-150-002: participant connections must be able to present the execution envelope the boundary requires.
+    const envelope = isParticipantConnection
+      ? withExecutionEnvelopeSchema(name, rawDefinition.inputSchema)
+      : { inputSchema: rawDefinition.inputSchema, injected: [] as readonly string[] };
+    const definition = envelope.injected.length > 0 ? { ...rawDefinition, inputSchema: envelope.inputSchema } : rawDefinition;
     const guardedCallback = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation || isParticipantConnection
       ? async (args: unknown, extra: unknown) => {
           if (isParticipantConnection) {
@@ -358,6 +365,7 @@ export function createMcpServer(
               connectionContext,
               toolName: name,
               args,
+              processOwnership: (id) => processSessions.describeOwnership(id),
             });
             if (!decision.allowed) {
               return {
@@ -373,13 +381,22 @@ export function createMcpServer(
               isError: true,
             };
           }
-          return (callback as (callArgs: unknown, callExtra: unknown) => unknown)(args, extra);
+          const invoke = () => (callback as (callArgs: unknown, callExtra: unknown) => unknown)(
+            stripInjectedEnvelope(args, envelope.injected),
+            extra,
+          );
+          return isParticipantConnection
+            ? runWithParticipantRequest({ toolName: name, args }, invoke)
+            : invoke();
         }
       : callback;
+    const schemaKey = `${key}:${envelope.injected.length > 0
+      ? `participant:${connectionContext?.authenticatedParticipant?.participantId ?? "unknown"}:${connectionContext?.authenticatedParticipant?.credentialGeneration ?? 0}`
+      : "base"}`;
     return registerTool(name, {
       ...definition,
-      inputSchema: normalizeAndCacheToolSchema(toolSchemaCache!, `${key}:input`, definition.inputSchema),
-      outputSchema: normalizeAndCacheToolSchema(toolSchemaCache!, `${key}:output`, definition.outputSchema),
+      inputSchema: normalizeAndCacheToolSchema(toolSchemaCache!, `${schemaKey}:input`, definition.inputSchema),
+      outputSchema: normalizeAndCacheToolSchema(toolSchemaCache!, `${schemaKey}:output`, definition.outputSchema),
     }, guardedCallback as typeof callback);
   }) as typeof server.registerTool;
 
@@ -416,7 +433,10 @@ export function createMcpServer(
           ? `pty-review:${connectionContext?.agentPtyReviewBinding?.bindingId}:${connectionContext?.agentPtyReviewBinding?.processGeneration}`
           : isWorkerControlCredential
             ? `worker-control:${connectionContext?.workerControlBinding?.bindingId}:${connectionContext?.workerControlBinding?.runId ?? "pty"}`
-            : peerTools ? `peer:${peerToolProfileKey(connectionContext?.peerCapabilities)}` : "owner",
+            : peerTools ? `peer:${peerToolProfileKey(connectionContext?.peerCapabilities)}`
+              : isParticipantConnection
+                ? `participant:${connectionContext?.authenticatedParticipant?.participantId ?? "unknown"}:${connectionContext?.authenticatedParticipant?.credentialGeneration ?? 0}:${[...(connectionContext?.authenticatedParticipant?.effectiveCapabilities ?? [])].sort().join(",")}`
+                : "owner",
     ),
     toolListDescriptorCache,
     ListToolsRequestSchema,
@@ -579,6 +599,22 @@ export function createMcpServer(
       scheduledJobs.recordPublicationFailure(input);
     },
     scheduledJobFor: (workSessionId: string) => scheduledJobs?.getByWorkSessionId(workSessionId),
+    // K-151-005: re-run the full authority decision at the final mutation
+    // boundary using THIS request's envelope, not a connection-global value.
+    revalidateParticipantExecution: async () => {
+      const request = currentParticipantRequest();
+      if (!request || !isParticipantConnection || !db || !participantStoreForBoundary) return { allowed: true };
+      const decision = evaluateParticipantToolBoundary({
+        db,
+        participants: participantStoreForBoundary,
+        workspaces,
+        connectionContext,
+        toolName: request.toolName,
+        args: request.args,
+        processOwnership: (id) => processSessions.describeOwnership(id),
+      });
+      return decision.allowed ? { allowed: true } : { allowed: false, reason: decision.reason };
+    },
   });
 
   // Back bridge slice (continuation/mission/supervisor/schedule/handoff):

@@ -4,19 +4,22 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { openDatabase } from "../../../db/client.js";
-import { callMcpTool, connectReviewerMcp, fetchLiveServerIdentity, flagValue, sleep } from "../context.js";
+import { callMcpTool, connectReviewerMcp, fetchLiveServerIdentity, flagValue, sleep, createBudgetedMcpCaller } from "../context.js";
 import { importQualificationReceipt } from "../receipt-import.js";
+import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 
 export async function runQualifyHumanControls(args: string[]): Promise<Record<string, unknown>> {
+  const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
+  const callBudgeted = createBudgetedMcpCaller(budget);
   const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? process.cwd());
   const timeoutMs = Number(flagValue(args, "--timeout-ms") ?? 300_000);
-  const { client, config } = await connectReviewerMcp();
+  const { client, config } = await connectReviewerMcp(budget);
 
   try {
-    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    const opened = await callBudgeted(client, "open_workspace", { path: workspacePath });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
     if (!workspaceId) throw new Error("open_workspace returned no workspaceId");
-    const serverId = await fetchLiveServerIdentity(client, workspaceId);
+    const serverId = await fetchLiveServerIdentity(client, budget, workspaceId);
 
     const listedTools = await client.listTools();
     const bashDescriptor = listedTools.tools.find((t) => t.name === "bash") as { _meta?: Record<string, unknown> } | undefined;
@@ -46,7 +49,7 @@ export async function runQualifyHumanControls(args: string[]): Promise<Record<st
     const runPhase = async (phase: "approveOnce" | "deny", expectedEffect: "approve" | "deny") => {
       const marker = `kontrol-human-control-${phase}-${Date.now()}`;
       const command = `printf '%s\\n' '${marker}'`;
-      const requested = await callMcpTool(client, "bash", {
+      const requested = await callBudgeted(client, "bash", {
         workspaceId,
         command,
       }).catch((err) => ({ status: "error", error: String(err) })) as Record<string, unknown>;
@@ -66,7 +69,7 @@ export async function runQualifyHumanControls(args: string[]): Promise<Record<st
       let resolved = false;
 
       while (Date.now() < deadline) {
-        const pending = await callMcpTool(client, "list_pending_approvals", { workspaceId });
+        const pending = await callBudgeted(client, "list_pending_approvals", { workspaceId });
         const list = (pending.approvals as Array<Record<string, unknown>> | undefined) ?? [];
         const match = list.find((a) => a.approvalId === approvalId || a.id === approvalId);
         if (match) {

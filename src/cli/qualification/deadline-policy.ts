@@ -14,7 +14,8 @@ export type QualificationBudgetPhase =
   | "execution"
   | "inactivity"
   | "review"
-  | "cancellation";
+  | "cancellation"
+  | "cleanup";
 
 export interface QualificationDeadlinePolicy {
   readonly admissionMs: number;
@@ -22,6 +23,7 @@ export interface QualificationDeadlinePolicy {
   readonly inactivityMs: number;
   readonly reviewMs: number;
   readonly cancellationMs: number;
+  readonly cleanupMs: number;
   readonly absoluteDeadlineMs: number;
 }
 
@@ -34,6 +36,8 @@ export interface QualificationRunBudget {
   remainingMs(): number;
   phaseDeadlineMs(phase: QualificationBudgetPhase): number;
   callTimeoutMs(maxMs?: number): number;
+  /** Bounded allowance reserved to reconcile/cancel admitted work. */
+  reserveCleanupMs(): number;
   assertNotExpired(phase: QualificationBudgetPhase): void;
   snapshot(): {
     policy: QualificationDeadlinePolicy;
@@ -65,6 +69,9 @@ export function createQualificationRunBudget(
       if (rem <= 0) return 1;
       return Math.max(1, Math.min(maxMs, rem));
     },
+    reserveCleanupMs(): number {
+      return Math.max(1, Math.min(policy.cleanupMs, remainingMs()));
+    },
     assertNotExpired(phase: QualificationBudgetPhase): void {
       if (remainingMs() <= 0) {
         throw new Error(
@@ -87,6 +94,7 @@ const DEFAULT_EXECUTION_MS = 900_000;
 const DEFAULT_INACTIVITY_MS = 600_000;
 const DEFAULT_REVIEW_MS = 600_000;
 const DEFAULT_CANCELLATION_MS = 120_000;
+const DEFAULT_CLEANUP_MS = 30_000;
 const DEFAULT_ABSOLUTE_DEADLINE_MS = 1_800_000;
 
 function parseBoundedMs(raw: string | undefined, fallback: number, minMs: number, maxMs: number): number {
@@ -130,8 +138,14 @@ export function resolveQualificationDeadlinePolicy(
     5_000,
     300_000,
   );
+  const cleanupMs = parseBoundedMs(
+    env.KONTROL_QUALIFY_CLEANUP_TIMEOUT_MS,
+    DEFAULT_CLEANUP_MS,
+    5_000,
+    300_000,
+  );
   const absoluteDeadlineMs = Math.max(
-    executionMs + reviewMs,
+    executionMs + reviewMs + cleanupMs,
     parseBoundedMs(
       flagValue(args, "--absolute-timeout-ms") ?? env.KONTROL_QUALIFY_ABSOLUTE_TIMEOUT_MS,
       DEFAULT_ABSOLUTE_DEADLINE_MS,
@@ -145,6 +159,7 @@ export function resolveQualificationDeadlinePolicy(
     inactivityMs,
     reviewMs,
     cancellationMs,
+    cleanupMs,
     absoluteDeadlineMs,
   };
 }

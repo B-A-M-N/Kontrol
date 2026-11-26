@@ -132,6 +132,60 @@ try {
     assert.equal(unconfirmedMon.state.processLifecycle, "terminated_abnormally");
     await unconfirmedMon.stop();
 
+    // 2b3. K-150-006: a thrown SIGTERM request is not proof of exit; the fence must be held.
+    const thrownSignals: string[] = [];
+    const throwOnSigterm = Object.assign(new EventEmitter(), {
+      pid: 424242,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill(sig?: NodeJS.Signals) {
+        thrownSignals.push(String(sig ?? "SIGTERM"));
+        if (sig === "SIGTERM") throw new Error("signal delivery failed");
+        return true;
+      },
+      unref() { return this; },
+    });
+    const thrownMon = createDatabaseIntegrityMonitor(
+      { ...config, integrityDeadlineMs: 80 },
+      {
+        spawnChild: () => throwOnSigterm as unknown as ChildProcess,
+        sigtermGraceMs: 60,
+        sigkillExitWaitMs: 80,
+        manualOnly: true,
+      },
+    );
+    thrownMon.refresh();
+    assert.equal(thrownMon.isScanActive(), true);
+    await sleep(200);
+    assert.equal(thrownMon.isScanActive(), true, "K-150-006: a thrown SIGTERM must NOT release single-flight");
+    assert.equal(thrownMon.state.processLifecycle, "termination_unconfirmed");
+    throwOnSigterm.signalCode = "SIGKILL";
+    throwOnSigterm.emit("exit", null, "SIGKILL");
+    assert.equal(thrownMon.isScanActive(), false, "K-150-006: confirmed OS exit releases the fence");
+    await thrownMon.stop();
+
+    // 2b4. K-150-006: shutdown racing the timeout supervises the child once, not twice.
+    const raceSignals: string[] = [];
+    const raceChild = Object.assign(new EventEmitter(), {
+      pid: 424243,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill(sig?: NodeJS.Signals) { raceSignals.push(String(sig ?? "SIGTERM")); return true; },
+      unref() { return this; },
+    });
+    const raceMon = createDatabaseIntegrityMonitor(
+      { ...config, integrityDeadlineMs: 60 },
+      {
+        spawnChild: () => raceChild as unknown as ChildProcess,
+        sigtermGraceMs: 60,
+        sigkillExitWaitMs: 80,
+        manualOnly: true,
+      },
+    );
+    raceMon.refresh();
+    await raceMon.stop();
+    assert.deepEqual(raceSignals, ["SIGTERM", "SIGKILL"], "K-150-006: timeout and shutdown share one termination promise");
+
     // 2c. Spawn failure -> degraded status, single-flight not stuck!
     const spawnFailMon = createDatabaseIntegrityMonitor(
       { ...config, integrityDeadlineMs: 1_000 },

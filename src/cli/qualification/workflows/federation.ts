@@ -13,7 +13,7 @@ import { inspectDatabase } from "../../../db/client.js";
 import { subjectFingerprint } from "../../../qualification/runtime-qualification.js";
 import { QualificationProgressReporter } from "../../qualification-progress.js";
 import {
-  callMcpTool,
+  createBudgetedMcpCaller,
   claimPendingReviewHandoffIfPresent,
   connectParticipantMcp,
   connectReviewerMcp,
@@ -89,10 +89,11 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
   const keepOnFailure = args.includes("--keep-on-failure");
   const requestedAgent = flagValue(args, "--agent") ?? "hermes-agent";
   const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
+  const callBudgeted = createBudgetedMcpCaller(budget);
   const progress = new QualificationProgressReporter({ json: args.includes("--json") });
   const ws = prepareQualificationWorkspace(args, "federation");
   const workspacePath = ws.workspacePath;
-  const { client: operatorClient, config, mcpUrl } = await connectReviewerMcp();
+  const { client: operatorClient, config, mcpUrl } = await connectReviewerMcp(budget);
   let workerClient: Client | undefined;
   let reviewerClient: Client | undefined;
   let delegatorClient: Client | undefined;
@@ -102,14 +103,14 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
 
   try {
     progress.emit("workspace", "started", `Opening disposable federation fixture workspace ${workspacePath}`);
-    const opened = await callMcpTool(operatorClient, "open_workspace", { path: workspacePath });
+    const opened = await callBudgeted(operatorClient, "open_workspace", { path: workspacePath });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
     if (!workspaceId) throw new Error("open_workspace did not return a workspaceId");
-    const serverId = await fetchLiveServerIdentity(operatorClient, workspaceId);
+    const serverId = await fetchLiveServerIdentity(operatorClient, budget, workspaceId);
     const runTag = `fed-${Date.now()}`;
 
     // Enroll independent Reviewer participant (authenticated via one-time HTTP exchange)
-    const reviewerEnroll = await callMcpTool(operatorClient, "request_participant_enrollment", {
+    const reviewerEnroll = await callBudgeted(operatorClient, "request_participant_enrollment", {
       displayName: `Qualify Reviewer ${runTag}`,
       transportType: "mcp_only",
       principalId: `qualify-participant:reviewer:${runTag}`,
@@ -120,17 +121,17 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
     const reviewerId = String((reviewerEnroll.participant as Record<string, unknown>)?.participantId ?? "");
     if (!reviewerId) throw new Error("Reviewer enrollment did not issue participantId");
     createdParticipantIds.push(reviewerId);
-    const reviewerApproved = await callMcpTool(operatorClient, "approve_participant_enrollment", {
+    const reviewerApproved = await callBudgeted(operatorClient, "approve_participant_enrollment", {
       participantId: reviewerId,
       grantedCapabilities: ["task:review", "workspace:inspect"],
       workspaceScopeKind: "selected",
       allowedWorkspaceIds: [workspaceId],
     });
     const reviewerToken = await exchangeEnrollmentHandleHttp(mcpUrl, reviewerApproved);
-    reviewerClient = await connectParticipantMcp(mcpUrl, reviewerId, reviewerToken, "qualify-reviewer");
+    reviewerClient = await connectParticipantMcp(mcpUrl, reviewerId, reviewerToken, budget, "qualify-reviewer");
 
     // Enroll Delegator participant to verify unauthorized parent hijacking fails closed
-    const delegatorEnroll = await callMcpTool(operatorClient, "request_participant_enrollment", {
+    const delegatorEnroll = await callBudgeted(operatorClient, "request_participant_enrollment", {
       displayName: `Qualify Delegator ${runTag}`,
       transportType: "mcp_only",
       principalId: `qualify-participant:delegator:${runTag}`,
@@ -140,17 +141,17 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
     });
     const delegatorId = String((delegatorEnroll.participant as Record<string, unknown>)?.participantId ?? "");
     createdParticipantIds.push(delegatorId);
-    const delegatorApproved = await callMcpTool(operatorClient, "approve_participant_enrollment", {
+    const delegatorApproved = await callBudgeted(operatorClient, "approve_participant_enrollment", {
       participantId: delegatorId,
       grantedCapabilities: ["task:delegate", "workspace:inspect"],
       workspaceScopeKind: "selected",
       allowedWorkspaceIds: [workspaceId],
     });
     const delegatorToken = await exchangeEnrollmentHandleHttp(mcpUrl, delegatorApproved);
-    delegatorClient = await connectParticipantMcp(mcpUrl, delegatorId, delegatorToken, "qualify-delegator");
+    delegatorClient = await connectParticipantMcp(mcpUrl, delegatorId, delegatorToken, budget, "qualify-delegator");
 
     // Enroll pull-transport MCP worker participant (used for transport-only & parent->child cancellation proof)
-    const workerEnroll = await callMcpTool(operatorClient, "request_participant_enrollment", {
+    const workerEnroll = await callBudgeted(operatorClient, "request_participant_enrollment", {
       displayName: `Qualify Worker ${runTag}`,
       transportType: "mcp_only",
       principalId: `qualify-participant:worker:${runTag}`,
@@ -160,16 +161,16 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
     });
     const workerId = String((workerEnroll.participant as Record<string, unknown>)?.participantId ?? "");
     createdParticipantIds.push(workerId);
-    const workerApproved = await callMcpTool(operatorClient, "approve_participant_enrollment", {
+    const workerApproved = await callBudgeted(operatorClient, "approve_participant_enrollment", {
       participantId: workerId,
       grantedCapabilities: ["task:execute", "task:review", "workspace:inspect"],
       workspaceScopeKind: "selected",
       allowedWorkspaceIds: [workspaceId],
     });
     const workerToken = await exchangeEnrollmentHandleHttp(mcpUrl, workerApproved);
-    workerClient = await connectParticipantMcp(mcpUrl, workerId, workerToken, "qualify-worker");
+    workerClient = await connectParticipantMcp(mcpUrl, workerId, workerToken, budget, "qualify-worker");
 
-    const startedParent = await callMcpTool(operatorClient, "start_work_session", {
+    const startedParent = await callBudgeted(operatorClient, "start_work_session", {
       workspaceId,
       title: `Federation qualification parent ${runTag}`,
       completionPolicy: "webui_approval_required",
@@ -203,7 +204,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       // Genuine autonomous agent execution mode (Section 10): ZERO driver writeFileSync!
       evidenceClass = "autonomous_agent_execution";
       progress.emit("core_readiness", "started", `Verifying real local ACP agent ${requestedAgent}`);
-      const discovered = await callMcpTool(operatorClient, "discover_agents", {});
+      const discovered = await callBudgeted(operatorClient, "discover_agents", {});
       const agents = (Array.isArray(discovered.agents) ? discovered.agents : []) as Array<Record<string, unknown>>;
       const isHealthyAgent = (a: Record<string, unknown>) =>
         a.role === "agent" && (a.dispatchable === true || (a.alive === true && a.healthy === true));
@@ -226,7 +227,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       }
 
       // Enroll the real local ACP agent as an authenticated participant with positive loopback ACP probe!
-      const acpEnroll = await callMcpTool(operatorClient, "request_participant_enrollment", {
+      const acpEnroll = await callBudgeted(operatorClient, "request_participant_enrollment", {
         displayName: `Federated ACP Agent (${executingAgentName}) ${runTag}`,
         transportType: "local_acp",
         acpAgentId,
@@ -237,7 +238,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       });
       executingParticipantId = String((acpEnroll.participant as Record<string, unknown>)?.participantId ?? "");
       createdParticipantIds.push(executingParticipantId);
-      await callMcpTool(operatorClient, "approve_participant_enrollment", {
+      await callBudgeted(operatorClient, "approve_participant_enrollment", {
         participantId: executingParticipantId,
         grantedCapabilities: ["task:execute", "workspace:inspect", "workspace:mutate", "session:resume"],
         workspaceScopeKind: "selected",
@@ -246,7 +247,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       });
 
       progress.emit("worker_execution", "started", `Dispatching ${executingAgentName} autonomously for Round 1 (zero driver file writes)`);
-      const dispatched = await callMcpTool(operatorClient, "submit_to_coding_agent", {
+      const dispatched = await callBudgeted(operatorClient, "submit_to_coding_agent", {
         workspaceId,
         agentName: executingAgentName,
         dispatchIntent: "required_delegate",
@@ -260,11 +261,11 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       if (!executedWorkSessionId) throw new Error("submit_to_coding_agent did not return workSessionId");
       createdSessionIds.push(executedWorkSessionId);
       // Issue one-time review-thread activation grant to the independent reviewer participant.
-      const act = await callMcpTool(operatorClient, "prepare_review_thread_activation", {
+      const act = await callBudgeted(operatorClient, "prepare_review_thread_activation", {
         workSessionId: executedWorkSessionId,
         reviewerPrincipalId: `participant:${reviewerId}`,
       });
-      const thread = await callMcpTool(reviewerClient, "activate_review_thread", {
+      const thread = await callBudgeted(reviewerClient, "activate_review_thread", {
         activationSecret: String(act.activationSecret ?? ""),
         hostKind: "external",
       });
@@ -280,6 +281,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
         while (budget.nowMs() < executionDeadline) {
           budget.assertNotExpired("execution");
           await processMatchingFixturePermissions({
+          budget,
             client: operatorClient,
             workspaceId,
             workSessionId: executedWorkSessionId,
@@ -289,10 +291,10 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
             progress,
           });
           const waitChunkMs = Math.min(2_500, budget.callTimeoutMs(2_500));
-          const evRes = await callMcpTool(operatorClient, "await_work_session_events", { sessionId: executedWorkSessionId, afterSeq: lastEventSeq, timeoutMs: waitChunkMs }, { budget, phase: "execution", timeoutMs: waitChunkMs + 5_000 }).catch(() => undefined);
+          const evRes = await callBudgeted(operatorClient, "await_work_session_events", { sessionId: executedWorkSessionId, afterSeq: lastEventSeq, timeoutMs: waitChunkMs }, { phase: "execution", timeoutMs: waitChunkMs + 5_000 }).catch(() => undefined);
           const nextSeq = Number(evRes?.nextSeq ?? evRes?.lastSeq ?? lastEventSeq);
           if (Number.isFinite(nextSeq) && nextSeq > lastEventSeq) { lastEventSeq = nextSeq; lastActivityAt = budget.nowMs(); }
-          const snap = await callMcpTool(operatorClient, "get_work_session_snapshot", { sessionId: executedWorkSessionId }, { budget, phase: "execution" });
+          const snap = await callBudgeted(operatorClient, "get_work_session_snapshot", { sessionId: executedWorkSessionId }, { phase: "execution" });
           const snapSeq = Number(snap.lastSeq ?? snap.eventSeq ?? -1);
           if (snapSeq > lastEventSeq) { lastEventSeq = snapSeq; lastActivityAt = budget.nowMs(); }
           const sub = snap.latestSubmission as Record<string, unknown> | undefined;
@@ -311,8 +313,8 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       firstSubmissionId = String(sub1.submissionId);
       progress.emit("submission", "ok", `Autonomous agent submitted Round 1 (${firstSubmissionId}); sending independent reviewer changes_requested`);
 
-      await claimPendingReviewHandoffIfPresent(reviewerClient, config.stateDir, executedWorkSessionId, firstSubmissionId, Number(sub1.reviewEpoch ?? 1), reviewThreadId);
-      await callMcpTool(reviewerClient, "provide_review_feedback", {
+      await claimPendingReviewHandoffIfPresent(reviewerClient, config.stateDir, executedWorkSessionId, firstSubmissionId, Number(sub1.reviewEpoch ?? 1), budget, reviewThreadId);
+      await callBudgeted(reviewerClient, "provide_review_feedback", {
         sessionId: executedWorkSessionId,
         submissionId: firstSubmissionId,
         diffSha256: String(sub1.diffSha256 ?? ""),
@@ -326,8 +328,8 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       if (secondSubmissionId === firstSubmissionId) throw new Error("Autonomous Round 2 did not produce a distinct submission");
       const testOutput = execFileSync("npm", ["test"], { cwd: workspacePath, encoding: "utf8", timeout: 60_000 });
       if (!/pass|ok/i.test(testOutput)) throw new Error(`Agent-edited fixture npm test failed:\n${testOutput}`);
-      await claimPendingReviewHandoffIfPresent(reviewerClient, config.stateDir, executedWorkSessionId, secondSubmissionId, Number(sub2.reviewEpoch ?? 2), reviewThreadId);
-      await callMcpTool(reviewerClient, "provide_review_feedback", {
+      await claimPendingReviewHandoffIfPresent(reviewerClient, config.stateDir, executedWorkSessionId, secondSubmissionId, Number(sub2.reviewEpoch ?? 2), budget, reviewThreadId);
+      await callBudgeted(reviewerClient, "provide_review_feedback", {
         sessionId: executedWorkSessionId,
         submissionId: secondSubmissionId,
         diffSha256: String(sub2.diffSha256 ?? ""),
@@ -340,7 +342,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       // Explicit HTTP transport contract mode (`--transport-only`): labeled `http_transport_contract`.
       evidenceClass = "http_transport_contract";
       const childTask = `HTTP transport contract ${runTag}: claim envelope, submit Round 1, consume continuation (gen 1 -> 2), submit Round 2.`;
-      const delegated = await callMcpTool(operatorClient, "delegate_subtask", {
+      const delegated = await callBudgeted(operatorClient, "delegate_subtask", {
         parentWorkSessionId,
         targetParticipantId: workerId,
         task: childTask,
@@ -350,9 +352,9 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       executedWorkSessionId = String(delegated.childWorkSessionId ?? "");
       createdSessionIds.push(executedWorkSessionId);
 
-      const claimed = await callMcpTool(workerClient, "claim_assigned_task", { workSessionId: executedWorkSessionId });
+      const claimed = await callBudgeted(workerClient, "claim_assigned_task", { workSessionId: executedWorkSessionId });
       const env1 = claimed.envelope as Record<string, unknown>;
-      const sub1Res = await callMcpTool(workerClient, "submit_for_review", {
+      const sub1Res = await callBudgeted(workerClient, "submit_for_review", {
         sessionId: executedWorkSessionId,
         assignmentId: String(env1.assignmentId),
         executionGeneration: Number(env1.executionGeneration),
@@ -369,7 +371,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
         comments: "Self approval must fail",
       }, "worker self-approval");
 
-      await callMcpTool(reviewerClient, "provide_review_feedback", {
+      await callBudgeted(reviewerClient, "provide_review_feedback", {
         sessionId: executedWorkSessionId,
         submissionId: firstSubmissionId,
         diffSha256: String(sub1Res.diffSha256 ?? ""),
@@ -380,11 +382,11 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       });
 
       // F-022: Claim and acknowledge continuation to advance executionGeneration 1 -> 2!
-      const claimedCont = await callMcpTool(workerClient, "claim_participant_continuation", {
+      const claimedCont = await callBudgeted(workerClient, "claim_participant_continuation", {
         workSessionId: executedWorkSessionId,
       });
       continuationId = String((claimedCont.continuation as Record<string, unknown>)?.id ?? "");
-      const ackedCont = await callMcpTool(workerClient, "acknowledge_participant_continuation", {
+      const ackedCont = await callBudgeted(workerClient, "acknowledge_participant_continuation", {
         workSessionId: executedWorkSessionId,
         assignmentId: String(env1.assignmentId),
         executionGeneration: Number(env1.executionGeneration),
@@ -393,7 +395,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       const gen2 = Number(ackedCont.executionGeneration);
       if (gen2 !== 2) throw new Error(`Expected executionGeneration=2 after continuation ack, got ${gen2}`);
 
-      const sub2Res = await callMcpTool(workerClient, "submit_for_review", {
+      const sub2Res = await callBudgeted(workerClient, "submit_for_review", {
         sessionId: executedWorkSessionId,
         assignmentId: String(env1.assignmentId),
         executionGeneration: gen2,
@@ -402,7 +404,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       });
       secondSubmissionId = String(sub2Res.submissionId);
 
-      await callMcpTool(reviewerClient, "provide_review_feedback", {
+      await callBudgeted(reviewerClient, "provide_review_feedback", {
         sessionId: executedWorkSessionId,
         submissionId: secondSubmissionId,
         diffSha256: String(sub2Res.diffSha256 ?? ""),
@@ -414,7 +416,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
     }
 
     // Real PARENT-to-DESCENDANT cancellation propagation proof (Section 10 & F-014)!
-    const cancelParentStart = await callMcpTool(operatorClient, "start_work_session", {
+    const cancelParentStart = await callBudgeted(operatorClient, "start_work_session", {
       workspaceId,
       title: `Federation cancel propagation parent ${runTag}`,
       completionPolicy: "webui_approval_required",
@@ -422,7 +424,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
     });
     const cancelParentId = String(cancelParentStart.sessionId ?? "");
     createdSessionIds.push(cancelParentId);
-    const cancelChild = await callMcpTool(operatorClient, "delegate_subtask", {
+    const cancelChild = await callBudgeted(operatorClient, "delegate_subtask", {
       parentWorkSessionId: cancelParentId,
       targetParticipantId: workerId,
       task: `Cancellable child for parent propagation ${runTag}`,
@@ -431,22 +433,22 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
     });
     const cancelChildId = String(cancelChild.childWorkSessionId ?? "");
     createdSessionIds.push(cancelChildId);
-    const cancelClaim = await callMcpTool(workerClient, "claim_assigned_task", { workSessionId: cancelChildId });
+    const cancelClaim = await callBudgeted(workerClient, "claim_assigned_task", { workSessionId: cancelChildId });
     const cancelEnv = cancelClaim.envelope as Record<string, unknown>;
 
     // Cancel the PARENT — NEVER directly the child — and prove propagation!
-    await callMcpTool(operatorClient, "cancel_work_session", {
+    await callBudgeted(operatorClient, "cancel_work_session", {
       sessionId: cancelParentId,
       reason: "Qualification parent-to-descendant cancellation propagation test",
       clientMutationId: `cancel-parent-req-${runTag}`,
     });
-    const hbAfterCancel = await callMcpTool(workerClient, "participant_heartbeat", {});
+    const hbAfterCancel = await callBudgeted(workerClient, "participant_heartbeat", {});
     const intents = (hbAfterCancel.pendingCancellationIntents as Array<Record<string, unknown>>) ?? [];
     const childIntent = intents.find((i) => i.targetWorkSessionId === cancelChildId);
     if (!childIntent?.id) {
       throw new Error(`Parent cancellation did not propagate a durable cancellation intent to child ${cancelChildId}`);
     }
-    const ackRes = await callMcpTool(workerClient, "acknowledge_participant_cancellation", {
+    const ackRes = await callBudgeted(workerClient, "acknowledge_participant_cancellation", {
       workSessionId: cancelChildId,
       assignmentId: String(cancelEnv.assignmentId),
       executionGeneration: Number(cancelEnv.executionGeneration),
@@ -470,7 +472,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
     }
 
     // Live revocation enforcement check
-    await callMcpTool(operatorClient, "revoke_participant", {
+    await callBudgeted(operatorClient, "revoke_participant", {
       participantId: workerId,
       reason: "Qualification revocation enforcement check",
     });

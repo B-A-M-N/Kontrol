@@ -175,6 +175,30 @@ try {
     assert.equal(serializedArgs.includes("super-secret-webui-value"), false, "secrets must NEVER appear on systemd-run argv");
   }
 
+  // ── 1b. Stale CLI promotion is refused before ANY service configuration mutation ──
+  {
+    const { env } = makeTestEnv(root, "stale-cli-promotion");
+    const harness = createFakeSystemdHarness(true);
+    await runServiceCommand(["install"], env, {
+      ...harness.deps,
+      currentArtifactPath: () => artifactPrev,
+    });
+    const paths = servicePaths(env);
+    const installedBefore = readFileSync(join(paths.dataRoot, "service.json"), "utf8");
+    const unitBefore = readFileSync(paths.unitPath, "utf8");
+    await assert.rejects(
+      () => runServiceCommand(["upgrade"], env, {
+        ...harness.deps,
+        currentArtifactPath: () => artifactCand,
+        executingCliPath: () => join(artifactPrev, "cli.js"),
+      }),
+      /Refusing stale CLI promotion/,
+    );
+    assert.equal(readFileSync(join(paths.dataRoot, "service.json"), "utf8"), installedBefore, "stale CLI must not move the installed pointer");
+    assert.equal(readFileSync(servicePaths(env).unitPath, "utf8"), unitBefore, "stale CLI must not rewrite the installed unit");
+    console.log("PASS: stale executing CLI rejected before promotion mutation");
+  }
+
   // ── 2. Synchronous cgroup fence rejects running inside kontrol-core.service ──
   {
     const { env } = makeTestEnv(root, "cgroup-fence");
