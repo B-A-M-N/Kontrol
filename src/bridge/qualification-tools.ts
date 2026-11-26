@@ -17,10 +17,10 @@ import {
   deriveApprovalSubjectFingerprint,
   deriveWebUiSubjectFingerprint,
   normalizeWebUiSubjectMaterial,
-  readCurrentWebUiSubjectMaterial,
   type WebUiSubjectMaterial,
 } from "../qualification/runtime-qualification.js";
-import { resolveConfiguredWebUiReturnPath } from "../config.js";
+import { resolveQualificationContext } from "../qualification/qualification-context.js";
+import { resolveWebUiSubjectMaterialForContext } from "../qualification/subject-resolver.js";
 import type { WebUiConversationMode } from "../webui-projects/types.js";
 import { createProtocolQualificationLifecycle } from "../qualification/protocol/lifecycle.js";
 import { projectRedactedBrowserHealth } from "../review-browser/browser-health-projector.js";
@@ -132,45 +132,37 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       const { buildId, workspaceAppBuildId, toolSurfaceVersion } = lifecycle.readLiveIdentity();
       const serverVersion = readMcpServerVersion();
       const schemaStatus = lifecycle.readLiveSchemaStatus(buildId);
-      const normalizedProvider = provider?.trim().toLowerCase() || undefined;
-      const effectiveSettlementMode = settlementMode ?? config.serverConfig?.webuiSettlementMode;
-      const configuredReturnPath = config.serverConfig
-        ? resolveConfiguredWebUiReturnPath(config.serverConfig, normalizedProvider ?? "chatgpt")
-        : {};
-      const effectivePrincipalId = returnPathPrincipalId?.trim()
-        || (effectiveSettlementMode === "delivery_scoped_client"
-          ? (configuredReturnPath.authenticatedPrincipalId ?? config.serverConfig?.webuiReturnPathPrincipalId)
-          : undefined);
-      const effectiveConnectorId = connectorIdentity?.trim()
-        || (effectiveSettlementMode === "delivery_scoped_client"
-          ? (configuredReturnPath.connectorIdentity ?? config.serverConfig?.webuiConnectorIdentity)
-          : undefined);
+      const qualCtx = resolveQualificationContext({
+        serverConfig: config.serverConfig,
+        webuiProvider: provider,
+        defaultConversationMode: conversationMode,
+        webuiSettlementMode: settlementMode,
+        webuiReturnPathPrincipalId: returnPathPrincipalId,
+        webuiConnectorIdentity: connectorIdentity,
+        workspaceSessionId: workspaceId,
+      });
       const webuiSubject: WebUiSubjectMaterial = config.db
-        ? readCurrentWebUiSubjectMaterial(config.db.sqlite, {
+        ? resolveWebUiSubjectMaterialForContext({
+            db: config.db,
             buildId,
             toolSurfaceVersion,
-            ...(normalizedProvider ? { provider: normalizedProvider } : {}),
-            ...(conversationMode ? { conversationMode } : {}),
-            ...(effectiveSettlementMode ? { settlementMode: effectiveSettlementMode } : {}),
-            ...(effectivePrincipalId ? { returnPathPrincipalId: effectivePrincipalId } : {}),
-            ...(effectiveConnectorId ? { connectorIdentity: effectiveConnectorId } : {}),
-            configuredProfileId: config.serverConfig?.webuiBrowserProfileId,
-            workspaceSessionId: workspaceId,
+            context: qualCtx,
+            candidateConversationMode: conversationMode,
           })
         : {
             buildId,
             toolSurfaceVersion,
-            ...(normalizedProvider ? { provider: normalizedProvider } : {}),
+            provider: qualCtx.webuiProvider,
             ...(conversationMode ? { conversationMode } : {}),
-            ...(effectiveSettlementMode ? { settlementMode: effectiveSettlementMode } : {}),
-            ...(effectivePrincipalId ? { returnPathPrincipalId: effectivePrincipalId } : {}),
-            ...(effectiveConnectorId ? { connectorIdentity: effectiveConnectorId } : {}),
+            settlementMode: qualCtx.webuiSettlementMode,
+            ...(qualCtx.webuiReturnPathPrincipalId ? { returnPathPrincipalId: qualCtx.webuiReturnPathPrincipalId } : {}),
+            ...(qualCtx.webuiConnectorIdentity ? { connectorIdentity: qualCtx.webuiConnectorIdentity } : {}),
           };
       const normalizedSubject = normalizeWebUiSubjectMaterial(webuiSubject);
       const browserHealth = config.db
         ? projectRedactedBrowserHealth(config.db, {
-            provider: normalizedProvider ?? "chatgpt",
-            configuredProfileId: config.serverConfig?.webuiBrowserProfileId,
+            provider: qualCtx.webuiProvider,
+            configuredProfileId: qualCtx.configuredProfileId,
           })
         : undefined;
       const payload = {

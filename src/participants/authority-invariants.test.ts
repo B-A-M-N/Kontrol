@@ -23,10 +23,16 @@ import { listPendingCancellationIntentsForParticipant } from "../review-workflow
 import { createWorkSessionManager } from "../work-sessions.js";
 import { SqliteWorkspaceStore } from "../workspace-store.js";
 import { authorizeParticipantOperation } from "./authorization-service.js";
+import { allowedToolsForParticipantCapabilities } from "./capability-policy.js";
 import { acknowledgeParticipantContinuation, claimParticipantContinuation } from "./continuation-bridge.js";
 import { createDelegationAuthority } from "./delegation-authority.js";
 import { authorizeParticipantGovernance } from "./governance-authority.js";
 import { createParticipantStore } from "./store.js";
+import {
+  evaluateParticipantToolBoundary,
+  PARTICIPANT_TOOL_AUTHORITY_CONTRACTS,
+} from "./tool-authority-contract.js";
+import { PARTICIPANT_CAPABILITY_SET, type ParticipantCapability } from "./types.js";
 import { canParticipantAccessWorkspace } from "./workspace-authority.js";
 
 const dir = mkdtempSync(join(tmpdir(), "kontrol-auth-invariants-"));
@@ -448,7 +454,198 @@ try {
   assert.equal(storeAfterRestart.getClaimForWorkSession(recChild.childWorkSessionId)?.status, "uncertain");
   assert.equal(storeAfterRestart.getClaimForWorkSession(recChild.childWorkSessionId)?.uncertainTermination, true);
 
-  console.log("src/participants/authority-invariants.test.ts: all 10 Section 15 behavioral authority invariants passed");
+  // Invariant 11 (K-148-002 & K-148-003): Mandatory execution-generation fencing,
+  // workspace/work-session conflict rejection, and per-tool authority contract matrix.
+  const allCaps = [...PARTICIPANT_CAPABILITY_SET] as ParticipantCapability[];
+  const allGrantableTools = allowedToolsForParticipantCapabilities(allCaps);
+  for (const toolName of allGrantableTools) {
+    assert.ok(
+      PARTICIPANT_TOOL_AUTHORITY_CONTRACTS.has(toolName),
+      `K-148-003: every capability-grantable tool '${toolName}' MUST have an explicit ParticipantToolAuthorityContract`,
+    );
+  }
+  const wsAfter = new SqliteWorkspaceStore(db);
+  const workSessionsAfter = createWorkSessionManager(db);
+  const delegationAfter = createDelegationAuthority({ db, participants: storeAfterRestart, workSessions: workSessionsAfter, eventStore: createEventStore(db) });
+  const k148Parent = workSessionsAfter.create({ workspaceSessionId: ws1.id, submittedBy: "operator:k148" });
+  const k148Child = delegationAfter.delegateSubtask({
+    parentWorkSessionId: k148Parent.id,
+    task: "K-148 negative matrix child",
+    targetParticipantId: workerRec.participantId,
+    operatorReviewerPrincipalId: "operator:k148",
+    principalAuthorizedWorkspaceIds: principalWsSet,
+  });
+  const k148Claim = storeAfterRestart.claimAssignedTask({
+    participantId: workerRec.participantId,
+    trustedTransportAuthenticated: true,
+    workSessionId: k148Child.childWorkSessionId,
+    principalAuthorizedWorkspaceIds: principalWsSet,
+  })!;
+  const liveWorker = storeAfterRestart.get(workerRec.participantId)!;
+  const workerCtx = {
+    authenticatedParticipant: {
+      participantId: liveWorker.participantId,
+      principalId: liveWorker.principalId,
+      transportType: liveWorker.transportType,
+      credentialGeneration: liveWorker.credentialGeneration,
+      effectiveCapabilities: liveWorker.effectiveCapabilities,
+      workspaceScope: liveWorker.workspaceScope,
+    },
+  };
+
+  // (a) Missing (assignmentId, executionGeneration) tuple fails closed (409 stale_execution_generation)
+  const missingTuple = authorizeParticipantOperation({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    operation: "submit_implementation",
+    toolName: "submit_for_review",
+    workSessionId: k148Child.childWorkSessionId,
+    workspaceSessionId: ws1.id,
+    principalAuthorizedWorkspaceIds: principalWsSet,
+  });
+  assert.equal(missingTuple.allowed, false);
+  if (!missingTuple.allowed) {
+    assert.equal(missingTuple.code, "stale_execution_generation");
+    assert.equal(missingTuple.httpStatus, 409);
+  }
+
+  // (b) Missing tuple on acknowledge_cancellation also fails closed
+  const missingCancelTuple = authorizeParticipantOperation({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    operation: "acknowledge_cancellation",
+    toolName: "acknowledge_participant_cancellation",
+    workSessionId: k148Child.childWorkSessionId,
+    principalAuthorizedWorkspaceIds: principalWsSet,
+  });
+  assert.equal(missingCancelTuple.allowed, false);
+  if (!missingCancelTuple.allowed) {
+    assert.equal(missingCancelTuple.code, "stale_execution_generation");
+  }
+
+  // (c) Wrong assignmentId & stale generation fail closed
+  const wrongAssign = authorizeParticipantOperation({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    operation: "submit_implementation",
+    toolName: "submit_for_review",
+    workSessionId: k148Child.childWorkSessionId,
+    assignmentId: "asgn_wrong",
+    executionGeneration: 1,
+    principalAuthorizedWorkspaceIds: principalWsSet,
+  });
+  assert.equal(wrongAssign.allowed, false);
+  if (!wrongAssign.allowed) assert.equal(wrongAssign.code, "stale_execution_generation");
+
+  const staleGen = authorizeParticipantOperation({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    operation: "submit_implementation",
+    toolName: "submit_for_review",
+    workSessionId: k148Child.childWorkSessionId,
+    assignmentId: k148Claim.claim.assignmentId,
+    executionGeneration: 99,
+    principalAuthorizedWorkspaceIds: principalWsSet,
+  });
+  assert.equal(staleGen.allowed, false);
+  if (!staleGen.allowed) assert.equal(staleGen.code, "stale_execution_generation");
+
+  // (d) Conflicting workspaceSessionId vs workSessionRow.workspaceSessionId fails closed (403 workspace_denied)
+  const conflictingWs = authorizeParticipantOperation({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    operation: "submit_implementation",
+    toolName: "submit_for_review",
+    workSessionId: k148Child.childWorkSessionId,
+    workspaceSessionId: ws2.id,
+    assignmentId: k148Claim.claim.assignmentId,
+    executionGeneration: 1,
+    principalAuthorizedWorkspaceIds: new Set([ws1.id, ws2.id]),
+  });
+  assert.equal(conflictingWs.allowed, false);
+  if (!conflictingWs.allowed) {
+    assert.equal(conflictingWs.code, "workspace_denied");
+    assert.equal(conflictingWs.httpStatus, 403);
+  }
+
+  // (e) Common MCP tool boundary denies unmapped mutation tools fail-closed & enforces missing execution tuple
+  const unmappedBoundary = evaluateParticipantToolBoundary({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    toolName: "unmapped_future_mutation_tool",
+    args: { workspaceId: ws1.id },
+  });
+  assert.equal(unmappedBoundary.allowed, false);
+  if (!unmappedBoundary.allowed) assert.equal(unmappedBoundary.code, "forbidden");
+
+  const missingTupleBoundary = evaluateParticipantToolBoundary({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    toolName: "submit_for_review",
+    args: { sessionId: k148Child.childWorkSessionId },
+  });
+  assert.equal(missingTupleBoundary.allowed, false);
+  if (!missingTupleBoundary.allowed) assert.equal(missingTupleBoundary.code, "stale_execution_generation");
+
+  // (f) Expired lease fails closed (409 deadline_exceeded)
+  db.sqlite.prepare("update participant_task_claims set lease_expires_at = '2020-01-01T00:00:00.000Z' where work_session_id = ?").run(k148Child.childWorkSessionId);
+  const expiredLease = authorizeParticipantOperation({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    operation: "submit_implementation",
+    toolName: "submit_for_review",
+    workSessionId: k148Child.childWorkSessionId,
+    assignmentId: k148Claim.claim.assignmentId,
+    executionGeneration: 1,
+    principalAuthorizedWorkspaceIds: principalWsSet,
+  });
+  assert.equal(expiredLease.allowed, false);
+  if (!expiredLease.allowed) assert.equal(expiredLease.code, "deadline_exceeded");
+  db.sqlite.prepare("update participant_task_claims set lease_expires_at = '2099-01-01T00:00:00.000Z' where work_session_id = ?").run(k148Child.childWorkSessionId);
+
+  // (g) Credential rotation while continuation is in flight fails closed immediately (403 invalid_credential)
+  db.sqlite.prepare("update participants set credential_generation = credential_generation + 1 where participant_id = ?").run(liveWorker.participantId);
+  const rotatedCred = authorizeParticipantOperation({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    operation: "resume_execution",
+    toolName: "acknowledge_participant_continuation",
+    workSessionId: k148Child.childWorkSessionId,
+    assignmentId: k148Claim.claim.assignmentId,
+    executionGeneration: 1,
+    principalAuthorizedWorkspaceIds: principalWsSet,
+  });
+  assert.equal(rotatedCred.allowed, false);
+  if (!rotatedCred.allowed) assert.equal(rotatedCred.code, "invalid_credential");
+
+  // (h) Old execution following handoff/reassignment to another participant fails closed (403 forbidden)
+  db.sqlite.prepare("update participants set credential_generation = ? where participant_id = ?").run(liveWorker.credentialGeneration, liveWorker.participantId);
+  db.sqlite.prepare("update participant_task_claims set participant_id = ? where work_session_id = ?").run(reviewerRec.participantId, k148Child.childWorkSessionId);
+  const afterHandoff = authorizeParticipantOperation({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    operation: "submit_implementation",
+    toolName: "submit_for_review",
+    workSessionId: k148Child.childWorkSessionId,
+    assignmentId: k148Claim.claim.assignmentId,
+    executionGeneration: 1,
+    principalAuthorizedWorkspaceIds: principalWsSet,
+  });
+  assert.equal(afterHandoff.allowed, false);
+  if (!afterHandoff.allowed) assert.equal(afterHandoff.code, "forbidden");
+  assert.ok(wsAfter);
+
+  console.log("src/participants/authority-invariants.test.ts: all 11 behavioral authority invariants (F-014..F-027, Q-007..Q-011, K-148-002..003) passed");
 } finally {
   db.close();
   rmSync(dir, { recursive: true, force: true });

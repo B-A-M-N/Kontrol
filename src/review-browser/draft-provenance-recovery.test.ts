@@ -22,10 +22,14 @@ import { createReviewThreadStore } from "../review-thread/thread-store.js";
 import { createWorkSessionManager } from "../work-sessions.js";
 import { SqliteWorkspaceStore } from "../workspace-store.js";
 import type { CdpClient } from "./cdp-client.js";
+import { Script } from "node:vm";
 import { ChatGptPageDriver } from "./chatgpt-page-driver.js";
+import { buildComposerSendInspectionExpression, inspectComposerDraft } from "./chatgpt/composer-observer.js";
 import { observeComposerDraft } from "./draft-observation.js";
 import { createReviewerTurnDispatcher } from "./dispatch/dispatcher.js";
 import { promptNormalizedSha256 } from "./prompt-digest.js";
+import { createTargetLifecycleAuthority } from "./targets/target-lifecycle-authority.js";
+import { inspectProfileDraftConflict, resolveObservedDraftOwnership } from "../review-thread/job-store/draft-ownership.js";
 import type { ReviewerBrowserController } from "./browser-controller.js";
 import type { BoundReviewerTarget } from "./target-binding.js";
 
@@ -105,10 +109,10 @@ function makeSurfaceCdp(surface: MockBrowserSurface): CdpClient {
           };
         }
         if (expr.includes("send_control_obstructed")) {
-          if (surface.sendState === "ambiguous") return { result: { value: { ok: false, reason: "send_control_ambiguous" } } };
-          if (surface.sendState === "obstructed") return { result: { value: { ok: false, reason: "send_control_obstructed" } } };
-          if (surface.sendState === "disabled") return { result: { value: { ok: false, reason: "send_control_disabled" } } };
-          return { result: { value: { ok: true, x: 500, y: 400, hidden: surface.hidden } } };
+          if (surface.sendState === "ambiguous") return { result: { value: { ok: false, reason: "send_control_ambiguous", text: surface.composerText } } };
+          if (surface.sendState === "obstructed") return { result: { value: { ok: false, reason: "send_control_obstructed", text: surface.composerText } } };
+          if (surface.sendState === "disabled") return { result: { value: { ok: false, reason: "send_control_disabled", text: surface.composerText } } };
+          return { result: { value: { ok: true, x: 500, y: 400, hidden: surface.hidden, text: surface.composerText } } };
         }
         if (expr.includes("e.focus()")) {
           if (surface.composerText.trim()) {
@@ -567,10 +571,24 @@ try {
       routeEpoch: 1,
       reviewerPrincipalId: "rev-1",
       observedDraftSha256: "0000000000000000000000000000000000000000000000000000000000000000",
+      recoveryAction: "confirmed_draft_removed",
       inspectionEvidence: "Attempted recovery with wrong digest",
     }),
     /digest mismatch/i,
     "B11: wrong observedDraftSha256 MUST fail closed",
+  );
+  // 1b. Missing observedDraftSha256 when attempt persisted a digest MUST fail closed (K-148-007)
+  assert.throws(
+    () => jobStore.resolvePreparedDraftForRetry!({
+      attemptId: String(t1.id),
+      reviewThreadId: s1.thread.id,
+      routeEpoch: 1,
+      reviewerPrincipalId: "rev-1",
+      recoveryAction: "confirmed_draft_removed",
+      inspectionEvidence: "Attempted recovery omitting required digest",
+    }),
+    /requires exact observedDraftSha256/i,
+    "K-148-007: omitted observedDraftSha256 MUST fail closed when draft digest exists",
   );
   // 2. Live lease rejected!
   db.sqlite.prepare("update review_browser_turns set lease_expires_at = ? where id = ?")
@@ -582,6 +600,7 @@ try {
       routeEpoch: 1,
       reviewerPrincipalId: "rev-1",
       observedDraftSha256: stalePromptSha,
+      recoveryAction: "confirmed_draft_removed",
       inspectionEvidence: "Attempted recovery during live lease",
     }),
     /live dispatch lease/i,
@@ -664,12 +683,228 @@ try {
       reviewThreadId: b10.thread.id,
       routeEpoch: 1,
       reviewerPrincipalId: "rev-1",
+      observedDraftSha256: promptNormalizedSha256(b10Claim.prompt),
+      recoveryAction: "confirmed_draft_removed",
       inspectionEvidence: "Attempted recovery on closed route must fail",
     }),
     /no longer matches the active route/i,
     "B14: superseded/closed route MUST reject draft recovery",
   );
   console.log("PASS B14: superseded draft cannot reactivate closed route");
+
+  // ── B15 (K-148-004): Mutate composer during Page.bringToFront, initial send locate,
+  //    onBeforeSend boundary, and mouse dispatch!
+  {
+    const runB15Mutation = async (stage: "bringToFront" | "onBeforeSend" | "mouse") => {
+      const surface: MockBrowserSurface = {
+        url: "https://chatgpt.com/",
+        composerText: "",
+        hidden: stage === "bringToFront",
+        bringToFrontFixesHidden: true,
+        sendState: "ok",
+        hostAlertVisible: false,
+        userMessages: [],
+        delayedNavPollsBeforeCanonical: 0,
+        targetCanonicalUrl: "https://chatgpt.com/c/conv_b15",
+        appendUserMessageOnSend: true,
+        mouseCalls: [],
+        bringToFrontCalls: 0,
+      };
+      const baseCdp = makeSurfaceCdp(surface);
+      const hookedCdp = {
+        async send(method: string, params: Record<string, unknown> = {}) {
+          if (stage === "bringToFront" && method === "Page.bringToFront") {
+            surface.composerText = "human overwrote during bringToFront";
+          }
+          if (stage === "mouse" && method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
+            throw new Error("CDP target disconnected mid-click");
+          }
+          return baseCdp.send(method, params);
+        },
+      } as unknown as CdpClient;
+      const d = new ChatGptPageDriver(hookedCdp, targetFresh);
+      const prep = await d.prepareFreshDraft({ prompt: '{"protocol":"kontrol.review-browser-prompt.v1","attemptId":"rturn_b15"}', attemptId: "rturn_b15" });
+      assert.equal(prep.status, "prepared");
+      if (prep.status !== "prepared") throw new Error("unreachable");
+      return d.dispatchPreparedDraft({
+        draft: prep.draft,
+        onBeforeSend: () => {
+          if (stage === "onBeforeSend") surface.composerText = "mutated during onBeforeSend";
+        },
+      });
+    };
+    const rBring = await runB15Mutation("bringToFront");
+    assert.equal(rBring.status, "rejected");
+    assert.equal(rBring.reason, "foreign_draft_present", "K-148-004: mutation during Page.bringToFront MUST be caught by final atomic snapshot");
+    const rMouse = await runB15Mutation("mouse");
+    assert.equal(rMouse.status, "uncertain", "K-148-004: failure after onBeforeSend MUST preserve uncertainty and never auto-retry");
+    console.log("PASS B15: K-148-004 pre-send mutation during bringToFront rejected & post-boundary failure preserves uncertainty");
+  }
+
+  // ── B16 (K-148-005): Real DOM execution of buildComposerSendInspectionExpression
+  //    (multiple composers, unscoped Send button, horizontally offscreen, null hit test,
+  //     detached Send button, and bare-boolean malformed observer rejection).
+  {
+    const expr = buildComposerSendInspectionExpression({ includeText: true, allowScrollIntoView: false });
+    const runDomExpr = (cfg: {
+      composers: Array<{ text: string; inForm: boolean; form?: object; connected?: boolean }>;
+      sends: Array<{ form?: object; rect: { left: number; top: number; right: number; bottom: number; width: number; height: number }; connected?: boolean; disabled?: boolean }>;
+      hitResult: "self" | "other" | "null";
+      viewportWidth?: number;
+      viewportHeight?: number;
+    }) => {
+      const compNodes = cfg.composers.map((c) => ({
+        tagName: "DIV",
+        isConnected: c.connected ?? true,
+        isContentEditable: true,
+        innerText: c.text,
+        getAttribute: (name: string) => (name === "contenteditable" ? "true" : null),
+        matches: () => false,
+        getBoundingClientRect: () => ({ left: 10, top: 10, right: 400, bottom: 80, width: 390, height: 70 }),
+        closest: () => (c.inForm ? c.form : null),
+        parentElement: { closest: () => (c.inForm ? c.form : null) },
+      }));
+      const sendNodes = cfg.sends.map((s) => ({
+        tagName: "BUTTON",
+        isConnected: s.connected ?? true,
+        _form: s.form,
+        getAttribute: () => (s.disabled ? "true" : null),
+        matches: (sel: string) => Boolean(s.disabled && sel === ":disabled"),
+        getBoundingClientRect: () => s.rect,
+        scrollIntoView: () => undefined,
+        contains: (other: unknown) => other === sendNodes[0],
+      }));
+      for (const f of new Set([...cfg.composers.map((c) => c.form), ...cfg.sends.map((s) => s.form)].filter(Boolean))) {
+        (f as Record<string, unknown>).querySelectorAll = () => sendNodes.filter((n) => n._form === f);
+        (f as Record<string, unknown>).contains = (el: { _form?: object }) => el._form === f;
+      }
+      const otherEl = { tagName: "DIV" };
+      const sandbox = {
+        window: { innerWidth: cfg.viewportWidth ?? 1280, innerHeight: cfg.viewportHeight ?? 720 },
+        getComputedStyle: () => ({ display: "block", visibility: "visible", pointerEvents: "auto" }),
+        document: {
+          body: {},
+          documentElement: { clientWidth: cfg.viewportWidth ?? 1280, clientHeight: cfg.viewportHeight ?? 720 },
+          visibilityState: "visible",
+          querySelectorAll: (sel: string) => (sel.includes("send") ? sendNodes : compNodes),
+          elementFromPoint: () => (cfg.hitResult === "self" ? sendNodes[0] : cfg.hitResult === "other" ? otherEl : null),
+        },
+      };
+      return new Script(expr).runInNewContext(sandbox) as { ok: boolean; reason?: string; text?: string };
+    };
+
+    const formA = {};
+    const formB = {};
+    const okRect = { left: 500, top: 300, right: 540, bottom: 340, width: 40, height: 40 };
+    assert.equal(runDomExpr({ composers: [{ text: "a", inForm: true, form: formA }, { text: "b", inForm: true, form: formB }], sends: [{ form: formA, rect: okRect }], hitResult: "self" }).reason, "composer_not_unique");
+    assert.equal(runDomExpr({ composers: [{ text: "a", inForm: true, form: formA }], sends: [{ form: formB, rect: okRect }], hitResult: "self" }).reason, "send_control_missing", "K-148-005: MUST NOT fall back to unrelated document-wide Send button");
+    assert.equal(runDomExpr({ composers: [{ text: "a", inForm: false }], sends: [{ form: formB, rect: okRect }], hitResult: "self" }).reason, "send_control_unscoped");
+    assert.equal(runDomExpr({ composers: [{ text: "a", inForm: true, form: formA }], sends: [{ form: formA, rect: { left: 1300, top: 300, right: 1340, bottom: 340, width: 40, height: 40 } }], hitResult: "self" }).reason, "send_control_out_of_viewport", "K-148-005: horizontally offscreen Send button MUST be rejected");
+    assert.equal(runDomExpr({ composers: [{ text: "a", inForm: true, form: formA }], sends: [{ form: formA, rect: okRect }], hitResult: "null" }).reason, "send_control_hit_test_null", "K-148-005: null elementFromPoint MUST be rejected");
+    assert.equal(runDomExpr({ composers: [{ text: "a", inForm: true, form: formA }], sends: [{ form: formA, rect: okRect, connected: false }], hitResult: "self" }).reason, "send_control_missing", "K-148-005: detached Send control MUST be rejected");
+    assert.equal(runDomExpr({ composers: [{ text: "exact", inForm: true, form: formA }], sends: [{ form: formA, rect: okRect }], hitResult: "self" }).ok, true);
+
+    // Bare boolean response MUST be rejected fail-closed (no legacy boolean coercion in production!)
+    const boolCdp = { async send() { return { result: { value: true } }; } } as unknown as CdpClient;
+    const boolObs = await inspectComposerDraft(boolCdp, "s1", "hello");
+    assert.equal(boolObs.kind, "unavailable");
+    if (boolObs.kind === "unavailable") assert.equal(boolObs.reason, "composer_observation_malformed");
+    console.log("PASS B16: K-148-005 real DOM tests (multi-composer, no doc fallback, horizontal viewport, null hit test, detached, malformed boolean)");
+  }
+
+  // ── B17 (K-148-006): TargetLifecycleAuthority & supervisor watchdog timeout
+  //    against uncertain, expected draft, foreign draft, operator-owned, and disposable targets!
+  {
+    const closedTargets: string[] = [];
+    const ownedMap = new Map<string, Set<string>>([[profileId, new Set(["tgt_wd_uncertain", "tgt_wd_draft", "tgt_wd_foreign", "tgt_wd_empty"])]]);
+    const authority = createTargetLifecycleAuthority(
+      {
+        database: db,
+        supervisor: {
+          getProcess: () => ({
+            cdp: {
+              async send(method: string, params: Record<string, unknown> = {}) {
+                if (method === "Target.closeTarget") closedTargets.push(String(params.targetId));
+                return {};
+              },
+            },
+          }),
+        } as unknown as Parameters<typeof createTargetLifecycleAuthority>[0]["supervisor"],
+      },
+      { bindings: new Map(), ownedTransientTargets: ownedMap },
+    );
+    const seedWatchdogTurn = (suffix: string, targetId: string, patchSql: string, patchArgs: unknown[] = []) => {
+      const seeded = seedFreshQueuedMessage(`wd_${suffix}`);
+      const decisionId = `sdec_${suffix}`;
+      const claim = jobStore.claim({ messageId: seeded.msgId, profileId, browserGeneration: 1 })!;
+      db.sqlite.prepare("update review_thread_messages set kind = 'supervisor_decision', handoff_id = ? where id = ?").run(decisionId, seeded.msgId);
+      db.sqlite.prepare(`update review_browser_turns set attempt_target_id = ?, ${patchSql} where id = ?`).run(targetId, ...patchArgs, claim.attemptId);
+      return { decisionId, attemptId: claim.attemptId, targetId };
+    };
+    const wdUncertain = seedWatchdogTurn("unc", "tgt_wd_uncertain", "state = 'uncertain', submitted_at = ?", [new Date().toISOString()]);
+    const wdDraft = seedWatchdogTurn("dft", "tgt_wd_draft", "state = 'browser_ready', draft_present = 1, observed_draft_kind = 'expected_draft'");
+    const wdForeign = seedWatchdogTurn("for", "tgt_wd_foreign", "state = 'browser_ready', observed_draft_kind = 'foreign_draft'");
+    const wdOperator = seedWatchdogTurn("op", "tgt_wd_operator_unowned", "state = 'leased'");
+    const wdEmpty = seedWatchdogTurn("emp", "tgt_wd_empty", "state = 'leased'");
+
+    for (const wd of [wdUncertain, wdDraft, wdForeign, wdOperator, wdEmpty]) {
+      const res = jobStore.abandonSupervisorDecision({ decisionId: wd.decisionId, reasonCode: "webui_evaluation_timeout" });
+      for (const ft of res.freshTargets) {
+        await authority.requestDisposal({ profileId: ft.profileId, targetId: ft.targetId, attemptId: ft.attemptId });
+      }
+    }
+    // Even if someone calls requestDisposal directly on uncertain/draft/foreign/operator targets, TargetLifecycleAuthority MUST refuse!
+    assert.equal((await authority.requestDisposal({ profileId, targetId: wdUncertain.targetId, attemptId: wdUncertain.attemptId })).closed, false);
+    assert.equal((await authority.requestDisposal({ profileId, targetId: wdDraft.targetId, attemptId: wdDraft.attemptId })).closed, false);
+    assert.equal((await authority.requestDisposal({ profileId, targetId: wdForeign.targetId, attemptId: wdForeign.attemptId })).closed, false);
+    assert.equal((await authority.requestDisposal({ profileId, targetId: wdOperator.targetId, attemptId: wdOperator.attemptId })).closed, false);
+    assert.deepEqual(closedTargets, ["tgt_wd_empty"], "K-148-006: ONLY positively verified owned empty disposable target may be closed");
+    console.log("PASS B17: K-148-006 TargetLifecycleAuthority & supervisor watchdog protect uncertain, draft, foreign, and operator targets");
+  }
+
+  // ── B18 (K-148-007): Strict attempt-marker profile+digest validation, ambiguous digest fallback,
+  //    and unbounded conflict projection (25+ unrelated deliveries do NOT obscure conflicts!).
+  {
+    const spoofed = resolveObservedDraftOwnership(db, {
+      currentAttemptId: "rturn_cur",
+      profileId,
+      observedDraft: {
+        kind: "other_kontrol_draft",
+        observedAttemptId: "rturn_stale_1221",
+        observedSha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      },
+    });
+    assert.equal(spoofed.ownerState, "unknown", "K-148-007: mismatched digest on extracted attempt marker MUST NOT trust marker");
+
+    // 25 unrelated successful deliveries AFTER 2 unresolved conflicts MUST NOT clear or hide the conflict!
+    const prof2 = "prof-k148-unbounded";
+    const dupSha = "a".repeat(64);
+    let b18AttemptSeq = 100;
+    const seedRow = (id: string, state: string, sha: string | null, kind: string | null, createdAt: string) => {
+      db.sqlite.prepare(`
+        insert into review_browser_turns (
+          id, review_message_id, review_thread_id, route_epoch, profile_id, browser_generation,
+          attempt_number, state, prompt_sha256, observed_draft_sha256, observed_draft_kind, created_at
+        ) values (?, ?, ?, 1, ?, 1, ?, ?, ?, ?, ?, ?)
+      `).run(id, s1.msgId, s1.thread.id, prof2, ++b18AttemptSeq, state, sha ?? "b".repeat(64), sha, kind, createdAt);
+    };
+    seedRow("rturn_u_c1", "blocked_browser", dupSha, "foreign_draft", "2026-11-20T00:00:01.000Z");
+    seedRow("rturn_u_c2", "blocked_browser", dupSha, "foreign_draft", "2026-11-20T00:00:02.000Z");
+    for (let i = 0; i < 25; i++) {
+      seedRow(`rturn_u_ok_${i}`, "settled", null, null, `2026-11-20T01:${String(i).padStart(2, "0")}:00.000Z`);
+    }
+    const proj = inspectProfileDraftConflict(db, { profileId: prof2 });
+    assert.equal(proj.hasRepeatedConflict, true, "K-148-007: 25 unrelated settled turns MUST NOT obscure unresolved conflict");
+    assert.equal(proj.conflictCount, 2);
+    // Ambiguous digest fallback (>1 eligible owner sharing same prompt_sha256) -> unknown
+    const ambig = resolveObservedDraftOwnership(db, {
+      currentAttemptId: "rturn_other_cur",
+      profileId: prof2,
+      observedDraft: { kind: "other_kontrol_draft", observedSha256: dupSha },
+    });
+    assert.equal(ambig.ownerState, "unknown", "K-148-007: multiple eligible digest owners MUST resolve as ambiguous unknown");
+    console.log("PASS B18: K-148-007 strict marker+digest binding, ambiguous fallback, and unbounded conflict projection");
+  }
 
   // Sanity check provider-neutral `observeComposerDraft` discrimination
   assert.equal(observeComposerDraft("", "hello").kind, "empty");
@@ -678,7 +913,7 @@ try {
   assert.equal(observeComposerDraft("human typed note", "different", "att-2").kind, "foreign_draft");
 
   db.close();
-  console.log("draft-provenance-recovery.test.ts: ALL B01–B14 browser regression assertions passed");
+  console.log("draft-provenance-recovery.test.ts: ALL B01–B18 browser regression assertions passed");
 } finally {
   rmSync(stateDir, { recursive: true, force: true });
 }

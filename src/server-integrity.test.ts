@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "./server.js";
 import { loadConfig } from "./config.js";
+import { openDatabase } from "./db/client.js";
+import { createEventStore } from "./event-log.js";
+import { createDatabaseIntegrityMonitor, validateIntegrityIpcResult } from "./runtime/database-integrity.js";
 import { createRuntimeIdentityRecord, removeRuntimeIdentity, writeRuntimeIdentity } from "./runtime-identity.js";
 
 const root = mkdtempSync(join(tmpdir(), "kontrol-integrity-root-"));
@@ -23,6 +26,8 @@ const config = loadConfig({
   KONTROL_DIAGNOSTICS_SECRET: "integrity-test-secret",
 });
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 const previousDelay = process.env.KONTROL_INTEGRITY_TEST_DELAY_MS;
 process.env.KONTROL_INTEGRITY_TEST_DELAY_MS = "6000";
 const running = createServer(config);
@@ -35,6 +40,7 @@ const runtimeIdentity = createRuntimeIdentityRecord({}, "server-integrity-test")
 writeRuntimeIdentity(stateDir, runtimeIdentity);
 
 try {
+  // 1. Live server health/core-readyz never stalls behind slow diagnostic scan.
   const startedAt = performance.now();
   const [health, coreReady] = await Promise.all([
     fetch(`${baseUrl}/healthz`),
@@ -44,7 +50,110 @@ try {
   assert.equal(health.status, 200);
   assert.equal(coreReady.status, 200, await coreReady.clone().text());
   assert.ok(elapsedMs < 1_500, `health/readiness stalled behind diagnostic scan (${Math.round(elapsedMs)}ms)`);
-  console.log("server-integrity.test.ts: all assertions passed");
+
+  // 2. K-148-008: IntegrityScanSupervisor fault-injection & lifecycle invariants
+  const faultDir = mkdtempSync(join(tmpdir(), "kontrol-integrity-faults-"));
+  try {
+    // 2a. Validator rejects malformed IPC payloads
+    assert.equal(validateIntegrityIpcResult(null), undefined);
+    assert.equal(validateIntegrityIpcResult("ok"), undefined);
+    assert.equal(validateIntegrityIpcResult({ detail: "missing ok" }), undefined);
+    assert.deepEqual(validateIntegrityIpcResult({ ok: true, detail: "ok", durationMs: 12 }), {
+      ok: true,
+      detail: "ok",
+      durationMs: 12,
+    });
+
+    // 2b. Child sends duplicate IPC results AND hangs after IPC -> terminated via post-IPC grace deadline!
+    const hangAfterIpcScript = join(faultDir, "hang-after-ipc.mjs");
+    writeFileSync(hangAfterIpcScript, `
+      process.on("SIGTERM", () => { /* ignore SIGTERM to exercise SIGKILL escalation */ });
+      process.send?.({ ok: true, detail: "first-ok", durationMs: 5 });
+      process.send?.({ ok: false, detail: "duplicate-must-be-ignored", durationMs: 99 });
+      setInterval(() => {}, 10_000);
+    `);
+    const hangMon = createDatabaseIntegrityMonitor(
+      { ...config, integrityDeadlineMs: 2_000 },
+      {
+        workerModulePath: hangAfterIpcScript,
+        postIpcExitGraceMs: 150,
+        sigtermGraceMs: 150,
+        manualOnly: true,
+      },
+    );
+    hangMon.refresh();
+    assert.equal(hangMon.isScanActive(), true, "single-flight must be active while child is running");
+    // Wait until post-IPC grace + SIGKILL escalation completes and child exits cleanly
+    const waitHangEnd = Date.now() + 4_000;
+    while (hangMon.isScanActive() && Date.now() < waitHangEnd) await sleep(50);
+    assert.equal(hangMon.isScanActive(), false, "K-148-008: child hanging after IPC must be terminated and single-flight released after confirmed exit");
+    assert.equal(hangMon.state.ok, true, "duplicate second IPC message must be ignored");
+    assert.equal(hangMon.state.detail, "first-ok");
+    await hangMon.stop();
+
+    // 2c. Spawn failure -> degraded status, single-flight not stuck!
+    const spawnFailMon = createDatabaseIntegrityMonitor(
+      { ...config, integrityDeadlineMs: 1_000 },
+      { workerModulePath: join(faultDir, "does-not-exist-worker.mjs"), manualOnly: true },
+    );
+    spawnFailMon.refresh();
+    const waitFailEnd = Date.now() + 2_000;
+    while (spawnFailMon.isScanActive() && Date.now() < waitFailEnd) await sleep(50);
+    assert.equal(spawnFailMon.isScanActive(), false, "K-148-008: failed spawn must not leave single-flight stuck");
+    assert.equal(spawnFailMon.state.status, "degraded");
+    await spawnFailMon.stop();
+
+    // 2d. Shutdown during active scan -> clears all timers and terminates child cleanly!
+    const slowHangScript = join(faultDir, "slow-hang.mjs");
+    writeFileSync(slowHangScript, `setInterval(() => {}, 10_000);`);
+    const shutdownMon = createDatabaseIntegrityMonitor(
+      { ...config, integrityDeadlineMs: 5_000 },
+      { workerModulePath: slowHangScript, sigtermGraceMs: 100, manualOnly: true },
+    );
+    shutdownMon.refresh();
+    assert.equal(shutdownMon.isScanActive(), true);
+    await shutdownMon.stop();
+    assert.equal(shutdownMon.isScanActive(), false, "K-148-008: stop() during active scan must terminate child and clear single-flight");
+
+    // 2e. Sustained concurrent writes + repeated out-of-process integrity scans -> WAL/SHM FD stability!
+    const walStateDir = mkdtempSync(join(tmpdir(), "kontrol-integrity-wal-"));
+    const walDb = openDatabase(walStateDir);
+    const walEvents = createEventStore(walDb);
+    const walMon = createDatabaseIntegrityMonitor(
+      { ...config, stateDir: walStateDir, integrityDeadlineMs: 5_000, integrityTestDelayMs: 0 },
+      { manualOnly: true },
+    );
+    try {
+      for (let round = 0; round < 5; round++) {
+        walEvents.appendEvent({ sessionId: `sess_${round}`, type: "integrity.test", payload: { round } });
+        walMon.refresh();
+        const deadline = Date.now() + 5_000;
+        while (walMon.isScanActive() && Date.now() < deadline) await sleep(40);
+        assert.equal(walMon.state.ok, true, `round ${round}: out-of-process quick_check must succeed under concurrent writes`);
+      }
+      // Verify /proc/self/fd on Linux shows ZERO "(deleted)" WAL/SHM descriptors for walStateDir!
+      if (process.platform === "linux") {
+        const fds = readdirSync("/proc/self/fd");
+        const deletedWal = fds.filter((fd) => {
+          try {
+            const target = readlinkSync(`/proc/self/fd/${fd}`);
+            return target.includes(walStateDir) && target.includes("(deleted)");
+          } catch {
+            return false;
+          }
+        });
+        assert.equal(deletedWal.length, 0, `K-148-008: sustained integrity scans MUST NOT unlink live WAL/SHM FDs (${deletedWal.join(",")})`);
+      }
+    } finally {
+      await walMon.stop();
+      walDb.close();
+      rmSync(walStateDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(faultDir, { recursive: true, force: true });
+  }
+
+  console.log("server-integrity.test.ts: all K-148-008 lifecycle, fault-injection & WAL/SHM stability assertions passed");
 } finally {
   await running.drain();
   await new Promise<void>((resolve) => httpServer.close(() => resolve()));

@@ -29,6 +29,7 @@ import {
   processMatchingFixturePermissions,
   type FixtureApprovedPermissionRecord,
 } from "../fixture-permission-authority.js";
+import { resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 import { cleanupQualificationWorkSession } from "../lifecycle.js";
 import { importQualificationReceipt } from "../receipt-import.js";
 
@@ -268,12 +269,16 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       });
       const reviewThreadId = String(thread.reviewThreadId ?? thread.threadId ?? "");
 
+      const deadlinePolicy = resolveQualificationDeadlinePolicy(args);
+      const absoluteDeadline = Date.now() + deadlinePolicy.absoluteDeadlineMs;
       const fixtureContract = createReviewedTaskFixturePermissionContract(workspacePath);
       const resolvedPermissionIds = new Set<string>();
       const approvedAgentPermissions: FixtureApprovedPermissionRecord[] = [];
       const waitSubmission = async (num: number) => {
-        const deadline = Date.now() + 480_000;
-        while (Date.now() < deadline) {
+        const executionDeadline = Math.min(absoluteDeadline, Date.now() + deadlinePolicy.executionMs);
+        let lastActivityAt = Date.now();
+        let lastEventSeq = -1;
+        while (Date.now() < executionDeadline) {
           await processMatchingFixturePermissions({
             client: operatorClient,
             workspaceId,
@@ -284,14 +289,22 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
             progress,
           });
           const snap = await callMcpTool(operatorClient, "get_work_session_snapshot", { sessionId: executedWorkSessionId });
+          const eventSeq = Number(snap.lastSeq ?? snap.eventSeq ?? -1);
+          if (eventSeq > lastEventSeq) {
+            lastEventSeq = eventSeq;
+            lastActivityAt = Date.now();
+          }
           const sub = snap.latestSubmission as Record<string, unknown> | undefined;
           if (snap.status === "awaiting_review" && sub && Number(sub.submissionNumber) === num) return sub;
           if (["failed", "failed_protocol", "cancelled", "rejected"].includes(String(snap.status ?? ""))) {
             throw new Error(`Autonomous agent work session ${executedWorkSessionId} entered terminal status=${String(snap.status)}`);
           }
-          await sleep(3_000);
+          if (Date.now() - lastActivityAt > deadlinePolicy.inactivityMs) {
+            throw new Error(`Inactivity timeout (${deadlinePolicy.inactivityMs}ms) waiting for autonomous agent submission #${num}`);
+          }
+          await sleep(1_500);
         }
-        throw new Error(`Timed out waiting for autonomous agent submission #${num}`);
+        throw new Error(`Timed out waiting for autonomous agent submission #${num} (executionBudgetMs=${deadlinePolicy.executionMs})`);
       };
 
       const sub1 = await waitSubmission(1);

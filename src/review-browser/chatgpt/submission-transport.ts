@@ -1,24 +1,28 @@
 /**
- * Stage 2 ChatGPT authorized submission transport (Section 2 & 10).
+ * Stage 2 ChatGPT authorized submission transport (K-148-004, K-148-005).
  *
- * Enforces the unified submission contract for BOTH fresh and bound turns:
- *  1. Re-verify exact destination identity.
- *  2. Mandatory final composer content revalidation against `draft.promptText`
- *     immediately before crossing the submission boundary (closes TOCTOU gap).
- *  3. Activate hidden/background tab if needed (`Page.bringToFront`), then
- *     locate the unique, enabled, unobstructed, composer-scoped Send control.
- *  4. Commit irreversible `onBeforeSend` boundary strictly AFTER all checks.
- *  5. Dispatch full trusted mouse sequence (`mouseMoved` -> `mousePressed`
- *     with `buttons: 1` -> `mouseReleased` with `buttons: 0`) identically for
- *     fresh and bound turns.
- *  6. Independently observe exact acceptance evidence.
+ * Strictly ordered preflight sequence (minimizing the TOCTOU window between
+ * final observation and CDP mouse dispatch, while explicitly modeling the
+ * residual externally-controlled-DOM race after `onBeforeSend`):
+ *  1. Bring target forward (`Page.bringToFront`) if hidden/background.
+ *  2. Verify exact destination conversation / fresh home identity.
+ *  3. Establish Send-control viewport readiness (scrollIntoView if needed).
+ *  4. Collect composer digest, unique composer identity, structurally associated
+ *     Send-control geometry, and `elementFromPoint` hit-test evidence in ONE
+ *     final page observation (`observeFinalPreSendSnapshot`).
+ *  5. Validate that observation strictly and persist the irreversible
+ *     `onBeforeSend` dispatch boundary.
+ *  6. Dispatch unified trusted mouse sequence (`mouseMoved` -> `mousePressed`
+ *     with `buttons: 1` -> `mouseReleased` with `buttons: 0`) with ZERO
+ *     unrelated intermediate browser operations. Any post-boundary failure
+ *     preserves uncertainty and NEVER authorizes automatic retry.
  */
 import type { CdpClient } from "../cdp-client.js";
 import { CdpCommandError } from "../cdp-client.js";
 import type { BoundReviewerTarget } from "../target-binding.js";
 import type { PreparedPromptDraft, PromptSubmission } from "../turn-types.js";
 import { observeChatGptBoundAcceptance, observeChatGptFreshAcceptance } from "./acceptance-observer.js";
-import { inspectComposerDraft, locateActionableSendControl } from "./composer-observer.js";
+import { locateActionableSendControl, observeFinalPreSendSnapshot } from "./composer-observer.js";
 import { inspectChatGptFreshHome, inspectChatGptPage } from "./page-readiness.js";
 
 export async function dispatchChatGptPreparedDraft(
@@ -32,7 +36,15 @@ export async function dispatchChatGptPreparedDraft(
 ): Promise<PromptSubmission> {
   const { draft } = input;
 
-  // 1. Re-verify destination identity.
+  // 1. Check Send-control viewport & visibility readiness; bring hidden tab forward BEFORE final verification.
+  const initialSend = await locateActionableSendControl(cdp, target.sessionId, { allowScrollIntoView: true });
+  if (initialSend.ok && initialSend.hidden) {
+    await cdp.send("Page.bringToFront", {}, target.sessionId).catch(() => undefined);
+    // Re-scroll if bringing tab forward affected layout.
+    await locateActionableSendControl(cdp, target.sessionId, { allowScrollIntoView: true }).catch(() => undefined);
+  }
+
+  // 2. Re-verify exact destination identity AFTER tab activation and scroll.
   if (draft.isFresh) {
     const check = await inspectChatGptFreshHome(cdp, target);
     if (check.status !== "ready") {
@@ -48,8 +60,11 @@ export async function dispatchChatGptPreparedDraft(
     }
   }
 
-  // 2. Mandatory final composer content revalidation immediately before Send (Section 2 TOCTOU closure).
-  const finalComposer = await inspectComposerDraft(cdp, target.sessionId, draft.promptText, draft.attemptId);
+  // 3. ONE final atomic page observation collecting composer digest, unique
+  //    composer identity, associated Send-control geometry, and hit-test evidence
+  //    immediately before persisting `onBeforeSend` (K-148-004).
+  const snapshot = await observeFinalPreSendSnapshot(cdp, target.sessionId, draft.promptText, draft.attemptId);
+  const finalComposer = snapshot.observedDraft;
   if (finalComposer.kind === "empty") {
     return {
       status: "rejected",
@@ -85,44 +100,43 @@ export async function dispatchChatGptPreparedDraft(
       draftPresent: false,
     };
   }
-
-  // 3. Locate actionable Send control; if target is hidden/background, bring to front and re-verify before sending.
-  let send = await locateActionableSendControl(cdp, target.sessionId);
-  if (send.ok && send.hidden) {
-    await cdp.send("Page.bringToFront", {}, target.sessionId).catch(() => undefined);
-    send = await locateActionableSendControl(cdp, target.sessionId);
-    if (send.ok && send.hidden) {
-      return {
-        status: "rejected",
-        reason: "target_hidden_before_send",
-        observedDraft: finalComposer,
-        draftPresent: true,
-      };
-    }
-  }
-  if (!send.ok || !Number.isFinite(send.x) || !Number.isFinite(send.y)) {
+  if (snapshot.hidden) {
     return {
       status: "rejected",
-      reason: send.reason ?? "send_control_ambiguous",
+      reason: "target_hidden_before_send",
+      observedDraft: finalComposer,
+      draftPresent: true,
+    };
+  }
+  if (!snapshot.ok || !Number.isFinite(snapshot.x) || !Number.isFinite(snapshot.y)) {
+    return {
+      status: "rejected",
+      reason: snapshot.reason ?? "send_control_ambiguous",
       observedDraft: finalComposer,
       draftPresent: true,
     };
   }
 
-  // 4. Commit irreversible submission boundary strictly AFTER all pre-send verifications pass.
+  // 4. Commit irreversible submission boundary strictly AFTER final observation passes.
+  //    Note: because the browser DOM is externally controlled, a residual race
+  //    remains between this boundary and CDP mouse dispatch; any failure or
+  //    unexpected state after this line MUST preserve `status: "uncertain"`
+  //    and never authorize an automatic retry.
   await input.onBeforeSend?.();
 
-  // 5. Unified trusted mouse event sequence for BOTH fresh and bound turns.
+  // 5. Unified trusted mouse event sequence with ZERO unrelated intermediate browser ops.
+  const clickX = snapshot.x!;
+  const clickY = snapshot.y!;
   try {
-    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: send.x, y: send.y }, target.sessionId);
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: clickX, y: clickY }, target.sessionId);
     await cdp.send(
       "Input.dispatchMouseEvent",
-      { type: "mousePressed", x: send.x, y: send.y, button: "left", buttons: 1, clickCount: 1 },
+      { type: "mousePressed", x: clickX, y: clickY, button: "left", buttons: 1, clickCount: 1 },
       target.sessionId,
     );
     await cdp.send(
       "Input.dispatchMouseEvent",
-      { type: "mouseReleased", x: send.x, y: send.y, button: "left", buttons: 0, clickCount: 1 },
+      { type: "mouseReleased", x: clickX, y: clickY, button: "left", buttons: 0, clickCount: 1 },
       target.sessionId,
     );
   } catch (error) {

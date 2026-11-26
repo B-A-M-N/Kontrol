@@ -154,7 +154,7 @@ export interface ReviewerJobStore {
     decisionId: string;
     reasonCode: string;
     reason?: string;
-  }): { abandonedTurns: number; freshTargets: Array<{ profileId: string; targetId: string }> };
+  }): { abandonedTurns: number; freshTargets: Array<{ profileId: string; targetId: string; attemptId: string }> };
   recordPartialObservation(input: PartialObservationInput): { seq: number; changed: boolean; sha256: string };
   getActiveForThread(reviewThreadId: string): ReviewerAttempt | undefined;
   getAttempt?(attemptId: string): ReviewerAttempt | undefined;

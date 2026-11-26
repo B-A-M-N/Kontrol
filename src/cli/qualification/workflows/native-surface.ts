@@ -4,7 +4,8 @@
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { openDatabase } from "../../../db/client.js";
+import { inspectDatabase, openDatabase } from "../../../db/client.js";
+import { resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 import {
   HOST_ACTION_SCHEMA_VERSION,
   NATIVE_SURFACE_CAPABILITY,
@@ -324,12 +325,13 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
       throw new Error(`Reply ${replyId} is missing durable worker acknowledgement metadata`);
     }
 
-    const completionDeadline = Date.now() + 240_000;
+    const deadlinePolicy = resolveQualificationDeadlinePolicy(args);
+    const completionDeadline = Date.now() + deadlinePolicy.executionMs;
     let leaseReleasedAfterWorker = false;
     let observedPostCompletionStatus: string | undefined;
     let observedRemainingLease = false;
     while (Date.now() < completionDeadline) {
-      const dbLease = openDatabase(config.stateDir);
+      const dbLease = inspectDatabase(config.stateDir);
       try {
         const ws = dbLease.sqlite
           .prepare("select status from work_sessions where id = ? limit 1")

@@ -46,29 +46,20 @@ export function authorizeParticipantSubmitForReview(
   if (!config.connectionContext?.authenticatedParticipant || !config.db) {
     return { ok: true };
   }
+  if (!input.assignmentId || input.executionGeneration === undefined || !Number.isSafeInteger(input.executionGeneration) || input.executionGeneration < 1) {
+    return { ok: false, errorCode: "stale_execution_generation", message: "Exact participant execution identity (assignmentId and executionGeneration) is required for submit_for_review." };
+  }
   const pStore = createParticipantStore(config.db);
   const authz = authorizeParticipantOperation({
-    db: config.db,
-    participants: pStore,
-    workspaces: config.workspaces,
-    connectionContext: config.connectionContext,
-    operation: "submit_implementation",
-    toolName: "submit_for_review",
-    workSessionId: input.sessionId,
-    workspaceSessionId: input.workspaceSessionId,
-    assignmentId: input.assignmentId,
-    executionGeneration: input.executionGeneration,
+    db: config.db, participants: pStore, workspaces: config.workspaces, connectionContext: config.connectionContext,
+    operation: "submit_implementation", toolName: "submit_for_review",
+    workSessionId: input.sessionId, workspaceSessionId: input.workspaceSessionId,
+    assignmentId: input.assignmentId, executionGeneration: input.executionGeneration,
   });
-  if (!authz.allowed) {
-    return { ok: false, errorCode: authz.code, message: authz.reason };
-  }
+  if (!authz.allowed) return { ok: false, errorCode: authz.code, message: authz.reason };
   const claim = pStore.getClaimForWorkSession(input.sessionId);
-  if (!claim || claim.participantId !== authz.participant.participantId) {
-    return {
-      ok: false,
-      errorCode: "forbidden",
-      message: `Forbidden: participant ${authz.participant.participantId} does not hold an active claimed assignment for work session ${input.sessionId}.`,
-    };
+  if (!claim || claim.participantId !== authz.participant.participantId || claim.assignmentId !== input.assignmentId || claim.executionGeneration !== input.executionGeneration) {
+    return { ok: false, errorCode: "stale_execution_generation", message: `Forbidden: participant ${authz.participant.participantId} does not hold active assignment ${input.assignmentId} at generation ${input.executionGeneration} for work session ${input.sessionId}.` };
   }
   const openContinuations = config.continuationManager
     .listForSession(input.sessionId)
@@ -95,13 +86,13 @@ export function authorizeParticipantSubmitForReview(
     ok: true,
     activeClaim: {
       participantId: authz.participant.participantId,
-      assignmentId: claim.assignmentId,
-      executionGeneration: claim.executionGeneration,
+      assignmentId: input.assignmentId,
+      executionGeneration: input.executionGeneration,
       continuationId: claim.continuationId,
     },
     producerClaim: {
-      runId: claim.runId ?? `prun_${claim.assignmentId}`,
-      attemptNumber: claim.executionGeneration,
+      runId: claim.runId ?? `prun_${input.assignmentId}`,
+      attemptNumber: input.executionGeneration,
       agentId: authz.participant.acpAgentId ?? authz.participant.participantId,
       ...(claim.dispatchAttemptId ? { dispatchIdempotencyKey: claim.dispatchAttemptId } : {}),
     },

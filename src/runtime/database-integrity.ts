@@ -1,15 +1,19 @@
 /**
- * DatabaseIntegrityMonitor: true out-of-process PRAGMA quick_check diagnostic.
+ * IntegrityScanSupervisor — out-of-process PRAGMA quick_check diagnostic
+ * recomposed around three explicit responsibilities (K-148-008):
+ *   1. ChildProcessLifecycle  — generation-stamped child spawn, SIGTERM ->
+ *                               SIGKILL escalation, and confirmed exit await.
+ *   2. IntegrityResultValidator — validates IPC payload shape, suppresses
+ *                                 duplicate/stale-generation results, and
+ *                                 enforces a post-IPC exit grace deadline.
+ *   3. IntegrityHealthProjection — projects DatabaseIntegrityStatus and
+ *                                  guards single-flight lock release by exact
+ *                                  scan generation identity.
  *
- * IMPORTANT (Linux POSIX fcntl WAL-lock safety):
- * SQLite WAL shared-memory locks (`-shm`) use POSIX `fcntl` byte-range locks,
- * which the Linux kernel binds per-PID and releases across ALL open descriptors
- * to the same inode whenever ANY descriptor to that file closes in the same PID.
- * Running a second SQLite connection in a `worker_threads.Worker` (same PID as
- * `kontrol-core`) drops the main server's WAL locks when the worker closes,
- * allowing external CLI processes to checkpoint and unlink `-wal`/`-shm` out
- * from under the live server. Running in a forked child process gives the
- * diagnostic its own PID and completely isolates its POSIX lock table.
+ * Linux POSIX fcntl WAL-lock safety:
+ * Running the read-only SQLite connection in a forked child process gives the
+ * diagnostic its own PID and completely isolates its POSIX `-shm` lock table
+ * from `kontrol-core`.
  */
 import { fork, type ChildProcess } from "node:child_process";
 import { performance } from "node:perf_hooks";
@@ -26,9 +30,52 @@ export interface DatabaseIntegrityStatus {
   timedOut: boolean;
 }
 
-export function createDatabaseIntegrityMonitor(config: ServerConfig) {
+export interface IntegrityScanSupervisorOptions {
+  /** Override child module path for fault-injection tests. */
+  workerModulePath?: string;
+  /** Grace period after SIGTERM before escalating to SIGKILL (default 400ms). */
+  sigtermGraceMs?: number;
+  /** Grace period after receiving an IPC result for the child to exit cleanly (default 500ms). */
+  postIpcExitGraceMs?: number;
+  /** Upper bound waiting for OS exit notification after SIGKILL (default 2000ms). */
+  sigkillExitWaitMs?: number;
+  /** Skip automatic initial scan + interval timer (manual `refresh()` only; useful for deterministic tests). */
+  manualOnly?: boolean;
+}
+
+export interface ValidatedIntegrityResult {
+  ok: boolean;
+  detail: string;
+  durationMs?: number;
+  timedOut?: boolean;
+}
+
+export function validateIntegrityIpcResult(raw: unknown): ValidatedIntegrityResult | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as { ok?: unknown; detail?: unknown; durationMs?: unknown };
+  if (typeof obj.ok !== "boolean") return undefined;
+  return {
+    ok: obj.ok,
+    detail: typeof obj.detail === "string" && obj.detail.length > 0
+      ? obj.detail
+      : (obj.ok ? "ok" : "quick_check returned no detail"),
+    durationMs: typeof obj.durationMs === "number" && Number.isFinite(obj.durationMs)
+      ? Math.max(0, Math.round(obj.durationMs))
+      : undefined,
+  };
+}
+
+export function createDatabaseIntegrityMonitor(
+  config: ServerConfig,
+  options: IntegrityScanSupervisorOptions = {},
+) {
   const INTEGRITY_INTERVAL_MS = config.integrityIntervalMs;
   const INTEGRITY_DEADLINE_MS = config.integrityDeadlineMs;
+  const SIGTERM_GRACE_MS = options.sigtermGraceMs ?? 400;
+  const POST_IPC_EXIT_GRACE_MS = options.postIpcExitGraceMs ?? 500;
+  const SIGKILL_EXIT_WAIT_MS = options.sigkillExitWaitMs ?? 2_000;
+
+  // ── 3. IntegrityHealthProjection ──────────────────────────────────────────
   const databaseIntegrity: DatabaseIntegrityStatus = {
     ok: false,
     status: "pending",
@@ -37,39 +84,101 @@ export function createDatabaseIntegrityMonitor(config: ServerConfig) {
     durationMs: 0,
     timedOut: false,
   };
-  let integrityChild: ChildProcess | undefined;
-  // Keep the single-flight guard set until a timed-out child has actually exited.
-  let integrityScanActive = false;
 
-  const terminateChild = (child: ChildProcess): Promise<void> =>
+  let scanGenerationCounter = 0;
+  let activeGeneration = 0;
+  let activeChild: ChildProcess | undefined;
+  let activeScanRunning = false;
+  let stopped = false;
+  const activeTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  const trackTimer = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const t = setTimeout(() => {
+      activeTimers.delete(t);
+      fn();
+    }, ms);
+    t.unref?.();
+    activeTimers.add(t);
+    return t;
+  };
+
+  const clearTrackedTimer = (t: ReturnType<typeof setTimeout> | undefined): void => {
+    if (!t) return;
+    clearTimeout(t);
+    activeTimers.delete(t);
+  };
+
+  const recordProjection = (
+    generation: number,
+    startedAt: number,
+    result: ValidatedIntegrityResult,
+  ): void => {
+    // Stale generation callbacks NEVER overwrite a newer generation's health state.
+    if (generation !== activeGeneration) return;
+    databaseIntegrity.ok = result.ok;
+    databaseIntegrity.status = result.ok ? "healthy" : "degraded";
+    databaseIntegrity.detail = result.detail;
+    databaseIntegrity.durationMs = result.durationMs ?? Math.round(performance.now() - startedAt);
+    databaseIntegrity.checkedAt = new Date().toISOString();
+    databaseIntegrity.timedOut = result.timedOut === true;
+    if (!result.ok) {
+      console.warn(`[kontrol] database integrity diagnostic degraded: ${result.detail}`);
+    }
+  };
+
+  const releaseScanForGeneration = (generation: number): void => {
+    // K-148-008: A delayed callback from a prior generation MUST NEVER clear
+    // the current generation's single-flight lock or child reference.
+    if (generation !== activeGeneration) return;
+    activeChild = undefined;
+    activeScanRunning = false;
+  };
+
+  // ── 1. ChildProcessLifecycle ──────────────────────────────────────────────
+  const terminateAndAwaitExit = (child: ChildProcess): Promise<void> =>
     new Promise<void>((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) {
         resolve();
         return;
       }
-      const timer = setTimeout(() => {
+      let settled = false;
+      let sigtermTimer: ReturnType<typeof setTimeout> | undefined;
+      let sigkillWaitTimer: ReturnType<typeof setTimeout> | undefined;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTrackedTimer(sigtermTimer);
+        clearTrackedTimer(sigkillWaitTimer);
+        resolve();
+      };
+      child.once("exit", done);
+      sigtermTimer = trackTimer(() => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          done();
+          return;
+        }
         try { child.kill("SIGKILL"); } catch { /* already exited */ }
-        resolve();
-      }, 400);
-      timer.unref?.();
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      try { child.kill("SIGTERM"); } catch {
-        clearTimeout(timer);
-        resolve();
+        // K-148-008: Wait for confirmed OS exit AFTER SIGKILL rather than resolving immediately.
+        sigkillWaitTimer = trackTimer(done, SIGKILL_EXIT_WAIT_MS);
+      }, SIGTERM_GRACE_MS);
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        done();
       }
     });
 
+  // ── Supervisor entry point ────────────────────────────────────────────────
   const refreshDatabaseIntegrity = (): void => {
-    if (integrityScanActive) return;
+    if (stopped || activeScanRunning) return;
+    const generation = ++scanGenerationCounter;
+    activeGeneration = generation;
     const startedAt = performance.now();
     const isTs = import.meta.url.endsWith(".ts");
-    const workerModule = isTs
-      ? "../database-integrity-worker.ts"
-      : "../database-integrity-worker.js";
-    const modulePath = fileURLToPath(new URL(workerModule, import.meta.url));
+    const modulePath = options.workerModulePath ?? fileURLToPath(
+      new URL(isTs ? "../database-integrity-worker.ts" : "../database-integrity-worker.js", import.meta.url),
+    );
+
     let child: ChildProcess;
     try {
       child = fork(modulePath, [], {
@@ -83,82 +192,115 @@ export function createDatabaseIntegrityMonitor(config: ServerConfig) {
       });
       child.unref();
     } catch (error) {
-      databaseIntegrity.ok = false;
-      databaseIntegrity.status = "degraded";
-      databaseIntegrity.detail = error instanceof Error ? error.message : String(error);
-      databaseIntegrity.durationMs = Math.round(performance.now() - startedAt);
-      databaseIntegrity.checkedAt = new Date().toISOString();
-      databaseIntegrity.timedOut = false;
-      console.warn(`[kontrol] database integrity diagnostic unavailable: ${databaseIntegrity.detail}`);
+      recordProjection(generation, startedAt, {
+        ok: false,
+        detail: error instanceof Error ? error.message : String(error),
+      });
       return;
     }
-    integrityScanActive = true;
-    integrityChild = child;
-    const releaseScan = (): void => {
-      if (integrityChild === child) integrityChild = undefined;
-      integrityScanActive = false;
+
+    activeScanRunning = true;
+    activeChild = child;
+
+    let resultRecorded = false;
+    let terminating = false;
+    let postIpcGraceTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const recordOnce = (result: ValidatedIntegrityResult): void => {
+      if (resultRecorded || generation !== activeGeneration) return;
+      resultRecorded = true;
+      recordProjection(generation, startedAt, result);
     };
-    let settled = false;
-    const finish = (result: { ok: boolean; detail: string; durationMs?: number; timedOut?: boolean }): void => {
-      if (settled) return;
-      settled = true;
-      databaseIntegrity.ok = result.ok;
-      databaseIntegrity.status = result.ok ? "healthy" : "degraded";
-      databaseIntegrity.detail = result.detail;
-      databaseIntegrity.durationMs = result.durationMs ?? Math.round(performance.now() - startedAt);
-      databaseIntegrity.checkedAt = new Date().toISOString();
-      databaseIntegrity.timedOut = result.timedOut === true;
-      if (!result.ok) {
-        console.warn(`[kontrol] database integrity diagnostic degraded: ${result.detail}`);
-      }
+
+    const escalateTermination = (): void => {
+      if (terminating) return;
+      terminating = true;
+      void terminateAndAwaitExit(child).finally(() => {
+        clearTrackedTimer(scanDeadlineTimer);
+        clearTrackedTimer(postIpcGraceTimer);
+        releaseScanForGeneration(generation);
+      });
     };
-    const deadline = setTimeout(() => {
-      finish({
+
+    const scanDeadlineTimer = trackTimer(() => {
+      recordOnce({
         ok: false,
         detail: `quick_check exceeded ${INTEGRITY_DEADLINE_MS}ms diagnostic deadline`,
         durationMs: INTEGRITY_DEADLINE_MS,
         timedOut: true,
       });
-      void terminateChild(child).finally(releaseScan);
+      escalateTermination();
     }, INTEGRITY_DEADLINE_MS);
-    deadline.unref?.();
-    child.once("message", (raw: unknown) => {
-      clearTimeout(deadline);
-      const result = (raw && typeof raw === "object" ? raw : {}) as { ok?: boolean; detail?: string; durationMs?: number };
-      finish({
-        ok: result.ok === true,
-        detail: result.detail ?? "quick_check returned no result",
-        durationMs: result.durationMs,
-      });
+
+    // ── 2. IntegrityResultValidator ─────────────────────────────────────────
+    child.on("message", (raw: unknown) => {
+      if (generation !== activeGeneration || resultRecorded) return;
+      const validated = validateIntegrityIpcResult(raw);
+      if (!validated) return;
+      recordOnce(validated);
+      // K-148-008: Do NOT clear single-flight or abandon exit supervision on IPC!
+      // Start a bounded post-IPC exit grace deadline so a child that hangs after
+      // sending IPC is terminated and confirmed exited before releasing single-flight.
+      clearTrackedTimer(scanDeadlineTimer);
+      if (child.exitCode === null && child.signalCode === null && !postIpcGraceTimer) {
+        postIpcGraceTimer = trackTimer(() => {
+          escalateTermination();
+        }, POST_IPC_EXIT_GRACE_MS);
+      }
     });
+
     child.once("error", (error) => {
-      clearTimeout(deadline);
-      finish({ ok: false, detail: error instanceof Error ? error.message : String(error) });
-      void terminateChild(child).finally(releaseScan);
+      clearTrackedTimer(scanDeadlineTimer);
+      clearTrackedTimer(postIpcGraceTimer);
+      recordOnce({ ok: false, detail: error instanceof Error ? error.message : String(error) });
+      escalateTermination();
     });
+
     child.once("exit", (code) => {
-      clearTimeout(deadline);
-      if (!settled) finish({ ok: false, detail: `integrity worker exited without a result (code ${code})` });
-      releaseScan();
+      clearTrackedTimer(scanDeadlineTimer);
+      clearTrackedTimer(postIpcGraceTimer);
+      if (!resultRecorded) {
+        recordOnce({ ok: false, detail: `integrity worker exited without a result (code ${code})` });
+      }
+      releaseScanForGeneration(generation);
     });
   };
 
-  refreshDatabaseIntegrity();
-  const databaseIntegrityTimer = setInterval(refreshDatabaseIntegrity, INTEGRITY_INTERVAL_MS);
-  databaseIntegrityTimer.unref?.();
+  let databaseIntegrityTimer: ReturnType<typeof setInterval> | undefined;
+  if (!options.manualOnly) {
+    refreshDatabaseIntegrity();
+    databaseIntegrityTimer = setInterval(refreshDatabaseIntegrity, INTEGRITY_INTERVAL_MS);
+    databaseIntegrityTimer.unref?.();
+  }
 
-  /** Stop the monitor: clear the timer and terminate a live scan child. */
+  /** Stop the supervisor: clear ALL timers and await confirmed termination of any live child. */
   async function stop(): Promise<void> {
-    clearInterval(databaseIntegrityTimer);
-    if (integrityChild) {
-      const child = integrityChild;
-      integrityChild = undefined;
-      integrityScanActive = false;
-      child.removeAllListeners();
-      child.unref();
-      await terminateChild(child);
+    stopped = true;
+    if (databaseIntegrityTimer) {
+      clearInterval(databaseIntegrityTimer);
+      databaseIntegrityTimer = undefined;
+    }
+    for (const t of [...activeTimers]) {
+      clearTimeout(t);
+      activeTimers.delete(t);
+    }
+    const child = activeChild;
+    const gen = activeGeneration;
+    if (child) {
+      child.removeAllListeners("message");
+      child.removeAllListeners("error");
+      await terminateAndAwaitExit(child);
+      releaseScanForGeneration(gen);
+    } else {
+      activeScanRunning = false;
     }
   }
 
-  return { state: databaseIntegrity, refresh: refreshDatabaseIntegrity, stop };
+  return {
+    state: databaseIntegrity,
+    refresh: refreshDatabaseIntegrity,
+    stop,
+    isScanActive: () => activeScanRunning,
+    getActiveGeneration: () => activeGeneration,
+  };
 }

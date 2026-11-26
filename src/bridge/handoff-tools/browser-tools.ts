@@ -347,7 +347,7 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
         attemptId: z.string(),
         threadId: z.string(),
         observedDraftSha256: z.string().trim().min(8).max(128).optional(),
-        recoveryAction: z.enum(["confirmed_draft_removed", "confirmed_current_draft_retained"]).default("confirmed_draft_removed"),
+        recoveryAction: z.enum(["confirmed_draft_removed", "confirmed_current_draft_retained"]),
         inspectionEvidence: z.string().trim().min(12).max(2_000),
       },
       outputSchema: {

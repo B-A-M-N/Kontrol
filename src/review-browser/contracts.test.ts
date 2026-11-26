@@ -565,9 +565,10 @@ try {
         if (expression.includes("location.href")) value = { status: "ready", url: canonical.url, key: canonical.key };
         else if (expression.includes("userMessageCount")) value = { userMessageCount: 0, assistantMessageCount: 0 };
         else if (expression.includes("users.filter")) value = { found: enteredPrompt !== undefined, exact: enteredPrompt === JSON.parse(JSON.stringify("bounded review packet")) };
-        else if (expression.includes("composer_not_unique")) value = { ok: true };
+        else if (expression.includes("send_control_obstructed")) value = { ok: true, x: 20, y: 30, hidden: false, text: enteredPrompt ?? "" };
+        else if (expression.includes("composer_not_unique")) value = { ok: true, text: enteredPrompt ?? "" };
         else if (expression.includes("return ('value'in e")) value = true;
-        else if (expression.includes("send-button")) value = { ok: true, x: 20, y: 30 };
+        else if (expression.includes("send-button")) value = { ok: true, x: 20, y: 30, hidden: false, text: enteredPrompt ?? "" };
         else if (expression.includes("new Promise(resolve")) value = true;
         else if (expression.includes("assistants:")) value = { assistants: 1, generating: false };
         return { result: { value } };
@@ -615,9 +616,10 @@ try {
         : { status: "ready", url: canonical.url, key: canonical.key };
       else if (expression.includes("userMessageCount")) value = { userMessageCount: 0, assistantMessageCount: 0 };
       else if (expression.includes("users.filter")) value = { found: fastGenerationPrompt !== undefined, exact: fastGenerationPrompt === "fast review packet" };
-      else if (expression.includes("composer_not_unique")) value = { ok: true };
+      else if (expression.includes("send_control_obstructed")) value = { ok: true, x: 20, y: 30, hidden: false, text: fastGenerationPrompt ?? "" };
+      else if (expression.includes("composer_not_unique")) value = { ok: true, text: fastGenerationPrompt ?? "" };
       else if (expression.includes("return ('value'in e")) value = true;
-      else if (expression.includes("send-button")) value = { ok: true, x: 20, y: 30 };
+      else if (expression.includes("send-button")) value = { ok: true, x: 20, y: 30, hidden: false, text: fastGenerationPrompt ?? "" };
       else if (expression.includes("new Promise(resolve")) value = fastGenerationPrompt === "fast review packet";
       return { result: { value } };
     },

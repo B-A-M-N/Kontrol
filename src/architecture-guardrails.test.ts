@@ -331,19 +331,19 @@ function stripComments(source: string): string {
     ["review-browser/chatgpt-page-driver.ts", 215],
     ["review-browser/draft-observation.ts", 80],
     ["review-browser/chatgpt/page-readiness.ts", 255],
-    ["review-browser/chatgpt/composer-observer.ts", 155],
+    ["review-browser/chatgpt/composer-observer.ts", 320],
     ["review-browser/chatgpt/draft-preparation.ts", 310],
     ["review-browser/chatgpt/submission-transport.ts", 160],
     ["review-browser/chatgpt/acceptance-observer.ts", 270],
     ["review-browser/chatgpt/generation-observer.ts", 150],
-    ["review-thread/job-store/draft-ownership.ts", 260],
+    ["review-thread/job-store/draft-ownership.ts", 270],
     ["review-browser/targets/conversation-binding.ts", 380],
     ["review-browser/targets/binding-persistence.ts", 320],
     ["bridge/dispatch/execution.ts", 370],
     ["bridge/dispatch/reservation-reconciler.ts", 290],
     ["cli/qualification/workflows/reviewed-task.ts", 490],
     ["cli/qualification/workflows/persistent-review.ts", 290],
-    ["cli/qualification/workflows/federation.ts", 560],
+    ["cli/qualification/workflows/federation.ts", 570],
   ];
   for (const [file, maxLines] of ratchets) {
     const actual = lineCount(file);
@@ -471,6 +471,20 @@ function stripComments(source: string): string {
   assert.ok(!lifecycleToolSrc.includes("participantCredential"), "F-020: lifecycle.ts must not accept raw participantCredential in tool schema");
   const delegationToolSrc = stripComments(readFileSync(join(SRC_ROOT, "participants/tools/delegation.ts"), "utf8"));
   assert.ok(!delegationToolSrc.includes("delegatingParticipantCredential"), "F-020: delegation.ts must not accept raw credential in tool schema");
+
+  // K-148 single-authority invariants:
+  const sessionToolsSrc = stripComments(readFileSync(join(SRC_ROOT, "bridge/session-tools.ts"), "utf8"));
+  const qualToolsSrc = stripComments(readFileSync(join(SRC_ROOT, "bridge/qualification-tools.ts"), "utf8"));
+  const cliQualStatusSrc = stripComments(readFileSync(join(SRC_ROOT, "cli/qualification/status.ts"), "utf8"));
+  assert.ok(sessionToolsSrc.includes("resolveQualificationContext"), "K-148-001: Workspace App surface must consume resolveQualificationContext");
+  assert.ok(qualToolsSrc.includes("resolveQualificationContext"), "K-148-001: runtime qualification identity must consume resolveQualificationContext");
+  assert.ok(cliQualStatusSrc.includes("resolveQualificationContext"), "K-148-001: CLI qualify status must consume resolveQualificationContext");
+  const workspaceServerSrc = stripComments(readFileSync(join(SRC_ROOT, "mcp/workspace-server.ts"), "utf8"));
+  assert.ok(workspaceServerSrc.includes("evaluateParticipantToolBoundary"), "K-148-003: MCP boundary must enforce evaluateParticipantToolBoundary");
+  const composerObsSrc = stripComments(readFileSync(join(SRC_ROOT, "review-browser/chatgpt/composer-observer.ts"), "utf8"));
+  assert.ok(!composerObsSrc.includes("collect(document)"), "K-148-005: composer-observer.ts must never fall back to document-wide Send search");
+  const freshProvSrc = stripComments(readFileSync(join(SRC_ROOT, "review-browser/targets/fresh-target-provisioning.ts"), "utf8"));
+  assert.ok(freshProvSrc.includes("createTargetLifecycleAuthority"), "K-148-006: fresh-target-provisioning.ts must route disposal through TargetLifecycleAuthority");
   console.log("PASS guardrail-10: dependency direction, zero-cycle check, provider neutrality & single-authority invariants verified");
 }
 

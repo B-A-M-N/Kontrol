@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
 import { resolveWorkerExecutionIdentity } from "../review-thread/worker-execution-identity.js";
 import { evaluateOperationalQualification } from "../qualification/operational-status.js";
+import { resolveQualificationContext } from "../qualification/qualification-context.js";
 import { classifyHistoricalWorkSessionRecovery } from "../work-sessions/historical-recovery.js";
 import { readBuildIdentity } from "../runtime-identity.js";
 import { readMcpToolSurface } from "../mcp/tool-names.js";
@@ -982,14 +983,15 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           try {
             const buildMeta = readBuildIdentity(join(dirname(fileURLToPath(import.meta.url)), "..", "build-meta.json"));
             const buildId = buildMeta.buildId ?? process.env.KONTROL_EXPECTED_BUILD_ID ?? "dev";
+            const qualCtx = resolveQualificationContext({
+              serverConfig: config.serverConfig,
+              workspaceSessionId: workspaceId,
+            });
             const operationalQualification = evaluateOperationalQualification({
               db: config.db,
               buildIdentity: { buildId, workspaceAppBuildId: buildMeta.workspaceAppBuildId },
               toolSurfaceVersion: buildMeta.toolSurfaceVersion ?? readMcpToolSurface().version,
-              deploymentProfile: process.env.KONTROL_DEPLOYMENT_PROFILE || undefined,
-              requireAgentMessageReceipt: process.env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
-              configuredProfileId: config.serverConfig?.webuiBrowserProfileId,
-              workspaceSessionId: workspaceId,
+              ...qualCtx,
             });
             return { ...base, operationalQualification };
           } catch {

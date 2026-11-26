@@ -94,7 +94,11 @@ export interface ReviewerBrowserController {
       contextPolicySha256: string;
     };
   }): Promise<ProviderTurnHandle>;
-  closeFreshTurnTarget(profileId: string, targetId: string): Promise<boolean>;
+  closeFreshTurnTarget(
+    profileId: string,
+    targetId: string,
+    options?: { attemptId?: string; disposition?: import("./turn-types.js").TargetDisposition; reason?: string },
+  ): Promise<boolean>;
   inspectWebUiProject(input: { profileId: string; provider?: WebUiProjectProvider; targetId?: string }): Promise<ObservedWebUiProject>;
   createWebUiProject(input: {
     profileId: string;

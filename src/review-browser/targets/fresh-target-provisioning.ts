@@ -21,13 +21,16 @@ import {
   type ReviewTargetCoordinatorDeps,
   type TargetStateMaps,
 } from "./types.js";
+import { createTargetLifecycleAuthority } from "./target-lifecycle-authority.js";
+import type { TargetDisposition } from "../turn-types.js";
 
 export function createFreshTargetProvisioning(
   deps: ReviewTargetCoordinatorDeps,
   state: TargetStateMaps,
 ) {
   const { database, profiles, providers, supervisor, auth } = deps;
-  const { bindings, ownedTransientTargets, markOwnedTransient } = state;
+  const { markOwnedTransient } = state;
+  const lifecycleAuthority = createTargetLifecycleAuthority({ database, supervisor }, state);
 
   async function createFreshTurnTarget(options: {
     profileId: string;
@@ -219,26 +222,20 @@ export function createFreshTargetProvisioning(
     }
   }
 
-  async function closeFreshTurnTarget(profileId: string, targetId: string): Promise<boolean> {
-    const chrome = supervisor.getProcess(profileId);
-    if (!chrome || !targetId) return false;
-    for (const bound of bindings.values()) {
-      if (bound.targetId === targetId) return false;
-    }
-    const boundThread = database.db
-      .select({ id: reviewThreads.id })
-      .from(reviewThreads)
-      .where(and(eq(reviewThreads.browserProfileId, profileId), eq(reviewThreads.browserTargetId, targetId), eq(reviewThreads.status, "active")))
-      .get();
-    if (boundThread) return false;
-    ownedTransientTargets.get(profileId)?.delete(targetId);
-    try {
-      await chrome.cdp.send("Target.closeTarget", { targetId });
-      return true;
-    } catch {
-      return false;
-    }
+  async function closeFreshTurnTarget(
+    profileId: string,
+    targetId: string,
+    options?: { attemptId?: string; disposition?: TargetDisposition; reason?: string },
+  ): Promise<boolean> {
+    const decision = await lifecycleAuthority.requestDisposal({
+      profileId,
+      targetId,
+      attemptId: options?.attemptId,
+      disposition: options?.disposition,
+      reason: options?.reason,
+    });
+    return decision.closed;
   }
 
-  return { createFreshTurnTarget, closeFreshTurnTarget };
+  return { createFreshTurnTarget, closeFreshTurnTarget, lifecycleAuthority };
 }

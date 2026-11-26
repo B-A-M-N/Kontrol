@@ -162,7 +162,12 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
       });
       if (abandoned?.freshTargets.length && bridge.reviewBrowserController) {
         for (const target of abandoned.freshTargets) {
-          void bridge.reviewBrowserController.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
+          void bridge.reviewBrowserController
+            .closeFreshTurnTarget(target.profileId, target.targetId, {
+              attemptId: target.attemptId,
+              reason: "supervisor_watchdog_timeout",
+            })
+            .catch(() => undefined);
         }
       }
     },

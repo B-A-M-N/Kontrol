@@ -125,18 +125,38 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
         const staleTransport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
           requestInit: { headers: { "x-kontrol-worker-token": staleToken } },
         });
+        let staleRejectionReason: string | undefined;
         try {
           await staleClient.connect(staleTransport);
           const probe = await staleClient.callTool({
             name: "post_agent_message",
             arguments: { sessionId: workSessionId, kind: "note", title: "stale", body: "must fail" },
           });
-          staleAttemptRejected = Boolean((probe as { isError?: boolean }).isError);
-        } catch {
-          staleAttemptRejected = true;
+          const isErr = Boolean((probe as { isError?: boolean }).isError);
+          const text = ((probe as { content?: Array<{ text?: string }> }).content ?? [])
+            .map((c) => c.text ?? "")
+            .join(" ");
+          if (isErr && /(forbidden|unauthorized|cancelled|cancelling|stale|revoked|terminal|worker|403|401|409)/i.test(text)) {
+            staleAttemptRejected = true;
+            staleRejectionReason = text.slice(0, 200);
+          } else {
+            throw new Error(`Stale worker probe did not return an authenticated operation-specific rejection (isError=${isErr}, text=${text.slice(0, 160)})`);
+          }
+        } catch (probeErr) {
+          // K-148-009: NEVER treat network/transport failure as positive stale-attempt rejection!
+          const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
+          const isAuthHttpRejection = /(?:^|\b)(?:401|403|409)(?:\b|$)|unauthorized|forbidden|invalid.*token|stale.*attempt|worker.*cancelled/i.test(msg);
+          const isTransportFailure = /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|fetch failed|socket hang up|network|502|503|504|500/i.test(msg);
+          if (isAuthHttpRejection && !isTransportFailure) {
+            staleAttemptRejected = true;
+            staleRejectionReason = msg.slice(0, 200);
+          } else {
+            throw new Error(`Cancellation qualification inconclusive: stale worker probe failed with non-authoritative error: ${msg}`);
+          }
         } finally {
           await staleClient.close().catch(() => undefined);
         }
+        void staleRejectionReason;
       }
     } finally {
       dbCancel.close();

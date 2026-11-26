@@ -18,6 +18,7 @@ import {
   reviewThreads,
 } from "../../db/schema.js";
 import { normalizeStoredConversationPolicy } from "../conversation-policy.js";
+import { evaluateDurableAttemptDisposition } from "../../review-browser/targets/target-lifecycle-authority.js";
 import {
   ACTIVE_TURN_STATES,
   resolveAttemptConversationAuthority,
@@ -181,15 +182,22 @@ export function createAttemptRecovery(deps: {
       reviewerPrincipalId: string;
       inspectionEvidence: string;
       observedDraftSha256?: string;
-      recoveryAction?: "confirmed_draft_removed" | "confirmed_current_draft_retained";
+      recoveryAction: "confirmed_draft_removed" | "confirmed_current_draft_retained";
     }): { messageId: string; messageRevision: number; resolutionSha256: string; profileId: string } {
       const inspectionEvidence = input.inspectionEvidence.trim();
       if (!input.reviewerPrincipalId.trim() || inspectionEvidence.length < 12) {
         throw new Error("Draft recovery requires an authenticated reviewer and a concise inspection note.");
       }
+      if (
+        input.recoveryAction !== "confirmed_draft_removed"
+        && input.recoveryAction !== "confirmed_current_draft_retained"
+      ) {
+        throw new Error("Draft recovery requires an explicit recoveryAction ('confirmed_draft_removed' or 'confirmed_current_draft_retained').");
+      }
       const now = new Date().toISOString();
-      const recoveryAction = input.recoveryAction ?? "confirmed_draft_removed";
-      const evidenceSha256 = sha256(`${recoveryAction}:${input.observedDraftSha256?.trim() ?? ""}:${inspectionEvidence}`);
+      const recoveryAction = input.recoveryAction;
+      const suppliedDigest = input.observedDraftSha256?.trim() || undefined;
+      const evidenceSha256 = sha256(`${recoveryAction}:${suppliedDigest ?? ""}:${inspectionEvidence}`);
       return database.sqlite.transaction(() => {
         const { attempt, message } = validateSharedRecoveryAdmission(database, {
           attemptId: input.attemptId,
@@ -213,9 +221,14 @@ export function createAttemptRecovery(deps: {
           );
         }
         const storedObservedSha = attempt.observedDraftSha256 ?? attempt.draftSha256 ?? undefined;
-        if (input.observedDraftSha256?.trim() && storedObservedSha && input.observedDraftSha256.trim() !== storedObservedSha) {
+        if (storedObservedSha && !suppliedDigest) {
           throw new Error(
-            `Observed draft digest mismatch: expected ${storedObservedSha}, got ${input.observedDraftSha256.trim()}.`,
+            `Draft recovery requires exact observedDraftSha256 matching the persisted draft (${storedObservedSha}).`,
+          );
+        }
+        if (suppliedDigest && storedObservedSha && suppliedDigest !== storedObservedSha) {
+          throw new Error(
+            `Observed draft digest mismatch: expected ${storedObservedSha}, got ${suppliedDigest}.`,
           );
         }
         const updatedAttempt = database.db.update(reviewBrowserTurns).set({
@@ -270,7 +283,7 @@ export function createAttemptRecovery(deps: {
       decisionId: string;
       reasonCode: string;
       reason?: string;
-    }): { abandonedTurns: number; freshTargets: Array<{ profileId: string; targetId: string }> } {
+    }): { abandonedTurns: number; freshTargets: Array<{ profileId: string; targetId: string; attemptId: string }> } {
       const now = new Date().toISOString();
       const statuses = ACTIVE_TURN_STATES.map(() => "?").join(",");
       const evidenceDigest = sha256(`watchdog_abandoned:${input.decisionId}:${input.reasonCode}:${input.reason ?? ""}`);
@@ -278,7 +291,10 @@ export function createAttemptRecovery(deps: {
         const activeRows = database.sqlite.prepare(`
           select id, review_thread_id as reviewThreadId, route_epoch as routeEpoch,
                  profile_id as profileId, conversation_policy as conversationPolicy,
-                 attempt_target_id as attemptTargetId
+                 attempt_target_id as attemptTargetId, state,
+                 submitted_at as submittedAt, delivery_phase as deliveryPhase,
+                 draft_present as draftPresent, observed_draft_kind as observedDraftKind,
+                 target_disposition as targetDisposition
           from review_browser_turns
           where review_message_id in (
             select id from review_thread_messages where handoff_id = ? and kind = 'supervisor_decision'
@@ -291,15 +307,27 @@ export function createAttemptRecovery(deps: {
           profileId: string;
           conversationPolicy: string;
           attemptTargetId: string | null;
+          state: string;
+          submittedAt: string | null;
+          deliveryPhase: string | null;
+          draftPresent: number | null;
+          observedDraftKind: string | null;
+          targetDisposition: string | null;
         }>;
 
-        const freshTargets: Array<{ profileId: string; targetId: string }> = [];
+        const freshTargets: Array<{ profileId: string; targetId: string; attemptId: string }> = [];
         for (const row of activeRows) {
+          const policy = normalizeStoredConversationPolicy(row.conversationPolicy);
+          const disposition = evaluateDurableAttemptDisposition({
+            ...row,
+            conversationPolicy: policy,
+          });
+          const nextState = disposition === "retain_uncertain_submission" ? "uncertain" : "failed";
           database.sqlite.prepare(`
             update review_browser_turns
-            set state = 'failed', error_code = ?, lease_token_sha256 = null, lease_expires_at = null
+            set state = ?, error_code = ?, target_disposition = ?, lease_token_sha256 = null, lease_expires_at = null
             where id = ?
-          `).run(input.reasonCode, row.id);
+          `).run(nextState, input.reasonCode, disposition, row.id);
           database.db.insert(reviewBrowserTurnResolutions).values({
             attemptId: row.id,
             reviewThreadId: row.reviewThreadId,
@@ -310,8 +338,11 @@ export function createAttemptRecovery(deps: {
             evidenceSha256: evidenceDigest,
             createdAt: now,
           }).onConflictDoNothing().run();
-          if (normalizeStoredConversationPolicy(row.conversationPolicy) === "fresh_ephemeral" && row.attemptTargetId) {
-            freshTargets.push({ profileId: row.profileId, targetId: row.attemptTargetId });
+          // K-148-006: Only positively disposable owned fresh targets may be
+          // submitted to TargetLifecycleAuthority; uncertain submissions,
+          // prepared drafts, foreign drafts, and bound tabs are NEVER closed.
+          if (policy === "fresh_ephemeral" && row.attemptTargetId && disposition === "dispose_owned_empty_target") {
+            freshTargets.push({ profileId: row.profileId, targetId: row.attemptTargetId, attemptId: row.id });
           }
         }
         database.sqlite.prepare(`

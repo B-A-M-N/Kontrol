@@ -80,6 +80,7 @@ import type { ConnectionContext } from "./connection-context.js";
 import { mcpOwnerContextId } from "./owner-context.js";
 import { peerAllowedToolNames, peerToolProfileKey } from "../peer/tool-profile.js";
 import { authorizeParticipantOperation } from "../participants/authorization-service.js";
+import { evaluateParticipantToolBoundary } from "../participants/tool-authority-contract.js";
 import { allowedToolsForParticipantCapabilities } from "../participants/capability-policy.js";
 import { createParticipantStore } from "../participants/store.js";
 
@@ -350,13 +351,13 @@ export function createMcpServer(
                 isError: true,
               };
             }
-            const decision = authorizeParticipantOperation({
+            const decision = evaluateParticipantToolBoundary({
               db,
               participants: participantStoreForBoundary,
               workspaces,
               connectionContext,
-              operation: "invoke_tool",
               toolName: name,
+              args,
             });
             if (!decision.allowed) {
               return {

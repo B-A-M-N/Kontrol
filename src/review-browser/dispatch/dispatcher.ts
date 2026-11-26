@@ -384,7 +384,13 @@ export function createReviewerTurnDispatcher(input: ReviewerTurnDispatcherInput)
       // Never close targets retaining foreign drafts, prepared drafts, uncertain
       // submissions, or operator-owned targets.
       if (freshTarget && freshTargetOwned && targetDisposition === "dispose_owned_empty_target") {
-        await input.browser.closeFreshTurnTarget?.(freshTarget.profileId, freshTarget.targetId).catch(() => undefined);
+        await input.browser
+          .closeFreshTurnTarget?.(freshTarget.profileId, freshTarget.targetId, {
+            attemptId: turnClaim?.attemptId,
+            disposition: targetDisposition,
+            reason: "dispatcher_post_turn_disposal",
+          })
+          .catch(() => undefined);
       }
       releaseConversation?.();
       releaseProfile?.();

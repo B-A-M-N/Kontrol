@@ -143,12 +143,12 @@ function createStatefulChatGptCdp(tab: SimulatedDomTab): CdpClient {
           return { result: { value: tab.composerText.trim() === String(expected).trim() } };
         }
 
-        // 5. `locateSendControl`
-        if (expr.includes("r.left+r.width/2")) {
+        // 5. `locateActionableSendControl` / `observeFinalPreSendSnapshot`
+        if (expr.includes("send_control_obstructed") || expr.includes("r.left+r.width/2")) {
           if (tab.sendControlState === "ambiguous") {
-            return { result: { value: { ok: false } } };
+            return { result: { value: { ok: false, reason: "send_control_ambiguous", text: tab.composerText } } };
           }
-          return { result: { value: { ok: true, x: 420, y: 680 } } };
+          return { result: { value: { ok: true, x: 420, y: 680, hidden: false, text: tab.composerText } } };
         }
 
         // 6. Fresh post-send DOM user-message observation (K-002)
@@ -618,6 +618,8 @@ function makeTarget(
         reviewThreadId: msg.threadId,
         routeEpoch: route.routeEpoch,
         reviewerPrincipalId: "operator-1",
+        observedDraftSha256: "d".repeat(64),
+        recoveryAction: "confirmed_draft_removed",
         inspectionEvidence: "Confirmed draft cleared in Chrome tab",
       });
       assert.equal(recovered.messageId, msg.id, "D08 explicit recovery returns messageId");
@@ -1284,11 +1286,14 @@ for (const mode of ["persistent_session_thread", "persistent_project_thread"] as
     assert.equal(rowAfterRestart.freshTargetId, "transient-tab-b004");
 
     // B-003: Resolve prepared draft across restart -> clean requeue
+    const b003DraftSha = (db.sqlite.prepare("select coalesce(observed_draft_sha256, draft_sha256) as s from review_browser_turns where id = ?").get(attemptId) as { s?: string })?.s;
     const resolved = jobs2.resolvePreparedDraftForRetry!({
       attemptId,
       reviewThreadId: threadIdB003,
       routeEpoch: 1,
       reviewerPrincipalId: "owner-b003",
+      observedDraftSha256: b003DraftSha,
+      recoveryAction: "confirmed_draft_removed",
       inspectionEvidence: "Operator verified composer cleared in Chrome after restart.",
     });
     assert.ok(resolved.messageId && resolved.resolutionSha256.length === 64, "B-003: resolvePreparedDraftForRetry MUST requeue with evidence hash after restart");

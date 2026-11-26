@@ -69,30 +69,57 @@ export function resolveObservedDraftOwnership(
     };
   }
 
-  // `other_kontrol_draft`: resolve durable owner by exact attemptId first, then by exact prompt/draft digest on this profile.
+  // `other_kontrol_draft`: resolve durable owner strictly by matching profile,
+  // attempt identity, AND immutable packet digest (K-148-007). Never trust an
+  // extracted attempt marker across profiles or with a mismatched digest, and
+  // treat multiple eligible digest-fallback rows as ambiguous rather than
+  // picking the latest row.
   let ownerRow: typeof reviewBrowserTurns.$inferSelect | undefined;
   if (observedDraft.observedAttemptId) {
-    ownerRow = database.db
+    const candidate = database.db
       .select()
       .from(reviewBrowserTurns)
       .where(eq(reviewBrowserTurns.id, observedDraft.observedAttemptId))
       .get();
+    const profileMatches = Boolean(candidate && candidate.profileId === input.profileId);
+    const digestMatches = Boolean(
+      candidate
+      && observedDraft.observedSha256
+      && (
+        candidate.promptSha256 === observedDraft.observedSha256
+        || candidate.draftSha256 === observedDraft.observedSha256
+      ),
+    );
+    if (candidate && profileMatches && digestMatches) {
+      ownerRow = candidate;
+    } else if (candidate) {
+      // Marker claimed an attempt on another profile or with a different packet digest -> untrusted / ambiguous.
+      return { ownerState: "unknown" };
+    }
   }
   if (!ownerRow && observedDraft.observedSha256) {
-    const match = database.sqlite.prepare(`
+    const matches = database.sqlite.prepare(`
       select id from review_browser_turns
        where profile_id = ?
          and (prompt_sha256 = ? or draft_sha256 = ?)
          and id != ?
        order by created_at desc
-       limit 1
-    `).get(input.profileId, observedDraft.observedSha256, observedDraft.observedSha256, input.currentAttemptId) as { id?: string } | undefined;
-    if (match?.id) {
+       limit 2
+    `).all(
+      input.profileId,
+      observedDraft.observedSha256,
+      observedDraft.observedSha256,
+      input.currentAttemptId,
+    ) as Array<{ id?: string }>;
+    if (matches.length === 1 && matches[0]?.id) {
       ownerRow = database.db
         .select()
         .from(reviewBrowserTurns)
-        .where(eq(reviewBrowserTurns.id, match.id))
+        .where(eq(reviewBrowserTurns.id, matches[0].id))
         .get();
+    } else if (matches.length > 1) {
+      // Multiple eligible owners for the same digest -> ambiguous!
+      return { ownerState: "unknown" };
     }
   }
 
@@ -137,10 +164,14 @@ export function resolveObservedDraftOwnership(
 }
 
 /**
- * Inspect durable `review_browser_turns` for a profile to detect repeated
- * unresolved cross-tab draft conflicts (same `observed_draft_sha256` observed
- * >= 2 times since the last successful delivery or explicit recovery on that
- * profile). Reuses existing SQLite state — zero extra background services.
+ * Indexed unresolved-conflict projection over `review_browser_turns` and
+ * `review_browser_turn_resolutions` (K-148-007).
+ *
+ * Replaces bounded recent-row scanning: a draft conflict (identified by
+ * `observed_draft_sha256`) remains unresolved until an explicit recovery
+ * receipt referencing that conflict's `observed_draft_sha256` (or the blocked
+ * attempt) is recorded AFTER the conflict — unrelated successful deliveries
+ * or unrelated history rows never obscure or clear an unresolved conflict.
  */
 export function inspectProfileDraftConflict(
   database: DatabaseHandle,
@@ -150,43 +181,42 @@ export function inspectProfileDraftConflict(
   },
 ): ProfileDraftConflictProjection {
   const threshold = Math.max(2, input.threshold ?? 2);
-  // Find the latest operator recovery resolution or successful submission on this profile:
-  // only unresolved conflicts created AFTER that watermark count toward suspending new tabs.
-  const resolutionWatermark = database.sqlite.prepare(`
-    select max(r.created_at) as watermark
+  // Compute latest explicit resolution timestamp per observed_draft_sha256 on this profile.
+  const resolutionRows = database.sqlite.prepare(`
+    select coalesce(t.observed_draft_sha256, t.draft_sha256) as resolvedSha,
+           max(r.created_at) as resolvedAt
       from review_browser_turn_resolutions r
       join review_browser_turns t on t.id = r.attempt_id
      where t.profile_id = ?
        and r.resolution in ('prepared_draft_recovered_requeue', 'prepared_draft_retained_requeue', 'confirmed_prompt_absent_requeue')
-  `).get(input.profileId) as { watermark?: string | null } | undefined;
-  const watermark = resolutionWatermark?.watermark ?? undefined;
+     group by coalesce(t.observed_draft_sha256, t.draft_sha256)
+  `).all(input.profileId) as Array<{ resolvedSha: string | null; resolvedAt: string | null }>;
+  const resolvedAtBySha = new Map<string, string>();
+  for (const r of resolutionRows) {
+    if (r.resolvedSha && r.resolvedAt) {
+      resolvedAtBySha.set(r.resolvedSha, r.resolvedAt);
+    }
+  }
 
-  const rows = (watermark
-    ? database.sqlite.prepare(`
-        select id, state, observed_draft_kind as observedDraftKind,
-               observed_draft_sha256 as observedDraftSha256,
-               observed_draft_attempt_id as observedDraftAttemptId,
-               observed_draft_owner_state as observedDraftOwnerState
-          from review_browser_turns
-         where profile_id = ?
-           and created_at > ?
-         order by created_at desc
-         limit 20
-      `).all(input.profileId, watermark)
-    : database.sqlite.prepare(`
-        select id, state, observed_draft_kind as observedDraftKind,
-               observed_draft_sha256 as observedDraftSha256,
-               observed_draft_attempt_id as observedDraftAttemptId,
-               observed_draft_owner_state as observedDraftOwnerState
-          from review_browser_turns
-         where profile_id = ?
-         order by created_at desc
-         limit 20
-      `).all(input.profileId)) as Array<{
+  // Unbounded query over blocked draft-conflict attempts for this profile (no 20-row cutoff!).
+  const conflictRows = database.sqlite.prepare(`
+    select id,
+           created_at as createdAt,
+           observed_draft_kind as observedDraftKind,
+           observed_draft_sha256 as observedDraftSha256,
+           observed_draft_attempt_id as observedDraftAttemptId,
+           observed_draft_owner_state as observedDraftOwnerState
+      from review_browser_turns
+     where profile_id = ?
+       and state = 'blocked_browser'
+       and observed_draft_sha256 is not null
+       and observed_draft_kind in ('other_kontrol_draft', 'foreign_draft')
+     order by created_at desc
+  `).all(input.profileId) as Array<{
     id: string;
-    state: string;
-    observedDraftKind: string | null;
-    observedDraftSha256: string | null;
+    createdAt: string;
+    observedDraftKind: string;
+    observedDraftSha256: string;
     observedDraftAttemptId: string | null;
     observedDraftOwnerState: string | null;
   }>;
@@ -199,28 +229,22 @@ export function inspectProfileDraftConflict(
     latestAttemptId: string;
   }>();
 
-  for (const row of rows) {
-    // Any successful submission or explicit operator recovery clears the prior conflict streak.
-    if (["prompt_accepted", "model_generating", "generation_finished", "awaiting_feedback", "settled", "recovered"].includes(row.state)) {
-      break;
+  for (const row of conflictRows) {
+    const resolvedAt = resolvedAtBySha.get(row.observedDraftSha256);
+    if (resolvedAt && row.createdAt <= resolvedAt) {
+      continue;
     }
-    if (
-      row.state === "blocked_browser"
-      && row.observedDraftSha256
-      && (row.observedDraftKind === "other_kontrol_draft" || row.observedDraftKind === "foreign_draft")
-    ) {
-      const existing = counts.get(row.observedDraftSha256);
-      if (existing) {
-        existing.count += 1;
-      } else {
-        counts.set(row.observedDraftSha256, {
-          count: 1,
-          kind: row.observedDraftKind,
-          ...(row.observedDraftAttemptId ? { attemptId: row.observedDraftAttemptId } : {}),
-          ...(row.observedDraftOwnerState ? { ownerState: row.observedDraftOwnerState as DraftOwnerState } : {}),
-          latestAttemptId: row.id,
-        });
-      }
+    const existing = counts.get(row.observedDraftSha256);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      counts.set(row.observedDraftSha256, {
+        count: 1,
+        kind: row.observedDraftKind,
+        ...(row.observedDraftAttemptId ? { attemptId: row.observedDraftAttemptId } : {}),
+        ...(row.observedDraftOwnerState ? { ownerState: row.observedDraftOwnerState as DraftOwnerState } : {}),
+        latestAttemptId: row.id,
+      });
     }
   }
 

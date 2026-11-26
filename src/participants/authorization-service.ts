@@ -64,6 +64,22 @@ function deny(
   return { allowed: false, code, reason, httpStatus };
 }
 
+function requireExactExecutionIdentity(
+  claim: { assignmentId: string; executionGeneration: number },
+  input: { assignmentId?: string; executionGeneration?: number },
+): ParticipantAuthorizationDecision | undefined {
+  if (!input.assignmentId || input.executionGeneration === undefined || !Number.isSafeInteger(input.executionGeneration) || input.executionGeneration < 1) {
+    return deny("stale_execution_generation", "Exact participant execution identity (assignmentId and executionGeneration) is required.", 409);
+  }
+  if (claim.assignmentId !== input.assignmentId) {
+    return deny("stale_execution_generation", `Assignment mismatch: expected ${claim.assignmentId}, got ${input.assignmentId}.`, 409);
+  }
+  if (claim.executionGeneration !== input.executionGeneration) {
+    return deny("stale_execution_generation", `Stale execution generation: active generation is ${claim.executionGeneration}, got ${input.executionGeneration}.`, 409);
+  }
+  return undefined;
+}
+
 export function authorizeParticipantOperation(
   input: AuthorizeParticipantOperationInput,
 ): ParticipantAuthorizationDecision {
@@ -162,7 +178,19 @@ export function authorizeParticipantOperation(
     }
   }
 
-  const targetWorkspaceId = input.workspaceSessionId ?? workSessionRow?.workspaceSessionId;
+  if (
+    input.workspaceSessionId
+    && workSessionRow
+    && input.workspaceSessionId !== workSessionRow.workspaceSessionId
+  ) {
+    return deny(
+      "workspace_denied",
+      `Workspace and work-session identity mismatch: supplied workspace ${input.workspaceSessionId} does not match work session ${workSessionRow.id}'s workspace ${workSessionRow.workspaceSessionId}.`,
+      403,
+    );
+  }
+
+  const targetWorkspaceId = workSessionRow?.workspaceSessionId ?? input.workspaceSessionId;
   if (targetWorkspaceId) {
     // F-018: Evaluate intersection of participant.workspaceScope AND underlying principal workspace set.
     const resolved = input.principalAuthorizedWorkspaceIds !== undefined
@@ -264,20 +292,8 @@ export function authorizeParticipantOperation(
           409,
         );
       }
-      if (input.assignmentId && claim.assignmentId !== input.assignmentId) {
-        return deny(
-          "stale_execution_generation",
-          `Assignment mismatch: expected ${claim.assignmentId}, got ${input.assignmentId}.`,
-          409,
-        );
-      }
-      if (input.executionGeneration !== undefined && claim.executionGeneration !== input.executionGeneration) {
-        return deny(
-          "stale_execution_generation",
-          `Stale execution generation: active generation is ${claim.executionGeneration}, got ${input.executionGeneration}.`,
-          409,
-        );
-      }
+      const execIdentityErr = requireExactExecutionIdentity(claim, input);
+      if (execIdentityErr) return execIdentityErr;
       const nowMs = Date.now();
       if (claim.leaseExpiresAt && Date.parse(claim.leaseExpiresAt) <= nowMs) {
         return deny(
@@ -324,13 +340,11 @@ export function authorizeParticipantOperation(
 
     case "acknowledge_cancellation": {
       if (!input.workSessionId || !claim || claim.participantId !== live.participantId) {
-        return deny(
-          "forbidden",
-          `Participant ${live.participantId} does not own an assignment on work session ${input.workSessionId ?? "(none)"}.`,
-          403,
-        );
+        return deny("forbidden", `Participant ${live.participantId} does not own an assignment on work session ${input.workSessionId ?? "(none)"}.`, 403);
       }
-      return allow(`assignment:${claim.assignmentId}:cancel_ack`);
+      const cancelIdentityErr = requireExactExecutionIdentity(claim, input);
+      if (cancelIdentityErr) return cancelIdentityErr;
+      return allow(`assignment:${claim.assignmentId}:gen:${claim.executionGeneration}:cancel_ack`);
     }
 
     case "handoff_session": {

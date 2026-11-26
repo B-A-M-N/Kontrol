@@ -10,14 +10,17 @@ import {
 } from "./runtime-receipts.js";
 import {
   deriveAgentSubjectFingerprint,
-  deriveApprovalSubjectFingerprint,
-  deriveHandoffSubjectFingerprint,
-  deriveNativeSurfaceSubjectFingerprint,
-  deriveWebUiSubjectFingerprint,
-  normalizeWebUiSubjectMaterial,
-  readCurrentWebUiSubjectMaterial,
   type ReviewedTaskExecutionMode,
 } from "./runtime-qualification.js";
+import { normalizeQualificationContext } from "./qualification-context.js";
+import {
+  resolveQualificationSubject,
+  resolveWebUiSubjectMaterialForContext,
+} from "./subject-resolver.js";
+import {
+  diagnoseReceiptMismatch,
+  type QualificationFieldMismatch,
+} from "./receipt-matcher.js";
 
 export const DEFAULT_REQUIRED_QUALIFICATION_KINDS: readonly QualificationKind[] = [
   "webui_round_trip",
@@ -47,6 +50,7 @@ export interface OperationalQualificationItem {
   availableToExecute: boolean;
   expectedSubjectFingerprint: string;
   subjectMaterial?: Record<string, string>;
+  mismatchedFields?: QualificationFieldMismatch[];
   receiptId?: string;
   reason?: string;
 }
@@ -227,41 +231,36 @@ export function evaluateOperationalQualification(
     registry = createAgentRegistryManager(input.db);
     const aliveWorkers = registry.listAlive().filter((a) => a.role === "agent");
 
-    const resolveWebUiSubject = (
-      candidateWorkspaceSessionId?: string,
-      candidateProvider?: string,
-      candidateConversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation",
-    ) => {
-      let targetWs = input.workspaceSessionId;
-      if (!targetWs && candidateWorkspaceSessionId) {
-        try {
-          const exists = input.db.sqlite.prepare("select id from workspace_sessions where id = ? limit 1").get(candidateWorkspaceSessionId);
-          if (exists) targetWs = candidateWorkspaceSessionId;
-        } catch {
-          // Table may not exist in minimal test fixtures.
-        }
-      }
-      const effectiveProvider = input.webuiProvider?.trim().toLowerCase()
-        || candidateProvider?.trim().toLowerCase()
-        || "chatgpt";
-      return readCurrentWebUiSubjectMaterial(input.db.sqlite, {
-        buildId,
-        toolSurfaceVersion,
-        provider: effectiveProvider,
-        ...(candidateConversationMode ? { conversationMode: candidateConversationMode } : {}),
-        ...(input.webuiSettlementMode ? { settlementMode: input.webuiSettlementMode } : {}),
-        ...(input.webuiReturnPathPrincipalId ? { returnPathPrincipalId: input.webuiReturnPathPrincipalId } : {}),
-        ...(input.webuiConnectorIdentity ? { connectorIdentity: input.webuiConnectorIdentity } : {}),
-        configuredProfileId: input.configuredProfileId,
-        workspaceSessionId: targetWs,
-      });
-    };
+    const qualContext = normalizeQualificationContext({
+      deploymentProfile: input.deploymentProfile,
+      requiredCapabilities: input.requiredCapabilities,
+      requiredKinds: input.requiredKinds,
+      configuredAgents: input.configuredAgents,
+      defaultConversationMode: input.defaultConversationMode,
+      requireAgentMessageReceipt: input.requireAgentMessageReceipt,
+      requirePersistentReviewLoop: input.requirePersistentReviewLoop,
+      configuredProfileId: input.configuredProfileId,
+      webuiProvider: input.webuiProvider,
+      webuiSettlementMode: input.webuiSettlementMode,
+      webuiReturnPathPrincipalId: input.webuiReturnPathPrincipalId,
+      webuiConnectorIdentity: input.webuiConnectorIdentity,
+      reviewedTaskMode: input.reviewedTaskMode,
+      workspaceSessionId: input.workspaceSessionId,
+      targetAgentName: input.targetAgentName,
+      handoffFrom: input.handoffFrom,
+      handoffTo: input.handoffTo,
+    });
 
-    const defaultWebuiSubject = resolveWebUiSubject();
+    const defaultWebuiSubject = resolveWebUiSubjectMaterialForContext({
+      db: input.db,
+      buildId,
+      toolSurfaceVersion,
+      context: qualContext,
+    });
 
     const resolveTargetWorker = (kind: QualificationKind, candidateReceiptAgentId?: string) => {
-      if (input.targetAgentName) {
-        return aliveWorkers.find((a) => a.name === input.targetAgentName || a.id === input.targetAgentName);
+      if (qualContext.targetAgentName) {
+        return aliveWorkers.find((a) => a.name === qualContext.targetAgentName || a.id === qualContext.targetAgentName);
       }
       if (candidateReceiptAgentId) {
         return aliveWorkers.find((a) => a.id === candidateReceiptAgentId);
@@ -277,121 +276,19 @@ export function evaluateOperationalQualification(
       return aliveWorkers.find((a) => a.id === ref || a.name === ref);
     };
 
-    const expectedSubjectFor = (kind: QualificationKind, latestReceipt?: QualificationReceipt): string => {
-      const override = input.subjectOverrides?.[kind];
-      if (override) return override;
-      if (kind === "webui_round_trip") {
-        let receiptMode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation" | undefined;
-        if (latestReceipt) {
-          try {
-            const ev = JSON.parse(latestReceipt.evidenceJson) as Record<string, unknown>;
-            if (typeof ev.conversationMode === "string") {
-              receiptMode = ev.conversationMode as typeof receiptMode;
-            }
-          } catch { /* ignore */ }
-        }
-        return deriveWebUiSubjectFingerprint(
-          resolveWebUiSubject(
-            latestReceipt?.workspaceSessionId,
-            input.webuiProvider ? input.webuiProvider : latestReceipt?.provider,
-            input.defaultConversationMode ?? receiptMode,
-          ),
-        );
-      }
-      if (kind === "persistent_review_loop") {
-        let receiptMode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation" | undefined;
-        if (latestReceipt) {
-          try {
-            const ev = JSON.parse(latestReceipt.evidenceJson) as Record<string, unknown>;
-            if (typeof ev.conversationMode === "string") {
-              receiptMode = ev.conversationMode as typeof receiptMode;
-            }
-          } catch { /* ignore */ }
-        }
-        return deriveWebUiSubjectFingerprint(
-          resolveWebUiSubject(
-            latestReceipt?.workspaceSessionId,
-            input.webuiProvider ? input.webuiProvider : latestReceipt?.provider,
-            input.defaultConversationMode ?? receiptMode,
-          ),
-        );
-      }
-      if (kind === "workspace_app_human_control") {
-        return deriveApprovalSubjectFingerprint({
-          buildId,
-          toolSurfaceVersion,
-          workspaceAppBuildId,
-          browserAuthRevision: defaultWebuiSubject.browserAuthRevision,
-        });
-      }
-      if (kind === "native_surface_round_trip") {
-        return deriveNativeSurfaceSubjectFingerprint({
-          buildId,
-          toolSurfaceVersion,
-        });
-      }
-      if (kind === "worker_handoff") {
-        let srcRef = input.handoffFrom;
-        let dstRef = input.handoffTo;
-        if ((!srcRef || !dstRef) && latestReceipt) {
-          try {
-            const ev = JSON.parse(latestReceipt.evidenceJson) as Record<string, unknown>;
-            if (!srcRef && typeof ev.sourceAgentId === "string") srcRef = ev.sourceAgentId;
-            if (!dstRef && typeof ev.destinationAgentId === "string") dstRef = ev.destinationAgentId;
-          } catch {
-            // ignore malformed evidence
-          }
-        }
-        const srcWorker = resolveAliveByNameOrId(srcRef);
-        const dstWorker = resolveAliveByNameOrId(dstRef);
-        if (srcWorker && dstWorker) {
-          const srcMeta = registry!.getAgentAdapterMetadata(srcWorker.id);
-          const dstMeta = registry!.getAgentAdapterMetadata(dstWorker.id);
-          return deriveHandoffSubjectFingerprint({
-            buildId,
-            sourceAgentId: srcWorker.id,
-            sourceAgentGeneration: srcMeta?.adapterGeneration,
-            sourceRuntimeGeneration: srcMeta?.runtimeGeneration,
-            sourceProvider: srcMeta?.provider,
-            sourceModel: srcMeta?.model,
-            sourceProviderConfigSha256: srcMeta?.providerConfigSha256,
-            destinationAgentId: dstWorker.id,
-            destinationAgentGeneration: dstMeta?.adapterGeneration,
-            destinationRuntimeGeneration: dstMeta?.runtimeGeneration,
-            destinationProvider: dstMeta?.provider,
-            destinationModel: dstMeta?.model,
-            destinationProviderConfigSha256: dstMeta?.providerConfigSha256,
-            handoffContractVersion: "v1",
-          });
-        }
-      }
-      if (kind === "multi_participant_federation") {
-        return createHash("sha256")
-          .update(JSON.stringify({ kind, buildId, protocolVersion: 1 }))
-          .digest("hex");
-      }
-      const targetWorker = resolveTargetWorker(kind, latestReceipt?.agentId);
-      const targetMeta = targetWorker ? registry!.getAgentAdapterMetadata(targetWorker.id) : undefined;
-      const requireWebUiReviewedMode = kind === "reviewed_task_real_agent"
-        && (input.reviewedTaskMode === "webui_supervised" || input.deploymentProfile === "webui_supervised");
-      return deriveAgentSubjectFingerprint(kind, {
+    const resolveSubjectFor = (kind: QualificationKind, latestReceipt?: QualificationReceipt) =>
+      resolveQualificationSubject({
+        db: input.db,
+        registry: registry!,
+        aliveWorkers,
         buildId,
-        agentId: targetWorker?.id ?? latestReceipt?.agentId,
-        agentGeneration: targetMeta?.adapterGeneration,
-        runtimeGeneration: targetMeta?.runtimeGeneration,
-        provider: targetMeta?.provider,
-        model: targetMeta?.model,
-        providerConfigSha256: targetMeta?.providerConfigSha256,
-        ...(requireWebUiReviewedMode ? {
-          executionMode: "webui_supervised" as const,
-          reviewerProvider: input.webuiProvider?.trim().toLowerCase() || "chatgpt",
-          deliveryTransport: "native_cdp",
-          settlementMode: input.webuiSettlementMode ?? "delivery_scoped_client",
-          authenticatedReturnPathPrincipal: input.webuiReturnPathPrincipalId,
-          connectorIdentity: input.webuiConnectorIdentity,
-        } : {}),
+        workspaceAppBuildId,
+        toolSurfaceVersion,
+        context: qualContext,
+        kind,
+        latestReceipt,
+        subjectOverride: input.subjectOverrides?.[kind],
       });
-    };
 
     const isAvailableToExecute = (kind: QualificationKind): boolean => {
       if (kind === "workspace_app_human_control") return true;
@@ -466,24 +363,10 @@ export function evaluateOperationalQualification(
         ? allPrior.filter((r) => (r.provider ?? "chatgpt").trim().toLowerCase() === requestedWebUiProvider)
         : allPrior;
       const priorAnyProvider = allPrior;
-      const expectedSubjectFingerprint = expectedSubjectFor(kind, prior[0]);
+      const resolvedSubject = resolveSubjectFor(kind, prior[0]);
+      const expectedSubjectFingerprint = resolvedSubject.expectedSubjectFingerprint;
       const subjectMaterial = (kind === "webui_round_trip" || kind === "persistent_review_loop")
-        ? (() => {
-            let receiptMode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation" | undefined;
-            if (prior[0]) {
-              try {
-                const ev = JSON.parse(prior[0].evidenceJson) as Record<string, unknown>;
-                if (typeof ev.conversationMode === "string") receiptMode = ev.conversationMode as typeof receiptMode;
-              } catch { /* ignore */ }
-            }
-            return normalizeWebUiSubjectMaterial(
-              resolveWebUiSubject(
-                prior[0]?.workspaceSessionId,
-                input.webuiProvider ? input.webuiProvider : prior[0]?.provider,
-                input.defaultConversationMode ?? receiptMode,
-              ),
-            );
-          })()
+        ? resolvedSubject.subjectMaterial
         : undefined;
       const driftReason = crossGenerationDriftFor(kind, prior[0]);
       if (driftReason) {
@@ -518,6 +401,14 @@ export function evaluateOperationalQualification(
       }
 
       if (prior.length > 0 || priorAnyProvider.length > 0) {
+        const diag = diagnoseReceiptMismatch({
+          latestReceipt: prior[0] ?? priorAnyProvider[0],
+          expectedBuildId: buildId,
+          expectedToolSurfaceVersion: toolSurfaceVersion,
+          expectedSubjectFingerprint,
+          expectedSubjectMaterial: resolvedSubject.subjectMaterial,
+          at: input.at,
+        });
         return {
           kind,
           required,
@@ -525,7 +416,8 @@ export function evaluateOperationalQualification(
           availableToExecute,
           expectedSubjectFingerprint,
           ...(subjectMaterial ? { subjectMaterial } : {}),
-          reason: `no current non-expired passed receipt for build=${buildId} toolSurface=${toolSurfaceVersion} subject=${expectedSubjectFingerprint.slice(0, 12)}`,
+          ...(diag.mismatchedFields.length > 0 ? { mismatchedFields: diag.mismatchedFields } : {}),
+          reason: diag.summary,
         };
       }
 

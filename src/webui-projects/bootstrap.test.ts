@@ -552,7 +552,7 @@ try {
   });
   const abandoned = reviewBrowserJobs.abandonSupervisorDecision({ decisionId: "dec-abandon-1", reasonCode: "webui_evaluation_timeout", reason: "timed out" });
   assert.equal(abandoned.abandonedTurns, 1);
-  assert.deepEqual(abandoned.freshTargets, [{ profileId: "prof-default", targetId: "tab-abandon-1" }]);
+  assert.deepEqual(abandoned.freshTargets, [{ profileId: "prof-default", targetId: "tab-abandon-1", attemptId: claimAbandon.attemptId }]);
   assert.equal(reviewBrowserJobs.getActiveForThread(threadAbandon.id), undefined, "abandoned attempt releases thread fence");
 
   // 10. Item #5: pinned_conversation requires pinnedTargetId BEFORE worker dispatch

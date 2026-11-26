@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../db/client.js";
 import { evaluateOperationalQualification } from "./operational-status.js";
+import { resolveQualificationContext } from "./qualification-context.js";
 import { RuntimeQualificationReceiptStore } from "./runtime-receipts.js";
 import {
   deriveAgentSubjectFingerprint,
@@ -306,6 +307,48 @@ try {
   assert.equal(resolvedChatGpt.webuiProjectBindingId, "bind-chatgpt-prof-multi");
   assert.equal(resolvedChatGpt.browserProfileId, "prof-multi", "must resolve profile from exact provider binding, not newer unrelated profile");
   assert.equal(resolvedChatGpt.browserAuthRevision, "2");
+
+  // 7. K-148-001: Single QualificationContext produces byte-identical subject material
+  //    across CLI/MCP/Workspace App AND exposes field-level mismatch diagnostics!
+  const sharedServerCfg = {
+    deploymentProfile: "workspace_only" as const,
+    webuiBrowserProfileId: "prof-multi",
+    webuiSettlementMode: "delivery_scoped_client" as const,
+    webuiReturnPathPrincipalId: "tunnel-reviewer",
+    webuiConnectorIdentity: "tunnel-reviewer",
+  };
+  const ctxA = resolveQualificationContext({ serverConfig: sharedServerCfg, env: {} });
+  const ctxB = resolveQualificationContext({ serverConfig: sharedServerCfg, env: {} });
+  const statusA = evaluateOperationalQualification({
+    db,
+    buildIdentity: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+    ...ctxA,
+  });
+  const statusB = evaluateOperationalQualification({
+    db,
+    buildIdentity: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+    ...ctxB,
+  });
+  assert.deepEqual(
+    statusA.items.map((i) => ({ kind: i.kind, fp: i.expectedSubjectFingerprint, mat: i.subjectMaterial })),
+    statusB.items.map((i) => ({ kind: i.kind, fp: i.expectedSubjectFingerprint, mat: i.subjectMaterial })),
+    "K-148-001: identical effective inputs MUST produce byte-identical subject material across entry points",
+  );
+  // Field-level mismatch diagnostics when buildId changes
+  const staleBuildStatus = evaluateOperationalQualification({
+    db,
+    buildIdentity: "build-op-2",
+    toolSurfaceVersion: "surface-op-1",
+    ...ctxA,
+  });
+  const staleCancel = staleBuildStatus.items.find((i) => i.kind === "worker_cancellation");
+  assert.equal(staleCancel?.state, "stale");
+  assert.ok(
+    staleCancel?.mismatchedFields?.some((m) => m.field === "buildId" && m.expected === "build-op-2"),
+    `K-148-001: stale receipt MUST expose field-level mismatch diagnostics, got ${JSON.stringify(staleCancel)}`,
+  );
 } finally {
   db.close();
   rmSync(dir, { recursive: true, force: true });

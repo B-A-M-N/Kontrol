@@ -3,15 +3,15 @@
  */
 import { join } from "node:path";
 import { loadConfig } from "../../config.js";
-import { openDatabase } from "../../db/client.js";
+import { inspectDatabase } from "../../db/client.js";
 import { resolveActiveGeneration } from "../../deployment/active-generation.js";
 import { readMcpToolSurface } from "../../mcp/tool-names.js";
 import {
   evaluateOperationalQualification,
   type OperationalQualificationStatus,
 } from "../../qualification/operational-status.js";
+import { resolveQualificationContext } from "../../qualification/qualification-context.js";
 import { readBuildIdentity } from "../../runtime-identity.js";
-import { loadKontrolFiles } from "../../user-config.js";
 import { flagValue } from "./context.js";
 
 export async function runQualifyStatus(
@@ -49,7 +49,7 @@ export async function runQualifyStatus(
     serverReadiness = "UNREACHABLE";
   }
 
-  const db = openDatabase(effectiveStateDir);
+  const db = inspectDatabase(effectiveStateDir);
   try {
     const requestedReviewedMode = flagValue(args, "--reviewed-mode");
     const reviewedTaskMode = requestedReviewedMode === "webui_supervised"
@@ -57,50 +57,38 @@ export async function runQualifyStatus(
       : requestedReviewedMode === "direct_reviewer"
         ? "direct_reviewer" as const
         : undefined;
-    const files = loadKontrolFiles(env);
-    const effectiveWebUiProvider = (flagValue(args, "--provider") ?? env.KONTROL_WEBUI_PROVIDER ?? "chatgpt").trim().toLowerCase();
-    const perProviderCfg = files.config.webuiReturnPaths?.[effectiveWebUiProvider];
-    const effectiveSettlementMode = (flagValue(args, "--settlement-mode") === "reviewer_only"
-      ? "reviewer_only"
-      : (config.webuiSettlementMode ?? files.config.webuiSettlementMode ?? "delivery_scoped_client")) as "reviewer_only" | "delivery_scoped_client";
-    const effectiveReturnPathPrincipalId =
-      flagValue(args, "--principal-id")
-      ?? (effectiveSettlementMode === "delivery_scoped_client"
-        ? (perProviderCfg?.authenticatedPrincipalId ?? files.config.webuiReturnPathPrincipalId ?? env.KONTROL_WEBUI_RETURN_PATH_PRINCIPAL_ID?.trim())
-        : undefined);
-    const effectiveConnectorIdentity =
-      flagValue(args, "--connector-id")
-      ?? (effectiveSettlementMode === "delivery_scoped_client"
-        ? (perProviderCfg?.connectorIdentity ?? files.config.webuiConnectorIdentity ?? env.KONTROL_WEBUI_CONNECTOR_IDENTITY?.trim())
-        : undefined);
     const requestedMode = flagValue(args, "--mode") as
       | "isolated_review"
       | "persistent_session_thread"
       | "persistent_project_thread"
       | "pinned_conversation"
       | undefined;
-
-    const status = evaluateOperationalQualification({
-      db,
-      buildIdentity: { buildId, workspaceAppBuildId: buildMeta?.workspaceAppBuildId },
-      toolSurfaceVersion,
-      deploymentProfile: flagValue(args, "--profile") ?? env.KONTROL_DEPLOYMENT_PROFILE ?? config.deploymentProfile,
-      ...(config.requiredCapabilities ? { requiredCapabilities: config.requiredCapabilities } : {}),
-      ...(requestedMode ? { defaultConversationMode: requestedMode } : {}),
-      requirePersistentReviewLoop: env.KONTROL_REQUIRE_PERSISTENT_REVIEW_LOOP === "1"
-        || requestedMode === "persistent_session_thread"
-        || requestedMode === "persistent_project_thread",
-      requireAgentMessageReceipt: env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
-      configuredProfileId: config.webuiBrowserProfileId,
-      webuiProvider: flagValue(args, "--provider") ?? env.KONTROL_WEBUI_PROVIDER,
-      webuiSettlementMode: effectiveSettlementMode,
-      webuiReturnPathPrincipalId: effectiveReturnPathPrincipalId,
-      webuiConnectorIdentity: effectiveConnectorIdentity,
+    const requestedSettlement = flagValue(args, "--settlement-mode");
+    const qualCtx = resolveQualificationContext({
+      serverConfig: config,
+      env,
+      deploymentProfile: flagValue(args, "--profile"),
+      defaultConversationMode: requestedMode,
+      webuiProvider: flagValue(args, "--provider"),
+      webuiSettlementMode: requestedSettlement === "reviewer_only"
+        ? "reviewer_only"
+        : requestedSettlement === "delivery_scoped_client"
+          ? "delivery_scoped_client"
+          : undefined,
+      webuiReturnPathPrincipalId: flagValue(args, "--principal-id"),
+      webuiConnectorIdentity: flagValue(args, "--connector-id"),
       reviewedTaskMode,
       workspaceSessionId: flagValue(args, "--workspace-session") ?? env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID,
       targetAgentName: flagValue(args, "--agent") ?? env.KONTROL_QUALIFY_AGENT,
       handoffFrom: flagValue(args, "--from") ?? env.KONTROL_QUALIFY_HANDOFF_FROM,
       handoffTo: flagValue(args, "--to") ?? env.KONTROL_QUALIFY_HANDOFF_TO,
+    });
+
+    const status = evaluateOperationalQualification({
+      db,
+      buildIdentity: { buildId, workspaceAppBuildId: buildMeta?.workspaceAppBuildId },
+      toolSurfaceVersion,
+      ...qualCtx,
     });
     return {
       ...status,
