@@ -11,8 +11,12 @@ import {
   deriveApprovalSubjectFingerprint,
   deriveNativeSurfaceSubjectFingerprint,
   deriveWebUiSubjectFingerprint,
+  normalizeWebUiSubjectMaterial,
   readCurrentWebUiSubjectMaterial,
 } from "./runtime-qualification.js";
+import { createAgentRegistryManager } from "../acp-registry.js";
+import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../cli/qualification/deadline-policy.js";
+import { classifyStaleCancellationProbeOutcome } from "../cli/qualification/workflows/cancellation.js";
 
 const dir = mkdtempSync(join(tmpdir(), "kontrol-op-status-"));
 const db = openDatabase(dir);
@@ -349,6 +353,117 @@ try {
     staleCancel?.mismatchedFields?.some((m) => m.field === "buildId" && m.expected === "build-op-2"),
     `K-148-001: stale receipt MUST expose field-level mismatch diagnostics, got ${JSON.stringify(staleCancel)}`,
   );
+
+  // 8. K-149-008: Same-build worker_cancellation staleness after adapter restart
+  //    MUST pinpoint exact `runtimeGeneration` drift in mismatchedFields AND expose subjectMaterial!
+  const reg = createAgentRegistryManager(db);
+  try {
+    const registered = reg.register({
+      name: "hermes-agent",
+      url: "http://127.0.0.1:4301",
+      role: "agent",
+      capabilities: ["code-edit"],
+      runtimeMetadata: {
+        adapterGeneration: "gen-1",
+        runtimeGeneration: "rt-restarted-2",
+        provider: "openai",
+        model: "gpt-5",
+        providerConfigSha256: "cfg-1",
+      },
+    });
+    const oldCancelFp = deriveAgentSubjectFingerprint("worker_cancellation", {
+      buildId: "build-op-1",
+      agentId: registered.id,
+      agentGeneration: "gen-1",
+      runtimeGeneration: "rt-old-1",
+      provider: "openai",
+      model: "gpt-5",
+      providerConfigSha256: "cfg-1",
+    });
+    store.record({
+      kind: "worker_cancellation",
+      buildId: "build-op-1",
+      serverVersion: "1.0.0",
+      toolSurfaceVersion: "surface-op-1",
+      subjectFingerprint: oldCancelFp,
+      status: "passed",
+      agentId: registered.id,
+      agentName: "hermes-agent",
+      agentGeneration: "gen-1",
+      provider: "openai",
+      model: "gpt-5",
+      providerConfigSha256: "cfg-1",
+      evidence: {
+        observedStates: ["in_progress", "cancelled"],
+        leaseReleased: true,
+        remoteTerminationConfirmed: true,
+        staleAttemptRejected: true,
+        executionIdentitySha256: "c".repeat(64),
+        execution: {
+          agentId: registered.id,
+          adapterGeneration: "gen-1",
+          runtimeGeneration: "rt-old-1",
+          provider: "openai",
+          model: "gpt-5",
+          providerConfigSha256: "cfg-1",
+        },
+      },
+    });
+    const sameBuildDriftStatus = evaluateOperationalQualification({
+      db,
+      buildIdentity: "build-op-1",
+      toolSurfaceVersion: "surface-op-1",
+      targetAgentName: "hermes-agent",
+      ...ctxA,
+    });
+    const driftCancel = sameBuildDriftStatus.items.find((i) => i.kind === "worker_cancellation");
+    assert.equal(driftCancel?.state, "stale", "K-149-008: adapter runtimeGeneration restart on same build MUST mark receipt stale");
+    assert.equal(driftCancel?.subjectMaterial?.runtimeGeneration, "rt-restarted-2", "K-149-008: non-WebUI items must expose canonical subjectMaterial");
+    assert.ok(
+      driftCancel?.mismatchedFields?.some((m) => m.field === "runtimeGeneration" && m.expected === "rt-restarted-2" && m.actual === "rt-old-1"),
+      `K-149-008: same-build staleness MUST diagnose runtimeGeneration drift, got ${JSON.stringify(driftCancel)}`,
+    );
+  } finally {
+    reg.close();
+  }
+
+  // 9. K-149-009: Real cross-entry-point WebUI subject parity (CLI evaluateOperationalQualification
+  //    vs MCP readCurrentWebUiSubjectMaterial/deriveWebUiSubjectFingerprint on the exact same DB).
+  const cliWebUi = statusA.items.find((i) => i.kind === "webui_round_trip")!;
+  const mcpRaw = readCurrentWebUiSubjectMaterial(db.sqlite, {
+    buildId: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+    provider: ctxA.webuiProvider,
+    settlementMode: ctxA.webuiSettlementMode,
+    returnPathPrincipalId: ctxA.webuiReturnPathPrincipalId,
+    connectorIdentity: ctxA.webuiConnectorIdentity,
+    configuredProfileId: ctxA.configuredProfileId,
+  });
+  assert.equal(cliWebUi.expectedSubjectFingerprint, deriveWebUiSubjectFingerprint(mcpRaw), "K-149-009: CLI and MCP WebUI fingerprints must match byte-for-byte");
+  assert.deepEqual(cliWebUi.subjectMaterial, normalizeWebUiSubjectMaterial(mcpRaw), "K-149-009: CLI and MCP WebUI subjectMaterial must match");
+
+  // 10. K-149-006: Monotonic QualificationRunBudget enforces bounded phase & call timeouts across phases
+  let fakeClock = 1_000;
+  const budget = createQualificationRunBudget(
+    resolveQualificationDeadlinePolicy(["--timeout-ms", "15000", "--settlement-timeout-ms", "10000", "--absolute-timeout-ms", "20000"]),
+    () => fakeClock,
+  );
+  // absolute = max(execution + review, requested) = 25_000
+  assert.equal(budget.remainingMs(), 25_000);
+  assert.equal(budget.phaseDeadlineMs("execution"), 16_000);
+  fakeClock = 25_000;
+  assert.equal(budget.remainingMs(), 1_000);
+  assert.equal(budget.callTimeoutMs(60_000), 1_000, "K-149-006: call timeout must clamp to remaining absolute budget");
+  fakeClock = 26_001;
+  assert.throws(() => budget.assertNotExpired("review"), /absolute deadline.*exhausted/i);
+
+  // 11. K-149-007: Typed stale-cancellation fence classifier rejects generic auth/malformed/5xx and accepts specific cancellation rejections
+  assert.equal(classifyStaleCancellationProbeOutcome({ isError: true, text: "401 invalid_signature" }).accepted, false);
+  assert.equal(classifyStaleCancellationProbeOutcome({ isError: true, text: "MCP -32602 invalid_params" }).accepted, false);
+  assert.equal(classifyStaleCancellationProbeOutcome({ isError: true, text: "503 Service Unavailable ECONNREFUSED" }).accepted, false);
+  const specificOk = classifyStaleCancellationProbeOutcome({ isError: true, text: "worker_session_cancelled: work session is cancelled", httpStatus: 403 });
+  assert.equal(specificOk.accepted, true);
+  if (specificOk.accepted) assert.equal(specificOk.rejectionCode, "worker_session_cancelled");
 } finally {
   db.close();
   rmSync(dir, { recursive: true, force: true });

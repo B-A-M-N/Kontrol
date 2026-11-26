@@ -351,7 +351,14 @@ export function authorizeParticipantOperation(
       if (!caps.has("task:handoff")) {
         return deny("forbidden", `Participant ${live.participantId} lacks effective task:handoff capability.`, 403);
       }
-      return allow("capability:task:handoff");
+      if (!input.workSessionId || (!isAssignedParticipant && !isDelegatingController)) {
+        return deny(
+          "forbidden",
+          `Participant ${live.participantId} does not own work session ${input.workSessionId ?? "(none)"} for handoff.`,
+          403,
+        );
+      }
+      return allow("capability:task:handoff+session_owner");
     }
   }
 }

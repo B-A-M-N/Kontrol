@@ -102,7 +102,7 @@ export function createFreshTargetProvisioning(
     const attached = await chrome.cdp.send<{ sessionId?: string }>("Target.attachToTarget", { targetId, flatten: true });
     const sessionId = typeof attached.sessionId === "string" ? attached.sessionId : "";
     if (!sessionId) {
-      await chrome.cdp.send("Target.closeTarget", { targetId }).catch(() => undefined);
+      await lifecycleAuthority.disposeFailedProvisioningTarget(profile.id, targetId);
       throw new BrowserReadinessError("browser_transport_failed");
     }
     let committed = false;
@@ -216,8 +216,7 @@ export function createFreshTargetProvisioning(
       throw new BrowserReadinessError(verifiedAuthentication.state === "verification_required" ? "verification_required" : "composer_unavailable");
     } finally {
       if (!committed) {
-        await chrome.cdp.send("Target.detachFromTarget", { sessionId }).catch(() => undefined);
-        await chrome.cdp.send("Target.closeTarget", { targetId }).catch(() => undefined);
+        await lifecycleAuthority.disposeFailedProvisioningTarget(profile.id, targetId, sessionId);
       }
     }
   }

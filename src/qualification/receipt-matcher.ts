@@ -59,29 +59,43 @@ export function diagnoseReceiptMismatch(input: {
     } catch {
       ev = {};
     }
-    const actualFields: Record<string, string | undefined> = {
-      agentId: latestReceipt.agentId,
-      agentGeneration: latestReceipt.agentGeneration,
-      provider: latestReceipt.provider,
-      model: latestReceipt.model,
-      providerConfigSha256: latestReceipt.providerConfigSha256,
-      settlementMode: typeof ev.settlementMode === "string" ? ev.settlementMode : undefined,
-      returnPathPrincipalId: typeof ev.returnPathPrincipalId === "string"
-        ? ev.returnPathPrincipalId
-        : typeof ev.authenticatedReturnPathPrincipal === "string"
-          ? ev.authenticatedReturnPathPrincipal
-          : undefined,
-      connectorIdentity: typeof ev.connectorIdentity === "string" ? ev.connectorIdentity : undefined,
-      conversationMode: typeof ev.conversationMode === "string" ? ev.conversationMode : undefined,
-      browserProfileId: typeof ev.browserProfileId === "string" ? ev.browserProfileId : undefined,
-      executionMode: typeof ev.executionMode === "string"
-        ? ev.executionMode
-        : ev.webuiSupervised === true
-          ? "webui_supervised"
-          : ev.webuiSupervised === false
-            ? "direct_reviewer"
-            : undefined,
+    const subjectMat = ev.subjectMaterial && typeof ev.subjectMaterial === "object" && !Array.isArray(ev.subjectMaterial)
+      ? (ev.subjectMaterial as Record<string, unknown>)
+      : {};
+    const execEv = ev.execution && typeof ev.execution === "object" && !Array.isArray(ev.execution)
+      ? (ev.execution as Record<string, unknown>)
+      : {};
+    const strOf = (...vals: unknown[]): string | undefined => {
+      for (const v of vals) {
+        if (typeof v === "string" && v.trim().length > 0) return v.trim();
+      }
+      return undefined;
     };
+    const actualFields: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(subjectMat)) {
+      if (typeof v === "string" && v.trim().length > 0) actualFields[k] = v.trim();
+    }
+    const resolvedActuals: Record<string, string | undefined> = {
+      agentId: strOf(latestReceipt.agentId, execEv.agentId, actualFields.agentId),
+      agentGeneration: strOf(latestReceipt.agentGeneration, execEv.adapterGeneration, execEv.agentGeneration, actualFields.agentGeneration),
+      runtimeGeneration: strOf(execEv.runtimeGeneration, ev.runtimeGeneration, actualFields.runtimeGeneration),
+      provider: strOf(latestReceipt.provider, execEv.provider, actualFields.provider),
+      model: strOf(latestReceipt.model, execEv.model, actualFields.model),
+      providerConfigSha256: strOf(latestReceipt.providerConfigSha256, execEv.providerConfigSha256, actualFields.providerConfigSha256),
+      settlementMode: strOf(ev.settlementMode, actualFields.settlementMode),
+      returnPathPrincipalId: strOf(ev.returnPathPrincipalId, ev.authenticatedReturnPathPrincipal, actualFields.returnPathPrincipalId),
+      connectorIdentity: strOf(ev.connectorIdentity, actualFields.connectorIdentity),
+      conversationMode: strOf(ev.conversationMode, actualFields.conversationMode),
+      browserProfileId: strOf(ev.browserProfileId, actualFields.browserProfileId),
+      executionMode: strOf(
+        ev.executionMode,
+        ev.webuiSupervised === true ? "webui_supervised" : ev.webuiSupervised === false ? "direct_reviewer" : undefined,
+        actualFields.executionMode,
+      ),
+    };
+    for (const [k, v] of Object.entries(resolvedActuals)) {
+      if (v !== undefined) actualFields[k] = v;
+    }
     if (expectedSubjectMaterial) {
       for (const [k, expectedVal] of Object.entries(expectedSubjectMaterial)) {
         if (k === "buildId" || k === "toolSurfaceVersion") continue;

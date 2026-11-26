@@ -1,12 +1,11 @@
 /**
- * Participant Capability Policy — strictly separates:
+ * Participant Capability Policy (F-002, F-006, F-015, K-149-001, K-149-002).
+ *
+ * Strictly separates:
  *   - Advertised (self-claimed by participant)
  *   - Verified   (positively proven by Kontrol against transport/adapter generation)
  *   - Granted    (explicitly permitted by operator)
  *   - Effective  (authorized for runtime enforcement on current generation)
- *
- * Also maps effective capabilities to the exact MCP tool families a federated
- * participant may invoke (F-002, F-006, F-015).
  */
 import {
   ACP_VERIFICATION_REQUIRED_CAPABILITIES,
@@ -16,6 +15,27 @@ import {
   type ParticipantEnrollmentStatus,
   type ParticipantTransportType,
 } from "./types.js";
+import {
+  ALL_PARTICIPANT_TOOL_CONTRACTS,
+  PARTICIPANT_TOOL_CONTRACTS,
+  matchesCapabilityExpression,
+  type CapabilityExpression,
+  type ExecutionPolicy,
+  type MutationPolicy,
+  type ParticipantToolContract,
+  type ResourcePolicy,
+} from "./tool-contracts.js";
+
+export {
+  ALL_PARTICIPANT_TOOL_CONTRACTS,
+  PARTICIPANT_TOOL_CONTRACTS,
+  matchesCapabilityExpression,
+  type CapabilityExpression,
+  type ExecutionPolicy,
+  type MutationPolicy,
+  type ParticipantToolContract,
+  type ResourcePolicy,
+};
 
 /** Capabilities that require positive transport verification before taking effect. */
 export const TRANSPORT_VERIFICATION_REQUIRED_CAPABILITIES: ReadonlySet<ParticipantCapability> = new Set([
@@ -72,98 +92,17 @@ export function computeEffectiveParticipantCapabilities(input: {
 
 /**
  * Derive exact allowed MCP tool names for an authenticated federated participant
- * from its LIVE effective capabilities (F-002, F-015). Operator governance tools
- * and human permission-approval tools are NEVER granted through participant
- * capabilities.
+ * directly from the SINGLE `PARTICIPANT_TOOL_CONTRACTS` registry (K-149-002).
+ * Operator governance and human permission-approval tools are NEVER included.
  */
 export function allowedToolsForParticipantCapabilities(
   effectiveCapabilities: readonly ParticipantCapability[],
 ): ReadonlySet<string> {
   const capSet = new Set(effectiveCapabilities);
-  const tools = new Set<string>([
-    "get_participation_capabilities",
-    "inspect_participant",
-    "list_participants",
-    "participant_heartbeat",
-    "acknowledge_participant_cancellation",
-    "leave_participation",
-  ]);
-  if (capSet.has("workspace:inspect")) {
-    for (const t of [
-      "open_workspace",
-      "read",
-      "grep",
-      "glob",
-      "ls",
-      "git_status",
-      "git_log",
-      "git_diff",
-      "git_show",
-      "show_changes",
-    ]) {
-      tools.add(t);
-    }
-  }
-  if (capSet.has("workspace:mutate") && capSet.has("task:execute")) {
-    for (const t of ["write", "edit", "apply_patch", "staged_file_write"]) {
-      tools.add(t);
-    }
-  }
-  if (capSet.has("task:execute")) {
-    for (const t of [
-      "claim_assigned_task",
-      "renew_participant_task_lease",
-      "claim_participant_continuation",
-      "acknowledge_participant_continuation",
-      "submit_for_review",
-      "await_review_feedback",
-      "acknowledge_changes",
-      "check_review_status",
-      "get_work_session",
-      "get_work_session_result",
-      "inspect_work_session",
-    ]) {
-      tools.add(t);
-    }
-  }
-  if (capSet.has("task:delegate")) {
-    for (const t of [
-      "delegate_subtask",
-      "cancel_work_session",
-      "get_work_session",
-      "get_work_session_result",
-      "inspect_work_session",
-    ]) {
-      tools.add(t);
-    }
-  }
-  if (capSet.has("task:review")) {
-    for (const t of [
-      "activate_review_thread",
-      "claim_review_handoff",
-      "provide_review_feedback",
-      "get_review_submission",
-      "get_work_session",
-      "get_work_session_result",
-      "inspect_work_session",
-      "check_review_status",
-      "list_pending_reviews",
-      "show_changes",
-    ]) {
-      tools.add(t);
-    }
-  }
-  if (capSet.has("task:handoff")) {
-    tools.add("handoff_work_session");
-  }
-  if (capSet.has("verification:execute")) {
-    for (const t of ["bash", "exec_command", "write_stdin", "poll_process"]) {
-      tools.add(t);
-    }
-  }
-  if (capSet.has("message:exchange")) {
-    for (const t of ["post_agent_message", "await_agent_reply", "ack_agent_reply", "resolve_agent_message"]) {
-      tools.add(t);
+  const tools = new Set<string>();
+  for (const contract of ALL_PARTICIPANT_TOOL_CONTRACTS) {
+    if (matchesCapabilityExpression(contract.capabilityPolicy, capSet)) {
+      tools.add(contract.toolName);
     }
   }
   return tools;

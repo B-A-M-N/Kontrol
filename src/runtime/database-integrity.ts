@@ -21,9 +21,17 @@ import { fileURLToPath } from "node:url";
 import type { ServerConfig } from "../config.js";
 import { databasePath } from "../db/client.js";
 
+export type IntegrityProcessLifecycle =
+  | "idle"
+  | "running"
+  | "exited_cleanly"
+  | "terminated_abnormally"
+  | "termination_unconfirmed";
+
 export interface DatabaseIntegrityStatus {
   ok: boolean;
   status: "pending" | "healthy" | "degraded";
+  processLifecycle: IntegrityProcessLifecycle;
   checkedAt: string | undefined;
   detail: string;
   durationMs: number;
@@ -33,6 +41,8 @@ export interface DatabaseIntegrityStatus {
 export interface IntegrityScanSupervisorOptions {
   /** Override child module path for fault-injection tests. */
   workerModulePath?: string;
+  /** Optional child spawner override for deterministic fault-injection tests (K-149-005). */
+  spawnChild?: (modulePath: string, env: Record<string, string>) => ChildProcess;
   /** Grace period after SIGTERM before escalating to SIGKILL (default 400ms). */
   sigtermGraceMs?: number;
   /** Grace period after receiving an IPC result for the child to exit cleanly (default 500ms). */
@@ -79,6 +89,7 @@ export function createDatabaseIntegrityMonitor(
   const databaseIntegrity: DatabaseIntegrityStatus = {
     ok: false,
     status: "pending",
+    processLifecycle: "idle",
     checkedAt: undefined,
     detail: "integrity check pending",
     durationMs: 0,
@@ -135,36 +146,44 @@ export function createDatabaseIntegrityMonitor(
   };
 
   // ── 1. ChildProcessLifecycle ──────────────────────────────────────────────
-  const terminateAndAwaitExit = (child: ChildProcess): Promise<void> =>
-    new Promise<void>((resolve) => {
+  const terminateAndAwaitExit = (
+    child: ChildProcess,
+  ): Promise<{ confirmedExit: boolean; escalatedToSigkill: boolean }> =>
+    new Promise((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) {
-        resolve();
+        resolve({ confirmedExit: true, escalatedToSigkill: false });
         return;
       }
       let settled = false;
+      let escalatedToSigkill = false;
       let sigtermTimer: ReturnType<typeof setTimeout> | undefined;
       let sigkillWaitTimer: ReturnType<typeof setTimeout> | undefined;
-      const done = () => {
+      const finish = (confirmedExit: boolean) => {
         if (settled) return;
         settled = true;
         clearTrackedTimer(sigtermTimer);
         clearTrackedTimer(sigkillWaitTimer);
-        resolve();
+        child.removeListener("exit", onExit);
+        resolve({ confirmedExit, escalatedToSigkill });
       };
-      child.once("exit", done);
+      const onExit = () => finish(true);
+      child.once("exit", onExit);
       sigtermTimer = trackTimer(() => {
         if (child.exitCode !== null || child.signalCode !== null) {
-          done();
+          finish(true);
           return;
         }
+        escalatedToSigkill = true;
         try { child.kill("SIGKILL"); } catch { /* already exited */ }
-        // K-148-008: Wait for confirmed OS exit AFTER SIGKILL rather than resolving immediately.
-        sigkillWaitTimer = trackTimer(done, SIGKILL_EXIT_WAIT_MS);
+        // K-149-005: Wait for confirmed OS exit AFTER SIGKILL. If the timer expires
+        // without an OS `exit` event, report `confirmedExit: false` so the supervisor
+        // holds single-flight instead of pretending termination succeeded.
+        sigkillWaitTimer = trackTimer(() => finish(false), SIGKILL_EXIT_WAIT_MS);
       }, SIGTERM_GRACE_MS);
       try {
         child.kill("SIGTERM");
       } catch {
-        done();
+        finish(true);
       }
     });
 
@@ -178,20 +197,26 @@ export function createDatabaseIntegrityMonitor(
     const modulePath = options.workerModulePath ?? fileURLToPath(
       new URL(isTs ? "../database-integrity-worker.ts" : "../database-integrity-worker.js", import.meta.url),
     );
+    const childEnv = {
+      PATH: process.env.PATH ?? "",
+      KONTROL_INTEGRITY_DB_PATH: databasePath(config.stateDir),
+      KONTROL_INTEGRITY_DELAY_MS: String(config.integrityTestDelayMs ?? 0),
+    };
 
     let child: ChildProcess;
     try {
-      child = fork(modulePath, [], {
-        stdio: ["ignore", "ignore", "ignore", "ipc"],
-        execArgv: isTs ? process.execArgv : [],
-        env: {
-          PATH: process.env.PATH ?? "",
-          KONTROL_INTEGRITY_DB_PATH: databasePath(config.stateDir),
-          KONTROL_INTEGRITY_DELAY_MS: String(config.integrityTestDelayMs ?? 0),
-        },
-      });
-      child.unref();
+      if (options.spawnChild) {
+        child = options.spawnChild(modulePath, childEnv);
+      } else {
+        child = fork(modulePath, [], {
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+          execArgv: isTs ? process.execArgv : [],
+          env: childEnv,
+        });
+        child.unref();
+      }
     } catch (error) {
+      databaseIntegrity.processLifecycle = "terminated_abnormally";
       recordProjection(generation, startedAt, {
         ok: false,
         detail: error instanceof Error ? error.message : String(error),
@@ -201,6 +226,7 @@ export function createDatabaseIntegrityMonitor(
 
     activeScanRunning = true;
     activeChild = child;
+    databaseIntegrity.processLifecycle = "running";
 
     let resultRecorded = false;
     let terminating = false;
@@ -215,10 +241,25 @@ export function createDatabaseIntegrityMonitor(
     const escalateTermination = (): void => {
       if (terminating) return;
       terminating = true;
-      void terminateAndAwaitExit(child).finally(() => {
+      void terminateAndAwaitExit(child).then(({ confirmedExit }) => {
         clearTrackedTimer(scanDeadlineTimer);
         clearTrackedTimer(postIpcGraceTimer);
-        releaseScanForGeneration(generation);
+        if (confirmedExit) {
+          if (generation === activeGeneration) {
+            databaseIntegrity.processLifecycle = "terminated_abnormally";
+          }
+          releaseScanForGeneration(generation);
+          return;
+        }
+        // K-149-005: Unconfirmed termination MUST NOT release single-flight lock.
+        // Mark explicit degraded/unconfirmed lifecycle until OS exit is observed.
+        if (generation === activeGeneration) {
+          databaseIntegrity.processLifecycle = "termination_unconfirmed";
+          databaseIntegrity.ok = false;
+          databaseIntegrity.status = "degraded";
+          databaseIntegrity.detail = "integrity worker termination unconfirmed after SIGKILL; single-flight lock held";
+          databaseIntegrity.checkedAt = new Date().toISOString();
+        }
       });
     };
 
@@ -256,9 +297,14 @@ export function createDatabaseIntegrityMonitor(
       escalateTermination();
     });
 
-    child.once("exit", (code) => {
+    child.once("exit", (code, signal) => {
       clearTrackedTimer(scanDeadlineTimer);
       clearTrackedTimer(postIpcGraceTimer);
+      if (generation === activeGeneration) {
+        databaseIntegrity.processLifecycle = !terminating && code === 0 && !signal
+          ? "exited_cleanly"
+          : "terminated_abnormally";
+      }
       if (!resultRecorded) {
         recordOnce({ ok: false, detail: `integrity worker exited without a result (code ${code})` });
       }
@@ -289,8 +335,17 @@ export function createDatabaseIntegrityMonitor(
     if (child) {
       child.removeAllListeners("message");
       child.removeAllListeners("error");
-      await terminateAndAwaitExit(child);
-      releaseScanForGeneration(gen);
+      const { confirmedExit } = await terminateAndAwaitExit(child);
+      if (confirmedExit) {
+        if (gen === activeGeneration) {
+          databaseIntegrity.processLifecycle = "terminated_abnormally";
+        }
+        releaseScanForGeneration(gen);
+      } else if (gen === activeGeneration) {
+        databaseIntegrity.processLifecycle = "termination_unconfirmed";
+        databaseIntegrity.status = "degraded";
+        databaseIntegrity.ok = false;
+      }
     } else {
       activeScanRunning = false;
     }

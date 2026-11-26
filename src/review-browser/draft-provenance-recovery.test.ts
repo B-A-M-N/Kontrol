@@ -736,9 +736,13 @@ try {
     const rBring = await runB15Mutation("bringToFront");
     assert.equal(rBring.status, "rejected");
     assert.equal(rBring.reason, "foreign_draft_present", "K-148-004: mutation during Page.bringToFront MUST be caught by final atomic snapshot");
+    const rBoundary = await runB15Mutation("onBeforeSend");
+    assert.equal(rBoundary.status, "rejected", "K-149-004: mutation during onBeforeSend MUST abort before clicking Send");
+    assert.equal(rBoundary.reason, "foreign_draft_present");
+    assert.equal(rBoundary.submissionInvoked, false, "K-149-004: post-boundary mutation MUST result in zero Send clicks");
     const rMouse = await runB15Mutation("mouse");
     assert.equal(rMouse.status, "uncertain", "K-148-004: failure after onBeforeSend MUST preserve uncertainty and never auto-retry");
-    console.log("PASS B15: K-148-004 pre-send mutation during bringToFront rejected & post-boundary failure preserves uncertainty");
+    console.log("PASS B15: K-148-004/K-149-004 pre-send & onBeforeSend mutations rejected with zero Send clicks; post-dispatch failure preserves uncertainty");
   }
 
   // ── B16 (K-148-005): Real DOM execution of buildComposerSendInspectionExpression
@@ -859,7 +863,39 @@ try {
     assert.equal((await authority.requestDisposal({ profileId, targetId: wdForeign.targetId, attemptId: wdForeign.attemptId })).closed, false);
     assert.equal((await authority.requestDisposal({ profileId, targetId: wdOperator.targetId, attemptId: wdOperator.attemptId })).closed, false);
     assert.deepEqual(closedTargets, ["tgt_wd_empty"], "K-148-006: ONLY positively verified owned empty disposable target may be closed");
-    console.log("PASS B17: K-148-006 TargetLifecycleAuthority & supervisor watchdog protect uncertain, draft, foreign, and operator targets");
+
+    // K-149-003: Settled ephemeral turn (state='settled' + submitted_at set) IS disposable;
+    // model_generating is retained; failed Target.closeTarget MUST preserve ownedTransientTargets membership!
+    const wdSettled = seedWatchdogTurn("set", "tgt_wd_settled", "state = 'settled', submitted_at = ?", [new Date().toISOString()]);
+    const wdGen = seedWatchdogTurn("gen", "tgt_wd_generating", "state = 'model_generating', submitted_at = ?", [new Date().toISOString()]);
+    ownedMap.get(profileId)!.add("tgt_wd_settled");
+    ownedMap.get(profileId)!.add("tgt_wd_generating");
+    ownedMap.get(profileId)!.add("tgt_wd_failclose");
+    assert.equal((await authority.requestDisposal({ profileId, targetId: wdGen.targetId, attemptId: wdGen.attemptId })).closed, false, "K-149-003: model_generating target must be retained");
+    const settledDisp = await authority.requestDisposal({ profileId, targetId: wdSettled.targetId, attemptId: wdSettled.attemptId });
+    assert.equal(settledDisp.closed, true, "K-149-003: settled ephemeral turn must be eligible for disposal");
+    assert.equal(ownedMap.get(profileId)!.has("tgt_wd_settled"), false, "K-149-003: confirmed close removes target from ownedTransientTargets");
+
+    const failCloseAuthority = createTargetLifecycleAuthority(
+      {
+        database: db,
+        supervisor: {
+          getProcess: () => ({
+            cdp: {
+              async send(method: string) {
+                if (method === "Target.closeTarget") throw new Error("cdp_close_failed");
+                return {};
+              },
+            },
+          }),
+        } as unknown as Parameters<typeof createTargetLifecycleAuthority>[0]["supervisor"],
+      },
+      { bindings: new Map(), ownedTransientTargets: ownedMap },
+    );
+    const failedClose = await failCloseAuthority.requestDisposal({ profileId, targetId: "tgt_wd_failclose" });
+    assert.equal(failedClose.closed, false);
+    assert.equal(ownedMap.get(profileId)!.has("tgt_wd_failclose"), true, "K-149-003: failed Target.closeTarget MUST keep ownership tracked");
+    console.log("PASS B17: K-148-006 + K-149-003 TargetLifecycleAuthority protects uncertain/draft/foreign/generating/operator targets, disposes settled ephemeral turns, and preserves ownership on close failure");
   }
 
   // ── B18 (K-148-007): Strict attempt-marker profile+digest validation, ambiguous digest fallback,

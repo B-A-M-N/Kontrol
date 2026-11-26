@@ -1,43 +1,31 @@
 /**
- * Per-Tool Participant Authority Contract (K-148-002, K-148-003).
+ * Canonical Participant Tool Boundary Evaluator (K-149-001, K-149-002).
  *
- * Declares an explicit, fail-closed authority contract for every MCP tool a
- * federated participant can invoke at the common MCP execution boundary
- * (`src/mcp/workspace-server.ts`). Missing contract metadata for any tool
- * invoked by a federated participant denies execution fail-closed.
- *
- * NOTE: This boundary enforces live capability admission, workspace/work-session
- * identity conflict rejection, and execution-generation presence/binding before
- * the tool handler runs. Downstream resource handlers continue to enforce
- * operation-specific invariants (reviewer independence, continuation fencing,
- * atomic transactions).
+ * Consumes the SINGLE discriminated `PARTICIPANT_TOOL_CONTRACTS` registry from
+ * `capability-policy.ts` and enforces:
+ * - Fail-closed denial on any unmapped tool.
+ * - Mandatory resource resolution (workspace_path, workspace, work_session,
+ *   process, handoff, activation): a missing required resource is an
+ *   authorization failure, NEVER an unscoped operation.
+ * - Mandatory `(assignmentId, executionGeneration)` fencing for ALL execution
+ *   and workspace mutations (`write`, `edit`, `apply_patch`, `staged_file_write`,
+ *   `write_stdin`, `submit_for_review`, `renew_participant_task_lease`,
+ *   `acknowledge_participant_continuation`, `acknowledge_participant_cancellation`,
+ *   `acknowledge_changes`).
  */
+import { resolve } from "node:path";
 import type { DatabaseHandle } from "../db/client.js";
 import type { ConnectionContext } from "../mcp/connection-context.js";
 import { authorizeParticipantOperation } from "./authorization-service.js";
+import {
+  PARTICIPANT_TOOL_CONTRACTS,
+  type ParticipantToolContract,
+} from "./capability-policy.js";
 import type { ParticipantStore } from "./store.js";
-import type {
-  ParticipantAuthorizationDecision,
-  ParticipantCapability,
-  ParticipantOperation,
-} from "./types.js";
+import type { ParticipantAuthorizationDecision } from "./types.js";
 import type { WorkspaceLookupLike } from "./workspace-authority.js";
 
-export interface ParticipantResolvedToolScope {
-  workspaceSessionId?: string;
-  workSessionId?: string;
-  assignmentId?: string;
-  executionGeneration?: number;
-}
-
-export interface ParticipantToolAuthorityContract {
-  readonly toolName: string;
-  readonly isMutation: boolean;
-  readonly operation: ParticipantOperation;
-  readonly requiredCapabilities: readonly ParticipantCapability[];
-  readonly requiresExecutionIdentity: boolean;
-  readonly resolveScope: (args: Record<string, unknown>) => ParticipantResolvedToolScope;
-}
+export { PARTICIPANT_TOOL_CONTRACTS as PARTICIPANT_TOOL_AUTHORITY_CONTRACTS, type ParticipantToolContract };
 
 function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
@@ -47,95 +35,20 @@ function asPositiveInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : undefined;
 }
 
-const noScope = (): ParticipantResolvedToolScope => ({});
-
-const workspaceScope = (args: Record<string, unknown>): ParticipantResolvedToolScope => ({
-  workspaceSessionId: asNonEmptyString(args.workspaceId) ?? asNonEmptyString(args.workspaceSessionId),
-  workSessionId: asNonEmptyString(args.workSessionId) ?? asNonEmptyString(args.sessionId),
-});
-
-const workSessionScope = (args: Record<string, unknown>): ParticipantResolvedToolScope => ({
-  workspaceSessionId: asNonEmptyString(args.workspaceId) ?? asNonEmptyString(args.workspaceSessionId),
-  workSessionId: asNonEmptyString(args.workSessionId) ?? asNonEmptyString(args.sessionId),
-  assignmentId: asNonEmptyString(args.assignmentId),
-  executionGeneration: asPositiveInt(args.executionGeneration),
-});
-
-const parentSessionScope = (args: Record<string, unknown>): ParticipantResolvedToolScope => ({
-  workspaceSessionId: asNonEmptyString(args.workspaceId) ?? asNonEmptyString(args.workspaceSessionId),
-  workSessionId: asNonEmptyString(args.parentWorkSessionId) ?? asNonEmptyString(args.workSessionId) ?? asNonEmptyString(args.sessionId),
-});
-
-const CONTRACTS: readonly ParticipantToolAuthorityContract[] = [
-  // Universal participant self-service / discovery tools
-  { toolName: "get_participation_capabilities", isMutation: false, operation: "invoke_tool", requiredCapabilities: [], requiresExecutionIdentity: false, resolveScope: noScope },
-  { toolName: "inspect_participant", isMutation: false, operation: "invoke_tool", requiredCapabilities: [], requiresExecutionIdentity: false, resolveScope: noScope },
-  { toolName: "list_participants", isMutation: false, operation: "invoke_tool", requiredCapabilities: [], requiresExecutionIdentity: false, resolveScope: noScope },
-  { toolName: "participant_heartbeat", isMutation: true, operation: "invoke_tool", requiredCapabilities: [], requiresExecutionIdentity: false, resolveScope: noScope },
-  { toolName: "leave_participation", isMutation: true, operation: "invoke_tool", requiredCapabilities: [], requiresExecutionIdentity: false, resolveScope: noScope },
-  { toolName: "acknowledge_participant_cancellation", isMutation: true, operation: "acknowledge_cancellation", requiredCapabilities: [], requiresExecutionIdentity: true, resolveScope: workSessionScope },
-
-  // workspace:inspect
-  { toolName: "open_workspace", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["workspace:inspect"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "read", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["workspace:inspect"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "grep", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["workspace:inspect"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "glob", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["workspace:inspect"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "ls", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["workspace:inspect"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "git_status", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["workspace:inspect"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "git_log", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["workspace:inspect"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "git_diff", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["workspace:inspect"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "git_show", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["workspace:inspect"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "show_changes", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["workspace:inspect"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-
-  // workspace:mutate + task:execute
-  { toolName: "write", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["workspace:mutate", "task:execute"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "edit", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["workspace:mutate", "task:execute"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "apply_patch", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["workspace:mutate", "task:execute"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "staged_file_write", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["workspace:mutate", "task:execute"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-
-  // task:execute
-  { toolName: "claim_assigned_task", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["task:execute"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "renew_participant_task_lease", isMutation: true, operation: "resume_execution", requiredCapabilities: ["task:execute"], requiresExecutionIdentity: true, resolveScope: workSessionScope },
-  { toolName: "claim_participant_continuation", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["task:execute"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-  { toolName: "acknowledge_participant_continuation", isMutation: true, operation: "resume_execution", requiredCapabilities: ["task:execute"], requiresExecutionIdentity: true, resolveScope: workSessionScope },
-  { toolName: "submit_for_review", isMutation: true, operation: "submit_implementation", requiredCapabilities: ["task:execute"], requiresExecutionIdentity: true, resolveScope: workSessionScope },
-  { toolName: "await_review_feedback", isMutation: false, operation: "inspect_submission", requiredCapabilities: ["task:execute"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-  { toolName: "acknowledge_changes", isMutation: true, operation: "resume_execution", requiredCapabilities: ["task:execute"], requiresExecutionIdentity: true, resolveScope: workSessionScope },
-  { toolName: "check_review_status", isMutation: false, operation: "inspect_submission", requiredCapabilities: ["task:execute"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-  { toolName: "get_work_session", isMutation: false, operation: "inspect_submission", requiredCapabilities: ["task:execute"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-  { toolName: "get_work_session_result", isMutation: false, operation: "inspect_submission", requiredCapabilities: ["task:execute"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-  { toolName: "inspect_work_session", isMutation: false, operation: "inspect_submission", requiredCapabilities: ["task:execute"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-
-  // task:delegate
-  { toolName: "delegate_subtask", isMutation: true, operation: "delegate_subtask", requiredCapabilities: ["task:delegate"], requiresExecutionIdentity: false, resolveScope: parentSessionScope },
-  { toolName: "cancel_work_session", isMutation: true, operation: "cancel_session", requiredCapabilities: ["task:delegate"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-
-  // task:review
-  { toolName: "activate_review_thread", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["task:review"], requiresExecutionIdentity: false, resolveScope: noScope },
-  { toolName: "claim_review_handoff", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["task:review"], requiresExecutionIdentity: false, resolveScope: noScope },
-  { toolName: "provide_review_feedback", isMutation: true, operation: "provide_feedback", requiredCapabilities: ["task:review"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-  { toolName: "get_review_submission", isMutation: false, operation: "inspect_submission", requiredCapabilities: ["task:review"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-  { toolName: "list_pending_reviews", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["task:review"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-
-  // task:handoff
-  { toolName: "handoff_work_session", isMutation: true, operation: "handoff_session", requiredCapabilities: ["task:handoff"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-
-  // verification:execute
-  { toolName: "bash", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["verification:execute"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "exec_command", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["verification:execute"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "write_stdin", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["verification:execute"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-  { toolName: "poll_process", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["verification:execute"], requiresExecutionIdentity: false, resolveScope: workspaceScope },
-
-  // message:exchange
-  { toolName: "post_agent_message", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["message:exchange"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-  { toolName: "await_agent_reply", isMutation: false, operation: "invoke_tool", requiredCapabilities: ["message:exchange"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-  { toolName: "ack_agent_reply", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["message:exchange"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-  { toolName: "resolve_agent_message", isMutation: true, operation: "invoke_tool", requiredCapabilities: ["message:exchange"], requiresExecutionIdentity: false, resolveScope: workSessionScope },
-];
-
-export const PARTICIPANT_TOOL_AUTHORITY_CONTRACTS: ReadonlyMap<string, ParticipantToolAuthorityContract> = new Map(
-  CONTRACTS.map((contract) => [contract.toolName, contract]),
-);
+function resolveWorkspaceIdForPath(
+  db: DatabaseHandle,
+  rawPath: string,
+): string | undefined {
+  const canonical = resolve(rawPath);
+  try {
+    const row = db.sqlite.prepare(
+      "select id from workspace_sessions where root = ? order by last_used_at desc limit 1",
+    ).get(canonical) as { id?: string } | undefined;
+    return row?.id;
+  } catch {
+    return undefined;
+  }
+}
 
 export function evaluateParticipantToolBoundary(input: {
   db: DatabaseHandle;
@@ -148,7 +61,7 @@ export function evaluateParticipantToolBoundary(input: {
   toolName: string;
   args: unknown;
 }): ParticipantAuthorizationDecision {
-  const contract = PARTICIPANT_TOOL_AUTHORITY_CONTRACTS.get(input.toolName);
+  const contract = PARTICIPANT_TOOL_CONTRACTS.get(input.toolName);
   if (!contract) {
     return {
       allowed: false,
@@ -160,8 +73,99 @@ export function evaluateParticipantToolBoundary(input: {
   const argObj = (input.args && typeof input.args === "object" && !Array.isArray(input.args))
     ? (input.args as Record<string, unknown>)
     : {};
-  const scope = contract.resolveScope(argObj);
-  if (contract.requiresExecutionIdentity && (!scope.assignmentId || scope.executionGeneration === undefined)) {
+
+  let workspaceSessionId = asNonEmptyString(argObj.workspaceId) ?? asNonEmptyString(argObj.workspaceSessionId);
+  let workSessionId = asNonEmptyString(argObj.parentWorkSessionId)
+    ?? asNonEmptyString(argObj.workSessionId)
+    ?? asNonEmptyString(argObj.sessionId);
+  const assignmentId = asNonEmptyString(argObj.assignmentId);
+  const executionGeneration = asPositiveInt(argObj.executionGeneration);
+
+  // K-149-002: Enforce required resource resolution — a missing required
+  // resource is ALWAYS an authorization failure, never an unscoped call.
+  const rp = contract.resourcePolicy;
+  if (rp.kind === "workspace_path") {
+    const targetPath = asNonEmptyString(argObj.path);
+    if (rp.required && !targetPath) {
+      return {
+        allowed: false,
+        code: "workspace_denied",
+        reason: `Forbidden: '${input.toolName}' requires an explicit workspace path.`,
+        httpStatus: 403,
+      };
+    }
+    if (targetPath && !workspaceSessionId) {
+      workspaceSessionId = resolveWorkspaceIdForPath(input.db, targetPath);
+      if (!workspaceSessionId) {
+        return {
+          allowed: false,
+          code: "workspace_denied",
+          reason: `Forbidden: path '${targetPath}' does not map to a workspace authorized for this participant.`,
+          httpStatus: 403,
+        };
+      }
+    }
+  } else if (rp.kind === "workspace" && rp.required && !workspaceSessionId) {
+    return {
+      allowed: false,
+      code: "workspace_denied",
+      reason: `Forbidden: '${input.toolName}' requires an explicit workspaceId.`,
+      httpStatus: 403,
+    };
+  } else if (rp.kind === "work_session" && rp.required && !workSessionId) {
+    return {
+      allowed: false,
+      code: "forbidden",
+      reason: `Forbidden: '${input.toolName}' requires an explicit workSessionId / sessionId.`,
+      httpStatus: 403,
+    };
+  } else if (rp.kind === "process") {
+    const processId = asNonEmptyString(argObj.processSessionId) ?? asNonEmptyString(argObj.sessionId);
+    if (rp.required && !processId) {
+      return {
+        allowed: false,
+        code: "forbidden",
+        reason: `Forbidden: '${input.toolName}' requires an explicit process session identifier.`,
+        httpStatus: 403,
+      };
+    }
+  } else if (rp.kind === "handoff") {
+    const handoffId = asNonEmptyString(argObj.handoffId);
+    if (rp.required && !handoffId) {
+      return {
+        allowed: false,
+        code: "forbidden",
+        reason: `Forbidden: '${input.toolName}' requires an explicit handoffId.`,
+        httpStatus: 403,
+      };
+    }
+    if (handoffId && !workSessionId) {
+      try {
+        const row = input.db.sqlite
+          .prepare("select work_session_id as workSessionId from review_handoffs where id = ? limit 1")
+          .get(handoffId) as { workSessionId?: string } | undefined;
+        if (row?.workSessionId) workSessionId = row.workSessionId;
+      } catch {
+        // table may not exist in minimal fixtures
+      }
+    }
+  } else if (rp.kind === "activation") {
+    const secret = asNonEmptyString(argObj.activationSecret);
+    if (rp.required && !secret) {
+      return {
+        allowed: false,
+        code: "forbidden",
+        reason: `Forbidden: '${input.toolName}' requires an explicit activationSecret.`,
+        httpStatus: 403,
+      };
+    }
+  }
+
+  // K-149-001: Enforce exact execution identity on all assignment-bound mutations.
+  if (
+    contract.executionPolicy.kind === "active_assignment_and_generation"
+    && (!assignmentId || executionGeneration === undefined)
+  ) {
     return {
       allowed: false,
       code: "stale_execution_generation",
@@ -169,16 +173,22 @@ export function evaluateParticipantToolBoundary(input: {
       httpStatus: 409,
     };
   }
+
+  const effectiveOperation = contract.executionPolicy.kind === "active_assignment_or_verifier"
+    && assignmentId && executionGeneration !== undefined && workSessionId
+    ? "resume_execution"
+    : contract.operation;
+
   return authorizeParticipantOperation({
     db: input.db,
     participants: input.participants,
     workspaces: input.workspaces,
     connectionContext: input.connectionContext,
-    operation: contract.operation,
+    operation: effectiveOperation,
     toolName: input.toolName,
-    workspaceSessionId: scope.workspaceSessionId,
-    workSessionId: scope.workSessionId,
-    assignmentId: scope.assignmentId,
-    executionGeneration: scope.executionGeneration,
+    workspaceSessionId,
+    workSessionId,
+    assignmentId,
+    executionGeneration,
   });
 }

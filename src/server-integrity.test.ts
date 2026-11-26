@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -89,7 +91,46 @@ try {
     assert.equal(hangMon.isScanActive(), false, "K-148-008: child hanging after IPC must be terminated and single-flight released after confirmed exit");
     assert.equal(hangMon.state.ok, true, "duplicate second IPC message must be ignored");
     assert.equal(hangMon.state.detail, "first-ok");
+    assert.equal(hangMon.state.processLifecycle, "terminated_abnormally", "K-149-005: post-IPC hang requiring forced termination must surface abnormal processLifecycle separately from DB scan result");
     await hangMon.stop();
+
+    // 2b2. K-149-005: Unconfirmed SIGKILL termination MUST hold single-flight lock and mark degraded/termination_unconfirmed
+    const signalsSent: string[] = [];
+    const zombieChild = Object.assign(new EventEmitter(), {
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill(sig?: NodeJS.Signals) {
+        signalsSent.push(String(sig ?? "SIGTERM"));
+        return true;
+      },
+      unref() { return this; },
+    });
+    const unconfirmedMon = createDatabaseIntegrityMonitor(
+      { ...config, integrityDeadlineMs: 80 },
+      {
+        spawnChild: () => zombieChild as unknown as ChildProcess,
+        sigtermGraceMs: 60,
+        sigkillExitWaitMs: 80,
+        manualOnly: true,
+      },
+    );
+    unconfirmedMon.refresh();
+    assert.equal(unconfirmedMon.isScanActive(), true);
+    await sleep(320);
+    assert.deepEqual(signalsSent, ["SIGTERM", "SIGKILL"], "K-149-005: must escalate SIGTERM -> SIGKILL");
+    assert.equal(unconfirmedMon.isScanActive(), true, "K-149-005: unconfirmed termination MUST NOT release single-flight lock");
+    assert.equal(unconfirmedMon.state.processLifecycle, "termination_unconfirmed");
+    assert.equal(unconfirmedMon.state.status, "degraded");
+    // A second refresh while termination is unconfirmed MUST NOT spawn a second child!
+    const genBeforeSecondRefresh = unconfirmedMon.getActiveGeneration();
+    unconfirmedMon.refresh();
+    assert.equal(unconfirmedMon.getActiveGeneration(), genBeforeSecondRefresh, "K-149-005: overlapping scan MUST be blocked while prior exit is unconfirmed");
+    // Once OS eventually reaps the process and emits `exit`, single-flight releases cleanly.
+    zombieChild.signalCode = "SIGKILL";
+    zombieChild.emit("exit", null, "SIGKILL");
+    assert.equal(unconfirmedMon.isScanActive(), false, "K-149-005: delayed OS exit must release single-flight lock");
+    assert.equal(unconfirmedMon.state.processLifecycle, "terminated_abnormally");
+    await unconfirmedMon.stop();
 
     // 2c. Spawn failure -> degraded status, single-flight not stuck!
     const spawnFailMon = createDatabaseIntegrityMonitor(

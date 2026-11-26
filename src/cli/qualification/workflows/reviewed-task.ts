@@ -42,7 +42,7 @@ import {
   verifyTwoRoundSettlementCommits,
   waitForSettlementCommitCount,
 } from "../evidence/settlement-chain.js";
-import { resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
+import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 import { importQualificationReceipt } from "../receipt-import.js";
 
 export async function runQualifyReviewedTask(args: string[]): Promise<Record<string, unknown>> {
@@ -78,8 +78,9 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
   const expectedProvider = flagValue(args, "--provider") ?? process.env.KONTROL_HERMES_EXPECTED_PROVIDER;
   const expectedModel = flagValue(args, "--model") ?? process.env.KONTROL_HERMES_EXPECTED_MODEL;
   const deadlinePolicy = resolveQualificationDeadlinePolicy(args);
-  const submissionTimeoutMs = deadlinePolicy.executionMs;
-  const settlementTimeoutMs = deadlinePolicy.reviewMs;
+  const budget = createQualificationRunBudget(deadlinePolicy);
+  const submissionTimeoutMs = Math.min(deadlinePolicy.executionMs, budget.remainingMs());
+  const settlementTimeoutMs = Math.min(deadlinePolicy.reviewMs, budget.remainingMs());
   const { client, config } = await connectReviewerMcp();
   let qualificationWorkSessionId: string | undefined;
   let primaryError: unknown;

@@ -286,7 +286,7 @@ try {
       launchManualAuthentication: async (opts) => {
         manualLaunchStartUrls.push(opts.startUrl ?? "");
         return {
-          browserPid: 4242,
+          browserPid: 9999999,
           browserProduct: "Google Chrome 136.0",
           launchDiagnostic: () => "",
           hasExited: () => manualExited,

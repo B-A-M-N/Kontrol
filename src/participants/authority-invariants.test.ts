@@ -643,9 +643,85 @@ try {
   });
   assert.equal(afterHandoff.allowed, false);
   if (!afterHandoff.allowed) assert.equal(afterHandoff.code, "forbidden");
+
+  // (i) K-149-001: Old worker CANNOT mutate checkout (write/edit/apply_patch) after reassignment,
+  //     even with valid participant credentials and workspace:mutate capability!
+  db.sqlite.prepare("update participants set granted_capabilities_json = ?, verified_capabilities_json = ? where participant_id = ?")
+    .run(JSON.stringify(["task:execute", "workspace:inspect", "workspace:mutate", "task:handoff", "verification:execute"]),
+      JSON.stringify(["task:execute", "workspace:inspect", "workspace:mutate", "task:handoff", "verification:execute"]),
+      liveWorker.participantId);
+  for (const mutTool of ["write", "edit", "apply_patch", "staged_file_write"] as const) {
+    const missingMutExec = evaluateParticipantToolBoundary({
+      db,
+      participants: storeAfterRestart,
+      connectionContext: workerCtx,
+      toolName: mutTool,
+      args: { workspaceId: ws1.id, workSessionId: k148Child.childWorkSessionId, path: "math.js" },
+    });
+    assert.equal(missingMutExec.allowed, false, `K-149-001: ${mutTool} without execution tuple MUST fail closed`);
+    if (!missingMutExec.allowed) assert.equal(missingMutExec.code, "stale_execution_generation");
+
+    const reassignedMut = evaluateParticipantToolBoundary({
+      db,
+      participants: storeAfterRestart,
+      connectionContext: workerCtx,
+      toolName: mutTool,
+      args: {
+        workspaceId: ws1.id,
+        workSessionId: k148Child.childWorkSessionId,
+        assignmentId: k148Claim.claim.assignmentId,
+        executionGeneration: 1,
+      },
+    });
+    assert.equal(reassignedMut.allowed, false, `K-149-001: reassigned old worker MUST NOT invoke ${mutTool}`);
+  }
+
+  // (j) K-149-002: Missing required resource identifiers fail closed (open_workspace, read, poll_process, handoff_work_session)
+  const missingOpenPath = evaluateParticipantToolBoundary({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    toolName: "open_workspace",
+    args: {},
+  });
+  assert.equal(missingOpenPath.allowed, false);
+  if (!missingOpenPath.allowed) assert.equal(missingOpenPath.code, "workspace_denied");
+
+  const missingReadWs = evaluateParticipantToolBoundary({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    toolName: "read",
+    args: { path: "math.js" },
+  });
+  assert.equal(missingReadWs.allowed, false);
+  if (!missingReadWs.allowed) assert.equal(missingReadWs.code, "workspace_denied");
+
+  const missingProcId = evaluateParticipantToolBoundary({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    toolName: "poll_process",
+    args: {},
+  });
+  assert.equal(missingProcId.allowed, false);
+  if (!missingProcId.allowed) assert.equal(missingProcId.code, "forbidden");
+
+  // handoff_work_session without session ownership fails closed even when participant has task:handoff
+  const unownedHandoff = authorizeParticipantOperation({
+    db,
+    participants: storeAfterRestart,
+    connectionContext: workerCtx,
+    operation: "handoff_session",
+    toolName: "handoff_work_session",
+    workSessionId: k148Parent.id,
+    principalAuthorizedWorkspaceIds: principalWsSet,
+  });
+  assert.equal(unownedHandoff.allowed, false);
+  if (!unownedHandoff.allowed) assert.equal(unownedHandoff.code, "forbidden");
   assert.ok(wsAfter);
 
-  console.log("src/participants/authority-invariants.test.ts: all 11 behavioral authority invariants (F-014..F-027, Q-007..Q-011, K-148-002..003) passed");
+  console.log("src/participants/authority-invariants.test.ts: all 11 behavioral authority invariants (F-014..F-027, Q-007..Q-011, K-148-002..003, K-149-001..002) passed");
 } finally {
   db.close();
   rmSync(dir, { recursive: true, force: true });

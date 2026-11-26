@@ -8,15 +8,74 @@ import { signWorkerToken, TOKEN_TTL_MS } from "../../../acp-worker-token.mjs";
 import { openDatabase } from "../../../db/client.js";
 import { deriveAgentSubjectFingerprint } from "../../../qualification/runtime-qualification.js";
 import { callMcpTool, connectReviewerMcp, fetchLiveServerIdentity, flagValue, sleep } from "../context.js";
+import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 import { importQualificationReceipt } from "../receipt-import.js";
+
+export interface CancellationFenceEvidence {
+  workSessionId: string;
+  runId: string;
+  attemptNumber: number;
+  agentId: string;
+  operation: "post_agent_message";
+  rejectionCode:
+    | "worker_session_cancelled"
+    | "worker_token_revoked"
+    | "stale_worker_attempt"
+    | "work_session_terminal";
+  httpStatus?: number;
+  observedAt: string;
+  executionIdentitySha256?: string;
+}
+
+/**
+ * K-149-007: Strictly classify a stale-worker cancellation fence probe.
+ * Rejects generic auth failures (missing/malformed/expired token), malformed
+ * requests (-32602/schema), and transport/server errors (5xx, ECONNREFUSED).
+ * Accepts ONLY operation-specific cancellation/revocation/stale-attempt errors.
+ */
+export function classifyStaleCancellationProbeOutcome(input: {
+  isError: boolean;
+  text: string;
+  structuredCode?: string;
+  httpStatus?: number;
+}): { accepted: true; rejectionCode: CancellationFenceEvidence["rejectionCode"] } | { accepted: false; reason: string } {
+  const combined = `${input.structuredCode ?? ""} ${input.text}`.trim();
+  if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|fetch failed|socket hang up|network|\b50[0234]\b/i.test(combined)) {
+    return { accepted: false, reason: `transport_or_server_failure: ${combined.slice(0, 140)}` };
+  }
+  if (/invalid_params|invalid arguments|schema|-32602|malformed|bad request|\b400\b/i.test(combined)) {
+    return { accepted: false, reason: `malformed_request: ${combined.slice(0, 140)}` };
+  }
+  if (/missing.*token|malformed.*token|invalid.*signature|token.*expired|unauthenticated/i.test(combined)) {
+    return { accepted: false, reason: `generic_auth_failure: ${combined.slice(0, 140)}` };
+  }
+  if (!input.isError && input.httpStatus !== 403 && input.httpStatus !== 409) {
+    return { accepted: false, reason: `non_rejection_response: ${combined.slice(0, 140)}` };
+  }
+  if (/(worker_session_cancelled|session.*cancel|cancel(?:led|ling))/i.test(combined)) {
+    return { accepted: true, rejectionCode: "worker_session_cancelled" };
+  }
+  if (/(worker_token_revoked|revoked)/i.test(combined)) {
+    return { accepted: true, rejectionCode: "worker_token_revoked" };
+  }
+  if (/(stale_worker_attempt|stale.*attempt|stale_execution_generation|superseded.*attempt|attempt.*no longer active)/i.test(combined)) {
+    return { accepted: true, rejectionCode: "stale_worker_attempt" };
+  }
+  if (/(work_session_terminal|terminal.*state|not active|worker.*not authorized for session)/i.test(combined)) {
+    return { accepted: true, rejectionCode: "work_session_terminal" };
+  }
+  return { accepted: false, reason: `non_specific_rejection: ${combined.slice(0, 140)}` };
+}
 
 export async function runQualifyCancellation(args: string[]): Promise<Record<string, unknown>> {
   const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
   const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
+  const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
   const { client, config } = await connectReviewerMcp();
 
   try {
-    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath });
+    budget.assertNotExpired("admission");
+    const opened = await callMcpTool(client, "open_workspace", { path: workspacePath }, { budget, phase: "admission" });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
     const serverId = await fetchLiveServerIdentity(client, workspaceId);
 
@@ -27,7 +86,7 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
       dispatchIntent: "required_delegate",
       completionPolicy: "webui_approval_required",
       clientMutationId: `qualify-cancel-${Date.now()}`,
-    });
+    }, { budget, phase: "admission" });
     const workSessionId = String(dispatched.workSessionId ?? "");
     if (!workSessionId) throw new Error("submit_to_coding_agent returned no workSessionId");
 
@@ -38,11 +97,12 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
       }
     };
 
-    const activeDeadline = Date.now() + 120_000;
+    const activeDeadline = budget.phaseDeadlineMs("execution");
     let sawRunning = false;
     let execution: Record<string, unknown> | undefined;
-    while (Date.now() < activeDeadline) {
-      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+    while (budget.nowMs() < activeDeadline) {
+      budget.assertNotExpired("execution");
+      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId }, { budget, phase: "execution" });
       noteState(snap.status);
       execution = snap.execution as Record<string, unknown> | undefined;
       if (snap.status === "in_progress" && execution?.executionState === "running") {
@@ -58,12 +118,13 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
     await callMcpTool(client, "cancel_work_session", {
       sessionId: workSessionId,
       clientMutationId: `qualify-cancel-stop-${Date.now()}`,
-    });
+    }, { budget, phase: "cancellation" });
 
-    const terminalDeadline = Date.now() + 120_000;
+    const terminalDeadline = budget.phaseDeadlineMs("cancellation");
     let reachedCancelled = false;
-    while (Date.now() < terminalDeadline) {
-      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId });
+    while (budget.nowMs() < terminalDeadline) {
+      budget.assertNotExpired("cancellation");
+      const snap = await callMcpTool(client, "get_work_session_snapshot", { sessionId: workSessionId }, { budget, phase: "cancellation" });
       noteState(snap.status);
       if (snap.status === "cancelled") {
         reachedCancelled = true;
@@ -87,18 +148,20 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
       throw new Error(`Workspace lease for cancelled work session ${workSessionId} is still held.`);
     }
 
-    const subjectFp = deriveAgentSubjectFingerprint("worker_cancellation", {
+    const subjectMaterial = {
       buildId: serverId.buildId,
-      agentId: typeof execution.agentId === "string" ? execution.agentId : undefined,
-      agentGeneration: typeof execution.adapterGeneration === "string" ? execution.adapterGeneration : undefined,
-      runtimeGeneration: typeof execution.runtimeGeneration === "string" ? execution.runtimeGeneration : undefined,
-      provider: typeof execution.provider === "string" ? execution.provider : undefined,
-      model: typeof execution.model === "string" ? execution.model : undefined,
-      providerConfigSha256: typeof execution.providerConfigSha256 === "string" ? execution.providerConfigSha256 : undefined,
-    });
+      ...(typeof execution.agentId === "string" ? { agentId: execution.agentId } : {}),
+      ...(typeof execution.adapterGeneration === "string" ? { agentGeneration: execution.adapterGeneration } : {}),
+      ...(typeof execution.runtimeGeneration === "string" ? { runtimeGeneration: execution.runtimeGeneration } : {}),
+      ...(typeof execution.provider === "string" ? { provider: execution.provider } : {}),
+      ...(typeof execution.model === "string" ? { model: execution.model } : {}),
+      ...(typeof execution.providerConfigSha256 === "string" ? { providerConfigSha256: execution.providerConfigSha256 } : {}),
+    };
+    const subjectFp = deriveAgentSubjectFingerprint("worker_cancellation", subjectMaterial);
     const dbCancel = openDatabase(config.stateDir);
     let remoteTerminationConfirmed = false;
     let staleAttemptRejected = false;
+    let cancellationFenceEvidence: CancellationFenceEvidence | undefined;
     try {
       const runRow = dbCancel.sqlite.prepare("select run_id, status, finished_at, attempt_number, agent_id from acp_runs where work_session_id = ? order by created_at desc limit 1")
         .get(workSessionId) as { run_id?: string; status?: string; finished_at?: string | null; attempt_number?: number; agent_id?: string } | undefined;
@@ -109,14 +172,16 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
       remoteTerminationConfirmed = Boolean(runRow && runRow.status === "cancelled" && runRow.finished_at);
       const agentSecret = process.env.KONTROL_ACP_AGENT_SECRET || config.acpAgentSecret;
       if (agentSecret && runRow?.run_id && (attemptRow?.agent_id || runRow.agent_id)) {
+        const probeAttemptNumber = attemptRow?.attempt_number ?? runRow.attempt_number ?? 1;
+        const probeAgentId = attemptRow?.agent_id ?? runRow.agent_id!;
         const staleToken = signWorkerToken({
           tokenVersion: 2,
           role: "worker",
           workSessionId,
           workspaceSessionId: workspaceId,
           runId: runRow.run_id,
-          attemptNumber: attemptRow?.attempt_number ?? runRow.attempt_number ?? 1,
-          agentId: attemptRow?.agent_id ?? runRow.agent_id,
+          attemptNumber: probeAttemptNumber,
+          agentId: probeAgentId,
           ...(attemptRow?.dispatch_idempotency_key ? { dispatchIdempotencyKey: attemptRow.dispatch_idempotency_key } : {}),
           exp: Date.now() + TOKEN_TTL_MS,
         }, agentSecret);
@@ -125,44 +190,64 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
         const staleTransport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
           requestInit: { headers: { "x-kontrol-worker-token": staleToken } },
         });
-        let staleRejectionReason: string | undefined;
         try {
+          budget.assertNotExpired("cancellation");
           await staleClient.connect(staleTransport);
           const probe = await staleClient.callTool({
             name: "post_agent_message",
             arguments: { sessionId: workSessionId, kind: "note", title: "stale", body: "must fail" },
           });
           const isErr = Boolean((probe as { isError?: boolean }).isError);
+          const sc = (probe as { structuredContent?: Record<string, unknown> }).structuredContent;
+          const structuredCode = typeof sc?.code === "string" ? sc.code : typeof sc?.error === "string" ? sc.error : undefined;
           const text = ((probe as { content?: Array<{ text?: string }> }).content ?? [])
             .map((c) => c.text ?? "")
             .join(" ");
-          if (isErr && /(forbidden|unauthorized|cancelled|cancelling|stale|revoked|terminal|worker|403|401|409)/i.test(text)) {
-            staleAttemptRejected = true;
-            staleRejectionReason = text.slice(0, 200);
-          } else {
-            throw new Error(`Stale worker probe did not return an authenticated operation-specific rejection (isError=${isErr}, text=${text.slice(0, 160)})`);
+          const classified = classifyStaleCancellationProbeOutcome({ isError: isErr, text, structuredCode });
+          if (!classified.accepted) {
+            throw new Error(`Stale worker probe rejected as non-authoritative (${classified.reason})`);
           }
+          staleAttemptRejected = true;
+          cancellationFenceEvidence = {
+            workSessionId,
+            runId: runRow.run_id,
+            attemptNumber: probeAttemptNumber,
+            agentId: probeAgentId,
+            operation: "post_agent_message",
+            rejectionCode: classified.rejectionCode,
+            observedAt: new Date().toISOString(),
+            ...(typeof execution.executionIdentitySha256 === "string" ? { executionIdentitySha256: execution.executionIdentitySha256 } : {}),
+          };
         } catch (probeErr) {
-          // K-148-009: NEVER treat network/transport failure as positive stale-attempt rejection!
+          if (staleAttemptRejected) throw probeErr;
           const msg = probeErr instanceof Error ? probeErr.message : String(probeErr);
-          const isAuthHttpRejection = /(?:^|\b)(?:401|403|409)(?:\b|$)|unauthorized|forbidden|invalid.*token|stale.*attempt|worker.*cancelled/i.test(msg);
-          const isTransportFailure = /ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|fetch failed|socket hang up|network|502|503|504|500/i.test(msg);
-          if (isAuthHttpRejection && !isTransportFailure) {
-            staleAttemptRejected = true;
-            staleRejectionReason = msg.slice(0, 200);
-          } else {
-            throw new Error(`Cancellation qualification inconclusive: stale worker probe failed with non-authoritative error: ${msg}`);
+          const statusMatch = /\b(403|409)\b/.exec(msg);
+          const httpStatus = statusMatch ? Number(statusMatch[1]) : undefined;
+          const classified = classifyStaleCancellationProbeOutcome({ isError: true, text: msg, httpStatus });
+          if (!classified.accepted) {
+            throw new Error(`Cancellation qualification inconclusive (${classified.reason}): ${msg}`);
           }
+          staleAttemptRejected = true;
+          cancellationFenceEvidence = {
+            workSessionId,
+            runId: runRow.run_id,
+            attemptNumber: probeAttemptNumber,
+            agentId: probeAgentId,
+            operation: "post_agent_message",
+            rejectionCode: classified.rejectionCode,
+            ...(httpStatus ? { httpStatus } : {}),
+            observedAt: new Date().toISOString(),
+            ...(typeof execution.executionIdentitySha256 === "string" ? { executionIdentitySha256: execution.executionIdentitySha256 } : {}),
+          };
         } finally {
           await staleClient.close().catch(() => undefined);
         }
-        void staleRejectionReason;
       }
     } finally {
       dbCancel.close();
     }
-    if (!remoteTerminationConfirmed || !staleAttemptRejected) {
-      throw new Error(`Cancellation qualification did not confirm remote termination (${remoteTerminationConfirmed}) and stale attempt rejection (${staleAttemptRejected})`);
+    if (!remoteTerminationConfirmed || !staleAttemptRejected || !cancellationFenceEvidence) {
+      throw new Error(`Cancellation qualification did not confirm remote termination (${remoteTerminationConfirmed}) and typed stale attempt fence evidence (${staleAttemptRejected})`);
     }
     const receiptPath = join(config.stateDir, "qualification", "worker-cancellation-receipt.json");
     mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
@@ -187,6 +272,9 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
         leaseReleased,
         remoteTerminationConfirmed,
         staleAttemptRejected,
+        cancellationFenceEvidence,
+        subjectMaterial,
+        budgetSnapshot: budget.snapshot(),
         executionIdentitySha256: execution.executionIdentitySha256,
         execution,
       },

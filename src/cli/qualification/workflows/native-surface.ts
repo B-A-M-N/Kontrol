@@ -5,7 +5,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { inspectDatabase, openDatabase } from "../../../db/client.js";
-import { resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
+import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 import {
   HOST_ACTION_SCHEMA_VERSION,
   NATIVE_SURFACE_CAPABILITY,
@@ -122,6 +122,7 @@ export function classifyNativeSurfaceBashApprovalResponse(res: unknown): {
 export async function runQualifyNativeSurface(args: string[]): Promise<Record<string, unknown>> {
   const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? ".kontrol-uat");
   const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
+  const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
   const config = loadQualificationConfig();
   const reviewerSecret = process.env.KONTROL_ACP_REVIEWER_SECRET || config.acpReviewerSecret;
   if (!reviewerSecret) throw new Error("KONTROL_ACP_REVIEWER_SECRET is required for live native-surface qualification.");
@@ -300,9 +301,10 @@ export async function runQualifyNativeSurface(args: string[]): Promise<Record<st
     if (!replyId) throw new Error("kontrol.message.reply did not return replyId");
 
     let acked = false;
-    const ackDeadline = Date.now() + 600_000;
-    while (Date.now() < ackDeadline) {
-      const snap = await callMcpTool(clientA, "get_work_session_snapshot", { sessionId: workSessionId });
+    const ackDeadline = budget.phaseDeadlineMs("execution");
+    while (budget.nowMs() < ackDeadline) {
+      budget.assertNotExpired("execution");
+      const snap = await callMcpTool(clientA, "get_work_session_snapshot", { sessionId: workSessionId }, { budget, phase: "execution" });
       const msgs = (snap.agentMessages as Array<Record<string, unknown>> | undefined) ?? [];
       if (msgs.find((m) => m.messageId === messageId)?.replyStatus === "acknowledged") {
         acked = true;

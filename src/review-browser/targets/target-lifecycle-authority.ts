@@ -49,8 +49,21 @@ export function evaluateDurableAttemptDisposition(row: {
   targetDisposition?: string | null;
   conversationPolicy?: string | null;
 }): TargetDisposition {
+  // K-149-003: Distinguish a successfully settled ephemeral review from a
+  // currently uncertain or active post-boundary submission.
+  const isSettled = row.state === "settled" || row.state === "feedback_committed";
+  if (isSettled) {
+    if (row.conversationPolicy && row.conversationPolicy !== "fresh_ephemeral") {
+      return "retain_bound_conversation";
+    }
+    if (row.observedDraftKind === "foreign_draft" || row.targetDisposition === "retain_foreign_draft") {
+      return "retain_foreign_draft";
+    }
+    return "dispose_owned_empty_target";
+  }
   if (
     row.state === "uncertain"
+    || row.state === "model_generating"
     || Boolean(row.submittedAt)
     || row.deliveryPhase === "submission_dispatched"
     || row.deliveryPhase === "acceptance_uncertain"
@@ -88,7 +101,7 @@ export interface TargetLifecycleAuthority {
   }): TargetDisposition;
   verifyCurrentOwnership(profileId: string, targetId: string): { owned: boolean; reason: string };
   verifySafeToClose(input: TargetDisposalRequest): { safe: boolean; disposition: TargetDisposition; reason: string };
-  closeAuthorizedTarget(profileId: string, targetId: string): Promise<boolean>;
+  disposeFailedProvisioningTarget(profileId: string, targetId: string, sessionId?: string): Promise<boolean>;
   requestDisposal(input: TargetDisposalRequest): Promise<TargetDisposalDecision>;
 }
 
@@ -210,9 +223,29 @@ export function createTargetLifecycleAuthority(
   async function closeAuthorizedTarget(profileId: string, targetId: string): Promise<boolean> {
     const chrome = supervisor.getProcess(profileId);
     if (!chrome || !targetId) return false;
-    ownedTransientTargets.get(profileId)?.delete(targetId);
+    try {
+      // K-149-003: Retain ownership until Chrome positively confirms closure!
+      await chrome.cdp.send("Target.closeTarget", { targetId });
+      ownedTransientTargets.get(profileId)?.delete(targetId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function disposeFailedProvisioningTarget(
+    profileId: string,
+    targetId: string,
+    sessionId?: string,
+  ): Promise<boolean> {
+    const chrome = supervisor.getProcess(profileId);
+    if (!chrome || !targetId) return false;
+    if (sessionId) {
+      await chrome.cdp.send("Target.detachFromTarget", { sessionId }).catch(() => undefined);
+    }
     try {
       await chrome.cdp.send("Target.closeTarget", { targetId });
+      ownedTransientTargets.get(profileId)?.delete(targetId);
       return true;
     } catch {
       return false;
@@ -236,7 +269,7 @@ export function createTargetLifecycleAuthority(
     evaluateDisposition,
     verifyCurrentOwnership,
     verifySafeToClose,
-    closeAuthorizedTarget,
+    disposeFailedProvisioningTarget,
     requestDisposal,
   };
 }

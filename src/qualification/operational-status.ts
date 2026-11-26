@@ -365,9 +365,7 @@ export function evaluateOperationalQualification(
       const priorAnyProvider = allPrior;
       const resolvedSubject = resolveSubjectFor(kind, prior[0]);
       const expectedSubjectFingerprint = resolvedSubject.expectedSubjectFingerprint;
-      const subjectMaterial = (kind === "webui_round_trip" || kind === "persistent_review_loop")
-        ? resolvedSubject.subjectMaterial
-        : undefined;
+      const subjectMaterial = resolvedSubject.subjectMaterial;
       const driftReason = crossGenerationDriftFor(kind, prior[0]);
       if (driftReason) {
         return {

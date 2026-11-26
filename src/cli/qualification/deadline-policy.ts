@@ -6,7 +6,15 @@
  * explicit budget contract separating admission, execution, inactivity,
  * review, cancellation, and a bounded absolute deadline.
  */
+import { performance } from "node:perf_hooks";
 import { flagValue } from "./context.js";
+
+export type QualificationBudgetPhase =
+  | "admission"
+  | "execution"
+  | "inactivity"
+  | "review"
+  | "cancellation";
 
 export interface QualificationDeadlinePolicy {
   readonly admissionMs: number;
@@ -15,6 +23,63 @@ export interface QualificationDeadlinePolicy {
   readonly reviewMs: number;
   readonly cancellationMs: number;
   readonly absoluteDeadlineMs: number;
+}
+
+export interface QualificationRunBudget {
+  readonly policy: QualificationDeadlinePolicy;
+  readonly startedAtMonotonicMs: number;
+  readonly absoluteDeadlineMonotonicMs: number;
+  nowMs(): number;
+  elapsedMs(): number;
+  remainingMs(): number;
+  phaseDeadlineMs(phase: QualificationBudgetPhase): number;
+  callTimeoutMs(maxMs?: number): number;
+  assertNotExpired(phase: QualificationBudgetPhase): void;
+  snapshot(): {
+    policy: QualificationDeadlinePolicy;
+    elapsedMs: number;
+    remainingMs: number;
+  };
+}
+
+export function createQualificationRunBudget(
+  policy: QualificationDeadlinePolicy,
+  nowFn: () => number = () => performance.now(),
+): QualificationRunBudget {
+  const startedAtMonotonicMs = nowFn();
+  const absoluteDeadlineMonotonicMs = startedAtMonotonicMs + policy.absoluteDeadlineMs;
+  const remainingMs = () => Math.max(0, Math.floor(absoluteDeadlineMonotonicMs - nowFn()));
+  return {
+    policy,
+    startedAtMonotonicMs,
+    absoluteDeadlineMonotonicMs,
+    nowMs: () => nowFn(),
+    elapsedMs: () => Math.max(0, Math.round(nowFn() - startedAtMonotonicMs)),
+    remainingMs,
+    phaseDeadlineMs(phase: QualificationBudgetPhase): number {
+      const phaseBudgetMs = policy[`${phase}Ms`];
+      return Math.min(absoluteDeadlineMonotonicMs, nowFn() + phaseBudgetMs);
+    },
+    callTimeoutMs(maxMs = 60_000): number {
+      const rem = remainingMs();
+      if (rem <= 0) return 1;
+      return Math.max(1, Math.min(maxMs, rem));
+    },
+    assertNotExpired(phase: QualificationBudgetPhase): void {
+      if (remainingMs() <= 0) {
+        throw new Error(
+          `Qualification absolute deadline (${policy.absoluteDeadlineMs}ms) exhausted during ${phase} phase`,
+        );
+      }
+    },
+    snapshot() {
+      return {
+        policy,
+        elapsedMs: Math.max(0, Math.round(nowFn() - startedAtMonotonicMs)),
+        remainingMs: remainingMs(),
+      };
+    },
+  };
 }
 
 const DEFAULT_ADMISSION_MS = 60_000;

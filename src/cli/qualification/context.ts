@@ -6,6 +6,7 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { loadConfig } from "../../config.js";
 import { inspectDatabase } from "../../db/client.js";
 import { resolveActiveGeneration } from "../../deployment/active-generation.js";
+import type { QualificationBudgetPhase, QualificationRunBudget } from "./deadline-policy.js";
 
 export function flagValue(args: string[], name: string): string | undefined {
   const idx = args.indexOf(name);
@@ -74,8 +75,36 @@ export async function callMcpTool(
   client: Client,
   name: string,
   args: Record<string, unknown>,
+  options?: {
+    timeoutMs?: number;
+    budget?: QualificationRunBudget;
+    phase?: QualificationBudgetPhase;
+  },
 ): Promise<Record<string, unknown>> {
-  const res = await client.callTool({ name, arguments: args });
+  let effectiveTimeoutMs = options?.timeoutMs;
+  if (options?.budget) {
+    options.budget.assertNotExpired(options.phase ?? "execution");
+    effectiveTimeoutMs = options.budget.callTimeoutMs(options.timeoutMs ?? 60_000);
+  }
+  const callPromise = client.callTool({ name, arguments: args });
+  let res: Awaited<typeof callPromise>;
+  if (effectiveTimeoutMs !== undefined && Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      res = await Promise.race([
+        callPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`${name}: MCP call timed out after ${effectiveTimeoutMs}ms`));
+          }, effectiveTimeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  } else {
+    res = await callPromise;
+  }
   if ((res as { isError?: boolean }).isError) {
     const msg = ((res as { content?: Array<{ text?: string }> }).content ?? []).map((c) => c.text ?? "").join(" ");
     throw new Error(`${name}: ${msg || "tool error"}`);

@@ -29,7 +29,7 @@ import {
   processMatchingFixturePermissions,
   type FixtureApprovedPermissionRecord,
 } from "../fixture-permission-authority.js";
-import { resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
+import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 import { cleanupQualificationWorkSession } from "../lifecycle.js";
 import { importQualificationReceipt } from "../receipt-import.js";
 
@@ -88,6 +88,7 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
   const transportOnly = args.includes("--transport-only");
   const keepOnFailure = args.includes("--keep-on-failure");
   const requestedAgent = flagValue(args, "--agent") ?? "hermes-agent";
+  const budget = createQualificationRunBudget(resolveQualificationDeadlinePolicy(args));
   const progress = new QualificationProgressReporter({ json: args.includes("--json") });
   const ws = prepareQualificationWorkspace(args, "federation");
   const workspacePath = ws.workspacePath;
@@ -269,16 +270,15 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       });
       const reviewThreadId = String(thread.reviewThreadId ?? thread.threadId ?? "");
 
-      const deadlinePolicy = resolveQualificationDeadlinePolicy(args);
-      const absoluteDeadline = Date.now() + deadlinePolicy.absoluteDeadlineMs;
       const fixtureContract = createReviewedTaskFixturePermissionContract(workspacePath);
       const resolvedPermissionIds = new Set<string>();
       const approvedAgentPermissions: FixtureApprovedPermissionRecord[] = [];
       const waitSubmission = async (num: number) => {
-        const executionDeadline = Math.min(absoluteDeadline, Date.now() + deadlinePolicy.executionMs);
-        let lastActivityAt = Date.now();
-        let lastEventSeq = -1;
-        while (Date.now() < executionDeadline) {
+        const executionDeadline = budget.phaseDeadlineMs("execution");
+        let lastActivityAt = budget.nowMs();
+        let lastEventSeq = 0;
+        while (budget.nowMs() < executionDeadline) {
+          budget.assertNotExpired("execution");
           await processMatchingFixturePermissions({
             client: operatorClient,
             workspaceId,
@@ -288,23 +288,23 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
             approvedAgentPermissions,
             progress,
           });
-          const snap = await callMcpTool(operatorClient, "get_work_session_snapshot", { sessionId: executedWorkSessionId });
-          const eventSeq = Number(snap.lastSeq ?? snap.eventSeq ?? -1);
-          if (eventSeq > lastEventSeq) {
-            lastEventSeq = eventSeq;
-            lastActivityAt = Date.now();
-          }
+          const waitChunkMs = Math.min(2_500, budget.callTimeoutMs(2_500));
+          const evRes = await callMcpTool(operatorClient, "await_work_session_events", { sessionId: executedWorkSessionId, afterSeq: lastEventSeq, timeoutMs: waitChunkMs }, { budget, phase: "execution", timeoutMs: waitChunkMs + 5_000 }).catch(() => undefined);
+          const nextSeq = Number(evRes?.nextSeq ?? evRes?.lastSeq ?? lastEventSeq);
+          if (Number.isFinite(nextSeq) && nextSeq > lastEventSeq) { lastEventSeq = nextSeq; lastActivityAt = budget.nowMs(); }
+          const snap = await callMcpTool(operatorClient, "get_work_session_snapshot", { sessionId: executedWorkSessionId }, { budget, phase: "execution" });
+          const snapSeq = Number(snap.lastSeq ?? snap.eventSeq ?? -1);
+          if (snapSeq > lastEventSeq) { lastEventSeq = snapSeq; lastActivityAt = budget.nowMs(); }
           const sub = snap.latestSubmission as Record<string, unknown> | undefined;
           if (snap.status === "awaiting_review" && sub && Number(sub.submissionNumber) === num) return sub;
           if (["failed", "failed_protocol", "cancelled", "rejected"].includes(String(snap.status ?? ""))) {
             throw new Error(`Autonomous agent work session ${executedWorkSessionId} entered terminal status=${String(snap.status)}`);
           }
-          if (Date.now() - lastActivityAt > deadlinePolicy.inactivityMs) {
-            throw new Error(`Inactivity timeout (${deadlinePolicy.inactivityMs}ms) waiting for autonomous agent submission #${num}`);
+          if (budget.nowMs() - lastActivityAt > budget.policy.inactivityMs) {
+            throw new Error(`Inactivity timeout (${budget.policy.inactivityMs}ms) waiting for autonomous agent submission #${num}`);
           }
-          await sleep(1_500);
         }
-        throw new Error(`Timed out waiting for autonomous agent submission #${num} (executionBudgetMs=${deadlinePolicy.executionMs})`);
+        throw new Error(`Timed out waiting for autonomous agent submission #${num} (executionBudgetMs=${budget.policy.executionMs}, remainingMs=${budget.remainingMs()})`);
       };
 
       const sub1 = await waitSubmission(1);

@@ -122,6 +122,7 @@ export type PromptSubmission =
   | {
     status: "rejected";
     reason: string;
+    submissionInvoked?: boolean;
     draftPresent?: boolean;
     foreignDraftPresent?: boolean;
     observedDraft?: ComposerDraftObservation;
