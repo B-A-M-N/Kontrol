@@ -27,6 +27,7 @@ export type SupervisorMutation =
 export type SupervisorActorKind =
   | "internal_supervisor"
   | "webui_automation"
+  | "external_invocation_reviewer"
   | "authenticated_human_reviewer"
   | "owner"
   | "worker";
@@ -63,17 +64,19 @@ export function evaluateSupervisorMutationAuthority(
     return { allowed: true };
   }
 
+  const isAutomatedReviewer = actorKind === "webui_automation" || actorKind === "external_invocation_reviewer";
+
   // No supervisor run exists for this session: ordinary review/session lifecycle applies,
-  // except automated WebUI reviewers are still restricted to narrow settlement mutations.
+  // except automated reviewers are still restricted to narrow settlement mutations.
   if (!run) {
-    if (actorKind === "webui_automation") {
+    if (isAutomatedReviewer) {
       if (mutation === "semantic_decision" || mutation === "request_correction" || mutation === "approve" || mutation === "reject") {
         return { allowed: true };
       }
       return {
         allowed: false,
-        code: "webui_automation_mutation_forbidden",
-        reason: `Automated WebUI reviewer is not authorized for "${mutation}".`,
+        code: "automated_reviewer_mutation_forbidden",
+        reason: `Automated reviewer (${actorKind}) is not authorized for "${mutation}".`,
       };
     }
     return { allowed: true };
@@ -88,13 +91,13 @@ export function evaluateSupervisorMutationAuthority(
     };
   }
 
-  // Automated WebUI reviewer capability profile: narrow aperture only.
-  if (actorKind === "webui_automation") {
+  // Automated reviewer capability profile: narrow aperture only.
+  if (isAutomatedReviewer) {
     if (mutation === "human_override") {
       return {
         allowed: false,
         code: "webui_automation_override_forbidden",
-        reason: "Automated WebUI reviewer cannot invoke human override.",
+        reason: `Automated reviewer (${actorKind}) cannot invoke human override.`,
       };
     }
     if (mutation === "semantic_decision") {
@@ -107,12 +110,12 @@ export function evaluateSupervisorMutationAuthority(
         reason: `semantic_decision requires a webui_guarded run in evaluation_pending (current: ${run.decisionMode}/${run.status}).`,
       };
     }
-    // During active supervised execution or webui_guarded evaluation, WebUI automation
+    // During active supervised execution or webui_guarded evaluation, automated reviewers
     // may NEVER bypass the supervisor with direct approve/reject/correction/handoff/verify.
     return {
       allowed: false,
       code: "webui_automation_phase_forbidden",
-      reason: `Automated WebUI reviewer cannot perform "${mutation}" while supervisor run ${run.id} is in "${run.status}".`,
+      reason: `Automated reviewer (${actorKind}) cannot perform "${mutation}" while supervisor run ${run.id} is in "${run.status}".`,
     };
   }
 

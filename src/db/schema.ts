@@ -1200,6 +1200,8 @@ export const reviewHandoffs = sqliteTable("review_handoffs", {
   claimedAt: text("claimed_at"),
   claimExpiresAt: text("claim_expires_at"),
   completedAt: text("completed_at"),
+  packetJson: text("packet_json"),
+  packetSha256: text("packet_sha256"),
 }, (table) => [
   index("review_handoffs_session_submission_idx").on(table.workSessionId, table.submissionId),
   index("review_handoffs_status_idx").on(table.status, table.createdAt),
@@ -1785,8 +1787,15 @@ export const externalReviewerEnrollments = sqliteTable("external_reviewer_enroll
   transport: text("transport").notNull().default("scheduled_pull"),
   contextPolicy: text("context_policy").notNull().default("isolated_invocation"),
   allowedWorkspaceIdsJson: text("allowed_workspace_ids_json").notNull().default("[]"),
+  allowedProjectIdsJson: text("allowed_project_ids_json"),
   allowedRouteIdsJson: text("allowed_route_ids_json"),
   capabilitiesJson: text("capabilities_json").notNull().default("[]"),
+  credentialHash: text("credential_hash"),
+  credentialGeneration: integer("credential_generation").notNull().default(1),
+  credentialExchangeHash: text("credential_exchange_hash"),
+  credentialExchangeExpiresAt: text("credential_exchange_expires_at"),
+  credentialExchangeConsumedAt: text("credential_exchange_consumed_at"),
+  transportConfigId: text("transport_config_id"),
   generation: integer("generation").notNull().default(1),
   status: text("status", { enum: ["active", "paused", "revoked"] }).notNull().default("active"),
   expiresAt: text("expires_at"),
@@ -1795,10 +1804,13 @@ export const externalReviewerEnrollments = sqliteTable("external_reviewer_enroll
 }, (table) => [
   index("ext_reviewer_enrollments_principal_idx").on(table.reviewerPrincipalId, table.connectorIdentity, table.status),
   index("ext_reviewer_enrollments_owner_idx").on(table.ownerPrincipalId, table.status),
+  uniqueIndex("ext_reviewer_enrollments_credential_hash_unique")
+    .on(table.credentialHash)
+    .where(sql`${table.credentialHash} is not null`),
 ]);
 
 /**
- * Transport-independent external reviewer invocation record (K-WAKE-003..005, K-WAKE-015).
+ * Transport-independent external reviewer invocation record (K-WAKE-003..005, K-WAKE-015, K-WAKE-R2).
  * Tracks 6-stage pickup/liveness/settlement receipts separately from dispatch_outbox mechanics.
  */
 export const reviewerInvocations = sqliteTable("reviewer_invocations", {
@@ -1806,6 +1818,9 @@ export const reviewerInvocations = sqliteTable("reviewer_invocations", {
   routeId: text("route_id").notNull(),
   routeEpoch: integer("route_epoch").notNull(),
   handoffId: text("handoff_id"),
+  resourceKind: text("resource_kind").notNull().default("review"),
+  resourceId: text("resource_id"),
+  resourceRevision: integer("resource_revision").notNull().default(1),
   workSessionId: text("work_session_id").notNull(),
   workspaceSessionId: text("workspace_session_id").notNull(),
   submissionId: text("submission_id"),
@@ -1819,10 +1834,14 @@ export const reviewerInvocations = sqliteTable("reviewer_invocations", {
   contextPolicy: text("context_policy").notNull().default("isolated_invocation"),
   state: text("state").notNull().default("pending"),
   revision: integer("revision").notNull().default(1),
+  claimGeneration: integer("claim_generation").notNull().default(0),
   claimedByPrincipalId: text("claimed_by_principal_id"),
   claimedByEnrollmentId: text("claimed_by_enrollment_id"),
+  claimedEnrollmentGeneration: integer("claimed_enrollment_generation"),
   claimLeaseExpiresAt: text("claim_lease_expires_at"),
   claimFencingToken: text("claim_fencing_token"),
+  maxLifetimeAt: text("max_lifetime_at"),
+  recoveryAttempts: integer("recovery_attempts").notNull().default(0),
   externalExecutionId: text("external_execution_id"),
   externalSessionUrl: text("external_session_url"),
   deliveryReceiptJson: text("delivery_receipt_json"),
@@ -1840,13 +1859,16 @@ export const reviewerInvocations = sqliteTable("reviewer_invocations", {
   uniqueIndex("reviewer_invocations_handoff_route_epoch_unique")
     .on(table.handoffId, table.routeEpoch)
     .where(sql`${table.handoffId} is not null and ${table.state} not in ('superseded', 'cancelled', 'expired')`),
+  uniqueIndex("reviewer_invocations_protocol_resource_unique")
+    .on(table.protocol, table.resourceId, table.resourceRevision, table.routeEpoch)
+    .where(sql`${table.resourceId} is not null and ${table.state} not in ('superseded', 'cancelled', 'expired')`),
   index("reviewer_invocations_enrollment_state_idx").on(table.enrollmentId, table.state, table.createdAt),
   index("reviewer_invocations_workspace_state_idx").on(table.workspaceSessionId, table.state, table.createdAt),
   index("reviewer_invocations_work_session_idx").on(table.workSessionId, table.state),
 ]);
 
 /**
- * Durable MCP Events subscriptions for event-driven reviewers (K-WAKE-009).
+ * Durable MCP Events subscriptions for event-driven reviewers (K-WAKE-009, K-WAKE-R2-010).
  * Signing secrets live in protected secret storage referenced by signingSecretRef.
  */
 export const reviewerEventSubscriptions = sqliteTable("reviewer_event_subscriptions", {
@@ -1854,13 +1876,14 @@ export const reviewerEventSubscriptions = sqliteTable("reviewer_event_subscripti
   principalId: text("principal_id").notNull(),
   connectorIdentity: text("connector_identity").notNull(),
   enrollmentId: text("enrollment_id").notNull(),
+  enrollmentGeneration: integer("enrollment_generation").notNull().default(1),
   eventType: text("event_type").notNull(),
   filterJson: text("filter_json").notNull().default("{}"),
   callbackUrl: text("callback_url").notNull(),
   signingSecretRef: text("signing_secret_ref").notNull(),
   verifiedAt: text("verified_at"),
   expiresAt: text("expires_at").notNull(),
-  status: text("status", { enum: ["active", "expired", "revoked"] }).notNull().default("active"),
+  status: text("status", { enum: ["pending_verification", "active", "expired", "revoked"] }).notNull().default("pending_verification"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 }, (table) => [
@@ -1869,6 +1892,120 @@ export const reviewerEventSubscriptions = sqliteTable("reviewer_event_subscripti
   index("reviewer_event_subs_enrollment_idx").on(table.enrollmentId, table.status),
 ]);
 
+/** Durable atomic invocation settlement receipts (K-WAKE-R2-007, K-WAKE-R2-014). */
+export const reviewerInvocationSettlements = sqliteTable("reviewer_invocation_settlements", {
+  invocationId: text("invocation_id").primaryKey(),
+  enrollmentId: text("enrollment_id").notNull(),
+  enrollmentGeneration: integer("enrollment_generation").notNull(),
+  protocol: text("protocol").notNull(),
+  resourceKind: text("resource_kind").notNull(),
+  resourceId: text("resource_id").notNull(),
+  submissionId: text("submission_id"),
+  reviewEpoch: integer("review_epoch"),
+  routeEpoch: integer("route_epoch").notNull(),
+  feedbackId: text("feedback_id"),
+  verdict: text("verdict").notNull(),
+  requestFingerprint: text("request_fingerprint").notNull(),
+  actorKind: text("actor_kind").notNull(),
+  committedAt: text("committed_at").notNull(),
+});
+
+/** Durable claim-request idempotency receipts (K-WAKE-R2-008). */
+export const reviewerInvocationClaimIdempotency = sqliteTable("reviewer_invocation_claim_idempotency", {
+  principalId: text("principal_id").notNull(),
+  enrollmentId: text("enrollment_id").notNull(),
+  clientMutationId: text("client_mutation_id").notNull(),
+  requestFingerprint: text("request_fingerprint").notNull().default(""),
+  enrollmentGeneration: integer("enrollment_generation").notNull().default(1),
+  invocationId: text("invocation_id").notNull(),
+  fencingToken: text("fencing_token").notNull(),
+  claimGeneration: integer("claim_generation").notNull(),
+  responseJson: text("response_json").notNull(),
+  createdAt: text("created_at").notNull(),
+}, (table) => [
+  uniqueIndex("reviewer_claim_idem_unique").on(table.principalId, table.enrollmentId, table.clientMutationId),
+]);
+
+/** Server-owned inspection receipts for approval eligibility (K-WAKE-R2-006, K-WAKE-R3-011..013). */
+export const reviewerInvocationInspections = sqliteTable("reviewer_invocation_inspections", {
+  id: text("id").primaryKey(),
+  invocationId: text("invocation_id").notNull(),
+  claimGeneration: integer("claim_generation").notNull(),
+  enrollmentId: text("enrollment_id").notNull(),
+  enrollmentGeneration: integer("enrollment_generation").notNull(),
+  inspectionKind: text("inspection_kind").notNull(),
+  packetRepresentation: text("packet_representation"),
+  packetSha256: text("packet_sha256"),
+  externalPacketSha256: text("external_packet_sha256"),
+  cloudEgressPolicyVersion: text("cloud_egress_policy_version"),
+  snapshotRef: text("snapshot_ref"),
+  relativePath: text("relative_path"),
+  byteOffset: integer("byte_offset"),
+  byteLength: integer("byte_length"),
+  totalBytes: integer("total_bytes"),
+  omitted: integer("omitted").notNull().default(0),
+  incomplete: integer("incomplete").notNull().default(0),
+  reason: text("reason"),
+  createdAt: text("created_at").notNull(),
+}, (table) => [
+  index("reviewer_inv_inspections_inv_gen_idx").on(table.invocationId, table.claimGeneration),
+]);
+
+/** Pre-transmission durable outbound dispatch attempts (K-WAKE-R2-009). */
+export const reviewerDispatchAttempts = sqliteTable("reviewer_dispatch_attempts", {
+  id: text("id").primaryKey(),
+  invocationId: text("invocation_id").notNull(),
+  attemptNumber: integer("attempt_number").notNull(),
+  dispatchIdempotencyKey: text("dispatch_idempotency_key").notNull(),
+  transport: text("transport").notNull(),
+  state: text("state", { enum: ["reserved", "dispatch_boundary_crossed", "accepted", "failed", "uncertain"] }).notNull(),
+  claimToken: text("claim_token"),
+  externalExecutionId: text("external_execution_id"),
+  externalSessionUrl: text("external_session_url"),
+  httpStatus: integer("http_status"),
+  errorCode: text("error_code"),
+  errorReason: text("error_reason"),
+  startedAt: text("started_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  uniqueIndex("reviewer_dispatch_attempts_inv_num_unique").on(table.invocationId, table.attemptNumber),
+  index("reviewer_dispatch_attempts_inv_state_idx").on(table.invocationId, table.state),
+]);
+
+/** Per-recipient MCP Events delivery receipts (K-WAKE-R2-010 F). */
+export const reviewerEventDeliveries = sqliteTable("reviewer_event_deliveries", {
+  id: text("id").primaryKey(),
+  invocationId: text("invocation_id").notNull(),
+  subscriptionId: text("subscription_id").notNull(),
+  eventId: text("event_id").notNull(),
+  eventType: text("event_type").notNull(),
+  state: text("state", { enum: ["reserved", "dispatch_boundary_crossed", "accepted", "failed", "uncertain"] }).notNull(),
+  httpStatus: integer("http_status"),
+  errorCode: text("error_code"),
+  errorReason: text("error_reason"),
+  attempts: integer("attempts").notNull().default(1),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  uniqueIndex("reviewer_event_deliveries_unique").on(table.invocationId, table.subscriptionId, table.eventId),
+]);
+
+/** Installation-specific transport configuration registry (K-WAKE-R2-012). */
+export const reviewerTransportConfigs = sqliteTable("reviewer_transport_configs", {
+  id: text("id").primaryKey(),
+  ownerPrincipalId: text("owner_principal_id").notNull(),
+  kind: text("kind").notNull(),
+  providerAdapterId: text("provider_adapter_id"),
+  configJson: text("config_json").notNull(),
+  status: text("status", { enum: ["active", "disabled"] }).notNull().default("active"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
 export type ExternalReviewerEnrollmentRow = typeof externalReviewerEnrollments.$inferSelect;
 export type ReviewerInvocationRow = typeof reviewerInvocations.$inferSelect;
 export type ReviewerEventSubscriptionRow = typeof reviewerEventSubscriptions.$inferSelect;
+export type ReviewerInvocationSettlementRow = typeof reviewerInvocationSettlements.$inferSelect;
+export type ReviewerDispatchAttemptRow = typeof reviewerDispatchAttempts.$inferSelect;
+export type ReviewerEventDeliveryRow = typeof reviewerEventDeliveries.$inferSelect;
+export type ReviewerTransportConfigRow = typeof reviewerTransportConfigs.$inferSelect;

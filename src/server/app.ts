@@ -23,6 +23,7 @@ import {
 import type { RequestHandler } from "express";
 import { verifyWorkerToken } from "../acp-worker-token.mjs";
 import { hasTransportParticipantHeaders } from "../participants/credential-authority.js";
+import { EXTERNAL_REVIEWER_TOKEN_PREFIX } from "../reviewer-invocation/enrollment-store.js";
 
 export interface HttpAppDeps {
   readonly config: ServerConfig;
@@ -140,6 +141,14 @@ export function createHttpApp(deps: HttpAppDeps): { app: Express } {
         participantToken: req.header("x-kontrol-participant-token"),
         authorization: req.header("authorization"),
       })) {
+        next();
+        return;
+      }
+      // Dedicated external reviewer enrollment bearer token (`Bearer krv_...`):
+      // pass through to handleMcpHttpRequest -> authenticatedConnection, which verifies
+      // live SQLite credential hashes and enforces the narrow external_invocation_reviewer profile.
+      const authHeader = req.header("authorization")?.trim() ?? "";
+      if (authHeader.startsWith(`Bearer ${EXTERNAL_REVIEWER_TOKEN_PREFIX}`)) {
         next();
         return;
       }

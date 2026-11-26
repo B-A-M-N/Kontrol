@@ -1,21 +1,27 @@
 /**
- * Durable ReviewerInvocation store & atomic 6-stage lifecycle (K-WAKE-003..005).
- *
- * Stages:
- *   pending -> dispatched -> accepted -> picked_up -> inspecting -> settled
- *
- * Scheduled pull transitions directly from pending -> picked_up without
- * fabricating dispatched/accepted timestamps. HTTP 200 acceptance never sets
- * picked_up_at; packet read never sets settled_at.
+ * Durable ReviewerInvocation store, atomic lifecycle, settlement receipts,
+ * and pre-transmission dispatch attempt log (K-WAKE-003..005, K-WAKE-R2-007/008/009/014/015).
  */
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
-import { reviewerInvocations, type ReviewerInvocationRow } from "../db/schema.js";
+import {
+  reviewerDispatchAttempts,
+  reviewerInvocations,
+  reviewerInvocationSettlements,
+  type ReviewerDispatchAttemptRow,
+  type ReviewerInvocationRow,
+  type ReviewerInvocationSettlementRow,
+} from "../db/schema.js";
+import { enrollmentAllowsWorkspace } from "./enrollment-store.js";
 import {
   WATCHDOG_DEFAULTS,
   type ExternalReviewerEnrollment,
+  type InvocationResourceKind,
+  type InvocationSettlementReceipt,
   type ReviewerContextPolicy,
+  type ReviewerDispatchAttempt,
+  type ReviewerDispatchAttemptState,
   type ReviewerInvocation,
   type ReviewerInvocationDeliveryReceipt,
   type ReviewerInvocationMode,
@@ -55,6 +61,9 @@ function rowToInvocation(row: ReviewerInvocationRow): ReviewerInvocation {
     routeId: row.routeId,
     routeEpoch: row.routeEpoch,
     ...(row.handoffId ? { handoffId: row.handoffId } : {}),
+    resourceKind: (row.resourceKind || "review") as InvocationResourceKind,
+    ...(row.resourceId ? { resourceId: row.resourceId } : {}),
+    resourceRevision: row.resourceRevision ?? 1,
     workSessionId: row.workSessionId,
     workspaceSessionId: row.workspaceSessionId,
     ...(row.submissionId ? { submissionId: row.submissionId } : {}),
@@ -68,10 +77,16 @@ function rowToInvocation(row: ReviewerInvocationRow): ReviewerInvocation {
     contextPolicy: row.contextPolicy as ReviewerContextPolicy,
     state: row.state as ReviewerInvocationState,
     revision: row.revision,
+    claimGeneration: row.claimGeneration ?? 0,
     ...(row.claimedByPrincipalId ? { claimedByPrincipalId: row.claimedByPrincipalId } : {}),
     ...(row.claimedByEnrollmentId ? { claimedByEnrollmentId: row.claimedByEnrollmentId } : {}),
+    ...(row.claimedEnrollmentGeneration !== null && row.claimedEnrollmentGeneration !== undefined
+      ? { claimedEnrollmentGeneration: row.claimedEnrollmentGeneration }
+      : {}),
     ...(row.claimLeaseExpiresAt ? { claimLeaseExpiresAt: row.claimLeaseExpiresAt } : {}),
     ...(row.claimFencingToken ? { claimFencingToken: row.claimFencingToken } : {}),
+    ...(row.maxLifetimeAt ? { maxLifetimeAt: row.maxLifetimeAt } : {}),
+    recoveryAttempts: row.recoveryAttempts ?? 0,
     ...(row.externalExecutionId ? { externalExecutionId: row.externalExecutionId } : {}),
     ...(row.externalSessionUrl ? { externalSessionUrl: row.externalSessionUrl } : {}),
     ...(deliveryReceipt ? { deliveryReceipt } : {}),
@@ -88,11 +103,91 @@ function rowToInvocation(row: ReviewerInvocationRow): ReviewerInvocation {
   };
 }
 
+function rowToSettlement(row: ReviewerInvocationSettlementRow): InvocationSettlementReceipt {
+  return {
+    invocationId: row.invocationId,
+    enrollmentId: row.enrollmentId,
+    enrollmentGeneration: row.enrollmentGeneration,
+    protocol: row.protocol as ReviewerInvocationProtocol,
+    resourceKind: row.resourceKind as InvocationResourceKind,
+    resourceId: row.resourceId,
+    ...(row.submissionId ? { submissionId: row.submissionId } : {}),
+    ...(row.reviewEpoch !== null && row.reviewEpoch !== undefined ? { reviewEpoch: row.reviewEpoch } : {}),
+    routeEpoch: row.routeEpoch,
+    ...(row.feedbackId ? { feedbackId: row.feedbackId } : {}),
+    verdict: row.verdict,
+    requestFingerprint: row.requestFingerprint,
+    actorKind: row.actorKind,
+    committedAt: row.committedAt,
+  };
+}
+
+function rowToAttempt(row: ReviewerDispatchAttemptRow): ReviewerDispatchAttempt {
+  return {
+    id: row.id,
+    invocationId: row.invocationId,
+    attemptNumber: row.attemptNumber,
+    dispatchIdempotencyKey: row.dispatchIdempotencyKey,
+    transport: row.transport as ReviewerTransport,
+    state: row.state as ReviewerDispatchAttemptState,
+    ...(row.claimToken ? { claimToken: row.claimToken } : {}),
+    ...(row.externalExecutionId ? { externalExecutionId: row.externalExecutionId } : {}),
+    ...(row.externalSessionUrl ? { externalSessionUrl: row.externalSessionUrl } : {}),
+    ...(row.httpStatus !== null && row.httpStatus !== undefined ? { httpStatus: row.httpStatus } : {}),
+    ...(row.errorCode ? { errorCode: row.errorCode } : {}),
+    ...(row.errorReason ? { errorReason: row.errorReason } : {}),
+    startedAt: row.startedAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+export function deriveResourceKindFromProtocol(protocol: ReviewerInvocationProtocol): InvocationResourceKind {
+  switch (protocol) {
+    case "kontrol.review-browser-prompt.v1":
+      return "review";
+    case "kontrol.webui-agent-message.v1":
+      return "consultation";
+    case "kontrol.webui-supervisor-decision.v1":
+      return "supervisor_decision";
+    case "kontrol.human-approval-notice.v1":
+      return "approval_notice";
+  }
+}
+
+export function computeClampedLeaseExpiry(input: {
+  now: Date;
+  requestedLeaseMs?: number;
+  enrollmentExpiresAt?: string;
+  invocationMaxLifetimeAt?: string;
+  pickedUpAt?: string;
+  workSessionDeadlineAt?: string;
+}): string {
+  const nowMs = input.now.getTime();
+  const requestedMs = Math.max(10_000, Math.min(input.requestedLeaseMs ?? WATCHDOG_DEFAULTS.claimLeaseMs, 60 * 60_000));
+  const candidates: number[] = [nowMs + requestedMs];
+  if (input.enrollmentExpiresAt && Number.isFinite(Date.parse(input.enrollmentExpiresAt))) {
+    candidates.push(Date.parse(input.enrollmentExpiresAt));
+  }
+  if (input.invocationMaxLifetimeAt && Number.isFinite(Date.parse(input.invocationMaxLifetimeAt))) {
+    candidates.push(Date.parse(input.invocationMaxLifetimeAt));
+  }
+  if (input.pickedUpAt && Number.isFinite(Date.parse(input.pickedUpAt))) {
+    candidates.push(Date.parse(input.pickedUpAt) + WATCHDOG_DEFAULTS.maxCumulativeClaimMs);
+  }
+  if (input.workSessionDeadlineAt && Number.isFinite(Date.parse(input.workSessionDeadlineAt))) {
+    candidates.push(Date.parse(input.workSessionDeadlineAt));
+  }
+  return new Date(Math.min(...candidates)).toISOString();
+}
+
 export interface CreateInvocationInput {
   id?: string;
   routeId: string;
   routeEpoch: number;
   handoffId?: string;
+  resourceKind?: InvocationResourceKind;
+  resourceId?: string;
+  resourceRevision?: number;
   workSessionId: string;
   workspaceSessionId: string;
   submissionId?: string;
@@ -105,6 +200,7 @@ export interface CreateInvocationInput {
   transport: ReviewerTransport;
   contextPolicy: ReviewerContextPolicy;
   pickupDeadlineAt?: string;
+  maxLifetimeAt?: string;
 }
 
 export class ReviewerInvocationStore {
@@ -112,41 +208,64 @@ export class ReviewerInvocationStore {
 
   /**
    * Idempotently create or return the existing active invocation for a given
-   * `(handoffId, routeEpoch)`. Guarantees duplicate triggers never produce two
-   * logical reviews for one handoff.
+   * `(handoffId, routeEpoch)` OR `(protocol, resourceId, resourceRevision, routeEpoch)`.
+   * Supports all four reviewer protocols without relying on nullable handoff IDs (K-WAKE-R2-014).
    */
   createOrGet(input: CreateInvocationInput, now = new Date()): { invocation: ReviewerInvocation; created: boolean } {
     return this.db.sqlite.transaction(() => {
+      const protocol: ReviewerInvocationProtocol = input.protocol ?? "kontrol.review-browser-prompt.v1";
+      const resourceKind: InvocationResourceKind = input.resourceKind ?? deriveResourceKindFromProtocol(protocol);
+      const resourceId = input.resourceId?.trim() || input.handoffId?.trim() || undefined;
+      const resourceRevision = input.resourceRevision ?? 1;
+
       if (input.handoffId) {
         const existing = this.db.sqlite.prepare(`
-          select * from reviewer_invocations
+          select id from reviewer_invocations
            where handoff_id = ? and route_epoch = ?
              and state not in ('superseded', 'cancelled', 'expired')
            limit 1
-        `).get(input.handoffId, input.routeEpoch) as Record<string, unknown> | undefined;
-        if (existing) {
-          const loaded = this.get(String(existing.id));
+        `).get(input.handoffId, input.routeEpoch) as { id?: string } | undefined;
+        if (existing?.id) {
+          const loaded = this.get(existing.id);
           if (loaded) return { invocation: loaded, created: false };
         }
       }
+      if (resourceId) {
+        const existing = this.db.sqlite.prepare(`
+          select id from reviewer_invocations
+           where protocol = ? and resource_id = ? and resource_revision = ? and route_epoch = ?
+             and state not in ('superseded', 'cancelled', 'expired')
+           limit 1
+        `).get(protocol, resourceId, resourceRevision, input.routeEpoch) as { id?: string } | undefined;
+        if (existing?.id) {
+          const loaded = this.get(existing.id);
+          if (loaded) return { invocation: loaded, created: false };
+        }
+      }
+
       const id = input.id?.trim() || `inv_${randomUUID()}`;
       const nowIso = now.toISOString();
       const defaultDeadlineMs = input.invocationMode === "scheduled_pull"
         ? WATCHDOG_DEFAULTS.scheduledPickupDeadlineMs
         : WATCHDOG_DEFAULTS.eventPickupDeadlineMs;
       const pickupDeadlineAt = input.pickupDeadlineAt ?? new Date(now.getTime() + defaultDeadlineMs).toISOString();
+      const maxLifetimeAt = input.maxLifetimeAt
+        ?? new Date(now.getTime() + WATCHDOG_DEFAULTS.maxInvocationLifetimeMs).toISOString();
 
       this.db.db.insert(reviewerInvocations).values({
         id,
         routeId: input.routeId,
         routeEpoch: input.routeEpoch,
         handoffId: input.handoffId ?? null,
+        resourceKind,
+        resourceId: resourceId ?? null,
+        resourceRevision,
         workSessionId: input.workSessionId,
         workspaceSessionId: input.workspaceSessionId,
         submissionId: input.submissionId ?? null,
         reviewEpoch: input.reviewEpoch ?? null,
         packetSha256: input.packetSha256 ?? null,
-        protocol: input.protocol ?? "kontrol.review-browser-prompt.v1",
+        protocol,
         purpose: input.purpose ?? "review_loop",
         enrollmentId: input.enrollmentId ?? null,
         invocationMode: input.invocationMode,
@@ -154,6 +273,9 @@ export class ReviewerInvocationStore {
         contextPolicy: input.contextPolicy,
         state: "pending",
         revision: 1,
+        claimGeneration: 0,
+        maxLifetimeAt,
+        recoveryAttempts: 0,
         pickupDeadlineAt,
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -177,14 +299,38 @@ export class ReviewerInvocationStore {
       .map(rowToInvocation);
   }
 
+  listRecent(limit = 50): ReviewerInvocation[] {
+    const rows = this.db.sqlite.prepare(`
+      select id from reviewer_invocations order by created_at desc limit ?
+    `).all(Math.max(1, Math.min(limit, 200))) as Array<{ id: string }>;
+    return rows.map((r) => this.get(r.id)).filter((v): v is ReviewerInvocation => Boolean(v));
+  }
+
+  /**
+   * K-WAKE-R2-009: Transport dispatch NEVER overwrites a newer `picked_up`,
+   * `inspecting`, or `settled` state if a reviewer claimed the invocation while
+   * the outbound adapter request was in flight.
+   */
   markDispatched(
     id: string,
     receipt: ReviewerInvocationDeliveryReceipt,
     now = new Date(),
   ): ReviewerInvocation | undefined {
     const existing = this.get(id);
-    if (!existing || existing.state !== "pending") return undefined;
+    if (!existing) return undefined;
     const nowIso = now.toISOString();
+    if (existing.state === "picked_up" || existing.state === "inspecting" || existing.state === "settled") {
+      // Record delivery receipt metadata without regressing lifecycle state.
+      this.db.sqlite.prepare(`
+        update reviewer_invocations
+           set dispatched_at = coalesce(dispatched_at, ?),
+               delivery_receipt_json = coalesce(delivery_receipt_json, ?),
+               updated_at = ?
+         where id = ?
+      `).run(nowIso, JSON.stringify(receipt), nowIso, id);
+      return this.get(id);
+    }
+    if (existing.state !== "pending") return undefined;
     const res = this.db.sqlite.prepare(`
       update reviewer_invocations
          set state = 'dispatched',
@@ -203,8 +349,31 @@ export class ReviewerInvocationStore {
     now = new Date(),
   ): ReviewerInvocation | undefined {
     const existing = this.get(id);
-    if (!existing || (existing.state !== "pending" && existing.state !== "dispatched")) return undefined;
+    if (!existing) return undefined;
     const nowIso = now.toISOString();
+    if (existing.state === "picked_up" || existing.state === "inspecting" || existing.state === "settled") {
+      // Never regress pickup/inspection/settlement state!
+      this.db.sqlite.prepare(`
+        update reviewer_invocations
+           set dispatched_at = coalesce(dispatched_at, ?),
+               accepted_at = coalesce(accepted_at, ?),
+               external_execution_id = coalesce(?, external_execution_id),
+               external_session_url = coalesce(?, external_session_url),
+               delivery_receipt_json = coalesce(delivery_receipt_json, ?),
+               updated_at = ?
+         where id = ?
+      `).run(
+        nowIso,
+        nowIso,
+        receipt.externalExecutionId ?? null,
+        receipt.externalSessionUrl ?? null,
+        JSON.stringify(receipt),
+        nowIso,
+        id,
+      );
+      return this.get(id);
+    }
+    if (existing.state !== "pending" && existing.state !== "dispatched") return undefined;
     const res = this.db.sqlite.prepare(`
       update reviewer_invocations
          set state = 'accepted',
@@ -236,9 +405,13 @@ export class ReviewerInvocationStore {
     blockerReason: string,
     receipt?: ReviewerInvocationDeliveryReceipt,
     now = new Date(),
+    options?: { expectedFencingToken?: string },
   ): ReviewerInvocation | undefined {
     const existing = this.get(id);
     if (!existing || TERMINAL_STATES.includes(existing.state)) return undefined;
+    if (options?.expectedFencingToken !== undefined && existing.claimFencingToken !== options.expectedFencingToken) {
+      return undefined;
+    }
     const nowIso = now.toISOString();
     const res = this.db.sqlite.prepare(`
       update reviewer_invocations
@@ -261,28 +434,25 @@ export class ReviewerInvocationStore {
     return res.changes > 0 ? this.get(id) : undefined;
   }
 
-  /**
-   * Atomically claim either a specific invocation (`invocationId`) or the oldest
-   * eligible pending/dispatched/accepted invocation authorized for `enrollment`.
-   * Guarantees concurrent scheduled + event pickup yields at most ONE active claim.
-   */
   claimAtomic(input: {
     enrollment: ExternalReviewerEnrollment;
     principalId: string;
     invocationId?: string;
     leaseMs?: number;
+    workSessionDeadlineAt?: string;
+    projectKeysByWorkspace?: (workspaceId: string) => string[];
     now?: Date;
-  }): { claimed: true; invocation: ReviewerInvocation; fencingToken: string } | { claimed: false; reason: "no_pending_review" | "not_found" | "already_claimed" | "scope_forbidden" | "terminal" } {
+  }): { claimed: true; invocation: ReviewerInvocation; fencingToken: string } | { claimed: false; reason: "no_pending_review" | "not_found" | "already_claimed" | "scope_forbidden" | "terminal" | "lifetime_exceeded" } {
     const now = input.now ?? new Date();
     const nowIso = now.toISOString();
-    const leaseExpiresAt = new Date(now.getTime() + (input.leaseMs ?? WATCHDOG_DEFAULTS.claimLeaseMs)).toISOString();
 
     return this.db.sqlite.transaction(() => {
       let target: ReviewerInvocation | undefined;
       if (input.invocationId) {
         target = this.get(input.invocationId);
         if (!target) return { claimed: false as const, reason: "not_found" as const };
-        if (!input.enrollment.allowedWorkspaceIds.includes(target.workspaceSessionId)) {
+        const projectKeys = input.projectKeysByWorkspace?.(target.workspaceSessionId);
+        if (!enrollmentAllowsWorkspace(input.enrollment, target.workspaceSessionId, projectKeys)) {
           return { claimed: false as const, reason: "scope_forbidden" as const };
         }
         if (input.enrollment.allowedRouteIds && !input.enrollment.allowedRouteIds.includes(target.routeId)) {
@@ -302,22 +472,87 @@ export class ReviewerInvocationStore {
           return { claimed: false as const, reason: "already_claimed" as const };
         }
       } else {
-        const candidates = this.db.db.select().from(reviewerInvocations)
-          .where(inArray(reviewerInvocations.workspaceSessionId, input.enrollment.allowedWorkspaceIds))
-          .all()
-          .map(rowToInvocation)
-          .filter((inv) => {
-            if (input.enrollment.allowedRouteIds && !input.enrollment.allowedRouteIds.includes(inv.routeId)) return false;
-            if (inv.enrollmentId && inv.enrollmentId !== input.enrollment.id) return false;
-            if (CLAIMABLE_STATES.includes(inv.state)) return true;
-            if (ACTIVE_CLAIMED_STATES.includes(inv.state) && inv.claimLeaseExpiresAt && Date.parse(inv.claimLeaseExpiresAt) <= now.getTime()) {
-              return true;
-            }
-            return false;
-          })
-          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-        target = candidates[0];
+        // K-WAKE-R3-005 & K-WAKE-R4-009: Bounded cursor-scanned query strictly for
+        // invocations explicitly assigned to THIS enrollment, validated against live
+        // active `review_routes` for ALL 4 protocols (no non-review bypass!), so 50
+        // older ineligible rows cannot starve an eligible newer invocation.
+        const protocolCapability = (protocol: ReviewerInvocationProtocol): string => {
+          switch (protocol) {
+            case "kontrol.review-browser-prompt.v1":
+              return "submit_verdict";
+            case "kontrol.webui-agent-message.v1":
+              return "resolve_consultation";
+            case "kontrol.webui-supervisor-decision.v1":
+              return "submit_supervisor_decision";
+            case "kontrol.human-approval-notice.v1":
+              return "acknowledge_approval_notice";
+          }
+        };
+
+        let cursorCreatedAt = "";
+        let cursorId = "";
+        const PAGE_SIZE = 50;
+        const MAX_PAGES = 10;
+        for (let page = 0; page < MAX_PAGES && !target; page++) {
+          const rows = this.db.sqlite.prepare(`
+            select i.id, i.created_at as createdAt
+              from reviewer_invocations i
+              inner join review_routes r on r.id = i.route_id
+             where i.enrollment_id = ?
+               and (
+                 i.state in ('pending', 'dispatched', 'accepted')
+                 or (i.state in ('picked_up', 'inspecting') and i.claim_lease_expires_at is not null and i.claim_lease_expires_at <= ?)
+               )
+               and r.status = 'active'
+               and r.route_epoch = i.route_epoch
+               and r.enrollment_id = ?
+               and r.context_policy = 'isolated_invocation'
+               and (
+                 ? = ''
+                 or i.created_at > ?
+                 or (i.created_at = ? and i.id > ?)
+               )
+             order by i.created_at asc, i.id asc
+             limit ?
+          `).all(
+            input.enrollment.id,
+            nowIso,
+            input.enrollment.id,
+            cursorCreatedAt,
+            cursorCreatedAt,
+            cursorCreatedAt,
+            cursorId,
+            PAGE_SIZE,
+          ) as Array<{ id: string; createdAt: string }>;
+
+          if (rows.length === 0) break;
+          for (const r of rows) {
+            const inv = this.get(r.id);
+            if (!inv) continue;
+            const projectKeys = input.projectKeysByWorkspace?.(inv.workspaceSessionId);
+            if (!enrollmentAllowsWorkspace(input.enrollment, inv.workspaceSessionId, projectKeys)) continue;
+            if (input.enrollment.allowedRouteIds && !input.enrollment.allowedRouteIds.includes(inv.routeId)) continue;
+            if (!input.enrollment.capabilities.includes(protocolCapability(inv.protocol) as never)) continue;
+            target = inv;
+            break;
+          }
+          if (rows.length < PAGE_SIZE) break;
+          const last = rows[rows.length - 1]!;
+          cursorCreatedAt = last.createdAt;
+          cursorId = last.id;
+        }
         if (!target) return { claimed: false as const, reason: "no_pending_review" as const };
+      }
+
+      const leaseExpiresAt = computeClampedLeaseExpiry({
+        now,
+        requestedLeaseMs: input.leaseMs,
+        enrollmentExpiresAt: input.enrollment.expiresAt,
+        invocationMaxLifetimeAt: target.maxLifetimeAt,
+        workSessionDeadlineAt: input.workSessionDeadlineAt,
+      });
+      if (Date.parse(leaseExpiresAt) <= now.getTime()) {
+        return { claimed: false as const, reason: "lifetime_exceeded" as const };
       }
 
       const fencingToken = `fence_${randomUUID()}`;
@@ -327,8 +562,10 @@ export class ReviewerInvocationStore {
                picked_up_at = ?,
                claimed_by_principal_id = ?,
                claimed_by_enrollment_id = ?,
+               claimed_enrollment_generation = ?,
                claim_lease_expires_at = ?,
                claim_fencing_token = ?,
+               claim_generation = claim_generation + 1,
                revision = revision + 1,
                updated_at = ?
          where id = ? and revision = ?
@@ -336,6 +573,7 @@ export class ReviewerInvocationStore {
         nowIso,
         input.principalId,
         input.enrollment.id,
+        input.enrollment.generation,
         leaseExpiresAt,
         fencingToken,
         nowIso,
@@ -366,13 +604,27 @@ export class ReviewerInvocationStore {
     return res.changes > 0 ? this.get(id) : undefined;
   }
 
-  renewClaim(id: string, fencingToken: string, leaseMs = WATCHDOG_DEFAULTS.claimLeaseMs, now = new Date()): ReviewerInvocation | undefined {
+  renewClaim(
+    id: string,
+    fencingToken: string,
+    leaseMs = WATCHDOG_DEFAULTS.claimLeaseMs,
+    now = new Date(),
+    bounds?: { enrollmentExpiresAt?: string; workSessionDeadlineAt?: string },
+  ): ReviewerInvocation | undefined {
     const existing = this.get(id);
     if (!existing || existing.claimFencingToken !== fencingToken) return undefined;
     if (!ACTIVE_CLAIMED_STATES.includes(existing.state)) return undefined;
     if (existing.claimLeaseExpiresAt && Date.parse(existing.claimLeaseExpiresAt) <= now.getTime()) return undefined;
     const nowIso = now.toISOString();
-    const nextExpiry = new Date(now.getTime() + leaseMs).toISOString();
+    const nextExpiry = computeClampedLeaseExpiry({
+      now,
+      requestedLeaseMs: leaseMs,
+      enrollmentExpiresAt: bounds?.enrollmentExpiresAt,
+      invocationMaxLifetimeAt: existing.maxLifetimeAt,
+      pickedUpAt: existing.pickedUpAt,
+      workSessionDeadlineAt: bounds?.workSessionDeadlineAt,
+    });
+    if (Date.parse(nextExpiry) <= now.getTime()) return undefined;
     const res = this.db.sqlite.prepare(`
       update reviewer_invocations
          set claim_lease_expires_at = ?,
@@ -393,8 +645,10 @@ export class ReviewerInvocationStore {
          set state = 'pending',
              claimed_by_principal_id = null,
              claimed_by_enrollment_id = null,
+             claimed_enrollment_generation = null,
              claim_lease_expires_at = null,
              claim_fencing_token = null,
+             claim_generation = claim_generation + 1,
              revision = revision + 1,
              updated_at = ?
        where id = ? and revision = ? and claim_fencing_token = ?
@@ -402,11 +656,23 @@ export class ReviewerInvocationStore {
     return res.changes > 0 ? this.get(id) : undefined;
   }
 
-  markSettled(id: string, fencingToken: string, now = new Date()): ReviewerInvocation | undefined {
+  markSettled(
+    id: string,
+    fencingToken: string,
+    now = new Date(),
+    expectedEnrollmentGeneration?: number,
+  ): ReviewerInvocation | undefined {
     const existing = this.get(id);
     if (!existing || existing.claimFencingToken !== fencingToken) return undefined;
     if (!ACTIVE_CLAIMED_STATES.includes(existing.state)) return undefined;
     if (existing.claimLeaseExpiresAt && Date.parse(existing.claimLeaseExpiresAt) <= now.getTime()) return undefined;
+    if (
+      expectedEnrollmentGeneration !== undefined
+      && existing.claimedEnrollmentGeneration !== undefined
+      && existing.claimedEnrollmentGeneration !== expectedEnrollmentGeneration
+    ) {
+      return undefined;
+    }
     const nowIso = now.toISOString();
     const res = this.db.sqlite.prepare(`
       update reviewer_invocations
@@ -417,6 +683,216 @@ export class ReviewerInvocationStore {
        where id = ? and revision = ? and claim_fencing_token = ?
     `).run(nowIso, nowIso, id, existing.revision, fencingToken);
     return res.changes > 0 ? this.get(id) : undefined;
+  }
+
+  getSettlementReceipt(invocationId: string): InvocationSettlementReceipt | undefined {
+    const row = this.db.db.select().from(reviewerInvocationSettlements)
+      .where(eq(reviewerInvocationSettlements.invocationId, invocationId))
+      .get();
+    return row ? rowToSettlement(row) : undefined;
+  }
+
+  recordSettlementReceipt(receipt: InvocationSettlementReceipt): void {
+    this.db.db.insert(reviewerInvocationSettlements).values({
+      invocationId: receipt.invocationId,
+      enrollmentId: receipt.enrollmentId,
+      enrollmentGeneration: receipt.enrollmentGeneration,
+      protocol: receipt.protocol,
+      resourceKind: receipt.resourceKind,
+      resourceId: receipt.resourceId,
+      submissionId: receipt.submissionId ?? null,
+      reviewEpoch: receipt.reviewEpoch ?? null,
+      routeEpoch: receipt.routeEpoch,
+      feedbackId: receipt.feedbackId ?? null,
+      verdict: receipt.verdict,
+      requestFingerprint: receipt.requestFingerprint,
+      actorKind: receipt.actorKind,
+      committedAt: receipt.committedAt,
+    }).run();
+  }
+
+  // ---- K-WAKE-R2-009: Pre-transmission durable dispatch attempts ----
+
+  getLatestDispatchAttempt(invocationId: string): ReviewerDispatchAttempt | undefined {
+    const row = this.db.sqlite.prepare(`
+      select * from reviewer_dispatch_attempts
+       where invocation_id = ?
+       order by attempt_number desc
+       limit 1
+    `).get(invocationId) as Record<string, unknown> | undefined;
+    if (!row) return undefined;
+    const loaded = this.db.db.select().from(reviewerDispatchAttempts)
+      .where(eq(reviewerDispatchAttempts.id, String(row.id)))
+      .get();
+    return loaded ? rowToAttempt(loaded) : undefined;
+  }
+
+  reserveDispatchAttempt(input: {
+    invocationId: string;
+    transport: ReviewerTransport;
+    claimToken?: string;
+    now?: Date;
+  }): ReviewerDispatchAttempt {
+    const nowIso = (input.now ?? new Date()).toISOString();
+    return this.db.sqlite.transaction(() => {
+      const latest = this.getLatestDispatchAttempt(input.invocationId);
+      const attemptNumber = (latest?.attemptNumber ?? 0) + 1;
+      const id = `disp_${randomUUID()}`;
+      // Stable logical delivery key (never derived from mutable invocation revision).
+      const dispatchIdempotencyKey = `${input.invocationId}:attempt:${attemptNumber}`;
+      this.db.db.insert(reviewerDispatchAttempts).values({
+        id,
+        invocationId: input.invocationId,
+        attemptNumber,
+        dispatchIdempotencyKey,
+        transport: input.transport,
+        state: "reserved",
+        claimToken: input.claimToken ?? null,
+        startedAt: nowIso,
+        updatedAt: nowIso,
+      }).run();
+      return rowToAttempt(
+        this.db.db.select().from(reviewerDispatchAttempts).where(eq(reviewerDispatchAttempts.id, id)).get()!,
+      );
+    })();
+  }
+
+  markDispatchBoundaryCrossed(attemptId: string, now = new Date()): ReviewerDispatchAttempt | undefined {
+    const nowIso = now.toISOString();
+    const res = this.db.sqlite.prepare(`
+      update reviewer_dispatch_attempts
+         set state = 'dispatch_boundary_crossed',
+             updated_at = ?
+       where id = ? and state = 'reserved'
+    `).run(nowIso, attemptId);
+    if (res.changes !== 1) return undefined;
+    const row = this.db.db.select().from(reviewerDispatchAttempts).where(eq(reviewerDispatchAttempts.id, attemptId)).get();
+    return row ? rowToAttempt(row) : undefined;
+  }
+
+  completeDispatchAttempt(
+    attemptId: string,
+    state: "accepted" | "failed" | "uncertain",
+    meta?: {
+      externalExecutionId?: string;
+      externalSessionUrl?: string;
+      httpStatus?: number;
+      errorCode?: string;
+      errorReason?: string;
+    },
+    now = new Date(),
+  ): ReviewerDispatchAttempt | undefined {
+    const nowIso = now.toISOString();
+    const res = this.db.sqlite.prepare(`
+      update reviewer_dispatch_attempts
+         set state = ?,
+             external_execution_id = coalesce(?, external_execution_id),
+             external_session_url = coalesce(?, external_session_url),
+             http_status = coalesce(?, http_status),
+             error_code = coalesce(?, error_code),
+             error_reason = coalesce(?, error_reason),
+             updated_at = ?
+       where id = ? and state in ('reserved', 'dispatch_boundary_crossed')
+    `).run(
+      state,
+      meta?.externalExecutionId ?? null,
+      meta?.externalSessionUrl ?? null,
+      meta?.httpStatus ?? null,
+      meta?.errorCode ?? null,
+      meta?.errorReason ?? null,
+      nowIso,
+      attemptId,
+    );
+    if (res.changes !== 1) return undefined;
+    const row = this.db.db.select().from(reviewerDispatchAttempts).where(eq(reviewerDispatchAttempts.id, attemptId)).get();
+    return row ? rowToAttempt(row) : undefined;
+  }
+
+  /**
+   * Startup reconciliation (K-WAKE-R2-009):
+   * - `reserved` attempts never crossed the transmission boundary -> mark `failed` (safe to retry).
+   * - `dispatch_boundary_crossed` attempts crashed after send -> mark `uncertain` and fence the
+   *   invocation as `uncertain` so no duplicate external trigger is sent blindly!
+   */
+  reconcileInterruptedDispatchAttempts(now = new Date()): { safeToRetry: string[]; fencedUncertain: string[]; restoredAccepted: string[] } {
+    const nowIso = now.toISOString();
+    const safeToRetry: string[] = [];
+    const fencedUncertain: string[] = [];
+    const restoredAccepted: string[] = [];
+    return this.db.sqlite.transaction(() => {
+      const reservedRows = this.db.sqlite.prepare(`
+        select id, invocation_id as invocationId from reviewer_dispatch_attempts where state = 'reserved'
+      `).all() as Array<{ id: string; invocationId: string }>;
+      for (const row of reservedRows) {
+        this.db.sqlite.prepare(`
+          update reviewer_dispatch_attempts
+             set state = 'failed',
+                 error_code = 'interrupted_before_send',
+                 error_reason = 'Process restarted before network transmission boundary was crossed; safe to retry.',
+                 updated_at = ?
+           where id = ? and state = 'reserved'
+        `).run(nowIso, row.id);
+        safeToRetry.push(row.invocationId);
+      }
+
+      const crossedRows = this.db.sqlite.prepare(`
+        select id, invocation_id as invocationId from reviewer_dispatch_attempts where state = 'dispatch_boundary_crossed'
+      `).all() as Array<{ id: string; invocationId: string }>;
+      for (const row of crossedRows) {
+        this.db.sqlite.prepare(`
+          update reviewer_dispatch_attempts
+             set state = 'uncertain',
+                 error_code = 'interrupted_after_send_boundary',
+                 error_reason = 'Process crashed after crossing outbound transmission boundary; operator reconciliation required before retry.',
+                 updated_at = ?
+           where id = ? and state = 'dispatch_boundary_crossed'
+        `).run(nowIso, row.id);
+        this.db.sqlite.prepare(`
+          update reviewer_invocations
+             set state = 'uncertain',
+                 blocker_code = 'interrupted_after_send_boundary',
+                 blocker_reason = 'Outbound reviewer dispatch was interrupted after crossing the send boundary; reconcile before retrying.',
+                 revision = revision + 1,
+                 updated_at = ?
+           where id = ? and state in ('pending', 'dispatched')
+        `).run(nowIso, row.invocationId);
+        fencedUncertain.push(row.invocationId);
+      }
+
+      // K-WAKE-R3-019: Reconcile accepted attempt + pending invocation (crash between
+      // attempt completion and invocation projection) -> restore accepted without resending!
+      const acceptedPendingRows = this.db.sqlite.prepare(`
+        select a.invocation_id as invocationId, a.external_execution_id as externalExecutionId,
+               a.external_session_url as externalSessionUrl, a.http_status as httpStatus, a.transport
+          from reviewer_dispatch_attempts a
+          join reviewer_invocations i on i.id = a.invocation_id
+         where a.state = 'accepted'
+           and i.state = 'pending'
+           and i.transport not in ('scheduled_pull', 'manual')
+      `).all() as Array<{
+        invocationId: string;
+        externalExecutionId?: string | null;
+        externalSessionUrl?: string | null;
+        httpStatus?: number | null;
+        transport: string;
+      }>;
+      for (const row of acceptedPendingRows) {
+        this.db.sqlite.prepare(`
+          update reviewer_invocations
+             set state = 'accepted',
+                 dispatched_at = coalesce(dispatched_at, ?),
+                 accepted_at = coalesce(accepted_at, ?),
+                 external_execution_id = coalesce(?, external_execution_id),
+                 external_session_url = coalesce(?, external_session_url),
+                 revision = revision + 1,
+                 updated_at = ?
+           where id = ? and state = 'pending'
+        `).run(nowIso, nowIso, row.externalExecutionId ?? null, row.externalSessionUrl ?? null, nowIso, row.invocationId);
+        restoredAccepted.push(row.invocationId);
+      }
+
+      return { safeToRetry, fencedUncertain, restoredAccepted };
+    })();
   }
 
   supersedeForHandoff(handoffId: string, now = new Date()): number {
@@ -448,6 +924,8 @@ export class ReviewerInvocationStore {
     const res = this.db.sqlite.prepare(`
       update reviewer_invocations
          set state = 'cancelled',
+             claim_fencing_token = null,
+             claim_lease_expires_at = null,
              revision = revision + 1,
              updated_at = ?
        where work_session_id = ? and state not in ('settled', 'superseded', 'cancelled')
@@ -455,9 +933,50 @@ export class ReviewerInvocationStore {
     return res.changes;
   }
 
+  /** K-WAKE-R4-004: Fence obsolete protocol-scoped invocations (e.g., resolved/expired approval notices). */
+  cancelForResource(resourceKind: InvocationResourceKind, resourceId: string, now = new Date()): number {
+    const nowIso = now.toISOString();
+    const res = this.db.sqlite.prepare(`
+      update reviewer_invocations
+         set state = 'superseded',
+             claim_fencing_token = null,
+             claim_lease_expires_at = null,
+             revision = revision + 1,
+             updated_at = ?
+       where resource_kind = ?
+         and resource_id = ?
+         and state not in ('settled', 'superseded', 'cancelled')
+    `).run(nowIso, resourceKind, resourceId);
+    return res.changes;
+  }
+
   /**
-   * Watchdog sweep: expire unclaimed invocations past pickupDeadlineAt, and
-   * expire claimed invocations whose lease elapsed without settlement.
+   * Compute the earliest upcoming watchdog deadline across active invocations
+   * so the event-driven dispatcher can schedule ONE next-deadline timer instead
+   * of polling on a fixed interval (K-WAKE-R2-016).
+   */
+  getNextWatchdogDeadlineMs(): number | undefined {
+    const row = this.db.sqlite.prepare(`
+      select min(deadline) as nextDeadline from (
+        select pickup_deadline_at as deadline
+          from reviewer_invocations
+         where state in ('pending', 'dispatched', 'accepted')
+           and pickup_deadline_at is not null
+        union all
+        select claim_lease_expires_at as deadline
+          from reviewer_invocations
+         where state in ('picked_up', 'inspecting')
+           and claim_lease_expires_at is not null
+      )
+    `).get() as { nextDeadline?: string | null } | undefined;
+    if (!row?.nextDeadline) return undefined;
+    const ms = Date.parse(row.nextDeadline);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+
+  /**
+   * Legacy helper kept for backward compatibility; delegates to recoverable
+   * watchdog handling in `recovery.ts` when called through the broker/dispatcher.
    */
   sweepExpiredWatchdogs(now = new Date()): { expiredIds: string[] } {
     const nowIso = now.toISOString();

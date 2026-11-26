@@ -79,6 +79,130 @@ export const DEFAULT_REVIEWER_CAPABILITIES: readonly ReviewerCapability[] = [
   "submit_verdict",
 ] as const;
 
+export type ExternalReviewerTransport =
+  | "scheduled_pull"
+  | "mcp_events"
+  | "https_webhook"
+  | "email_relay";
+
+export const EXTERNAL_REVIEWER_TRANSPORTS: readonly ExternalReviewerTransport[] = [
+  "scheduled_pull",
+  "mcp_events",
+  "https_webhook",
+  "email_relay",
+] as const;
+
+export function isExternalReviewerTransport(value: unknown): value is ExternalReviewerTransport {
+  return typeof value === "string" && (EXTERNAL_REVIEWER_TRANSPORTS as readonly string[]).includes(value);
+}
+
+export type ExternalReviewerGovernanceCapability =
+  | "reviewer:manage_enrollment"
+  | "reviewer:manage_scope"
+  | "reviewer:revoke_enrollment"
+  | "reviewer:rotate_credentials";
+
+export type InvocationResource =
+  | {
+      kind: "review";
+      handoffId: string;
+      submissionId: string;
+      reviewEpoch: number;
+    }
+  | {
+      kind: "consultation";
+      agentMessageId: string;
+    }
+  | {
+      kind: "supervisor_decision";
+      decisionId: string;
+    }
+  | {
+      kind: "approval_notice";
+      approvalId: string;
+    };
+
+export type InvocationResourceKind = InvocationResource["kind"];
+
+export interface InvocationSettlementReceipt {
+  invocationId: string;
+  enrollmentId: string;
+  enrollmentGeneration: number;
+  protocol: ReviewerInvocationProtocol;
+  resourceKind: InvocationResourceKind;
+  resourceId: string;
+  submissionId?: string;
+  reviewEpoch?: number;
+  routeEpoch: number;
+  feedbackId?: string;
+  verdict: string;
+  requestFingerprint: string;
+  actorKind: string;
+  committedAt: string;
+}
+
+export interface InvocationInspectionReceipt {
+  id: string;
+  invocationId: string;
+  claimGeneration: number;
+  enrollmentId: string;
+  enrollmentGeneration: number;
+  inspectionKind: "packet" | "snapshot_file" | "submission_diff";
+  packetRepresentation?: "canonical_internal" | "cloud_redacted_external";
+  packetSha256?: string;
+  snapshotRef?: string;
+  relativePath?: string;
+  omitted: boolean;
+  incomplete: boolean;
+  reason?: string;
+  createdAt: string;
+}
+
+export type ReviewerDispatchAttemptState =
+  | "reserved"
+  | "dispatch_boundary_crossed"
+  | "accepted"
+  | "failed"
+  | "uncertain";
+
+export interface ReviewerDispatchAttempt {
+  id: string;
+  invocationId: string;
+  attemptNumber: number;
+  dispatchIdempotencyKey: string;
+  transport: ReviewerTransport;
+  state: ReviewerDispatchAttemptState;
+  claimToken?: string;
+  externalExecutionId?: string;
+  externalSessionUrl?: string;
+  httpStatus?: number;
+  errorCode?: string;
+  errorReason?: string;
+  startedAt: string;
+  updatedAt: string;
+}
+
+export type ReviewerTransportConfiguration =
+  | {
+      kind: "scheduled_pull";
+      expectedIntervalMs: number;
+    }
+  | {
+      kind: "mcp_events";
+      subscriptionPolicyId: string;
+    }
+  | {
+      kind: "https_webhook";
+      providerAdapterId: string;
+      endpointRef: string;
+      credentialRef: string;
+    }
+  | {
+      kind: "email_relay";
+      deliveryProfileId: string;
+      recipientRef: string;
+    };
+
 export interface ExternalReviewerEnrollment {
   id: string;
   ownerPrincipalId: string;
@@ -89,8 +213,12 @@ export interface ExternalReviewerEnrollment {
   transport: ReviewerTransport;
   contextPolicy: ReviewerContextPolicy;
   allowedWorkspaceIds: string[];
+  allowedProjectIds?: string[];
   allowedRouteIds?: string[];
   capabilities: ReviewerCapability[];
+  credentialGeneration: number;
+  hasDedicatedCredential: boolean;
+  transportConfigId?: string;
   generation: number;
   status: "active" | "paused" | "revoked";
   expiresAt?: string;
@@ -113,6 +241,9 @@ export interface ReviewerInvocation {
   routeId: string;
   routeEpoch: number;
   handoffId?: string;
+  resourceKind: InvocationResourceKind;
+  resourceId?: string;
+  resourceRevision: number;
   workSessionId: string;
   workspaceSessionId: string;
   submissionId?: string;
@@ -126,10 +257,14 @@ export interface ReviewerInvocation {
   contextPolicy: ReviewerContextPolicy;
   state: ReviewerInvocationState;
   revision: number;
+  claimGeneration: number;
   claimedByPrincipalId?: string;
   claimedByEnrollmentId?: string;
+  claimedEnrollmentGeneration?: number;
   claimLeaseExpiresAt?: string;
   claimFencingToken?: string;
+  maxLifetimeAt?: string;
+  recoveryAttempts: number;
   externalExecutionId?: string;
   externalSessionUrl?: string;
   deliveryReceipt?: ReviewerInvocationDeliveryReceipt;
@@ -163,6 +298,7 @@ export interface ReviewerEventSubscription {
   principalId: string;
   connectorIdentity: string;
   enrollmentId: string;
+  enrollmentGeneration: number;
   eventType: ReviewerEventType;
   filter: {
     workspaceIds?: string[];
@@ -173,7 +309,7 @@ export interface ReviewerEventSubscription {
   signingSecretRef: string;
   verifiedAt?: string;
   expiresAt: string;
-  status: "active" | "expired" | "revoked";
+  status: "pending_verification" | "active" | "expired" | "revoked";
   createdAt: string;
   updatedAt: string;
 }
@@ -185,6 +321,10 @@ export const WATCHDOG_DEFAULTS = {
   scheduledPickupDeadlineMs: 2 * 60 * 60_000,
   /** Claimed review lease without progress. */
   claimLeaseMs: 15 * 60_000,
+  /** Absolute maximum lifetime for a single invocation (4h). */
+  maxInvocationLifetimeMs: 4 * 60 * 60_000,
+  /** Maximum cumulative claim duration before requiring escalation (2h). */
+  maxCumulativeClaimMs: 2 * 60 * 60_000,
 } as const;
 
 export function deriveInvocationMode(transport: ReviewerTransport): ReviewerInvocationMode {

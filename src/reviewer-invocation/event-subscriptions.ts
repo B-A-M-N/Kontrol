@@ -1,22 +1,30 @@
 /**
- * Durable MCP Events subscription authority & signed metadata-only delivery
- * (K-WAKE-009).
+ * Durable MCP Events Subscription Authority & Per-Recipient Delivery Tracking
+ * (K-WAKE-009, K-WAKE-R2-010).
  *
- * Implements `events/list`, `events/subscribe`, and `events/unsubscribe` backed
- * by `reviewer_event_subscriptions`. Signing secrets are kept in a dedicated
- * mode-0600 secret store file under `<stateDir>/reviewer-event-secrets.json`
- * (never in SQLite event payloads or diagnostics).
+ * Hardening guarantees:
+ * - Positive callback verification is MANDATORY (never optional). Unverified
+ *   subscriptions stay `pending_verification` and are never deliverable.
+ * - Enrollment authority is revalidated AFTER async callback challenge completes.
+ * - Subscription matching defaults to exact enrollment assignment and checks
+ *   enrollment generation + verifiedAt.
+ * - Per-recipient delivery receipts (`reviewer_event_deliveries`) prevent
+ *   re-sending to already-accepted subscribers when another subscriber fails.
+ * - `SubscriptionSecretStore` validates file permissions on reads and fails
+ *   closed on corrupted secret storage instead of silently returning `{}`.
  */
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import {
+  reviewerEventDeliveries,
   reviewerEventSubscriptions,
   type ReviewerEventSubscriptionRow,
 } from "../db/schema.js";
 import type { ExternalReviewerEnrollmentStore } from "./enrollment-store.js";
+import { safeOutboundPost, validateOutboundUrl, type OutboundHttpPolicy } from "./outbound-http-policy.js";
 import {
   SUPPORTED_REVIEWER_EVENT_TYPES,
   type ReviewerEventSubscription,
@@ -37,22 +45,22 @@ export const MCP_REVIEWER_EVENT_CATALOG: readonly EventCatalogEntry[] = [
   {
     eventType: "review.requested",
     description: "Authorized review handoff committed for an immutable worker submission.",
-    payloadFields: ["invocationId", "handoffId", "submissionId", "routeEpoch", "reviewEpoch", "workspaceId"],
+    payloadFields: ["eventId", "invocationId", "handoffId", "submissionId", "routeEpoch", "reviewEpoch", "workspaceId"],
   },
   {
     eventType: "reviewer.consultation.requested",
     description: "Worker requested reviewer clarification or consultation.",
-    payloadFields: ["invocationId", "workSessionId", "routeEpoch", "workspaceId"],
+    payloadFields: ["eventId", "invocationId", "workSessionId", "routeEpoch", "workspaceId"],
   },
   {
     eventType: "supervisor.decision.requested",
     description: "Semantic supervisor evaluation required for a supervised mission.",
-    payloadFields: ["invocationId", "workSessionId", "routeEpoch", "workspaceId"],
+    payloadFields: ["eventId", "invocationId", "workSessionId", "routeEpoch", "workspaceId"],
   },
   {
     eventType: "approval.attention_required",
     description: "Human policy approval is pending; notification only (never grants approval).",
-    payloadFields: ["invocationId", "workSessionId", "routeEpoch", "workspaceId"],
+    payloadFields: ["eventId", "invocationId", "workSessionId", "routeEpoch", "workspaceId"],
   },
 ] as const;
 
@@ -76,6 +84,7 @@ function rowToSubscription(row: ReviewerEventSubscriptionRow): ReviewerEventSubs
     principalId: row.principalId,
     connectorIdentity: row.connectorIdentity,
     enrollmentId: row.enrollmentId,
+    enrollmentGeneration: row.enrollmentGeneration ?? 1,
     eventType: row.eventType as ReviewerEventType,
     filter: parseFilter(row.filterJson),
     callbackUrl: row.callbackUrl,
@@ -88,7 +97,14 @@ function rowToSubscription(row: ReviewerEventSubscriptionRow): ReviewerEventSubs
   };
 }
 
-/** Protected mode-0600 signing secret store (separate from SQLite payloads). */
+export class SubscriptionSecretStoreError extends Error {
+  constructor(message: string, public readonly code: "insecure_permissions" | "corrupted_store") {
+    super(message);
+    this.name = "SubscriptionSecretStoreError";
+  }
+}
+
+/** Protected mode-0600 signing secret store (fails closed on permission or parse corruption). */
 export class SubscriptionSecretStore {
   private readonly filePath: string;
   private readonly memoryFallback = new Map<string, string>();
@@ -100,14 +116,29 @@ export class SubscriptionSecretStore {
   private readMap(): Record<string, string> {
     if (!this.filePath) return Object.fromEntries(this.memoryFallback.entries());
     if (!existsSync(this.filePath)) return {};
-    try {
-      const parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as unknown;
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, string>)
-        : {};
-    } catch {
-      return {};
+    const st = statSync(this.filePath);
+    if ((st.mode & 0o077) !== 0) {
+      throw new SubscriptionSecretStoreError(
+        `Secret store ${this.filePath} has overly permissive file mode (${(st.mode & 0o777).toString(8)}); expected 0600.`,
+        "insecure_permissions",
+      );
     }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(readFileSync(this.filePath, "utf8")) as unknown;
+    } catch (error) {
+      throw new SubscriptionSecretStoreError(
+        `Secret store ${this.filePath} is corrupted and cannot be parsed: ${error instanceof Error ? error.message : String(error)}`,
+        "corrupted_store",
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new SubscriptionSecretStoreError(
+        `Secret store ${this.filePath} has invalid top-level structure.`,
+        "corrupted_store",
+      );
+    }
+    return parsed as Record<string, string>;
   }
 
   private writeMap(map: Record<string, string>): void {
@@ -117,7 +148,7 @@ export class SubscriptionSecretStore {
       return;
     }
     mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
+    const tmp = `${this.filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
     writeFileSync(tmp, JSON.stringify(map, null, 2), { mode: 0o600 });
     renameSync(tmp, this.filePath);
     chmodSync(this.filePath, 0o600);
@@ -147,28 +178,18 @@ export class SubscriptionSecretStore {
 export function validateCallbackUrl(
   rawUrl: string,
   allowedHosts: readonly string[],
+  options?: { allowLoopbackHttp?: boolean },
 ): { ok: true; url: URL } | { ok: false; reason: string } {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return { ok: false, reason: "Invalid callbackUrl." };
-  }
-  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost"))) {
-    return { ok: false, reason: "Callback URL must use HTTPS (or loopback HTTP for local testing)." };
-  }
-  if (allowedHosts.length === 0) {
-    return { ok: false, reason: "Outbound event callbacks are disabled; no allowed callback hosts are configured." };
-  }
-  const hostAllowed = allowedHosts.includes("*") || allowedHosts.some((h) => h.toLowerCase() === parsed.hostname.toLowerCase());
-  if (!hostAllowed) {
-    return { ok: false, reason: `Callback host "${parsed.hostname}" is not in the configured egress allowlist.` };
-  }
-  return { ok: true, url: parsed };
+  const checked = validateOutboundUrl(rawUrl, {
+    allowedHosts,
+    allowLoopbackHttp: options?.allowLoopbackHttp ?? false,
+  });
+  return checked.ok ? { ok: true, url: checked.url } : { ok: false, reason: checked.reason };
 }
 
-export function signEventWebhookPayload(secret: string, timestamp: string, body: string): string {
-  return createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
+export function signEventWebhookPayload(secret: string, timestamp: string, body: string, eventId?: string): string {
+  const message = eventId ? `${timestamp}.${eventId}.${body}` : `${timestamp}.${body}`;
+  return createHmac("sha256", secret).update(message).digest("hex");
 }
 
 /**
@@ -179,8 +200,10 @@ export function signEventWebhookPayload(secret: string, timestamp: string, body:
 export function buildMetadataOnlyEventPayload(
   eventType: ReviewerEventType,
   invocation: ReviewerInvocation,
+  eventId?: string,
 ): Record<string, unknown> {
   return {
+    eventId: eventId ?? `evt_${invocation.id}_${invocation.routeEpoch}`,
     eventType,
     invocationId: invocation.id,
     ...(invocation.handoffId ? { handoffId: invocation.handoffId } : {}),
@@ -195,29 +218,71 @@ export function buildMetadataOnlyEventPayload(
   };
 }
 
+/** Default mandatory HTTP callback ownership challenge verifier (redirect-free). */
+export function createDefaultCallbackVerifier(
+  policy: OutboundHttpPolicy,
+  fetchImpl?: typeof fetch,
+): (url: string, challenge: string) => Promise<boolean> {
+  return async (url: string, challenge: string): Promise<boolean> => {
+    const res = await safeOutboundPost({
+      url,
+      policy,
+      headers: {
+        "content-type": "application/json",
+        "x-kontrol-challenge": challenge,
+      },
+      body: JSON.stringify({ type: "url_verification", challenge }),
+      fetchImpl,
+    });
+    if (!res.ok || res.status < 200 || res.status >= 300) return false;
+    try {
+      const json = JSON.parse(res.bodyText) as { challenge?: unknown };
+      return json.challenge === challenge;
+    } catch {
+      return res.bodyText.trim() === challenge;
+    }
+  };
+}
+
 export class ReviewerEventSubscriptionStore {
+  private readonly policy: OutboundHttpPolicy;
+  private readonly verifyCallbackFn: (url: string, challenge: string) => Promise<boolean>;
+
   constructor(
     private readonly db: DatabaseHandle,
     private readonly enrollments: ExternalReviewerEnrollmentStore,
     private readonly secrets: SubscriptionSecretStore,
     private readonly options: {
       allowedCallbackHosts?: readonly string[];
+      allowLoopbackHttp?: boolean;
       verifyCallback?: (url: string, challenge: string) => Promise<boolean>;
+      fetchImpl?: typeof fetch;
     } = {},
-  ) {}
+  ) {
+    this.policy = {
+      allowedHosts: options.allowedCallbackHosts ?? [],
+      allowLoopbackHttp: options.allowLoopbackHttp ?? false,
+    };
+    this.verifyCallbackFn = options.verifyCallback ?? createDefaultCallbackVerifier(this.policy, options.fetchImpl);
+  }
+
+  getOutboundPolicy(): OutboundHttpPolicy {
+    return this.policy;
+  }
 
   listCatalog(): readonly EventCatalogEntry[] {
     return MCP_REVIEWER_EVENT_CATALOG;
   }
 
-  listForPrincipal(principalId: string, connectorIdentity?: string): ReviewerEventSubscription[] {
-    const cond = connectorIdentity
-      ? and(
-          eq(reviewerEventSubscriptions.principalId, principalId),
-          eq(reviewerEventSubscriptions.connectorIdentity, connectorIdentity),
-        )
-      : eq(reviewerEventSubscriptions.principalId, principalId);
-    return this.db.db.select().from(reviewerEventSubscriptions).where(cond).all().map(rowToSubscription);
+  listForPrincipal(principalId: string, connectorIdentity?: string, enrollmentId?: string): ReviewerEventSubscription[] {
+    const conditions = [eq(reviewerEventSubscriptions.principalId, principalId)];
+    if (connectorIdentity?.trim()) {
+      conditions.push(eq(reviewerEventSubscriptions.connectorIdentity, connectorIdentity.trim()));
+    }
+    if (enrollmentId?.trim()) {
+      conditions.push(eq(reviewerEventSubscriptions.enrollmentId, enrollmentId.trim()));
+    }
+    return this.db.db.select().from(reviewerEventSubscriptions).where(and(...conditions)).all().map(rowToSubscription);
   }
 
   async subscribe(input: {
@@ -229,61 +294,75 @@ export class ReviewerEventSubscriptionStore {
     filter?: ReviewerEventSubscription["filter"];
     ttlSeconds?: number;
     now?: Date;
-  }): Promise<{ ok: true; subscription: ReviewerEventSubscription } | { ok: false; error: string }> {
+  }): Promise<{ ok: true; subscription: ReviewerEventSubscription; signingSecret: string } | { ok: false; error: string }> {
     if (!VALID_EVENT_TYPES.has(input.eventType)) {
       return { ok: false, error: `Unsupported eventType: ${String(input.eventType)}` };
     }
-    const authz = this.enrollments.authorize({
+    const authzBefore = this.enrollments.authorize({
       enrollmentId: input.enrollmentId,
       authenticatedPrincipalId: input.principalId,
       connectorIdentity: input.connectorIdentity,
       requiredCapability: "subscribe_events",
       now: input.now,
     });
-    if (!authz.ok) {
-      return { ok: false, error: authz.message };
+    if (!authzBefore.ok) {
+      return { ok: false, error: authzBefore.message };
     }
-    const urlCheck = validateCallbackUrl(input.callbackUrl, this.options.allowedCallbackHosts ?? []);
+    const urlCheck = validateOutboundUrl(input.callbackUrl, this.policy);
     if (!urlCheck.ok) {
       return { ok: false, error: urlCheck.reason };
     }
 
-    // Filter workspaces must be a subset of the enrollment's allowed workspaces.
     const requestedWorkspaces = input.filter?.workspaceIds ?? [];
     for (const wsId of requestedWorkspaces) {
-      if (!authz.enrollment.allowedWorkspaceIds.includes(wsId)) {
+      if (!authzBefore.enrollment.allowedWorkspaceIds.includes(wsId)) {
         return { ok: false, error: `Filter workspaceId "${wsId}" is outside enrollment scope.` };
       }
     }
 
-    // Callback verification challenge when verifier is configured
-    let verifiedAt: string | undefined;
-    if (this.options.verifyCallback) {
-      const challenge = `kontrol_verify_${randomBytes(16).toString("hex")}`;
-      const verified = await this.options.verifyCallback(urlCheck.url.href, challenge);
-      if (!verified) {
-        return { ok: false, error: "Callback verification challenge failed." };
-      }
-      verifiedAt = (input.now ?? new Date()).toISOString();
+    // K-WAKE-R2-010 A: Mandatory positive callback ownership verification.
+    const challenge = `kontrol_verify_${randomBytes(16).toString("hex")}`;
+    let verified = false;
+    try {
+      verified = await this.verifyCallbackFn(urlCheck.url.href, challenge);
+    } catch {
+      verified = false;
+    }
+    if (!verified) {
+      return { ok: false, error: "Callback verification challenge failed; subscription remains unverified and nondeliverable." };
     }
 
+    // Revalidate enrollment authority AFTER the async challenge completes!
     const now = input.now ?? new Date();
+    const authzAfter = this.enrollments.authorize({
+      enrollmentId: input.enrollmentId,
+      authenticatedPrincipalId: input.principalId,
+      connectorIdentity: input.connectorIdentity,
+      expectedGeneration: authzBefore.enrollment.generation,
+      requiredCapability: "subscribe_events",
+      now,
+    });
+    if (!authzAfter.ok) {
+      return { ok: false, error: `Enrollment authority changed during callback verification: ${authzAfter.message}` };
+    }
+
     const ttlMs = Math.max(60_000, Math.min((input.ttlSeconds ?? 86_400) * 1000, 30 * 86_400_000));
     const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
     const id = `evsub_${randomUUID()}`;
     const signingSecretRef = `evsec_${id}`;
-    this.secrets.issue(signingSecretRef);
+    const signingSecret = this.secrets.issue(signingSecretRef);
 
     this.db.db.insert(reviewerEventSubscriptions).values({
       id,
       principalId: input.principalId.trim(),
       connectorIdentity: input.connectorIdentity.trim(),
-      enrollmentId: authz.enrollment.id,
+      enrollmentId: authzAfter.enrollment.id,
+      enrollmentGeneration: authzAfter.enrollment.generation,
       eventType: input.eventType,
       filterJson: JSON.stringify(input.filter ?? {}),
       callbackUrl: urlCheck.url.href,
       signingSecretRef,
-      verifiedAt: verifiedAt ?? null,
+      verifiedAt: now.toISOString(),
       expiresAt,
       status: "active",
       createdAt: now.toISOString(),
@@ -293,14 +372,15 @@ export class ReviewerEventSubscriptionStore {
     const row = this.db.db.select().from(reviewerEventSubscriptions)
       .where(eq(reviewerEventSubscriptions.id, id))
       .get()!;
-    return { ok: true, subscription: rowToSubscription(row) };
+    return { ok: true, subscription: rowToSubscription(row), signingSecret };
   }
 
-  /** Idempotent owner-scoped unsubscribe. */
+  /** Idempotent owner/installation-scoped unsubscribe. */
   unsubscribe(input: {
     subscriptionId: string;
     principalId: string;
-    connectorIdentity?: string;
+    connectorIdentity: string;
+    enrollmentId?: string;
     now?: Date;
   }): { ok: true; unsubscribed: boolean; alreadyRevoked?: boolean } | { ok: false; error: string } {
     const row = this.db.db.select().from(reviewerEventSubscriptions)
@@ -312,8 +392,11 @@ export class ReviewerEventSubscriptionStore {
     if (row.principalId !== input.principalId.trim()) {
       return { ok: false, error: "Forbidden: subscription belongs to a different principal." };
     }
-    if (input.connectorIdentity?.trim() && row.connectorIdentity !== input.connectorIdentity.trim()) {
-      return { ok: false, error: "Forbidden: subscription belongs to a different connector." };
+    if (!input.connectorIdentity?.trim() || row.connectorIdentity !== input.connectorIdentity.trim()) {
+      return { ok: false, error: "Forbidden: subscription belongs to a different connector installation." };
+    }
+    if (input.enrollmentId?.trim() && row.enrollmentId !== input.enrollmentId.trim()) {
+      return { ok: false, error: "Forbidden: subscription belongs to a different enrollment." };
     }
     if (row.status === "revoked") {
       return { ok: true, unsubscribed: true, alreadyRevoked: true };
@@ -327,7 +410,7 @@ export class ReviewerEventSubscriptionStore {
     return { ok: true, unsubscribed: true };
   }
 
-  /** Find active, unexpired, enrollment-valid subscriptions matching an invocation. */
+  /** Find verified, active, unexpired, enrollment-matching subscriptions for an invocation. */
   findMatchingSubscriptions(
     eventType: ReviewerEventType,
     invocation: ReviewerInvocation,
@@ -344,6 +427,8 @@ export class ReviewerEventSubscriptionStore {
 
     const matched: ReviewerEventSubscription[] = [];
     for (const sub of rows) {
+      // K-WAKE-R2-010 A: Unverified subscriptions are NEVER deliverable.
+      if (!sub.verifiedAt) continue;
       if (Date.parse(sub.expiresAt) <= nowMs) {
         this.db.db.update(reviewerEventSubscriptions)
           .set({ status: "expired", updatedAt: now.toISOString() })
@@ -351,10 +436,15 @@ export class ReviewerEventSubscriptionStore {
           .run();
         continue;
       }
+      // K-WAKE-R2-010 C: Default to exact assigned enrollment matching.
+      if (invocation.enrollmentId && sub.enrollmentId !== invocation.enrollmentId) {
+        continue;
+      }
       const authz = this.enrollments.authorize({
         enrollmentId: sub.enrollmentId,
         authenticatedPrincipalId: sub.principalId,
         connectorIdentity: sub.connectorIdentity,
+        expectedGeneration: sub.enrollmentGeneration,
         workspaceId: invocation.workspaceSessionId,
         routeId: invocation.routeId,
         requiredCapability: "subscribe_events",
@@ -367,6 +457,73 @@ export class ReviewerEventSubscriptionStore {
       matched.push(sub);
     }
     return matched;
+  }
+
+  // ---- K-WAKE-R2-010 F: Per-recipient delivery receipts ----
+
+  getAcceptedSubscriptionIds(invocationId: string, eventId: string): Set<string> {
+    const rows = this.db.sqlite.prepare(`
+      select subscription_id as subscriptionId
+        from reviewer_event_deliveries
+       where invocation_id = ? and event_id = ? and state = 'accepted'
+    `).all(invocationId, eventId) as Array<{ subscriptionId: string }>;
+    return new Set(rows.map((r) => r.subscriptionId));
+  }
+
+  recordRecipientDelivery(input: {
+    invocationId: string;
+    subscriptionId: string;
+    eventId: string;
+    eventType: ReviewerEventType;
+    state: "reserved" | "dispatch_boundary_crossed" | "accepted" | "failed" | "uncertain";
+    httpStatus?: number;
+    errorCode?: string;
+    errorReason?: string;
+    now?: Date;
+  }): void {
+    const nowIso = (input.now ?? new Date()).toISOString();
+    const existing = this.db.sqlite.prepare(`
+      select id, attempts from reviewer_event_deliveries
+       where invocation_id = ? and subscription_id = ? and event_id = ?
+       limit 1
+    `).get(input.invocationId, input.subscriptionId, input.eventId) as { id?: string; attempts?: number } | undefined;
+
+    if (existing?.id) {
+      this.db.sqlite.prepare(`
+        update reviewer_event_deliveries
+           set state = ?,
+               http_status = coalesce(?, http_status),
+               error_code = ?,
+               error_reason = ?,
+               attempts = attempts + case when ? = 'dispatch_boundary_crossed' then 1 else 0 end,
+               updated_at = ?
+         where id = ?
+      `).run(
+        input.state,
+        input.httpStatus ?? null,
+        input.errorCode ?? null,
+        input.errorReason ?? null,
+        input.state,
+        nowIso,
+        existing.id,
+      );
+      return;
+    }
+
+    this.db.db.insert(reviewerEventDeliveries).values({
+      id: `evdlv_${randomUUID()}`,
+      invocationId: input.invocationId,
+      subscriptionId: input.subscriptionId,
+      eventId: input.eventId,
+      eventType: input.eventType,
+      state: input.state,
+      httpStatus: input.httpStatus ?? null,
+      errorCode: input.errorCode ?? null,
+      errorReason: input.errorReason ?? null,
+      attempts: 1,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }).run();
   }
 
   getSigningSecret(ref: string): string | undefined {

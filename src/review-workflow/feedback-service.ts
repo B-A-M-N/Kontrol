@@ -9,14 +9,11 @@
 import type { EventStoreEvent } from "../event-log.js";
 import type { ReviewHandoff } from "../review-handoff/route-store.js";
 import { commitPreparedWorkSessionHandoff } from "../work-session-handoff/service.js";
+import type { InvocationSettlementReceipt } from "../reviewer-invocation/types.js";
+import { recordInvocationSettlementReceiptTx, settleInvocationInFeedbackTx, type SettledInvocationTxState } from "./invocation-settlement-tx.js";
 import { validateFeedbackPreflight } from "./feedback-validation.js";
 import { requireCurrentReviewClaim } from "./review-claim-authority.js";
-import {
-  WorkflowError,
-  type ProvideFeedbackInput,
-  type ProvideFeedbackResult,
-  type ReviewWorkflowDeps,
-} from "./types.js";
+import { WorkflowError, type ProvideFeedbackInput, type ProvideFeedbackResult, type ReviewWorkflowDeps } from "./types.js";
 import { approvalLeaseBlock, withWorkspaceBoundary } from "./workspace-boundary.js";
 
 export function createFeedbackService(deps: ReviewWorkflowDeps) {
@@ -26,6 +23,7 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
     continuationManager,
     agentRegistry,
     db,
+    workspaces,
     missionLedger,
     dispatchOutbox,
     reviewRoutes,
@@ -62,6 +60,8 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
 
       let committedHandoff: ReviewHandoff | undefined;
       let settledFreshTargets: Array<{ profileId: string; targetId: string }> = [];
+      let settledInvocation: SettledInvocationTxState | undefined;
+
       const validatedClaim = requireCurrentReviewClaim(
         {
           reviewRoutes,
@@ -76,6 +76,16 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
         },
         (message, code, status) => new WorkflowError(message, code, status),
       );
+
+      // K-WAKE-R2-007 & K-WAKE-R3-010: Revalidate external reviewer invocation authority
+      // AND exact canonical resource binding INSIDE the SQLite commit transaction.
+      if (input.invocationSettlement) {
+        settledInvocation = settleInvocationInFeedbackTx({
+          db, reviewRoutes, workspaces, invocationSettlement: input.invocationSettlement,
+          reviewerPrincipalId: input.reviewerPrincipalId, sessionId: input.sessionId,
+          submissionId: input.submissionId, reviewEpoch: currentPending.reviewEpoch, verdict: input.verdict, validatedClaim,
+        });
+      }
       if (validatedClaim && reviewRoutes) {
         committedHandoff = reviewRoutes.markHandoffStatus({
           handoffId: validatedClaim.handoff.id,
@@ -100,6 +110,20 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
         reviewerId: input.reviewerId,
         completionReportSha256: input.completionReportSha256,
       });
+
+      let settlementReceipt: InvocationSettlementReceipt | undefined;
+      if (input.invocationSettlement && settledInvocation) {
+        settlementReceipt = recordInvocationSettlementReceiptTx({
+          settled: settledInvocation,
+          invocationSettlement: input.invocationSettlement,
+          submissionId: input.submissionId,
+          reviewEpoch: currentPending.reviewEpoch,
+          feedbackId: feedback.id,
+          verdict: input.verdict,
+          actorKind: input.actorKind,
+          committedHandoff,
+        });
+      }
 
       const correlatedRun = agentRegistry.getRunByWorkSessionId(input.sessionId);
       if (correlatedRun) {
@@ -235,6 +259,7 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
         committedHandoff,
         committedWorkerHandoff,
         settledFreshTargets,
+        settlementReceipt,
       };
     })();
     eventStore.publishEvents(publishQueue);
@@ -247,12 +272,14 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
       status: nextStatus,
       verdict: input.verdict,
       submissionId: input.submissionId,
+      feedbackId: result.feedback.id,
       runId: result.correlatedRun?.runId,
       continuationId: result.continuationId,
       feedbackEventId: result.feedbackEvent.id,
       handoffId: result.committedHandoff?.id,
       handoffRevision: result.committedHandoff?.revision,
       handoffStatus: result.committedHandoff?.status,
+      ...(result.settlementReceipt ? { settlementReceipt: result.settlementReceipt } : {}),
       ...(result.committedWorkerHandoff ? { workerHandoff: result.committedWorkerHandoff } : {}),
     };
   }

@@ -21,7 +21,9 @@ export const WEBUI_SUBJECT_KEYS = [
   "buildId", "toolSurfaceVersion", "provider", "conversationMode", "settlementMode",
   "returnPathPrincipalId", "connectorIdentity", "browserProfileId", "browserAuthRevision",
   "webuiProjectBindingId", "webuiProjectBindingRevision", "managedContextSha256",
-  "invocationMode", "transportVersion", "enrollmentGeneration", "reviewerCatalogFingerprint",
+  "enrollmentId", "invocationMode", "transportVersion", "enrollmentGeneration",
+  "credentialGeneration", "transportConfigId", "transportConfigRevision",
+  "reviewerCatalogFingerprint", "cloudEgressPolicyVersion", "protocol",
 ] as const;
 
 export const HERMES_SUBJECT_KEYS = [
@@ -49,10 +51,16 @@ export interface WebUiSubjectMaterial {
   webuiProjectBindingId?: string;
   webuiProjectBindingRevision?: string;
   managedContextSha256?: string;
+  enrollmentId?: string;
   invocationMode?: string;
   transportVersion?: string;
   enrollmentGeneration?: number;
+  credentialGeneration?: number;
+  transportConfigId?: string;
+  transportConfigRevision?: string;
   reviewerCatalogFingerprint?: string;
+  cloudEgressPolicyVersion?: string;
+  protocol?: string;
 }
 
 export function normalizeWebUiSubjectMaterial(material: WebUiSubjectMaterial): Record<string, string> {
@@ -72,10 +80,16 @@ export function normalizeWebUiSubjectMaterial(material: WebUiSubjectMaterial): R
     webuiProjectBindingId: material.webuiProjectBindingId,
     webuiProjectBindingRevision: material.webuiProjectBindingRevision,
     managedContextSha256: material.managedContextSha256,
+    ...(material.enrollmentId?.trim() ? { enrollmentId: material.enrollmentId.trim() } : {}),
     ...(material.invocationMode?.trim() ? { invocationMode: material.invocationMode.trim() } : {}),
     ...(material.transportVersion?.trim() ? { transportVersion: material.transportVersion.trim() } : {}),
     ...(material.enrollmentGeneration !== undefined ? { enrollmentGeneration: material.enrollmentGeneration } : {}),
+    ...(material.credentialGeneration !== undefined ? { credentialGeneration: material.credentialGeneration } : {}),
+    ...(material.transportConfigId?.trim() ? { transportConfigId: material.transportConfigId.trim() } : {}),
+    ...(material.transportConfigRevision?.trim() ? { transportConfigRevision: material.transportConfigRevision.trim() } : {}),
     ...(material.reviewerCatalogFingerprint?.trim() ? { reviewerCatalogFingerprint: material.reviewerCatalogFingerprint.trim() } : {}),
+    ...(material.cloudEgressPolicyVersion?.trim() ? { cloudEgressPolicyVersion: material.cloudEgressPolicyVersion.trim() } : {}),
+    ...(material.protocol?.trim() ? { protocol: material.protocol.trim() } : {}),
   };
   return Object.fromEntries(
     Object.entries(raw)
@@ -221,18 +235,33 @@ export function deriveHandoffSubjectFingerprint(input: {
  *   4. Resolve `browserAuthRevision` from `review_browser_provider_auth` for
  *      `(browserProfileId, provider)` (with legacy `review_browser_profiles`
  *      fallback for `chatgpt` only). */
+export const EXTERNAL_REVIEWER_TRANSPORT_VERSION = "external-reviewer-transport:v2";
+
+export function computeExternalReviewerCatalogFingerprint(toolNames: Iterable<string>): string {
+  const sorted = [...new Set(toolNames)].sort();
+  return createHash("sha256")
+    .update(JSON.stringify({ version: 2, tools: sorted }))
+    .digest("hex")
+    .slice(0, 16);
+}
+
 export function readCurrentWebUiSubjectMaterial(
   sqlite: Database.Database,
   input: {
     buildId: string;
     toolSurfaceVersion: string;
     provider?: string;
-    conversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
+    conversationMode?: "isolated_review" | "isolated_invocation" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
     settlementMode?: "reviewer_only" | "delivery_scoped_client";
     returnPathPrincipalId?: string;
     connectorIdentity?: string;
     configuredProfileId?: string;
     workspaceSessionId?: string;
+    enrollmentId?: string;
+    invocationMode?: string;
+    transportVersion?: string;
+    enrollmentGeneration?: number;
+    reviewerCatalogFingerprint?: string;
   },
 ): WebUiSubjectMaterial {
   const provider = input.provider?.trim().toLowerCase() || "chatgpt";
@@ -364,17 +393,102 @@ export function readCurrentWebUiSubjectMaterial(
   }
 
   const effectiveSettlementMode = input.settlementMode;
-  const effectiveReturnPathPrincipalId = input.returnPathPrincipalId?.trim() || undefined;
-  const effectiveConnectorIdentity = input.connectorIdentity?.trim() || undefined;
+  let effectiveReturnPathPrincipalId = input.returnPathPrincipalId?.trim() || undefined;
+  let effectiveConnectorIdentity = input.connectorIdentity?.trim() || undefined;
+  let effectiveInvocationMode = input.invocationMode?.trim() || undefined;
+  let effectiveTransportVersion = input.transportVersion?.trim() || undefined;
+  let effectiveEnrollmentId = input.enrollmentId?.trim() || undefined;
+  let effectiveEnrollmentGeneration = input.enrollmentGeneration;
+  let effectiveCredentialGeneration: number | undefined;
+  let effectiveTransportConfigId: string | undefined;
+  let effectiveTransportConfigRevision: string | undefined;
+  let effectiveCatalogFingerprint = input.reviewerCatalogFingerprint?.trim() || undefined;
+  let effectiveCloudEgressPolicyVersion: string | undefined;
+  let effectiveProvider = provider;
+
+  // K-WAKE-R2-020 & K-WAKE-R4-022: Populate live external reviewer installation
+  // identity (enrollmentId, generation, credentialGeneration, transportConfigId/revision,
+  // actual restricted catalog fingerprint, cloudEgressPolicyVersion) so any change
+  // automatically invalidates incompatible qualification receipts.
+  if (effectiveEnrollmentId) {
+    effectiveCloudEgressPolicyVersion = "cloud-egress:v1";
+    try {
+      const enr = sqlite.prepare(`
+        select provider, invocation_mode, transport, generation, credential_generation,
+               transport_config_id, reviewer_principal_id, connector_identity
+          from external_reviewer_enrollments
+         where id = ?
+         limit 1
+      `).get(effectiveEnrollmentId) as {
+        provider?: string;
+        invocation_mode?: string;
+        transport?: string;
+        generation?: number;
+        credential_generation?: number;
+        transport_config_id?: string | null;
+        reviewer_principal_id?: string;
+        connector_identity?: string;
+      } | undefined;
+      if (enr) {
+        effectiveProvider = enr.provider?.trim().toLowerCase() || effectiveProvider;
+        effectiveInvocationMode = effectiveInvocationMode ?? enr.invocation_mode ?? undefined;
+        effectiveTransportVersion = effectiveTransportVersion ?? `${enr.transport ?? "external"}:${EXTERNAL_REVIEWER_TRANSPORT_VERSION}`;
+        effectiveEnrollmentGeneration = effectiveEnrollmentGeneration ?? enr.generation;
+        effectiveCredentialGeneration = enr.credential_generation;
+        effectiveReturnPathPrincipalId = effectiveReturnPathPrincipalId ?? enr.reviewer_principal_id ?? undefined;
+        effectiveConnectorIdentity = effectiveConnectorIdentity ?? enr.connector_identity ?? undefined;
+        if (enr.transport_config_id) {
+          effectiveTransportConfigId = enr.transport_config_id;
+          try {
+            const cfgRow = sqlite.prepare(
+              "select updated_at as updatedAt, status from reviewer_transport_configs where id = ? limit 1",
+            ).get(enr.transport_config_id) as { updatedAt?: string; status?: string } | undefined;
+            if (cfgRow?.updatedAt) {
+              effectiveTransportConfigRevision = `${cfgRow.status ?? "active"}:${cfgRow.updatedAt}`;
+            }
+          } catch { /* minimal fixture */ }
+        }
+      }
+    } catch {
+      // Minimal test fixture without external_reviewer_enrollments table.
+    }
+    if (!effectiveCatalogFingerprint) {
+      effectiveCatalogFingerprint = computeExternalReviewerCatalogFingerprint([
+        "claim_next_review",
+        "claim_review_invocation",
+        "renew_review_claim",
+        "release_review_claim",
+        "get_review_packet",
+        "get_review_submission",
+        "read_review_snapshot",
+        "submit_review_verdict",
+        "report_review_blocker",
+        "resolve_consultation",
+        "submit_invocation_supervisor_decision",
+        "acknowledge_approval_notice",
+      ]);
+    }
+  } else if (effectiveInvocationMode && !effectiveTransportVersion) {
+    effectiveTransportVersion = `${effectiveInvocationMode}:${EXTERNAL_REVIEWER_TRANSPORT_VERSION}`;
+  }
 
   return {
     buildId: input.buildId,
     toolSurfaceVersion: input.toolSurfaceVersion,
-    provider,
+    provider: effectiveProvider,
     ...(input.conversationMode ? { conversationMode: input.conversationMode } : {}),
     ...(effectiveSettlementMode ? { settlementMode: effectiveSettlementMode } : {}),
     ...(effectiveReturnPathPrincipalId ? { returnPathPrincipalId: effectiveReturnPathPrincipalId } : {}),
     ...(effectiveConnectorIdentity ? { connectorIdentity: effectiveConnectorIdentity } : {}),
+    ...(effectiveEnrollmentId ? { enrollmentId: effectiveEnrollmentId } : {}),
+    ...(effectiveInvocationMode ? { invocationMode: effectiveInvocationMode } : {}),
+    ...(effectiveTransportVersion ? { transportVersion: effectiveTransportVersion } : {}),
+    ...(effectiveEnrollmentGeneration !== undefined ? { enrollmentGeneration: effectiveEnrollmentGeneration } : {}),
+    ...(effectiveCredentialGeneration !== undefined ? { credentialGeneration: effectiveCredentialGeneration } : {}),
+    ...(effectiveTransportConfigId ? { transportConfigId: effectiveTransportConfigId } : {}),
+    ...(effectiveTransportConfigRevision ? { transportConfigRevision: effectiveTransportConfigRevision } : {}),
+    ...(effectiveCatalogFingerprint ? { reviewerCatalogFingerprint: effectiveCatalogFingerprint } : {}),
+    ...(effectiveCloudEgressPolicyVersion ? { cloudEgressPolicyVersion: effectiveCloudEgressPolicyVersion } : {}),
     browserProfileId,
     browserAuthRevision,
     webuiProjectBindingId,

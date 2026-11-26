@@ -38,7 +38,12 @@ export function resolveWebUiSubjectMaterialForContext(input: {
   context: EffectiveQualificationContext;
   candidateWorkspaceSessionId?: string;
   candidateProvider?: string;
-  candidateConversationMode?: WebUiConversationMode;
+  candidateConversationMode?: WebUiConversationMode | "isolated_invocation";
+  enrollmentId?: string;
+  invocationMode?: string;
+  transportVersion?: string;
+  enrollmentGeneration?: number;
+  reviewerCatalogFingerprint?: string;
 }) {
   let targetWs = input.context.workspaceSessionId;
   if (!targetWs && input.candidateWorkspaceSessionId) {
@@ -68,6 +73,11 @@ export function resolveWebUiSubjectMaterialForContext(input: {
       : {}),
     configuredProfileId: input.context.configuredProfileId,
     workspaceSessionId: targetWs,
+    ...(input.enrollmentId ? { enrollmentId: input.enrollmentId } : {}),
+    ...(input.invocationMode ? { invocationMode: input.invocationMode } : {}),
+    ...(input.transportVersion ? { transportVersion: input.transportVersion } : {}),
+    ...(input.enrollmentGeneration !== undefined ? { enrollmentGeneration: input.enrollmentGeneration } : {}),
+    ...(input.reviewerCatalogFingerprint ? { reviewerCatalogFingerprint: input.reviewerCatalogFingerprint } : {}),
   });
 }
 

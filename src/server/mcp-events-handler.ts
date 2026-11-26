@@ -1,7 +1,14 @@
 /**
- * MCP Events JSON-RPC handler (`events/list`, `events/subscribe`,
- * `events/unsubscribe`) shared by both stateful (`mcp-http.ts`) and stateless
- * (`stateless-handler.ts`) MCP HTTP paths (K-WAKE-009).
+ * Hardened MCP Events JSON-RPC handler (`events/list`, `events/subscribe`,
+ * `events/unsubscribe`) shared by stateful and stateless MCP HTTP paths
+ * (K-WAKE-009, K-WAKE-R2-010).
+ *
+ * Security invariants:
+ * - Connector identity is derived EXCLUSIVELY from server-authenticated
+ *   `connectionContext.connectorIdentity` — never caller parameters.
+ * - `events/list` and `events/unsubscribe` are scoped to the authenticated
+ *   principal + connector installation (+ bound enrollment when present).
+ * - Callback verification is mandatory on `events/subscribe` (redirect-free).
  */
 import type { Request, Response } from "express";
 import type { ConnectionContext } from "../mcp/workspace-server.js";
@@ -23,10 +30,6 @@ export function isMcpEventsMethod(method: unknown): method is "events/list" | "e
   return typeof method === "string" && MCP_EVENTS_METHODS.has(method);
 }
 
-/**
- * Handle `events/list`, `events/subscribe`, or `events/unsubscribe`.
- * Returns `true` if the request was handled (response written), `false` otherwise.
- */
 export async function maybeHandleMcpEventsRpc(input: {
   deps: McpHttpDeps;
   req: Request;
@@ -53,11 +56,16 @@ export async function maybeHandleMcpEventsRpc(input: {
     return true;
   }
   const principalId = connectionContext.authenticatedPrincipalId?.trim() ?? "";
-  if (!principalId) {
+  const connectorIdentity = connectionContext.connectorIdentity?.trim() ?? "";
+  const serverEnrollmentId = connectionContext.externalEnrollmentId?.trim() ?? "";
+  if (!principalId || !connectorIdentity || !serverEnrollmentId) {
     res.status(403).json({
       jsonrpc: "2.0",
       id,
-      error: { code: -32003, message: `Forbidden: authenticated principal is required for "${method}".` },
+      error: {
+        code: -32003,
+        message: `Forbidden: server-authenticated external reviewer enrollment, principal, and connector identity are required for "${method}".`,
+      },
     });
     return true;
   }
@@ -72,24 +80,48 @@ export async function maybeHandleMcpEventsRpc(input: {
   }
 
   const enrollments = new ExternalReviewerEnrollmentStore(db);
+  const authEnrollment = enrollments.get(serverEnrollmentId);
+  if (
+    !authEnrollment
+    || authEnrollment.status !== "active"
+    || authEnrollment.reviewerPrincipalId !== principalId
+    || authEnrollment.connectorIdentity !== connectorIdentity
+    || authEnrollment.transport !== "mcp_events"
+    || !authEnrollment.capabilities.includes("subscribe_events")
+    || (authEnrollment.expiresAt && Date.now() >= Date.parse(authEnrollment.expiresAt))
+  ) {
+    res.status(403).json({
+      jsonrpc: "2.0",
+      id,
+      error: {
+        code: -32003,
+        message: `Forbidden: authenticated enrollment "${serverEnrollmentId}" is not active or not authorized for MCP Events.`,
+      },
+    });
+    return true;
+  }
   const secrets = new SubscriptionSecretStore(deps.config.stateDir);
   const allowedHosts = deps.config.webhookAllowedHosts ?? [];
   const store = new ReviewerEventSubscriptionStore(db, enrollments, secrets, {
     allowedCallbackHosts: allowedHosts,
+    // Production strictly requires HTTPS; loopback HTTP is never enabled on live HTTP ingress.
+    allowLoopbackHttp: false,
   });
 
   if (method === "events/list") {
-    const subscriptions = store.listForPrincipal(principalId).map((sub) => ({
-      id: sub.id,
-      enrollmentId: sub.enrollmentId,
-      eventType: sub.eventType,
-      filter: sub.filter,
-      callbackUrl: sub.callbackUrl,
-      status: sub.status,
-      expiresAt: sub.expiresAt,
-      createdAt: sub.createdAt,
-      // signingSecretRef / secret material is intentionally never returned
-    }));
+    const subscriptions = store
+      .listForPrincipal(principalId, connectorIdentity, connectionContext.externalEnrollmentId)
+      .map((sub) => ({
+        id: sub.id,
+        enrollmentId: sub.enrollmentId,
+        eventType: sub.eventType,
+        filter: sub.filter,
+        callbackUrl: sub.callbackUrl,
+        verifiedAt: sub.verifiedAt,
+        status: sub.status,
+        expiresAt: sub.expiresAt,
+        createdAt: sub.createdAt,
+      }));
     res.status(200).json({
       jsonrpc: "2.0",
       id,
@@ -104,12 +136,28 @@ export async function maybeHandleMcpEventsRpc(input: {
   const params = (body?.params && typeof body.params === "object" ? body.params : {}) as Record<string, unknown>;
 
   if (method === "events/subscribe") {
-    const enrollmentId = typeof params.enrollmentId === "string" ? params.enrollmentId.trim() : "";
+    // K-WAKE-R4-007: Require server-authenticated enrollment identity; never fall back to request params!
+    const serverEnrollmentId = connectionContext.externalEnrollmentId?.trim();
+    const requestedEnrollmentId = typeof params.enrollmentId === "string" ? params.enrollmentId.trim() : "";
+    if (!serverEnrollmentId) {
+      res.status(403).json({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32003, message: "Forbidden: events/subscribe requires a server-authenticated external reviewer enrollment." },
+      });
+      return true;
+    }
+    if (requestedEnrollmentId && serverEnrollmentId !== requestedEnrollmentId) {
+      res.status(403).json({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32003, message: "Forbidden: requested enrollmentId does not match authenticated enrollment." },
+      });
+      return true;
+    }
+    const enrollmentId = serverEnrollmentId;
     const eventType = typeof params.eventType === "string" ? params.eventType.trim() : "";
     const callbackUrl = typeof params.callbackUrl === "string" ? params.callbackUrl.trim() : "";
-    const connectorIdentity = typeof params.connectorIdentity === "string" && params.connectorIdentity.trim()
-      ? params.connectorIdentity.trim()
-      : (connectionContext.connectorIdentity ?? "mcp-events");
     const ttlSeconds = typeof params.ttlSeconds === "number" ? params.ttlSeconds : undefined;
     const filter = params.filter && typeof params.filter === "object"
       ? params.filter as { workspaceIds?: string[]; routeIds?: string[] }
@@ -149,7 +197,12 @@ export async function maybeHandleMcpEventsRpc(input: {
         eventType: subscribed.subscription.eventType,
         enrollmentId: subscribed.subscription.enrollmentId,
         status: subscribed.subscription.status,
+        verifiedAt: subscribed.subscription.verifiedAt,
         expiresAt: subscribed.subscription.expiresAt,
+        // One-time negotiated signing secret for the receiving host to verify HMAC-SHA256 signatures.
+        signingSecret: subscribed.signingSecret,
+        signatureAlgorithm: "hmac-sha256",
+        signatureInputFormat: "{timestamp}.{eventId}.{rawBody}",
       },
     });
     return true;
@@ -165,7 +218,12 @@ export async function maybeHandleMcpEventsRpc(input: {
     });
     return true;
   }
-  const unsub = store.unsubscribe({ subscriptionId, principalId });
+  const unsub = store.unsubscribe({
+    subscriptionId,
+    principalId,
+    connectorIdentity,
+    enrollmentId: connectionContext.externalEnrollmentId,
+  });
   if (!unsub.ok) {
     res.status(403).json({
       jsonrpc: "2.0",

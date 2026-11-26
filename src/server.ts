@@ -90,6 +90,7 @@ import { createScheduledJobStore } from "./scheduling/scheduled-job-store.js";
 import { createReviewRouteStore } from "./review-handoff/route-store.js";
 import { createReviewThreadStore } from "./review-thread/thread-store.js";
 import { createReviewerJobStore } from "./review-thread/reviewer-job-store.js";
+import { mountReviewerAdminRoutes } from "./server/reviewer-admin-routes.js";
 import { createReviewerInvocationDispatcher } from "./reviewer-invocation/dispatcher.js";
 import { createReviewerInvocationBroker } from "./reviewer-invocation/broker.js";
 import { ReviewerInvocationStore } from "./reviewer-invocation/invocation-store.js";
@@ -352,7 +353,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   };
   const workspaceAppResources = createWorkspaceAppResourceServer(config, workspaceAppResourceMetrics, mcpResourceAdmission);
   const serveWorkspaceAppResource = workspaceAppResources.serve;
-  const { oauthEnabled, oauthProvider, bearerAuth, resourceServerUrl, oauthRouter } = deriveAuth(config);
+  const { oauthEnabled, oauthProvider, bearerAuth, publicBearerAuth, resourceServerUrl, oauthRouter } = deriveAuth(config);
   const { app } = createHttpApp({ config, oauthProvider, resourceServerUrl, bearerAuth, oauthRouter });
   // ONE shared DB handle for every manager + the review workflow service, so the
   // workflow can commit state + event log in a SINGLE transaction (P1 #15).
@@ -363,6 +364,26 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     expectedSchemaVersion: deploymentContext.expectedSchemaVersion,
     expectedBuildId: deploymentContext.expectedBuildId ?? (buildMeta.buildId ? brandBuildId(buildMeta.buildId) : undefined),
     stateAccess: config.stateAccess,
+  });
+  // K-WAKE-R4-005 & R4-006: Owner-only local HTTP routes for credential exchange
+  // redemption and scoped transport credential provisioning (never mounted on public listener).
+  app.use("/api/reviewer", express.json({ limit: 64 * 1024 }));
+  mountReviewerAdminRoutes(app, {
+    db,
+    config,
+    authenticateOwner: (req) => {
+      const providedSecret = req.header("x-kontrol-reviewer-secret")?.trim() ?? "";
+      const expectedSecret = config.tunnelReviewerSecret?.trim() || config.acpReviewerSecret?.trim() || "";
+      if (providedSecret && expectedSecret && providedSecret.length === expectedSecret.length) {
+        const a = Buffer.from(providedSecret, "utf8");
+        const b = Buffer.from(expectedSecret, "utf8");
+        if (timingSafeEqual(a, b)) {
+          const principalId = req.header("x-kontrol-principal-id")?.trim() || "owner";
+          return { principalId };
+        }
+      }
+      return undefined;
+    },
   });
   const goalStore = createGoalStore(db);
   if (config.peer) restorePeerWorktreeOwners(config.stateDir);
@@ -638,6 +659,25 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       if (typeof payload.approvalId === "string") approvalAttentionDispatcher?.settle(payload.approvalId);
       return;
     }
+    if (
+      event.type === "policy.approval_resolved"
+      || event.type === "approval.resolved"
+      || event.type === "policy.approval_expired"
+      || event.type === "approval.expired"
+      || event.type === "policy.approval_cancelled"
+      || event.type === "approval.cancelled"
+    ) {
+      const payload = (event.payload ?? {}) as Record<string, unknown>;
+      const resolvedApprovalId = typeof payload.approvalId === "string" ? payload.approvalId : undefined;
+      if (resolvedApprovalId) {
+        try {
+          new ReviewerInvocationStore(db).cancelForResource("approval_notice", resolvedApprovalId);
+        } catch {
+          // Best-effort fencing of obsolete approval-notice invocations.
+        }
+      }
+      return;
+    }
     if (event.type !== "policy.approval_requested" && event.type !== "approval.requested") return;
     const payload = (event.payload ?? {}) as Record<string, unknown>;
     const approvalId = typeof payload.approvalId === "string" ? payload.approvalId : undefined;
@@ -655,6 +695,31 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     try {
       const route = reviewRoutes.getRouteBySession(workSessionId);
       if (!route || route.status !== "active") return;
+      // K-WAKE-R4-004: External reviewer approval-notice admission runs BEFORE
+      // browser-thread requirements so CDP-free external routes receive notices
+      // with canonical approvalId + resourceRevision.
+      if (route.reviewerTransport && !["mcp_app", "native_cdp", "manual"].includes(route.reviewerTransport)) {
+        createReviewerInvocationBroker({
+          db,
+          invocations: new ReviewerInvocationStore(db),
+          dispatchOutbox,
+        }).enqueue({
+          routeId: route.id,
+          routeEpoch: route.routeEpoch,
+          resourceKind: "approval_notice",
+          resourceId: approvalId,
+          resourceRevision: 1,
+          workSessionId,
+          workspaceSessionId,
+          protocol: "kontrol.human-approval-notice.v1",
+          purpose: "human_approval_notice",
+          enrollmentId: route.enrollmentId,
+          invocationMode: route.invocationMode ?? deriveInvocationMode(route.reviewerTransport),
+          transport: route.reviewerTransport,
+          contextPolicy: route.contextPolicy ?? deriveContextPolicyFromRouteMode(route.mode),
+        });
+        return;
+      }
       const thread = reviewThreads.getForRoute(route.id, route.routeEpoch);
       if (!thread || thread.status !== "active") return;
       const queued = reviewThreads.queueHumanApprovalNotice({
@@ -693,23 +758,6 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
               revision: queued.revision,
               conversationPolicy: route.mode === "pinned_conversation" ? "pinned" : "fresh",
             },
-          });
-        } else if (route.reviewerTransport && !["mcp_app", "native_cdp", "manual"].includes(route.reviewerTransport)) {
-          // K-WAKE-015: Notification-only approval notice; never grants autonomous approval authority.
-          createReviewerInvocationBroker({
-            invocations: new ReviewerInvocationStore(db),
-            dispatchOutbox,
-          }).enqueue({
-            routeId: route.id,
-            routeEpoch: route.routeEpoch,
-            workSessionId,
-            workspaceSessionId,
-            protocol: "kontrol.human-approval-notice.v1",
-            purpose: "human_approval_notice",
-            enrollmentId: route.enrollmentId,
-            invocationMode: route.invocationMode ?? deriveInvocationMode(route.reviewerTransport),
-            transport: route.reviewerTransport,
-            contextPolicy: route.contextPolicy ?? deriveContextPolicyFromRouteMode(route.mode),
           });
         }
       }
@@ -1291,7 +1339,12 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   // and resource URL as the owner listener — never a second provider.
   let publicApp: import("express").Express | undefined;
   if (config.publicMcp) {
-    const publicMcpDeps: McpHttpDeps = { ...mcpHttpDeps, publicListener: () => true };
+    const publicMcpDeps: McpHttpDeps = {
+      ...mcpHttpDeps,
+      publicListener: () => true,
+      bearerAuth: () => publicBearerAuth,
+      oauthEnabled: () => true,
+    };
     // P0-04 wiring: the trusted-proxy policy derives ONCE at startup from the
     // enabled owner_public profiles TARGETING the public OAuth listener
     // (F3-C: a secure_tunnel_listener profile's relay peers must never become
@@ -1306,7 +1359,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       config,
       oauthProvider: oauthProvider!,
       resourceServerUrl: resourceServerUrl!,
-      bearerAuth: bearerAuth!,
+      bearerAuth: publicBearerAuth!,
       // F2-A: the public app builds its OWN OAuth router with SDK rate
       // limiters disabled — the owner keeps deriveAuth's router and budgets.
       trustedProxyPolicy: publicProxyPolicy,

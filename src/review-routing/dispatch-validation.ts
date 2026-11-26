@@ -13,6 +13,7 @@ import { validateRouteProjectBinding } from "../webui-projects/validation.js";
 import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-registry.js";
 import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
 import { classifyRouteReturnPathState } from "../webui/return-path-identity.js";
+import { validateExistingExternalRouteForDispatch } from "./external-route-resolver.js";
 import { isActionableReviewerContext } from "./defaults.js";
 
 export interface ValidateExistingRouteInput {
@@ -60,6 +61,9 @@ export function validateExistingReviewRouteForDispatch(
         message: `Manual review route ${route.id} has unsupported settlementMode "${route.settlementMode}".`,
       };
     }
+    // K-WAKE-R2-001: Validate external reviewer enrollment & transport before worker dispatch.
+    const extCheck = validateExistingExternalRouteForDispatch(route, input.database);
+    if (!extCheck.ok) return extCheck;
     return { ok: true, route };
   }
 

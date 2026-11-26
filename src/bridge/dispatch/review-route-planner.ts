@@ -30,11 +30,22 @@ import {
   type VerifiedReviewerContext,
 } from "../../review-routing/defaults.js";
 import { validateExistingReviewRouteForDispatch } from "../../review-routing/materializer.js";
+import {
+  deriveInvocationMode,
+  isExternalReviewerTransport,
+  type ExternalReviewerTransport,
+  type ReviewerInvocationMode,
+} from "../../reviewer-invocation/types.js";
+import {
+  ExternalReviewerEnrollmentStore,
+  enrollmentAllowsWorkspace,
+} from "../../reviewer-invocation/enrollment-store.js";
 
 export interface DispatchReviewOptions {
-  transport?: "mcp_app" | "native_cdp" | "manual";
+  transport?: "mcp_app" | "native_cdp" | "manual" | ExternalReviewerTransport;
+  enrollmentId?: string;
   provider?: WebUiProjectProvider;
-  conversationMode?: WebUiConversationMode;
+  conversationMode?: WebUiConversationMode | "isolated_invocation";
   settlementMode?: "reviewer_only" | "delivery_scoped_client";
   expectedReturnPathPrincipalId?: string;
   expectedConnectorIdentity?: string;
@@ -49,6 +60,8 @@ export type PreparedReviewRoutePlan =
     routeEpoch: number;
     revision: number;
     deliveryTransport: "mcp_app" | "native_cdp" | "manual";
+    reviewerTransport?: string;
+    enrollmentId?: string;
     threadId?: string;
     browserProfileId?: string;
     webuiProvider?: string;
@@ -69,6 +82,15 @@ export type PreparedReviewRoutePlan =
     reviewerContextId: string;
     verifiedReviewerContext: VerifiedReviewerContext;
     pinnedConversationId?: string;
+  }
+  | {
+    kind: "external";
+    reviewerTransport: ExternalReviewerTransport;
+    invocationMode: ReviewerInvocationMode;
+    enrollmentId: string;
+    maxRounds: number;
+    ownerPrincipalId: string;
+    ownerContextId: string;
   }
   | {
     kind: "manual";
@@ -170,6 +192,58 @@ export async function prepareReviewRoute(
   const requestedTransport = input.review?.transport;
   const maxRounds = input.review?.maxRounds ?? resolveDefaultMaxRounds("review_loop");
 
+  if (isExternalReviewerTransport(requestedTransport)) {
+    const enrollmentId = input.review?.enrollmentId?.trim() ?? "";
+    if (!enrollmentId) {
+      return {
+        ok: false,
+        code: "external_enrollment_required",
+        message: `External reviewer transport "${requestedTransport}" requires an explicit enrollmentId.`,
+      };
+    }
+    if (config.db) {
+      const enrollment = new ExternalReviewerEnrollmentStore(config.db).get(enrollmentId);
+      if (!enrollment) {
+        return { ok: false, code: "external_enrollment_not_found", message: `Unknown external reviewer enrollment "${enrollmentId}".` };
+      }
+      if (enrollment.status !== "active") {
+        return { ok: false, code: "external_enrollment_inactive", message: `External reviewer enrollment "${enrollmentId}" is ${enrollment.status}.` };
+      }
+      if (enrollment.expiresAt && Date.now() >= Date.parse(enrollment.expiresAt)) {
+        return { ok: false, code: "external_enrollment_expired", message: `External reviewer enrollment "${enrollmentId}" expired at ${enrollment.expiresAt}.` };
+      }
+      if (enrollment.transport !== requestedTransport) {
+        return {
+          ok: false,
+          code: "external_transport_mismatch",
+          message: `Enrollment "${enrollmentId}" is bound to transport "${enrollment.transport}", not "${requestedTransport}".`,
+        };
+      }
+      if (!enrollmentAllowsWorkspace(enrollment, input.workspaceSessionId)) {
+        return {
+          ok: false,
+          code: "external_enrollment_workspace_forbidden",
+          message: `Enrollment "${enrollmentId}" is not authorized for workspace "${input.workspaceSessionId}".`,
+        };
+      }
+    }
+    return {
+      ok: true,
+      plan: {
+        kind: "external",
+        reviewerTransport: requestedTransport,
+        invocationMode: deriveInvocationMode(requestedTransport),
+        enrollmentId,
+        maxRounds,
+        ownerPrincipalId: operatorPrincipalId,
+        ownerContextId,
+      },
+    };
+  }
+
+  const webuiConversationMode: WebUiConversationMode | undefined =
+    input.review?.conversationMode === "isolated_invocation" ? undefined : input.review?.conversationMode;
+
   if (requestedTransport === "native_cdp") {
     if (!config.webuiReviewBootstrap) {
       return {
@@ -182,7 +256,7 @@ export async function prepareReviewRoute(
       workspaceSessionId: input.workspaceSessionId,
       operatorPrincipalId,
       ownerContextId,
-      conversationMode: input.review?.conversationMode,
+      conversationMode: webuiConversationMode,
       purpose: "review_loop",
       ...(input.review?.settlementMode ? { settlementMode: input.review.settlementMode } : {}),
       ...(input.review?.expectedReturnPathPrincipalId ? { expectedReturnPathPrincipalId: input.review.expectedReturnPathPrincipalId } : {}),
@@ -209,7 +283,7 @@ export async function prepareReviewRoute(
   }
 
   if (requestedTransport === "mcp_app") {
-    const rawMode = input.review?.conversationMode ?? resolveDefaultConversationMode({ transport: "mcp_app", hasProjectBinding: false });
+    const rawMode = webuiConversationMode ?? resolveDefaultConversationMode({ transport: "mcp_app", hasProjectBinding: false });
     if (rawMode === "persistent_project_thread" || rawMode === "persistent_session_thread") {
       return {
         ok: false,
@@ -286,7 +360,7 @@ export async function prepareReviewRoute(
         workspaceSessionId: input.workspaceSessionId,
         operatorPrincipalId,
         ownerContextId,
-        conversationMode: input.review?.conversationMode ?? resolved.context.recommendedConversationMode,
+        conversationMode: webuiConversationMode ?? resolved.context.recommendedConversationMode,
         provider: resolved.context.provider,
         ...(input.review?.pinnedTargetId ? { pinnedTargetId: input.review.pinnedTargetId } : {}),
         allowAutoCreateProject: false,
@@ -313,7 +387,7 @@ export async function prepareReviewRoute(
   // attach an explicit interactive mcp_app route bound to this authenticated
   // host conversation. Fail closed BEFORE work-session creation when no
   // actionable server-issued reviewer context exists (never persist unknown-owner).
-  const rawMode = input.review?.conversationMode ?? resolveDefaultConversationMode({ transport: "mcp_app", hasProjectBinding: false });
+  const rawMode = webuiConversationMode ?? resolveDefaultConversationMode({ transport: "mcp_app", hasProjectBinding: false });
   if (rawMode === "persistent_project_thread") {
     return {
       ok: false,

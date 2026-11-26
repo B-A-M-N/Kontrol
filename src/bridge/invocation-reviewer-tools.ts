@@ -1,36 +1,32 @@
 /**
- * Invocation-scoped external reviewer MCP tools (K-WAKE-001, K-WAKE-006).
+ * Thin MCP Bridge for External Reviewer Invocation & Enrollment Governance
+ * (K-WAKE-R2-003, K-WAKE-R2-004, K-WAKE-R2-006..008, K-WAKE-R2-014, K-WAKE-R2-017, K-WAKE-R2-019).
  *
- * Allows an authenticated scheduled or event-driven external reviewer to:
- *   - claim an authorized pending review (`claim_next_review`, `claim_review_invocation`)
- *   - inspect the canonical immutable review packet (`get_review_packet`)
- *   - read files directly from the exact submitted snapshot (`read_review_snapshot`)
- *   - renew or release a claim (`renew_review_claim`, `release_review_claim`)
- *   - report a blocker (`report_review_blocker`)
- *   - commit a review verdict through canonical `reviewWorkflow.provideFeedback` (`submit_review_verdict`)
- *
- * Security invariants:
- *   - Workers are strictly forbidden from all reviewer pickup tools.
- *   - Possession of enrollmentId, workspaceId, or submissionId alone never grants access.
- *   - Snapshot reads enforce `requested snapshotRef == handoff.snapshotRef == submission.snapshotRef`
- *     and filter through `webui-cloud-projection.ts` (protected paths are omitted).
- *   - `submit_review_verdict` never writes feedback tables directly; it delegates to
- *     `config.reviewWorkflow.provideFeedback` and preserves human approval gates.
+ * This module owns ONLY MCP tool registration, argument schema validation,
+ * delegation to the authoritative services in `src/reviewer-invocation/`, and
+ * response projection. All governance, authorization, claim atomicity,
+ * checkpoint inspection, settlement, and recovery logic live in their dedicated
+ * authority modules.
  */
-import { execFileSync } from "node:child_process";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import type { BridgeConfig } from "./context.js";
-import { requireNonAutomatedReviewer } from "./context.js";
-import { forbidden, isReviewer, livePrincipalId } from "./shared.js";
+import { livePrincipalId } from "./shared.js";
+import { authorizeReviewerInvocationOperation } from "../reviewer-invocation/authority.js";
+import { createInvocationClaimService } from "../reviewer-invocation/claim-service.js";
 import {
-  isCloudProtectedPath,
-  redactCloudText,
-  sanitizeCloudReviewPayload,
-} from "../review-browser/webui-cloud-projection.js";
-import { ExternalReviewerEnrollmentStore } from "../reviewer-invocation/enrollment-store.js";
+  authorizeEnrollmentGovernance,
+  createEnrollmentGovernanceService,
+} from "../reviewer-invocation/enrollment-governance.js";
+import { createInvocationInspectionService } from "../reviewer-invocation/inspection-service.js";
 import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
+import {
+  buildInvocationOperatorProjections,
+  reconcileInvocationForOperator,
+} from "../reviewer-invocation/recovery.js";
+import { createInvocationSettlementService } from "../reviewer-invocation/settlement-service.js";
+import { ReviewerTransportConfigRegistry } from "../reviewer-invocation/transports/registry.js";
 import {
   ALL_REVIEWER_CAPABILITIES,
   type ReviewerCapability,
@@ -50,21 +46,61 @@ const TRANSPORT_ENUM = z.enum([
   "manual",
 ]);
 
-function err(text: string) {
-  return { content: [{ type: "text" as const, text }], isError: true as const };
-}
-
-function resolveConnectorIdentity(config: BridgeConfig): string | undefined {
-  return config.connectionContext?.connectorIdentity?.trim() || undefined;
+function err(text: string, code?: string) {
+  return {
+    content: [{ type: "text" as const, text: code ? `[${code}] ${text}` : text }],
+    isError: true as const,
+  };
 }
 
 export function registerInvocationReviewerTools(server: McpServer, config: BridgeConfig): void {
+  const getServices = () => {
+    if (!config.db) return undefined;
+    const governance = createEnrollmentGovernanceService({
+      db: config.db,
+      workspaces: config.workspaces,
+      reviewRoutes: config.reviewRoutes,
+      eventStore: config.eventStore,
+    });
+    const claims = createInvocationClaimService({
+      db: config.db,
+      reviewRoutes: config.reviewRoutes,
+      workspaces: config.workspaces,
+    });
+    const inspections = createInvocationInspectionService({
+      db: config.db,
+      reviewRoutes: config.reviewRoutes,
+      reviewCheckpoints: config.reviewCheckpoints,
+      workspaces: config.workspaces,
+      workSessions: config.workSessions,
+      extraProtectedPaths: config.serverConfig?.webuiExtraProtectedPaths,
+    });
+    const settlements = createInvocationSettlementService({
+      db: config.db,
+      reviewRoutes: config.reviewRoutes,
+      workspaces: config.workspaces,
+      workSessions: config.workSessions,
+      reviewWorkflow: config.reviewWorkflow,
+      inspectionService: inspections,
+      agentMessages: config.agentMessages,
+      agentRegistry: config.agentRegistry,
+      dispatchOutbox: config.dispatchOutbox,
+      supervisorRuns: config.supervisorRuns,
+      modelDecisions: config.modelDecisions,
+      onSupervisorDecisionCommitted: config.onSupervisorResume,
+      eventStore: config.eventStore,
+    });
+    return { governance, claims, inspections, settlements };
+  };
+
+  // ---- Enrollment Governance Tools (Owner/Operator only) ----
+
   registerAppTool(
     server,
     "enroll_external_reviewer",
     {
       title: "Enroll external reviewer installation",
-      description: "Owner/human-reviewer-only: create a durable ExternalReviewerEnrollment binding an external reviewer principal + connector to explicit workspaces, optional routes, and capabilities.",
+      description: "Owner/operator-only: create a durable ExternalReviewerEnrollment binding an external reviewer principal + connector to owned workspaces, durable project identities, optional routes, capabilities, and an optional dedicated bearer credential.",
       inputSchema: {
         reviewerPrincipalId: z.string().min(1),
         connectorIdentity: z.string().min(1),
@@ -73,35 +109,30 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
         allowedRouteIds: z.array(z.string().min(1)).optional(),
         transport: TRANSPORT_ENUM.optional(),
         capabilities: z.array(CAPABILITY_ENUM).optional(),
+        transportConfigId: z.string().min(1).optional(),
+        issueCredential: z.boolean().optional(),
         expiresAt: z.string().optional(),
       },
       outputSchema: {
         enrollment: z.record(z.string(), z.unknown()),
+        exchangeHandle: z.string().optional(),
+        exchangeExpiresAt: z.string().optional(),
       },
       _meta: {},
       annotations: { readOnlyHint: false },
     },
     async (args) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "enroll_external_reviewer");
-      const autoReject = requireNonAutomatedReviewer(config, "enroll_external_reviewer");
-      if (autoReject) return autoReject;
-      const ownerPrincipalId = livePrincipalId(config);
-      if (!config.db || !ownerPrincipalId) return err("Authenticated owner principal and database are required.");
-      const store = new ExternalReviewerEnrollmentStore(config.db);
-      const enrollment = store.create({
-        ownerPrincipalId,
-        reviewerPrincipalId: args.reviewerPrincipalId,
-        connectorIdentity: args.connectorIdentity,
-        provider: args.provider,
-        allowedWorkspaceIds: args.allowedWorkspaceIds,
-        allowedRouteIds: args.allowedRouteIds,
-        transport: args.transport,
-        capabilities: args.capabilities,
-        expiresAt: args.expiresAt,
-      });
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      const res = svc.governance.createEnrollment(config, args);
+      if (!res.ok) return err(res.message, res.code);
       return {
-        content: [{ type: "text" as const, text: `Enrolled external reviewer ${enrollment.id} (${enrollment.provider}/${enrollment.transport}).` }],
-        structuredContent: { enrollment: enrollment as unknown as Record<string, unknown> },
+        content: [{ type: "text" as const, text: `Enrolled external reviewer ${res.data.enrollment.id} (${res.data.enrollment.provider}/${res.data.enrollment.transport}).${res.data.exchangeHandle ? " One-time out-of-band credential exchange handle issued (redeem via CLI; raw bearer tokens are never returned through MCP)." : ""}` }],
+        structuredContent: {
+          enrollment: res.data.enrollment as unknown as Record<string, unknown>,
+          ...(res.data.exchangeHandle ? { exchangeHandle: res.data.exchangeHandle } : {}),
+          ...(res.data.exchangeExpiresAt ? { exchangeExpiresAt: res.data.exchangeExpiresAt } : {}),
+        },
       };
     },
   );
@@ -111,9 +142,10 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     "revoke_external_reviewer",
     {
       title: "Revoke external reviewer enrollment",
-      description: "Owner/human-reviewer-only: revoke an ExternalReviewerEnrollment so subsequent pickup, inspection, and settlement calls are immediately denied.",
+      description: "Owner/operator-only: atomically revoke an owned ExternalReviewerEnrollment and fence its active claims and event subscriptions.",
       inputSchema: {
         enrollmentId: z.string().min(1),
+        expectedGeneration: z.number().int().positive().optional(),
       },
       outputSchema: {
         revoked: z.boolean(),
@@ -123,88 +155,380 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       _meta: {},
       annotations: { readOnlyHint: false },
     },
-    async ({ enrollmentId }) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "revoke_external_reviewer");
-      const autoReject = requireNonAutomatedReviewer(config, "revoke_external_reviewer");
-      if (autoReject) return autoReject;
-      if (!config.db) return err("Database unavailable.");
-      const store = new ExternalReviewerEnrollmentStore(config.db);
-      const updated = store.revoke(enrollmentId);
-      if (!updated) return err(`Unknown enrollment: ${enrollmentId}`);
+    async ({ enrollmentId, expectedGeneration }) => {
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      const res = svc.governance.transitionStatus(config, { enrollmentId, status: "revoked", expectedGeneration });
+      if (!res.ok) return err(res.message, res.code);
       return {
-        content: [{ type: "text" as const, text: `Revoked external reviewer enrollment ${enrollmentId} (generation=${updated.generation}).` }],
-        structuredContent: { revoked: true, enrollmentId, generation: updated.generation },
+        content: [{ type: "text" as const, text: `Revoked external reviewer enrollment ${enrollmentId} (generation=${res.data.generation}).` }],
+        structuredContent: { revoked: true, enrollmentId, generation: res.data.generation },
       };
     },
   );
 
-  const handleClaim = async (args: { enrollmentId: string; invocationId?: string; leaseMs?: number }) => {
-    if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, args.invocationId ? "claim_review_invocation" : "claim_next_review");
-    const principalId = livePrincipalId(config);
-    if (!config.db || !principalId) return err("Authenticated reviewer principal and database are required.");
-    const enrollments = new ExternalReviewerEnrollmentStore(config.db);
-    const authz = enrollments.authorize({
-      enrollmentId: args.enrollmentId,
-      authenticatedPrincipalId: principalId,
-      connectorIdentity: resolveConnectorIdentity(config),
-      requiredCapability: "claim_review",
-    });
-    if (!authz.ok) return err(`[${authz.reason}] ${authz.message}`);
+  registerAppTool(
+    server,
+    "pause_external_reviewer",
+    {
+      title: "Pause or resume external reviewer enrollment",
+      description: "Owner/operator-only: pause (fencing active claims) or resume an owned ExternalReviewerEnrollment.",
+      inputSchema: {
+        enrollmentId: z.string().min(1),
+        status: z.enum(["paused", "active"]),
+        expectedGeneration: z.number().int().positive().optional(),
+      },
+      outputSchema: {
+        enrollmentId: z.string(),
+        status: z.string(),
+        generation: z.number(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({ enrollmentId, status, expectedGeneration }) => {
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      const res = svc.governance.transitionStatus(config, { enrollmentId, status, expectedGeneration });
+      if (!res.ok) return err(res.message, res.code);
+      return {
+        content: [{ type: "text" as const, text: `Updated enrollment ${enrollmentId} to ${res.data.status} (generation=${res.data.generation}).` }],
+        structuredContent: { enrollmentId, status: res.data.status, generation: res.data.generation },
+      };
+    },
+  );
 
-    const invocations = new ReviewerInvocationStore(config.db);
-    const claimed = invocations.claimAtomic({
-      enrollment: authz.enrollment,
-      principalId,
-      invocationId: args.invocationId,
-      leaseMs: args.leaseMs,
-    });
-    if (!claimed.claimed) {
-      if (claimed.reason === "no_pending_review") {
+  registerAppTool(
+    server,
+    "rotate_external_reviewer_credential",
+    {
+      title: "Issue one-time credential rotation exchange handle",
+      description: "Owner/operator-only: issue a short-lived one-time out-of-band credential exchange handle (`krvx_...`) for an owned ExternalReviewerEnrollment. Raw bearer credentials are never returned through MCP.",
+      inputSchema: {
+        enrollmentId: z.string().min(1),
+        expectedGeneration: z.number().int().positive().optional(),
+      },
+      outputSchema: {
+        enrollmentId: z.string(),
+        generation: z.number(),
+        exchangeHandle: z.string(),
+        exchangeExpiresAt: z.string(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({ enrollmentId, expectedGeneration }) => {
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      const res = svc.governance.rotateCredential(config, { enrollmentId, expectedGeneration });
+      if (!res.ok) return err(res.message, res.code);
+      return {
+        content: [{ type: "text" as const, text: `Issued one-time credential exchange handle for enrollment ${enrollmentId} (expires ${res.data.exchangeExpiresAt}).` }],
+        structuredContent: {
+          enrollmentId,
+          generation: res.data.enrollment.generation,
+          exchangeHandle: res.data.exchangeHandle,
+          exchangeExpiresAt: res.data.exchangeExpiresAt,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "register_reviewer_transport_config",
+    {
+      title: "Register installation-specific external reviewer transport configuration",
+      description: "Owner/operator-only: register a per-installation HTTPS webhook or email relay transport configuration owned by the authenticated operator.",
+      inputSchema: {
+        kind: z.enum(["https_webhook", "email_relay"]),
+        providerAdapterId: z.string().min(1).optional(),
+        endpointRef: z.string().min(1).optional(),
+        credentialRef: z.string().min(1).optional(),
+        deliveryProfileId: z.string().min(1).optional(),
+        recipientRef: z.string().min(1).optional(),
+      },
+      outputSchema: {
+        transportConfig: z.record(z.string(), z.unknown()),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async (args) => {
+      const auth = authorizeEnrollmentGovernance(config, "reviewer:manage_enrollment");
+      if (!auth.allowed) return err(auth.message, auth.code);
+      if (!config.db) return err("Database unavailable.");
+      const registry = new ReviewerTransportConfigRegistry(config.db);
+      if (args.kind === "https_webhook") {
+        if (!args.endpointRef || !args.credentialRef) {
+          return err("https_webhook transport configuration requires endpointRef and credentialRef.", "invalid_transport_config");
+        }
+        const stored = registry.register({
+          ownerPrincipalId: auth.operatorPrincipalId,
+          config: {
+            kind: "https_webhook",
+            providerAdapterId: args.providerAdapterId ?? "generic_webhook",
+            endpointRef: args.endpointRef,
+            credentialRef: args.credentialRef,
+          },
+        });
         return {
-          content: [{ type: "text" as const, text: "No pending review available for this enrollment." }],
-          structuredContent: { status: "no_pending_review" },
+          content: [{ type: "text" as const, text: `Registered https_webhook transport configuration ${stored.id}.` }],
+          structuredContent: { transportConfig: stored as unknown as Record<string, unknown> },
         };
       }
-      return err(`Unable to claim review invocation (${claimed.reason}).`);
-    }
-
-    const inv = claimed.invocation;
-    const handoffBeforeClaim = inv.handoffId && config.reviewRoutes
-      ? config.reviewRoutes.getHandoffById(inv.handoffId)
-      : undefined;
-    let handoff = handoffBeforeClaim;
-    if (handoffBeforeClaim && config.reviewRoutes) {
-      const ownerCtx = `enrollment:${authz.enrollment.id}`;
-      const alreadyOwned = handoffBeforeClaim.status === "claimed"
-        && handoffBeforeClaim.claimedByOwnerContextId === ownerCtx
-        && (!handoffBeforeClaim.claimExpiresAt || Date.parse(handoffBeforeClaim.claimExpiresAt) > Date.now());
-      if (!alreadyOwned && ["queued", "awaiting_attachment", "ready", "claimed"].includes(handoffBeforeClaim.status)) {
-        try {
-          handoff = config.reviewRoutes.claimHandoff({
-            handoffId: handoffBeforeClaim.id,
-            expectedRevision: handoffBeforeClaim.revision,
-            principalId,
-            ownerContextId: ownerCtx,
-            claimLeaseMs: args.leaseMs,
-          });
-        } catch (error) {
-          invocations.releaseClaim(inv.id, claimed.fencingToken);
-          return err(`Unable to claim underlying review handoff: ${error instanceof Error ? error.message : String(error)}`);
-        }
+      if (!args.deliveryProfileId || !args.recipientRef) {
+        return err("email_relay transport configuration requires deliveryProfileId and recipientRef.", "invalid_transport_config");
       }
-    }
-    const rawPacket = inv.handoffId && config.reviewRoutes
-      ? config.reviewRoutes.getReviewPacketByHandoff(inv.handoffId)
-      : undefined;
-    const packet = rawPacket ? sanitizeCloudReviewPayload(rawPacket) : undefined;
+      const stored = registry.register({
+        ownerPrincipalId: auth.operatorPrincipalId,
+        config: {
+          kind: "email_relay",
+          deliveryProfileId: args.deliveryProfileId,
+          recipientRef: args.recipientRef,
+        },
+      });
+      return {
+        content: [{ type: "text" as const, text: `Registered email_relay transport configuration ${stored.id}.` }],
+        structuredContent: { transportConfig: stored as unknown as Record<string, unknown> },
+      };
+    },
+  );
 
+  registerAppTool(
+    server,
+    "manage_reviewer_transport_config",
+    {
+      title: "Inspect, list, update, or disable external reviewer transport configurations",
+      description: "Owner/operator-only: manage per-installation HTTPS webhook or email relay transport configurations (K-WAKE-R4-018).",
+      inputSchema: {
+        action: z.enum(["list", "inspect", "update", "disable"]),
+        configId: z.string().min(1).optional(),
+        providerAdapterId: z.string().min(1).optional(),
+        endpointRef: z.string().min(1).optional(),
+        credentialRef: z.string().min(1).optional(),
+        deliveryProfileId: z.string().min(1).optional(),
+        recipientRef: z.string().min(1).optional(),
+        expectedUpdatedAt: z.string().optional(),
+      },
+      outputSchema: {
+        transportConfig: z.record(z.string(), z.unknown()).optional(),
+        transportConfigs: z.array(z.record(z.string(), z.unknown())).optional(),
+        fencedInvocations: z.number().int().nonnegative().optional(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      const auth = authorizeEnrollmentGovernance(config, "reviewer:manage_enrollment");
+      if (!auth.allowed) return err(auth.message, auth.code);
+      if (!config.db) return err("Database unavailable.");
+      const registry = new ReviewerTransportConfigRegistry(config.db);
+      if (args.action === "list") {
+        const list = registry.listForOwner(auth.operatorPrincipalId);
+        return {
+          content: [{ type: "text" as const, text: `Found ${list.length} transport configuration(s).` }],
+          structuredContent: { transportConfigs: list as unknown as Record<string, unknown>[] },
+        };
+      }
+      if (!args.configId) return err("configId is required for inspect, update, or disable.", "invalid_request");
+      if (args.action === "inspect") {
+        const stored = registry.get(args.configId);
+        if (!stored || stored.ownerPrincipalId !== auth.operatorPrincipalId) {
+          return err(`Transport configuration "${args.configId}" not found or not owned by caller.`, "not_found");
+        }
+        return {
+          content: [{ type: "text" as const, text: `Transport configuration ${stored.id} (${stored.kind}, status=${stored.status}).` }],
+          structuredContent: { transportConfig: stored as unknown as Record<string, unknown> },
+        };
+      }
+      if (args.action === "disable") {
+        const disabled = registry.disable(args.configId, auth.operatorPrincipalId);
+        if (!disabled.ok) return err(disabled.message, disabled.code);
+        return {
+          content: [{ type: "text" as const, text: `Disabled transport configuration ${disabled.config.id} (fenced ${disabled.fencedInvocations} pending invocation(s)).` }],
+          structuredContent: {
+            transportConfig: disabled.config as unknown as Record<string, unknown>,
+            fencedInvocations: disabled.fencedInvocations,
+          },
+        };
+      }
+      const existing = registry.get(args.configId);
+      if (!existing || existing.ownerPrincipalId !== auth.operatorPrincipalId) {
+        return err(`Transport configuration "${args.configId}" not found or not owned by caller.`, "not_found");
+      }
+      if (existing.config.kind !== "https_webhook" && existing.config.kind !== "email_relay") {
+        return err(`Transport configuration kind "${existing.config.kind}" cannot be updated through this tool.`, "unsupported_kind");
+      }
+      const updatedConfig = existing.config.kind === "https_webhook"
+        ? {
+            kind: "https_webhook" as const,
+            providerAdapterId: args.providerAdapterId ?? existing.config.providerAdapterId,
+            endpointRef: args.endpointRef ?? existing.config.endpointRef,
+            credentialRef: args.credentialRef ?? existing.config.credentialRef,
+          }
+        : {
+            kind: "email_relay" as const,
+            deliveryProfileId: args.deliveryProfileId ?? existing.config.deliveryProfileId,
+            recipientRef: args.recipientRef ?? existing.config.recipientRef,
+          };
+      const updated = registry.update({
+        id: args.configId,
+        ownerPrincipalId: auth.operatorPrincipalId,
+        config: updatedConfig,
+        expectedUpdatedAt: args.expectedUpdatedAt,
+      });
+      if (!updated.ok) return err(updated.message, updated.code);
+      return {
+        content: [{ type: "text" as const, text: `Updated transport configuration ${updated.config.id}.` }],
+        structuredContent: { transportConfig: updated.config as unknown as Record<string, unknown> },
+      };
+    },
+  );
+
+  // ---- Operator Recovery & Projection Tools (K-WAKE-R2-017) ----
+
+  registerAppTool(
+    server,
+    "list_reviewer_invocations",
+    {
+      title: "List external reviewer invocations and recovery status",
+      description: "Owner/operator-only: inspect external reviewer invocations, transport delivery receipts, pickup/inspection status, deadlines, blockers, and available recovery actions.",
+      inputSchema: {
+        workSessionId: z.string().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+      outputSchema: {
+        invocations: z.array(z.record(z.string(), z.unknown())),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: true },
+    },
+    async ({ workSessionId, limit }) => {
+      const auth = authorizeEnrollmentGovernance(config, "reviewer:manage_enrollment");
+      if (!auth.allowed) return err(auth.message, auth.code);
+      if (!config.db) return err("Database unavailable.");
+      const projections = buildInvocationOperatorProjections(config.db, {
+        workSessionId,
+        limit,
+        operatorPrincipalId: auth.operatorPrincipalId,
+        globalRecoveryCapability: config.connectionContext?.globalRecoveryCapability === true,
+      });
+      return {
+        content: [{ type: "text" as const, text: `Found ${projections.length} reviewer invocation(s).` }],
+        structuredContent: { invocations: projections as unknown as Array<Record<string, unknown>> },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    "reconcile_reviewer_invocation",
+    {
+      title: "Reconcile blocked or uncertain reviewer invocation",
+      description: "Owner/operator-only: requeue a blocked invocation, confirm absence of an uncertain external execution before retrying, or cancel an invocation.",
+      inputSchema: {
+        invocationId: z.string().min(1),
+        action: z.enum(["requeue", "cancel", "confirm_absent_and_retry"]),
+        note: z.string().max(1000).optional(),
+      },
+      outputSchema: {
+        invocationId: z.string(),
+        state: z.string(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({ invocationId, action, note }) => {
+      const auth = authorizeEnrollmentGovernance(config, "reviewer:manage_enrollment");
+      if (!auth.allowed) return err(auth.message, auth.code);
+      if (!config.db) return err("Database unavailable.");
+      const res = reconcileInvocationForOperator({
+        db: config.db,
+        outbox: config.dispatchOutbox,
+        eventStore: config.eventStore,
+        invocationId,
+        operatorPrincipalId: auth.operatorPrincipalId,
+        globalRecoveryCapability: config.connectionContext?.globalRecoveryCapability === true,
+        action,
+        note,
+      });
+      if (!res.ok) return err(res.message, res.code);
+      return {
+        content: [{ type: "text" as const, text: `Reconciled invocation ${invocationId} -> ${res.invocation.state}.` }],
+        structuredContent: { invocationId: res.invocation.id, state: res.invocation.state },
+      };
+    },
+  );
+
+  // ---- External Invocation Reviewer Tools ----
+
+  const claimOutputSchema = {
+    status: z.enum(["claimed", "no_pending_review", "already_settled"]),
+    recoveredFromIdempotency: z.boolean().optional(),
+    settlementVerdict: z.string().optional(),
+    settlementFeedbackId: z.string().optional(),
+    invocationId: z.string().optional(),
+    fencingToken: z.string().optional(),
+    leaseExpiresAt: z.string().optional(),
+    routeId: z.string().optional(),
+    routeEpoch: z.number().optional(),
+    workSessionId: z.string().optional(),
+    workspaceSessionId: z.string().optional(),
+    handoffId: z.string().optional(),
+    submissionId: z.string().optional(),
+    reviewEpoch: z.number().optional(),
+    packetSha256: z.string().optional(),
+    externalPacketSha256: z.string().optional(),
+    packetRepresentation: z.string().optional(),
+    snapshotKind: z.string().optional(),
+    snapshotRef: z.string().optional(),
+    packet: z.record(z.string(), z.unknown()).optional(),
+  };
+
+  const handleClaim = (args: { enrollmentId?: string; invocationId?: string; clientMutationId?: string; leaseMs?: number }) => {
+    const svc = getServices();
+    if (!svc) return err("Database unavailable.");
+    const res = svc.claims.claim({
+      principalRole: config.principalRole,
+      authenticatedPrincipalId: livePrincipalId(config),
+      connectionContext: config.connectionContext,
+      requestedEnrollmentId: args.enrollmentId,
+      invocationId: args.invocationId,
+      clientMutationId: args.clientMutationId,
+      leaseMs: args.leaseMs,
+    });
+    if (!res.ok) return err(res.message, res.code);
+    if (res.status === "no_pending_review") {
+      return {
+        content: [{ type: "text" as const, text: "No pending review available for this enrollment." }],
+        structuredContent: { status: "no_pending_review" as const },
+      };
+    }
+    if (res.status === "already_settled") {
+      return {
+        content: [{ type: "text" as const, text: `Invocation ${res.invocation?.id ?? ""} was already settled (${res.settlementVerdict ?? "settled"}).` }],
+        structuredContent: {
+          status: "already_settled" as const,
+          recoveredFromIdempotency: true,
+          ...(res.invocation ? { invocationId: res.invocation.id } : {}),
+          ...(res.settlementVerdict ? { settlementVerdict: res.settlementVerdict } : {}),
+          ...(res.settlementFeedbackId ? { settlementFeedbackId: res.settlementFeedbackId } : {}),
+        },
+      };
+    }
+    if (!res.invocation) {
+      return err("Claim returned no invocation.", "claim_missing_invocation");
+    }
+    const inv = res.invocation;
     return {
       content: [{ type: "text" as const, text: `Claimed review invocation ${inv.id} for work session ${inv.workSessionId}.` }],
       structuredContent: {
-        status: "claimed",
+        status: "claimed" as const,
+        ...(res.recoveredFromIdempotency ? { recoveredFromIdempotency: true } : {}),
         invocationId: inv.id,
-        fencingToken: claimed.fencingToken,
-        leaseExpiresAt: inv.claimLeaseExpiresAt,
+        fencingToken: res.fencingToken,
+        leaseExpiresAt: res.leaseExpiresAt,
         routeId: inv.routeId,
         routeEpoch: inv.routeEpoch,
         workSessionId: inv.workSessionId,
@@ -212,9 +536,12 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
         ...(inv.handoffId ? { handoffId: inv.handoffId } : {}),
         ...(inv.submissionId ? { submissionId: inv.submissionId } : {}),
         ...(inv.reviewEpoch !== undefined ? { reviewEpoch: inv.reviewEpoch } : {}),
-        ...(inv.packetSha256 ? { packetSha256: inv.packetSha256 } : {}),
-        ...(handoff ? { snapshotKind: handoff.snapshotKind, snapshotRef: handoff.snapshotRef } : {}),
-        ...(packet ? { packet } : {}),
+        ...(res.canonicalPacketSha256 ? { packetSha256: res.canonicalPacketSha256 } : {}),
+        ...(res.externalPacketSha256 ? { externalPacketSha256: res.externalPacketSha256 } : {}),
+        ...(res.packetRepresentation ? { packetRepresentation: res.packetRepresentation } : {}),
+        ...(res.snapshotKind ? { snapshotKind: res.snapshotKind } : {}),
+        ...(res.snapshotRef ? { snapshotRef: res.snapshotRef } : {}),
+        ...(res.packet ? { packet: res.packet } : {}),
       },
     };
   };
@@ -224,33 +551,17 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     "claim_next_review",
     {
       title: "Claim next eligible scheduled review",
-      description: "Authenticate against an ExternalReviewerEnrollment, discover the oldest explicitly authorized pending review, atomically claim it, and return the canonical immutable review packet (or no_pending_review).",
+      description: "Atomically claim the oldest explicitly authorized pending review invocation and canonical handoff, with durable clientMutationId idempotency.",
       inputSchema: {
-        enrollmentId: z.string().min(1),
+        enrollmentId: z.string().min(1).optional(),
         clientMutationId: z.string().min(1).max(200).optional(),
         leaseMs: z.number().int().min(10_000).max(3_600_000).optional(),
       },
-      outputSchema: {
-        status: z.enum(["claimed", "no_pending_review"]),
-        invocationId: z.string().optional(),
-        fencingToken: z.string().optional(),
-        leaseExpiresAt: z.string().optional(),
-        routeId: z.string().optional(),
-        routeEpoch: z.number().optional(),
-        workSessionId: z.string().optional(),
-        workspaceSessionId: z.string().optional(),
-        handoffId: z.string().optional(),
-        submissionId: z.string().optional(),
-        reviewEpoch: z.number().optional(),
-        packetSha256: z.string().optional(),
-        snapshotKind: z.string().optional(),
-        snapshotRef: z.string().optional(),
-        packet: z.record(z.string(), z.unknown()).optional(),
-      },
+      outputSchema: claimOutputSchema,
       _meta: {},
       annotations: { readOnlyHint: false },
     },
-    async ({ enrollmentId, leaseMs }) => handleClaim({ enrollmentId, leaseMs }),
+    async ({ enrollmentId, clientMutationId, leaseMs }) => handleClaim({ enrollmentId, clientMutationId, leaseMs }),
   );
 
   registerAppTool(
@@ -258,33 +569,19 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     "claim_review_invocation",
     {
       title: "Claim exact event-delivered review invocation",
-      description: "Atomically claim a specific external reviewer invocation by ID after verifying enrollment ownership and workspace/route authorization.",
+      description: "Atomically claim a specific external reviewer invocation and canonical handoff by ID.",
       inputSchema: {
-        enrollmentId: z.string().min(1),
+        enrollmentId: z.string().min(1).optional(),
         invocationId: z.string().min(1),
+        clientMutationId: z.string().min(1).max(200).optional(),
         leaseMs: z.number().int().min(10_000).max(3_600_000).optional(),
       },
-      outputSchema: {
-        status: z.enum(["claimed", "no_pending_review"]),
-        invocationId: z.string().optional(),
-        fencingToken: z.string().optional(),
-        leaseExpiresAt: z.string().optional(),
-        routeId: z.string().optional(),
-        routeEpoch: z.number().optional(),
-        workSessionId: z.string().optional(),
-        workspaceSessionId: z.string().optional(),
-        handoffId: z.string().optional(),
-        submissionId: z.string().optional(),
-        reviewEpoch: z.number().optional(),
-        packetSha256: z.string().optional(),
-        snapshotKind: z.string().optional(),
-        snapshotRef: z.string().optional(),
-        packet: z.record(z.string(), z.unknown()).optional(),
-      },
+      outputSchema: claimOutputSchema,
       _meta: {},
       annotations: { readOnlyHint: false },
     },
-    async ({ enrollmentId, invocationId, leaseMs }) => handleClaim({ enrollmentId, invocationId, leaseMs }),
+    async ({ enrollmentId, invocationId, clientMutationId, leaseMs }) =>
+      handleClaim({ enrollmentId, invocationId, clientMutationId, leaseMs }),
   );
 
   registerAppTool(
@@ -292,50 +589,46 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     "get_review_packet",
     {
       title: "Get canonical review packet for claimed invocation",
-      description: "Return the cloud-safe canonical review packet for an actively claimed invocation and mark it inspecting.",
+      description: "Return the cloud-safe canonical review packet for an actively claimed invocation, recording a server-owned inspection receipt.",
       inputSchema: {
-        enrollmentId: z.string().min(1),
+        enrollmentId: z.string().min(1).optional(),
         invocationId: z.string().min(1),
         fencingToken: z.string().min(1),
       },
       outputSchema: {
         invocationId: z.string(),
         state: z.string(),
-        packetSha256: z.string().optional(),
+        packetRepresentation: z.string(),
+        packetSha256: z.string(),
+        externalPacketSha256: z.string(),
+        inspectionReceiptId: z.string(),
         packet: z.record(z.string(), z.unknown()),
       },
       _meta: {},
       annotations: { readOnlyHint: true },
     },
     async ({ enrollmentId, invocationId, fencingToken }) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "get_review_packet");
-      const principalId = livePrincipalId(config);
-      if (!config.db || !principalId) return err("Authenticated reviewer principal and database are required.");
-      const enrollments = new ExternalReviewerEnrollmentStore(config.db);
-      const authz = enrollments.authorize({
-        enrollmentId,
-        authenticatedPrincipalId: principalId,
-        connectorIdentity: resolveConnectorIdentity(config),
-        requiredCapability: "inspect_snapshot",
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      const res = svc.inspections.getPacket({
+        principalRole: config.principalRole,
+        authenticatedPrincipalId: livePrincipalId(config),
+        connectionContext: config.connectionContext,
+        requestedEnrollmentId: enrollmentId,
+        invocationId,
+        fencingToken,
       });
-      if (!authz.ok) return err(`[${authz.reason}] ${authz.message}`);
-      const invocations = new ReviewerInvocationStore(config.db);
-      const updated = invocations.markInspecting(invocationId, fencingToken);
-      if (!updated) return err("Claim is invalid, expired, or superseded.");
-      if (!authz.enrollment.allowedWorkspaceIds.includes(updated.workspaceSessionId)) {
-        return err("[workspace_forbidden] Invocation workspace is outside enrollment scope.");
-      }
-      const rawPacket = updated.handoffId && config.reviewRoutes
-        ? config.reviewRoutes.getReviewPacketByHandoff(updated.handoffId)
-        : undefined;
-      const packet = rawPacket ? sanitizeCloudReviewPayload(rawPacket) : {};
+      if (!res.ok) return err(res.message, res.code);
       return {
-        content: [{ type: "text" as const, text: `Review packet for invocation ${invocationId} (state=${updated.state}).` }],
+        content: [{ type: "text" as const, text: `Review packet for invocation ${invocationId} (state=${res.state}).` }],
         structuredContent: {
-          invocationId: updated.id,
-          state: updated.state,
-          ...(updated.packetSha256 ? { packetSha256: updated.packetSha256 } : {}),
-          packet,
+          invocationId: res.invocationId,
+          state: res.state,
+          packetRepresentation: res.packetRepresentation,
+          packetSha256: res.canonicalPacketSha256,
+          externalPacketSha256: res.externalPacketSha256,
+          inspectionReceiptId: res.inspectionReceiptId,
+          packet: res.packet,
         },
       };
     },
@@ -346,104 +639,60 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     "read_review_snapshot",
     {
       title: "Read file from exact submitted review snapshot",
-      description: "Checkpoint-backed snapshot file read verifying requested snapshotRef == handoff.snapshotRef == submission.snapshotRef and omitting cloud-protected paths.",
+      description: "Asynchronously read a file from the exact submitted immutable snapshot via Kontrol's checkpoint service, omitting cloud-protected paths and recording a server-owned inspection receipt.",
       inputSchema: {
-        enrollmentId: z.string().min(1),
+        enrollmentId: z.string().min(1).optional(),
         invocationId: z.string().min(1),
         fencingToken: z.string().min(1),
         snapshotRef: z.string().min(1),
         relativePath: z.string().min(1),
+        offset: z.number().int().min(0).optional(),
+        limit: z.number().int().min(1).max(200_000).optional(),
       },
       outputSchema: {
         snapshotRef: z.string(),
         relativePath: z.string(),
         omitted: z.boolean(),
+        binary: z.boolean().optional(),
+        truncated: z.boolean().optional(),
+        totalBytes: z.number().optional(),
         inspectionComplete: z.boolean(),
+        inspectionReceiptId: z.string(),
         content: z.string().optional(),
         reason: z.string().optional(),
       },
       _meta: {},
       annotations: { readOnlyHint: true },
     },
-    async ({ enrollmentId, invocationId, fencingToken, snapshotRef, relativePath }) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "read_review_snapshot");
-      const principalId = livePrincipalId(config);
-      if (!config.db || !principalId) return err("Authenticated reviewer principal and database are required.");
-      if (relativePath.includes("..") || relativePath.startsWith("/") || relativePath.includes("\\")) {
-        return err("relativePath must be a normalized workspace-relative path.");
-      }
-      const enrollments = new ExternalReviewerEnrollmentStore(config.db);
-      const authz = enrollments.authorize({
-        enrollmentId,
-        authenticatedPrincipalId: principalId,
-        connectorIdentity: resolveConnectorIdentity(config),
-        requiredCapability: "inspect_snapshot",
+    async ({ enrollmentId, invocationId, fencingToken, snapshotRef, relativePath, offset, limit }) => {
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      const res = await svc.inspections.readSnapshotFile({
+        principalRole: config.principalRole,
+        authenticatedPrincipalId: livePrincipalId(config),
+        connectionContext: config.connectionContext,
+        requestedEnrollmentId: enrollmentId,
+        invocationId,
+        fencingToken,
+        snapshotRef,
+        relativePath,
+        offset,
+        limit,
       });
-      if (!authz.ok) return err(`[${authz.reason}] ${authz.message}`);
-      const invocations = new ReviewerInvocationStore(config.db);
-      const inv = invocations.markInspecting(invocationId, fencingToken);
-      if (!inv) return err("Claim is invalid, expired, or superseded.");
-      if (!authz.enrollment.allowedWorkspaceIds.includes(inv.workspaceSessionId)) {
-        return err("[workspace_forbidden] Invocation workspace is outside enrollment scope.");
-      }
-      const handoff = inv.handoffId ? config.reviewRoutes?.getHandoffById(inv.handoffId) : undefined;
-      const session = config.workSessions.get(inv.workSessionId);
-      const submission = session?.latestSubmission;
-      if (!handoff || !submission) {
-        return err("Submission or handoff not found for invocation.");
-      }
-      const submissionRef = submission.snapshotRef ?? submission.snapshotCommit ?? "";
-      if (snapshotRef !== handoff.snapshotRef || snapshotRef !== submissionRef) {
-        return err(`Snapshot mismatch: requested "${snapshotRef}" does not match handoff "${handoff.snapshotRef}" and submission "${submissionRef}".`);
-      }
-
-      const extraProtected = config.serverConfig?.webuiExtraProtectedPaths;
-      if (isCloudProtectedPath(relativePath, extraProtected)) {
-        return {
-          content: [{ type: "text" as const, text: "Requested path is cloud-protected and omitted from automated reviewer inspection." }],
-          structuredContent: {
-            snapshotRef,
-            relativePath: "[omitted]",
-            omitted: true,
-            inspectionComplete: false,
-            reason: "protected_paths_omitted",
-          },
-        };
-      }
-
-      const ws = config.workspaces.getWorkspace(inv.workspaceSessionId);
-      let rawText: string;
-      try {
-        if (handoff.snapshotKind === "git") {
-          rawText = execFileSync("git", ["show", `${snapshotRef}:${relativePath}`], {
-            cwd: ws.root,
-            encoding: "utf8",
-            maxBuffer: 2 * 1024 * 1024,
-          });
-        } else {
-          const fsStore = (config.reviewCheckpoints as { fsStore?: { readManifest: (s: { kind: "filesystem"; ref: string }) => Promise<{ entries: Array<{ path: string; type: string; sha256: string }> }>; readBlob: (hash: string) => Promise<Buffer> } }).fsStore;
-          if (!fsStore) {
-            return err("Filesystem snapshot store is unavailable on this server.");
-          }
-          const manifest = await fsStore.readManifest({ kind: "filesystem", ref: snapshotRef });
-          const entry = manifest.entries.find((e) => e.path === relativePath && e.type === "file");
-          if (!entry) {
-            return err(`Path "${relativePath}" was not found in filesystem snapshot ${snapshotRef}.`);
-          }
-          rawText = (await fsStore.readBlob(entry.sha256)).toString("utf8");
-        }
-      } catch (error) {
-        return err(`Failed to read ${relativePath} from snapshot ${snapshotRef}: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      const redacted = redactCloudText(rawText);
+      if (!res.ok) return err(res.message, res.code);
       return {
-        content: [{ type: "text" as const, text: redacted }],
+        content: [{ type: "text" as const, text: res.content ?? res.reason ?? "Snapshot read completed." }],
         structuredContent: {
-          snapshotRef,
-          relativePath,
-          omitted: false,
-          inspectionComplete: true,
-          content: redacted,
+          snapshotRef: res.snapshotRef,
+          relativePath: res.relativePath,
+          omitted: res.omitted,
+          ...(res.binary !== undefined ? { binary: res.binary } : {}),
+          ...(res.truncated !== undefined ? { truncated: res.truncated } : {}),
+          ...(res.totalBytes !== undefined ? { totalBytes: res.totalBytes } : {}),
+          inspectionComplete: res.inspectionComplete,
+          inspectionReceiptId: res.inspectionReceiptId,
+          ...(res.content !== undefined ? { content: res.content } : {}),
+          ...(res.reason ? { reason: res.reason } : {}),
         },
       };
     },
@@ -454,9 +703,9 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     "renew_review_claim",
     {
       title: "Renew active review invocation claim lease",
-      description: "Extend the lease on an actively claimed external reviewer invocation.",
+      description: "Atomically extend both the invocation and canonical handoff claim lease within configured lifetime bounds.",
       inputSchema: {
-        enrollmentId: z.string().min(1),
+        enrollmentId: z.string().min(1).optional(),
         invocationId: z.string().min(1),
         fencingToken: z.string().min(1),
         leaseMs: z.number().int().min(10_000).max(3_600_000).optional(),
@@ -469,38 +718,26 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       annotations: { readOnlyHint: false },
     },
     async ({ enrollmentId, invocationId, fencingToken, leaseMs }) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "renew_review_claim");
-      const principalId = livePrincipalId(config);
-      if (!config.db || !principalId) return err("Authenticated reviewer principal and database are required.");
-      const enrollments = new ExternalReviewerEnrollmentStore(config.db);
-      const authz = enrollments.authorize({
-        enrollmentId,
-        authenticatedPrincipalId: principalId,
-        connectorIdentity: resolveConnectorIdentity(config),
-        requiredCapability: "claim_review",
-      });
-      if (!authz.ok) return err(`[${authz.reason}] ${authz.message}`);
-      const invocations = new ReviewerInvocationStore(config.db);
-      const renewed = invocations.renewClaim(invocationId, fencingToken, leaseMs);
-      if (!renewed) return err("Claim cannot be renewed: invalid fencing token, expired lease, or terminal invocation.");
-      if (renewed.handoffId && config.reviewRoutes) {
-        const handoff = config.reviewRoutes.getHandoffById(renewed.handoffId);
-        if (handoff && handoff.status === "claimed") {
-          try {
-            config.reviewRoutes.renewHandoffClaim({
-              handoffId: handoff.id,
-              expectedRevision: handoff.revision,
-              principalId,
-              ownerContextId: `enrollment:${authz.enrollment.id}`,
-              claimLeaseMs: leaseMs,
-            });
-          } catch { /* invocation lease already renewed */ }
-        }
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      try {
+        const res = svc.claims.renew({
+          principalRole: config.principalRole,
+          authenticatedPrincipalId: livePrincipalId(config),
+          connectionContext: config.connectionContext,
+          requestedEnrollmentId: enrollmentId,
+          invocationId,
+          fencingToken,
+          leaseMs,
+        });
+        if (!res.ok) return err(res.message, res.code);
+        return {
+          content: [{ type: "text" as const, text: `Renewed claim lease for ${invocationId} until ${res.leaseExpiresAt}.` }],
+          structuredContent: { renewed: true, leaseExpiresAt: res.leaseExpiresAt },
+        };
+      } catch (error) {
+        return err(error instanceof Error ? error.message : String(error), "claim_renew_failed");
       }
-      return {
-        content: [{ type: "text" as const, text: `Renewed claim lease for ${invocationId} until ${renewed.claimLeaseExpiresAt}.` }],
-        structuredContent: { renewed: true, leaseExpiresAt: renewed.claimLeaseExpiresAt },
-      };
     },
   );
 
@@ -509,9 +746,9 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     "release_review_claim",
     {
       title: "Release unused or abandoned review invocation claim",
-      description: "Release an active external reviewer invocation claim back to pending.",
+      description: "Atomically release both the active invocation claim and its underlying canonical handoff claim.",
       inputSchema: {
-        enrollmentId: z.string().min(1),
+        enrollmentId: z.string().min(1).optional(),
         invocationId: z.string().min(1),
         fencingToken: z.string().min(1),
       },
@@ -523,23 +760,20 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       annotations: { readOnlyHint: false },
     },
     async ({ enrollmentId, invocationId, fencingToken }) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "release_review_claim");
-      const principalId = livePrincipalId(config);
-      if (!config.db || !principalId) return err("Authenticated reviewer principal and database are required.");
-      const enrollments = new ExternalReviewerEnrollmentStore(config.db);
-      const authz = enrollments.authorize({
-        enrollmentId,
-        authenticatedPrincipalId: principalId,
-        connectorIdentity: resolveConnectorIdentity(config),
-        requiredCapability: "claim_review",
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      const res = svc.claims.release({
+        principalRole: config.principalRole,
+        authenticatedPrincipalId: livePrincipalId(config),
+        connectionContext: config.connectionContext,
+        requestedEnrollmentId: enrollmentId,
+        invocationId,
+        fencingToken,
       });
-      if (!authz.ok) return err(`[${authz.reason}] ${authz.message}`);
-      const invocations = new ReviewerInvocationStore(config.db);
-      const released = invocations.releaseClaim(invocationId, fencingToken);
-      if (!released) return err("Claim cannot be released: invalid fencing token or invocation is not claimed.");
+      if (!res.ok) return err(res.message, res.code);
       return {
         content: [{ type: "text" as const, text: `Released claim on invocation ${invocationId}.` }],
-        structuredContent: { released: true, state: released.state },
+        structuredContent: { released: true, state: res.invocation.state },
       };
     },
   );
@@ -549,10 +783,11 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     "report_review_blocker",
     {
       title: "Report external review blocker",
-      description: "Record why an external reviewer cannot complete inspection (auth, confirmation, quota, or uncertain) without settling the review.",
+      description: "Record why an actively claimed invocation cannot complete (requires valid claim fencing token and scope).",
       inputSchema: {
-        enrollmentId: z.string().min(1),
+        enrollmentId: z.string().min(1).optional(),
         invocationId: z.string().min(1),
+        fencingToken: z.string().min(1),
         blockerState: z.enum(["blocked_auth", "blocked_confirmation", "blocked_quota", "uncertain"]),
         blockerCode: z.string().min(1).max(128),
         reason: z.string().min(1).max(2_000),
@@ -564,20 +799,26 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       _meta: {},
       annotations: { readOnlyHint: false },
     },
-    async ({ enrollmentId, invocationId, blockerState, blockerCode, reason }) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "report_review_blocker");
-      const principalId = livePrincipalId(config);
-      if (!config.db || !principalId) return err("Authenticated reviewer principal and database are required.");
-      const enrollments = new ExternalReviewerEnrollmentStore(config.db);
-      const authz = enrollments.authorize({
-        enrollmentId,
-        authenticatedPrincipalId: principalId,
-        connectorIdentity: resolveConnectorIdentity(config),
+    async ({ enrollmentId, invocationId, fencingToken, blockerState, blockerCode, reason }) => {
+      if (!config.db) return err("Database unavailable.");
+      const auth = authorizeReviewerInvocationOperation({
+        db: config.db,
+        reviewRoutes: config.reviewRoutes,
+        workspaces: config.workspaces,
+        principalRole: config.principalRole,
+        authenticatedPrincipalId: livePrincipalId(config),
+        connectionContext: config.connectionContext,
+        requestedEnrollmentId: enrollmentId,
+        invocationId,
+        fencingToken,
+        operation: "report_blocker",
       });
-      if (!authz.ok) return err(`[${authz.reason}] ${authz.message}`);
+      if (!auth.ok) return err(auth.message, auth.code);
       const invocations = new ReviewerInvocationStore(config.db);
-      const updated = invocations.markBlocked(invocationId, blockerState, blockerCode, reason);
-      if (!updated) return err("Unable to record blocker: invocation not found or already terminal.");
+      const updated = invocations.markBlocked(invocationId, blockerState, blockerCode, reason, undefined, new Date(), {
+        expectedFencingToken: fencingToken,
+      });
+      if (!updated) return err("Unable to record blocker: claim invalid or invocation terminal.", "blocker_rejected");
       return {
         content: [{ type: "text" as const, text: `Recorded ${blockerState} (${blockerCode}) on invocation ${invocationId}.` }],
         structuredContent: { invocationId: updated.id, state: updated.state },
@@ -585,24 +826,26 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     },
   );
 
+  // ---- Protocol-Specific Settlement Tools (All 4 Protocols) ----
+
   registerAppTool(
     server,
     "submit_review_verdict",
     {
       title: "Submit external review verdict via canonical feedback authority",
-      description: "Commit review feedback for an actively claimed invocation by delegating to Kontrol's canonical reviewWorkflow.provideFeedback. Validates enrollment, fencing token, lease, packetSha256, routeEpoch, submission identity, and protected-path inspection completeness.",
+      description: "Atomically settle a claimed review invocation (`kontrol.review-browser-prompt.v1`) via Kontrol's canonical reviewWorkflow.provideFeedback with server-owned inspection completeness and automated actor classification.",
       inputSchema: {
-        enrollmentId: z.string().min(1),
+        enrollmentId: z.string().min(1).optional(),
         invocationId: z.string().min(1),
         fencingToken: z.string().min(1),
         packetSha256: z.string().min(1),
         verdict: z.enum(["approve", "changes_requested", "reject"]),
         comments: z.string().min(1),
         requiredActions: z.array(z.string()).optional(),
-        inspectionComplete: z.boolean().optional(),
       },
       outputSchema: {
         settled: z.boolean(),
+        idempotentReplay: z.boolean().optional(),
         invocationId: z.string(),
         workSessionId: z.string(),
         verdict: z.string(),
@@ -611,92 +854,173 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       _meta: {},
       annotations: { readOnlyHint: false },
     },
-    async ({ enrollmentId, invocationId, fencingToken, packetSha256, verdict, comments, requiredActions, inspectionComplete }) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "submit_review_verdict");
-      const principalId = livePrincipalId(config);
-      if (!config.db || !principalId) return err("Authenticated reviewer principal and database are required.");
-      const enrollments = new ExternalReviewerEnrollmentStore(config.db);
-      const authz = enrollments.authorize({
-        enrollmentId,
-        authenticatedPrincipalId: principalId,
-        connectorIdentity: resolveConnectorIdentity(config),
-        requiredCapability: "submit_verdict",
+    async ({ enrollmentId, invocationId, fencingToken, packetSha256, verdict, comments, requiredActions }) => {
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      const res = await svc.settlements.submitReviewVerdict({
+        principalRole: config.principalRole,
+        authenticatedPrincipalId: livePrincipalId(config),
+        connectionContext: config.connectionContext,
+        requestedEnrollmentId: enrollmentId,
+        invocationId,
+        fencingToken,
+        packetSha256,
+        verdict,
+        comments,
+        requiredActions,
       });
-      if (!authz.ok) return err(`[${authz.reason}] ${authz.message}`);
+      if (!res.ok) return err(res.message, res.code);
+      return {
+        content: [{ type: "text" as const, text: `Committed ${res.verdict} for ${res.workSessionId} via invocation ${res.invocationId}.` }],
+        structuredContent: {
+          settled: true,
+          ...(res.idempotentReplay ? { idempotentReplay: true } : {}),
+          invocationId: res.invocationId,
+          workSessionId: res.workSessionId,
+          verdict: res.verdict,
+          ...(res.feedbackId ? { feedbackId: res.feedbackId } : {}),
+        },
+      };
+    },
+  );
 
-      const invocations = new ReviewerInvocationStore(config.db);
-      const inv = invocations.get(invocationId);
-      if (!inv) return err(`Unknown invocation: ${invocationId}`);
-      if (inv.claimFencingToken !== fencingToken) {
-        return err("Settlement rejected: claim fencing token mismatch.");
-      }
-      if (inv.state !== "picked_up" && inv.state !== "inspecting") {
-        return err(`Settlement rejected: invocation state is ${inv.state}.`);
-      }
-      if (inv.claimLeaseExpiresAt && Date.parse(inv.claimLeaseExpiresAt) <= Date.now()) {
-        return err("Settlement rejected: review claim lease has expired.");
-      }
-      if (inv.packetSha256 && inv.packetSha256 !== packetSha256) {
-        return err("Settlement rejected: packetSha256 does not match the immutable review packet.");
-      }
-      if (inv.protocol === "kontrol.human-approval-notice.v1") {
-        return err("Settlement rejected: human approval notices can never be settled via submit_review_verdict.");
-      }
+  registerAppTool(
+    server,
+    "resolve_consultation",
+    {
+      title: "Resolve external reviewer consultation invocation",
+      description: "Atomically settle a claimed consultation invocation (`kontrol.webui-agent-message.v1`) via Kontrol's canonical agent-message reply authority.",
+      inputSchema: {
+        enrollmentId: z.string().min(1).optional(),
+        invocationId: z.string().min(1),
+        fencingToken: z.string().min(1),
+        replyBody: z.string().min(1),
+      },
+      outputSchema: {
+        settled: z.boolean(),
+        idempotentReplay: z.boolean().optional(),
+        invocationId: z.string(),
+        replyId: z.string(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({ enrollmentId, invocationId, fencingToken, replyBody }) => {
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      const res = svc.settlements.resolveConsultation({
+        principalRole: config.principalRole,
+        authenticatedPrincipalId: livePrincipalId(config),
+        connectionContext: config.connectionContext,
+        requestedEnrollmentId: enrollmentId,
+        invocationId,
+        fencingToken,
+        replyBody,
+      });
+      if (!res.ok) return err(res.message, res.code);
+      return {
+        content: [{ type: "text" as const, text: `Resolved consultation invocation ${res.invocationId} (reply=${res.replyId}).` }],
+        structuredContent: {
+          settled: true,
+          ...(res.idempotentReplay ? { idempotentReplay: true } : {}),
+          invocationId: res.invocationId,
+          replyId: res.replyId,
+        },
+      };
+    },
+  );
 
-      // Check route epoch & round budget
-      const route = config.reviewRoutes?.getRouteBySession(inv.workSessionId);
-      if (route && route.routeEpoch !== inv.routeEpoch) {
-        invocations.fenceForRouteEpoch(route.id, route.routeEpoch);
-        return err(`Settlement rejected: route epoch changed (${inv.routeEpoch} != ${route.routeEpoch}).`);
-      }
-      if (verdict === "changes_requested" && route && route.completedReviewRounds >= route.maxReviewRounds) {
-        return err(`Round budget exhausted (${route.completedReviewRounds}/${route.maxReviewRounds}); escalate to human operator rather than continuing or auto-approving.`);
-      }
-      if (verdict === "approve" && inspectionComplete === false) {
-        return err("Automated approval rejected: inspectionComplete is false (protected paths omitted); human review required.");
-      }
+  registerAppTool(
+    server,
+    "submit_invocation_supervisor_decision",
+    {
+      title: "Submit external reviewer supervisor decision",
+      description: "Atomically settle a claimed supervisor-decision invocation (`kontrol.webui-supervisor-decision.v1`) under automated-reviewer supervisor phase authority.",
+      inputSchema: {
+        enrollmentId: z.string().min(1).optional(),
+        invocationId: z.string().min(1),
+        fencingToken: z.string().min(1),
+        decision: z.enum(["approve", "request_correction", "escalate_human"]),
+        rationale: z.string().min(1),
+        requiredActions: z.array(z.string()).optional(),
+      },
+      outputSchema: {
+        settled: z.boolean(),
+        idempotentReplay: z.boolean().optional(),
+        invocationId: z.string(),
+        decision: z.string(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({ enrollmentId, invocationId, fencingToken, decision, rationale, requiredActions }) => {
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      const res = svc.settlements.submitSupervisorDecision({
+        principalRole: config.principalRole,
+        authenticatedPrincipalId: livePrincipalId(config),
+        connectionContext: config.connectionContext,
+        requestedEnrollmentId: enrollmentId,
+        invocationId,
+        fencingToken,
+        decision,
+        rationale,
+        requiredActions,
+      });
+      if (!res.ok) return err(res.message, res.code);
+      return {
+        content: [{ type: "text" as const, text: `Recorded supervisor decision "${res.decision}" for invocation ${res.invocationId}.` }],
+        structuredContent: {
+          settled: true,
+          ...(res.idempotentReplay ? { idempotentReplay: true } : {}),
+          invocationId: res.invocationId,
+          decision: res.decision,
+        },
+      };
+    },
+  );
 
-      const session = config.workSessions.get(inv.workSessionId);
-      const latest = session?.latestSubmission;
-      if (!session || !latest) return err("Work session or latest submission not found.");
-      if (inv.submissionId && latest.id !== inv.submissionId) {
-        invocations.supersedeForHandoff(inv.handoffId ?? "");
-        return err(`Settlement rejected: submission ${inv.submissionId} was superseded by ${latest.id}.`);
-      }
-      // Enforce protected-path omission from canonical submission coverage
-      if (verdict === "approve" && latest.coverage?.uncoveredPaths && latest.coverage.uncoveredPaths.length > 0) {
-        const extraProtected = config.serverConfig?.webuiExtraProtectedPaths;
-        if (latest.coverage.uncoveredPaths.some((p) => isCloudProtectedPath(p, extraProtected))) {
-          return err("Automated approval rejected: submission includes cloud-protected paths; human review required.");
-        }
-      }
-
-      try {
-        const result = await config.reviewWorkflow.provideFeedback({
-          sessionId: inv.workSessionId,
-          verdict,
-          comments,
-          requiredActions,
-          submissionId: latest.id,
-          diffSha256: latest.diffSha256,
-          reviewEpoch: latest.reviewEpoch,
-          invocationOrigin: "authenticated_reviewer",
-          reviewerPrincipalId: principalId,
-          reviewerOwnerContextId: `enrollment:${authz.enrollment.id}`,
-        });
-        invocations.markSettled(inv.id, fencingToken);
-        return {
-          content: [{ type: "text" as const, text: `Committed ${verdict} for ${inv.workSessionId} via invocation ${inv.id}.` }],
-          structuredContent: {
-            settled: true,
-            invocationId: inv.id,
-            workSessionId: inv.workSessionId,
-            verdict: result.verdict,
-          },
-        };
-      } catch (error) {
-        return err(`Canonical feedback authority rejected verdict: ${error instanceof Error ? error.message : String(error)}`);
-      }
+  registerAppTool(
+    server,
+    "acknowledge_approval_notice",
+    {
+      title: "Acknowledge human approval attention notice",
+      description: "Acknowledge receipt of a claimed human approval notice (`kontrol.human-approval-notice.v1`). NEVER approves or settles the underlying permission request.",
+      inputSchema: {
+        enrollmentId: z.string().min(1).optional(),
+        invocationId: z.string().min(1),
+        fencingToken: z.string().min(1),
+        note: z.string().max(1000).optional(),
+      },
+      outputSchema: {
+        acknowledged: z.boolean(),
+        idempotentReplay: z.boolean().optional(),
+        invocationId: z.string(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({ enrollmentId, invocationId, fencingToken, note }) => {
+      const svc = getServices();
+      if (!svc) return err("Database unavailable.");
+      const res = svc.settlements.acknowledgeApprovalNotice({
+        principalRole: config.principalRole,
+        authenticatedPrincipalId: livePrincipalId(config),
+        connectionContext: config.connectionContext,
+        requestedEnrollmentId: enrollmentId,
+        invocationId,
+        fencingToken,
+        note,
+      });
+      if (!res.ok) return err(res.message, res.code);
+      return {
+        content: [{ type: "text" as const, text: `Acknowledged human approval notice ${res.invocationId} (approval request unchanged).` }],
+        structuredContent: {
+          acknowledged: true,
+          ...(res.idempotentReplay ? { idempotentReplay: true } : {}),
+          invocationId: res.invocationId,
+        },
+      };
     },
   );
 }

@@ -74,6 +74,10 @@ export interface MaterializeReviewRouteInput {
   mode?: WebUiConversationMode;
   purpose?: ReviewRoutePurpose;
   deliveryTransport?: ReviewDeliveryTransport;
+  reviewerTransport?: import("../reviewer-invocation/types.js").ReviewerTransport;
+  invocationMode?: import("../reviewer-invocation/types.js").ReviewerInvocationMode;
+  contextPolicy?: import("../reviewer-invocation/types.js").ReviewerContextPolicy;
+  enrollmentId?: string;
   settlementMode?: ReviewSettlementMode;
   expectedReturnPathPrincipalId?: string;
   expectedConnectorIdentity?: string;
@@ -155,31 +159,12 @@ export async function materializeReviewRoute(
   }
 
   const { spec: normalizedSpec, materializePausedPendingActivation } = resolveEffectiveReviewRouteSpec({
+    ...input,
     database: deps.database,
     reviewBrowserProfiles: deps.reviewBrowserProfiles,
     providers,
     existingRoute,
-    workspaceSessionId: input.workspaceSessionId,
-    ownerPrincipalId: input.ownerPrincipalId,
-    ownerContextId: input.ownerContextId,
-    reviewerPrincipalId: input.reviewerPrincipalId,
-    verifiedReviewerContext: input.verifiedReviewerContext,
-    resolveVerifiedReviewerContext: input.resolveVerifiedReviewerContext,
-    reviewerContextId: input.reviewerContextId,
-    mode: input.mode,
     purpose,
-    deliveryTransport: input.deliveryTransport,
-    settlementMode: input.settlementMode,
-    browserProfileId: input.browserProfileId,
-    webuiProvider: input.webuiProvider,
-    webuiProjectBindingId: input.webuiProjectBindingId,
-    webuiProjectBindingRevision: input.webuiProjectBindingRevision,
-    maxReviewRounds: input.maxReviewRounds,
-    pinnedConversationId: input.pinnedConversationId,
-    pinnedTargetId: input.pinnedTargetId,
-    requireProfileOwnership: input.requireProfileOwnership,
-    requireInteractiveReviewerContext: input.requireInteractiveReviewerContext,
-    allowAutoSelectTransport: input.allowAutoSelectTransport,
   });
 
   // Fail closed when activating a non-manual route without its required
@@ -187,6 +172,7 @@ export async function materializeReviewRoute(
   const requiresActiveThreadAuthority =
     input.attachThread !== false
     && normalizedSpec.transport !== "manual"
+    && normalizedSpec.transport !== "external"
     && !materializePausedPendingActivation;
   if (requiresActiveThreadAuthority && (!deps.database || !deps.reviewThreads)) {
     throw new Error(
@@ -229,7 +215,11 @@ export async function materializeReviewRoute(
       purpose: normalizedSpec.purpose,
       maxReviewRounds: normalizedSpec.maxReviewRounds,
       pinnedConversationId: normalizedSpec.transport === "mcp_app" ? normalizedSpec.pinnedConversationId : input.pinnedConversationId,
-      deliveryTransport: normalizedSpec.transport,
+      deliveryTransport: normalizedSpec.transport === "external" ? "manual" : normalizedSpec.transport,
+      reviewerTransport: normalizedSpec.transport === "external" ? normalizedSpec.reviewerTransport : normalizedSpec.transport,
+      invocationMode: normalizedSpec.transport === "external" ? normalizedSpec.invocationMode : undefined,
+      contextPolicy: normalizedSpec.transport === "external" ? normalizedSpec.contextPolicy : undefined,
+      enrollmentId: normalizedSpec.transport === "external" ? normalizedSpec.enrollmentId : undefined,
       settlementMode: normalizedSpec.settlementMode,
       expectedReturnPathPrincipalId: effectiveReturnPathPrincipalId,
       expectedConnectorIdentity: effectiveConnectorIdentity,

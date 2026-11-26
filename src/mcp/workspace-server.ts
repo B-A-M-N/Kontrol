@@ -153,6 +153,9 @@ export const INVOCATION_REVIEWER_TOOL_NAMES = new Set([
   "read_review_snapshot",
   "renew_review_claim",
   "submit_review_verdict",
+  "resolve_consultation",
+  "submit_invocation_supervisor_decision",
+  "acknowledge_approval_notice",
   "report_review_blocker",
   "release_review_claim",
 ]);
@@ -322,7 +325,11 @@ export function createMcpServer(
     Boolean(reviewBrowserJobs),
     Boolean(webuiProjectService),
     Boolean(webuiReviewBootstrap),
-    isWebUiAutomation ? "webui-automation:v1" : "default",
+    connectionContext?.effectiveMcpProfile === "external_invocation_reviewer"
+      || connectionContext?.authSource === "external_reviewer_token"
+      || connectionContext?.invocationReviewerCatalog === true
+      ? "external-invocation-reviewer:v1"
+      : isWebUiAutomation ? "webui-automation:v1" : "default",
     hasNativeSurface ? "native-surface:v1" : "no-native-surface",
   ]);
   // Peer-restricted, PTY-relay, automated WebUI reviewer, and federated
@@ -351,14 +358,23 @@ export function createMcpServer(
     });
     return decision.allowed;
   };
-  const isInvocationReviewerCatalog = connectionContext?.invocationReviewerCatalog === true;
-  const canSeeTool = (name: string) =>
-    (!peerTools || peerTools.has(name))
-    && (!isPtyReviewCredential || PTY_RELAY_TOOL_NAMES.has(name))
-    && (!isWorkerControlCredential || WORKER_CONTROL_TOOL_NAMES.has(name))
-    && (!isWebUiAutomation || WEBUI_AUTOMATION_TOOL_NAMES.has(name))
-    && (!isInvocationReviewerCatalog || INVOCATION_REVIEWER_TOOL_NAMES.has(name))
-    && (!isParticipantConnection || canParticipantSeeToolLive(name));
+  // K-WAKE-R2-005: Mutually exclusive effective MCP profile derived from verified
+  // authentication so `external_invocation_reviewer` never conjunctively collides
+  // with `WEBUI_AUTOMATION_TOOL_NAMES` and never widens by omitting a header.
+  const isInvocationReviewerCatalog =
+    connectionContext?.effectiveMcpProfile === "external_invocation_reviewer"
+    || connectionContext?.authSource === "external_reviewer_token"
+    || connectionContext?.invocationReviewerCatalog === true;
+  const effectiveWebUiAutomation = isWebUiAutomation && !isInvocationReviewerCatalog;
+  const canSeeTool = (name: string) => {
+    if (peerTools) return peerTools.has(name);
+    if (isPtyReviewCredential) return PTY_RELAY_TOOL_NAMES.has(name);
+    if (isWorkerControlCredential) return WORKER_CONTROL_TOOL_NAMES.has(name);
+    if (isParticipantConnection) return canParticipantSeeToolLive(name);
+    if (isInvocationReviewerCatalog) return INVOCATION_REVIEWER_TOOL_NAMES.has(name);
+    if (effectiveWebUiAutomation) return WEBUI_AUTOMATION_TOOL_NAMES.has(name);
+    return true;
+  };
   const registerTool = server.registerTool.bind(server);
   server.registerTool = ((name: string, rawDefinition: any, callback: any) => {
     const key = `${toolRegistrationProfile}:${name}`;

@@ -16,6 +16,17 @@ import type { SupervisorRuns } from "../supervisor-runs.js";
 import type { SupervisorActorKind } from "../supervisor/action-authority.js";
 import type { PreparedWorkSessionHandoff } from "../work-session-handoff/service.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
+import type { InvocationSettlementReceipt } from "../reviewer-invocation/types.js";
+
+export interface InvocationSettlementContext {
+  invocationId: string;
+  enrollmentId: string;
+  enrollmentGeneration: number;
+  fencingToken: string;
+  packetSha256: string;
+  requestFingerprint: string;
+  connectorIdentity: string;
+}
 
 export type WorkflowVerdict = "approve" | "changes_requested" | "reject";
 
@@ -113,6 +124,8 @@ export interface ProvideFeedbackInput {
   completionReportSha256?: string;
   acceptIncompleteCoverage?: boolean;
   preparedHandoff?: PreparedWorkSessionHandoff;
+  /** Server-validated external reviewer invocation context settled atomically inside the feedback transaction (K-WAKE-R2-007). */
+  invocationSettlement?: InvocationSettlementContext;
   onBeforeCommit?: (committed: {
     feedbackId: string;
     status: string;
@@ -129,12 +142,14 @@ export interface ProvideFeedbackResult {
   status: string;
   verdict: WorkflowVerdict;
   submissionId: string;
+  feedbackId?: string;
   runId?: string;
   continuationId?: string;
   feedbackEventId?: string;
   handoffId?: string;
   handoffRevision?: number;
   handoffStatus?: string;
+  settlementReceipt?: InvocationSettlementReceipt;
   workerHandoff?: {
     fromAgent?: string;
     toAgent: string;

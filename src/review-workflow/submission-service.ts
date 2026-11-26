@@ -287,16 +287,14 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           const effectiveTransport: ReviewerTransport = route.reviewerTransport ?? route.deliveryTransport;
           const payloadJson = JSON.stringify(reviewPacket);
           const packetSha256 = createHash("sha256").update(payloadJson).digest("hex");
-          // Manual delivery without an external reviewer transport intentionally
-          // avoids synthetic review_thread_messages rows (see route-store.ts);
-          // thread-backed and external reviewer transports persist the canonical packet.
-          if (route.deliveryTransport !== "manual") {
-            reviewRoutes.setReviewPacket({
-              handoffId: handoff.id,
-              payloadJson,
-              payloadSha256: packetSha256,
-            });
-          }
+          // K-WAKE-R2-002: Persist the canonical immutable review packet for EVERY
+          // active handoff (including scheduled_pull, mcp_events, https_webhook,
+          // email_relay, and manual routes) in the same SQLite transaction.
+          reviewRoutes.setReviewPacket({
+            handoffId: handoff.id,
+            payloadJson,
+            payloadSha256: packetSha256,
+          });
           const currentRoute = reviewRoutes.getRouteBySession(input.workSessionId);
           const message = db.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.handoffId, handoff.id)).get();
           const thread = message && db.db.select().from(reviewThreads).where(eq(reviewThreads.id, message.threadId)).get();

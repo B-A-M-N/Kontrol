@@ -16,6 +16,9 @@ import {
 export interface AttachedReviewRouteSummary {
   reviewRouteId: string;
   reviewDeliveryTransport: "mcp_app" | "native_cdp" | "manual";
+  reviewerTransport?: string;
+  reviewInvocationMode?: string;
+  reviewEnrollmentId?: string;
   reviewSettlementMode?: "reviewer_only" | "delivery_scoped_client";
   reviewReturnPathPrincipalId?: string;
   reviewConnectorIdentity?: string;
@@ -163,6 +166,42 @@ export async function attachReviewRoute(
       reviewRouteId: route.id,
       reviewDeliveryTransport: "mcp_app",
       ...(thread ? { reviewThreadId: thread.id } : {}),
+    };
+  }
+
+  if (plan.kind === "external") {
+    const workSession = config.workSessions?.get(workSessionId);
+    const { route } = await materializeReviewRoute(
+      {
+        database: config.db,
+        reviewRoutes: config.reviewRoutes,
+        reviewThreads: config.reviewThreads,
+        providers: config.webuiProviders,
+        eventStore: config.eventStore,
+      },
+      {
+        workSessionId,
+        workspaceSessionId: workSession?.workspaceSessionId,
+        enabled: true,
+        ownerPrincipalId: plan.ownerPrincipalId,
+        ownerContextId: plan.ownerContextId,
+        purpose: "review_loop",
+        reviewerTransport: plan.reviewerTransport,
+        invocationMode: plan.invocationMode,
+        contextPolicy: "isolated_invocation",
+        enrollmentId: plan.enrollmentId,
+        settlementMode: "reviewer_only",
+        maxReviewRounds: plan.maxRounds,
+        attachThread: false,
+      },
+    );
+    return {
+      reviewRouteId: route.id,
+      reviewDeliveryTransport: route.deliveryTransport,
+      reviewerTransport: route.reviewerTransport ?? plan.reviewerTransport,
+      reviewInvocationMode: route.invocationMode ?? plan.invocationMode,
+      reviewEnrollmentId: route.enrollmentId ?? plan.enrollmentId,
+      reviewSettlementMode: route.settlementMode,
     };
   }
 

@@ -107,6 +107,8 @@ try {
   const secrets = new SubscriptionSecretStore(stateDir);
   const subscriptions = new ReviewerEventSubscriptionStore(db, enrollments, secrets, {
     allowedCallbackHosts: ["127.0.0.1", "hooks.example.com"],
+    allowLoopbackHttp: true,
+    verifyCallback: async () => true,
   });
 
   // Create enrollment scoped strictly to ws-allowed
@@ -117,7 +119,7 @@ try {
     provider: "chatgpt",
     transport: "scheduled_pull",
     allowedWorkspaceIds: [wsA.id],
-    capabilities: ["claim_review", "inspect_snapshot", "submit_verdict", "subscribe_events"],
+    capabilities: ["claim_review", "inspect_snapshot", "submit_verdict"],
   });
 
   // Create work session + route with isolated_invocation & scheduled_pull
@@ -202,7 +204,12 @@ try {
   assert.equal(released?.state, "pending");
 
   // Helper to mount invocation reviewer MCP tools under a given role/principal
-  async function connectTools(role: "reviewer" | "worker", principalId: string, connectorName = "chatgpt-scheduled") {
+  async function connectTools(
+    role: "reviewer" | "worker",
+    principalId: string,
+    connectorName = "chatgpt-scheduled",
+    externalEnrollmentId?: string,
+  ) {
     const server = new McpServer({ name: "test-wake", version: "1.0.0" });
     registerInvocationReviewerTools(server, {
       db,
@@ -222,6 +229,11 @@ try {
         authenticatedRole: role,
         authenticatedPrincipalId: principalId,
         connectorIdentity: connectorName,
+        ...(role === "reviewer" ? {
+          authSource: "external_reviewer_token",
+          externalEnrollmentId: externalEnrollmentId ?? enrollment.id,
+          externalEnrollmentGeneration: enrollments.get(externalEnrollmentId ?? enrollment.id)?.generation ?? 1,
+        } : {}),
       } as never,
     });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -450,6 +462,15 @@ try {
     provider: "claude",
     transport: "https_webhook",
     allowedWorkspaceIds: [wsA.id],
+    capabilities: ["claim_review", "inspect_snapshot", "submit_verdict"],
+  });
+  const activeEnrEvents = enrollments.create({
+    ownerPrincipalId: "owner-1",
+    reviewerPrincipalId: "reviewer-2",
+    connectorIdentity: "chatgpt-events",
+    provider: "chatgpt",
+    transport: "mcp_events",
+    allowedWorkspaceIds: [wsA.id],
     capabilities: ["claim_review", "inspect_snapshot", "submit_verdict", "subscribe_events"],
   });
   const approvalInv = invocations.createOrGet({
@@ -572,11 +593,11 @@ try {
   assert.ok(sweep.expiredIds.includes(expInv.id), "watchdog expires unclaimed invocation past deadline");
 
   // ── K-WAKE-009: MCP Events protocol (list, subscribe, signed metadata-only delivery, unsubscribe) ──
-  const deliveredPayloads: Array<{ body: string; signature: string; timestamp: string }> = [];
+  const deliveredPayloads: Array<{ body: string; signature: string; timestamp: string; eventId: string }> = [];
   const subRes = await subscriptions.subscribe({
     principalId: "reviewer-2",
-    connectorIdentity: "claude-routine",
-    enrollmentId: activeEnr2.id,
+    connectorIdentity: "chatgpt-events",
+    enrollmentId: activeEnrEvents.id,
     eventType: "review.requested",
     callbackUrl: "https://hooks.example.com/mcp-events",
     filter: { workspaceIds: [wsA.id] },
@@ -586,8 +607,8 @@ try {
   // Disallowed host rejected
   const badHostSub = await subscriptions.subscribe({
     principalId: "reviewer-2",
-    connectorIdentity: "claude-routine",
-    enrollmentId: activeEnr2.id,
+    connectorIdentity: "chatgpt-events",
+    enrollmentId: activeEnrEvents.id,
     eventType: "review.requested",
     callbackUrl: "https://evil.example.net/hook",
   });
@@ -600,7 +621,7 @@ try {
     workspaceSessionId: wsA.id,
     submissionId: sub1.submissionId,
     reviewEpoch: 1,
-    enrollmentId: activeEnr2.id,
+    enrollmentId: activeEnrEvents.id,
     invocationMode: "event_push",
     transport: "mcp_events",
     contextPolicy: "isolated_invocation",
@@ -613,6 +634,7 @@ try {
         body: String(init?.body ?? ""),
         signature: headers["x-kontrol-signature"] ?? "",
         timestamp: headers["x-kontrol-timestamp"] ?? "",
+        eventId: headers["x-kontrol-event-id"] ?? "",
       });
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     },
@@ -629,7 +651,7 @@ try {
   // Verify HMAC signature & metadata-only payload
   if (subRes.ok) {
     const secret = subscriptions.getSigningSecret(subRes.subscription.signingSecretRef)!;
-    const expectedSig = `sha256=${signEventWebhookPayload(secret, deliveredPayloads[0]!.timestamp, deliveredPayloads[0]!.body)}`;
+    const expectedSig = `sha256=${signEventWebhookPayload(secret, deliveredPayloads[0]!.timestamp, deliveredPayloads[0]!.body, deliveredPayloads[0]!.eventId)}`;
     assert.equal(deliveredPayloads[0]!.signature, expectedSig);
     assert.ok(!deliveredPayloads[0]!.body.includes("SECRET_TOKEN"), "event payload must be metadata-only");
     assert.ok(!deliveredPayloads[0]!.body.includes("export const v"), "event payload must not include raw source/diff");
@@ -646,7 +668,12 @@ try {
     deps: { db, config: { stateDir, webhooks: { enabled: true, allowedHosts: ["hooks.example.com"] } } } as never,
     req: { body: { jsonrpc: "2.0", id: 1, method: "events/list" } } as never,
     res: fakeRes,
-    connectionContext: { authenticatedRole: "reviewer", authenticatedPrincipalId: "reviewer-2" } as never,
+    connectionContext: {
+      authenticatedRole: "reviewer",
+      authenticatedPrincipalId: "reviewer-2",
+      connectorIdentity: "chatgpt-events",
+      externalEnrollmentId: activeEnrEvents.id,
+    } as never,
   });
   assert.equal(handledList, true);
   assert.equal(capturedStatus, 200);
@@ -657,8 +684,8 @@ try {
 
   // Idempotent unsubscribe
   if (subRes.ok) {
-    const unsub1 = subscriptions.unsubscribe({ subscriptionId: subRes.subscription.id, principalId: "reviewer-2" });
-    const unsub2 = subscriptions.unsubscribe({ subscriptionId: subRes.subscription.id, principalId: "reviewer-2" });
+    const unsub1 = subscriptions.unsubscribe({ subscriptionId: subRes.subscription.id, principalId: "reviewer-2", connectorIdentity: "chatgpt-events" });
+    const unsub2 = subscriptions.unsubscribe({ subscriptionId: subRes.subscription.id, principalId: "reviewer-2", connectorIdentity: "chatgpt-events" });
     assert.equal(unsub1.ok, true);
     assert.equal(unsub2.ok, true);
     if (unsub2.ok) assert.equal(unsub2.alreadyRevoked, true);

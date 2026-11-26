@@ -65,6 +65,7 @@ import { readMcpToolSurface } from "../mcp/tool-names.js";
 import { fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
 import type { McpHttpDeps } from "./request-context.js";
 import { maybeHandleMcpEventsRpc } from "./mcp-events-handler.js";
+import { EXTERNAL_REVIEWER_TOKEN_PREFIX, ExternalReviewerEnrollmentStore } from "../reviewer-invocation/enrollment-store.js";
 import { externalCorrelation, qualificationCaptureId, requestAdmissionTimeout } from "./request-context.js";
 import { authenticatedConnection, hasValidWorkerControlScope, isLoopbackAddress, presentsPtyReviewScope, ptyReviewCredential } from "./session-authority.js";
 import { catalogRefreshStats, clearStandaloneSseDelivery, rearmCatalogRefreshDelivery, responseChunkBytes, sendCatalogRefreshPulse } from "./stream-lifecycle.js";
@@ -703,6 +704,22 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
     // worker/reviewer/conversation headers are never evaluated for promotion.
     const peerPrincipal = req.peerPrincipal;
     const ptyCredential = ptyReviewCredential(req, deps);
+    const rawAuthHeader = req.header("authorization")?.trim() ?? "";
+    const hasExternalReviewerBearer = rawAuthHeader.startsWith(`Bearer ${EXTERNAL_REVIEWER_TOKEN_PREFIX}`);
+    const verifiedExternalEnrollment = hasExternalReviewerBearer && deps.db
+      ? new ExternalReviewerEnrollmentStore(deps.db).authenticateCredential(rawAuthHeader.slice(7).trim())
+      : undefined;
+    if (hasExternalReviewerBearer && !verifiedExternalEnrollment) {
+      logEvent(config.logging, "warn", "auth_denied", {
+        requestId,
+        method: req.method,
+        path: requestPath(req),
+        reason: "invalid_external_reviewer_credential",
+        ...requestLogFields(req, config),
+      });
+      sendJsonRpcError(res, 401, -32001, "Unauthorized: invalid, revoked, or expired external reviewer credential.");
+      return;
+    }
     if (peerPrincipal) {
       logEvent(config.logging, "debug", "peer_request_authenticated", {
         requestId,
@@ -711,7 +728,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
         method: req.method,
         path: requestPath(req),
       });
-    } else {
+    } else if (!verifiedExternalEnrollment) {
       if (bearerAuth && !req.auth && !ptyCredential) {
         await new Promise<void>((resolve, reject) => {
           bearerAuth(req, res, (error?: unknown) => {

@@ -265,6 +265,14 @@ export function isAutomatedWebUiReviewer(
   config: Pick<BridgeConfig, "connectionContext">,
   deliveryScopedClient = false,
 ): boolean {
+  // K-WAKE-R2-005: Mutually exclusive external invocation reviewer profile is
+  // distinct from the native-CDP browser reviewer profile.
+  if (
+    config.connectionContext?.effectiveMcpProfile === "external_invocation_reviewer"
+    || config.connectionContext?.authSource === "external_reviewer_token"
+  ) {
+    return false;
+  }
   return config.connectionContext?.webuiAutomation === true
     || config.connectionContext?.authSource === "webui_reviewer_token"
     || deliveryScopedClient;

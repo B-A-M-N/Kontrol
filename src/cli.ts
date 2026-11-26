@@ -49,7 +49,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { completePtyReviewMutationId, getOrCreatePtyReviewMutationId, readPtyMessagePost, readPtyMessageReply, readPtyReviewFeedback, readPtyReviewMutationId, readPtyReviewMutationIntent, readPtyReviewSubmission } from "./pty-review-cli.js";
 
-type Command = "serve" | "up" | "init" | "doctor" | "config" | "service" | "snapshots" | "review-loop" | "review" | "message" | "worker" | "agent" | "ingress" | "webui" | "qualify" | "tunnel" | "auth" | "help" | "version";
+import { runReviewerCli } from "./cli/reviewer-cli.js";
+
+type Command = "serve" | "up" | "init" | "doctor" | "config" | "service" | "snapshots" | "review-loop" | "review" | "reviewer" | "message" | "worker" | "agent" | "ingress" | "webui" | "qualify" | "tunnel" | "auth" | "help" | "version";
 const require = createRequire(import.meta.url);
 const SUPPORTED_NODE_RANGE = ">=22.19 <23 || >=24 <25 || >=26 <27";
 
@@ -75,6 +77,9 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "config":
       runConfigCommand(args);
+      return;
+    case "reviewer":
+      process.exitCode = await runReviewerCli(args);
       return;
     case "service":
       if (args[0] === "status" && args.includes("--unified")) {
@@ -169,6 +174,7 @@ function normalizeCommand(command: string | undefined): Command {
   if (command === "up" || command === "init" || command === "doctor" || command === "config" || command === "service" || command === "snapshots") return command;
   if (command === "review-loop") return "review-loop";
   if (command === "review") return "review";
+  if (command === "reviewer") return "reviewer";
   if (command === "message") return "message";
   if (command === "worker") return "worker";
   if (command === "agent") return "agent";

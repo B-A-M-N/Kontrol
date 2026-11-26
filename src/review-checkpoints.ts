@@ -1,5 +1,34 @@
+import { execFile as execFileCallback } from "node:child_process";
+import { promisify } from "node:util";
 import { mkdtemp, rm } from "node:fs/promises";
 import { mkdir, readFile as readFileAsync, readdir, lstat, readlink, symlink, writeFile } from "node:fs/promises";
+
+const execFileAsync = promisify(execFileCallback);
+const MAX_SNAPSHOT_FILE_BYTES = 2 * 1024 * 1024;
+
+export interface SnapshotReadResult {
+  snapshotKind: WorkspaceSnapshotKind;
+  snapshotRef: string;
+  relativePath: string;
+  binary: boolean;
+  truncated: boolean;
+  totalBytes: number;
+  content?: string;
+  offset?: number;
+  limit?: number;
+}
+
+export interface ReviewSnapshotReader {
+  readFile(input: {
+    workspaceId: string;
+    root: string;
+    snapshotKind: WorkspaceSnapshotKind;
+    snapshotRef: string;
+    relativePath: string;
+    offset?: number;
+    limit?: number;
+  }): Promise<SnapshotReadResult>;
+}
 import { tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { join, relative, resolve, dirname, sep } from "node:path";
@@ -202,6 +231,15 @@ export interface ReviewCheckpointManager {
   assertTreeMatchesCommit(input: { workspaceId: string; root: string; baselineCommit: string }): Promise<boolean>;
   assertSnapshotMatches(input: { workspaceId: string; root: string; expected: WorkspaceSnapshot }): Promise<boolean>;
   materializeSnapshot(input: { workspaceId: string; root: string; snapshot: WorkspaceSnapshot; destination: string }): Promise<void>;
+  readFile(input: {
+    workspaceId: string;
+    root: string;
+    snapshotKind: WorkspaceSnapshotKind;
+    snapshotRef: string;
+    relativePath: string;
+    offset?: number;
+    limit?: number;
+  }): Promise<SnapshotReadResult>;
   /**
    * Commit the review checkpoint to an exact previously-captured snapshot.
    * Advances baselineRef to `snapshotCommit` WITHOUT recomputing the working
@@ -833,6 +871,114 @@ export function createReviewCheckpointManager(options: {
         new Date().toISOString(),
       );
       return { reassessmentId, operationIds, coverage };
+    },
+
+    async readFile(input: {
+      workspaceId: string;
+      root: string;
+      snapshotKind: WorkspaceSnapshotKind;
+      snapshotRef: string;
+      relativePath: string;
+      offset?: number;
+      limit?: number;
+    }): Promise<SnapshotReadResult> {
+      const normalizedPath = input.relativePath.replace(/^\.\//, "").trim();
+      if (!normalizedPath || normalizedPath.includes("..") || normalizedPath.startsWith("/") || normalizedPath.includes("\\") || normalizedPath.includes("\0")) {
+        throw new Error("relativePath must be a normalized workspace-relative path.");
+      }
+      let rawBuf: Buffer;
+      if (input.snapshotKind === "git") {
+        const state = states.get(input.workspaceId);
+        const cwd = state?.gitRoot ?? input.root;
+        const gitPath = state?.workspaceRelativePath && state.workspaceRelativePath !== "."
+          ? `${state.workspaceRelativePath.replace(/\/+$/, "")}/${normalizedPath}`
+          : normalizedPath;
+        const sizeRes = await execFileAsync("git", ["cat-file", "-s", `${input.snapshotRef}:${gitPath}`], {
+          cwd,
+          encoding: "utf8",
+          timeout: 10_000,
+          maxBuffer: 64 * 1024,
+        });
+        const blobBytes = Number(sizeRes.stdout.trim());
+        if (Number.isFinite(blobBytes) && blobBytes > MAX_SNAPSHOT_FILE_BYTES) {
+          return {
+            snapshotKind: "git",
+            snapshotRef: input.snapshotRef,
+            relativePath: normalizedPath,
+            binary: false,
+            truncated: true,
+            totalBytes: blobBytes,
+          };
+        }
+        const res = await execFileAsync("git", ["show", `${input.snapshotRef}:${gitPath}`], {
+          cwd,
+          encoding: "buffer",
+          timeout: 15_000,
+          maxBuffer: MAX_SNAPSHOT_FILE_BYTES + 1024,
+        });
+        rawBuf = Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout);
+      } else {
+        const fsStore = getFsStore();
+        const manifest = await fsStore.readManifest({ kind: "filesystem", ref: input.snapshotRef, createdAt: "" });
+        const entry = manifest.entries.find((e) => e.path === normalizedPath && e.type === "file");
+        if (!entry) {
+          throw new Error(`Path "${normalizedPath}" was not found in filesystem snapshot ${input.snapshotRef}.`);
+        }
+        if (typeof entry.size === "number" && entry.size > MAX_SNAPSHOT_FILE_BYTES) {
+          return {
+            snapshotKind: "filesystem",
+            snapshotRef: input.snapshotRef,
+            relativePath: normalizedPath,
+            binary: false,
+            truncated: true,
+            totalBytes: entry.size,
+          };
+        }
+        rawBuf = await fsStore.readBlobBuffer(entry.sha256);
+      }
+
+      const totalBytes = rawBuf.byteLength;
+      if (totalBytes > MAX_SNAPSHOT_FILE_BYTES) {
+        return {
+          snapshotKind: input.snapshotKind,
+          snapshotRef: input.snapshotRef,
+          relativePath: normalizedPath,
+          binary: false,
+          truncated: true,
+          totalBytes,
+        };
+      }
+
+      const probeLen = Math.min(totalBytes, 8192);
+      const isBinary = rawBuf.subarray(0, probeLen).includes(0);
+      if (isBinary) {
+        return {
+          snapshotKind: input.snapshotKind,
+          snapshotRef: input.snapshotRef,
+          relativePath: normalizedPath,
+          binary: true,
+          truncated: false,
+          totalBytes,
+        };
+      }
+
+      const fullText = rawBuf.toString("utf8");
+      const offset = Math.max(0, input.offset ?? 0);
+      const limit = input.limit !== undefined ? Math.max(1, Math.min(input.limit, 200_000)) : undefined;
+      const sliced = limit !== undefined ? fullText.slice(offset, offset + limit) : (offset > 0 ? fullText.slice(offset) : fullText);
+      const truncated = limit !== undefined ? (offset + limit < fullText.length) : false;
+
+      return {
+        snapshotKind: input.snapshotKind,
+        snapshotRef: input.snapshotRef,
+        relativePath: normalizedPath,
+        binary: false,
+        truncated,
+        totalBytes,
+        content: sliced,
+        ...(offset > 0 ? { offset } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      };
     },
   };
 }

@@ -9,6 +9,12 @@ import type {
 } from "../webui-projects/types.js";
 import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-registry.js";
 import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
+import {
+  deriveInvocationMode,
+  isExternalReviewerTransport,
+  type ExternalReviewerTransport,
+  type ReviewerInvocationMode,
+} from "../reviewer-invocation/types.js";
 import { isActionableReviewerContext } from "./defaults.js";
 
 export interface VerifiedProjectBindingRef {
@@ -85,6 +91,19 @@ export type ReviewRouteSpec =
     pinnedTargetId?: string;
   }
   | {
+    transport: "external";
+    reviewerTransport: ExternalReviewerTransport;
+    invocationMode: ReviewerInvocationMode;
+    contextPolicy: "isolated_invocation";
+    enrollmentId: string;
+    purpose: NativeReviewPurpose;
+    settlementMode: "reviewer_only";
+    mode: "isolated_invocation";
+    ownerPrincipalId: string;
+    ownerContextId: string;
+    maxReviewRounds: number;
+  }
+  | {
     transport: "manual";
     purpose: "review_loop";
     settlementMode: "reviewer_only";
@@ -127,6 +146,36 @@ export function normalizeAndValidateReviewRouteSpec(
       ownerContextId: isActionableReviewerContext(spec.ownerContextId) ? spec.ownerContextId.trim() : spec.reviewerContextId.trim(),
       reviewerPrincipalId: spec.reviewerPrincipalId.trim(),
       reviewerContextId: spec.reviewerContextId.trim(),
+    };
+  }
+
+  if (spec.transport === "external") {
+    if (!isExternalReviewerTransport(spec.reviewerTransport)) {
+      throw new Error(`external_transport_unsupported: Unsupported external reviewer transport "${String(spec.reviewerTransport)}".`);
+    }
+    const expectedMode = deriveInvocationMode(spec.reviewerTransport);
+    if (spec.invocationMode !== expectedMode) {
+      throw new Error(
+        `external_invocation_mode_mismatch: transport "${spec.reviewerTransport}" requires invocationMode "${expectedMode}" (got "${String(spec.invocationMode)}").`,
+      );
+    }
+    if (spec.contextPolicy !== "isolated_invocation") {
+      throw new Error(`external_context_policy_unsupported: External reviewer routes require contextPolicy="isolated_invocation".`);
+    }
+    if (!spec.enrollmentId.trim()) {
+      throw new Error("external_enrollment_required: External reviewer routes require a valid enrollmentId.");
+    }
+    if (spec.purpose !== "review_loop" && spec.purpose !== "supervisor_transport") {
+      throw new Error(`external_purpose_unsupported: External reviewer routes support purpose="review_loop" or "supervisor_transport" (got "${String(spec.purpose)}").`);
+    }
+    if ((spec.settlementMode as string) !== "reviewer_only") {
+      throw new Error("external_settlement_mode_unsupported: External reviewer routes require settlementMode='reviewer_only'.");
+    }
+    return {
+      ...spec,
+      enrollmentId: spec.enrollmentId.trim(),
+      ownerPrincipalId: spec.ownerPrincipalId.trim(),
+      ownerContextId: spec.ownerContextId.trim(),
     };
   }
 

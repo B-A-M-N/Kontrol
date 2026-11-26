@@ -171,6 +171,7 @@ const migrations: Migration[] = [
   { version: 146, name: "federation-execution-and-qualification-durability", up: migrateFederationExecutionAndQualificationDurability },
   { version: 147, name: "participant-execution-authority-and-qualification-phases", up: migrateParticipantExecutionAuthorityAndQualificationPhases },
   { version: 148, name: "external-reviewer-invocations-and-mcp-events", up: migrateExternalReviewerInvocationsAndMcpEvents },
+  { version: 149, name: "external-reviewer-invocation-hardening", up: migrateExternalReviewerInvocationHardening },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -2967,7 +2968,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions",
   column: string,
   definition: string,
 ): void {
@@ -3435,5 +3436,143 @@ function migrateExternalReviewerInvocationsAndMcpEvents(sqlite: Database.Databas
       on reviewer_event_subscriptions(principal_id, connector_identity, status);
     create index if not exists reviewer_event_subs_enrollment_idx
       on reviewer_event_subscriptions(enrollment_id, status);
+  `);
+}
+
+function migrateExternalReviewerInvocationHardening(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "review_handoffs", "packet_json", "text");
+  addColumnIfMissing(sqlite, "review_handoffs", "packet_sha256", "text");
+
+  addColumnIfMissing(sqlite, "external_reviewer_enrollments", "allowed_project_ids_json", "text");
+  addColumnIfMissing(sqlite, "external_reviewer_enrollments", "credential_hash", "text");
+  addColumnIfMissing(sqlite, "external_reviewer_enrollments", "credential_generation", "integer not null default 1");
+  addColumnIfMissing(sqlite, "external_reviewer_enrollments", "credential_exchange_hash", "text");
+  addColumnIfMissing(sqlite, "external_reviewer_enrollments", "credential_exchange_expires_at", "text");
+  addColumnIfMissing(sqlite, "external_reviewer_enrollments", "credential_exchange_consumed_at", "text");
+  addColumnIfMissing(sqlite, "external_reviewer_enrollments", "transport_config_id", "text");
+
+  addColumnIfMissing(sqlite, "reviewer_invocations", "resource_kind", "text not null default 'review'");
+  addColumnIfMissing(sqlite, "reviewer_invocations", "resource_id", "text");
+  addColumnIfMissing(sqlite, "reviewer_invocations", "resource_revision", "integer not null default 1");
+  addColumnIfMissing(sqlite, "reviewer_invocations", "claim_generation", "integer not null default 0");
+  addColumnIfMissing(sqlite, "reviewer_invocations", "claimed_enrollment_generation", "integer");
+  addColumnIfMissing(sqlite, "reviewer_invocations", "max_lifetime_at", "text");
+  addColumnIfMissing(sqlite, "reviewer_invocations", "recovery_attempts", "integer not null default 0");
+
+  addColumnIfMissing(sqlite, "reviewer_event_subscriptions", "enrollment_generation", "integer not null default 1");
+
+  sqlite.exec(`
+    create unique index if not exists ext_reviewer_enrollments_credential_hash_unique
+      on external_reviewer_enrollments(credential_hash)
+      where credential_hash is not null;
+
+    create unique index if not exists reviewer_invocations_protocol_resource_unique
+      on reviewer_invocations(protocol, resource_id, resource_revision, route_epoch)
+      where resource_id is not null and state not in ('superseded', 'cancelled', 'expired');
+
+    create table if not exists reviewer_invocation_settlements (
+      invocation_id text primary key,
+      enrollment_id text not null,
+      enrollment_generation integer not null,
+      protocol text not null,
+      resource_kind text not null,
+      resource_id text not null,
+      submission_id text,
+      review_epoch integer,
+      route_epoch integer not null,
+      feedback_id text,
+      verdict text not null,
+      request_fingerprint text not null,
+      actor_kind text not null,
+      committed_at text not null
+    );
+
+    create table if not exists reviewer_invocation_claim_idempotency (
+      principal_id text not null,
+      enrollment_id text not null,
+      client_mutation_id text not null,
+      request_fingerprint text not null default '',
+      enrollment_generation integer not null default 1,
+      invocation_id text not null,
+      fencing_token text not null,
+      claim_generation integer not null,
+      response_json text not null,
+      created_at text not null
+    );
+    create unique index if not exists reviewer_claim_idem_unique
+      on reviewer_invocation_claim_idempotency(principal_id, enrollment_id, client_mutation_id);
+
+    create table if not exists reviewer_invocation_inspections (
+      id text primary key,
+      invocation_id text not null,
+      claim_generation integer not null,
+      enrollment_id text not null,
+      enrollment_generation integer not null,
+      inspection_kind text not null,
+      packet_representation text,
+      packet_sha256 text,
+      external_packet_sha256 text,
+      cloud_egress_policy_version text,
+      snapshot_ref text,
+      relative_path text,
+      byte_offset integer,
+      byte_length integer,
+      total_bytes integer,
+      omitted integer not null default 0,
+      incomplete integer not null default 0,
+      reason text,
+      created_at text not null
+    );
+    create index if not exists reviewer_inv_inspections_inv_gen_idx
+      on reviewer_invocation_inspections(invocation_id, claim_generation);
+
+    create table if not exists reviewer_dispatch_attempts (
+      id text primary key,
+      invocation_id text not null,
+      attempt_number integer not null,
+      dispatch_idempotency_key text not null,
+      transport text not null,
+      state text not null,
+      claim_token text,
+      external_execution_id text,
+      external_session_url text,
+      http_status integer,
+      error_code text,
+      error_reason text,
+      started_at text not null,
+      updated_at text not null
+    );
+    create unique index if not exists reviewer_dispatch_attempts_inv_num_unique
+      on reviewer_dispatch_attempts(invocation_id, attempt_number);
+    create index if not exists reviewer_dispatch_attempts_inv_state_idx
+      on reviewer_dispatch_attempts(invocation_id, state);
+
+    create table if not exists reviewer_event_deliveries (
+      id text primary key,
+      invocation_id text not null,
+      subscription_id text not null,
+      event_id text not null,
+      event_type text not null,
+      state text not null,
+      http_status integer,
+      error_code text,
+      error_reason text,
+      attempts integer not null default 1,
+      created_at text not null,
+      updated_at text not null
+    );
+    create unique index if not exists reviewer_event_deliveries_unique
+      on reviewer_event_deliveries(invocation_id, subscription_id, event_id);
+
+    create table if not exists reviewer_transport_configs (
+      id text primary key,
+      owner_principal_id text not null,
+      kind text not null,
+      provider_adapter_id text,
+      config_json text not null,
+      status text not null default 'active',
+      created_at text not null,
+      updated_at text not null
+    );
   `);
 }

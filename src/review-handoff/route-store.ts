@@ -128,6 +128,9 @@ export interface ReviewRouteStore {
   getHandoffById(handoffId: string): ReviewHandoff | undefined;
   getHandoffBySubmission(workSessionId: string, submissionId: string, reviewEpoch: number): ReviewHandoff | undefined;
   getReviewPacketByHandoff(handoffId: string): Record<string, unknown> | undefined;
+  getCanonicalReviewPacketByHandoff?(handoffId: string):
+    | { ok: true; packet: Record<string, unknown>; payloadSha256: string }
+    | { ok: false; code: "packet_unavailable" | "packet_integrity_failed"; message: string };
   setReviewPacket(input: { handoffId: string; payloadJson: string; payloadSha256: string }): void;
   createHandoff(input: {
     routeId: string;
@@ -530,7 +533,15 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
         const nextConnectorIdentity = input.expectedConnectorIdentity !== undefined
           ? (input.expectedConnectorIdentity.trim() || undefined)
           : existing.expectedConnectorIdentity;
+        const nextReviewerTransport = input.reviewerTransport ?? existing.reviewerTransport ?? nextTransport;
+        const nextInvocationMode = input.invocationMode ?? existing.invocationMode ?? deriveInvocationMode(nextReviewerTransport);
+        const nextContextPolicy = input.contextPolicy ?? existing.contextPolicy ?? deriveContextPolicyFromRouteMode(input.mode);
+        const nextEnrollmentId = input.enrollmentId !== undefined ? (input.enrollmentId || undefined) : existing.enrollmentId;
         const changedTransport = nextTransport !== existing.deliveryTransport
+          || nextReviewerTransport !== (existing.reviewerTransport ?? existing.deliveryTransport)
+          || nextInvocationMode !== (existing.invocationMode ?? deriveInvocationMode(existing.reviewerTransport ?? existing.deliveryTransport))
+          || nextContextPolicy !== (existing.contextPolicy ?? deriveContextPolicyFromRouteMode(existing.mode))
+          || (nextEnrollmentId ?? null) !== (existing.enrollmentId ?? null)
           || nextSettlementMode !== (existing.settlementMode ?? "reviewer_only")
           || (nextReturnPathPrincipalId ?? null) !== (existing.expectedReturnPathPrincipalId ?? null)
           || (nextConnectorIdentity ?? null) !== (existing.expectedConnectorIdentity ?? null)
@@ -587,15 +598,29 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
           && input.expectedRevision !== undefined;
         const changesGeneration = changedMode || changedTransport || (changedBudget && !budgetOnlyInPlace)
           || changedProvenance || changedProjectBinding || changedEnabled;
-        if (changesGeneration) supersedeRouteEpoch(existing.id, existing.routeEpoch, now);
+        if (changesGeneration) {
+          supersedeRouteEpoch(existing.id, existing.routeEpoch, now);
+          try {
+            database.sqlite.prepare(`
+              update reviewer_invocations
+                 set state = 'superseded',
+                     claim_fencing_token = null,
+                     claim_lease_expires_at = null,
+                     revision = revision + 1,
+                     updated_at = ?
+               where route_id = ? and route_epoch <= ?
+                 and state not in ('settled', 'superseded', 'cancelled')
+            `).run(now, existing.id, existing.routeEpoch);
+          } catch { /* pre-v148 schema */ }
+        }
         database.db.update(reviewRoutes).set({
           mode: input.mode,
           purpose: nextPurpose,
           deliveryTransport: nextTransport,
-          invocationMode: input.invocationMode ?? existing.invocationMode ?? deriveInvocationMode(input.reviewerTransport ?? nextTransport),
-          reviewerTransport: input.reviewerTransport ?? existing.reviewerTransport ?? nextTransport,
-          contextPolicy: input.contextPolicy ?? existing.contextPolicy ?? deriveContextPolicyFromRouteMode(input.mode),
-          enrollmentId: input.enrollmentId !== undefined ? (input.enrollmentId || null) : (existing.enrollmentId ?? null),
+          invocationMode: nextInvocationMode,
+          reviewerTransport: nextReviewerTransport,
+          contextPolicy: nextContextPolicy,
+          enrollmentId: nextEnrollmentId ?? null,
           settlementMode: nextSettlementMode,
           expectedReturnPathPrincipalId: nextReturnPathPrincipalId ?? null,
           expectedConnectorIdentity: nextConnectorIdentity ?? null,
@@ -644,7 +669,87 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
     getHandoffById,
     getHandoffBySubmission,
 
+    getCanonicalReviewPacketByHandoff(handoffId) {
+      const handoffRow = database.db.select({
+        packetJson: reviewHandoffs.packetJson,
+        packetSha256: reviewHandoffs.packetSha256,
+      }).from(reviewHandoffs).where(eq(reviewHandoffs.id, handoffId)).get();
+
+      if (handoffRow?.packetJson && handoffRow?.packetSha256) {
+        const actualSha = createHash("sha256").update(handoffRow.packetJson).digest("hex");
+        if (actualSha !== handoffRow.packetSha256) {
+          return {
+            ok: false,
+            code: "packet_integrity_failed",
+            message: `Canonical review packet SHA-256 mismatch for handoff ${handoffId}.`,
+          };
+        }
+        try {
+          const packet = JSON.parse(handoffRow.packetJson) as Record<string, unknown>;
+          if (packet.version !== 1) {
+            return {
+              ok: false,
+              code: "packet_integrity_failed",
+              message: `Canonical review packet for handoff ${handoffId} has invalid version.`,
+            };
+          }
+          return { ok: true, packet, payloadSha256: handoffRow.packetSha256 };
+        } catch {
+          return {
+            ok: false,
+            code: "packet_integrity_failed",
+            message: `Canonical review packet JSON for handoff ${handoffId} is corrupted.`,
+          };
+        }
+      }
+
+      // Legacy fallback: check review_thread_messages for pre-v149 handoffs.
+      const row = database.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.handoffId, handoffId)).get();
+      if (!row) {
+        return {
+          ok: false,
+          code: "packet_unavailable",
+          message: `Canonical review packet not persisted for handoff ${handoffId}.`,
+        };
+      }
+      if (createHash("sha256").update(row.payloadJson).digest("hex") !== row.payloadSha256) {
+        return {
+          ok: false,
+          code: "packet_integrity_failed",
+          message: `Legacy review thread packet SHA-256 mismatch for handoff ${handoffId}.`,
+        };
+      }
+      try {
+        const packet = JSON.parse(row.payloadJson) as Record<string, unknown>;
+        if (packet.version !== 1) {
+          return {
+            ok: false,
+            code: "packet_unavailable",
+            message: `Review packet for handoff ${handoffId} has not been populated.`,
+          };
+        }
+        return { ok: true, packet, payloadSha256: row.payloadSha256 };
+      } catch {
+        return {
+          ok: false,
+          code: "packet_integrity_failed",
+          message: `Review thread packet JSON for handoff ${handoffId} is corrupted.`,
+        };
+      }
+    },
+
     getReviewPacketByHandoff(handoffId) {
+      const handoffRow = database.db.select({
+        packetJson: reviewHandoffs.packetJson,
+        packetSha256: reviewHandoffs.packetSha256,
+      }).from(reviewHandoffs).where(eq(reviewHandoffs.id, handoffId)).get();
+      if (handoffRow?.packetJson && handoffRow?.packetSha256) {
+        if (createHash("sha256").update(handoffRow.packetJson).digest("hex") !== handoffRow.packetSha256) return undefined;
+        try {
+          const packet = JSON.parse(handoffRow.packetJson) as Record<string, unknown>;
+          return packet.version === 1 ? packet : undefined;
+        } catch { return undefined; }
+      }
       const row = database.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.handoffId, handoffId)).get();
       if (!row || createHash("sha256").update(row.payloadJson).digest("hex") !== row.payloadSha256) return undefined;
       try {
@@ -654,10 +759,31 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
     },
 
     setReviewPacket(input) {
+      if (createHash("sha256").update(input.payloadJson).digest("hex") !== input.payloadSha256) {
+        throw new Error("Review packet content hash mismatch.");
+      }
+      const handoffRow = database.db.select({
+        id: reviewHandoffs.id,
+        packetSha256: reviewHandoffs.packetSha256,
+      }).from(reviewHandoffs).where(eq(reviewHandoffs.id, input.handoffId)).get();
+      if (!handoffRow) throw new Error("Review handoff does not exist for this packet.");
+
+      // K-WAKE-R2-002: Persist the canonical immutable review packet directly on
+      // `review_handoffs` independent of browser-thread presentation. Once written,
+      // retries are an immutable no-op (never overwrite the canonical packet).
+      if (!handoffRow.packetSha256) {
+        database.db.update(reviewHandoffs).set({
+          packetJson: input.payloadJson,
+          packetSha256: input.payloadSha256,
+        }).where(eq(reviewHandoffs.id, input.handoffId)).run();
+      } else {
+        return;
+      }
+
+      // Mirror to review_thread_messages when a thread message exists (mcp_app / native_cdp).
       const row = database.db.select().from(reviewThreadMessages).where(eq(reviewThreadMessages.handoffId, input.handoffId)).get();
-      if (!row) throw new Error("Review thread message does not exist for this handoff.");
+      if (!row) return;
       if (row.payloadSha256 === input.payloadSha256) return;
-      if (createHash("sha256").update(input.payloadJson).digest("hex") !== input.payloadSha256) throw new Error("Review packet content hash mismatch.");
       let current: Record<string, unknown> | undefined;
       try { current = JSON.parse(row.payloadJson) as Record<string, unknown>; } catch { /* corrupt placeholder is replaced only before presentation */ }
       if (current?.version !== undefined) return;

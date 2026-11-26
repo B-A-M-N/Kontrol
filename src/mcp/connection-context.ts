@@ -2,6 +2,15 @@
  * Per-connection attribution envelope and process-session ownership
  * derivation. Extracted verbatim from src/mcp/workspace-server.ts (P1.3).
  */
+export type EffectiveMcpProfile =
+  | "owner"
+  | "interactive_reviewer"
+  | "browser_reviewer"
+  | "external_invocation_reviewer"
+  | "worker"
+  | "participant"
+  | "peer";
+
 export interface ConnectionContext {
   /**
    * The role authenticated for this connection. A successfully-verified signed
@@ -11,7 +20,9 @@ export interface ConnectionContext {
    * logging/attribution only and grant no privileges.
    */
   authenticatedRole?: "worker" | "reviewer" | "client" | "peer";
-  authSource?: "oauth" | "connector_token" | "reviewer_token" | "webui_reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
+  authSource?: "oauth" | "connector_token" | "reviewer_token" | "webui_reviewer_token" | "external_reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
+  /** Mutually exclusive server-derived tool profile (K-WAKE-R2-005). */
+  effectiveMcpProfile?: EffectiveMcpProfile;
   /** Verified OAuth token scopes, when authSource === "oauth". Used by operator governance gates (F-019). */
   oauthScopes?: readonly string[];
   /** Authenticated principal for durable client mutation identities (only from verified auth). */

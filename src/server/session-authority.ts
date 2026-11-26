@@ -5,7 +5,10 @@ import { createMcpHandler, InMemoryServerEventBus, isInitializeRequest, isLegacy
 import type { McpServer } from "@modelcontextprotocol/server";
 import { NodeStreamableHTTPServerTransport, toWebRequest } from "@modelcontextprotocol/node";
 import type { ServerConfig } from "../config.js";
-import { ExternalReviewerEnrollmentStore } from "../reviewer-invocation/enrollment-store.js";
+import {
+  EXTERNAL_REVIEWER_TOKEN_PREFIX,
+  ExternalReviewerEnrollmentStore,
+} from "../reviewer-invocation/enrollment-store.js";
 import {
   handleMcpRequestWithDeadline,
   mcpAdmissionWeight,
@@ -373,19 +376,38 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
       // Invalid/expired worker-control credentials continue through normal auth.
     }
   }
+  // K-WAKE-R2-005: Authenticate dedicated external reviewer bearer credential (`Bearer krv_...`)
+  // BEFORE falling back to generic reviewer/OAuth paths. Works on hosts without custom headers
+  // and ALWAYS locks the connection to `effectiveMcpProfile: "external_invocation_reviewer"`.
+  const rawAuthBearer = req.header("authorization")?.trim() ?? "";
+  const externalReviewerBearerToken = rawAuthBearer.startsWith(`Bearer ${EXTERNAL_REVIEWER_TOKEN_PREFIX}`)
+    ? rawAuthBearer.slice(7).trim()
+    : req.header("x-kontrol-external-reviewer-token")?.trim().startsWith(EXTERNAL_REVIEWER_TOKEN_PREFIX)
+      ? req.header("x-kontrol-external-reviewer-token")!.trim()
+      : undefined;
+  const verifiedExternalEnrollment = externalReviewerBearerToken && deps.db
+    ? new ExternalReviewerEnrollmentStore(deps.db).authenticateCredential(externalReviewerBearerToken)
+    : undefined;
+
   // P0: Accept the narrow automated WebUI reviewer secret ONLY via its dedicated
   // header (never silently via the generic X-Kontrol-Reviewer-Token header).
-  const verifiedWebUiReviewer = Boolean(config.webuiReviewerSecret)
+  const verifiedWebUiReviewer = !verifiedExternalEnrollment
+    && Boolean(config.webuiReviewerSecret)
     && constantTimeStringEqual(req.header("x-kontrol-webui-reviewer-token"), config.webuiReviewerSecret);
-  const verifiedReviewer = !verifiedWebUiReviewer
+  const verifiedReviewer = !verifiedExternalEnrollment
+    && !verifiedWebUiReviewer
+    && !deps.publicListener?.()
     && constantTimeStringEqual(req.header("x-kontrol-reviewer-token"), config.acpReviewerSecret);
-  const verifiedTunnelReviewer = !verifiedWebUiReviewer
+  const verifiedTunnelReviewer = !verifiedExternalEnrollment
+    && !verifiedWebUiReviewer
+    && !deps.publicListener?.()
     && config.authMode === "tunnel"
     && constantTimeStringEqual(req.header("x-kontrol-tunnel-reviewer"), config.tunnelReviewerSecret);
   const oauthScopes = Array.isArray(req.auth?.scopes) ? req.auth.scopes : [];
-  const verifiedOAuthReviewer = !verifiedWebUiReviewer && deps.oauthEnabled() && oauthScopes.some((scope) =>
+  const isOAuthExternalReviewerScope = deps.oauthEnabled() && oauthScopes.includes("kontrol:external_reviewer");
+  const verifiedOAuthReviewer = !verifiedExternalEnrollment && !verifiedWebUiReviewer && deps.oauthEnabled() && oauthScopes.some((scope) =>
     scope === "kontrol" || scope === "kontrol:review" || scope === "kontrol:approve"
-      || scope === "kontrol:mission" || scope === "kontrol:dispatch",
+      || scope === "kontrol:mission" || scope === "kontrol:dispatch" || scope === "kontrol:external_reviewer",
   );
   // Tunnel-service-agnostic authenticated client connector (Tailscale, Ocliv,
   // Cloudflare Tunnel, Caddy, AgentGateway, etc.). Strictly role="client",
@@ -567,12 +589,86 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
         : authenticatedPrincipalId
           ? authenticatedPrincipalId
           : undefined;
+  const effectivePrincipalId = verifiedExternalEnrollment
+    ? verifiedExternalEnrollment.reviewerPrincipalId
+    : authenticatedPrincipalId;
+  const effectiveConnectorIdentity = verifiedExternalEnrollment
+    ? verifiedExternalEnrollment.connectorIdentity
+    : connectorIdentity;
+  const externalEnrollmentFields = (() => {
+    if (verifiedExternalEnrollment) {
+      const requestedEnrollmentId = req.header("x-kontrol-external-enrollment-id")?.trim();
+      const requestedEnrollmentMismatch = Boolean(
+        requestedEnrollmentId && requestedEnrollmentId !== verifiedExternalEnrollment.id,
+      );
+      // K-WAKE-R3-002: A restricted external reviewer credential MUST NEVER lose
+      // its narrow catalog/profile restriction even when a request presents a
+      // mismatched enrollment header.
+      return {
+        externalEnrollmentId: verifiedExternalEnrollment.id,
+        invocationReviewerCatalog: true,
+        effectiveMcpProfile: "external_invocation_reviewer" as const,
+        ...(requestedEnrollmentMismatch ? { reviewerContextDenialReason: "review_scope_forbidden" as const } : {}),
+      };
+    }
+    const requestedEnrollmentId = req.header("x-kontrol-external-enrollment-id")?.trim();
+    if (isOAuthExternalReviewerScope) {
+      if (!effectivePrincipalId || !deps.db) {
+        return { invocationReviewerCatalog: true, effectiveMcpProfile: "external_invocation_reviewer" as const };
+      }
+      if (requestedEnrollmentId) {
+        const authz = new ExternalReviewerEnrollmentStore(deps.db).authorize({
+          enrollmentId: requestedEnrollmentId,
+          authenticatedPrincipalId: effectivePrincipalId,
+          connectorIdentity: effectiveConnectorIdentity,
+        });
+        if (!authz.ok) {
+          return {
+            invocationReviewerCatalog: true,
+            effectiveMcpProfile: "external_invocation_reviewer" as const,
+            reviewerContextDenialReason: "review_scope_forbidden" as const,
+          };
+        }
+        return {
+          externalEnrollmentId: authz.enrollment.id,
+          invocationReviewerCatalog: true,
+          effectiveMcpProfile: "external_invocation_reviewer" as const,
+        };
+      }
+      const active = new ExternalReviewerEnrollmentStore(deps.db).listActiveForReviewer(
+        effectivePrincipalId,
+        effectiveConnectorIdentity,
+      );
+      return {
+        ...(active.length === 1 ? { externalEnrollmentId: active[0]!.id } : {}),
+        invocationReviewerCatalog: true,
+        effectiveMcpProfile: "external_invocation_reviewer" as const,
+      };
+    }
+    if (!requestedEnrollmentId || !effectivePrincipalId || !deps.db || workerClaims || participantAuthError === "conflicting_auth_headers") {
+      return {};
+    }
+    const authz = new ExternalReviewerEnrollmentStore(deps.db).authorize({
+      enrollmentId: requestedEnrollmentId,
+      authenticatedPrincipalId: effectivePrincipalId,
+      connectorIdentity: effectiveConnectorIdentity,
+    });
+    if (!authz.ok) {
+      return { reviewerContextDenialReason: "review_scope_forbidden" as const };
+    }
+    return {
+      externalEnrollmentId: authz.enrollment.id,
+      invocationReviewerCatalog: true,
+      effectiveMcpProfile: "external_invocation_reviewer" as const,
+    };
+  })();
+
   const context: ConnectionContext = {
     authenticatedRole: participantAuthError === "conflicting_auth_headers"
       ? "client"
       : workerClaims
         ? "worker"
-        : verifiedWebUiReviewer || verifiedReviewer || verifiedTunnelReviewer || verifiedOAuthReviewer
+        : verifiedExternalEnrollment || verifiedWebUiReviewer || verifiedReviewer || verifiedTunnelReviewer || verifiedOAuthReviewer
           ? "reviewer"
           : "client",
     listenerKind: deps.publicListener?.() ? "owner_public" : "owner",
@@ -580,39 +676,24 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
       ? "anonymous"
       : workerClaims
         ? "worker_token"
-        : verifiedWebUiReviewer
-          ? "webui_reviewer_token"
-          : matchedClientConnector
-            ? "connector_token"
-            : verifiedReviewer
-              ? "reviewer_token"
-              : verifiedTunnelReviewer
-                ? "tunnel_reviewer"
-                : deps.oauthEnabled()
-                  ? "oauth"
-                  : "anonymous",
+        : verifiedExternalEnrollment
+          ? "external_reviewer_token"
+          : verifiedWebUiReviewer
+            ? "webui_reviewer_token"
+            : matchedClientConnector
+              ? "connector_token"
+              : verifiedReviewer
+                ? "reviewer_token"
+                : verifiedTunnelReviewer
+                  ? "tunnel_reviewer"
+                  : deps.oauthEnabled()
+                    ? "oauth"
+                    : "anonymous",
     ...(deps.oauthEnabled() && oauthScopes.length > 0 ? { oauthScopes } : {}),
-    authenticatedPrincipalId: participantAuthError === "conflicting_auth_headers" ? undefined : authenticatedPrincipalId,
-    ...(verifiedWebUiReviewer ? { webuiAutomation: true, webuiProvider } : webuiProvider ? { webuiProvider } : {}),
-    ...(() => {
-      const requestedEnrollmentId = req.header("x-kontrol-external-enrollment-id")?.trim();
-      if (!requestedEnrollmentId || !authenticatedPrincipalId || !deps.db || workerClaims || participantAuthError === "conflicting_auth_headers") {
-        return {};
-      }
-      const authz = new ExternalReviewerEnrollmentStore(deps.db).authorize({
-        enrollmentId: requestedEnrollmentId,
-        authenticatedPrincipalId,
-        connectorIdentity,
-      });
-      if (!authz.ok) {
-        return { reviewerContextDenialReason: "review_scope_forbidden" as const };
-      }
-      return {
-        externalEnrollmentId: authz.enrollment.id,
-        invocationReviewerCatalog: true,
-      };
-    })(),
-    ...(connectorIdentity ? { connectorIdentity } : {}),
+    authenticatedPrincipalId: participantAuthError === "conflicting_auth_headers" ? undefined : effectivePrincipalId,
+    ...(verifiedWebUiReviewer ? { webuiAutomation: true, webuiProvider, effectiveMcpProfile: "browser_reviewer" as const } : webuiProvider ? { webuiProvider } : {}),
+    ...externalEnrollmentFields,
+    ...(effectiveConnectorIdentity ? { connectorIdentity: effectiveConnectorIdentity } : {}),
     ...(trustedOwnerContextId ? { trustedOwnerContextId } : {}),
     ...(reviewerContextId ? { reviewerContextId } : {}),
     ...(reviewerContextScope ? { reviewerContextScope } : {}),

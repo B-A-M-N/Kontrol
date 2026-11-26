@@ -9,6 +9,7 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
+import { buildInvocationOperatorProjections } from "../../reviewer-invocation/recovery.js";
 import type { BridgeConfig } from "../context.js";
 import { registerMutationAppTool } from "../app-tool.js";
 import { forbidden, isReviewer, resolveVerifiedReviewerContext, reviewOwnerContextId, requireWorkSessionMutation, requireWorkSessionRead } from "../shared.js";
@@ -34,8 +35,12 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
       inputSchema: {
         workSessionId: z.string(),
         enabled: z.boolean(),
-        mode: z.enum(["pinned_conversation", "isolated_review", "persistent_session_thread", "persistent_project_thread"]).optional(),
+        mode: z.enum(["pinned_conversation", "isolated_review", "isolated_invocation", "persistent_session_thread", "persistent_project_thread"]).optional(),
         deliveryTransport: z.enum(["mcp_app", "native_cdp", "manual"]).optional(),
+        reviewerTransport: z.enum(["mcp_app", "native_cdp", "manual", "scheduled_pull", "mcp_events", "https_webhook", "email_relay"]).optional().describe("Authoritative reviewer transport (use scheduled_pull, mcp_events, https_webhook, or email_relay with enrollmentId for external reviewer invocation)."),
+        invocationMode: z.enum(["interactive", "scheduled_pull", "event_push", "manual"]).optional(),
+        contextPolicy: z.enum(["persistent_thread", "isolated_invocation"]).optional(),
+        enrollmentId: z.string().min(1).optional().describe("ExternalReviewerEnrollment ID required for external reviewer transports."),
         settlementMode: z.enum(["reviewer_only", "delivery_scoped_client"]).optional().describe("Whether review-browser feedback requires reviewer authority or may use the exact per-delivery AgentGateway client capability."),
         expectedReturnPathPrincipalId: z.string().optional().describe("Explicit authenticated principal ID bound into a delivery_scoped_client route."),
         expectedConnectorIdentity: z.string().optional().describe("Explicit connector identity bound into a delivery_scoped_client route."),
@@ -58,6 +63,10 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
         revision: z.number(),
         routeEpoch: z.number(),
         deliveryTransport: z.string(),
+        reviewerTransport: z.string().optional(),
+        invocationMode: z.string().optional(),
+        contextPolicy: z.string().optional(),
+        enrollmentId: z.string().optional(),
         settlementMode: z.string(),
         reviewThreadId: z.string().optional(),
         webuiProvider: z.string().optional(),
@@ -75,7 +84,7 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ workSessionId, enabled, mode, deliveryTransport, settlementMode, expectedReturnPathPrincipalId, expectedConnectorIdentity, browserProfileId, webuiProvider, webuiProjectBindingId, webuiProjectBindingRevision, maxReviewRounds, pinnedConversationId, skillId, skillVersion, skillConfigSha256, expectedRevision }) => {
+    async ({ workSessionId, enabled, mode, deliveryTransport, reviewerTransport, invocationMode, contextPolicy, enrollmentId, settlementMode, expectedReturnPathPrincipalId, expectedConnectorIdentity, browserProfileId, webuiProvider, webuiProjectBindingId, webuiProjectBindingRevision, maxReviewRounds, pinnedConversationId, skillId, skillVersion, skillConfigSha256, expectedRevision }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "configure_review_loop");
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
@@ -105,8 +114,12 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
             reviewerPrincipalId: ownerPrincipalId,
             resolveVerifiedReviewerContext: (resolvedMode) =>
               resolveVerifiedReviewerContext(config, resolvedMode),
-            mode,
+            mode: mode === "isolated_invocation" ? undefined : mode,
             deliveryTransport,
+            reviewerTransport,
+            invocationMode,
+            contextPolicy,
+            enrollmentId,
             settlementMode,
             expectedReturnPathPrincipalId,
             expectedConnectorIdentity,
@@ -143,6 +156,10 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
             revision: route.revision,
             routeEpoch: route.routeEpoch,
             deliveryTransport: route.deliveryTransport,
+            ...(route.reviewerTransport ? { reviewerTransport: route.reviewerTransport } : {}),
+            ...(route.invocationMode ? { invocationMode: route.invocationMode } : {}),
+            ...(route.contextPolicy ? { contextPolicy: route.contextPolicy } : {}),
+            ...(route.enrollmentId ? { enrollmentId: route.enrollmentId } : {}),
             settlementMode: route.settlementMode,
             ...(thread ? { reviewThreadId: thread.id } : {}),
             ...(route.webuiProvider ? { webuiProvider: route.webuiProvider } : {}),
@@ -280,6 +297,10 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
         expectedConnectorIdentity: z.string().optional(),
         returnPathState: z.enum(["bound", "unresolved", "legacy_requires_rebinding"]).optional(),
         activationCheckpoint: z.string().optional(),
+        reviewerTransport: z.string().optional(),
+        invocationMode: z.string().optional(),
+        enrollmentId: z.string().optional(),
+        externalInvocations: z.array(z.record(z.string(), z.unknown())).optional(),
       },
       _meta: {},
       annotations: { readOnlyHint: true },
@@ -329,6 +350,17 @@ export function registerRouteTools(server: McpServer, config: BridgeConfig): voi
           ...(route.expectedConnectorIdentity ? { expectedConnectorIdentity: route.expectedConnectorIdentity } : {}),
           returnPathState,
           ...(activationCheckpoint !== "not_applicable" ? { activationCheckpoint } : {}),
+          ...(route.reviewerTransport ? { reviewerTransport: route.reviewerTransport } : {}),
+          ...(route.invocationMode ? { invocationMode: route.invocationMode } : {}),
+          ...(route.enrollmentId ? { enrollmentId: route.enrollmentId } : {}),
+          ...(config.db && route.enrollmentId
+            ? {
+                externalInvocations: buildInvocationOperatorProjections(config.db, {
+                  workSessionId,
+                  operatorPrincipalId: route.ownerPrincipalId,
+                }) as unknown as Record<string, unknown>[],
+              }
+            : {}),
         },
       };
     },

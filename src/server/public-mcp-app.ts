@@ -26,6 +26,7 @@ import { logEvent, requestPath } from "../logger.js";
 import { hostMatchesAllowlist, normalizeHostAllowlist, strictHostHeaderValidation } from "../ingress/host-policy.js";
 import { normalizeIpLiteral, resolveClientIp, type TrustedProxyPolicy } from "../ingress/proxy-context.js";
 import { MCP_HTTP_BODY_LIMIT_BYTES, rejectOversizedBody } from "./mcp-session-state.js";
+import { EXTERNAL_REVIEWER_TOKEN_PREFIX } from "../reviewer-invocation/enrollment-store.js";
 
 export interface PublicMcpAppDeps {
   readonly config: ServerConfig;
@@ -434,7 +435,17 @@ export function createPublicMcpApp(deps: PublicMcpAppDeps): { app: Express } {
 
   // 4. Authenticate /mcp BEFORE any body parsing (same ordering as app.ts):
   //    a large unauthenticated request never spends parser memory.
-  app.use("/mcp", (req: Request, res: Response, next: NextFunction) => deps.bearerAuth(req, res, next));
+  //    Dedicated external reviewer credentials (`Bearer krv_...`) pass through to
+  //    handleMcpRequest where they are verified against SQLite and locked to the
+  //    narrow `external_invocation_reviewer` catalog (K-WAKE-R2-005/011).
+  app.use("/mcp", (req: Request, res: Response, next: NextFunction) => {
+    const authHeader = req.header("authorization")?.trim() ?? "";
+    if (authHeader.startsWith(`Bearer ${EXTERNAL_REVIEWER_TOKEN_PREFIX}`)) {
+      next();
+      return;
+    }
+    deps.bearerAuth(req, res, next);
+  });
 
   // 5. /mcp body gates + the shared MCP request handler.
   app.all(

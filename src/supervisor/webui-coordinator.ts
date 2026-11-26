@@ -204,47 +204,32 @@ export function createWebUiSupervisorCoordinator(deps: WebUiSupervisorCoordinato
           };
         };
 
-        if (!reviewRoutes || !reviewThreads || !dispatchOutbox) {
-          return failNoDispatch("webui_transport_unavailable", "Native CDP review transport stores are not configured.");
+        if (!reviewRoutes || !dispatchOutbox) {
+          return failNoDispatch("webui_transport_unavailable", "Review transport stores are not configured.");
         }
         const route = reviewRoutes.getRouteBySession(workSessionId);
-        if (!route || route.status !== "active" || route.deliveryTransport !== "native_cdp") {
-          return failNoDispatch("webui_route_unavailable", "No active native_cdp review route exists for this work session.");
-        }
-        if (!route.browserProfileId) {
-          return failNoDispatch("webui_transport_unavailable", "Active native_cdp review route has no configured browserProfileId.");
-        }
-        const thread = reviewThreads.getForRoute(route.id, route.routeEpoch);
-        if (!thread || thread.status !== "active") {
-          return failNoDispatch("webui_thread_unavailable", "No active review thread exists for the current route epoch.");
-        }
-        const queued = reviewThreads.queueSupervisorDecision({
-          threadId: thread.id,
-          decisionId: decisionRow.id,
-          payload: {
-            decisionId: decisionRow.id,
-            workSessionId,
-            inputSha256: built.input.inputSha256,
-            supervisorRevision: built.supervisorRevision,
-            submissionId: built.submissionId,
-            reviewEpoch: built.reviewEpoch,
-            inspectionComplete: built.input.inspectionComplete,
-            inputTruncated: built.input.inputTruncated,
-            eligibleAgents,
-          },
-        });
-        if (!queued || queued.status !== "queued") {
-          return failNoDispatch("webui_delivery_failed", "Could not queue a dispatchable WebUI supervisor decision message.");
+        if (!route || route.status !== "active") {
+          return failNoDispatch("webui_route_unavailable", "No active review route exists for this work session.");
         }
 
-        decisionStore.recordDispatched(decisionRow.id);
-        if (route.reviewerTransport && !["mcp_app", "native_cdp", "manual"].includes(route.reviewerTransport) && deps.db) {
+        // K-WAKE-R3-014 & K-WAKE-R3-017: External reviewer supervisor routes operate
+        // WITHOUT a browser profile, browser controller, CDP session, or review thread!
+        const isExternalRoute = Boolean(
+          route.reviewerTransport
+          && !["mcp_app", "native_cdp", "manual"].includes(route.reviewerTransport),
+        );
+        if (isExternalRoute && deps.db) {
+          decisionStore.recordDispatched(decisionRow.id);
           createReviewerInvocationBroker({
+            db: deps.db,
             invocations: new ReviewerInvocationStore(deps.db),
             dispatchOutbox,
           }).enqueue({
             routeId: route.id,
             routeEpoch: route.routeEpoch,
+            resourceKind: "supervisor_decision",
+            resourceId: decisionRow.id,
+            resourceRevision: built.supervisorRevision,
             workSessionId,
             workspaceSessionId: workSessions.get(workSessionId)?.workspaceSessionId ?? "",
             submissionId: built.submissionId,
@@ -253,11 +238,41 @@ export function createWebUiSupervisorCoordinator(deps: WebUiSupervisorCoordinato
             protocol: "kontrol.webui-supervisor-decision.v1",
             purpose: "supervisor_transport",
             enrollmentId: route.enrollmentId,
-            invocationMode: route.invocationMode ?? deriveInvocationMode(route.reviewerTransport),
-            transport: route.reviewerTransport,
+            invocationMode: route.invocationMode ?? deriveInvocationMode(route.reviewerTransport!),
+            transport: route.reviewerTransport!,
             contextPolicy: route.contextPolicy ?? deriveContextPolicyFromRouteMode(route.mode),
           });
+          // Skip browser-only thread queueing — external reviewer claims via MCP directly.
         } else {
+          if (!reviewThreads || route.deliveryTransport !== "native_cdp") {
+            return failNoDispatch("webui_route_unavailable", "No active native_cdp review route exists for this work session.");
+          }
+          if (!route.browserProfileId) {
+            return failNoDispatch("webui_transport_unavailable", "Active native_cdp review route has no configured browserProfileId.");
+          }
+          const thread = reviewThreads.getForRoute(route.id, route.routeEpoch);
+          if (!thread || thread.status !== "active") {
+            return failNoDispatch("webui_thread_unavailable", "No active review thread exists for the current route epoch.");
+          }
+          const queued = reviewThreads.queueSupervisorDecision({
+            threadId: thread.id,
+            decisionId: decisionRow.id,
+            payload: {
+              decisionId: decisionRow.id,
+              workSessionId,
+              inputSha256: built.input.inputSha256,
+              supervisorRevision: built.supervisorRevision,
+              submissionId: built.submissionId,
+              reviewEpoch: built.reviewEpoch,
+              inspectionComplete: built.input.inspectionComplete,
+              inputTruncated: built.input.inputTruncated,
+              eligibleAgents,
+            },
+          });
+          if (!queued || queued.status !== "queued") {
+            return failNoDispatch("webui_delivery_failed", "Could not queue a dispatchable WebUI supervisor decision message.");
+          }
+          decisionStore.recordDispatched(decisionRow.id);
           dispatchOutbox.enqueue({
             eventType: "reviewer.browser_turn.ready",
             aggregateId: queued.id,

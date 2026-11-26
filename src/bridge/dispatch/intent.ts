@@ -38,9 +38,10 @@ export interface CanonicalDispatchIntentV2 {
   workflowMode: "direct" | "kontrol_enforced" | null;
   taskKind: "implementation" | "audit" | null;
   review: {
-    transport: "mcp_app" | "native_cdp" | "manual" | null;
+    transport: "mcp_app" | "native_cdp" | "manual" | "scheduled_pull" | "mcp_events" | "https_webhook" | "email_relay" | null;
+    enrollmentId: string | null;
     provider: string | null;
-    conversationMode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation" | null;
+    conversationMode: "isolated_review" | "isolated_invocation" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation" | null;
     settlementMode: "reviewer_only" | "delivery_scoped_client" | null;
     expectedReturnPathPrincipalId: string | null;
     expectedConnectorIdentity: string | null;
@@ -110,6 +111,7 @@ export function canonicalIntentFingerprint(input: {
   const normalizedReview = input.review
     ? {
       transport: input.review.transport ?? null,
+      enrollmentId: normalizeOptionalString(input.review.enrollmentId),
       provider: input.review.provider?.trim().toLowerCase() || null,
       conversationMode: input.review.conversationMode ?? null,
       settlementMode: input.review.settlementMode ?? null,

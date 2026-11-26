@@ -8,6 +8,7 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { isAutomatedWebUiReviewer } from "./context.js";
+import { commitCanonicalConsultationReply } from "../agent-messaging/reply-commit-service.js";
 import { createReviewerInvocationBroker } from "../reviewer-invocation/broker.js";
 import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
 import { deriveContextPolicyFromRouteMode, deriveInvocationMode } from "../reviewer-invocation/types.js";
@@ -182,70 +183,67 @@ export async function resolveAgentMessageAuthority(
   if ((deliveryScopedClient || deliveryId) && !reply?.trim()) {
     return retryableValidationError("Browser-delivered consultation settlement requires a non-empty reply answering the worker's clarification or blocker.");
   }
-  const commit = () => {
-    if (reply && reply.trim()) {
-      const acceptedResult = config.agentMessages!.acceptReply({
+  if (reply && reply.trim()) {
+    const committedReply = commitCanonicalConsultationReply(
+      {
+        db: config.db,
+        agentMessages: config.agentMessages,
+        agentRegistry: config.agentRegistry,
+        eventStore: config.eventStore,
+        dispatchOutbox: config.dispatchOutbox,
+      },
+      {
         messageId,
         workSessionId: sessionId,
         body: reply,
         reviewerPrincipalId: resolvedPrincipalId,
-      });
-      const accepted = acceptedResult.reply;
-      const currentAttempt = existing.runId
-        ? config.agentRegistry.getLatestDispatchAttemptForRun(existing.runId)
-        : undefined;
-      const destinationAgent = currentAttempt?.agentId
-        ? config.agentRegistry.listAlive().find((agent) => agent.id === currentAttempt.agentId)
-        : undefined;
-      const event = acceptedResult.created
-        ? config.eventStore.appendEvent({
-            type: "agent.message.reply_accepted",
-            sessionId,
-            payload: {
-              messageId,
-              replyId: accepted.id,
-              replyRevision: accepted.replyRevision,
-              status: accepted.status,
-              replyBody: accepted.body,
-              deliveryAttemptNumber: currentAttempt?.attemptNumber,
-              destinationAgentId: currentAttempt?.agentId,
-              destinationAgentName: destinationAgent?.name,
-              replyToKind: existing.kind,
-            },
-          }, { publish: false })
-        : undefined;
-      config.dispatchOutbox?.enqueue({
-        eventType: "agent.reply.ready",
-        aggregateId: accepted.id,
-        aggregateRevision: accepted.replyRevision,
-        payload: { replyId: accepted.id, messageId, workSessionId: sessionId },
-      });
-      if (deliveryId && config.db) {
-        const routeRow = config.reviewRoutes?.getRouteBySession(sessionId);
-        const observedConnector = config.connectionContext?.connectorIdentity?.trim() || undefined;
-        recordDeliverySettlementCommit(config.db, {
-          deliveryId,
-          protocol: "kontrol.webui-agent-message.v1",
-          authorityKind: deliveryScopedClient ? "delivery_scoped_client" : "authenticated_reviewer",
-          principalId: resolvedPrincipalId,
-          ...(observedConnector ? { connectorIdentity: observedConnector } : {}),
-          provider: routeRow?.webuiProvider ?? "chatgpt",
-          settlementMode: routeRow?.settlementMode ?? (deliveryScopedClient ? "delivery_scoped_client" : "reviewer_only"),
-          ...(settlementCapability ? { capabilitySha256: sha256Hex(settlementCapability) } : {}),
-          normalizedRequestSha256: hashNormalizedSettlementRequest("resolve_agent_message", input),
-          resourceId: messageId,
-          workSessionId: sessionId,
-          routeId: routeRow?.id,
-          routeEpoch: authorizedRouteEpoch ?? routeRow?.routeEpoch ?? 1,
-          outcomeId: accepted.id,
-          result: {
-            content: [{ type: "text", text: `Reply ${accepted.id} saved; awaiting agent acknowledgement.` }],
-            structuredContent: { messageId, replyId: accepted.id, status: accepted.status },
-          },
-        });
-      }
-      return { accepted, event };
+        onBeforeCommit: ({ reply: accepted }) => {
+          if (deliveryId && config.db) {
+            const routeRow = config.reviewRoutes?.getRouteBySession(sessionId);
+            const observedConnector = config.connectionContext?.connectorIdentity?.trim() || undefined;
+            recordDeliverySettlementCommit(config.db, {
+              deliveryId,
+              protocol: "kontrol.webui-agent-message.v1",
+              authorityKind: deliveryScopedClient ? "delivery_scoped_client" : "authenticated_reviewer",
+              principalId: resolvedPrincipalId,
+              ...(observedConnector ? { connectorIdentity: observedConnector } : {}),
+              provider: routeRow?.webuiProvider ?? "chatgpt",
+              settlementMode: routeRow?.settlementMode ?? (deliveryScopedClient ? "delivery_scoped_client" : "reviewer_only"),
+              ...(settlementCapability ? { capabilitySha256: sha256Hex(settlementCapability) } : {}),
+              normalizedRequestSha256: hashNormalizedSettlementRequest("resolve_agent_message", input),
+              resourceId: messageId,
+              workSessionId: sessionId,
+              routeId: routeRow?.id,
+              routeEpoch: authorizedRouteEpoch ?? routeRow?.routeEpoch ?? 1,
+              outcomeId: accepted.id,
+              result: {
+                content: [{ type: "text", text: `Reply ${accepted.id} saved; awaiting agent acknowledgement.` }],
+                structuredContent: { messageId, replyId: accepted.id, status: accepted.status },
+              },
+            });
+          }
+        },
+      },
+    );
+    if (!committedReply.ok) {
+      return retryableValidationError(committedReply.message);
     }
+    const route = config.reviewRoutes?.getRouteBySession(sessionId);
+    if (route?.deliveryTransport === "native_cdp") {
+      const freshTargets = config.reviewBrowserJobs?.settleForAgentMessage({
+        agentMessageId: messageId,
+        routeEpoch: authorizedRouteEpoch ?? route.routeEpoch,
+      }) ?? [];
+      for (const target of freshTargets) {
+        await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
+      }
+    }
+    return {
+      content: [{ type: "text" as const, text: `Reply ${committedReply.reply.id} saved; awaiting agent acknowledgement.` }],
+      structuredContent: { messageId, replyId: committedReply.reply.id, status: committedReply.reply.status },
+    };
+  }
+  const commit = () => {
     const resolution = config.agentMessages!.resolve(messageId);
     const event = resolution.changed
       ? config.eventStore.appendEvent({
@@ -258,22 +256,6 @@ export async function resolveAgentMessageAuthority(
   };
   const committed = config.db ? config.db.sqlite.transaction(commit)() : commit();
   if (committed.event) config.eventStore.publishEvents([committed.event]);
-  if ("accepted" in committed && committed.accepted) {
-    const route = config.reviewRoutes?.getRouteBySession(sessionId);
-    if (route?.deliveryTransport === "native_cdp") {
-      const freshTargets = config.reviewBrowserJobs?.settleForAgentMessage({
-        agentMessageId: messageId,
-        routeEpoch: authorizedRouteEpoch ?? route.routeEpoch,
-      }) ?? [];
-      for (const target of freshTargets) {
-        await config.reviewBrowserController?.closeFreshTurnTarget(target.profileId, target.targetId).catch(() => undefined);
-      }
-    }
-    return {
-      content: [{ type: "text" as const, text: `Reply ${committed.accepted.id} saved; awaiting agent acknowledgement.` }],
-      structuredContent: { messageId, replyId: committed.accepted.id, status: committed.accepted.status },
-    };
-  }
   const resolved = committed.resolved;
   if (committed.changed === false) {
     return {
@@ -371,6 +353,9 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
             broker.enqueue({
               routeId: route.id,
               routeEpoch: route.routeEpoch,
+              resourceKind: "consultation",
+              resourceId: message.id,
+              resourceRevision: 1,
               workSessionId: sessionId,
               workspaceSessionId: session.workspaceSessionId,
               protocol: "kontrol.webui-agent-message.v1",

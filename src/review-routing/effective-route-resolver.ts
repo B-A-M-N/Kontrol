@@ -5,29 +5,14 @@
  * and produces a validated discriminated `ReviewRouteSpec` before any durable write.
  */
 import type { DatabaseHandle } from "../db/client.js";
-import type {
-  ReviewDeliveryTransport,
-  ReviewRoute,
-  ReviewRoutePurpose,
-  ReviewSettlementMode,
-} from "../review-handoff/route-store.js";
-import type {
-  WebUiConversationMode,
-  WebUiProjectProvider,
-} from "../webui-projects/types.js";
+import type { ReviewDeliveryTransport, ReviewRoute, ReviewRoutePurpose, ReviewSettlementMode } from "../review-handoff/route-store.js";
+import type { WebUiConversationMode, WebUiProjectProvider } from "../webui-projects/types.js";
 import { resolveReviewContextForWorkspace } from "../webui/review-context-resolver.js";
 import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
-import {
-  isActionableReviewerContext,
-  resolveDefaultConversationMode,
-  resolveDefaultMaxRounds,
-  type VerifiedReviewerContext,
-} from "./defaults.js";
-import {
-  normalizeAndValidateReviewRouteSpec,
-  type ReviewRouteSpec,
-  type VerifiedProjectBindingRef,
-} from "./spec.js";
+import { isActionableReviewerContext, resolveDefaultConversationMode, resolveDefaultMaxRounds, type VerifiedReviewerContext } from "./defaults.js";
+import type { ReviewerContextPolicy, ReviewerInvocationMode, ReviewerTransport } from "../reviewer-invocation/types.js";
+import { tryResolveExternalReviewRouteSpec } from "./external-route-resolver.js";
+import { normalizeAndValidateReviewRouteSpec, type ReviewRouteSpec, type VerifiedProjectBindingRef } from "./spec.js";
 
 const VALID_VERIFIED_SOURCES = new Set<VerifiedReviewerContext["source"]>([
   "trusted_owner",
@@ -67,6 +52,10 @@ export interface ResolveEffectiveRouteInput {
   mode?: WebUiConversationMode;
   purpose: ReviewRoutePurpose;
   deliveryTransport?: ReviewDeliveryTransport;
+  reviewerTransport?: ReviewerTransport;
+  invocationMode?: ReviewerInvocationMode;
+  contextPolicy?: ReviewerContextPolicy;
+  enrollmentId?: string;
   settlementMode?: ReviewSettlementMode;
   browserProfileId?: string;
   webuiProvider?: WebUiProjectProvider;
@@ -95,6 +84,10 @@ export function resolveEffectiveReviewRouteSpec(
   input: ResolveEffectiveRouteInput,
 ): ResolvedEffectiveRoute {
   const { existingRoute, purpose, providers } = input;
+
+  // K-WAKE-R2-001: Discriminated external reviewer route resolution
+  const externalResolved = tryResolveExternalReviewRouteSpec(input);
+  if (externalResolved) return externalResolved;
 
   let effectiveTransport: ReviewDeliveryTransport | undefined = input.deliveryTransport;
   let effectiveBrowserProfileId = input.browserProfileId;

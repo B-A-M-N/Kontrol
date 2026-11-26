@@ -397,7 +397,39 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       const isReadDeliveryScoped = (readRouteAuth?.found === true && readRouteAuth.settlementMode === "delivery_scoped_client")
         || (config.principalRole === "client" && Boolean(settlementCapability));
       let reviewerScopedRead = false;
-      if (isReadDeliveryScoped) {
+      const isExternalInvocationReviewer = Boolean(
+        config.connectionContext?.invocationReviewerCatalog
+        || config.connectionContext?.externalEnrollmentId
+        || config.connectionContext?.authSource === "external_reviewer_token",
+      );
+      if (isExternalInvocationReviewer) {
+        const principalId = config.connectionContext?.authenticatedPrincipalId ?? config.principalId;
+        const enrollmentId = config.connectionContext?.externalEnrollmentId;
+        if (!config.db || !principalId || !enrollmentId || !submission) {
+          return {
+            content: [{ type: "text" as const, text: "External invocation reviewer requires an authenticated enrollment and active claimed invocation to read submissions." }],
+            isError: true,
+          };
+        }
+        const nowIso = new Date().toISOString();
+        const activeClaim = config.db.sqlite.prepare(`
+          select id from reviewer_invocations
+           where work_session_id = ?
+             and submission_id = ?
+             and claimed_by_principal_id = ?
+             and claimed_by_enrollment_id = ?
+             and state in ('picked_up', 'inspecting')
+             and (claim_lease_expires_at is null or claim_lease_expires_at > ?)
+           limit 1
+        `).get(sessionId, submission.id, principalId, enrollmentId, nowIso) as { id?: string } | undefined;
+        if (!activeClaim?.id) {
+          return {
+            content: [{ type: "text" as const, text: "Forbidden: external reviewer has no active unexpired invocation claim for this submission." }],
+            isError: true,
+          };
+        }
+        reviewerScopedRead = true;
+      } else if (isReadDeliveryScoped) {
         const authenticatedPrincipalId = config.connectionContext?.authenticatedPrincipalId ?? config.principalId;
         const authenticatedConnectorIdentity = config.connectionContext?.connectorIdentity;
         if (!config.db || !submissionId || !submission || reviewEpoch === undefined || !diffSha256 || !handoffId || routeEpoch === undefined || !settlementCapability) {
@@ -465,7 +497,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       const deliveryScopedAutomation = isReadDeliveryScoped && reviewerScopedRead;
       // P0 #1: automated WebUI reviewers only ever receive the structural cloud
       // projection (protected files omitted, remaining text redacted).
-      const cloudProjection = isAutomatedWebUiReviewer(config, deliveryScopedAutomation)
+      const cloudProjection = (isAutomatedWebUiReviewer(config, deliveryScopedAutomation) || isExternalInvocationReviewer)
         ? createWebUiSafeSubmissionProjection({ diff: submission.diff, files: submission.files ?? parsePatchFiles(submission.diff ?? ""), message: submission.message })
         : undefined;
       const patch = cloudProjection ? cloudProjection.patch : (submission.diff ?? "");
