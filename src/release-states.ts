@@ -1,13 +1,11 @@
 /**
  * Release-state projection.
  *
- * Deployment eligibility and operational qualification are deliberately
- * separate: a candidate can be verified and eligible for an authorized
- * qualification deployment before any postdeployment receipt exists.
- * No new lifecycle store is introduced — every input comes from the existing
- * artifact, deployment, active-generation and qualification authorities.
+ * Positive gates are credited only from candidate-bound evidence records
+ * produced by existing authorities. Caller-supplied booleans are never
+ * evidence. No new lifecycle store is introduced.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { LATEST_SCHEMA_VERSION } from "./db/migrations.js";
 import { verifyArtifactContent } from "./release-integrity.js";
@@ -17,6 +15,7 @@ import { resolveActiveGeneration } from "./deployment/active-generation.js";
 import { loadRollbackCapsule } from "./deployment/rollback-capsule.js";
 
 export type ReleaseState =
+  | "INVALID"
   | "BUILT"
   | "VERIFIED"
   | "DEPLOYMENT_ELIGIBLE"
@@ -24,11 +23,55 @@ export type ReleaseState =
   | "OPERATIONALLY_QUALIFIED"
   | "PRODUCTION_ACCEPTED";
 
+export interface CandidateEvidence {
+  candidateBuildId: string;
+  contentSha256: string;
+}
+
+export interface TestReportEvidence extends CandidateEvidence {
+  status: "passed";
+  sourceSha: string;
+}
+
+export interface ProviderPreflightEvidence extends CandidateEvidence {
+  adapter: "hermes-agent";
+  provider: string;
+  model: string;
+  providerConfigFingerprint: string;
+  executionMode: string;
+  outcome: "passed";
+  observedAt: string;
+}
+
+export interface LiveRuntimeEvidence extends CandidateEvidence {
+  buildId: string;
+  toolSurfaceVersion: string;
+  ready: boolean;
+  identitySource: "authenticated_mcp";
+}
+
+export interface OperationalQualificationEvidence extends CandidateEvidence {
+  qualified: boolean;
+  statusSource: "authenticated_mcp";
+  observedAt: string;
+}
+
+export interface ProductionAcceptanceEvidence extends CandidateEvidence {
+  decision: "accepted";
+  operatorAuthenticated: boolean;
+  observedAt: string;
+}
+
 export interface RuntimePrerequisiteEvidence {
   schemaContractOk?: boolean;
-  /** Typed readiness blockers from the candidate-local provider preflight. */
-  blockerCodes?: readonly string[];
-  inferenceVerified?: boolean;
+}
+
+export interface ReleaseEvidence {
+  testReport?: TestReportEvidence;
+  inference?: ProviderPreflightEvidence;
+  liveRuntime?: LiveRuntimeEvidence;
+  operationalQualification?: OperationalQualificationEvidence;
+  productionAcceptance?: ProductionAcceptanceEvidence;
 }
 
 export interface ReleaseGate {
@@ -54,9 +97,11 @@ export interface ReleaseStateReport {
     contentSha256?: string;
     schemaVersion?: number;
     activeBuildId?: string;
+    activeSource?: string;
     deploymentId?: string;
     deploymentStatus?: string;
     rollbackAvailable: boolean;
+    rollbackRecoversActive: boolean;
   };
 }
 
@@ -64,42 +109,75 @@ function gate(blockers: string[]): ReleaseGate {
   return { ok: blockers.length === 0, blockers };
 }
 
+function bound<T extends CandidateEvidence>(
+  evidence: T | undefined,
+  buildId: string,
+  digest: string,
+  label: string,
+  blockers: string[],
+): T | undefined {
+  if (!evidence) return undefined;
+  if (evidence.candidateBuildId !== buildId || evidence.contentSha256 !== digest) {
+    blockers.push(`${label} is bound to a different candidate (${evidence.candidateBuildId}/${evidence.contentSha256})`);
+    return undefined;
+  }
+  return evidence;
+}
+
 export function projectReleaseState(input: {
   artifactPath: string;
   stateDir: string;
   env?: NodeJS.ProcessEnv;
   runtimePrerequisites?: RuntimePrerequisiteEvidence;
-  operationalQualified?: boolean;
-  productionAccepted?: boolean;
+  evidence?: ReleaseEvidence;
 }): ReleaseStateReport {
   const { artifactPath, stateDir, env = process.env } = input;
+  const evidence = input.evidence ?? {};
   const buildMeta = readBuildIdentity(join(artifactPath, "build-meta.json"));
+  const buildId = buildMeta.buildId ?? "unknown";
+  const digest = buildMeta.contentSha256 ?? "";
 
   const builtBlockers: string[] = [];
   if (!existsSync(join(artifactPath, "cli.js"))) builtBlockers.push("artifact cli.js is missing");
-  if (!buildMeta.buildId) builtBlockers.push("artifact build-meta.json has no buildId");
-  if (!buildMeta.contentSha256) builtBlockers.push("artifact build-meta.json has no contentSha256");
-  if (buildMeta.gitDirty !== undefined && buildMeta.gitDirty !== 0) {
-    builtBlockers.push(`candidate was built from a dirty source tree (${buildMeta.gitDirty} paths)`);
-  }
+  if (!buildId || buildId === "unknown") builtBlockers.push("artifact build-meta.json has no buildId");
+  if (!digest) builtBlockers.push("artifact build-meta.json has no contentSha256");
+  if (buildMeta.gitDirty !== 0) builtBlockers.push(`candidate build provenance requires gitDirty=0 (got ${String(buildMeta.gitDirty)})`);
+  if (!buildMeta.gitSha) builtBlockers.push("candidate build provenance has no gitSha");
   const built = gate(builtBlockers);
 
-  const verifiedBlockers: string[] = [];
+  const verifiedBlockers: string[] = [...builtBlockers];
   const content = verifyArtifactContent(artifactPath);
   if (!content.ok) verifiedBlockers.push(`artifact content verification failed: ${content.reason ?? "unknown reason"}`);
-  if (content.buildId && buildMeta.buildId && content.buildId !== buildMeta.buildId) {
+  if (content.buildId && buildId !== "unknown" && content.buildId !== buildId) {
     verifiedBlockers.push("verified content buildId disagrees with build metadata");
   }
-  if (buildMeta.schemaVersion !== undefined && buildMeta.schemaVersion !== LATEST_SCHEMA_VERSION) {
-    verifiedBlockers.push(`candidate schema ${buildMeta.schemaVersion} differs from canonical schema ${LATEST_SCHEMA_VERSION}`);
+  if (buildMeta.schemaVersion === undefined || buildMeta.schemaVersion !== LATEST_SCHEMA_VERSION) {
+    verifiedBlockers.push(`candidate schema ${String(buildMeta.schemaVersion)} is not the canonical schema ${LATEST_SCHEMA_VERSION}`);
   }
-  const verified = gate([...builtBlockers, ...verifiedBlockers]);
+  const testReport = bound(evidence.testReport, buildId, digest, "test report", verifiedBlockers);
+  if (!testReport) verifiedBlockers.push("no candidate-bound passing test report");
+  else if (testReport.status !== "passed") verifiedBlockers.push("candidate test report is not passing");
+  else if (!testReport.sourceSha || testReport.sourceSha !== buildMeta.gitSha) {
+    verifiedBlockers.push("test report source SHA does not match candidate provenance");
+  }
+  const verified = gate(verifiedBlockers);
 
   const paths = servicePaths(env);
   const effectivePaths = stateDir ? { ...paths, stateDir } : paths;
   const transaction = inspectDeploymentTransaction(effectivePaths);
   const active = resolveActiveGeneration({ stateDir, env });
-  const deployed = Boolean(buildMeta.buildId && active?.buildId === buildMeta.buildId);
+  const activeSource = active?.source;
+  const installedBuildId = active?.buildId;
+  const runningSource = activeSource === "live_systemd" || activeSource === "live_runtime";
+
+  const liveRuntime = bound(evidence.liveRuntime, buildId, digest, "live runtime identity", []);
+  const deployed = Boolean(
+    runningSource
+    && installedBuildId === buildId
+    && liveRuntime?.buildId === buildId
+    && liveRuntime.ready === true
+    && liveRuntime.identitySource === "authenticated_mcp",
+  );
 
   const eligibleBlockers: string[] = [...verifiedBlockers];
   if (transaction.lockHeld) eligibleBlockers.push("deployment lock is held; wait for the active transaction to settle");
@@ -107,39 +185,70 @@ export function projectReleaseState(input: {
   if (transaction.status === "rollback_failed") eligibleBlockers.push("prior deployment rollback failed; recovery must be established first");
 
   let rollbackAvailable = false;
+  let rollbackRecoversActive = false;
   if (transaction.deploymentId) {
     try {
       const capsule = loadRollbackCapsule(effectivePaths, transaction.deploymentId);
       rollbackAvailable = Boolean(capsule.manifest.previous?.buildId);
+      rollbackRecoversActive = Boolean(
+        installedBuildId
+        && capsule.manifest.previous?.buildId === installedBuildId
+        && capsule.manifest.previous?.artifactPath === active?.artifactPath,
+      );
     } catch (error) {
       eligibleBlockers.push(`rollback capsule unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
   } else {
     eligibleBlockers.push("no deployment transaction/rollback authority is recorded for this state directory");
   }
-
-  const prereq = input.runtimePrerequisites ?? {};
-  if (prereq.schemaContractOk === false) eligibleBlockers.push("schema contract check failed");
-  for (const code of prereq.blockerCodes ?? []) {
-    eligibleBlockers.push(`runtime prerequisite blocker: ${code}`);
+  if (!rollbackRecoversActive) {
+    eligibleBlockers.push("rollback capsule does not recover the currently active release");
   }
-  if (prereq.inferenceVerified !== true) {
-    eligibleBlockers.push("candidate-local Hermes inference preflight has not established inferenceVerified=true");
+
+  if (input.runtimePrerequisites?.schemaContractOk === false) eligibleBlockers.push("schema contract check failed");
+  const inference = bound(evidence.inference, buildId, digest, "inference preflight", eligibleBlockers);
+  if (!inference) eligibleBlockers.push("no candidate-bound Hermes inference preflight evidence");
+  else if (inference.outcome !== "passed" || inference.adapter !== "hermes-agent") {
+    eligibleBlockers.push("inference preflight did not pass through the Hermes adapter");
   }
-  const deploymentEligible = gate([...builtBlockers, ...eligibleBlockers]);
+  const deploymentEligible = gate(eligibleBlockers);
 
-  const operationalQualified = deployed && input.operationalQualified === true;
-  const productionAccepted = operationalQualified && input.productionAccepted === true;
+  const qualificationEvidence = bound(
+    evidence.operationalQualification,
+    buildId,
+    digest,
+    "operational qualification",
+    [],
+  );
+  const operationalQualified = Boolean(
+    deployed
+    && qualificationEvidence?.qualified === true
+    && qualificationEvidence.statusSource === "authenticated_mcp",
+  );
+  const acceptanceEvidence = bound(
+    evidence.productionAcceptance,
+    buildId,
+    digest,
+    "production acceptance",
+    [],
+  );
+  const productionAccepted = Boolean(
+    operationalQualified
+    && acceptanceEvidence?.decision === "accepted"
+    && acceptanceEvidence.operatorAuthenticated === true,
+  );
 
-  let state: ReleaseState = "BUILT";
-  if (productionAccepted) state = "PRODUCTION_ACCEPTED";
+  let state: ReleaseState = "INVALID";
+  if (!built.ok) state = "INVALID";
+  else if (productionAccepted) state = "PRODUCTION_ACCEPTED";
   else if (operationalQualified) state = "OPERATIONALLY_QUALIFIED";
   else if (deployed) state = "DEPLOYED_UNQUALIFIED";
   else if (deploymentEligible.ok) state = "DEPLOYMENT_ELIGIBLE";
   else if (verified.ok) state = "VERIFIED";
+  else state = "BUILT";
 
   return {
-    candidateBuildId: buildMeta.buildId ?? "unknown",
+    candidateBuildId: buildId,
     artifactPath,
     state,
     gates: {
@@ -155,10 +264,12 @@ export function projectReleaseState(input: {
       gitDirty: buildMeta.gitDirty,
       contentSha256: buildMeta.contentSha256 ?? content.contentSha256,
       schemaVersion: buildMeta.schemaVersion,
-      activeBuildId: active?.buildId,
+      activeBuildId: installedBuildId,
+      activeSource,
       deploymentId: transaction.deploymentId,
       deploymentStatus: transaction.status,
       rollbackAvailable,
+      rollbackRecoversActive,
     },
   };
 }

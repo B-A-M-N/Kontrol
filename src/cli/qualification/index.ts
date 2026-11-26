@@ -5,8 +5,12 @@ import { runQualifyCancel, runQualifyInspect, runQualifyResolveDraft, runQualify
 import { importQualificationReceipt, listQualificationReceipts } from "./receipt-import.js";
 import { runQualifyStatus } from "./status.js";
 import { flagValue } from "./context.js";
+import { spawnSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { resolveActiveGeneration } from "../../deployment/active-generation.js";
 import { projectReleaseState } from "../../release-states.js";
+import { readReleaseEvidence } from "../../release-evidence.js";
 import { runQualifyAgentMessage } from "./workflows/agent-message.js";
 import { runQualifyCancellation } from "./workflows/cancellation.js";
 import { runQualifyFederation } from "./workflows/federation.js";
@@ -20,7 +24,8 @@ function usage(): never {
   console.error([
     "Usage:",
     "  kontrol qualify status [--profile <name>] [--provider <chatgpt|gemini|claude>] [--settlement-mode <delivery_scoped_client|reviewer_only>] [--principal-id <id>] [--connector-id <id>] [--reviewed-mode <direct_reviewer|webui_supervised>] [--agent <name>] [--from <agent>] [--to <agent>] [--json]",
-    "  kontrol qualify release-status [--artifact <path>] [--inference-verified] [--runtime-blocker <code>] [--operational-qualified] [--production-accepted] [--json]",
+    "  kontrol qualify release-status [--artifact <path>] [--json]",
+    "  kontrol qualify provider-preflight [--artifact <path>] [--state-dir <path>] [--json]",
     "  kontrol qualify inspect <workSessionId|routeId> [--json]",
     "  kontrol qualify resolve-draft <workSessionId|routeId> [--attempt <id>] [--draft-sha256 <sha>] [--action <confirmed_draft_removed|confirmed_current_draft_retained>] --evidence <note> [--resume] [--json]",
     "  kontrol qualify resume <workSessionId|routeId> [--timeout-ms <ms>] [--json]",
@@ -67,28 +72,39 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
     }
     return;
   }
+  if (sub === "provider-preflight") {
+    const preflightEnv: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env));
+    const active = resolveActiveGeneration({ env: preflightEnv });
+    const artifact = flagValue(args, "--artifact") ?? active?.artifactPath;
+    const stateDir = flagValue(args, "--state-dir") ?? (preflightEnv.KONTROL_STATE_DIR?.trim() || active?.stateDir);
+    if (!artifact || !stateDir) throw new Error("provider-preflight requires --artifact and --state-dir or a resolvable active generation");
+    const repoRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+    const script = join(repoRoot, "scripts", "hermes-provider-preflight.mjs");
+    const result = spawnSync(process.execPath, ["--import", "tsx", script, "--artifact", artifact, "--state-dir", stateDir], {
+      encoding: "utf8",
+      env: preflightEnv,
+      timeout: 180_000,
+    });
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      console.error(result.stderr || result.stdout || "provider preflight failed");
+      process.exit(result.status ?? 1);
+    }
+    process.stdout.write(result.stdout);
+    return;
+  }
   if (sub === "release-status") {
     // Read-only projection: copy the CLI env without the guarded inheritance idiom.
     const cliEnv: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env));
     const active = resolveActiveGeneration({ env: cliEnv });
     const artifactPath = flagValue(args, "--artifact") ?? active?.artifactPath;
     if (!artifactPath) throw new Error("release-status requires --artifact or a resolvable active generation");
-    const blockerCodes = args
-      .map((arg, index) => arg === "--runtime-blocker" ? args[index + 1] : undefined)
-      .filter((value): value is string => Boolean(value));
-    const report = projectReleaseState({
-      artifactPath,
-      stateDir: cliEnv.KONTROL_STATE_DIR?.trim() || active?.stateDir || "",
-      env: cliEnv,
-      operationalQualified: args.includes("--operational-qualified"),
-      productionAccepted: args.includes("--production-accepted"),
-      runtimePrerequisites: {
-        inferenceVerified: args.includes("--inference-verified"),
-        blockerCodes,
-      },
-    });
+    const stateDir = cliEnv.KONTROL_STATE_DIR?.trim() || active?.stateDir || "";
+    const evidence = await readReleaseEvidence({ artifactPath, stateDir, env: cliEnv });
+    const report = projectReleaseState({ artifactPath, stateDir, env: cliEnv, evidence });
+    const output = { ...report, evidenceDiagnostics: evidence.diagnostics };
     if (args.includes("--json")) {
-      console.log(JSON.stringify(report, null, 2));
+      console.log(JSON.stringify(output, null, 2));
       return;
     }
     console.log(`candidate:              ${report.candidateBuildId}`);

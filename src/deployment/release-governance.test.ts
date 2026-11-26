@@ -14,8 +14,10 @@ import { resolveActiveGeneration } from "./active-generation.js";
 import { LATEST_SCHEMA_VERSION } from "../db/migrations.js";
 import { treeContentSha256 } from "../release-integrity.js";
 import { servicePaths } from "../service.js";
+import { processStartToken } from "../runtime-identity.js";
 import { writeRollbackCapsule } from "./rollback-capsule.js";
 import { projectReleaseState } from "../release-states.js";
+import { evaluateQualificationWindow, openQualificationWindow, readQualificationWindow } from "./qualification-window.js";
 import { openDatabase } from "../db/client.js";
 import { SqliteWorkspaceStore } from "../workspace-store.js";
 import { createWorkSessionManager } from "../work-sessions.js";
@@ -287,12 +289,36 @@ try {
 
   const emptyState = join(dir, "release-state-empty");
   mkdirSync(emptyState);
+  const evidenceBase = {
+    candidateBuildId: candidateId,
+    contentSha256: digest,
+  };
+  const testReport = { ...evidenceBase, status: "passed" as const, sourceSha: baseMeta.gitSha };
+  const inference = {
+    ...evidenceBase,
+    adapter: "hermes-agent" as const,
+    provider: "opencode-go",
+    model: "test-model",
+    providerConfigFingerprint: "fp".repeat(32),
+    executionMode: "interactive_native",
+    outcome: "passed" as const,
+    observedAt: new Date().toISOString(),
+  };
   const preliminary = projectReleaseState({ artifactPath: candidatePath, stateDir: emptyState });
   assert.equal(preliminary.gates.built.ok, true);
-  assert.equal(preliminary.gates.verified.ok, true, `artifact must verify: ${preliminary.gates.verified.blockers.join("; ")}`);
-  assert.equal(preliminary.gates.deploymentEligible.ok, false);
-  assert.match(preliminary.gates.deploymentEligible.blockers.join(" "), /inferenceVerified/);
-  assert.equal(preliminary.state, "VERIFIED", "verified is not deployment eligible until runtime prerequisites pass");
+  assert.equal(preliminary.gates.verified.ok, false);
+  assert.match(preliminary.gates.verified.blockers.join(" "), /test report/);
+  assert.equal(preliminary.state, "BUILT", "no test report cannot advance to VERIFIED");
+
+  const withTests = projectReleaseState({
+    artifactPath: candidatePath,
+    stateDir: emptyState,
+    evidence: { testReport },
+  });
+  assert.equal(withTests.gates.verified.ok, true, withTests.gates.verified.blockers.join("; "));
+  assert.equal(withTests.gates.deploymentEligible.ok, false);
+  assert.match(withTests.gates.deploymentEligible.blockers.join(" "), /inference preflight/);
+  assert.equal(withTests.state, "VERIFIED");
 
   const qualifiedState = join(dir, "release-state");
   mkdirSync(qualifiedState);
@@ -308,6 +334,15 @@ try {
     deploymentId: "dep-1",
     installedAt: new Date().toISOString(),
   };
+  const previousPath = join(releasesRoot, "previous");
+  mkdirSync(previousPath, { recursive: true });
+  writeFileSync(join(previousPath, "cli.js"), "#!/usr/bin/env node\n", { mode: 0o755 });
+  writeFileSync(join(previousPath, "build-meta.json"), JSON.stringify({
+    buildId: previous.buildId,
+    contentSha256: previous.contentSha256,
+    schemaVersion: LATEST_SCHEMA_VERSION,
+    releaseFormatVersion: 5,
+  }));
   writeFileSync(join(qualifiedState, "service.json"), JSON.stringify(previous));
   writeFileSync(join(qualifiedState, "deployment.dep-1.json"), JSON.stringify({
     deploymentId: "dep-1",
@@ -327,35 +362,190 @@ try {
     previousMembers: [],
     previousEnablement: new Map(),
   });
+  const fullEvidence = { testReport, inference };
   const eligible = projectReleaseState({
     artifactPath: candidatePath,
     stateDir: qualifiedState,
-    runtimePrerequisites: { inferenceVerified: true, schemaContractOk: true },
+    evidence: fullEvidence,
   });
   assert.equal(eligible.gates.deploymentEligible.ok, true, eligible.gates.deploymentEligible.blockers.join("; "));
+  assert.equal(eligible.evidence.rollbackRecoversActive, true);
   assert.equal(eligible.state, "DEPLOYMENT_ELIGIBLE", "eligible does not require postdeployment receipts");
-  assert.equal(eligible.gates.operationalQualified, false);
+  assert.equal(eligible.gates.deployed, false, "committed_service is not a running deployment");
 
-  writeFileSync(join(qualifiedState, "service.json"), JSON.stringify({
-    ...previous,
+  // A stale runtime record or a mismatched executable cannot advance to deployed.
+  writeFileSync(join(qualifiedState, "server.identity.json"), JSON.stringify({
+    pid: 999999,
+    instanceId: "stale",
     buildId: candidateId,
+    buildSha: baseMeta.gitSha,
+    processStartTime: "started:stale",
+    startedAt: new Date().toISOString(),
+    command: "node",
     artifactPath: candidatePath,
   }));
+  const stale = projectReleaseState({ artifactPath: candidatePath, stateDir: qualifiedState, evidence: fullEvidence });
+  assert.equal(stale.gates.deployed, false, "stale runtime identity is not live deployment evidence");
+
+  writeFileSync(join(qualifiedState, "server.identity.json"), JSON.stringify({
+    pid: process.pid,
+    instanceId: "live",
+    buildId: "differentbuild0001",
+    buildSha: baseMeta.gitSha,
+    processStartTime: processStartToken(process.pid),
+    startedAt: new Date().toISOString(),
+    command: "node",
+    artifactPath: join(releasesRoot, "differentbuild0001"),
+  }));
+  const mismatched = projectReleaseState({ artifactPath: candidatePath, stateDir: qualifiedState, evidence: fullEvidence });
+  assert.equal(mismatched.gates.deployed, false, "running executable must match the candidate build");
+
+  writeFileSync(join(qualifiedState, "server.identity.json"), JSON.stringify({
+    pid: process.pid,
+    instanceId: "live-candidate",
+    buildId: candidateId,
+    buildSha: baseMeta.gitSha,
+    processStartTime: processStartToken(process.pid),
+    startedAt: new Date().toISOString(),
+    command: "node",
+    artifactPath: candidatePath,
+  }));
+  const unready = projectReleaseState({
+    artifactPath: candidatePath,
+    stateDir: qualifiedState,
+    evidence: {
+      ...fullEvidence,
+      liveRuntime: { ...evidenceBase, buildId: candidateId, toolSurfaceVersion: `1.0.4+${digest}`, ready: false, identitySource: "authenticated_mcp" },
+    },
+  });
+  assert.equal(unready.gates.deployed, false, "unreachable/unready server cannot be an active deployment");
+
+  const liveRuntime = {
+    ...evidenceBase,
+    buildId: candidateId,
+    toolSurfaceVersion: `1.0.4+${digest}`,
+    ready: true,
+    identitySource: "authenticated_mcp" as const,
+  };
   const deployed = projectReleaseState({
     artifactPath: candidatePath,
     stateDir: qualifiedState,
-    runtimePrerequisites: { inferenceVerified: true, schemaContractOk: true },
+    evidence: { ...fullEvidence, liveRuntime },
   });
   assert.equal(deployed.gates.deployed, true);
   assert.equal(deployed.state, "DEPLOYED_UNQUALIFIED");
+
+  const qualified = projectReleaseState({
+    artifactPath: candidatePath,
+    stateDir: qualifiedState,
+    evidence: {
+      ...fullEvidence,
+      liveRuntime,
+      operationalQualification: {
+        ...evidenceBase,
+        qualified: true,
+        statusSource: "authenticated_mcp" as const,
+        observedAt: new Date().toISOString(),
+      },
+    },
+  });
+  assert.equal(qualified.state, "OPERATIONALLY_QUALIFIED");
+
   const accepted = projectReleaseState({
     artifactPath: candidatePath,
     stateDir: qualifiedState,
-    runtimePrerequisites: { inferenceVerified: true, schemaContractOk: true },
-    operationalQualified: true,
-    productionAccepted: true,
+    evidence: {
+      ...fullEvidence,
+      liveRuntime,
+      operationalQualification: {
+        ...evidenceBase,
+        qualified: true,
+        statusSource: "authenticated_mcp" as const,
+        observedAt: new Date().toISOString(),
+      },
+      productionAcceptance: {
+        ...evidenceBase,
+        decision: "accepted" as const,
+        operatorAuthenticated: true,
+        observedAt: new Date().toISOString(),
+      },
+    },
   });
   assert.equal(accepted.state, "PRODUCTION_ACCEPTED");
+
+  // Evidence bound to another candidate never advances state.
+  const forged = projectReleaseState({
+    artifactPath: candidatePath,
+    stateDir: qualifiedState,
+    evidence: {
+      testReport: { ...testReport, candidateBuildId: "othercandidate000" },
+      inference: { ...inference, candidateBuildId: "othercandidate000" },
+    },
+  });
+  assert.equal(forged.state, "BUILT");
+  assert.match(forged.gates.verified.blockers.join(" "), /different candidate/);
+
+  const invalid = projectReleaseState({
+    artifactPath: join(dir, "missing-artifact"),
+    stateDir: qualifiedState,
+    evidence: { testReport, inference, liveRuntime },
+  });
+  assert.equal(invalid.state, "INVALID", "missing artifact must report INVALID, not BUILT");
+  // ── K-152-003: qualification window is explicit, bounded and restrictive ──
+  const windowState = join(dir, "qualification-window-state");
+  mkdirSync(windowState);
+  const now = new Date("2026-11-26T10:00:00.000Z");
+  assert.throws(
+    () => openQualificationWindow({
+      stateDir: windowState,
+      policy: {
+        candidateBuildId: candidateId,
+        deploymentId: "dep-1",
+        requiredQualificationKinds: ["worker_cancellation"],
+        expiresAt: "2026-11-26T11:00:00.000Z",
+        failureDisposition: "retain_restricted_pending_operator",
+      },
+      authorization: { operatorConfirmed: false },
+      now,
+    }),
+    /explicit operator confirmation/,
+  );
+  const window = openQualificationWindow({
+    stateDir: windowState,
+    policy: {
+      candidateBuildId: candidateId,
+      deploymentId: "dep-1",
+      requiredQualificationKinds: ["worker_cancellation", "native_surface_round_trip"],
+      expiresAt: "2026-11-26T11:00:00.000Z",
+      failureDisposition: "retain_restricted_pending_operator",
+    },
+    authorization: { operatorConfirmed: true, confirmationId: "operator-approval-1" },
+    now,
+  });
+  assert.deepEqual(readQualificationWindow(windowState), window);
+  const activeWindow = evaluateQualificationWindow({
+    window,
+    activeBuildId: candidateId,
+    passedQualificationKinds: ["worker_cancellation"],
+    now: new Date("2026-11-26T10:05:00.000Z"),
+  });
+  assert.equal(activeWindow.posture, "qualification_only");
+  assert.equal(activeWindow.allowsQualificationWorkflows, true);
+  assert.equal(activeWindow.allowsUnrelatedAutonomousDispatch, false);
+  const wrongBuild = evaluateQualificationWindow({
+    window,
+    activeBuildId: "otherbuild000000",
+    passedQualificationKinds: [],
+    now: new Date("2026-11-26T10:05:00.000Z"),
+  });
+  assert.equal(wrongBuild.posture, "pending_operator");
+  const expired = evaluateQualificationWindow({
+    window,
+    activeBuildId: candidateId,
+    passedQualificationKinds: [],
+    now: new Date("2026-11-26T11:01:00.000Z"),
+  });
+  assert.equal(expired.posture, "expired");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

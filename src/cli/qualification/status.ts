@@ -76,6 +76,10 @@ export function resolveQualificationIdentity(input: {
     if (artifactSurface && artifactSurface !== live.toolSurfaceVersion) {
       diagnostics.push(`qualification_identity_mismatch: artifact surface=${artifactSurface}, live surface=${live.toolSurfaceVersion}`);
     }
+    if (buildMeta?.workspaceAppBuildId && live.workspaceAppBuildId
+      && buildMeta.workspaceAppBuildId !== live.workspaceAppBuildId) {
+      diagnostics.push(`qualification_identity_mismatch: artifact workspace app=${buildMeta.workspaceAppBuildId}, live workspace app=${live.workspaceAppBuildId}`);
+    }
     return {
       buildId: live.buildId,
       toolSurfaceVersion: live.toolSurfaceVersion,
