@@ -424,22 +424,35 @@ try {
     }).run();
 
     for (const provider of ["chatgpt", "gemini"] as const) {
-      const unboundIsolated = await callReviewer("submit_to_coding_agent", {
-        task: `Unbound isolated native_cdp review via ${provider}`,
+      // K-005: Unbound native_cdp on a persistent-thread-capable provider defaults
+      // to persistent_session_thread so multi-round reviews stay in one thread.
+      const unboundPersistent = await callReviewer("submit_to_coding_agent", {
+        task: `Unbound persistent native_cdp review via ${provider}`,
         workspaceId: wsUnbound,
         review: { transport: "native_cdp", provider },
       });
+      assert.ok(!unboundPersistent.isError, `unbound native_cdp persistent_session_thread (${provider}) failed: ${JSON.stringify(unboundPersistent)}`);
+      assert.equal(unboundPersistent.structuredContent.reviewDeliveryTransport, "native_cdp");
+      assert.equal(unboundPersistent.structuredContent.webuiProvider, provider);
+      assert.equal(unboundPersistent.structuredContent.webuiProjectBindingId, undefined);
+      const persistentRoute = reviewRoutes.getRouteBySession(unboundPersistent.structuredContent.workSessionId)!;
+      assert.equal(persistentRoute.mode, "persistent_session_thread");
+      assert.equal(persistentRoute.webuiProvider, provider);
+      assert.equal(persistentRoute.webuiProjectBindingId, undefined);
+      const persistentThread = reviewThreads.getForRoute(persistentRoute.id, persistentRoute.routeEpoch);
+      assert.ok(persistentThread && persistentThread.status === "active", `unbound native_cdp (${provider}) must materialize an active automated thread`);
+      assert.equal(createProjectCalls, 0, "unbound persistent_session_thread must never auto-create a WebUI project");
+      workSessions.releaseWorkspaceLeasesForSession(unboundPersistent.structuredContent.workSessionId);
+
+      // Explicit isolated_review remains honored when caller requests it.
+      const unboundIsolated = await callReviewer("submit_to_coding_agent", {
+        task: `Unbound explicit isolated native_cdp review via ${provider}`,
+        workspaceId: wsUnbound,
+        review: { transport: "native_cdp", provider, conversationMode: "isolated_review" },
+      });
       assert.ok(!unboundIsolated.isError, `unbound native_cdp isolated_review (${provider}) failed: ${JSON.stringify(unboundIsolated)}`);
-      assert.equal(unboundIsolated.structuredContent.reviewDeliveryTransport, "native_cdp");
-      assert.equal(unboundIsolated.structuredContent.webuiProvider, provider);
-      assert.equal(unboundIsolated.structuredContent.webuiProjectBindingId, undefined);
       const isoRoute = reviewRoutes.getRouteBySession(unboundIsolated.structuredContent.workSessionId)!;
       assert.equal(isoRoute.mode, "isolated_review");
-      assert.equal(isoRoute.webuiProvider, provider);
-      assert.equal(isoRoute.webuiProjectBindingId, undefined);
-      const isoThread = reviewThreads.getForRoute(isoRoute.id, isoRoute.routeEpoch);
-      assert.ok(isoThread && isoThread.status === "active", `unbound native_cdp (${provider}) must materialize an active automated thread`);
-      assert.equal(createProjectCalls, 0, "unbound isolated_review must never auto-create a WebUI project");
       workSessions.releaseWorkspaceLeasesForSession(unboundIsolated.structuredContent.workSessionId);
     }
 

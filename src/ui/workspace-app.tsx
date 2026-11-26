@@ -89,6 +89,7 @@ import { formatElapsed, humanizeStatus } from "./ui-format.js";
 import { approvalCenterId, isApprovalCenterId } from "./approval-center.js";
 import { renderIngressManagementPanel } from "./ingress-management.js";
 import { renderPeerStatusPanel, type PeerStatusProjection } from "./peer-status-panel.js";
+import { renderParticipantsPanel, type ParticipantsPanelProjection } from "./features/participants/participants-panel.js";
 import { renderOperationalQualificationPanel } from "./qualification-panel.js";
 import { getOperationalQualificationStatus } from "./data/workspace-sync.js";
 import {
@@ -1088,6 +1089,46 @@ function renderNowInternal(): void {
       render();
     };
     const panel = renderWebUiProjectPanelElement(diagnostics, { onAction: (action) => { void runWebUiAction(action); } }, errorMessage);
+    appRoot.replaceChildren(panel);
+    mountApprovalNotificationToShell();
+    return;
+  }
+  const PARTICIPANT_TOOLS = new Set([
+    "list_participants",
+    "inspect_participant",
+    "approve_participant_enrollment",
+    "grant_participant_capabilities",
+    "revoke_participant",
+  ]);
+  if (PARTICIPANT_TOOLS.has(card.tool)) {
+    const refreshParticipants = async () => {
+      try {
+        const refreshed = await callServerToolChecked({ name: "list_participants", arguments: {} }, { retry: "safe" });
+        const projection = refreshed.structuredContent as ParticipantsPanelProjection | undefined;
+        if (projection) lastToolCard = { ...lastToolCard!, tool: "list_participants", summary: projection };
+        errorMessage = null;
+      } catch (error) {
+        errorMessage = error instanceof Error ? error.message : String(error);
+      }
+      render();
+    };
+    const panel = renderParticipantsPanel((card.summary ?? {}) as ParticipantsPanelProjection, {
+      canAdminister: true,
+      error: errorMessage,
+      onRefresh: () => { void refreshParticipants(); },
+      onApprove: (p) => {
+        void callServerToolChecked({
+          name: "approve_participant_enrollment",
+          arguments: { participantId: p.participantId, grantedCapabilities: p.advertisedCapabilities },
+        }, { retry: "reconcile" }).then(() => refreshParticipants());
+      },
+      onRevoke: (p) => {
+        void callServerToolChecked({
+          name: "revoke_participant",
+          arguments: { participantId: p.participantId, reason: "Revoked from Workspace App" },
+        }, { retry: "reconcile" }).then(() => refreshParticipants());
+      },
+    });
     appRoot.replaceChildren(panel);
     mountApprovalNotificationToShell();
     return;

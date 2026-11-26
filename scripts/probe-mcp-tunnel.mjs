@@ -285,8 +285,11 @@ async function assertWorkspaceAppResources(listed, sessionId, label) {
     return { candidateUri: undefined, resources: [] };
   }
   const candidateCompatibilityUri = renderTool?.legacyOutputTemplate;
-  assert.equal(candidateCompatibilityUri, candidateUri.replace(/\.html$/, ".skybridge.html"),
-    `${label} show_workspace_ui must advertise the matching ChatGPT compatibility resource`);
+  assert.ok(
+    candidateCompatibilityUri === candidateUri
+      || candidateCompatibilityUri === candidateUri.replace(/\.html$/, ".skybridge.html"),
+    `${label} show_workspace_ui must advertise the matching ChatGPT compatibility resource (got ${candidateCompatibilityUri ?? "missing"})`,
+  );
   if (deployedWorkspaceAppUri) assert.equal(candidateUri, deployedWorkspaceAppUri, "fresh server catalogs disagree on the deployed Workspace App URI");
   deployedWorkspaceAppUri = candidateUri;
   if (deployedWorkspaceAppCompatibilityUri) {

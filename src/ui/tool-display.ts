@@ -156,6 +156,12 @@ export function getToolDisplay(card: ToolResultCard): ToolDisplay {
       return { icon: agentIcon(), title: "Peer Status", label, tone: "agent" };
     case "ingress_management":
       return { icon: agentIcon(), title: "Ingress Management", label, tone: "agent" };
+    case "list_participants":
+    case "inspect_participant":
+    case "approve_participant_enrollment":
+    case "grant_participant_capabilities":
+    case "revoke_participant":
+      return { icon: agentIcon(), title: "Federated Participants", label, tone: "agent" };
   }
 }
 

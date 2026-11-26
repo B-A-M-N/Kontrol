@@ -26,8 +26,9 @@ try {
     toolSurfaceVersion: "surface-op-1",
   });
   assert.equal(initial.qualified, false);
-  assert.equal(initial.items.length, 8);
+  assert.equal(initial.items.length, 9);
   const byKind = Object.fromEntries(initial.items.map((i) => [i.kind, i]));
+  assert.equal(byKind.multi_participant_federation?.required, false);
   assert.equal(byKind.native_surface_round_trip?.required, true);
   assert.equal(byKind.native_surface_round_trip?.state, "missing");
   assert.equal(byKind.native_surface_round_trip?.availableToExecute, false);

@@ -22,7 +22,12 @@ export type ToolName =
   | "reattach_review_thread"
   | "open_approval_center"
   | "list_peer_status"
-  | "ingress_management";
+  | "ingress_management"
+  | "list_participants"
+  | "inspect_participant"
+  | "approve_participant_enrollment"
+  | "grant_participant_capabilities"
+  | "revoke_participant";
 
 export type HostContext = NonNullable<ReturnType<App["getHostContext"]>>;
 
@@ -110,7 +115,12 @@ export function isToolName(value: unknown): value is ToolName {
     value === "reattach_review_thread" ||
     value === "open_approval_center" ||
     value === "list_peer_status" ||
-    value === "ingress_management"
+    value === "ingress_management" ||
+    value === "list_participants" ||
+    value === "inspect_participant" ||
+    value === "approve_participant_enrollment" ||
+    value === "grant_participant_capabilities" ||
+    value === "revoke_participant"
   );
 }
 

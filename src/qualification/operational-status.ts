@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createAgentRegistryManager, type AgentRegistryManager } from "../acp-registry.js";
 import type { DatabaseHandle } from "../db/client.js";
 import { readMcpToolSurface } from "../mcp/tool-names.js";
@@ -13,6 +14,7 @@ import {
   deriveHandoffSubjectFingerprint,
   deriveNativeSurfaceSubjectFingerprint,
   deriveWebUiSubjectFingerprint,
+  normalizeWebUiSubjectMaterial,
   readCurrentWebUiSubjectMaterial,
   type ReviewedTaskExecutionMode,
 } from "./runtime-qualification.js";
@@ -44,6 +46,7 @@ export interface OperationalQualificationItem {
   state: OperationalQualificationItemState;
   availableToExecute: boolean;
   expectedSubjectFingerprint: string;
+  subjectMaterial?: Record<string, string>;
   receiptId?: string;
   reason?: string;
 }
@@ -137,8 +140,32 @@ export function resolveRequiredQualificationKinds(options: {
   }
 
   const required = new Set<QualificationKind>(DEFAULT_REQUIRED_QUALIFICATION_KINDS);
+  // Section 12: Map explicit deployment capability declarations directly to
+  // required qualification gates so missing/unavailable capabilities NEVER
+  // silently downgrade to optional.
+  const capSet = new Set((options.requiredCapabilities ?? []).map((c) => c.trim().toLowerCase()));
+  if (capSet.has("persistent-review") || capSet.has("persistent_review_loop")) {
+    required.add("persistent_review_loop");
+  }
+  if (capSet.has("participant-federation") || capSet.has("multi_participant_federation")) {
+    required.add("multi_participant_federation");
+  }
+  if (capSet.has("agent-message-round-trip") || capSet.has("agent_message_round_trip")) {
+    required.add("agent_message_round_trip");
+  }
+  if (capSet.has("worker-handoff") || capSet.has("worker_handoff")) {
+    required.add("worker_handoff");
+  }
+  if (capSet.has("human-control") || capSet.has("workspace_app_human_control")) {
+    required.add("workspace_app_human_control");
+  }
+  if (capSet.has("webui-supervised-execution") || capSet.has("webui_round_trip")) {
+    required.add("webui_round_trip");
+    required.add("reviewed_task_real_agent");
+  }
   if (
     options.defaultConversationMode === "persistent_project_thread"
+    || options.defaultConversationMode === "persistent_session_thread"
     || options.requirePersistentReviewLoop === true
   ) {
     required.add("persistent_review_loop");
@@ -200,7 +227,11 @@ export function evaluateOperationalQualification(
     registry = createAgentRegistryManager(input.db);
     const aliveWorkers = registry.listAlive().filter((a) => a.role === "agent");
 
-    const resolveWebUiSubject = (candidateWorkspaceSessionId?: string, candidateProvider?: string) => {
+    const resolveWebUiSubject = (
+      candidateWorkspaceSessionId?: string,
+      candidateProvider?: string,
+      candidateConversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation",
+    ) => {
       let targetWs = input.workspaceSessionId;
       if (!targetWs && candidateWorkspaceSessionId) {
         try {
@@ -217,6 +248,10 @@ export function evaluateOperationalQualification(
         buildId,
         toolSurfaceVersion,
         provider: effectiveProvider,
+        ...(candidateConversationMode ? { conversationMode: candidateConversationMode } : {}),
+        ...(input.webuiSettlementMode ? { settlementMode: input.webuiSettlementMode } : {}),
+        ...(input.webuiReturnPathPrincipalId ? { returnPathPrincipalId: input.webuiReturnPathPrincipalId } : {}),
+        ...(input.webuiConnectorIdentity ? { connectorIdentity: input.webuiConnectorIdentity } : {}),
         configuredProfileId: input.configuredProfileId,
         workspaceSessionId: targetWs,
       });
@@ -246,18 +281,38 @@ export function evaluateOperationalQualification(
       const override = input.subjectOverrides?.[kind];
       if (override) return override;
       if (kind === "webui_round_trip") {
+        let receiptMode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation" | undefined;
+        if (latestReceipt) {
+          try {
+            const ev = JSON.parse(latestReceipt.evidenceJson) as Record<string, unknown>;
+            if (typeof ev.conversationMode === "string") {
+              receiptMode = ev.conversationMode as typeof receiptMode;
+            }
+          } catch { /* ignore */ }
+        }
         return deriveWebUiSubjectFingerprint(
           resolveWebUiSubject(
             latestReceipt?.workspaceSessionId,
             input.webuiProvider ? input.webuiProvider : latestReceipt?.provider,
+            input.defaultConversationMode ?? receiptMode,
           ),
         );
       }
       if (kind === "persistent_review_loop") {
+        let receiptMode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation" | undefined;
+        if (latestReceipt) {
+          try {
+            const ev = JSON.parse(latestReceipt.evidenceJson) as Record<string, unknown>;
+            if (typeof ev.conversationMode === "string") {
+              receiptMode = ev.conversationMode as typeof receiptMode;
+            }
+          } catch { /* ignore */ }
+        }
         return deriveWebUiSubjectFingerprint(
           resolveWebUiSubject(
             latestReceipt?.workspaceSessionId,
             input.webuiProvider ? input.webuiProvider : latestReceipt?.provider,
+            input.defaultConversationMode ?? receiptMode,
           ),
         );
       }
@@ -310,6 +365,11 @@ export function evaluateOperationalQualification(
           });
         }
       }
+      if (kind === "multi_participant_federation") {
+        return createHash("sha256")
+          .update(JSON.stringify({ kind, buildId, protocolVersion: 1 }))
+          .digest("hex");
+      }
       const targetWorker = resolveTargetWorker(kind, latestReceipt?.agentId);
       const targetMeta = targetWorker ? registry!.getAgentAdapterMetadata(targetWorker.id) : undefined;
       const requireWebUiReviewedMode = kind === "reviewed_task_real_agent"
@@ -355,6 +415,9 @@ export function evaluateOperationalQualification(
       }
       if (kind === "agent_message_round_trip") {
         return aliveWorkers.some((a) => Array.isArray(a.capabilities) && a.capabilities.includes("native-reply-resume"));
+      }
+      if (kind === "multi_participant_federation") {
+        return aliveWorkers.length > 0;
       }
       return false;
     };
@@ -404,6 +467,24 @@ export function evaluateOperationalQualification(
         : allPrior;
       const priorAnyProvider = allPrior;
       const expectedSubjectFingerprint = expectedSubjectFor(kind, prior[0]);
+      const subjectMaterial = (kind === "webui_round_trip" || kind === "persistent_review_loop")
+        ? (() => {
+            let receiptMode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation" | undefined;
+            if (prior[0]) {
+              try {
+                const ev = JSON.parse(prior[0].evidenceJson) as Record<string, unknown>;
+                if (typeof ev.conversationMode === "string") receiptMode = ev.conversationMode as typeof receiptMode;
+              } catch { /* ignore */ }
+            }
+            return normalizeWebUiSubjectMaterial(
+              resolveWebUiSubject(
+                prior[0]?.workspaceSessionId,
+                input.webuiProvider ? input.webuiProvider : prior[0]?.provider,
+                input.defaultConversationMode ?? receiptMode,
+              ),
+            );
+          })()
+        : undefined;
       const driftReason = crossGenerationDriftFor(kind, prior[0]);
       if (driftReason) {
         return {
@@ -412,6 +493,7 @@ export function evaluateOperationalQualification(
           state: "stale",
           availableToExecute,
           expectedSubjectFingerprint,
+          ...(subjectMaterial ? { subjectMaterial } : {}),
           reason: driftReason,
         };
       }
@@ -430,6 +512,7 @@ export function evaluateOperationalQualification(
           state: "qualified",
           availableToExecute,
           expectedSubjectFingerprint,
+          ...(subjectMaterial ? { subjectMaterial } : {}),
           receiptId: current.id,
         };
       }
@@ -441,6 +524,7 @@ export function evaluateOperationalQualification(
           state: "stale",
           availableToExecute,
           expectedSubjectFingerprint,
+          ...(subjectMaterial ? { subjectMaterial } : {}),
           reason: `no current non-expired passed receipt for build=${buildId} toolSurface=${toolSurfaceVersion} subject=${expectedSubjectFingerprint.slice(0, 12)}`,
         };
       }
@@ -452,6 +536,7 @@ export function evaluateOperationalQualification(
           state: "unavailable",
           availableToExecute,
           expectedSubjectFingerprint,
+          ...(subjectMaterial ? { subjectMaterial } : {}),
           reason: "not required by current deployment contract",
         };
       }
@@ -462,6 +547,7 @@ export function evaluateOperationalQualification(
         state: "missing",
         availableToExecute,
         expectedSubjectFingerprint,
+        ...(subjectMaterial ? { subjectMaterial } : {}),
         reason: availableToExecute
           ? "no receipt of this kind"
           : "no receipt of this kind (required runtime target currently unavailable)",

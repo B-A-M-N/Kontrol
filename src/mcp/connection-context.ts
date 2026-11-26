@@ -12,6 +12,8 @@ export interface ConnectionContext {
    */
   authenticatedRole?: "worker" | "reviewer" | "client" | "peer";
   authSource?: "oauth" | "connector_token" | "reviewer_token" | "webui_reviewer_token" | "worker_token" | "tunnel_reviewer" | "peer_token" | "anonymous";
+  /** Verified OAuth token scopes, when authSource === "oauth". Used by operator governance gates (F-019). */
+  oauthScopes?: readonly string[];
   /** Authenticated principal for durable client mutation identities (only from verified auth). */
   authenticatedPrincipalId?: string;
   /** True ONLY when authenticated via the narrow automated WebUI reviewer credential. */
@@ -104,6 +106,13 @@ export interface ConnectionContext {
    * `initialize`. Never inferred from `clientPlatformHint` or `clientInfo.name`.
    */
   nativeSurfaceCapability?: import("../native-surface/types.js").NativeSurfaceCapability;
+  /**
+   * Server-resolved federated participant identity authenticated at HTTP
+   * transport ingress (F-005). Never populated from model tool arguments.
+   */
+  authenticatedParticipant?: import("../participants/types.js").AuthenticatedParticipantContext;
+  /** Machine-readable transport participant authentication failure (fail-closed). */
+  participantAuthError?: string;
 }
 
 /**

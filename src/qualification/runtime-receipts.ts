@@ -12,6 +12,7 @@ export const QUALIFICATION_KINDS = [
   "worker_handoff",
   "agent_message_round_trip",
   "native_surface_round_trip",
+  "multi_participant_federation",
 ] as const;
 export type QualificationKind = (typeof QUALIFICATION_KINDS)[number];
 
@@ -347,6 +348,31 @@ export function validateQualificationReceiptEvidence(
     }
     if (evidence.cursorReplayRecovered !== true) {
       throw new Error("native_surface_round_trip requires cursorReplayRecovered=true");
+    }
+  } else if (kind === "multi_participant_federation") {
+    for (const field of [
+      "workerParticipantId",
+      "reviewerParticipantId",
+      "parentWorkSessionId",
+      "childWorkSessionId",
+      "firstSubmissionId",
+      "secondSubmissionId",
+    ]) {
+      if (typeof evidence[field] !== "string" || !(evidence[field] as string).trim()) {
+        throw new Error(`multi_participant_federation requires non-empty ${field}`);
+      }
+    }
+    if (evidence.workerParticipantId === evidence.reviewerParticipantId) {
+      throw new Error("multi_participant_federation requires distinct workerParticipantId and reviewerParticipantId");
+    }
+    if (evidence.firstSubmissionId === evidence.secondSubmissionId) {
+      throw new Error("multi_participant_federation requires two distinct submission IDs");
+    }
+    if (evidence.selfApprovalRejected !== true || evidence.unauthorizedDelegationRejected !== true) {
+      throw new Error("multi_participant_federation requires selfApprovalRejected=true and unauthorizedDelegationRejected=true");
+    }
+    if (evidence.revocationEnforced !== true || evidence.cancellationPropagated !== true) {
+      throw new Error("multi_participant_federation requires revocationEnforced=true and cancellationPropagated=true");
     }
   }
 }

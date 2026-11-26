@@ -6,6 +6,7 @@
  * without introducing a second workflow engine or leaking secrets.
  */
 import { openDatabase } from "../db/client.js";
+import { classifyBrowserTurnBlocker } from "./qualification/lifecycle.js";
 
 export type QualificationPhase =
   | "core_readiness"
@@ -133,8 +134,16 @@ export interface QualificationAttemptInspection {
   }>;
   browserTurns: Array<{
     id: string;
+    reviewThreadId?: string;
     state: string;
     errorCode?: string;
+    deliveryPhase?: string;
+    draftPresent?: boolean;
+    observedDraftKind?: string;
+    observedDraftSha256?: string;
+    observedDraftAttemptId?: string;
+    observedDraftOwnerState?: string;
+    targetDisposition?: string;
     routeEpoch: number;
     createdAt: string;
     lastProgressAt?: string;
@@ -241,7 +250,13 @@ export function inspectQualificationAttempt(stateDir: string, queryId: string): 
 
     const browserTurns = routeRow?.id
       ? (db.sqlite.prepare(`
-          select t.id, t.state, t.error_code as errorCode, t.route_epoch as routeEpoch,
+          select t.id, t.review_thread_id as reviewThreadId, t.state, t.error_code as errorCode,
+                 t.delivery_phase as deliveryPhase, t.draft_present as draftPresent,
+                 t.observed_draft_kind as observedDraftKind, t.observed_draft_sha256 as observedDraftSha256,
+                 t.observed_draft_attempt_id as observedDraftAttemptId,
+                 t.observed_draft_owner_state as observedDraftOwnerState,
+                 t.target_disposition as targetDisposition,
+                 t.route_epoch as routeEpoch,
                  t.created_at as createdAt, t.last_progress_at as lastProgressAt
             from review_browser_turns t
             join review_threads rt on rt.id = t.review_thread_id
@@ -249,8 +264,16 @@ export function inspectQualificationAttempt(stateDir: string, queryId: string): 
            order by t.created_at asc
         `).all(String(routeRow.id)) as Array<Record<string, unknown>>).map((row) => ({
           id: String(row.id),
+          ...(typeof row.reviewThreadId === "string" && row.reviewThreadId ? { reviewThreadId: row.reviewThreadId } : {}),
           state: String(row.state ?? ""),
           ...(typeof row.errorCode === "string" && row.errorCode ? { errorCode: row.errorCode } : {}),
+          ...(typeof row.deliveryPhase === "string" && row.deliveryPhase ? { deliveryPhase: row.deliveryPhase } : {}),
+          ...(row.draftPresent !== undefined && row.draftPresent !== null ? { draftPresent: Boolean(row.draftPresent) } : {}),
+          ...(typeof row.observedDraftKind === "string" && row.observedDraftKind ? { observedDraftKind: row.observedDraftKind } : {}),
+          ...(typeof row.observedDraftSha256 === "string" && row.observedDraftSha256 ? { observedDraftSha256: row.observedDraftSha256 } : {}),
+          ...(typeof row.observedDraftAttemptId === "string" && row.observedDraftAttemptId ? { observedDraftAttemptId: row.observedDraftAttemptId } : {}),
+          ...(typeof row.observedDraftOwnerState === "string" && row.observedDraftOwnerState ? { observedDraftOwnerState: row.observedDraftOwnerState } : {}),
+          ...(typeof row.targetDisposition === "string" && row.targetDisposition ? { targetDisposition: row.targetDisposition } : {}),
           routeEpoch: Number(row.routeEpoch ?? 1),
           createdAt: String(row.createdAt ?? ""),
           ...(typeof row.lastProgressAt === "string" && row.lastProgressAt ? { lastProgressAt: row.lastProgressAt } : {}),
@@ -310,11 +333,11 @@ export function inspectQualificationAttempt(stateDir: string, queryId: string): 
     } else if (hasUncertainBrowserTurn) {
       derivedPhase = "blocked";
       recommendedAction = "Uncertain browser delivery exists. Inspect the bound WebUI conversation before retrying; never auto-duplicate an uncertain turn.";
-    } else if (latestTurn && (latestTurn.state === "blocked_auth" || latestTurn.state === "blocked_browser")) {
-      derivedPhase = "blocked";
-      recommendedAction = latestTurn.state === "blocked_auth"
-        ? `Browser turn ${latestTurn.id} is blocked on provider authentication (${latestTurn.errorCode ?? "auth"}). Verify Chrome login and run complete_reviewer_browser_auth.`
-        : `Browser turn ${latestTurn.id} is blocked on browser readiness (${latestTurn.errorCode ?? "browser"}). Inspect Chrome CDP health and resume.`;
+    } else if (latestTurn && (latestTurn.state === "blocked_auth" || latestTurn.state === "blocked_browser" || latestTurn.state === "failed")) {
+      const blocker = classifyBrowserTurnBlocker(latestTurn);
+      derivedPhase = latestTurn.state === "failed" ? "failed" : "blocked";
+      recommendedAction = blocker?.recoveryAction
+        ?? `Browser turn ${latestTurn.id} is blocked (${latestTurn.errorCode ?? latestTurn.state}).`;
     } else if (pendingApprovals.length > 0) {
       derivedPhase = "blocked";
       recommendedAction = `${pendingApprovals.length} pending policy approval(s) require resolution in the Approval Center before the worker can proceed.`;

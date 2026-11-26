@@ -1,0 +1,150 @@
+/**
+ * CLI command dispatcher for `kontrol qualify ...`.
+ */
+import { runQualifyCancel, runQualifyInspect, runQualifyResolveDraft, runQualifyResume } from "./lifecycle.js";
+import { importQualificationReceipt, listQualificationReceipts } from "./receipt-import.js";
+import { runQualifyStatus } from "./status.js";
+import { runQualifyAgentMessage } from "./workflows/agent-message.js";
+import { runQualifyCancellation } from "./workflows/cancellation.js";
+import { runQualifyFederation } from "./workflows/federation.js";
+import { runQualifyHandoff } from "./workflows/handoff.js";
+import { runQualifyHumanControls } from "./workflows/human-controls.js";
+import { runQualifyNativeSurface } from "./workflows/native-surface.js";
+import { runQualifyPersistentReviewLoop } from "./workflows/persistent-review.js";
+import { runQualifyReviewedTask } from "./workflows/reviewed-task.js";
+
+function usage(): never {
+  console.error([
+    "Usage:",
+    "  kontrol qualify status [--profile <name>] [--provider <chatgpt|gemini|claude>] [--settlement-mode <delivery_scoped_client|reviewer_only>] [--principal-id <id>] [--connector-id <id>] [--reviewed-mode <direct_reviewer|webui_supervised>] [--agent <name>] [--from <agent>] [--to <agent>] [--json]",
+    "  kontrol qualify inspect <workSessionId|routeId> [--json]",
+    "  kontrol qualify resolve-draft <workSessionId|routeId> [--attempt <id>] [--draft-sha256 <sha>] [--action <confirmed_draft_removed|confirmed_current_draft_retained>] --evidence <note> [--resume] [--json]",
+    "  kontrol qualify resume <workSessionId|routeId> [--timeout-ms <ms>] [--json]",
+    "  kontrol qualify cancel <workSessionId>",
+    "  kontrol qualify reviewed-task [--workspace <path>] [--agent <name>] [--provider <name>] [--model <name>] [--webui-supervised] [--webui-provider <chatgpt|gemini|claude>] [--mode <isolated_review|persistent_session_thread|persistent_project_thread|pinned_conversation>] [--settlement-mode <delivery_scoped_client|reviewer_only>] [--principal-id <id>] [--connector-id <id>] [--keep-on-failure] [--json]",
+    "  kontrol qualify human-controls [--workspace <path>] [--timeout-ms <ms>]",
+    "  kontrol qualify cancellation [--workspace <path>] [--agent <name>]",
+    "  kontrol qualify handoff [--workspace <path>] [--from <agent>] [--to <agent>]",
+    "  kontrol qualify agent-message [--workspace <path>] [--agent <name>]",
+    "  kontrol qualify native-surface [--workspace <path>] [--agent <name>]",
+    "  kontrol qualify persistent-review-loop [--workspace <path>] [--agent <name>] [--provider <chatgpt|gemini|claude>] [--mode <persistent_project_thread|persistent_session_thread>] [--timeout-ms <ms>] [--keep-on-failure] [--json]",
+    "  kontrol qualify federation [--workspace <path>] [--keep-on-failure] [--json]",
+    "  kontrol qualify import <receipt.json> [--allow-legacy]",
+    "  kontrol qualify list [kind]",
+  ].join("\n"));
+  process.exit(2);
+}
+
+export async function runQualificationCommand(args: string[]): Promise<void> {
+  const [sub, value] = args;
+  if (sub === "status") {
+    const status = await runQualifyStatus(args.slice(1), process.env);
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+    console.log(`active build:              ${status.buildId}${status.activeGenerationSource ? ` (${status.activeGenerationSource})` : ""}`);
+    console.log(`server readiness:          ${status.serverReadiness}`);
+    console.log(`operational qualification: ${status.qualified ? "QUALIFIED" : "INCOMPLETE"}`);
+    console.log("");
+    for (const item of status.items) {
+      const label = !item.required && item.state === "unavailable"
+        ? "NOT REQUIRED"
+        : item.state.toUpperCase();
+      const avail = item.required && item.state !== "qualified" && !item.availableToExecute
+        ? " (runtime target unavailable)"
+        : "";
+      console.log(`${item.kind.padEnd(28)} ${label}${avail}`);
+    }
+    if (status.reviewedTaskModes) {
+      console.log("");
+      console.log(`  reviewed_task (direct_reviewer)  ${status.reviewedTaskModes.directReviewer.state.toUpperCase()}`);
+      console.log(`  reviewed_task (webui_supervised) ${status.reviewedTaskModes.webuiSupervised.state.toUpperCase()}`);
+    }
+    return;
+  }
+  if (sub === "inspect" && value) {
+    const inspected = runQualifyInspect(value, process.env);
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(inspected, null, 2));
+    } else {
+      console.log(`qualification attempt: ${inspected.queryId}`);
+      console.log(`found:                 ${inspected.found}`);
+      console.log(`derived phase:         ${inspected.derivedPhase}`);
+      if (inspected.workSession) {
+        console.log(`workSession:           ${inspected.workSession.id} (status=${inspected.workSession.status}, agent=${inspected.workSession.agentName ?? "none"})`);
+      }
+      if (inspected.route) {
+        console.log(`route:                 ${inspected.route.id} (transport=${inspected.route.deliveryTransport}, mode=${inspected.route.mode}, settlementMode=${inspected.route.settlementMode}, principal=${inspected.route.expectedReturnPathPrincipalId ?? "none"}, connector=${inspected.route.expectedConnectorIdentity ?? "none"})`);
+      }
+      console.log(`submissions:           ${inspected.submissions.length}`);
+      console.log(`browser turns:         ${inspected.browserTurns.map((t) => `${t.id}:${t.state}${t.errorCode ? `(${t.errorCode})` : ""}`).join(", ") || "none"}`);
+      console.log(`settlement commits:    ${inspected.settlementCommits.length}`);
+      console.log(`pending approvals:     ${inspected.pendingApprovals.length}`);
+      console.log(`recommended action:    ${inspected.recommendedAction}`);
+    }
+    if (!inspected.found) process.exitCode = 1;
+    return;
+  }
+  if (sub === "resolve-draft" && value) {
+    const resolved = await runQualifyResolveDraft(value, args.slice(2), process.env);
+    console.log(JSON.stringify(resolved, null, 2));
+    if (resolved.resumed && (resolved.resumed.derivedPhase === "failed" || resolved.resumed.derivedPhase === "blocked")) {
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (sub === "resume" && value) {
+    const resumed = await runQualifyResume(value, args.slice(2), process.env);
+    console.log(JSON.stringify(resumed, null, 2));
+    if (resumed.derivedPhase === "failed" || resumed.derivedPhase === "blocked") {
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (sub === "cancel" && value) {
+    console.log(JSON.stringify(await runQualifyCancel(value), null, 2));
+    return;
+  }
+  if (sub === "import" && value) {
+    console.log(JSON.stringify(importQualificationReceipt(value, { strict: !args.includes("--allow-legacy") }), null, 2));
+    return;
+  }
+  if (sub === "list") {
+    console.log(JSON.stringify(listQualificationReceipts(value), null, 2));
+    return;
+  }
+  if (sub === "reviewed-task") {
+    console.log(JSON.stringify(await runQualifyReviewedTask(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "human-controls") {
+    console.log(JSON.stringify(await runQualifyHumanControls(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "cancellation") {
+    console.log(JSON.stringify(await runQualifyCancellation(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "handoff") {
+    console.log(JSON.stringify(await runQualifyHandoff(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "agent-message") {
+    console.log(JSON.stringify(await runQualifyAgentMessage(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "native-surface") {
+    console.log(JSON.stringify(await runQualifyNativeSurface(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "persistent-review-loop") {
+    console.log(JSON.stringify(await runQualifyPersistentReviewLoop(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "federation") {
+    console.log(JSON.stringify(await runQualifyFederation(args.slice(1)), null, 2));
+    return;
+  }
+  usage();
+}

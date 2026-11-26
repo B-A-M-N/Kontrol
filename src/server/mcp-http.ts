@@ -1160,6 +1160,16 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
         // Authorization is resolved identically for modern and stateful legacy
         // requests. Client identity hints remain dispatch preferences only.
         const { context: connectionContext } = authenticatedConnection(req, deps, requestId);
+        if (connectionContext.participantAuthError === "conflicting_auth_headers") {
+          sendJsonRpcError(
+            res,
+            403,
+            -32003,
+            "Forbidden: conflicting authentication headers (participant credentials cannot be combined with other auth headers).",
+            (req.body as { id?: unknown } | undefined)?.id ?? null,
+          );
+          return;
+        }
 
         const serverCreateStarted = performance.now();
         const server = createMcpServer(

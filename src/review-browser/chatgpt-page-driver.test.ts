@@ -64,6 +64,18 @@ function makeMockCdp(state: MockPageState) {
             },
           };
         }
+        // fresh post-send canonical URL + exact user message check (K-002)
+        if (expr.includes("matchedPrompt")) {
+          return {
+            result: {
+              value: {
+                href: state.url,
+                userMessageCount: state.userMessages.length,
+                matchedPrompt: state.userMessages.includes(insertedText),
+              },
+            },
+          };
+        }
         // exact href read after fresh send
         if (expr === "location.href") {
           return { result: { value: state.url } };
@@ -86,7 +98,7 @@ function makeMockCdp(state: MockPageState) {
         }
         // post-send acceptance observer
         if (expr.includes("new Promise(resolve")) {
-          return { result: { value: state.userMessages.includes(insertedText) } };
+          return { result: { value: { accepted: state.userMessages.includes(insertedText), count: state.userMessages.length } } };
         }
         return { result: { value: {} } };
       }
@@ -231,7 +243,7 @@ async function main() {
     assert.equal(sendLookupCalls.length, 0, "must not resolve Send coordinates before final surface check passes");
   }
 
-  // #5: Fresh global root `/` send succeeds
+  // #5: Fresh global root `/` send succeeds with unified mouseMoved + buttons=1/0 sequence
   {
     const state: MockPageState = {
       url: "https://chatgpt.com/",
@@ -255,7 +267,13 @@ async function main() {
     const res = await driver.submitFreshPrompt({ prompt: "Fresh global prompt", attemptId: "att-5", conversationTimeoutMs: 1000 });
     assert.equal(res.status, "accepted", `expected accepted, got ${JSON.stringify(res)}`);
     if (res.status === "accepted") assert.equal(res.conversationKey, "conv-fresh-global01");
-    assert.equal(calls.filter((c) => c.method === "Input.dispatchMouseEvent").length, 2);
+    const mouseCalls = calls.filter((c) => c.method === "Input.dispatchMouseEvent");
+    assert.equal(mouseCalls.length, 3, "Fresh send must use unified mouseMoved -> mousePressed -> mouseReleased sequence");
+    assert.equal(mouseCalls[0]!.params.type, "mouseMoved");
+    assert.equal(mouseCalls[1]!.params.type, "mousePressed");
+    assert.equal(mouseCalls[1]!.params.buttons, 1);
+    assert.equal(mouseCalls[2]!.params.type, "mouseReleased");
+    assert.equal(mouseCalls[2]!.params.buttons, 0);
   }
 
   // #6: Fresh Project root `/g/<proj>/project` send succeeds
@@ -286,7 +304,7 @@ async function main() {
       assert.equal(res.conversationKey, "conv-fresh-proj01");
       assert.equal(res.conversationUrl, "https://chatgpt.com/g/g-p-projalpha01/c/conv-fresh-proj01");
     }
-    assert.equal(calls.filter((c) => c.method === "Input.dispatchMouseEvent").length, 2);
+    assert.equal(calls.filter((c) => c.method === "Input.dispatchMouseEvent").length, 3);
   }
 
   // #7: Fresh nav into `/c/<id>` after insert / before Send rejected (no Send coordinates resolved, no Send click)

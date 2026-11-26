@@ -362,6 +362,20 @@ export const workSessions = sqliteTable("work_sessions", {
   auditCoverageJson: text("audit_coverage_json"),
   lastConsumedFeedbackId: text("last_consumed_feedback_id"),
   lastConsumedReviewEpoch: integer("last_consumed_review_epoch").notNull().default(0),
+  /** Federated delegation lineage & immutable task persistence (Section 14, migrations 145-146). */
+  parentWorkSessionId: text("parent_work_session_id"),
+  rootWorkSessionId: text("root_work_session_id"),
+  delegationDepth: integer("delegation_depth").notNull().default(0),
+  delegatingParticipantId: text("delegating_participant_id"),
+  assignedParticipantId: text("assigned_participant_id"),
+  delegationBudgetJson: text("delegation_budget_json"),
+  delegationRuntimeBudgetMs: integer("delegation_runtime_budget_ms"),
+  rootDeadlineAt: text("root_deadline_at"),
+  maxConcurrentSubtasks: integer("max_concurrent_subtasks"),
+  taskText: text("task_text"),
+  taskSha256: text("task_sha256"),
+  baselineSnapshotKind: text("baseline_snapshot_kind"),
+  baselineSnapshotRef: text("baseline_snapshot_ref"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
   /** Immutable moment the session reached a terminal status. Drives snapshot
@@ -1295,6 +1309,17 @@ export const reviewBrowserTurns = sqliteTable("review_browser_turns", {
   settlementClaimedAt: text("settlement_claimed_at"),
   leaseExpiresAt: text("lease_expires_at"),
   state: text("state").notNull(),
+  deliveryPhase: text("delivery_phase").notNull().default("none"),
+  draftPreparedAt: text("draft_prepared_at"),
+  draftSha256: text("draft_sha256"),
+  draftPresent: integer("draft_present").notNull().default(0),
+  observedDraftKind: text("observed_draft_kind"),
+  observedDraftSha256: text("observed_draft_sha256"),
+  observedDraftAttemptId: text("observed_draft_attempt_id"),
+  observedDraftOwnerState: text("observed_draft_owner_state"),
+  acceptanceEvidenceJson: text("acceptance_evidence_json"),
+  targetOwnership: text("target_ownership"),
+  targetDisposition: text("target_disposition"),
   promptSha256: text("prompt_sha256").notNull(),
   baselineUserMessageCount: integer("baseline_user_message_count"),
   baselineAssistantMessageCount: integer("baseline_assistant_message_count"),
@@ -1572,3 +1597,171 @@ export const ownershipMigrations = sqliteTable("ownership_migrations", {
   uniqueIndex("ownership_migrations_scope_unique").on(table.scopeKind, table.scopeId),
   index("ownership_migrations_legacy_idx").on(table.legacyOwnerContextId),
 ]);
+
+/**
+ * Federated MCP/ACP orchestration participants (Section 14, migration 145).
+ * Separates advertised, positively verified, and operator-granted capabilities;
+ * stores only hashed credentials and supports local ACP, authenticated remote
+ * peer pull, and MCP-only participation without arbitrary caller-supplied URLs.
+ */
+export const participants = sqliteTable("participants", {
+  participantId: text("participant_id").primaryKey(),
+  displayName: text("display_name").notNull(),
+  principalId: text("principal_id").notNull(),
+  transportType: text("transport_type", { enum: ["local_acp", "remote_peer", "mcp_only"] }).notNull(),
+  acpAgentId: text("acp_agent_id"),
+  peerId: text("peer_id"),
+  enrollmentStatus: text("enrollment_status", {
+    enum: ["pending", "approved", "rejected", "draining", "revoked"],
+  }).notNull().default("pending"),
+  advertisedCapabilitiesJson: text("advertised_capabilities_json").notNull().default("[]"),
+  verifiedCapabilitiesJson: text("verified_capabilities_json").notNull().default("[]"),
+  grantedCapabilitiesJson: text("granted_capabilities_json").notNull().default("[]"),
+  /** Discriminated workspace scope: 'none' | 'selected' | 'all_authorized' (F-003). */
+  workspaceScopeKind: text("workspace_scope_kind", {
+    enum: ["none", "selected", "all_authorized"],
+  }).notNull().default("none"),
+  allowedWorkspaceIdsJson: text("allowed_workspace_ids_json").notNull().default("[]"),
+  acpVerifiedAt: text("acp_verified_at"),
+  acpVerificationEvidenceJson: text("acp_verification_evidence_json"),
+  verificationGeneration: text("verification_generation"),
+  verificationTransportIdentity: text("verification_transport_identity"),
+  idempotencyKey: text("idempotency_key"),
+  credentialSha256: text("credential_sha256"),
+  credentialGeneration: integer("credential_generation").notNull().default(1),
+  /** Protected one-time enrollment credential exchange handle hash & lifecycle (F-020). */
+  enrollmentExchangeHash: text("enrollment_exchange_hash"),
+  enrollmentExchangeExpiresAt: text("enrollment_exchange_expires_at"),
+  enrollmentExchangeConsumedAt: text("enrollment_exchange_consumed_at"),
+  lastHeartbeatAt: text("last_heartbeat_at"),
+  leaseExpiresAt: text("lease_expires_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+  revokedAt: text("revoked_at"),
+  revokedReason: text("revoked_reason"),
+}, (table) => [
+  index("participants_status_transport_idx").on(table.enrollmentStatus, table.transportType),
+  index("participants_principal_idx").on(table.principalId),
+  uniqueIndex("participants_principal_idem_unique").on(table.principalId, table.idempotencyKey)
+    .where(sql`${table.idempotencyKey} is not null`),
+]);
+
+/**
+ * Durable pull-transport task assignments & execution projections bound to
+ * existing `work_sessions` + canonical `acp_runs` / `acp_run_dispatch_attempts`.
+ */
+export const participantTaskClaims = sqliteTable("participant_task_claims", {
+  workSessionId: text("work_session_id")
+    .primaryKey()
+    .references(() => workSessions.id, { onDelete: "cascade" }),
+  assignmentId: text("assignment_id"),
+  participantId: text("participant_id")
+    .notNull()
+    .references(() => participants.participantId, { onDelete: "cascade" }),
+  claimToken: text("claim_token").notNull(),
+  status: text("status", {
+    enum: ["assigned", "claimed", "executing", "submitted", "cancelling", "uncertain", "released", "completed", "cancelled"],
+  }).notNull().default("assigned"),
+  executionGeneration: integer("execution_generation").notNull().default(1),
+  runId: text("run_id"),
+  dispatchAttemptId: text("dispatch_attempt_id"),
+  allowedOperationsJson: text("allowed_operations_json").notNull().default("[]"),
+  deadlineAt: text("deadline_at"),
+  uncertainTermination: integer("uncertain_termination").notNull().default(0),
+  idempotencyKey: text("idempotency_key"),
+  continuationId: text("continuation_id"),
+  continuationAcknowledgedAt: text("continuation_acknowledged_at"),
+  continuationConsumedAt: text("continuation_consumed_at"),
+  terminationReceiptId: text("termination_receipt_id"),
+  claimedAt: text("claimed_at"),
+  leaseExpiresAt: text("lease_expires_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  index("participant_task_claims_participant_status_idx").on(table.participantId, table.status),
+  uniqueIndex("participant_task_claims_assignment_unique").on(table.assignmentId)
+    .where(sql`${table.assignmentId} is not null`),
+]);
+
+/**
+ * Durable qualification fixture registry separating execution outcome from
+ * fixture cleanup lifecycle and pinning immutable admission subject identity (Q-001..Q-004).
+ */
+export const qualificationRuns = sqliteTable("qualification_runs", {
+  qualificationId: text("qualification_id").primaryKey(),
+  workSessionId: text("work_session_id")
+    .notNull()
+    .references(() => workSessions.id, { onDelete: "cascade" }),
+  workspaceSessionId: text("workspace_session_id").notNull(),
+  ownerPrincipalId: text("owner_principal_id").notNull(),
+  kind: text("kind").notNull(),
+  protocol: text("protocol"),
+  clientMutationId: text("client_mutation_id"),
+  admissionBuildId: text("admission_build_id").notNull(),
+  admissionToolSurfaceVersion: text("admission_tool_surface_version").notNull(),
+  admissionSubjectFingerprint: text("admission_subject_fingerprint").notNull(),
+  provider: text("provider"),
+  browserProfileId: text("browser_profile_id"),
+  conversationMode: text("conversation_mode"),
+  settlementMode: text("settlement_mode"),
+  expectedReturnPathPrincipalId: text("expected_return_path_principal_id"),
+  expectedConnectorIdentity: text("expected_connector_identity"),
+  executionStatus: text("execution_status", {
+    enum: ["pending", "passed", "failed", "cancelled"],
+  }).notNull().default("pending"),
+  fixtureLifecycle: text("fixture_lifecycle", {
+    enum: ["active", "cleanup_pending", "cleaned"],
+  }).notNull().default("active"),
+  /** Explicit recoverable admission phase (Q-011). */
+  admissionPhase: text("admission_phase", {
+    enum: ["reserved", "fixture_created", "route_materialized", "message_created", "dispatch_enqueued", "active"],
+  }).notNull().default("active"),
+  /** Full canonical admission request fingerprint for idempotency conflict detection (Q-008). */
+  requestFingerprint: text("request_fingerprint"),
+  /** Persisted observable cleanup errors when cleanup is pending/incomplete (Q-009). */
+  cleanupErrorsJson: text("cleanup_errors_json"),
+  blockedReason: text("blocked_reason"),
+  detail: text("detail"),
+  finalResultJson: text("final_result_json"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+  finalizedAt: text("finalized_at"),
+  cleanedAt: text("cleaned_at"),
+}, (table) => [
+  uniqueIndex("qualification_runs_work_session_unique").on(table.workSessionId),
+  uniqueIndex("qualification_runs_owner_mutation_unique").on(table.ownerPrincipalId, table.clientMutationId)
+    .where(sql`${table.clientMutationId} is not null`),
+  index("qualification_runs_status_idx").on(table.executionStatus, table.fixtureLifecycle, table.createdAt),
+]);
+
+/**
+ * Durable atomic descendant cancellation intents recorded inside the parent
+ * cancellation transaction and reconciled on startup/recovery (F-008).
+ */
+export const workSessionCancellationIntents = sqliteTable("work_session_cancellation_intents", {
+  id: text("id").primaryKey(),
+  parentWorkSessionId: text("parent_work_session_id")
+    .notNull()
+    .references(() => workSessions.id, { onDelete: "cascade" }),
+  targetWorkSessionId: text("target_work_session_id")
+    .notNull()
+    .references(() => workSessions.id, { onDelete: "cascade" }),
+  participantId: text("participant_id"),
+  assignmentId: text("assignment_id"),
+  executionGeneration: integer("execution_generation"),
+  terminationReceiptId: text("termination_receipt_id"),
+  acknowledgedByParticipantId: text("acknowledged_by_participant_id"),
+  acknowledgedAt: text("acknowledged_at"),
+  reason: text("reason").notNull(),
+  status: text("status", { enum: ["pending", "dispatched", "completed", "failed"] }).notNull().default("pending"),
+  createdAt: text("created_at").notNull(),
+  completedAt: text("completed_at"),
+}, (table) => [
+  uniqueIndex("ws_cancel_intents_parent_target_unique").on(table.parentWorkSessionId, table.targetWorkSessionId),
+  index("ws_cancel_intents_status_idx").on(table.status, table.createdAt),
+]);
+
+export type ParticipantRow = typeof participants.$inferSelect;
+export type ParticipantTaskClaimRow = typeof participantTaskClaims.$inferSelect;
+export type QualificationRunRow = typeof qualificationRuns.$inferSelect;
+export type WorkSessionCancellationIntentRow = typeof workSessionCancellationIntents.$inferSelect;

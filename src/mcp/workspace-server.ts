@@ -79,6 +79,9 @@ import { registerProcessControlTools, registerProcessPollingTool } from "./tools
 import type { ConnectionContext } from "./connection-context.js";
 import { mcpOwnerContextId } from "./owner-context.js";
 import { peerAllowedToolNames, peerToolProfileKey } from "../peer/tool-profile.js";
+import { authorizeParticipantOperation } from "../participants/authorization-service.js";
+import { allowedToolsForParticipantCapabilities } from "../participants/capability-policy.js";
+import { createParticipantStore } from "../participants/store.js";
 
 // Public re-exports: ./mcp/workspace-server.js remains the import surface.
 export { constantTimeStringEqual, degradedAuditSnapshot, requestLogFields, readMcpServerVersion, readPackageVersion } from "./tool-logging.js";
@@ -302,24 +305,67 @@ export function createMcpServer(
     isWebUiAutomation ? "webui-automation:v1" : "default",
     hasNativeSurface ? "native-surface:v1" : "no-native-surface",
   ]);
-  // Peer-restricted, PTY-relay, and automated WebUI reviewer servers expose only
-  // their narrow capability profile: unauthorized tools are hidden from tools/list
-  // AND rejected at execution if invoked by name despite a stale catalog.
+  // Peer-restricted, PTY-relay, automated WebUI reviewer, and federated
+  // participant servers expose only their narrow capability profile: unauthorized
+  // tools are hidden from tools/list AND rejected at execution if invoked by
+  // name despite a stale catalog (F-015, F-017).
   const peerTools = connectionContext?.authenticatedRole === "peer"
     ? peerAllowedToolNames(connectionContext.peerCapabilities ?? [])
     : undefined;
   const isPtyReviewCredential = Boolean(connectionContext?.agentPtyReviewBinding);
   const isWorkerControlCredential = Boolean(connectionContext?.workerControlBinding);
+  const isParticipantConnection = Boolean(
+    connectionContext?.authenticatedParticipant || connectionContext?.participantAuthError,
+  );
+  const participantStoreForBoundary = isParticipantConnection && db ? createParticipantStore(db) : undefined;
+  const canParticipantSeeToolLive = (name: string): boolean => {
+    if (!isParticipantConnection) return true;
+    if (!db || !participantStoreForBoundary || connectionContext?.participantAuthError) return false;
+    const decision = authorizeParticipantOperation({
+      db,
+      participants: participantStoreForBoundary,
+      workspaces,
+      connectionContext,
+      operation: "invoke_tool",
+      toolName: name,
+    });
+    return decision.allowed;
+  };
   const canSeeTool = (name: string) =>
     (!peerTools || peerTools.has(name))
     && (!isPtyReviewCredential || PTY_RELAY_TOOL_NAMES.has(name))
     && (!isWorkerControlCredential || WORKER_CONTROL_TOOL_NAMES.has(name))
-    && (!isWebUiAutomation || WEBUI_AUTOMATION_TOOL_NAMES.has(name));
+    && (!isWebUiAutomation || WEBUI_AUTOMATION_TOOL_NAMES.has(name))
+    && (!isParticipantConnection || canParticipantSeeToolLive(name));
   const registerTool = server.registerTool.bind(server);
   server.registerTool = ((name: string, definition: any, callback: any) => {
     const key = `${toolRegistrationProfile}:${name}`;
-    const guardedCallback = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation
+    const guardedCallback = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation || isParticipantConnection
       ? async (args: unknown, extra: unknown) => {
+          if (isParticipantConnection) {
+            if (!db || !participantStoreForBoundary) {
+              return {
+                content: [{ type: "text" as const, text: "Forbidden: participant authorization database unavailable." }],
+                structuredContent: { ok: false, errorCode: "invalid_credential", error: "Participant authorization database unavailable." },
+                isError: true,
+              };
+            }
+            const decision = authorizeParticipantOperation({
+              db,
+              participants: participantStoreForBoundary,
+              workspaces,
+              connectionContext,
+              operation: "invoke_tool",
+              toolName: name,
+            });
+            if (!decision.allowed) {
+              return {
+                content: [{ type: "text" as const, text: decision.reason }],
+                structuredContent: { ok: false, errorCode: decision.code, error: decision.reason },
+                isError: true,
+              };
+            }
+          }
           if (!canSeeTool(name)) {
             return {
               content: [{ type: "text" as const, text: `Forbidden: tool '${name}' is outside this connection's capability profile.` }],
@@ -375,7 +421,7 @@ export function createMcpServer(
     ListToolsRequestSchema,
     TOOL_LIST_DESCRIPTOR_CACHE_MAX_ENTRIES,
   );
-  const visibilityFilterInstallation = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation
+  const visibilityFilterInstallation = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation || isParticipantConnection
     ? installToolListFilter(server, ListToolsRequestSchema, canSeeTool)
     : undefined;
   server.server.registerCapabilities({

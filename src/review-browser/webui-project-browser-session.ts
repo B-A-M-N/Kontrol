@@ -7,7 +7,7 @@
  * or performing any remote Project side effect. Never hardcodes ChatGPT URLs
  * or `createChatGptProjectDriver`.
  */
-import { BrowserReadinessError } from "./chatgpt-page-driver.js";
+import { BrowserReadinessError } from "./prompt-digest.js";
 import type {
   ProviderBrowserContext,
   ProviderProjectPolicyObservation,

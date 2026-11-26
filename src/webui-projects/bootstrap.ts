@@ -187,9 +187,14 @@ export function createWebUiReviewBootstrap(
         };
       }
 
+      const effectiveProviderCaps = providers.getCapabilities(provider);
       const effectiveConversationMode: WebUiConversationMode =
         input.conversationMode
-        ?? resolveDefaultConversationMode({ transport: "native_cdp", hasProjectBinding });
+        ?? resolveDefaultConversationMode({
+          transport: "native_cdp",
+          hasProjectBinding,
+          supportsPersistentSessionThread: Boolean(effectiveProviderCaps?.supportsPersistentSessionThread),
+        });
 
       if (effectiveConversationMode === "persistent_project_thread" && !hasProjectBinding) {
         return {

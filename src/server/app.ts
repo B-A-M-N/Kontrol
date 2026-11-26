@@ -22,6 +22,7 @@ import {
 } from "./mcp-session-state.js";
 import type { RequestHandler } from "express";
 import { verifyWorkerToken } from "../acp-worker-token.mjs";
+import { hasTransportParticipantHeaders } from "../participants/credential-authority.js";
 
 export interface HttpAppDeps {
   readonly config: ServerConfig;
@@ -130,6 +131,17 @@ export function createHttpApp(deps: HttpAppDeps): { app: Express } {
         } catch {
           // Invalid and expired worker credentials continue through normal OAuth.
         }
+      }
+      // Federated participant transport credentials (F-005, F-020): pass through to
+      // handleMcpHttpRequest -> authenticatedConnection, which verifies live SQLite
+      // credentials and fails closed on invalid, revoked, or conflicting auth headers.
+      if (hasTransportParticipantHeaders({
+        participantId: req.header("x-kontrol-participant-id"),
+        participantToken: req.header("x-kontrol-participant-token"),
+        authorization: req.header("authorization"),
+      })) {
+        next();
+        return;
       }
       deps.bearerAuth!(req, res, next);
     });

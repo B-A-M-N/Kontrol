@@ -166,7 +166,196 @@ const migrations: Migration[] = [
   { version: 141, name: "manual-auth-provider", up: migrateManualAuthProvider },
   { version: 142, name: "mutation-receipt-ownership-and-settlement-provenance", up: migrateMutationReceiptOwnershipAndSettlementProvenance },
   { version: 143, name: "settlement-provenance-authority-and-connector", up: migrateSettlementProvenanceAuthorityAndConnector },
+  { version: 144, name: "review-browser-delivery-phases", up: migrateReviewBrowserDeliveryPhases },
+  { version: 145, name: "federated-participants-and-delegation", up: migrateFederatedParticipantsAndDelegation },
+  { version: 146, name: "federation-execution-and-qualification-durability", up: migrateFederationExecutionAndQualificationDurability },
+  { version: 147, name: "participant-execution-authority-and-qualification-phases", up: migrateParticipantExecutionAuthorityAndQualificationPhases },
 ];
+
+function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "work_sessions", "root_deadline_at", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "max_concurrent_subtasks", "integer");
+
+  addColumnIfMissing(sqlite, "participants", "enrollment_exchange_hash", "text");
+  addColumnIfMissing(sqlite, "participants", "enrollment_exchange_expires_at", "text");
+  addColumnIfMissing(sqlite, "participants", "enrollment_exchange_consumed_at", "text");
+
+  addColumnIfMissing(sqlite, "participant_task_claims", "continuation_id", "text");
+  addColumnIfMissing(sqlite, "participant_task_claims", "continuation_acknowledged_at", "text");
+  addColumnIfMissing(sqlite, "participant_task_claims", "continuation_consumed_at", "text");
+  addColumnIfMissing(sqlite, "participant_task_claims", "termination_receipt_id", "text");
+
+  addColumnIfMissing(sqlite, "qualification_runs", "admission_phase", "text not null default 'active'");
+  addColumnIfMissing(sqlite, "qualification_runs", "request_fingerprint", "text");
+  addColumnIfMissing(sqlite, "qualification_runs", "cleanup_errors_json", "text");
+
+  addColumnIfMissing(sqlite, "work_session_cancellation_intents", "assignment_id", "text");
+  addColumnIfMissing(sqlite, "work_session_cancellation_intents", "execution_generation", "integer");
+  addColumnIfMissing(sqlite, "work_session_cancellation_intents", "termination_receipt_id", "text");
+  addColumnIfMissing(sqlite, "work_session_cancellation_intents", "acknowledged_by_participant_id", "text");
+  addColumnIfMissing(sqlite, "work_session_cancellation_intents", "acknowledged_at", "text");
+
+  // B-007/B-008 & Section 7: Observed-vs-expected draft provenance & explicit target disposition.
+  addColumnIfMissing(sqlite, "review_browser_turns", "observed_draft_kind", "text");
+  addColumnIfMissing(sqlite, "review_browser_turns", "observed_draft_sha256", "text");
+  addColumnIfMissing(sqlite, "review_browser_turns", "observed_draft_attempt_id", "text");
+  addColumnIfMissing(sqlite, "review_browser_turns", "observed_draft_owner_state", "text");
+  addColumnIfMissing(sqlite, "review_browser_turns", "target_disposition", "text");
+
+  sqlite.exec(`
+    create index if not exists ws_cancel_intents_target_status_idx
+      on work_session_cancellation_intents(target_work_session_id, status);
+    create index if not exists participant_task_claims_continuation_idx
+      on participant_task_claims(continuation_id)
+      where continuation_id is not null;
+  `);
+}
+
+function migrateFederationExecutionAndQualificationDurability(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "work_sessions", "root_work_session_id", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "delegation_runtime_budget_ms", "integer");
+  addColumnIfMissing(sqlite, "work_sessions", "task_text", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "task_sha256", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "baseline_snapshot_kind", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "baseline_snapshot_ref", "text");
+
+  addColumnIfMissing(sqlite, "participants", "workspace_scope_kind", "text not null default 'none'");
+  addColumnIfMissing(sqlite, "participants", "verification_generation", "text");
+  addColumnIfMissing(sqlite, "participants", "verification_transport_identity", "text");
+  addColumnIfMissing(sqlite, "participants", "idempotency_key", "text");
+  sqlite.exec(`
+    update participants
+       set workspace_scope_kind = 'selected'
+     where workspace_scope_kind = 'none'
+       and allowed_workspace_ids_json is not null
+       and allowed_workspace_ids_json != '[]';
+    create unique index if not exists participants_principal_idem_unique
+      on participants(principal_id, idempotency_key)
+      where idempotency_key is not null;
+  `);
+
+  addColumnIfMissing(sqlite, "participant_task_claims", "assignment_id", "text");
+  addColumnIfMissing(sqlite, "participant_task_claims", "execution_generation", "integer not null default 1");
+  addColumnIfMissing(sqlite, "participant_task_claims", "run_id", "text");
+  addColumnIfMissing(sqlite, "participant_task_claims", "dispatch_attempt_id", "text");
+  addColumnIfMissing(sqlite, "participant_task_claims", "allowed_operations_json", "text not null default '[]'");
+  addColumnIfMissing(sqlite, "participant_task_claims", "deadline_at", "text");
+  addColumnIfMissing(sqlite, "participant_task_claims", "uncertain_termination", "integer not null default 0");
+  addColumnIfMissing(sqlite, "participant_task_claims", "idempotency_key", "text");
+  sqlite.exec(`
+    create unique index if not exists participant_task_claims_assignment_unique
+      on participant_task_claims(assignment_id)
+      where assignment_id is not null;
+
+    create table if not exists qualification_runs (
+      qualification_id text primary key not null,
+      work_session_id text not null references work_sessions(id) on delete cascade,
+      workspace_session_id text not null,
+      owner_principal_id text not null,
+      kind text not null,
+      protocol text,
+      client_mutation_id text,
+      admission_build_id text not null,
+      admission_tool_surface_version text not null,
+      admission_subject_fingerprint text not null,
+      provider text,
+      browser_profile_id text,
+      conversation_mode text,
+      settlement_mode text,
+      expected_return_path_principal_id text,
+      expected_connector_identity text,
+      execution_status text not null default 'pending',
+      fixture_lifecycle text not null default 'active',
+      blocked_reason text,
+      detail text,
+      final_result_json text,
+      created_at text not null,
+      updated_at text not null,
+      finalized_at text,
+      cleaned_at text
+    );
+    create unique index if not exists qualification_runs_work_session_unique
+      on qualification_runs(work_session_id);
+    create unique index if not exists qualification_runs_owner_mutation_unique
+      on qualification_runs(owner_principal_id, client_mutation_id)
+      where client_mutation_id is not null;
+    create index if not exists qualification_runs_status_idx
+      on qualification_runs(execution_status, fixture_lifecycle, created_at);
+
+    create table if not exists work_session_cancellation_intents (
+      id text primary key not null,
+      parent_work_session_id text not null references work_sessions(id) on delete cascade,
+      target_work_session_id text not null references work_sessions(id) on delete cascade,
+      participant_id text,
+      reason text not null,
+      status text not null default 'pending',
+      created_at text not null,
+      completed_at text
+    );
+    create unique index if not exists ws_cancel_intents_parent_target_unique
+      on work_session_cancellation_intents(parent_work_session_id, target_work_session_id);
+    create index if not exists ws_cancel_intents_status_idx
+      on work_session_cancellation_intents(status, created_at);
+  `);
+}
+
+function migrateFederatedParticipantsAndDelegation(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "work_sessions", "parent_work_session_id", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "delegation_depth", "integer not null default 0");
+  addColumnIfMissing(sqlite, "work_sessions", "delegating_participant_id", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "assigned_participant_id", "text");
+  addColumnIfMissing(sqlite, "work_sessions", "delegation_budget_json", "text");
+  sqlite.exec(`
+    create table if not exists participants (
+      participant_id text primary key not null,
+      display_name text not null,
+      principal_id text not null,
+      transport_type text not null,
+      acp_agent_id text,
+      peer_id text,
+      enrollment_status text not null default 'pending',
+      advertised_capabilities_json text not null default '[]',
+      verified_capabilities_json text not null default '[]',
+      granted_capabilities_json text not null default '[]',
+      allowed_workspace_ids_json text not null default '[]',
+      acp_verified_at text,
+      acp_verification_evidence_json text,
+      credential_sha256 text,
+      credential_generation integer not null default 1,
+      last_heartbeat_at text,
+      lease_expires_at text,
+      created_at text not null,
+      updated_at text not null,
+      revoked_at text,
+      revoked_reason text
+    );
+    create index if not exists participants_status_transport_idx
+      on participants(enrollment_status, transport_type);
+    create index if not exists participants_principal_idx
+      on participants(principal_id);
+    create table if not exists participant_task_claims (
+      work_session_id text primary key not null references work_sessions(id) on delete cascade,
+      participant_id text not null references participants(participant_id) on delete cascade,
+      claim_token text not null,
+      status text not null default 'assigned',
+      claimed_at text,
+      lease_expires_at text,
+      created_at text not null,
+      updated_at text not null
+    );
+    create index if not exists participant_task_claims_participant_status_idx
+      on participant_task_claims(participant_id, status);
+  `);
+}
+
+function migrateReviewBrowserDeliveryPhases(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "review_browser_turns", "delivery_phase", "text not null default 'none'");
+  addColumnIfMissing(sqlite, "review_browser_turns", "draft_prepared_at", "text");
+  addColumnIfMissing(sqlite, "review_browser_turns", "draft_sha256", "text");
+  addColumnIfMissing(sqlite, "review_browser_turns", "draft_present", "integer not null default 0");
+  addColumnIfMissing(sqlite, "review_browser_turns", "acceptance_evidence_json", "text");
+  addColumnIfMissing(sqlite, "review_browser_turns", "target_ownership", "text");
+}
 
 function migrateReviewSettlementMode(sqlite: Database.Database): void {
   addColumnIfMissing(sqlite, "review_routes", "settlement_mode", "text not null default 'reviewer_only'");
@@ -2777,7 +2966,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents",
   column: string,
   definition: string,
 ): void {

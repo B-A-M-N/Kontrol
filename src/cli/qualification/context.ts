@@ -1,0 +1,166 @@
+/**
+ * Shared CLI context, flag parsing, MCP connection, live server identity
+ * lookup, and handoff claiming for Kontrol qualification workflows.
+ */
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { loadConfig } from "../../config.js";
+import { inspectDatabase } from "../../db/client.js";
+import { resolveActiveGeneration } from "../../deployment/active-generation.js";
+
+export function flagValue(args: string[], name: string): string | undefined {
+  const idx = args.indexOf(name);
+  if (idx < 0) return undefined;
+  const val = args[idx + 1];
+  return val && !val.startsWith("--") ? val : undefined;
+}
+
+export function loadQualificationConfig(env: NodeJS.ProcessEnv = process.env): ReturnType<typeof loadConfig> {
+  const config = loadConfig(env);
+  const active = resolveActiveGeneration({ stateDir: env.KONTROL_STATE_DIR?.trim() || undefined, env })
+    ?? resolveActiveGeneration({ stateDir: config.stateDir, env });
+  const effectiveStateDir = env.KONTROL_STATE_DIR?.trim() || active?.stateDir || config.stateDir;
+  return { ...config, stateDir: effectiveStateDir };
+}
+
+export async function connectReviewerMcp(): Promise<{
+  client: Client;
+  config: ReturnType<typeof loadConfig>;
+  mcpUrl: string;
+}> {
+  const config = loadQualificationConfig();
+  const reviewerSecret = process.env.KONTROL_ACP_REVIEWER_SECRET || config.acpReviewerSecret;
+  if (!reviewerSecret) throw new Error("KONTROL_ACP_REVIEWER_SECRET is required for live qualification.");
+  const mcpUrl = process.env.KONTROL_UAT_URL ?? `http://127.0.0.1:${config.port}/mcp`;
+  const client = new Client({ name: "kontrol-qualify-cli", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+    requestInit: {
+      headers: {
+        "x-kontrol-reviewer-token": reviewerSecret,
+        ...(process.env.KONTROL_TUNNEL_TOKEN ? { authorization: `Bearer ${process.env.KONTROL_TUNNEL_TOKEN}` } : {}),
+      },
+    },
+  });
+  await client.connect(transport);
+  return { client, config, mcpUrl };
+}
+
+/**
+ * Open a separate Streamable HTTP MCP client authenticated strictly via
+ * participant transport headers (`X-Kontrol-Participant-Id` and
+ * `X-Kontrol-Participant-Token`), never passing raw tokens in tool arguments.
+ */
+export async function connectParticipantMcp(
+  mcpUrl: string,
+  participantId: string,
+  participantToken: string,
+  clientName = "kontrol-qualify-participant",
+): Promise<Client> {
+  const client = new Client({ name: clientName, version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
+    requestInit: {
+      headers: {
+        // F-020: Participant connections MUST send ONLY participant transport
+        // credentials — never combine with Bearer/reviewer/tunnel headers.
+        "x-kontrol-participant-id": participantId,
+        "x-kontrol-participant-token": participantToken,
+      },
+    },
+  });
+  await client.connect(transport);
+  return client;
+}
+
+export async function callMcpTool(
+  client: Client,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const res = await client.callTool({ name, arguments: args });
+  if ((res as { isError?: boolean }).isError) {
+    const msg = ((res as { content?: Array<{ text?: string }> }).content ?? []).map((c) => c.text ?? "").join(" ");
+    throw new Error(`${name}: ${msg || "tool error"}`);
+  }
+  return ((res as { structuredContent?: Record<string, unknown> }).structuredContent ?? res) as Record<string, unknown>;
+}
+
+export interface LiveServerIdentity {
+  buildId: string;
+  serverVersion: string;
+  toolSurfaceVersion: string;
+  workspaceAppBuildId?: string;
+  approvalSubjectFingerprint: string;
+  webuiSubjectFingerprint: string;
+  webuiSubject: Record<string, unknown>;
+}
+
+/**
+ * Query the running server's authoritative build/surface/app identity and
+ * assert KONTROL_EXPECTED_BUILD_ID matches when set.
+ */
+export async function fetchLiveServerIdentity(
+  client: Client,
+  workspaceId?: string,
+  provider?: string,
+  options?: {
+    conversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
+    settlementMode?: "reviewer_only" | "delivery_scoped_client";
+    returnPathPrincipalId?: string;
+    connectorIdentity?: string;
+  },
+): Promise<LiveServerIdentity> {
+  const id = await callMcpTool(client, "get_runtime_qualification_identity", {
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(provider ? { provider } : {}),
+    ...(options?.conversationMode ? { conversationMode: options.conversationMode } : {}),
+    ...(options?.settlementMode ? { settlementMode: options.settlementMode } : {}),
+    ...(options?.returnPathPrincipalId ? { returnPathPrincipalId: options.returnPathPrincipalId } : {}),
+    ...(options?.connectorIdentity ? { connectorIdentity: options.connectorIdentity } : {}),
+  });
+  const buildId = String(id.buildId ?? "");
+  const serverVersion = String(id.serverVersion ?? "");
+  const toolSurfaceVersion = String(id.toolSurfaceVersion ?? "");
+  if (!buildId || buildId === "unknown") {
+    throw new Error("Running server did not report an immutable buildId; refusing to record qualification receipt.");
+  }
+  const expectedBuildId = process.env.KONTROL_EXPECTED_BUILD_ID;
+  if (expectedBuildId && expectedBuildId !== buildId) {
+    throw new Error(`Running server buildId (${buildId}) does not match KONTROL_EXPECTED_BUILD_ID (${expectedBuildId}).`);
+  }
+  return {
+    buildId,
+    serverVersion,
+    toolSurfaceVersion,
+    workspaceAppBuildId: typeof id.workspaceAppBuildId === "string" ? id.workspaceAppBuildId : undefined,
+    approvalSubjectFingerprint: String(id.approvalSubjectFingerprint ?? ""),
+    webuiSubjectFingerprint: String(id.webuiSubjectFingerprint ?? ""),
+    webuiSubject: (id.webuiSubject && typeof id.webuiSubject === "object" ? id.webuiSubject : {}) as Record<string, unknown>,
+  };
+}
+
+export async function claimPendingReviewHandoffIfPresent(
+  client: Client,
+  stateDir: string,
+  workSessionId: string,
+  submissionId: string,
+  reviewEpoch: number,
+  reviewThreadId?: string,
+): Promise<void> {
+  const db = inspectDatabase(stateDir);
+  let handoff: { id: string; revision: number; status: string } | undefined;
+  try {
+    handoff = db.sqlite.prepare(
+      "select id, revision, status from review_handoffs where work_session_id = ? and submission_id = ? and review_epoch = ? order by created_at desc limit 1",
+    ).get(workSessionId, submissionId, reviewEpoch) as { id: string; revision: number; status: string } | undefined;
+  } finally {
+    db.close();
+  }
+  if (handoff && ["ready", "queued", "awaiting_attachment"].includes(handoff.status)) {
+    await callMcpTool(client, "claim_review_handoff", {
+      handoffId: handoff.id,
+      expectedRevision: handoff.revision,
+      ...(reviewThreadId ? { reviewThreadId } : {}),
+    });
+  }
+}
+
+export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

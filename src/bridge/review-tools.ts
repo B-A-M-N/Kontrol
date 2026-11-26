@@ -22,6 +22,11 @@ import type { Continuation } from "../continuation.js";
 import type { EventPredicate, EventStoreEvent } from "../event-log.js";
 import type { ReviewSubmissionDTO } from "../review-submission.js";
 import { authorizeWorkSessionAction } from "../work-session-action-guard.js";
+import { createParticipantStore } from "../participants/store.js";
+import {
+  authorizeParticipantProvideFeedback,
+  authorizeParticipantSubmitForReview,
+} from "./review-participant-guard.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { retryableMutationValidationResult } from "../mutation-receipts.js";
 import { assertWorkerSessionBinding, defaultLiveWaiters, forbidden, isReviewer, isWorkerOrClient, liveOwnerContextId, livePrincipalId, reviewClaimContextId, reviewOwnerContextId, parsePatchFiles, requireWorkSessionMutation, requireWorkSessionRead, workspaceAppModelAndAppMeta } from "./shared.js";
@@ -66,7 +71,9 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       inputSchema: {
         sessionId: z.string().describe("Work session ID from start_work_session."),
         message: z.string().optional().describe("Note to the reviewer."),
-        continuationId: z.string().optional().describe("Continuation ID returned by await_review_feedback; completed only after this submission is persisted."),
+        continuationId: z.string().optional().describe("Continuation ID returned by await_review_feedback or acknowledge_participant_continuation; completed only after this submission is persisted."),
+        assignmentId: z.string().min(1).optional().describe("Exact participant assignment ID from ParticipantExecutionEnvelope (enforced for federated participants)."),
+        executionGeneration: z.number().int().min(1).optional().describe("Exact participant execution generation from ParticipantExecutionEnvelope (fences stale generations)."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: { submissionId: z.string(), status: z.string(), files: z.array(z.object({ path: z.string(), previousPath: z.string().optional(), type: z.string().optional(), operation: z.string().optional(), additions: z.number(), removals: z.number() })), fileCount: z.number(), additions: z.number(), removals: z.number(), diffSha256: z.string().optional(), reviewEpoch: z.number(), snapshotKind: z.enum(["git", "filesystem"]).optional(), snapshotRef: z.string().optional(), housekeepingWarnings: z.array(z.string()).optional(), coverage: z.object({ status: z.enum(["complete", "incomplete", "unknown"]), backend: z.enum(["git", "filesystem", "unknown"]), uncoveredPaths: z.array(z.string()), reasons: z.array(z.string()), assessedAt: z.string(), errorCode: z.string().optional() }).optional() },
@@ -74,15 +81,47 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, message, continuationId }) => {
+    async ({ sessionId, message, continuationId, assignmentId, executionGeneration }) => {
       // ROLE CHECK: submit_for_review is for the worker (coding agent) or an
-      // ordinary client, NOT a reviewer approving work.
+      // ordinary client (including an authenticated federated participant with
+      // effective task:execute capability and an active assignment on sessionId).
+      if (config.connectionContext?.participantAuthError) {
+        return {
+          content: [{ type: "text" as const, text: `Forbidden: participant transport authentication failed (${config.connectionContext.participantAuthError}).` }],
+          isError: true,
+        };
+      }
       if (!isWorkerOrClient(config.principalRole)) {
         return forbidden(config.principalRole, "submit_for_review");
       }
 
       const session = config.workSessions.get(sessionId);
       if (!session) return { content: [{ type: "text" as const, text: "Session not found. Call start_work_session first." }], isError: true };
+
+      // F-015..F-018, F-021, F-022: Canonical participant authorization, exact
+      // assignmentId + executionGeneration + unexpired lease fencing, and
+      // mandatory continuation consumption after changes_requested.
+      const participantSubmitAuth = authorizeParticipantSubmitForReview(config, {
+        sessionId,
+        workspaceSessionId: session.workspaceSessionId,
+        assignmentId,
+        executionGeneration,
+        continuationId,
+      });
+      if (!participantSubmitAuth.ok) {
+        return {
+          content: [{ type: "text" as const, text: participantSubmitAuth.message }],
+          structuredContent: {
+            ok: false,
+            errorCode: participantSubmitAuth.errorCode,
+            error: participantSubmitAuth.message,
+            ...(participantSubmitAuth.continuationId ? { continuationId: participantSubmitAuth.continuationId } : {}),
+          },
+          isError: true,
+        };
+      }
+      const participantProducerClaim = participantSubmitAuth.producerClaim;
+      const activeParticipantClaim = participantSubmitAuth.activeClaim;
 
       // P0 #6: a dispatched worker is bound to one work session; it must not
       // submit a different session for review.
@@ -136,7 +175,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         const connRunId = config.connectionContext?.runId;
         const connAttempt = config.connectionContext?.workerAttemptBinding;
         const connWorkerControl = config.connectionContext?.workerControlBinding;
-        const producerClaim = isWorkerCaller && (connRunId || connAttempt) ? {
+        const producerClaim = participantProducerClaim ?? (isWorkerCaller && (connRunId || connAttempt) ? {
           runId: connAttempt?.runId ?? connRunId ?? "",
           ...(connAttempt?.attemptNumber !== undefined
             ? { attemptNumber: connAttempt.attemptNumber }
@@ -150,7 +189,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
               : {}),
           ...(connAttempt?.dispatchIdempotencyKey ? { dispatchIdempotencyKey: connAttempt.dispatchIdempotencyKey } : {}),
           ...(connAttempt?.executionIdentitySha256 ? { executionIdentitySha256: connAttempt.executionIdentitySha256 } : {}),
-        } : undefined;
+        } : undefined);
         try {
           submitted = await config.reviewWorkflow.submitForReview({
           workSessionId: sessionId,
@@ -217,7 +256,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         }
 
         try {
-          const completedContinuationId = continuationId ?? config.connectionContinuationId;
+          const completedContinuationId = continuationId ?? activeParticipantClaim?.continuationId ?? config.connectionContinuationId;
           if (completedContinuationId) {
             const continuation = config.continuationManager.get(completedContinuationId);
             if (continuation && continuation.sessionId === sessionId) {
@@ -233,6 +272,15 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
               config.continuationManager.markCompleted(claimed.id);
               config.workSessions.markFeedbackConsumed(sessionId, claimed.reviewId);
             }
+          }
+          if (activeParticipantClaim && config.db) {
+            createParticipantStore(config.db).markClaimSubmitted({
+              workSessionId: sessionId,
+              participantId: activeParticipantClaim.participantId,
+              assignmentId: activeParticipantClaim.assignmentId,
+              executionGeneration: activeParticipantClaim.executionGeneration,
+              continuationId: completedContinuationId,
+            });
           }
         } catch (error) {
           recordHousekeepingFailure("continuation_cleanup", error);
@@ -536,12 +584,23 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         : undefined;
       const isRouteDeliveryScoped = feedbackRouteAuth?.found === true
         && feedbackRouteAuth.settlementMode === "delivery_scoped_client";
+      if (config.connectionContext?.participantAuthError) {
+        return retryableFeedbackError(`Forbidden: participant transport authentication failed (${config.connectionContext.participantAuthError}).`);
+      }
+      // F-015..F-018: Canonical operation-scoped authorization for federated
+      // participant reviewers (`provide_feedback` — NEVER generic session mutation).
+      const participantFeedbackAuth = authorizeParticipantProvideFeedback(config, sessionId);
+      if (!participantFeedbackAuth.ok) {
+        return retryableFeedbackError(participantFeedbackAuth.message);
+      }
+      const participantReviewerId = participantFeedbackAuth.participantReviewerId;
+
       const deliveryScopedClient = isRouteDeliveryScoped
         || (config.principalRole === "client" && Boolean(settlementCapability));
-      if (!isReviewer(config.principalRole) && !deliveryScopedClient) {
+      if (!isReviewer(config.principalRole) && !deliveryScopedClient && !participantReviewerId) {
         return forbidden(config.principalRole, "provide_review_feedback");
       }
-      if (config.principalRole === "client" && !deliveryScopedClient) {
+      if (config.principalRole === "client" && !deliveryScopedClient && !participantReviewerId) {
         return forbidden(config.principalRole, "provide_review_feedback");
       }
       if (deliveryScopedClient && !settlementCapability) {
@@ -563,7 +622,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       if (isAutomated && !deliveryId) {
         return retryableFeedbackError("Forbidden: automated WebUI reviewer feedback requires an exact deliveryId.");
       }
-      if (!deliveryId) {
+      if (!deliveryId && !participantReviewerId) {
         const access = requireWorkSessionMutation(config, sessionId);
         if (access) return access;
       }
@@ -701,7 +760,10 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           allowedNextActions,
           reviewerId: deliveryScopedClient
             ? (config.connectionContext?.authenticatedPrincipalId ?? config.principalId)
-            : reviewerId,
+            : participantReviewerId
+              ? `participant:${participantReviewerId}`
+              : reviewerId,
+          ...(participantReviewerId ? { reviewerParticipantId: participantReviewerId } : {}),
           acceptIncompleteCoverage,
           ...(preparedHandoff ? { preparedHandoff } : {}),
           ...(deliveryId && config.db ? {

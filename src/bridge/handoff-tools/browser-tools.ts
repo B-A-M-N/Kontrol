@@ -312,6 +312,17 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
           attemptId, reviewThreadId: thread.id, routeEpoch: thread.routeEpoch, reviewerPrincipalId,
           confirmPromptAbsent, inspectionEvidence,
         });
+        const resumedOutbox =
+          (config.dispatchOutbox?.resumeSuspended("reviewer.browser_turn.ready", "messageId", result.messageId) ?? 0)
+          + (config.dispatchOutbox?.resumeSuspended("reviewer.browser_turn.ready", "threadId", thread.id) ?? 0);
+        if (resumedOutbox === 0 && config.dispatchOutbox && !config.dispatchOutbox.hasActive("reviewer.browser_turn.ready", result.messageId)) {
+          config.dispatchOutbox.enqueue({
+            eventType: "reviewer.browser_turn.ready",
+            aggregateId: result.messageId,
+            aggregateRevision: result.messageRevision,
+            payload: { messageId: result.messageId, threadId: thread.id, profileId: thread.browserProfileId },
+          });
+        }
         config.eventStore.appendEvent({
           type: "review.browser_turn.operator_reconciled", sessionId: thread.workSessionId,
           payload: { threadId: thread.id, attemptId, resolution: "confirmed_prompt_absent_requeue", resolutionSha256: result.resolutionSha256 },
@@ -319,6 +330,97 @@ export function registerReviewerBrowserTools(server: McpServer, config: BridgeCo
         return {
           content: [{ type: "text" as const, text: "The exact uncertain attempt was reconciled from your conversation inspection. The same immutable reviewer message is queued for a new delivery attempt." }],
           structuredContent: { attemptId, status: "queued" as const, ...result },
+        };
+      } catch (error) {
+        return { content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }], isError: true };
+      }
+    },
+  );
+
+  registerMutationAppTool(
+    server,
+    "resolve_prepared_reviewer_browser_draft",
+    {
+      title: "Resolve a blocked or conflicting reviewer browser draft",
+      description: "After inspecting the Chrome tab and resolving a stranded Kontrol draft, foreign draft conflict, or profile draft conflict, commit an authenticated recovery receipt and reconcile the suspended browser dispatch event so the original review turn resumes.",
+      inputSchema: {
+        attemptId: z.string(),
+        threadId: z.string(),
+        observedDraftSha256: z.string().trim().min(8).max(128).optional(),
+        recoveryAction: z.enum(["confirmed_draft_removed", "confirmed_current_draft_retained"]).default("confirmed_draft_removed"),
+        inspectionEvidence: z.string().trim().min(12).max(2_000),
+      },
+      outputSchema: {
+        attemptId: z.string(),
+        status: z.literal("queued"),
+        messageId: z.string(),
+        messageRevision: z.number(),
+        resolutionSha256: z.string(),
+        resumedOutboxCount: z.number(),
+      },
+      _meta: {}, annotations: { readOnlyHint: false },
+    },
+    config,
+    async ({ attemptId, threadId, observedDraftSha256, recoveryAction, inspectionEvidence }) => {
+      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "resolve_prepared_reviewer_browser_draft");
+      const thread = config.reviewThreads?.getById(threadId);
+      const reviewerPrincipalId = config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
+      if (!config.reviewBrowserJobs?.resolvePreparedDraftForRetry || !thread || thread.status !== "active"
+        || thread.reviewerPrincipalId !== reviewerPrincipalId
+        || thread.reviewerContextId !== reviewerThreadContextId(config)) {
+        return { content: [{ type: "text" as const, text: "An active browser review thread bound to this authenticated reviewer context is required." }], isError: true };
+      }
+      const profile = thread.browserProfileId ? config.reviewBrowserController?.profiles.get(thread.browserProfileId) : undefined;
+      if (profile && profile.ownerPrincipalId !== reviewerPrincipalId) {
+        return { content: [{ type: "text" as const, text: "Reviewer browser profile owner authorization failed." }], isError: true };
+      }
+      try {
+        const result = config.reviewBrowserJobs.resolvePreparedDraftForRetry({
+          attemptId,
+          reviewThreadId: thread.id,
+          routeEpoch: thread.routeEpoch,
+          reviewerPrincipalId,
+          inspectionEvidence,
+          ...(observedDraftSha256 ? { observedDraftSha256 } : {}),
+          recoveryAction,
+        });
+        let resumedOutboxCount = 0;
+        if (config.dispatchOutbox) {
+          resumedOutboxCount += config.dispatchOutbox.resumeSuspended("reviewer.browser_turn.ready", "messageId", result.messageId, "reviewer.browser_draft_");
+          resumedOutboxCount += config.dispatchOutbox.resumeSuspended("reviewer.browser_turn.ready", "threadId", thread.id, "reviewer.browser_draft_");
+          resumedOutboxCount += config.dispatchOutbox.resumeSuspended("reviewer.browser_turn.ready", "profileId", result.profileId, "reviewer.browser_profile_draft_conflict:");
+          if (resumedOutboxCount === 0 && !config.dispatchOutbox.hasActive("reviewer.browser_turn.ready", result.messageId)) {
+            config.dispatchOutbox.enqueue({
+              eventType: "reviewer.browser_turn.ready",
+              aggregateId: result.messageId,
+              aggregateRevision: result.messageRevision,
+              payload: { messageId: result.messageId, threadId: thread.id, profileId: result.profileId },
+            });
+            resumedOutboxCount = 1;
+          }
+        }
+        config.eventStore.appendEvent({
+          type: "review.browser_turn.draft_recovered",
+          sessionId: thread.workSessionId,
+          payload: {
+            threadId: thread.id,
+            attemptId,
+            recoveryAction,
+            observedDraftSha256: observedDraftSha256 ?? null,
+            resolutionSha256: result.resolutionSha256,
+            resumedOutboxCount,
+          },
+        });
+        return {
+          content: [{ type: "text" as const, text: `Prepared draft recovery committed (${recoveryAction}); reconciled ${resumedOutboxCount} suspended browser dispatch event(s).` }],
+          structuredContent: {
+            attemptId,
+            status: "queued" as const,
+            messageId: result.messageId,
+            messageRevision: result.messageRevision,
+            resolutionSha256: result.resolutionSha256,
+            resumedOutboxCount,
+          },
         };
       } catch (error) {
         return { content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }], isError: true };

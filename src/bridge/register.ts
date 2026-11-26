@@ -22,6 +22,7 @@ import { registerQualificationTools } from "./qualification-tools.js";
 import { registerAgentTools } from "./agent-tools.js";
 import { registerWorkResultTools } from "./work-result-tools.js";
 import { registerWebUiProjectTools } from "./webui-project-tools.js";
+import { registerParticipantTools } from "../participants/tools.js";
 
 /**
  * Front slice: the ChatGPT-facing workflow (sessions, dispatch, messaging,
@@ -85,6 +86,7 @@ export function registerBridgeToolsBack(server: McpServer, config: BridgeConfig)
   registerHandoffTools(guarded, config);
   registerQualificationTools(guarded, config);
   registerWebUiProjectTools(guarded, config);
+  registerParticipantTools(guarded, config);
 }
 
 export function registerBridgeTools(server: McpServer, config: BridgeConfig): void {

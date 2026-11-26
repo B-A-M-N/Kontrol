@@ -61,6 +61,13 @@ import { readMcpToolSurface } from "../mcp/tool-names.js";
 import { fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
 import { parseNativeSurfaceCapability } from "../native-surface/types.js";
 import { ReviewerContextStore } from "../mcp/context-authority.js";
+import {
+  extractTransportParticipantCredentials,
+  hasTransportParticipantHeaders,
+  verifyPersistedParticipantCredential,
+} from "../participants/credential-authority.js";
+import { rowToParticipantRecord } from "../participants/directory.js";
+import { ParticipantError } from "../participants/types.js";
 
 import type { McpHttpDeps } from "./request-context.js";
 
@@ -366,19 +373,83 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     }
     return undefined;
   })();
+  // Server-resolved federated participant authentication at transport ingress (F-005, F-020).
+  // Credentials live in transport headers (X-Kontrol-Participant-Id +
+  // X-Kontrol-Participant-Token or Authorization: Participant <id>:<token>),
+  // never in ordinary model-visible tool arguments.
+  //
+  // F-020: Presenting participant transport headers TOGETHER with another explicit
+  // auth identity (reviewer/webui/tunnel/worker/connector/OAuth) MUST FAIL CLOSED
+  // rather than silently switching identity!
+  let authenticatedParticipant: ConnectionContext["authenticatedParticipant"];
+  let participantAuthError: string | undefined;
+  const participantHeaderBag = {
+    participantId: req.header("x-kontrol-participant-id"),
+    participantToken: req.header("x-kontrol-participant-token"),
+    authorization: req.header("authorization"),
+  };
+  const presentsParticipantHeaders = hasTransportParticipantHeaders(participantHeaderBag);
+  const transportParticipantCreds = extractTransportParticipantCredentials(participantHeaderBag);
+  const presentsOtherExplicitAuth = Boolean(
+    workerToken
+    || req.header("x-kontrol-reviewer-token")?.trim()
+    || req.header("x-kontrol-webui-reviewer-token")?.trim()
+    || req.header("x-kontrol-tunnel-reviewer")?.trim()
+    || req.header("x-kontrol-connector-token")?.trim()
+    || /^Bearer\s+/i.test(req.header("authorization")?.trim() ?? "")
+    || verifiedOAuthReviewer
+    || req.auth?.clientId
+    || matchedClientConnector,
+  );
+  if (presentsParticipantHeaders && presentsOtherExplicitAuth) {
+    participantAuthError = "conflicting_auth_headers";
+  } else if (presentsParticipantHeaders && !transportParticipantCreds) {
+    participantAuthError = "invalid_credential";
+  } else if (transportParticipantCreds) {
+    if (!deps.db) {
+      participantAuthError = "invalid_credential";
+    } else {
+      try {
+        const row = verifyPersistedParticipantCredential(deps.db, {
+          participantId: transportParticipantCreds.participantId,
+          rawToken: transportParticipantCreds.token,
+        });
+        const record = rowToParticipantRecord(row);
+        if (record.enrollmentStatus === "approved" || record.enrollmentStatus === "draining") {
+          authenticatedParticipant = {
+            participantId: record.participantId,
+            principalId: record.principalId,
+            transportType: record.transportType,
+            credentialGeneration: record.credentialGeneration,
+            ...(record.acpAgentId ? { acpAgentId: record.acpAgentId } : {}),
+            ...(record.peerId ? { peerId: record.peerId } : {}),
+            effectiveCapabilities: record.effectiveCapabilities,
+            workspaceScope: record.workspaceScope,
+          };
+        } else {
+          participantAuthError = record.enrollmentStatus;
+        }
+      } catch (error) {
+        participantAuthError = error instanceof ParticipantError ? error.code : "invalid_credential";
+      }
+    }
+  }
+
   const authenticatedPrincipalId = workerClaims
     ? `worker-work-session:${workerClaims.workSessionId}`
-    : verifiedWebUiReviewer
-      ? "webui-reviewer"
-      : req.auth?.clientId
-        ? `oauth-client:${req.auth.clientId}`
-        : matchedClientConnector
-          ? matchedClientConnector.principalId
-          : verifiedReviewer
-            ? "reviewer-token"
-            : verifiedTunnelReviewer
-              ? "tunnel-reviewer"
-              : undefined;
+    : authenticatedParticipant
+      ? `participant:${authenticatedParticipant.participantId}`
+      : verifiedWebUiReviewer
+        ? "webui-reviewer"
+        : req.auth?.clientId
+          ? `oauth-client:${req.auth.clientId}`
+          : matchedClientConnector
+            ? matchedClientConnector.principalId
+            : verifiedReviewer
+              ? "reviewer-token"
+              : verifiedTunnelReviewer
+                ? "tunnel-reviewer"
+                : undefined;
   const presentedReviewerContext = req.header("x-kontrol-reviewer-context")?.trim();
   let trustedOwnerContextId: string | undefined;
   let reviewerContextId: string | undefined;
@@ -461,26 +532,31 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
           ? authenticatedPrincipalId
           : undefined;
   const context: ConnectionContext = {
-    authenticatedRole: workerClaims
-      ? "worker"
-      : verifiedWebUiReviewer || verifiedReviewer || verifiedTunnelReviewer || verifiedOAuthReviewer
-        ? "reviewer"
-        : "client",
+    authenticatedRole: participantAuthError === "conflicting_auth_headers"
+      ? "client"
+      : workerClaims
+        ? "worker"
+        : verifiedWebUiReviewer || verifiedReviewer || verifiedTunnelReviewer || verifiedOAuthReviewer
+          ? "reviewer"
+          : "client",
     listenerKind: deps.publicListener?.() ? "owner_public" : "owner",
-    authSource: workerClaims
-      ? "worker_token"
-      : verifiedWebUiReviewer
-        ? "webui_reviewer_token"
-        : matchedClientConnector
-          ? "connector_token"
-          : verifiedReviewer
-            ? "reviewer_token"
-            : verifiedTunnelReviewer
-              ? "tunnel_reviewer"
-              : deps.oauthEnabled()
-                ? "oauth"
-                : "anonymous",
-    authenticatedPrincipalId,
+    authSource: participantAuthError === "conflicting_auth_headers"
+      ? "anonymous"
+      : workerClaims
+        ? "worker_token"
+        : verifiedWebUiReviewer
+          ? "webui_reviewer_token"
+          : matchedClientConnector
+            ? "connector_token"
+            : verifiedReviewer
+              ? "reviewer_token"
+              : verifiedTunnelReviewer
+                ? "tunnel_reviewer"
+                : deps.oauthEnabled()
+                  ? "oauth"
+                  : "anonymous",
+    ...(deps.oauthEnabled() && oauthScopes.length > 0 ? { oauthScopes } : {}),
+    authenticatedPrincipalId: participantAuthError === "conflicting_auth_headers" ? undefined : authenticatedPrincipalId,
     ...(verifiedWebUiReviewer ? { webuiAutomation: true, webuiProvider } : webuiProvider ? { webuiProvider } : {}),
     ...(connectorIdentity ? { connectorIdentity } : {}),
     ...(trustedOwnerContextId ? { trustedOwnerContextId } : {}),
@@ -523,6 +599,8 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     clientPlatformHint,
     clientCapabilities: capabilities,
     ...(nativeSurfaceCapability ? { nativeSurfaceCapability } : {}),
+    ...(authenticatedParticipant ? { authenticatedParticipant } : {}),
+    ...(participantAuthError ? { participantAuthError } : {}),
   };
   return { context, workerClaims };
 }

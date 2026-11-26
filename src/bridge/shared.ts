@@ -18,6 +18,8 @@ import { realpath } from "node:fs/promises";
 import { mcpOwnerContextId } from "../mcp/owner-context.js";
 import { resolveReviewerAuthority, reviewerAuthorityErrorText } from "../mcp/reviewer-authority.js";
 import { unquoteGitPath } from "../review-browser/webui-cloud-projection.js";
+import { authorizeParticipantOperation } from "../participants/authorization-service.js";
+import type { ParticipantOperation } from "../participants/types.js";
 
 export interface LiveWaiterRegistry {
   add(sessionId: string): string;
@@ -623,12 +625,68 @@ export function requireWorkSessionMutation(config: BridgeConfig, sessionId: stri
   return forbidden(config.principalRole, "work-session mutation");
 }
 
+/**
+ * Operation-specific federated participant authorization helper (F-015..F-018).
+ * Returns `null` if the caller is NOT a participant connection, or if the
+ * participant is authorized for the exact operation; returns a typed MCP tool
+ * error response if denied (never falling through to broader reviewer/owner checks).
+ */
+export function requireParticipantOperation(
+  config: BridgeConfig,
+  operation: ParticipantOperation,
+  target: {
+    toolName?: string;
+    workSessionId?: string;
+    workspaceSessionId?: string;
+    assignmentId?: string;
+    executionGeneration?: number;
+  } = {},
+) {
+  const ctx = config.connectionContext;
+  if (!ctx?.authenticatedParticipant && !ctx?.participantAuthError) return null;
+  if (!config.db) {
+    return {
+      content: [{ type: "text" as const, text: "Forbidden: participant authorization database is unavailable." }],
+      structuredContent: { ok: false, errorCode: "invalid_credential", error: "Participant authorization database is unavailable." },
+      isError: true as const,
+    };
+  }
+  const decision = authorizeParticipantOperation({
+    db: config.db,
+    workspaces: config.workspaces,
+    connectionContext: ctx,
+    operation,
+    ...target,
+  });
+  if (decision.allowed) return null;
+  return {
+    content: [{ type: "text" as const, text: decision.reason }],
+    structuredContent: { ok: false, errorCode: decision.code, error: decision.reason },
+    isError: true as const,
+  };
+}
+
 function canMutateWorkSession(config: BridgeConfig, sessionId: string): boolean {
   if (config.principalRole === "worker") {
     if (config.connectionWorkSessionId !== sessionId) return false;
     const lease = config.workSessions.getWorkspaceLeaseForSession(sessionId);
     if (lease && lease.leaseNonce !== config.connectionWorkspaceLeaseNonce) return false;
     return true;
+  }
+  const ctx = config.connectionContext;
+  if (ctx?.authenticatedParticipant || ctx?.participantAuthError) {
+    // F-016: Federated participants NEVER inherit generic session mutation via
+    // `task:review`! Generic work-session mutations (such as cancel_work_session)
+    // require explicit `cancel_session` ownership (`task:delegate` + controller).
+    if (!config.db) return false;
+    const decision = authorizeParticipantOperation({
+      db: config.db,
+      workspaces: config.workspaces,
+      connectionContext: ctx,
+      operation: "cancel_session",
+      workSessionId: sessionId,
+    });
+    return decision.allowed;
   }
   const session = config.workSessions.get(sessionId);
   if (config.connectionContext?.globalRecoveryCapability === true && isReviewer(config.principalRole)) {
@@ -644,6 +702,10 @@ function canMutateWorkSession(config: BridgeConfig, sessionId: string): boolean 
 
 export function requireWorkSessionRead(config: BridgeConfig, sessionId: string) {
   if (config.principalRole === "worker" && (config.connectionWorkSessionId === sessionId || !config.connectionWorkSessionId)) return null;
+  const ctx = config.connectionContext;
+  if (ctx?.authenticatedParticipant || ctx?.participantAuthError) {
+    return requireParticipantOperation(config, "inspect_submission", { workSessionId: sessionId });
+  }
   if (config.connectionContext?.globalRecoveryCapability === true && isReviewer(config.principalRole)) {
     return null;
   }

@@ -35,7 +35,11 @@ import {
   requireWorkSessionRead,
   reviewerAuthorityDenial,
 } from "./shared.js";
-import { workSessionTerminalOutcome } from "../work-session-lifecycle.js";
+import {
+  CANONICAL_TERMINAL_EVENT_TYPES,
+  workSessionTerminalOutcome,
+  workSessionTerminalOutcomeFromStatus,
+} from "../work-session-lifecycle.js";
 import { TERMINAL_STATUSES as TERMINAL_WORK_SESSION_STATUSES } from "../review-workflow.js";
 import { createHash } from "node:crypto";
 import { z } from "zod/v4";
@@ -106,21 +110,13 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
   const lastSeq = typeof config.eventStore.getLatestEventSequenceForSession === "function"
     ? config.eventStore.getLatestEventSequenceForSession(sessionId)
     : (events.length ? events[events.length - 1].seq : 0);
-  const TERMINAL_OUTCOME_EVENT_TYPES = [
-    "review.approved",
-    "review.rejected",
-    "work_session.cancelled",
-    "agent.run.failed",
-    "agent.run.failed_protocol",
-    "agent.run.completed",
-    "work_session.completed",
-    "work_session.failed",
-    "work_session.rejected",
-  ] as const;
   const terminalEvent = typeof config.eventStore.getLatestEventByTypesForSession === "function"
-    ? config.eventStore.getLatestEventByTypesForSession(sessionId, TERMINAL_OUTCOME_EVENT_TYPES)
+    ? config.eventStore.getLatestEventByTypesForSession(sessionId, CANONICAL_TERMINAL_EVENT_TYPES)
     : [...events].reverse().find((e) => workSessionTerminalOutcome(e.type, session.completionPolicy));
-  const terminalOutcome = terminalEvent ? workSessionTerminalOutcome(terminalEvent.type, session.completionPolicy) : undefined;
+  const terminalOutcome = (terminalEvent
+    ? workSessionTerminalOutcome(terminalEvent.type, session.completionPolicy)
+    : undefined)
+    ?? workSessionTerminalOutcomeFromStatus(session.status, session.completionPolicy);
 
   const lease = config.workSessions.getWorkspaceLeaseForSession(sessionId);
   const leaseActive = lease ? Date.parse(lease.expiresAt) > Date.now() : false;

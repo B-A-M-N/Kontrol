@@ -274,7 +274,7 @@ try {
       submitTurn: async () => { throw new Error("unused"); },
       observeGeneration: async () => ({ state: "not_started", generating: false, readyForPrompt: true, authBlocked: false }),
     };
-    providers.register(customDriver);
+    providers.register(customDriver, { allowLegacyStubForTest: true });
 
     let manualExited = false;
     const controller = createReviewerBrowserController({

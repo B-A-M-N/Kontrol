@@ -19,6 +19,7 @@ export const PEER_CAPABILITIES = [
   "job:claim",
   "job:complete",
   "job:cancel_ack",
+  "federation:participate",
 ] as const;
 
 export type PeerCapability = (typeof PEER_CAPABILITIES)[number];

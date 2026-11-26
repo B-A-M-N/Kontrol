@@ -177,6 +177,17 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 134, name: "execution-identity-source" },
       { version: 135, name: "qualification-receipt-assurance-class" },
       { version: 136, name: "corrective-qualification-receipt-assurance" },
+      { version: 137, name: "review-browser-provider-auth" },
+      { version: 138, name: "review-route-webui-provider" },
+      { version: 139, name: "review-browser-delivery-settlement-capability" },
+      { version: 140, name: "explicit-review-delivery-settlement-mode" },
+      { version: 141, name: "manual-auth-provider" },
+      { version: 142, name: "mutation-receipt-ownership-and-settlement-provenance" },
+      { version: 143, name: "settlement-provenance-authority-and-connector" },
+      { version: 144, name: "review-browser-delivery-phases" },
+      { version: 145, name: "federated-participants-and-delegation" },
+      { version: 146, name: "federation-execution-and-qualification-durability" },
+      { version: 147, name: "participant-execution-authority-and-qualification-phases" },
     ]);
   } finally {
     database.close();

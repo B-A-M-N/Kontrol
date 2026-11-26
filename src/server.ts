@@ -189,6 +189,7 @@ import { trustedProxyPolicyForIngressProfiles } from "./ingress/proxy-context.js
 import { PeerCredentialRegistry } from "./peer/auth.js";
 import { restorePeerWorktreeOwners } from "./peer/workspace-guard.js";
 import { createWorkspaceAppResourceServer } from "./server/workspace-resource-route.js";
+import { handleParticipantCredentialExchange } from "./participants/http-exchange-route.js";
 // P1.2 decomposition: admission classes/weights/queue live in
 // src/server/mcp-admission.ts; session-state types, identity derivation, and
 // body gates live in src/server/mcp-session-state.ts. Re-export the public
@@ -446,26 +447,27 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     provider?: string,
     workspaceSessionId?: string,
     options?: {
+      conversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
       settlementMode?: "reviewer_only" | "delivery_scoped_client";
       returnPathPrincipalId?: string;
       connectorIdentity?: string;
     },
-  ) => ({
-    ...readCurrentWebUiSubjectMaterial(db.sqlite, {
-      buildId: effectiveBuildId ?? "unknown",
-      toolSurfaceVersion: currentToolSurfaceVersion(),
-      ...(provider ? { provider } : {}),
-      configuredProfileId: config.webuiBrowserProfileId,
-      ...(workspaceSessionId ? { workspaceSessionId } : {}),
-    }),
+  ) => readCurrentWebUiSubjectMaterial(db.sqlite, {
+    buildId: effectiveBuildId ?? "unknown",
+    toolSurfaceVersion: currentToolSurfaceVersion(),
+    ...(provider ? { provider } : {}),
+    ...(options?.conversationMode ? { conversationMode: options.conversationMode } : {}),
     ...(options?.settlementMode ? { settlementMode: options.settlementMode } : {}),
     ...(options?.returnPathPrincipalId ? { returnPathPrincipalId: options.returnPathPrincipalId } : {}),
     ...(options?.connectorIdentity ? { connectorIdentity: options.connectorIdentity } : {}),
+    configuredProfileId: config.webuiBrowserProfileId,
+    ...(workspaceSessionId ? { workspaceSessionId } : {}),
   });
   const currentWebUiSubjectFingerprint = (
     provider?: string,
     workspaceSessionId?: string,
     options?: {
+      conversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
       settlementMode?: "reviewer_only" | "delivery_scoped_client";
       returnPathPrincipalId?: string;
       connectorIdentity?: string;
@@ -889,6 +891,13 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     },
     interruptWorkSessionForCorrection: (workSessionId) => processSessions.interruptWorkSessionForCorrection(workSessionId),
   });
+  // F-014 / F-024: Resume any durable pending descendant cancellation intents on startup.
+  try {
+    const reconciledIntents = reviewWorkflow.reconcileCancellationIntents?.() ?? 0;
+    (startupRecovery as { reconciledCancellationIntents?: number }).reconciledCancellationIntents = reconciledIntents;
+  } catch {
+    // Safe on pre-v146 isolated test databases.
+  }
   // Shared live-waiter registry: the singleton dispatcher and every MCP client
   // consult the SAME instance, so a parked agent suppresses duplicate dispatch
   // regardless of which client connection owns the worker.
@@ -1376,6 +1385,14 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   app.post("/pty-review/renew", (req, res) => {
     handleAgentPtyCredentialRenewal(mcpHttpDeps, req, res);
   });
+  // F-020: Out-of-band one-time enrollment credential exchange (never in MCP tool transcripts).
+  app.post(
+    "/participants/:participantId/exchange-credential",
+    express.json({ limit: "8kb" }),
+    (req, res) => {
+      handleParticipantCredentialExchange({ config, db, eventStore }, req, res);
+    },
+  );
   app.all("/mcp", (req, res) => {
     void handleMcpHttpRequest(mcpHttpDeps, req, res);
   });

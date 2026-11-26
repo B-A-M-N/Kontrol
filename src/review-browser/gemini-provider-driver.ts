@@ -8,7 +8,15 @@ import type {
   ProviderProjectPolicyObservation,
   WebUiProviderDriver,
 } from "./provider-driver.js";
-import type { GenerationState, PromptSubmission, TurnBaseline } from "./turn-types.js";
+import type {
+  DraftPreparationResult,
+  GenerationState,
+  PreparedPromptDraft,
+  PromptAcceptanceEvidence,
+  PromptSubmission,
+  TurnBaseline,
+} from "./turn-types.js";
+import { observeComposerDraft } from "./draft-observation.js";
 
 const ORIGIN = "https://gemini.google.com";
 const MAX_PROMPT_BYTES = 48_000;
@@ -226,46 +234,96 @@ export class GeminiProviderDriver implements WebUiProviderDriver {
     };
   }
 
-  async submitFreshTurn(input: { context: ProviderBrowserContext; promptText: string; attemptId: string; expectedProjectId?: string; conversationTimeoutMs?: number }): Promise<PromptSubmission> {
+  async submitFreshTurn(input: { context: ProviderBrowserContext; promptText: string; attemptId: string; expectedProjectId?: string; conversationTimeoutMs?: number; onBeforeSend?: () => Promise<void> | void }): Promise<PromptSubmission> {
     if (input.expectedProjectId) return { status: "rejected", reason: "provider_project_policy_unsupported" };
     if (!validatePromptSize(input.promptText)) return { status: "rejected", reason: "prompt_size_invalid" };
-    return this.sendPrompt(input.context, input.promptText, input.attemptId, { fresh: true, timeoutMs: input.conversationTimeoutMs });
+    return this.sendPrompt(input.context, input.promptText, input.attemptId, { fresh: true, timeoutMs: input.conversationTimeoutMs, onBeforeSend: input.onBeforeSend });
   }
 
-  async submitTurn(input: { context: ProviderBrowserContext; conversationUrl: string; expectedConversationKey: string; expectedProjectId?: string; promptText: string; attemptId: string; baseline?: TurnBaseline }): Promise<PromptSubmission> {
+  async submitTurn(input: { context: ProviderBrowserContext; conversationUrl: string; expectedConversationKey: string; expectedProjectId?: string; promptText: string; attemptId: string; baseline?: TurnBaseline; onBeforeSend?: () => Promise<void> | void }): Promise<PromptSubmission> {
     if (input.expectedProjectId) return { status: "rejected", reason: "provider_project_policy_unsupported" };
     if (!validatePromptSize(input.promptText)) return { status: "rejected", reason: "prompt_size_invalid" };
     const current = await this.restoreConversation(input);
     if (!current.ok) return { status: "rejected", reason: current.reason ?? "wrong_conversation" };
-    return this.sendPrompt(input.context, input.promptText, input.attemptId, { fresh: false, expectedKey: input.expectedConversationKey, baseline: input.baseline });
+    return this.sendPrompt(input.context, input.promptText, input.attemptId, { fresh: false, expectedKey: input.expectedConversationKey, baseline: input.baseline, onBeforeSend: input.onBeforeSend });
   }
 
-  private async sendPrompt(
+  async prepareTurnDraft(input: {
+    context: ProviderBrowserContext;
+    isFresh: boolean;
+    conversationUrl?: string;
+    expectedConversationKey?: string;
+    expectedProjectId?: string;
+    promptText: string;
+    attemptId: string;
+    baseline?: TurnBaseline;
+    allowExistingExactDraft?: boolean;
+  }): Promise<DraftPreparationResult> {
+    if (input.expectedProjectId) return { status: "rejected", reason: "provider_project_policy_unsupported", draftPresent: false };
+    if (!validatePromptSize(input.promptText)) return { status: "rejected", reason: "prompt_size_invalid", draftPresent: false };
+    if (!input.isFresh) {
+      const current = await this.restoreConversation({
+        context: input.context,
+        conversationUrl: input.conversationUrl ?? "",
+        expectedConversationKey: input.expectedConversationKey ?? "",
+      });
+      if (!current.ok) return { status: "rejected", reason: current.reason ?? "wrong_conversation", draftPresent: false };
+    }
+    const prepared = await this.prepareComposer(input.context, input.promptText, input.attemptId, {
+      fresh: input.isFresh,
+      expectedKey: input.expectedConversationKey,
+      baseline: input.baseline,
+      allowExistingExactDraft: input.allowExistingExactDraft,
+    });
+    if (prepared.status !== "prepared") return prepared;
+    return {
+      status: "prepared",
+      draft: {
+        attemptId: input.attemptId,
+        promptText: input.promptText,
+        promptSha256: promptNormalizedSha256(input.promptText),
+        isFresh: input.isFresh,
+        conversationUrl: prepared.url,
+        conversationKey: input.isFresh ? "" : (input.expectedConversationKey ?? ""),
+        baseline: prepared.baseline,
+        preparedAt: new Date().toISOString(),
+        reusedExistingDraft: prepared.reusedExistingDraft,
+      },
+    };
+  }
+
+  async dispatchPreparedDraft(input: {
+    context: ProviderBrowserContext;
+    draft: PreparedPromptDraft;
+    onBeforeSend?: () => Promise<void> | void;
+    conversationTimeoutMs?: number;
+  }): Promise<PromptSubmission> {
+    return this.clickAndObserve(input.context, input.draft, {
+      onBeforeSend: input.onBeforeSend,
+      timeoutMs: input.conversationTimeoutMs,
+    });
+  }
+
+  private async prepareComposer(
     context: ProviderBrowserContext,
     promptText: string,
     attemptId: string,
-    options: { fresh: boolean; expectedKey?: string; baseline?: TurnBaseline; timeoutMs?: number },
-  ): Promise<PromptSubmission> {
-    const text = JSON.stringify(promptText);
+    options: { fresh: boolean; expectedKey?: string; baseline?: TurnBaseline; allowExistingExactDraft?: boolean },
+  ): Promise<
+    | { status: "prepared"; url: string; baseline: TurnBaseline; reusedExistingDraft: boolean }
+    | Exclude<DraftPreparationResult, { status: "prepared" }>
+  > {
     const promptSha256 = createHash("sha256").update(promptText).digest("hex");
-    const expectedNormalizedSha256 = promptNormalizedSha256(promptText);
     const compositeKey = `${this.provider}:${context.targetId}:${context.browserGeneration}:${options.fresh ? "fresh" : (options.expectedKey ?? "")}:${attemptId}:${promptSha256}`;
-
-    // Reject reusing an attemptId with a different prompt text, and return cached
-    // acceptance ONLY when provider, target, generation, conversation, attemptId,
-    // and prompt SHA-256 ALL match.
     const priorPrompt = this.acceptedPromptByAttempt.get(attemptId);
     if (priorPrompt && priorPrompt !== promptSha256) {
       return { status: "rejected", reason: "attempt_id_reused_with_different_prompt" };
     }
     const prior = this.acceptedByComposite.get(compositeKey);
-    if (prior) return prior.result;
+    if (prior && prior.result.status === "accepted") {
+      return { status: "already_accepted", submission: prior.result };
+    }
 
-    // Pre-send validation: for fresh turns, verify the target is genuinely at
-    // a clean fresh Gemini `/app` state (no prior user messages, no active stop).
-    // Also treat unavailable baseline observations as unknown (fail closed),
-    // never silently assuming 0 messages!
-    let before = options.baseline?.userMessageCount;
     const preState = await evaluate<{ url: string; users: number; generating: boolean }>(
       context,
       `(() => {
@@ -279,57 +337,151 @@ export class GeminiProviderDriver implements WebUiProviderDriver {
       })()`,
     );
     if (!preState || typeof preState.users !== "number") {
-      return { status: "rejected", reason: "baseline_observation_unavailable" };
+      return { status: "rejected", reason: "baseline_observation_unavailable", draftPresent: false };
     }
     if (preState.generating) {
-      return { status: "rejected", reason: "generation_already_active" };
+      return { status: "rejected", reason: "generation_already_active", draftPresent: false };
     }
     if (options.fresh) {
       const preId = identity(preState.url);
       if (!preId || preId.key !== "gemini-new" || preState.users !== 0) {
-        return { status: "rejected", reason: "fresh_target_not_ready" };
+        return { status: "rejected", reason: "fresh_target_not_ready", draftPresent: false };
       }
     }
-    if (before === undefined) {
-      before = preState.users;
-    }
+    const baseline: TurnBaseline = options.baseline ?? {
+      conversationKey: options.expectedKey ?? "",
+      userMessageCount: preState.users,
+      assistantMessageCount: 0,
+      capturedAt: new Date().toISOString(),
+    };
 
-    // Pre-send composer preparation: deduplicate actual DOM elements before
-    // enforcing uniqueness so a single composer matching multiple selectors is
-    // counted ONCE, not twice.
-    const prepared = await evaluate<{ status: string; reason?: string }>(context, `(() => {
+    // Inspect composer WITHOUT deleting foreign human-authored drafts.
+    const inspected = await evaluate<{ status: string; reason?: string; text?: string }>(context, `(() => {
       const visible = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
       const inputs = [...new Set(${JSON.stringify(COMPOSERS)}.flatMap(s => [...document.querySelectorAll(s)]))].filter(visible);
       if (inputs.length !== 1) return { status: 'rejected', reason: 'composer_unavailable' };
       const el = inputs[0];
+      const text = el instanceof HTMLTextAreaElement ? el.value : (el.innerText || '');
+      if (text.trim()) return { status: 'non_empty', text };
       el.focus();
-      if (el instanceof HTMLTextAreaElement) { el.select(); document.execCommand('delete'); }
-      else {
-        const selection = getSelection();
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        selection?.removeAllRanges();
-        selection?.addRange(range);
-        document.execCommand('delete');
-      }
       return { status: 'prepared' };
     })()`);
-    if (!prepared || prepared.status !== "prepared") {
-      return { status: "rejected", reason: prepared?.reason ?? "composer_unavailable" };
+    if (!inspected || inspected.status === "rejected" || (inspected.status !== "prepared" && inspected.status !== "non_empty")) {
+      return { status: "rejected", reason: inspected?.reason ?? "composer_unavailable", draftPresent: false };
+    }
+    let reusedExistingDraft = false;
+    if (inspected.status === "non_empty") {
+      const draftState = observeComposerDraft(inspected.text ?? "", promptText, attemptId);
+      if (draftState.kind === "foreign_draft") {
+        return {
+          status: "rejected",
+          reason: "foreign_draft_present",
+          draftState,
+          observedDraft: draftState,
+          draftPresent: false,
+          foreignDraftPresent: true,
+        };
+      }
+      if (draftState.kind === "expected_draft") {
+        if (options.allowExistingExactDraft === true) {
+          reusedExistingDraft = true;
+        } else {
+          return {
+            status: "rejected",
+            reason: "kontrol_draft_present",
+            draftState,
+            observedDraft: draftState,
+            draftPresent: true,
+            foreignDraftPresent: false,
+          };
+        }
+      }
+      if (draftState.kind === "other_kontrol_draft") {
+        return {
+          status: "rejected",
+          reason: "other_kontrol_draft_present",
+          draftState,
+          observedDraft: draftState,
+          draftPresent: false,
+          foreignDraftPresent: false,
+        };
+      }
     }
 
-    try {
-      await context.cdp.send("Input.insertText", { text: promptText }, context.sessionId);
-    } catch {
-      return { status: "rejected", reason: "browser_transport_failed" };
+    if (!reusedExistingDraft) {
+      try {
+        await context.cdp.send("Input.insertText", { text: promptText }, context.sessionId);
+      } catch {
+        return { status: "rejected", reason: "browser_transport_failed", draftPresent: false };
+      }
     }
 
-    // Pre-send button verification & click:
-    //  1. Deduplicate DOM element identities for both composer and send button.
-    //  2. Prefer send buttons scoped to the selected composer's nearest form /
-    //     input-area container when available; require button to be enabled
-    //     (not disabled / aria-disabled="true").
-    //  3. Distinguish pre-send validation rejection from post-send uncertainty.
+    const text = JSON.stringify(promptText);
+    const verified = await evaluate<{ status: string; reason?: string }>(context, `(() => {
+      const visible = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+      const enabled = b => !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+      const inputs = [...new Set(${JSON.stringify(COMPOSERS)}.flatMap(s => [...document.querySelectorAll(s)]))].filter(visible);
+      if (inputs.length !== 1) return { status: 'rejected', reason: 'composer_unavailable' };
+      const el = inputs[0];
+      const content = el instanceof HTMLTextAreaElement ? el.value : el.innerText;
+      if (content !== ${text}) return { status: 'rejected', reason: 'prompt_entry_unconfirmed' };
+      const container = el.closest('form, input-area-v2, .input-area, [class*="input-area"], [class*="composer"]') || document;
+      const scopedButtons = [...new Set(${JSON.stringify(SENDS)}.flatMap(s => [...container.querySelectorAll(s)]))].filter(visible);
+      const buttons = scopedButtons.length > 0
+        ? scopedButtons
+        : [...new Set(${JSON.stringify(SENDS)}.flatMap(s => [...document.querySelectorAll(s)]))].filter(visible);
+      if (buttons.length !== 1) return { status: 'rejected', reason: 'send_control_unavailable' };
+      if (!enabled(buttons[0])) return { status: 'rejected', reason: 'send_control_disabled' };
+      return { status: 'prepared' };
+    })()`);
+    if (!verified || (verified.status !== "prepared" && verified.status !== "ready" && verified.status !== "sent")) {
+      return {
+        status: "rejected",
+        reason: verified?.reason ?? "browser_transport_failed",
+        draftPresent: verified?.reason !== "prompt_entry_unconfirmed",
+      };
+    }
+    return { status: "prepared", url: preState.url, baseline, reusedExistingDraft };
+  }
+
+  private async clickAndObserve(
+    context: ProviderBrowserContext,
+    draft: PreparedPromptDraft,
+    options: { onBeforeSend?: () => Promise<void> | void; timeoutMs?: number },
+  ): Promise<PromptSubmission> {
+    const promptText = draft.promptText;
+    const attemptId = draft.attemptId;
+    const text = JSON.stringify(promptText);
+    const promptSha256 = createHash("sha256").update(promptText).digest("hex");
+    const expectedNormalizedSha256 = promptNormalizedSha256(promptText);
+    const compositeKey = `${this.provider}:${context.targetId}:${context.browserGeneration}:${draft.isFresh ? "fresh" : draft.conversationKey}:${attemptId}:${promptSha256}`;
+    const before = draft.baseline?.userMessageCount ?? 0;
+
+    // Pre-send check right before the irreversible send boundary.
+    const preCheck = await evaluate<{ status: string; reason?: string }>(context, `(() => {
+      const visible = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+      const enabled = b => !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+      const inputs = [...new Set(${JSON.stringify(COMPOSERS)}.flatMap(s => [...document.querySelectorAll(s)]))].filter(visible);
+      if (inputs.length !== 1) return { status: 'rejected', reason: 'composer_unavailable' };
+      const el = inputs[0];
+      const content = el instanceof HTMLTextAreaElement ? el.value : el.innerText;
+      if (content !== ${text}) return { status: 'rejected', reason: 'prompt_entry_unconfirmed' };
+      const container = el.closest('form, input-area-v2, .input-area, [class*="input-area"], [class*="composer"]') || document;
+      const scopedButtons = [...new Set(${JSON.stringify(SENDS)}.flatMap(s => [...container.querySelectorAll(s)]))].filter(visible);
+      const buttons = scopedButtons.length > 0
+        ? scopedButtons
+        : [...new Set(${JSON.stringify(SENDS)}.flatMap(s => [...document.querySelectorAll(s)]))].filter(visible);
+      if (buttons.length !== 1) return { status: 'rejected', reason: 'send_control_unavailable' };
+      if (!enabled(buttons[0])) return { status: 'rejected', reason: 'send_control_disabled' };
+      return { status: 'prepared' };
+    })()`);
+    if (!preCheck || (preCheck.status !== "prepared" && preCheck.status !== "ready" && preCheck.status !== "sent")) {
+      return { status: "rejected", reason: preCheck?.reason ?? "browser_transport_failed", draftPresent: true };
+    }
+
+    // Irreversible submission boundary hook.
+    await options.onBeforeSend?.();
+
     const sent = await evaluate<{ status: string; reason?: string }>(context, `(() => {
       const visible = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
       const enabled = b => !b.disabled && b.getAttribute('aria-disabled') !== 'true';
@@ -349,7 +501,7 @@ export class GeminiProviderDriver implements WebUiProviderDriver {
       return { status: 'sent' };
     })()`);
     if (!sent || sent.status !== "sent") {
-      return { status: "rejected", reason: sent?.reason ?? "browser_transport_failed" };
+      return { status: "uncertain", reason: sent?.reason ?? "send_click_uncertain", submissionInvoked: true, draftPresent: true };
     }
 
     // Post-send boundary crossed: failure to positively observe acceptance now
@@ -365,18 +517,31 @@ export class GeminiProviderDriver implements WebUiProviderDriver {
         })()`,
       );
       const parsed = observed && identity(observed.url);
-      const urlMatches = Boolean(parsed && (options.fresh ? parsed.key !== "gemini-new" : parsed.key === options.expectedKey));
+      const urlMatches = Boolean(parsed && (draft.isFresh ? parsed.key !== "gemini-new" : parsed.key === draft.conversationKey));
       const userCountIncreased = typeof observed?.users === "number" && observed.users > before;
       const lastUserMatches = typeof observed?.lastUserText === "string"
         && observed.lastUserText.trim().length > 0
         && promptNormalizedSha256(observed.lastUserText) === expectedNormalizedSha256;
       if (parsed && urlMatches && userCountIncreased && lastUserMatches) {
+        const now = new Date().toISOString();
+        const fp = contextFingerprint(parsed.key);
+        const acceptanceEvidence: PromptAcceptanceEvidence = {
+          conversationUrl: parsed.url,
+          conversationKey: parsed.key,
+          conversationFingerprint: fp,
+          attemptId,
+          promptSha256: expectedNormalizedSha256,
+          userMessageCount: observed.users,
+          observedAt: now,
+          verifiedBy: "dom_user_message_exact",
+        };
         const accepted: PromptSubmission = {
           status: "accepted",
-          submittedAt: new Date().toISOString(),
+          submittedAt: now,
           conversationKey: parsed.key,
           conversationUrl: parsed.url,
-          conversationFingerprint: contextFingerprint(parsed.key),
+          conversationFingerprint: fp,
+          acceptanceEvidence,
         };
         if (this.acceptedByComposite.size >= 256) {
           const oldestKey = this.acceptedByComposite.keys().next().value;
@@ -392,7 +557,43 @@ export class GeminiProviderDriver implements WebUiProviderDriver {
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    return { status: "uncertain", reason: "prompt_acceptance_not_observed" };
+    return { status: "uncertain", reason: "prompt_acceptance_not_observed", submissionInvoked: true };
+  }
+
+  private async sendPrompt(
+    context: ProviderBrowserContext,
+    promptText: string,
+    attemptId: string,
+    options: { fresh: boolean; expectedKey?: string; baseline?: TurnBaseline; timeoutMs?: number; onBeforeSend?: () => Promise<void> | void },
+  ): Promise<PromptSubmission> {
+    const prep = await this.prepareComposer(context, promptText, attemptId, options);
+    if (prep.status === "already_accepted") return prep.submission;
+    if (prep.status === "rejected") {
+      return {
+        status: "rejected",
+        reason: prep.reason,
+        ...(prep.draftPresent !== undefined ? { draftPresent: prep.draftPresent } : {}),
+        ...(prep.foreignDraftPresent !== undefined ? { foreignDraftPresent: prep.foreignDraftPresent } : {}),
+      };
+    }
+    if (prep.status === "uncertain") {
+      return { status: "uncertain", reason: prep.reason, submissionInvoked: false };
+    }
+    return this.clickAndObserve(
+      context,
+      {
+        attemptId,
+        promptText,
+        promptSha256: promptNormalizedSha256(promptText),
+        isFresh: options.fresh,
+        conversationUrl: prep.url,
+        conversationKey: options.fresh ? "" : (options.expectedKey ?? ""),
+        baseline: prep.baseline,
+        preparedAt: new Date().toISOString(),
+        reusedExistingDraft: prep.reusedExistingDraft,
+      },
+      { onBeforeSend: options.onBeforeSend, timeoutMs: options.timeoutMs },
+    );
   }
 
   async observeGeneration(input: { context: ProviderBrowserContext; conversationUrl: string; expectedConversationKey: string; expectedProjectId?: string; baseline: TurnBaseline; attemptId?: string }): Promise<ProviderGenerationObservation> {

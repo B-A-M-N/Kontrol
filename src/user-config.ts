@@ -72,6 +72,8 @@ export interface KontrolUserConfig {
   supervisorDecisionMode?: "deterministic" | "webui_guarded";
   /** True when webui_guarded was qualified via live online verification (P0 #1). */
   webuiGuardedQualified?: boolean;
+  /** Explicit deployment operational capabilities required for qualification (Section 12). */
+  requiredCapabilities?: string[];
   /** P1.9: auxiliary production components installed as their own systemd
    * user units beside kontrol-core.service (plus kontrol.target). Empty or
    * omitted keeps the documented core-only production scope. */

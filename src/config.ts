@@ -81,6 +81,8 @@ export interface ServerConfig {
   webuiExtraProtectedPaths?: string[];
   /** Deployment profile parsed once at the config boundary. */
   deploymentProfile: "workspace_only" | "acp_enabled" | "webui_supervised";
+  /** Explicit deployment capability requirements (Section 12; KONTROL_REQUIRED_CAPABILITIES). */
+  requiredCapabilities?: string[];
   /** Optional explicit Chromium executable for private reviewer browser profiles. */
   reviewBrowserChromePath?: string;
   /** Optional user-data-dir of an already-running official Chrome with loopback DevToolsActivePort (detach-only, never closes the user's browser). */
@@ -1018,6 +1020,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       }
       if (raw === "workspace_only" || raw === "acp_enabled" || raw === "webui_supervised") return raw;
       throw new Error(`Invalid KONTROL_DEPLOYMENT_PROFILE "${env.KONTROL_DEPLOYMENT_PROFILE}": expected "workspace_only", "acp_enabled", or "webui_supervised".`);
+    })(),
+    requiredCapabilities: (() => {
+      const fromEnv = env.KONTROL_REQUIRED_CAPABILITIES?.trim();
+      const raw = fromEnv
+        ? fromEnv.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
+        : Array.isArray(files.config.requiredCapabilities)
+          ? files.config.requiredCapabilities.map((s) => String(s ?? "").trim().toLowerCase()).filter(Boolean)
+          : [];
+      return raw.length > 0 ? [...new Set(raw)] : undefined;
     })(),
     reviewBrowserChromePath: env.KONTROL_REVIEW_BROWSER_CHROME_PATH?.trim() || undefined,
     reviewBrowserAttachUserDataDir: env.KONTROL_REVIEW_BROWSER_ATTACH_USER_DATA_DIR?.trim()

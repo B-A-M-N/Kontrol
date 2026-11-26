@@ -21,12 +21,17 @@ export function resolveDefaultMaxRounds(purpose: ReviewRoutePurpose = "review_lo
 export function resolveDefaultConversationMode(input: {
   transport: ReviewDeliveryTransport;
   hasProjectBinding: boolean;
+  /** Whether the selected native provider supports `persistent_session_thread` (defaults true for supported native providers). */
+  supportsPersistentSessionThread?: boolean;
 }): WebUiConversationMode {
   switch (input.transport) {
     case "mcp_app":
       return "pinned_conversation";
     case "native_cdp":
-      return input.hasProjectBinding ? "persistent_project_thread" : "isolated_review";
+      if (input.hasProjectBinding) return "persistent_project_thread";
+      return input.supportsPersistentSessionThread !== false
+        ? "persistent_session_thread"
+        : "isolated_review";
     case "manual":
       return "isolated_review";
   }

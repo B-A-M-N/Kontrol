@@ -21,7 +21,14 @@ import type {
   WebUiProjectSharingStatus,
   WebUiProviderId,
 } from "../webui-projects/types.js";
-import type { GenerationState, PromptSubmission, TurnBaseline } from "./turn-types.js";
+import type {
+  DraftPreparationResult,
+  GenerationState,
+  PreparedPromptDraft,
+  PromptSubmission,
+  TargetOwnership,
+  TurnBaseline,
+} from "./turn-types.js";
 
 export type WebUiBrowserProviderId = WebUiProviderId;
 
@@ -130,6 +137,7 @@ export interface ProviderTurnHandle {
   target: import("./target-binding.js").BoundReviewerTarget;
   context: ProviderBrowserContext;
   driver: WebUiProviderDriver;
+  targetOwnership?: TargetOwnership;
 }
 
 export interface WebUiProviderDriver {
@@ -231,12 +239,45 @@ export interface WebUiProviderDriver {
     expectedProjectId?: string;
   }): Promise<TurnBaseline>;
 
+  /**
+   * Stage 1 of explicit delivery lifecycle: verify destination, inspect composer
+   * (preserving foreign human drafts and identifying existing Kontrol drafts),
+   * insert & verify draft text, and verify submission readiness WITHOUT crossing
+   * the irreversible host submission boundary.
+   */
+  prepareTurnDraft?(input: {
+    context: ProviderBrowserContext;
+    isFresh: boolean;
+    conversationUrl?: string;
+    expectedConversationKey?: string;
+    expectedProjectId?: string;
+    promptText: string;
+    attemptId: string;
+    baseline?: TurnBaseline;
+    allowExistingExactDraft?: boolean;
+    hydrationTimeoutMs?: number;
+  }): Promise<DraftPreparationResult>;
+
+  /**
+   * Stage 2 of explicit delivery lifecycle: re-verify exact destination and
+   * submission control, invoke `onBeforeSend` immediately before the single
+   * irreversible host submission action, and observe authoritative acceptance
+   * evidence (never claiming acceptance from URL navigation alone).
+   */
+  dispatchPreparedDraft?(input: {
+    context: ProviderBrowserContext;
+    draft: PreparedPromptDraft;
+    onBeforeSend?: () => Promise<void> | void;
+    conversationTimeoutMs?: number;
+  }): Promise<PromptSubmission>;
+
   submitFreshTurn(input: {
     context: ProviderBrowserContext;
     promptText: string;
     attemptId: string;
     expectedProjectId?: string;
     conversationTimeoutMs?: number;
+    onBeforeSend?: () => Promise<void> | void;
   }): Promise<PromptSubmission>;
 
   submitTurn(input: {
@@ -247,6 +288,7 @@ export interface WebUiProviderDriver {
     promptText: string;
     attemptId: string;
     baseline?: TurnBaseline;
+    onBeforeSend?: () => Promise<void> | void;
   }): Promise<PromptSubmission>;
 
   observeGeneration(input: {
@@ -261,12 +303,26 @@ export interface WebUiProviderDriver {
 
 /**
  * Registry mapping WebUI provider IDs to their transport driver
- * implementations. Fails closed on unknown providers.
+ * implementations. Fails closed on unknown providers and (B-001) requires
+ * staged `prepareTurnDraft` + `dispatchPreparedDraft` on production drivers
+ * declaring `supportsNativeReviewDelivery`.
  */
 export class WebUiProviderRegistry {
   private readonly drivers = new Map<WebUiProviderId, WebUiProviderDriver>();
 
-  register(driver: WebUiProviderDriver): void {
+  register(
+    driver: WebUiProviderDriver,
+    options?: { allowLegacyStubForTest?: boolean },
+  ): void {
+    if (
+      driver.capabilities.supportsNativeReviewDelivery
+      && !options?.allowLegacyStubForTest
+      && (typeof driver.prepareTurnDraft !== "function" || typeof driver.dispatchPreparedDraft !== "function")
+    ) {
+      throw new Error(
+        `WebUI provider driver "${driver.provider}" declares supportsNativeReviewDelivery=true and MUST implement staged prepareTurnDraft and dispatchPreparedDraft.`,
+      );
+    }
     this.drivers.set(driver.provider, driver);
   }
 

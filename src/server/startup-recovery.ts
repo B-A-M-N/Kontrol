@@ -18,6 +18,7 @@ import { createPolicyEngine } from "../policy.js";
 import { isActionableReviewerContext } from "../review-routing/defaults.js";
 import { closeReviewAuthorityForTerminalSession } from "../review-routing/terminal-cleanup.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
+import { createParticipantStore } from "../participants/store.js";
 
 type ApprovalRequestManager = ReturnType<typeof createApprovalRequestManager>;
 type WorkSessionManager = ReturnType<typeof createWorkSessionManager>;
@@ -35,6 +36,8 @@ export interface StartupRecoveryCounters {
   releasedSupervisorLeases: number;
   reconciledWorkSessions: number;
   markedStaleWorkSessions: number;
+  reconciledExpiredParticipantClaims?: number;
+  reconciledCancellationIntents?: number;
   recoveryWork: {
     examinedRows: number;
     modifiedRows: number;
@@ -612,6 +615,17 @@ export function createStartupReconciliation(deps: StartupRecoveryDeps): StartupR
     if (page.nextAfterId) setImmediate(() => reconcileLegacyRoutesPage(page.nextAfterId));
   };
   reconcileLegacyRoutesPage();
+
+  // F-024: Reconcile expired participant execution leases into `uncertain` on
+  // startup so stale executions cannot silently overlap after a crash/restart.
+  try {
+    const startedAt = performance.now();
+    const expiredClaims = createParticipantStore(db).reconcileExpiredClaims();
+    startupRecovery.reconciledExpiredParticipantClaims = expiredClaims;
+    recordRecoverySlice(startupRecovery, startedAt, expiredClaims, expiredClaims);
+  } catch {
+    // Safe on pre-v145 isolated test databases.
+  }
 
   const reconcileTerminalGrantBatch = (policyEngine: PolicyEngine, afterId?: string): void => {
     if (startupRecoveryStopped) return;

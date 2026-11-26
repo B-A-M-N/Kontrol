@@ -491,12 +491,77 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
     };
   }
 
+  async prepareTurnDraft(input: {
+    context: ProviderBrowserContext;
+    isFresh: boolean;
+    conversationUrl?: string;
+    expectedConversationKey?: string;
+    expectedProjectId?: string;
+    promptText: string;
+    attemptId: string;
+    baseline?: import("./chatgpt-page-driver.js").TurnBaseline;
+    allowExistingExactDraft?: boolean;
+    hydrationTimeoutMs?: number;
+  }): Promise<import("./turn-types.js").DraftPreparationResult> {
+    if (input.isFresh) {
+      const target = makeBoundTarget({
+        context: input.context,
+        projectKey: input.expectedProjectId,
+      });
+      const pageDriver = new ChatGptPageDriver(input.context.cdp, target);
+      return pageDriver.prepareFreshDraft({
+        prompt: input.promptText,
+        attemptId: input.attemptId,
+        allowExistingExactDraft: input.allowExistingExactDraft,
+        hydrationTimeoutMs: input.hydrationTimeoutMs,
+      });
+    }
+    const canonical = canonicalReviewerConversation(input.conversationUrl ?? "");
+    const target = makeBoundTarget({
+      context: input.context,
+      conversationUrl: canonical.url,
+      conversationKey: input.expectedConversationKey ?? canonical.key,
+      projectKey: input.expectedProjectId ?? canonical.projectKey,
+    });
+    const pageDriver = new ChatGptPageDriver(input.context.cdp, target);
+    const baseline = input.baseline ?? await pageDriver.captureBaseline();
+    return pageDriver.prepareBoundDraft({
+      prompt: input.promptText,
+      attemptId: input.attemptId,
+      expectedConversationKey: input.expectedConversationKey ?? canonical.key,
+      baseline,
+      allowExistingExactDraft: input.allowExistingExactDraft,
+      hydrationTimeoutMs: input.hydrationTimeoutMs,
+    });
+  }
+
+  async dispatchPreparedDraft(input: {
+    context: ProviderBrowserContext;
+    draft: import("./turn-types.js").PreparedPromptDraft;
+    onBeforeSend?: () => Promise<void> | void;
+    conversationTimeoutMs?: number;
+  }): Promise<import("./chatgpt-page-driver.js").PromptSubmission> {
+    const target = makeBoundTarget({
+      context: input.context,
+      conversationUrl: input.draft.isFresh ? undefined : input.draft.conversationUrl,
+      conversationKey: input.draft.isFresh ? "" : input.draft.conversationKey,
+      projectKey: input.draft.projectKey,
+    });
+    const pageDriver = new ChatGptPageDriver(input.context.cdp, target);
+    return pageDriver.dispatchPreparedDraft({
+      draft: input.draft,
+      onBeforeSend: input.onBeforeSend,
+      conversationTimeoutMs: input.conversationTimeoutMs,
+    });
+  }
+
   async submitFreshTurn(input: {
     context: ProviderBrowserContext;
     promptText: string;
     attemptId: string;
     expectedProjectId?: string;
     conversationTimeoutMs?: number;
+    onBeforeSend?: () => Promise<void> | void;
   }): Promise<import("./chatgpt-page-driver.js").PromptSubmission> {
     const target = makeBoundTarget({
       context: input.context,
@@ -507,6 +572,7 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
       prompt: input.promptText,
       attemptId: input.attemptId,
       ...(input.conversationTimeoutMs !== undefined ? { conversationTimeoutMs: input.conversationTimeoutMs } : {}),
+      ...(input.onBeforeSend ? { onBeforeSend: input.onBeforeSend } : {}),
     });
   }
 
@@ -518,6 +584,7 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
     promptText: string;
     attemptId: string;
     baseline?: import("./chatgpt-page-driver.js").TurnBaseline;
+    onBeforeSend?: () => Promise<void> | void;
   }): Promise<import("./chatgpt-page-driver.js").PromptSubmission> {
     const canonical = canonicalReviewerConversation(input.conversationUrl);
     const target = makeBoundTarget({
@@ -533,6 +600,7 @@ export class ChatGptProviderDriver implements WebUiProviderDriver {
       attemptId: input.attemptId,
       expectedConversationKey: input.expectedConversationKey,
       baseline,
+      ...(input.onBeforeSend ? { onBeforeSend: input.onBeforeSend } : {}),
     });
   }
 

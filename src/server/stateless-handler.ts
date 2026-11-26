@@ -72,6 +72,14 @@ export async function handleModernMcpHttpRequest(
     deps,
     res.locals.requestId as string | undefined,
   );
+  if (connectionContext.participantAuthError === "conflicting_auth_headers") {
+    res.status(403).json({
+      jsonrpc: "2.0",
+      id: (req.body as { id?: unknown } | undefined)?.id ?? null,
+      error: { code: -32003, message: "Forbidden: conflicting authentication headers (participant credentials cannot be combined with other auth headers)." },
+    });
+    return;
+  }
   const principalId = connectionContext.authenticatedPrincipalId;
   const peer = req.peerPrincipal;
   // Security model for modern catalog acknowledgement (compatibility receipt ONLY,

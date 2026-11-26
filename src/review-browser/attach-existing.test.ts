@@ -227,7 +227,7 @@ try {
       submitFreshTurn: async () => { throw new Error("unused"); },
       submitTurn: async () => { throw new Error("unused"); },
       observeGeneration: async () => { throw new Error("unused"); },
-    });
+    }, { allowLegacyStubForTest: true });
     providers.register(new GeminiProviderDriver());
 
     const controller = createReviewerBrowserController({

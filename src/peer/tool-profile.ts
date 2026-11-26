@@ -29,6 +29,25 @@ const PROPOSE_PATCH_TOOLS: readonly string[] = [toolNames.write, toolNames.edit,
  * dedicated bounded peer runner exists, this capability grants no tools.
  */
 const RUN_BOUNDED_TOOLS: readonly string[] = [];
+/**
+ * Federated participation surface granted ONLY when an operator explicitly
+ * grants `federation:participate` to an enrolled peer. Excludes operator
+ * enrollment-approval/revocation tools and all bridge/policy/reviewer tools.
+ */
+const FEDERATION_PARTICIPATE_TOOLS: readonly string[] = [
+  "get_participation_capabilities",
+  "request_participant_enrollment",
+  "inspect_participant",
+  "list_participants",
+  "participant_heartbeat",
+  "claim_assigned_task",
+  "renew_participant_task_lease",
+  "claim_participant_continuation",
+  "acknowledge_participant_continuation",
+  "delegate_subtask",
+  "leave_participation",
+  "acknowledge_participant_cancellation",
+];
 
 /** MCP tool names a peer with these capabilities may see and call. */
 export function peerAllowedToolNames(capabilities: readonly PeerCapability[]): ReadonlySet<string> {
@@ -42,6 +61,9 @@ export function peerAllowedToolNames(capabilities: readonly PeerCapability[]): R
   }
   if (has("workspace:run_bounded")) {
     for (const name of RUN_BOUNDED_TOOLS) names.add(name);
+  }
+  if (has("federation:participate")) {
+    for (const name of FEDERATION_PARTICIPATE_TOOLS) names.add(name);
   }
   return names;
 }

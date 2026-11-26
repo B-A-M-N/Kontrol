@@ -1,0 +1,344 @@
+/**
+ * Canonical Work-Session Admission Authority (R-007, F-026).
+ *
+ * Single canonical admission module shared by BOTH ordinary agent dispatch
+ * (`admitWorkSessionForDispatch`) and delegated federated participant tasks
+ * (`admitCanonicalDelegatedWorkSession`).
+ */
+import { createHash, randomUUID } from "node:crypto";
+import type { AgentRegistryManager } from "../../acp-registry.js";
+import type { DatabaseHandle } from "../../db/client.js";
+import type { EventStore } from "../../event-log.js";
+import type { ParticipantStore } from "../../participants/store.js";
+import type { DelegationBudget, ParticipantRecord, ParticipantTaskClaim } from "../../participants/types.js";
+import type { WorkSessionManager } from "../../work-sessions.js";
+import type { BridgeConfig } from "../context.js";
+import {
+  buildWorkSessionTaskContract,
+  classifyWorkSessionTaskKind,
+  liveOwnerContextId,
+  livePrincipalId,
+  requireWorkSessionRead,
+} from "../shared.js";
+import type { DurableDispatchInput, DurableDispatchResult } from "./intent.js";
+import { attachReviewRoute } from "./review-route-attacher.js";
+import type { PreparedReviewRoutePlan } from "./review-route-planner.js";
+
+export type WorkSessionAdmissionOutcome =
+  | {
+      ok: true;
+      workSessionId: string;
+      createdSessionForDispatch: boolean;
+      attachedReviewRoute?: Awaited<ReturnType<typeof attachReviewRoute>>;
+    }
+  | {
+      ok: false;
+      result: DurableDispatchResult;
+    };
+
+export async function admitWorkSessionForDispatch(
+  config: BridgeConfig,
+  params: {
+    input: DurableDispatchInput;
+    workspaceSessionId: string;
+    effectiveCompletionPolicy: "agent_completion" | "webui_approval_required";
+    effectiveWorkflowMode?: "direct" | "kontrol_enforced";
+    intentFingerprint: string;
+    reviewRoutePlan?: PreparedReviewRoutePlan;
+  },
+): Promise<WorkSessionAdmissionOutcome> {
+  const {
+    input,
+    workspaceSessionId,
+    effectiveCompletionPolicy,
+    effectiveWorkflowMode,
+    intentFingerprint,
+    reviewRoutePlan,
+  } = params;
+  const { task } = input;
+  let wsId = input.workSessionId;
+  let createdSessionForDispatch = false;
+  let reservationKey: string | undefined;
+  let reservationFingerprint: string | undefined;
+  let adoptedViaReservation = false;
+
+  if (!wsId && input.clientMutationId) {
+    const owner = livePrincipalId(config) ?? config.principalId;
+    reservationFingerprint = intentFingerprint;
+    reservationKey = createHash("sha256")
+      .update(["initial-dispatch-v1", owner, workspaceSessionId, input.clientMutationId].join("\n"))
+      .digest("hex");
+    try {
+      const existing = config.agentRegistry.getInitialDispatchReservation(reservationKey);
+      if (existing) {
+        if (existing.taskFingerprint !== reservationFingerprint) {
+          const text = `clientMutationId ${input.clientMutationId} was already used with different task content for this owner and workspace; refusing to bind a second session.`;
+          return { ok: false, result: { status: "failed", workspaceSessionId, error: text, isError: true, text } };
+        }
+        wsId = existing.workSessionId;
+        adoptedViaReservation = true;
+      }
+    } catch (error) {
+      const text = `Cannot read the initial-dispatch reservation: ${error instanceof Error ? error.message : String(error)}`;
+      return { ok: false, result: { status: "failed", workspaceSessionId, error: text, isError: true, text } };
+    }
+  }
+
+  let attachedReviewRoute: Awaited<ReturnType<typeof attachReviewRoute>> | undefined;
+  if (!wsId) {
+    const taskKind = input.taskKind ?? classifyWorkSessionTaskKind(task);
+    const taskContract = buildWorkSessionTaskContract(task, {
+      taskKind,
+      requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.id ?? c.description),
+    });
+    const created = config.workSessions.create({
+      workspaceSessionId,
+      submittedBy: input.submittedBy ?? "webui",
+      title: task.slice(0, 80),
+      completionPolicy: effectiveCompletionPolicy,
+      workflowMode: effectiveWorkflowMode,
+      ownerContextId: liveOwnerContextId(config) ?? config.principalId,
+      principalId: livePrincipalId(config),
+      taskKind,
+      taskContract,
+    });
+    wsId = created.id;
+    createdSessionForDispatch = true;
+    if (config.db) {
+      const taskSha256 = createHash("sha256").update(task, "utf8").digest("hex");
+      try {
+        config.db.sqlite.prepare(`
+          update work_sessions
+             set task_text = coalesce(task_text, ?),
+                 task_sha256 = coalesce(task_sha256, ?),
+                 root_work_session_id = coalesce(root_work_session_id, id)
+           where id = ?
+        `).run(task, taskSha256, wsId);
+      } catch { /* ignore on pre-v146 test fixtures */ }
+    }
+    if (reviewRoutePlan) {
+      try {
+        attachedReviewRoute = await attachReviewRoute(config, wsId, reviewRoutePlan);
+      } catch (error) {
+        config.workSessions.updateStatus(wsId, "cancelled");
+        const text = `Failed to attach review route before worker dispatch: ${error instanceof Error ? error.message : String(error)}`;
+        return { ok: false, result: { status: "failed", workspaceSessionId, error: text, isError: true, text } };
+      }
+    }
+    if (reservationKey && reservationFingerprint) {
+      try {
+        const bound = config.agentRegistry.bindInitialDispatchReservation({
+          reservationKey,
+          workSessionId: wsId,
+          taskFingerprint: reservationFingerprint,
+        });
+        if (bound.workSessionId !== wsId) {
+          config.workSessions.updateStatus(wsId, "cancelled");
+          wsId = bound.workSessionId;
+          createdSessionForDispatch = false;
+        }
+      } catch (error) {
+        config.workSessions.updateStatus(wsId, "cancelled");
+        const text = error instanceof Error ? error.message : String(error);
+        return { ok: false, result: { status: "failed", workspaceSessionId, error: text, isError: true, text } };
+      }
+    }
+  } else {
+    const existing = config.workSessions.get(wsId);
+    if (!existing) {
+      const text = `Unknown work session: ${wsId}.`;
+      return { ok: false, result: { status: "failed", workspaceSessionId, error: text, isError: true, text } };
+    }
+    const access = requireWorkSessionRead(config, existing.id);
+    if (access) {
+      const text = access.content?.[0]?.text ?? `Forbidden: work-session read for ${wsId}.`;
+      return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
+    }
+    if (existing.workspaceSessionId !== workspaceSessionId) {
+      const text = `Work session ${wsId} belongs to a different workspace (${existing.workspaceSessionId}), not ${workspaceSessionId}.`;
+      return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
+    }
+    const latestRun = config.agentRegistry.getRunByWorkSessionId(wsId);
+    const freshUndispatchedSession = existing.status === "in_progress" && !existing.latestSubmission && !latestRun;
+    if (!input.allowNonReviewSessionReuse) {
+      if (!adoptedViaReservation && !freshUndispatchedSession && !["changes_requested", "resuming"].includes(existing.status)) {
+        const text = `Work session ${wsId} is ${existing.status}; dispatch requires a fresh undispatched session or an explicit changes_requested/resuming handoff.`;
+        return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
+      }
+      if (existing.completionPolicy !== "webui_approval_required") {
+        const text = `Work session ${wsId} does not use webui_approval_required; WebUI dispatch requires review.`;
+        return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
+      }
+    } else if (["approved", "rejected", "cancelled", "failed", "failed_protocol"].includes(existing.status)) {
+      const text = `Work session ${wsId} is ${existing.status}; dispatch requires a non-terminal session.`;
+      return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
+    }
+    if (reviewRoutePlan && !adoptedViaReservation) {
+      try {
+        attachedReviewRoute = await attachReviewRoute(config, wsId, reviewRoutePlan);
+      } catch (error) {
+        const text = `Failed to attach review route before worker dispatch: ${error instanceof Error ? error.message : String(error)}`;
+        return { ok: false, result: { status: "failed", workspaceSessionId, error: text, isError: true, text } };
+      }
+    }
+  }
+  return {
+    ok: true,
+    workSessionId: wsId,
+    createdSessionForDispatch,
+    attachedReviewRoute,
+  };
+}
+
+export interface AdmitCanonicalDelegatedWorkSessionDeps {
+  db: DatabaseHandle;
+  workSessions: WorkSessionManager;
+  participants: ParticipantStore;
+  eventStore: EventStore;
+  agentRegistry?: AgentRegistryManager;
+}
+
+export interface AdmitCanonicalDelegatedWorkSessionInput {
+  parentWorkSessionId: string;
+  rootWorkSessionId: string;
+  workspaceSessionId: string;
+  delegationDepth: number;
+  delegatingParticipantId?: string;
+  delegatingPrincipalId?: string;
+  ownerContextId?: string;
+  targetParticipant: ParticipantRecord;
+  task: string;
+  taskSha256: string;
+  completionPolicy: "agent_completion" | "webui_approval_required";
+  budget: DelegationBudget;
+  childRuntimeMs: number;
+  rootDeadlineAt: string;
+  effectiveDeadlineAt: string;
+  maxConcurrentSubtasks: number;
+  baselineSnapshotKind?: string;
+  baselineSnapshotRef?: string;
+  idempotencyKey?: string;
+  principalAuthorizedWorkspaceIds?: ReadonlySet<string>;
+}
+
+export interface AdmitCanonicalDelegatedWorkSessionResult {
+  childWorkSessionId: string;
+  claim: ParticipantTaskClaim;
+  runId?: string;
+  dispatchAttemptId?: string;
+}
+
+/**
+ * Canonical delegated participant work-session admission (F-026).
+ * Must be invoked inside an active SQLite transaction owned by the caller so
+ * budget checks + work-session admission + run/attempt + claim insertion are
+ * strictly atomic against concurrent delegations.
+ */
+export function admitCanonicalDelegatedWorkSession(
+  deps: AdmitCanonicalDelegatedWorkSessionDeps,
+  input: AdmitCanonicalDelegatedWorkSessionInput,
+): AdmitCanonicalDelegatedWorkSessionResult {
+  const child = deps.workSessions.create({
+    workspaceSessionId: input.workspaceSessionId,
+    submittedBy: input.delegatingParticipantId
+      ? `participant:${input.delegatingParticipantId}`
+      : (input.delegatingPrincipalId ?? "reviewer"),
+    title: input.task.slice(0, 80),
+    completionPolicy: input.completionPolicy,
+    workflowMode: "kontrol_enforced",
+    ownerContextId: input.ownerContextId,
+    principalId: input.delegatingPrincipalId,
+  });
+
+  deps.db.sqlite.prepare(`
+    update work_sessions
+       set parent_work_session_id = ?,
+           root_work_session_id = ?,
+           delegation_depth = ?,
+           delegating_participant_id = ?,
+           assigned_participant_id = ?,
+           delegation_budget_json = ?,
+           delegation_runtime_budget_ms = ?,
+           root_deadline_at = ?,
+           max_concurrent_subtasks = ?,
+           task_text = ?,
+           task_sha256 = ?,
+           baseline_snapshot_kind = ?,
+           baseline_snapshot_ref = ?
+     where id = ?
+  `).run(
+    input.parentWorkSessionId,
+    input.rootWorkSessionId,
+    input.delegationDepth,
+    input.delegatingParticipantId ?? null,
+    input.targetParticipant.participantId,
+    JSON.stringify(input.budget),
+    input.childRuntimeMs,
+    input.rootDeadlineAt,
+    input.maxConcurrentSubtasks,
+    input.task,
+    input.taskSha256,
+    input.baselineSnapshotKind ?? null,
+    input.baselineSnapshotRef ?? null,
+    child.id,
+  );
+
+  let runId: string | undefined;
+  let dispatchAttemptId: string | undefined;
+  if (deps.agentRegistry) {
+    const run = deps.agentRegistry.createRun({
+      agentId: input.targetParticipant.acpAgentId ?? input.targetParticipant.participantId,
+      agentName: input.targetParticipant.displayName,
+      workSessionId: child.id,
+      workspaceSessionId: input.workspaceSessionId,
+      inputPreview: input.task.slice(0, 160),
+      inputTask: input.task,
+    });
+    runId = run.runId;
+    dispatchAttemptId = input.idempotencyKey
+      ? `pdisp_${input.idempotencyKey}_${randomUUID().slice(0, 6)}`
+      : `pdisp_${randomUUID()}`;
+    deps.agentRegistry.beginDispatchAttempt({
+      key: dispatchAttemptId,
+      runId: run.runId,
+      agentId: input.targetParticipant.acpAgentId ?? input.targetParticipant.participantId,
+      attemptNumber: 1,
+    });
+  }
+
+  const claim = deps.participants.assignWorkSession({
+    workSessionId: child.id,
+    participantId: input.targetParticipant.participantId,
+    runId,
+    dispatchAttemptId,
+    deadlineAt: input.effectiveDeadlineAt,
+    idempotencyKey: input.idempotencyKey,
+    principalAuthorizedWorkspaceIds: input.principalAuthorizedWorkspaceIds,
+  });
+
+  deps.eventStore.appendEvent({
+    type: "participant.subtask.delegated",
+    sessionId: input.parentWorkSessionId,
+    payload: {
+      parentWorkSessionId: input.parentWorkSessionId,
+      rootWorkSessionId: input.rootWorkSessionId,
+      childWorkSessionId: child.id,
+      assignmentId: claim.assignmentId,
+      delegationDepth: input.delegationDepth,
+      delegatingParticipantId: input.delegatingParticipantId,
+      assignedParticipantId: input.targetParticipant.participantId,
+      taskSha256: input.taskSha256,
+      completionPolicy: input.completionPolicy,
+      rootDeadlineAt: input.rootDeadlineAt,
+      deadlineAt: input.effectiveDeadlineAt,
+      budget: input.budget,
+    },
+  });
+
+  return {
+    childWorkSessionId: child.id,
+    claim,
+    runId,
+    dispatchAttemptId,
+  };
+}

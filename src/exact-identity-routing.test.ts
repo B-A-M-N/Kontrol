@@ -615,14 +615,40 @@ try {
         resetDb.close();
       }
       // Background settler transitions the newly queued message to its exact
-      // production settled state (`feedback_committed` for review prompt,
-      // `settled` for agent message & supervisor decision).
+      // production settled state AND persists the matching immutable
+      // `delivery_settlement_commits` provenance row (Section 8).
       const targetStatus = proto === "kontrol.review-browser-prompt.v1" ? "feedback_committed" : "settled";
       const settler = setInterval(() => {
         const sdb = openDatabase(stateDir);
         try {
-          sdb.sqlite.prepare("update review_thread_messages set status = ?, revision = revision + 1 where status = 'queued'")
-            .run(targetStatus);
+          const queuedRows = sdb.sqlite.prepare(`
+            select m.id as messageId, m.handoff_id as handoffId, t.route_id as routeId, t.route_epoch as routeEpoch, t.work_session_id as workSessionId
+              from review_thread_messages m
+              join review_threads t on t.id = m.thread_id
+             where m.status = 'queued'
+          `).all() as Array<{ messageId: string; handoffId: string; routeId: string; routeEpoch: number; workSessionId: string }>;
+          for (const row of queuedRows) {
+            sdb.sqlite.prepare(`
+              insert or ignore into delivery_settlement_commits (
+                delivery_id, protocol, authority_kind, principal_id, connector_identity,
+                provider, settlement_mode, normalized_request_sha256, resource_id,
+                work_session_id, route_id, route_epoch, outcome_id, result_json, committed_at
+              ) values (?, ?, 'delivery_scoped_client', 'test-reviewer', 'test-connector', 'chatgpt', 'delivery_scoped_client', ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(
+              `deliv_${row.messageId}`,
+              proto,
+              "a".repeat(64),
+              row.handoffId,
+              row.workSessionId,
+              row.routeId,
+              row.routeEpoch,
+              `outcome_${row.messageId}`,
+              JSON.stringify({ ok: true }),
+              new Date().toISOString(),
+            );
+            sdb.sqlite.prepare("update review_thread_messages set status = ?, revision = revision + 1 where id = ? and status = 'queued'")
+              .run(targetStatus, row.messageId);
+          }
         } finally {
           sdb.close();
         }

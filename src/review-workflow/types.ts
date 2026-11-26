@@ -1,0 +1,256 @@
+/**
+ * Shared types, constants, error class, and action-class validation for
+ * the authoritative Kontrol review workflow.
+ */
+import { z } from "zod/v4";
+import type { AgentRegistryManager } from "../acp-registry.js";
+import type { CheckpointCoverage } from "../checkpoint-coverage.js";
+import type { ContinuationManager } from "../continuation.js";
+import type { DatabaseHandle } from "../db/client.js";
+import type { DispatchOutbox } from "../dispatch-outbox.js";
+import type { MissionLedger } from "../mission-ledger.js";
+import type { ReviewCheckpointManager, ReviewFile, WorkspaceSnapshotKind } from "../review-checkpoints.js";
+import type { ReviewRouteStore } from "../review-handoff/route-store.js";
+import type { ReviewerJobStore } from "../review-thread/reviewer-job-store.js";
+import type { SupervisorRuns } from "../supervisor-runs.js";
+import type { SupervisorActorKind } from "../supervisor/action-authority.js";
+import type { PreparedWorkSessionHandoff } from "../work-session-handoff/service.js";
+import type { WorkspaceRegistry } from "../workspaces.js";
+
+export type WorkflowVerdict = "approve" | "changes_requested" | "reject";
+
+export const TERMINAL_STATUSES = new Set([
+  "approved",
+  "rejected",
+  "cancelled",
+  "failed",
+  "failed_protocol",
+]);
+
+export const SUBMITTABLE_STATUSES = new Set([
+  "in_progress",
+  "changes_requested",
+  "resuming",
+]);
+
+export class WorkflowError extends Error {
+  constructor(
+    message: string,
+    public readonly code:
+      | "not_found"
+      | "terminal"
+      | "conflict"
+      | "bad_request"
+      | "not_pending"
+      | "review_round_limit"
+      | "stale_submission"
+      | "server_error",
+    public readonly httpStatus: number = 400,
+  ) {
+    super(message);
+    this.name = "WorkflowError";
+  }
+}
+
+export interface SubmitForReviewProducerClaim {
+  runId: string;
+  attemptNumber?: number;
+  agentId?: string;
+  dispatchIdempotencyKey?: string;
+  executionIdentitySha256?: string;
+}
+
+export interface SubmitForReviewInput {
+  workSessionId: string;
+  diff?: string;
+  message?: string;
+  summaryJson?: string;
+  files?: number;
+  changedFiles?: ReviewFile[];
+  additions?: number;
+  removals?: number;
+  diffSha256?: string;
+  snapshotKind?: WorkspaceSnapshotKind;
+  snapshotRef?: string;
+  /** @deprecated Legacy Git projection retained for old clients. */
+  snapshotCommit?: string;
+  invocationOrigin?: "worker" | "client" | "review_barrier";
+  producer?: SubmitForReviewProducerClaim;
+}
+
+export interface SubmitForReviewResult {
+  submissionId: string;
+  submissionNumber: number;
+  diffSha256?: string;
+  reviewEpoch: number;
+  status: string;
+  runId?: string;
+  coverageStatus: CheckpointCoverage["status"];
+  coverage: CheckpointCoverage;
+  handoffId?: string;
+  handoffStatus?: string;
+  roundNumber?: number;
+  routeLimitReached?: boolean;
+}
+
+export type ReviewInvocationOrigin = "authenticated_reviewer" | "internal_supervisor";
+
+export interface ProvideFeedbackInput {
+  sessionId: string;
+  submissionId: string;
+  diffSha256?: string;
+  reviewEpoch?: number;
+  verdict: WorkflowVerdict;
+  comments?: string;
+  requiredActions?: string[];
+  allowedNextActions?: string[];
+  reviewerId?: string;
+  invocationOrigin: ReviewInvocationOrigin;
+  reviewerOwnerContextId?: string;
+  reviewerPrincipalId?: string;
+  reviewerParticipantId?: string;
+  actorKind?: SupervisorActorKind;
+  completionReportSha256?: string;
+  acceptIncompleteCoverage?: boolean;
+  preparedHandoff?: PreparedWorkSessionHandoff;
+  onBeforeCommit?: (committed: {
+    feedbackId: string;
+    status: string;
+    verdict: WorkflowVerdict;
+    submissionId: string;
+    handoffId?: string;
+    routeId?: string;
+    routeEpoch?: number;
+    workerHandoff?: ProvideFeedbackResult["workerHandoff"];
+  }) => void;
+}
+
+export interface ProvideFeedbackResult {
+  status: string;
+  verdict: WorkflowVerdict;
+  submissionId: string;
+  runId?: string;
+  continuationId?: string;
+  feedbackEventId?: string;
+  handoffId?: string;
+  handoffRevision?: number;
+  handoffStatus?: string;
+  workerHandoff?: {
+    fromAgent?: string;
+    toAgent: string;
+    toAgentId?: string;
+    status: "requested" | "unchanged";
+    transferId?: string;
+  };
+}
+
+export interface ReassessUnknownProvenanceInput {
+  sessionId: string;
+  snapshotKind: WorkspaceSnapshotKind;
+  snapshotRef: string;
+  reason: string;
+  invocationOrigin: ReviewInvocationOrigin;
+  reviewerPrincipalId?: string;
+  reviewerOwnerContextId?: string;
+}
+
+export interface ReassessUnknownProvenanceResult {
+  reassessmentId: string;
+  operationIds: string[];
+  coverageStatus: CheckpointCoverage["status"];
+  coverage: CheckpointCoverage;
+}
+
+export interface CancelSessionInput {
+  sessionId: string;
+  reason?: string;
+  adapterEvent?: {
+    id: string;
+    runId: string;
+    remoteRunId: string;
+    attemptNumber: number;
+    dispatchIdempotencyKey: string;
+  };
+}
+
+export interface AcknowledgeParticipantCancellationInput {
+  sessionId: string;
+  participantId: string;
+  assignmentId: string;
+  executionGeneration: number;
+  cancellationIntentId: string;
+  terminationReceiptId: string;
+  reason?: string;
+}
+
+export interface AcknowledgeParticipantCancellationResult {
+  status: string;
+  alreadyCommitted: boolean;
+  cancellationIntentId: string;
+  terminationReceiptId: string;
+  assignmentId: string;
+  executionGeneration: number;
+}
+
+export interface ReviewWorkflowService {
+  submitForReview(input: SubmitForReviewInput): Promise<SubmitForReviewResult>;
+  provideFeedback(input: ProvideFeedbackInput): Promise<ProvideFeedbackResult>;
+  reassessUnknownProvenance(input: ReassessUnknownProvenanceInput): Promise<ReassessUnknownProvenanceResult>;
+  cancelSession(input: CancelSessionInput): { status: string };
+  finalizeCancellation(input: CancelSessionInput): { status: string };
+  reconcileCancellationIntents?(parentWorkSessionId?: string): number;
+  acknowledgeParticipantCancellation?(
+    input: AcknowledgeParticipantCancellationInput,
+  ): AcknowledgeParticipantCancellationResult;
+}
+
+export interface ReviewWorkflowDeps {
+  workSessions: any;
+  eventStore: any;
+  continuationManager: ContinuationManager;
+  agentRegistry: AgentRegistryManager;
+  db: DatabaseHandle;
+  workspaces?: WorkspaceRegistry;
+  reviewCheckpoints?: ReviewCheckpointManager;
+  missionLedger?: MissionLedger;
+  supervisorRuns?: SupervisorRuns;
+  dispatchOutbox?: DispatchOutbox;
+  reviewRoutes?: ReviewRouteStore;
+  interruptWorkSessionForCorrection?: (workSessionId: string) => Promise<void>;
+  reviewBrowserJobs?: ReviewerJobStore;
+  onBrowserTargetsSettled?: (targets: Array<{ profileId: string; targetId: string }>) => Promise<void>;
+}
+
+export const VALID_ACTION_CLASSES = [
+  "read_files",
+  "edit_files",
+  "run_commands",
+  "resubmit",
+  "await_feedback",
+  "cancel",
+] as const;
+
+const allowedNextActionsSchema = z.array(z.enum(VALID_ACTION_CLASSES)).optional();
+
+export const DEFAULT_CHANGES_REQUESTED_ACTIONS: string[] = [
+  "read_files",
+  "edit_files",
+  "run_commands",
+  "resubmit",
+  "await_feedback",
+  "cancel",
+];
+
+export function validateAllowedNextActions(actions: string[] | undefined): void {
+  if (actions === undefined) return;
+  const parsed = allowedNextActionsSchema.safeParse(actions);
+  if (!parsed.success) {
+    throw new WorkflowError("allowedNextActions contains an invalid action class.", "bad_request", 400);
+  }
+}
+
+export function resolveAllowedNextActions(input: ProvideFeedbackInput): string[] | undefined {
+  if (input.allowedNextActions !== undefined) return input.allowedNextActions;
+  if (input.verdict === "changes_requested") return DEFAULT_CHANGES_REQUESTED_ACTIONS;
+  return undefined;
+}

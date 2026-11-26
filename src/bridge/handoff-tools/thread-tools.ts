@@ -9,6 +9,8 @@ import { z } from "zod/v4";
 import type { BridgeConfig } from "../context.js";
 import { registerMutationAppTool } from "../app-tool.js";
 import { forbidden, isReviewer, reviewerThreadContextId, requireWorkSessionMutation } from "../shared.js";
+import { authorizeParticipantReviewTool } from "../review-participant-guard.js";
+import { authorizeParticipantOperation } from "../../participants/authorization-service.js";
 import { reviewBrowserTurnResolutions, reviewBrowserTurns, reviewThreadMessages } from "../../db/schema.js";
 import { ReviewerContextStore } from "../../mcp/context-authority.js";
 import { workspaceAppRenderToolMeta } from "../../workspace-app-resource.js";
@@ -170,7 +172,27 @@ export function registerThreadTools(server: McpServer, config: BridgeConfig): vo
       annotations: { readOnlyHint: false },
     },
     async ({ activationSecret, hostKind, hostConversationId }: { activationSecret: string; hostKind?: "chatgpt" | "kontrol_ui" | "external"; hostConversationId?: string }) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "activate_review_thread");
+      if (config.connectionContext?.participantAuthError) {
+        return {
+          content: [{ type: "text" as const, text: `Forbidden: participant transport authentication failed (${config.connectionContext.participantAuthError}).` }],
+          isError: true,
+        };
+      }
+      const isParticipantCaller = Boolean(config.connectionContext?.authenticatedParticipant && config.db);
+      if (isParticipantCaller) {
+        const preAuth = authorizeParticipantOperation({
+          db: config.db!,
+          workspaces: config.workspaces,
+          connectionContext: config.connectionContext,
+          operation: "invoke_tool",
+          toolName: "activate_review_thread",
+        });
+        if (!preAuth.allowed) {
+          return { content: [{ type: "text" as const, text: preAuth.reason }], isError: true };
+        }
+      } else if (!isReviewer(config.principalRole)) {
+        return forbidden(config.principalRole, "activate_review_thread");
+      }
       if (!config.reviewThreads) return { content: [{ type: "text" as const, text: "Review thread storage is unavailable." }], isError: true };
       if (config.connectionContext?.reviewerContextDenialReason) {
         return { content: [{ type: "text" as const, text: `Review thread context denied: ${config.connectionContext.reviewerContextDenialReason}.` }], isError: true };
@@ -181,6 +203,12 @@ export function registerThreadTools(server: McpServer, config: BridgeConfig): vo
         const principalId = config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
         const target = config.reviewThreads.getActivationTarget({ activationSecret, principalId });
         if (!target) throw new Error("Review thread activation is invalid, expired, or already consumed.");
+        if (isParticipantCaller) {
+          const participantAuth = authorizeParticipantReviewTool(config, target.workSessionId, "activate_review_thread");
+          if (!participantAuth.ok) {
+            return { content: [{ type: "text" as const, text: participantAuth.message }], isError: true };
+          }
+        }
         if (!contextId) {
           if (!config.db || !config.connectionContext?.authenticatedPrincipalId) {
             return { content: [{ type: "text" as const, text: "A server-issued authenticated MCP reviewer session or principal is required to activate this thread." }], isError: true };

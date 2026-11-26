@@ -1,13 +1,19 @@
 /**
- * DatabaseIntegrityMonitor: the out-of-process PRAGMA quick_check diagnostic.
+ * DatabaseIntegrityMonitor: true out-of-process PRAGMA quick_check diagnostic.
  *
- * Extracted verbatim from server.ts's createServer closure (P0 refactor). The
- * monitor owns its state, deadline timer and worker lifecycle; createServer
- * consumes `integrity.state` for /diagnostics and calls `integrity.stop()` on
- * shutdown.
+ * IMPORTANT (Linux POSIX fcntl WAL-lock safety):
+ * SQLite WAL shared-memory locks (`-shm`) use POSIX `fcntl` byte-range locks,
+ * which the Linux kernel binds per-PID and releases across ALL open descriptors
+ * to the same inode whenever ANY descriptor to that file closes in the same PID.
+ * Running a second SQLite connection in a `worker_threads.Worker` (same PID as
+ * `kontrol-core`) drops the main server's WAL locks when the worker closes,
+ * allowing external CLI processes to checkpoint and unlink `-wal`/`-shm` out
+ * from under the live server. Running in a forked child process gives the
+ * diagnostic its own PID and completely isolates its POSIX lock table.
  */
+import { fork, type ChildProcess } from "node:child_process";
 import { performance } from "node:perf_hooks";
-import { Worker } from "node:worker_threads";
+import { fileURLToPath } from "node:url";
 import type { ServerConfig } from "../config.js";
 import { databasePath } from "../db/client.js";
 
@@ -31,34 +37,52 @@ export function createDatabaseIntegrityMonitor(config: ServerConfig) {
     durationMs: 0,
     timedOut: false,
   };
-  let integrityWorker: Worker | undefined;
-  // Keep the single-flight guard set until a timed-out worker has actually
-  // terminated. Clearing only the worker reference in the timeout callback
-  // would let a short test interval (or an unusually fast maintenance timer)
-  // overlap a still-running diagnostic worker.
+  let integrityChild: ChildProcess | undefined;
+  // Keep the single-flight guard set until a timed-out child has actually exited.
   let integrityScanActive = false;
+
+  const terminateChild = (child: ChildProcess): Promise<void> =>
+    new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* already exited */ }
+        resolve();
+      }, 400);
+      timer.unref?.();
+      child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      try { child.kill("SIGTERM"); } catch {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+
   const refreshDatabaseIntegrity = (): void => {
-    // A slow read-only scan is diagnostic work. Never queue a second scan or
-    // execute it in the serving isolate while the previous one is running.
     if (integrityScanActive) return;
     const startedAt = performance.now();
-    const workerModule = import.meta.url.endsWith(".ts")
+    const isTs = import.meta.url.endsWith(".ts");
+    const workerModule = isTs
       ? "../database-integrity-worker.ts"
       : "../database-integrity-worker.js";
-    let worker: Worker;
+    const modulePath = fileURLToPath(new URL(workerModule, import.meta.url));
+    let child: ChildProcess;
     try {
-      worker = new Worker(new URL(workerModule, import.meta.url), {
-        workerData: {
-          databasePath: databasePath(config.stateDir),
-          // P0.3: config-injected test hook, not an ambient env read.
-          delayMs: config.integrityTestDelayMs ?? 0,
+      child = fork(modulePath, [], {
+        stdio: ["ignore", "ignore", "ignore", "ipc"],
+        execArgv: isTs ? process.execArgv : [],
+        env: {
+          PATH: process.env.PATH ?? "",
+          KONTROL_INTEGRITY_DB_PATH: databasePath(config.stateDir),
+          KONTROL_INTEGRITY_DELAY_MS: String(config.integrityTestDelayMs ?? 0),
         },
       });
+      child.unref();
     } catch (error) {
-      // Worker construction can fail synchronously (for example when a
-      // packaged worker artifact is missing or the runtime rejects its
-      // module options). Integrity is diagnostic work: record the degraded
-      // result and keep server construction/serving independent of it.
       databaseIntegrity.ok = false;
       databaseIntegrity.status = "degraded";
       databaseIntegrity.detail = error instanceof Error ? error.message : String(error);
@@ -69,9 +93,9 @@ export function createDatabaseIntegrityMonitor(config: ServerConfig) {
       return;
     }
     integrityScanActive = true;
-    integrityWorker = worker;
+    integrityChild = child;
     const releaseScan = (): void => {
-      if (integrityWorker === worker) integrityWorker = undefined;
+      if (integrityChild === child) integrityChild = undefined;
       integrityScanActive = false;
     };
     let settled = false;
@@ -95,50 +119,44 @@ export function createDatabaseIntegrityMonitor(config: ServerConfig) {
         durationMs: INTEGRITY_DEADLINE_MS,
         timedOut: true,
       });
-      void worker.terminate().finally(releaseScan);
+      void terminateChild(child).finally(releaseScan);
     }, INTEGRITY_DEADLINE_MS);
     deadline.unref?.();
-    worker.once("message", (result: { ok?: boolean; detail?: string; durationMs?: number }) => {
+    child.once("message", (raw: unknown) => {
       clearTimeout(deadline);
+      const result = (raw && typeof raw === "object" ? raw : {}) as { ok?: boolean; detail?: string; durationMs?: number };
       finish({
         ok: result.ok === true,
         detail: result.detail ?? "quick_check returned no result",
         durationMs: result.durationMs,
       });
     });
-    worker.once("error", (error) => {
+    child.once("error", (error) => {
       clearTimeout(deadline);
       finish({ ok: false, detail: error instanceof Error ? error.message : String(error) });
-      void worker.terminate().finally(releaseScan);
+      void terminateChild(child).finally(releaseScan);
     });
-    worker.once("exit", (code) => {
+    child.once("exit", (code) => {
       clearTimeout(deadline);
       if (!settled) finish({ ok: false, detail: `integrity worker exited without a result (code ${code})` });
       releaseScan();
     });
   };
-  // Start asynchronously after construction. The initial server bind and all
-  // liveness/readiness routes remain available while this diagnostic runs.
+
   refreshDatabaseIntegrity();
   const databaseIntegrityTimer = setInterval(refreshDatabaseIntegrity, INTEGRITY_INTERVAL_MS);
   databaseIntegrityTimer.unref?.();
 
-  /** Stop the monitor: clear the timer and terminate a live scan worker. */
+  /** Stop the monitor: clear the timer and terminate a live scan child. */
   async function stop(): Promise<void> {
     clearInterval(databaseIntegrityTimer);
-    if (integrityWorker) {
-      const worker = integrityWorker;
-      integrityWorker = undefined;
+    if (integrityChild) {
+      const child = integrityChild;
+      integrityChild = undefined;
       integrityScanActive = false;
-      worker.removeAllListeners();
-      // A failed bind must not wait indefinitely for a diagnostic worker that
-      // is still loading a packaged/tsx module. Stop waiting after a short
-      // cleanup bound and unref the worker so the failed server can exit.
-      worker.unref?.();
-      await Promise.race([
-        worker.terminate().catch(() => undefined),
-        new Promise<void>((resolve) => setTimeout(resolve, 500)),
-      ]);
+      child.removeAllListeners();
+      child.unref();
+      await terminateChild(child);
     }
   }
 

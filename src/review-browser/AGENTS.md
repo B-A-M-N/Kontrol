@@ -42,7 +42,7 @@ Review workflow stores own submissions, reviewer claims, and verdict authority. 
   review verdict or commits feedback. Any future authorized model-API reviewer
   remains a separate transport with the same durable review authority layer.
 - Browser turn dispatch wakes from post-commit outbox notifications and reconciles pending rows once at startup. Delayed retries use one timer for the next eligible deadline; there is no recurring outbox or page-generation poll.
-- Visible prompt acceptance is transport evidence only. The browser attempt remains active until authenticated feedback commits through the review workflow.
+- Visible prompt acceptance is transport evidence only and requires positive DOM user-message observation (`acceptanceEvidence`), never URL navigation alone. Turn submission is two-stage (`prepareTurnDraft` → `draft_prepared`, then `dispatchPreparedDraft` → `submission_dispatched` → `submission_accepted`); foreign nonempty drafts and pre-send ambiguity fence as `blocked_browser` while preserving the draft and tab, whereas unconfirmed post-click sends fence as `uncertain`. The browser attempt remains active until authenticated feedback commits through the review workflow.
 - Restoration attaches a fresh CDP session per call. That session becomes the durable binding only after a successful thread-revision commit; every other `restoreThread` exit path detaches exactly the session it created, and only a strictly-older superseded binding is disposed on success. Committed (durable) and newer bindings are never detached.
 - Reviewer profile and binding controls are reviewer-only MCP tools. Do not create a reviewer dashboard; human approval remains in the existing Approval Center.
 

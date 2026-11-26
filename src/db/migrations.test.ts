@@ -13,9 +13,19 @@ sqlite.pragma("foreign_keys = ON");
 try {
   migrateDatabase(sqlite);
   const schemaContract = inspectDatabaseSchemaContract(sqlite);
-  assert.equal(schemaContract.expectedTableCount, 63, "schema contract covers all Drizzle table mappings, including delivery_settlement_commits, webui_project_bindings, review_browser_provider_auth, supervisor_decision_inputs, supervisor_model_decisions, reviewer contexts, ownership migrations, and runtime qualification receipts");
+  assert.equal(schemaContract.expectedTableCount, 67, "schema contract covers all Drizzle table mappings, including delivery_settlement_commits, webui_project_bindings, review_browser_provider_auth, supervisor_decision_inputs, supervisor_model_decisions, reviewer contexts, ownership migrations, runtime qualification receipts, participants, participant_task_claims, qualification_runs, and work_session_cancellation_intents");
   assert.deepEqual(schemaContract.missing, [], "all Drizzle tables and columns are present in migrated SQLite");
   assert.equal(schemaContract.appliedVersion, LATEST_SCHEMA_VERSION);
+  assert.ok(
+    (sqlite.prepare("pragma table_info(review_browser_turns)").all() as Array<{ name: string }>)
+      .some((column) => column.name === "delivery_phase"),
+    "v144 browser delivery_phase column is present after migration",
+  );
+  assert.ok(
+    (sqlite.prepare("pragma table_info(work_sessions)").all() as Array<{ name: string }>)
+      .some((column) => column.name === "parent_work_session_id"),
+    "v145 federated delegation lineage column is present after migration",
+  );
   const scheduledTargetColumns = sqlite.prepare("pragma table_info(scheduled_jobs)").all() as Array<{ name: string }>;
   assert.ok(scheduledTargetColumns.some((column) => column.name === "dispatch_target"), "scheduled dispatch target is durable after migration");
   assert.ok(scheduledTargetColumns.some((column) => column.name === "dispatch_peer_id"), "scheduled peer identity is durable after migration");

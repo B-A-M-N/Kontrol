@@ -22,11 +22,12 @@ import type { AgentRegistryManager } from "../acp-registry.js";
 import type { WebUiProjectService } from "../webui-projects/service.js";
 import type { WebUiConversationMode } from "../webui-projects/types.js";
 import type { RuntimeQualificationReceiptStore } from "../qualification/runtime-receipts.js";
-import { deriveWebUiSubjectFingerprint, type WebUiSubjectMaterial } from "../qualification/runtime-qualification.js";
+import { deriveWebUiSubjectFingerprint, normalizeWebUiSubjectMaterial, type WebUiSubjectMaterial } from "../qualification/runtime-qualification.js";
 import type { WebUiToolSurfaceAuthority } from "../webui/tool-surface-authority.js";
 import { resolveWorkspaceProjectIdForSession } from "../webui/review-context-resolver.js";
 import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-registry.js";
 import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
+import { resolveDefaultConversationMode } from "../review-routing/defaults.js";
 import { requestIp } from "../logger.js";
 import { constantTimeStringEqual } from "../mcp/workspace-server.js";
 
@@ -40,6 +41,7 @@ export interface WebUiReadinessControllerDeps {
     provider?: string,
     workspaceSessionId?: string,
     options?: {
+      conversationMode?: WebUiConversationMode;
       settlementMode?: "reviewer_only" | "delivery_scoped_client";
       returnPathPrincipalId?: string;
       connectorIdentity?: string;
@@ -112,17 +114,15 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
     const providerSupportsPinnedBinding = Boolean(providerCaps?.supportsPinnedConversationBinding);
     const providerSupportsPersistentSessionThread = Boolean(providerCaps?.supportsPersistentSessionThread);
 
-    // Effective evaluated mode: honor explicit `?mode=...`, else default to
-    // `persistent_project_thread` only for providers that actually support Project
-    // policy, `persistent_session_thread` for providers that support durable
-    // per-session threads without Project policy (e.g. Gemini), and `isolated_review` otherwise.
+    // Effective evaluated mode: honor explicit `?mode=...`, else consume the
+    // canonical `resolveDefaultConversationMode` policy.
     const evaluatedMode: WebUiConversationMode =
       explicitMode
-      ?? (providerSupportsProjectPolicy
-        ? "persistent_project_thread"
-        : providerSupportsPersistentSessionThread
-          ? "persistent_session_thread"
-          : "isolated_review");
+      ?? resolveDefaultConversationMode({
+        transport: "native_cdp",
+        hasProjectBinding: providerSupportsProjectPolicy,
+        supportsPersistentSessionThread: providerSupportsPersistentSessionThread,
+      });
     const projectPolicyRequired = evaluatedMode === "persistent_project_thread";
 
     const resolved = deps.webuiProjectService.resolveBrowserProfile(undefined, {
@@ -163,6 +163,7 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
     const atLeastOneDispatchableWorker = aliveAgents.some((a) => a.role === "agent" && a.alive);
 
     const webuiSubject = deps.currentWebUiSubjectMaterial(requestedProvider, requestedWorkspaceSessionId, {
+      ...(explicitMode ? { conversationMode: explicitMode } : {}),
       settlementMode: evaluatedSettlementMode,
       ...(evaluatedSettlementMode === "delivery_scoped_client" ? {
         returnPathPrincipalId: toolSurfaceStatus.returnPathIdentity.authenticatedPrincipalId || requestedPrincipalId,
@@ -295,7 +296,7 @@ export function createWebUiReadinessHandler(deps: WebUiReadinessControllerDeps) 
       toolSurfaceAssurance,
       catalogAssurance,
       webuiSubjectFingerprint: webuiSubjectFp,
-      webuiSubject,
+      webuiSubject: normalizeWebUiSubjectMaterial(webuiSubject),
       readinessLayers,
       signals,
       recentDiscoveryDiagnostics: deps.toolSurfaceAuthority.listDiscoveryDiagnostics(),

@@ -18,7 +18,8 @@ export function subjectFingerprint(kind: QualificationKind, subject: Qualificati
 }
 
 export const WEBUI_SUBJECT_KEYS = [
-  "buildId", "toolSurfaceVersion", "provider", "browserProfileId", "browserAuthRevision",
+  "buildId", "toolSurfaceVersion", "provider", "conversationMode", "settlementMode",
+  "returnPathPrincipalId", "connectorIdentity", "browserProfileId", "browserAuthRevision",
   "webuiProjectBindingId", "webuiProjectBindingRevision", "managedContextSha256",
 ] as const;
 
@@ -38,6 +39,7 @@ export interface WebUiSubjectMaterial {
   buildId: string;
   toolSurfaceVersion: string;
   provider?: string;
+  conversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
   settlementMode?: "reviewer_only" | "delivery_scoped_client";
   returnPathPrincipalId?: string;
   connectorIdentity?: string;
@@ -48,14 +50,15 @@ export interface WebUiSubjectMaterial {
   managedContextSha256?: string;
 }
 
-export function deriveWebUiSubjectFingerprint(material: WebUiSubjectMaterial): string {
+export function normalizeWebUiSubjectMaterial(material: WebUiSubjectMaterial): Record<string, string> {
   const settlementMode = material.settlementMode === "delivery_scoped_client"
     ? "delivery_scoped_client"
     : undefined;
-  return subjectFingerprint("webui_round_trip", {
+  const raw: QualificationSubject = {
     buildId: material.buildId,
     toolSurfaceVersion: material.toolSurfaceVersion,
     provider: material.provider?.trim().toLowerCase() || "chatgpt",
+    ...(material.conversationMode ? { conversationMode: material.conversationMode } : {}),
     ...(settlementMode ? { settlementMode } : {}),
     ...(material.returnPathPrincipalId?.trim() ? { returnPathPrincipalId: material.returnPathPrincipalId.trim() } : {}),
     ...(material.connectorIdentity?.trim() ? { connectorIdentity: material.connectorIdentity.trim() } : {}),
@@ -64,7 +67,17 @@ export function deriveWebUiSubjectFingerprint(material: WebUiSubjectMaterial): s
     webuiProjectBindingId: material.webuiProjectBindingId,
     webuiProjectBindingRevision: material.webuiProjectBindingRevision,
     managedContextSha256: material.managedContextSha256,
-  });
+  };
+  return Object.fromEntries(
+    Object.entries(raw)
+      .filter(([, value]) => value !== undefined && value !== null && value !== "")
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([k, v]) => [k, String(v)]),
+  );
+}
+
+export function deriveWebUiSubjectFingerprint(material: WebUiSubjectMaterial): string {
+  return subjectFingerprint("webui_round_trip", normalizeWebUiSubjectMaterial(material));
 }
 
 /** Human-control approval qualification binds to the server build, Workspace
@@ -205,6 +218,10 @@ export function readCurrentWebUiSubjectMaterial(
     buildId: string;
     toolSurfaceVersion: string;
     provider?: string;
+    conversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
+    settlementMode?: "reviewer_only" | "delivery_scoped_client";
+    returnPathPrincipalId?: string;
+    connectorIdentity?: string;
     configuredProfileId?: string;
     workspaceSessionId?: string;
   },
@@ -337,10 +354,18 @@ export function readCurrentWebUiSubjectMaterial(
     // Table may not exist in minimal test fixtures.
   }
 
+  const effectiveSettlementMode = input.settlementMode;
+  const effectiveReturnPathPrincipalId = input.returnPathPrincipalId?.trim() || undefined;
+  const effectiveConnectorIdentity = input.connectorIdentity?.trim() || undefined;
+
   return {
     buildId: input.buildId,
     toolSurfaceVersion: input.toolSurfaceVersion,
     provider,
+    ...(input.conversationMode ? { conversationMode: input.conversationMode } : {}),
+    ...(effectiveSettlementMode ? { settlementMode: effectiveSettlementMode } : {}),
+    ...(effectiveReturnPathPrincipalId ? { returnPathPrincipalId: effectiveReturnPathPrincipalId } : {}),
+    ...(effectiveConnectorIdentity ? { connectorIdentity: effectiveConnectorIdentity } : {}),
     browserProfileId,
     browserAuthRevision,
     webuiProjectBindingId,

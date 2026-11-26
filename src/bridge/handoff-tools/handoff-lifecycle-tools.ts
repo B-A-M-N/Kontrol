@@ -8,6 +8,8 @@ import { z } from "zod/v4";
 import type { BridgeConfig } from "../context.js";
 import { registerMutationAppTool } from "../app-tool.js";
 import { forbidden, isReviewer, reviewClaimContextId, requireWorkSessionRead } from "../shared.js";
+import { authorizeParticipantReviewTool } from "../review-participant-guard.js";
+import { authorizeParticipantOperation } from "../../participants/authorization-service.js";
 import { createReviewPacket } from "../../review-thread/review-packet.js";
 import { resolveWorkerExecutionIdentity } from "../../review-thread/worker-execution-identity.js";
 import {
@@ -43,10 +45,36 @@ export function registerHandoffLifecycleTools(server: McpServer, config: BridgeC
       annotations: { readOnlyHint: false },
     },
     async ({ handoffId, expectedRevision, reviewThreadId, destinationConversationId }: { handoffId: string; expectedRevision: number; reviewThreadId?: string; destinationConversationId?: string }) => {
-      if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "claim_review_handoff");
+      if (config.connectionContext?.participantAuthError) {
+        return {
+          content: [{ type: "text" as const, text: `Forbidden: participant transport authentication failed (${config.connectionContext.participantAuthError}).` }],
+          isError: true,
+        };
+      }
+      const isParticipantCaller = Boolean(config.connectionContext?.authenticatedParticipant && config.db);
+      if (isParticipantCaller) {
+        const preAuth = authorizeParticipantOperation({
+          db: config.db!,
+          workspaces: config.workspaces,
+          connectionContext: config.connectionContext,
+          operation: "invoke_tool",
+          toolName: "claim_review_handoff",
+        });
+        if (!preAuth.allowed) {
+          return { content: [{ type: "text" as const, text: preAuth.reason }], isError: true };
+        }
+      } else if (!isReviewer(config.principalRole)) {
+        return forbidden(config.principalRole, "claim_review_handoff");
+      }
       if (!routes) return { content: [{ type: "text" as const, text: "Review routing is unavailable." }], isError: true };
       const handoff = routes.getHandoffById(handoffId);
       if (!handoff) return { content: [{ type: "text" as const, text: `Unknown handoff: ${handoffId}` }], isError: true };
+      if (isParticipantCaller) {
+        const participantClaimAuth = authorizeParticipantReviewTool(config, handoff.workSessionId, "claim_review_handoff");
+        if (!participantClaimAuth.ok) {
+          return { content: [{ type: "text" as const, text: participantClaimAuth.message }], isError: true };
+        }
+      }
       try {
         const route = routes.getRouteBySession(handoff.workSessionId);
         if (!route) return { content: [{ type: "text" as const, text: "Review route not found for this handoff." }], isError: true };

@@ -349,11 +349,11 @@ try {
   providerRegistry.register({
     provider: "chatgpt",
     capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: true, supportsProjectPolicy: true, supportsPinnedConversationBinding: true },
-  } as unknown as WebUiProviderDriver);
+  } as unknown as WebUiProviderDriver, { allowLegacyStubForTest: true });
   providerRegistry.register({
     provider: "gemini",
     capabilities: { supportsNativeReviewDelivery: true, supportsDeliveryScopedClientSettlement: false, supportsProjectPolicy: true, supportsPinnedConversationBinding: true },
-  } as unknown as WebUiProviderDriver);
+  } as unknown as WebUiProviderDriver, { allowLegacyStubForTest: true });
   const routeStore = createReviewRouteStore(db, { providers: providerRegistry });
   db.db.insert(workSessions).values({
     id: "wsess-gemini-route",
