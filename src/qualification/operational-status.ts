@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { createAgentRegistryManager, type AgentRegistryManager } from "../acp-registry.js";
 import type { DatabaseHandle } from "../db/client.js";
-import { readMcpToolSurface } from "../mcp/tool-names.js";
 import {
   QUALIFICATION_KINDS,
   RuntimeQualificationReceiptStore,
@@ -76,7 +75,8 @@ export interface OperationalQualificationStatus {
 export interface EvaluateOperationalQualificationInput {
   db: DatabaseHandle;
   buildIdentity: string | { buildId: string; workspaceAppBuildId?: string };
-  toolSurfaceVersion?: string;
+  /** Authoritative tool-surface identity; never inferred from the local package. */
+  toolSurfaceVersion: string;
   deploymentProfile?: string;
   defaultConversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
   configuredAgents?: readonly ConfiguredAgentContract[];
@@ -210,7 +210,10 @@ export function evaluateOperationalQualification(
   const workspaceAppBuildId = typeof input.buildIdentity === "string"
     ? undefined
     : input.buildIdentity.workspaceAppBuildId;
-  const toolSurfaceVersion = (input.toolSurfaceVersion ?? "").trim() || readMcpToolSurface().version;
+  const toolSurfaceVersion = input.toolSurfaceVersion.trim();
+  if (!toolSurfaceVersion) {
+    throw new Error("Operational qualification requires an explicit toolSurfaceVersion; refusing a local package-version fallback.");
+  }
 
   const store = new RuntimeQualificationReceiptStore(input.db.db);
   // Derive required kinds BEFORE consulting the live agent registry so any

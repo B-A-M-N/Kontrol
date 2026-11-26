@@ -7,6 +7,7 @@ export interface BuildIdentity {
   gitSha?: string;
   gitDirty?: number;
   buildTimestamp?: string;
+  contentSha256?: string;
   schemaHash?: string;
   schemaVersion?: number;
   minReadableSchemaVersion?: number;

@@ -11,6 +11,8 @@ import {
   prepareQualificationWorkspace,
 } from "./qualification.js";
 import { budgetedConnect, createBudgetedMcpCaller, fetchLiveServerIdentity } from "./qualification/context.js";
+import { resolveQualificationIdentity } from "./qualification/status.js";
+import { evaluateOperationalQualification } from "../qualification/operational-status.js";
 import { createQualificationRunBudget } from "./qualification/deadline-policy.js";
 import { observeDurableFenceEvent } from "./qualification/workflows/cancellation.js";
 import { execFileSync } from "node:child_process";
@@ -307,6 +309,7 @@ try {
   writeFileSync(file, JSON.stringify({
     kind: "reviewed_task_real_agent",
     buildId: "build-test",
+    toolSurfaceVersion: "surface-import-test",
     subjectFingerprint: fp,
     status: "passed",
     provider: "nvidia",
@@ -331,6 +334,7 @@ try {
   writeFileSync(file, JSON.stringify({
     kind: "reviewed_task_real_agent",
     buildId: "build-test",
+    toolSurfaceVersion: "surface-import-test",
     subjectFingerprint: fp,
     status: "passed",
     provider: "nvidia",
@@ -379,4 +383,49 @@ try {
   process.env = previous;
   rmSync(dir, { recursive: true, force: true });
 }
+// K-152-001: live runtime identity is authoritative; local build metadata is corroborating only.
+{
+  const digest = "e".repeat(64);
+  const artifactBuildId = "b0547593722edd5d";
+  const liveSurface = `1.0.4+${digest}`;
+  const active = {
+    artifactPath: "/releases/b0547593722edd5d",
+    buildId: artifactBuildId,
+    source: "live_systemd" as const,
+    stateDir: "/state",
+  };
+  const buildMeta = { version: "1.0.4", buildId: artifactBuildId, contentSha256: "a".repeat(64) };
+  const live = { buildId: artifactBuildId, toolSurfaceVersion: liveSurface, workspaceAppBuildId: "ef2c1aae01a9" };
+
+  const resolved = resolveQualificationIdentity({ args: [], env: {}, active, buildMeta, live });
+  assert.equal(resolved.assessmentMode, "live_authenticated");
+  assert.equal(resolved.identitySource, "authenticated_mcp");
+  assert.equal(resolved.buildId, artifactBuildId);
+  assert.equal(resolved.toolSurfaceVersion, liveSurface, "live identity must win over CLI package version");
+  assert.equal(resolved.workspaceAppBuildId, "ef2c1aae01a9");
+  assert.match(resolved.diagnostics.join(" "), /qualification_identity_mismatch/, "artifact/live surface drift is reported, not silently used for matching");
+
+  const offline = resolveQualificationIdentity({ args: [], env: {}, active, buildMeta });
+  assert.equal(offline.assessmentMode, "offline_artifact");
+  assert.equal(offline.identitySource, "artifact_build_meta");
+  assert.equal(offline.toolSurfaceVersion, `1.0.4+${"a".repeat(64)}`, "offline assessment uses the artifact content digest");
+  assert.match(offline.diagnostics.join(" "), /offline_assessment/);
+
+  const explicit = resolveQualificationIdentity({
+    args: ["--build-id", "candidate-1", "--tool-surface", "surface-explicit"],
+    env: {}, active, buildMeta,
+  });
+  assert.equal(explicit.identitySource, "explicit_override");
+  assert.equal(explicit.toolSurfaceVersion, "surface-explicit");
+  assert.match(explicit.diagnostics.join(" "), /offline_assessment/);
+
+  const db = openDatabase(mkdtempSync(join(tmpdir(), "k152-identity-")));
+  assert.throws(
+    () => evaluateOperationalQualification({ db, buildIdentity: "b", toolSurfaceVersion: "  " }),
+    /explicit toolSurfaceVersion/,
+    "receipt matching must refuse an empty local-surface fallback",
+  );
+  db.close();
+}
+
 console.log("qualification.test.ts: all assertions passed");

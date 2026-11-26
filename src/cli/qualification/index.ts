@@ -4,6 +4,9 @@
 import { runQualifyCancel, runQualifyInspect, runQualifyResolveDraft, runQualifyResume } from "./lifecycle.js";
 import { importQualificationReceipt, listQualificationReceipts } from "./receipt-import.js";
 import { runQualifyStatus } from "./status.js";
+import { flagValue } from "./context.js";
+import { resolveActiveGeneration } from "../../deployment/active-generation.js";
+import { projectReleaseState } from "../../release-states.js";
 import { runQualifyAgentMessage } from "./workflows/agent-message.js";
 import { runQualifyCancellation } from "./workflows/cancellation.js";
 import { runQualifyFederation } from "./workflows/federation.js";
@@ -17,6 +20,7 @@ function usage(): never {
   console.error([
     "Usage:",
     "  kontrol qualify status [--profile <name>] [--provider <chatgpt|gemini|claude>] [--settlement-mode <delivery_scoped_client|reviewer_only>] [--principal-id <id>] [--connector-id <id>] [--reviewed-mode <direct_reviewer|webui_supervised>] [--agent <name>] [--from <agent>] [--to <agent>] [--json]",
+    "  kontrol qualify release-status [--artifact <path>] [--inference-verified] [--runtime-blocker <code>] [--operational-qualified] [--production-accepted] [--json]",
     "  kontrol qualify inspect <workSessionId|routeId> [--json]",
     "  kontrol qualify resolve-draft <workSessionId|routeId> [--attempt <id>] [--draft-sha256 <sha>] [--action <confirmed_draft_removed|confirmed_current_draft_retained>] --evidence <note> [--resume] [--json]",
     "  kontrol qualify resume <workSessionId|routeId> [--timeout-ms <ms>] [--json]",
@@ -60,6 +64,42 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
       console.log("");
       console.log(`  reviewed_task (direct_reviewer)  ${status.reviewedTaskModes.directReviewer.state.toUpperCase()}`);
       console.log(`  reviewed_task (webui_supervised) ${status.reviewedTaskModes.webuiSupervised.state.toUpperCase()}`);
+    }
+    return;
+  }
+  if (sub === "release-status") {
+    // Read-only projection: copy the CLI env without the guarded inheritance idiom.
+    const cliEnv: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env));
+    const active = resolveActiveGeneration({ env: cliEnv });
+    const artifactPath = flagValue(args, "--artifact") ?? active?.artifactPath;
+    if (!artifactPath) throw new Error("release-status requires --artifact or a resolvable active generation");
+    const blockerCodes = args
+      .map((arg, index) => arg === "--runtime-blocker" ? args[index + 1] : undefined)
+      .filter((value): value is string => Boolean(value));
+    const report = projectReleaseState({
+      artifactPath,
+      stateDir: cliEnv.KONTROL_STATE_DIR?.trim() || active?.stateDir || "",
+      env: cliEnv,
+      operationalQualified: args.includes("--operational-qualified"),
+      productionAccepted: args.includes("--production-accepted"),
+      runtimePrerequisites: {
+        inferenceVerified: args.includes("--inference-verified"),
+        blockerCodes,
+      },
+    });
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    console.log(`candidate:              ${report.candidateBuildId}`);
+    console.log(`release state:          ${report.state}`);
+    console.log(`built:                  ${report.gates.built.ok ? "PASS" : "FAIL"}`);
+    console.log(`verified:               ${report.gates.verified.ok ? "PASS" : "FAIL"}`);
+    console.log(`deployment eligible:    ${report.gates.deploymentEligible.ok ? "PASS" : "BLOCKED"}`);
+    console.log(`operational qualified:  ${report.gates.operationalQualified ? "PASS" : "NO"}`);
+    if (report.gates.deploymentEligible.blockers.length > 0) {
+      console.log("");
+      for (const blocker of report.gates.deploymentEligible.blockers) console.log(`  - ${blocker}`);
     }
     return;
   }

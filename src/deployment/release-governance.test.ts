@@ -11,6 +11,11 @@ import {
   type ServicePaths,
 } from "../service.js";
 import { resolveActiveGeneration } from "./active-generation.js";
+import { LATEST_SCHEMA_VERSION } from "../db/migrations.js";
+import { treeContentSha256 } from "../release-integrity.js";
+import { servicePaths } from "../service.js";
+import { writeRollbackCapsule } from "./rollback-capsule.js";
+import { projectReleaseState } from "../release-states.js";
 import { openDatabase } from "../db/client.js";
 import { SqliteWorkspaceStore } from "../workspace-store.js";
 import { createWorkSessionManager } from "../work-sessions.js";
@@ -261,6 +266,96 @@ try {
     workspaceStore.close();
     db.close();
   }
+  // ── K-152-002: deployment eligibility is separate from operational qualification ──
+  const candidatePath = join(dir, "candidate-release");
+  mkdirSync(candidatePath);
+  writeFileSync(join(candidatePath, "cli.js"), "#!/usr/bin/env node\n", { mode: 0o755 });
+  const candidateId = "ccccddddeeeeffff";
+  const baseMeta = {
+    version: "1.0.4",
+    gitSha: "abc123def456",
+    gitDirty: 0,
+    buildId: candidateId,
+    schemaVersion: LATEST_SCHEMA_VERSION,
+    releaseFormatVersion: 5,
+    buildTimestamp: new Date().toISOString(),
+    workspaceAppBuildId: "ef2c1aae01a9",
+  };
+  writeFileSync(join(candidatePath, "build-meta.json"), JSON.stringify(baseMeta));
+  const digest = treeContentSha256(candidatePath);
+  writeFileSync(join(candidatePath, "build-meta.json"), JSON.stringify({ ...baseMeta, contentSha256: digest }));
+
+  const emptyState = join(dir, "release-state-empty");
+  mkdirSync(emptyState);
+  const preliminary = projectReleaseState({ artifactPath: candidatePath, stateDir: emptyState });
+  assert.equal(preliminary.gates.built.ok, true);
+  assert.equal(preliminary.gates.verified.ok, true, `artifact must verify: ${preliminary.gates.verified.blockers.join("; ")}`);
+  assert.equal(preliminary.gates.deploymentEligible.ok, false);
+  assert.match(preliminary.gates.deploymentEligible.blockers.join(" "), /inferenceVerified/);
+  assert.equal(preliminary.state, "VERIFIED", "verified is not deployment eligible until runtime prerequisites pass");
+
+  const qualifiedState = join(dir, "release-state");
+  mkdirSync(qualifiedState);
+  const statePaths = { ...servicePaths(process.env), stateDir: qualifiedState, dataRoot: qualifiedState };
+  const previous = {
+    artifactPath: join(releasesRoot, "previous"),
+    buildId: "oldbuild1234567890",
+    contentSha256: "a".repeat(64),
+    schemaVersion: LATEST_SCHEMA_VERSION,
+    minReadableSchemaVersion: 0,
+    maxReadableSchemaVersion: LATEST_SCHEMA_VERSION,
+    serviceName: "kontrol-core.service",
+    deploymentId: "dep-1",
+    installedAt: new Date().toISOString(),
+  };
+  writeFileSync(join(qualifiedState, "service.json"), JSON.stringify(previous));
+  writeFileSync(join(qualifiedState, "deployment.dep-1.json"), JSON.stringify({
+    deploymentId: "dep-1",
+    operation: "upgrade",
+    stage: "commit",
+    outcome: "committed",
+    updatedAt: new Date().toISOString(),
+    previous,
+  }));
+  writeRollbackCapsule({
+    paths: statePaths,
+    deploymentId: "dep-1",
+    previous,
+    preMutationLiveSchema: LATEST_SCHEMA_VERSION,
+    unitSnapshot: new Map(),
+    environmentSnapshot: null,
+    previousMembers: [],
+    previousEnablement: new Map(),
+  });
+  const eligible = projectReleaseState({
+    artifactPath: candidatePath,
+    stateDir: qualifiedState,
+    runtimePrerequisites: { inferenceVerified: true, schemaContractOk: true },
+  });
+  assert.equal(eligible.gates.deploymentEligible.ok, true, eligible.gates.deploymentEligible.blockers.join("; "));
+  assert.equal(eligible.state, "DEPLOYMENT_ELIGIBLE", "eligible does not require postdeployment receipts");
+  assert.equal(eligible.gates.operationalQualified, false);
+
+  writeFileSync(join(qualifiedState, "service.json"), JSON.stringify({
+    ...previous,
+    buildId: candidateId,
+    artifactPath: candidatePath,
+  }));
+  const deployed = projectReleaseState({
+    artifactPath: candidatePath,
+    stateDir: qualifiedState,
+    runtimePrerequisites: { inferenceVerified: true, schemaContractOk: true },
+  });
+  assert.equal(deployed.gates.deployed, true);
+  assert.equal(deployed.state, "DEPLOYED_UNQUALIFIED");
+  const accepted = projectReleaseState({
+    artifactPath: candidatePath,
+    stateDir: qualifiedState,
+    runtimePrerequisites: { inferenceVerified: true, schemaContractOk: true },
+    operationalQualified: true,
+    productionAccepted: true,
+  });
+  assert.equal(accepted.state, "PRODUCTION_ACCEPTED");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

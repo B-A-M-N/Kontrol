@@ -4,7 +4,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, dirname, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -70,18 +70,32 @@ function getSchemaVersion() {
   }
 }
 
-function getToolSurfaceVersion() {
-  try {
-    const src = readFileSync(join(root, "src/mcp/tool-names.ts"), "utf8");
-    const match = src.match(/MCP_TOOL_SURFACE_VERSION\s*=\s*["']([^"']+)["']/);
-    return match?.[1] || undefined;
-  } catch {
-    return undefined;
+/**
+ * Reuse the same authority the runtime uses: derive the MCP surface identity
+ * from the immutable artifact version + content digest. A static source
+ * declaration is not an identity for a built executable.
+ */
+async function getToolSurfaceVersion(packageVersion, contentSha256) {
+  const runtimeAuthority = await import(pathToFileURL(join(distDir, "mcp/tool-logging.js")).href);
+  if (typeof runtimeAuthority.mcpServerVersionFromBuildMeta !== "function") {
+    throw new Error("Built runtime does not export mcpServerVersionFromBuildMeta; refusing to invent a tool-surface version.");
   }
+  const derived = runtimeAuthority.mcpServerVersionFromBuildMeta({
+    version: packageVersion,
+    contentSha256,
+  });
+  if (!derived) {
+    throw new Error("Unable to derive tool-surface version from build metadata.");
+  }
+  return derived;
 }
 
 const schemaVersion = getSchemaVersion();
-const toolSurfaceVersion = getToolSurfaceVersion();
+const packageVersion = getPackageVersion();
+const contentSha256 = process.env.KONTROL_CONTENT_SHA256;
+const toolSurfaceVersion = contentSha256
+  ? await getToolSurfaceVersion(packageVersion, contentSha256)
+  : packageVersion;
 const releaseFormatVersion = Number(process.env.KONTROL_RELEASE_FORMAT_VERSION || 1);
 const workspaceAppPath = join(distDir, "ui", "workspace-app.html");
 if (!existsSync(workspaceAppPath)) {
@@ -144,7 +158,7 @@ function resolvedRuntimeDependencies() {
 }
 
 const buildMeta = {
-  version: getPackageVersion(),
+  version: packageVersion,
   gitSha: getGitSha(),
   gitDirty: getGitDirty(),
   buildTimestamp: process.env.KONTROL_BUILD_TIMESTAMP || new Date().toISOString(),
@@ -152,7 +166,7 @@ const buildMeta = {
   // provenance. Atomic builds use a separate buildId for the exact immutable
   // release, so metadata from a different source snapshot can never be
   // silently reused for identical output bytes.
-  contentSha256: process.env.KONTROL_CONTENT_SHA256 || undefined,
+  contentSha256: contentSha256 || undefined,
   schemaHash: getSchemaHash(),
   // Older schemas are upgraded in place by the migration chain. Future
   // schemas are rejected fail-closed, so these bounds describe what this
@@ -164,7 +178,7 @@ const buildMeta = {
   releaseFormatVersion,
   workspaceAppBuildId,
   workspaceAppHistory,
-  ...(toolSurfaceVersion ? { toolSurfaceVersion } : {}),
+  toolSurfaceVersion,
   nodeVersion: process.version,
   // Exact runtime-dependency closure of the qualification environment (P0).
   dependencies: resolvedRuntimeDependencies(),

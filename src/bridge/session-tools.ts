@@ -25,7 +25,7 @@ import { evaluateOperationalQualification } from "../qualification/operational-s
 import { resolveQualificationContext } from "../qualification/qualification-context.js";
 import { classifyHistoricalWorkSessionRecovery } from "../work-sessions/historical-recovery.js";
 import { readBuildIdentity } from "../runtime-identity.js";
-import { readMcpToolSurface } from "../mcp/tool-names.js";
+import { mcpServerVersionFromBuildMeta } from "../mcp/tool-logging.js";
 
 export type ReviewerDecisionAction = "approve" | "requestChanges" | "reject";
 
@@ -990,7 +990,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
             const operationalQualification = evaluateOperationalQualification({
               db: config.db,
               buildIdentity: { buildId, workspaceAppBuildId: buildMeta.workspaceAppBuildId },
-              toolSurfaceVersion: buildMeta.toolSurfaceVersion ?? readMcpToolSurface().version,
+              toolSurfaceVersion: mcpServerVersionFromBuildMeta(buildMeta) ?? buildMeta.toolSurfaceVersion ?? "",
               ...qualCtx,
             });
             return { ...base, operationalQualification };

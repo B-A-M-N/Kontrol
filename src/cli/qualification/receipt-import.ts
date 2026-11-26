@@ -22,8 +22,10 @@ import {
   NATIVE_SURFACE_PROTOCOL_VERSION,
   SURFACE_ACTION_SCHEMA_VERSION,
 } from "../../native-surface/index.js";
-import { readMcpServerVersion } from "../../mcp/tool-logging.js";
-import { readMcpToolSurface } from "../../mcp/tool-names.js";
+import { join } from "node:path";
+import { resolveActiveGeneration } from "../../deployment/active-generation.js";
+import { mcpServerVersionFromBuildMeta } from "../../mcp/tool-logging.js";
+import { readBuildIdentity } from "../../runtime-identity.js";
 import { loadQualificationConfig } from "./context.js";
 
 export function recomputeSubjectFingerprintIfBound(
@@ -162,11 +164,18 @@ export function importQualificationReceipt(
   validateQualificationReceiptEvidence(kind, evidence, raw.status, { strict: options?.strict ?? false });
 
   const config = loadQualificationConfig();
+  const active = resolveActiveGeneration({ stateDir: config.stateDir });
+  const buildMeta = active ? readBuildIdentity(join(active.artifactPath, "build-meta.json")) : undefined;
+  const artifactSurface = mcpServerVersionFromBuildMeta(buildMeta ?? {});
   const toolSurfaceVersion = String(
     raw.toolSurfaceVersion
     ?? process.env.KONTROL_TOOL_SURFACE_VERSION
-    ?? readMcpToolSurface().version,
+    ?? artifactSurface
+    ?? "",
   );
+  if (!toolSurfaceVersion) {
+    throw new Error("Receipt import requires an explicit toolSurfaceVersion or an artifact build-meta.json with a content-derived identity.");
+  }
   const recomputed = recomputeSubjectFingerprintIfBound(raw, kind, toolSurfaceVersion);
   const declaredFp = String(raw.subjectFingerprint);
   if (options?.strict && !/^[a-f0-9]{64}$/i.test(declaredFp)) {
@@ -184,7 +193,7 @@ export function importQualificationReceipt(
     const receipt = store.record({
       kind,
       buildId: String(raw.buildId),
-      serverVersion: String(raw.serverVersion ?? readMcpServerVersion()),
+      serverVersion: String(raw.serverVersion ?? toolSurfaceVersion),
       toolSurfaceVersion,
       subjectFingerprint: effectiveFingerprint,
       status: raw.status,
