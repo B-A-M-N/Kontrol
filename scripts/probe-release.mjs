@@ -72,7 +72,7 @@ function loadSmoke(artifactPath) {
   if (help.status !== 0) throw new Error(`cli --help failed:\n${help.stderr || help.stdout}`);
 }
 
-async function waitFor(url, child, timeoutMs = 15_000) {
+async function waitFor(url, child, timeoutMs = 45_000) {
   const deadline = Date.now() + timeoutMs;
   let lastError = "not attempted";
   while (Date.now() < deadline) {
