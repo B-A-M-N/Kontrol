@@ -43,7 +43,7 @@ export interface ReviewerDecisionAvailabilityInput {
   /** Governing review route, when one exists for the session. */
   route?: {
     status: string;
-    mode: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
+    mode: "isolated_review" | "isolated_invocation" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
     purpose?: "review_loop" | "supervisor_transport";
     admittedReviewRounds?: number;
     maxReviewRounds?: number;

@@ -139,6 +139,23 @@ export const WEBUI_AUTOMATION_TOOL_NAMES = new Set([
   "submit_supervisor_decision",
   "acknowledge_human_approval_notice",
 ]);
+
+/**
+ * K-WAKE-006: Narrow invocation-scoped external reviewer catalog for scheduled
+ * and event-driven reviewers. Never exposes shell, arbitrary writes, agent
+ * dispatch, policy approvals, or administrative operations.
+ */
+export const INVOCATION_REVIEWER_TOOL_NAMES = new Set([
+  "claim_next_review",
+  "claim_review_invocation",
+  "get_review_packet",
+  "get_review_submission",
+  "read_review_snapshot",
+  "renew_review_claim",
+  "submit_review_verdict",
+  "report_review_blocker",
+  "release_review_claim",
+]);
 const toolSchemaCacheByConfig = new WeakMap<ServerConfig, Map<string, unknown>>();
 
 function isZodSchema(value: unknown): value is { safeParse: (input: unknown) => unknown } {
@@ -334,11 +351,13 @@ export function createMcpServer(
     });
     return decision.allowed;
   };
+  const isInvocationReviewerCatalog = connectionContext?.invocationReviewerCatalog === true;
   const canSeeTool = (name: string) =>
     (!peerTools || peerTools.has(name))
     && (!isPtyReviewCredential || PTY_RELAY_TOOL_NAMES.has(name))
     && (!isWorkerControlCredential || WORKER_CONTROL_TOOL_NAMES.has(name))
     && (!isWebUiAutomation || WEBUI_AUTOMATION_TOOL_NAMES.has(name))
+    && (!isInvocationReviewerCatalog || INVOCATION_REVIEWER_TOOL_NAMES.has(name))
     && (!isParticipantConnection || canParticipantSeeToolLive(name));
   const registerTool = server.registerTool.bind(server);
   server.registerTool = ((name: string, rawDefinition: any, callback: any) => {
@@ -348,7 +367,7 @@ export function createMcpServer(
       ? withExecutionEnvelopeSchema(name, rawDefinition.inputSchema)
       : { inputSchema: rawDefinition.inputSchema, injected: [] as readonly string[] };
     const definition = envelope.injected.length > 0 ? { ...rawDefinition, inputSchema: envelope.inputSchema } : rawDefinition;
-    const guardedCallback = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation || isParticipantConnection
+    const guardedCallback = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation || isInvocationReviewerCatalog || isParticipantConnection
       ? async (args: unknown, extra: unknown) => {
           if (isParticipantConnection) {
             if (!db || !participantStoreForBoundary) {
@@ -427,8 +446,10 @@ export function createMcpServer(
     server,
     toolListDescriptorCacheKey(
       toolRegistrationProfile,
-      isWebUiAutomation
-        ? "webui-automation:v1"
+      isInvocationReviewerCatalog
+        ? "invocation-reviewer:v1"
+        : isWebUiAutomation
+          ? "webui-automation:v1"
         : isPtyReviewCredential
           ? `pty-review:${connectionContext?.agentPtyReviewBinding?.bindingId}:${connectionContext?.agentPtyReviewBinding?.processGeneration}`
           : isWorkerControlCredential
@@ -442,7 +463,7 @@ export function createMcpServer(
     ListToolsRequestSchema,
     TOOL_LIST_DESCRIPTOR_CACHE_MAX_ENTRIES,
   );
-  const visibilityFilterInstallation = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation || isParticipantConnection
+  const visibilityFilterInstallation = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation || isInvocationReviewerCatalog || isParticipantConnection
     ? installToolListFilter(server, ListToolsRequestSchema, canSeeTool)
     : undefined;
   server.server.registerCapabilities({
@@ -454,6 +475,16 @@ export function createMcpServer(
         required: config.mcpToolCatalogAckRequired === true,
       },
       [NATIVE_SURFACE_CAPABILITY]: serverNativeSurfaceCapabilityAdvertisement(),
+      "io.kontrol.events": {
+        version: 1,
+        methods: ["events/list", "events/subscribe", "events/unsubscribe"],
+        eventTypes: [
+          "review.requested",
+          "reviewer.consultation.requested",
+          "supervisor.decision.requested",
+          "approval.attention_required",
+        ],
+      },
     },
   });
   onPhaseTiming?.("mcp.server_construction", performance.now() - serverConstructionStartedAt);

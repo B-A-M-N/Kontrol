@@ -64,6 +64,7 @@ import type { Request, Response } from "express";
 import { readMcpToolSurface } from "../mcp/tool-names.js";
 import { fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
 import type { McpHttpDeps } from "./request-context.js";
+import { maybeHandleMcpEventsRpc } from "./mcp-events-handler.js";
 import { externalCorrelation, qualificationCaptureId, requestAdmissionTimeout } from "./request-context.js";
 import { authenticatedConnection, hasValidWorkerControlScope, isLoopbackAddress, presentsPtyReviewScope, ptyReviewCredential } from "./session-authority.js";
 import { catalogRefreshStats, clearStandaloneSseDelivery, rearmCatalogRefreshDelivery, responseChunkBytes, sendCatalogRefreshPulse } from "./stream-lifecycle.js";
@@ -917,6 +918,14 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
             const toolName = (req.body as { params?: { name?: string } })?.params?.name;
             sessionState.lastToolName = toolName;
           }
+        }
+        if (await maybeHandleMcpEventsRpc({
+          deps,
+          req,
+          res,
+          connectionContext: authenticatedConnection(req, deps, requestId).context,
+        })) {
+          return;
         }
 
         // App hosts can keep a template URI from an earlier build and send

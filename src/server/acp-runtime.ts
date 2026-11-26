@@ -108,6 +108,7 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
     adapterSecret: config.acpAdapterSecret,
   });
   const decisionEngine = createWebUiSupervisorCoordinator({
+    db: database,
     missionLedger,
     workSessions,
     supervisorRuns,

@@ -45,6 +45,12 @@ export type ReviewerAuthority =
       ownerContextId: string;
     }
   | {
+      kind: "external_enrollment";
+      principalId: string;
+      enrollmentId: string;
+      ownerContextId: string;
+    }
+  | {
       kind: "global_recovery";
       principalId: string;
       ownerContextId: undefined;
@@ -77,6 +83,15 @@ export function resolveReviewerAuthority(config: ReviewerAuthorityConfig): Revie
     return { kind: "none", reason: ctx.reviewerContextDenialReason };
   }
   const principal = (ctx?.authenticatedPrincipalId ?? "").trim();
+  const externalEnrollmentId = ctx?.externalEnrollmentId?.trim();
+  if (externalEnrollmentId && principal) {
+    return {
+      kind: "external_enrollment",
+      principalId: principal,
+      enrollmentId: externalEnrollmentId,
+      ownerContextId: `enrollment:${externalEnrollmentId}`,
+    };
+  }
   const transport = (ctx?.transportSessionId ?? ctx?.mcpSessionId)?.trim();
   const trustedOwner = ctx?.trustedOwnerContextId?.trim();
   const correlation = ctx?.approvalCorrelationId?.trim();

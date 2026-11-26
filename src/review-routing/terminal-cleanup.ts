@@ -158,6 +158,20 @@ export function closeReviewAuthorityForTerminalSession(
     `).run(now, workSessionId),
   );
 
+  // K-WAKE-005 / K-WAKE-017: Cancel any active external reviewer invocations when the work session terminates.
+  runCleanupStatement(false, "reviewer_invocations", () =>
+    database.sqlite.prepare(`
+      update reviewer_invocations
+         set state = 'cancelled',
+             claim_fencing_token = null,
+             claim_lease_expires_at = null,
+             revision = revision + 1,
+             updated_at = ?
+       where work_session_id = ?
+         and state not in ('settled', 'superseded', 'cancelled', 'expired')
+    `).run(now, workSessionId),
+  );
+
   return {
     closedRoutes,
     closedThreads,

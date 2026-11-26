@@ -18,6 +18,10 @@ export interface ConnectionContext {
   authenticatedPrincipalId?: string;
   /** True ONLY when authenticated via the narrow automated WebUI reviewer credential. */
   webuiAutomation?: boolean;
+  /** True ONLY when connection is scoped to the narrow invocation-reviewer catalog (K-WAKE-006). */
+  invocationReviewerCatalog?: boolean;
+  /** Server-verified ExternalReviewerEnrollment ID bound to this connection (K-WAKE-001). */
+  externalEnrollmentId?: string;
   /** Provider/host scope bound to an authenticated WebUI connection (e.g. "chatgpt", "gemini"). */
   webuiProvider?: string;
   /** Canonical authenticated connector identity derived from existing connection auth metadata. */

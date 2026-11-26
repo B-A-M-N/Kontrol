@@ -5,6 +5,7 @@ import { createMcpHandler, InMemoryServerEventBus, isInitializeRequest, isLegacy
 import type { McpServer } from "@modelcontextprotocol/server";
 import { NodeStreamableHTTPServerTransport, toWebRequest } from "@modelcontextprotocol/node";
 import type { ServerConfig } from "../config.js";
+import { ExternalReviewerEnrollmentStore } from "../reviewer-invocation/enrollment-store.js";
 import {
   handleMcpRequestWithDeadline,
   mcpAdmissionWeight,
@@ -593,6 +594,24 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     ...(deps.oauthEnabled() && oauthScopes.length > 0 ? { oauthScopes } : {}),
     authenticatedPrincipalId: participantAuthError === "conflicting_auth_headers" ? undefined : authenticatedPrincipalId,
     ...(verifiedWebUiReviewer ? { webuiAutomation: true, webuiProvider } : webuiProvider ? { webuiProvider } : {}),
+    ...(() => {
+      const requestedEnrollmentId = req.header("x-kontrol-external-enrollment-id")?.trim();
+      if (!requestedEnrollmentId || !authenticatedPrincipalId || !deps.db || workerClaims || participantAuthError === "conflicting_auth_headers") {
+        return {};
+      }
+      const authz = new ExternalReviewerEnrollmentStore(deps.db).authorize({
+        enrollmentId: requestedEnrollmentId,
+        authenticatedPrincipalId,
+        connectorIdentity,
+      });
+      if (!authz.ok) {
+        return { reviewerContextDenialReason: "review_scope_forbidden" as const };
+      }
+      return {
+        externalEnrollmentId: authz.enrollment.id,
+        invocationReviewerCatalog: true,
+      };
+    })(),
     ...(connectorIdentity ? { connectorIdentity } : {}),
     ...(trustedOwnerContextId ? { trustedOwnerContextId } : {}),
     ...(reviewerContextId ? { reviewerContextId } : {}),

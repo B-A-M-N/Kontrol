@@ -170,6 +170,7 @@ const migrations: Migration[] = [
   { version: 145, name: "federated-participants-and-delegation", up: migrateFederatedParticipantsAndDelegation },
   { version: 146, name: "federation-execution-and-qualification-durability", up: migrateFederationExecutionAndQualificationDurability },
   { version: 147, name: "participant-execution-authority-and-qualification-phases", up: migrateParticipantExecutionAuthorityAndQualificationPhases },
+  { version: 148, name: "external-reviewer-invocations-and-mcp-events", up: migrateExternalReviewerInvocationsAndMcpEvents },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -3334,5 +3335,105 @@ function migrateReviewRouteWebuiProvider(sqlite: Database.Database): void {
          'chatgpt'
        )
      where webui_project_binding_id is not null;
+  `);
+}
+
+function migrateExternalReviewerInvocationsAndMcpEvents(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "review_routes", "invocation_mode", "text");
+  addColumnIfMissing(sqlite, "review_routes", "reviewer_transport", "text");
+  addColumnIfMissing(sqlite, "review_routes", "context_policy", "text");
+  addColumnIfMissing(sqlite, "review_routes", "enrollment_id", "text");
+
+  sqlite.exec(`
+    create table if not exists external_reviewer_enrollments (
+      id text primary key,
+      owner_principal_id text not null,
+      reviewer_principal_id text not null,
+      connector_identity text not null,
+      provider text not null,
+      invocation_mode text not null default 'scheduled_pull',
+      transport text not null default 'scheduled_pull',
+      context_policy text not null default 'isolated_invocation',
+      allowed_workspace_ids_json text not null default '[]',
+      allowed_route_ids_json text,
+      capabilities_json text not null default '[]',
+      generation integer not null default 1,
+      status text not null default 'active',
+      expires_at text,
+      created_at text not null,
+      updated_at text not null
+    );
+    create index if not exists ext_reviewer_enrollments_principal_idx
+      on external_reviewer_enrollments(reviewer_principal_id, connector_identity, status);
+    create index if not exists ext_reviewer_enrollments_owner_idx
+      on external_reviewer_enrollments(owner_principal_id, status);
+
+    create table if not exists reviewer_invocations (
+      id text primary key,
+      route_id text not null,
+      route_epoch integer not null,
+      handoff_id text,
+      work_session_id text not null,
+      workspace_session_id text not null,
+      submission_id text,
+      review_epoch integer,
+      packet_sha256 text,
+      protocol text not null default 'kontrol.review-browser-prompt.v1',
+      purpose text not null default 'review_loop',
+      enrollment_id text,
+      invocation_mode text not null default 'scheduled_pull',
+      transport text not null default 'scheduled_pull',
+      context_policy text not null default 'isolated_invocation',
+      state text not null default 'pending',
+      revision integer not null default 1,
+      claimed_by_principal_id text,
+      claimed_by_enrollment_id text,
+      claim_lease_expires_at text,
+      claim_fencing_token text,
+      external_execution_id text,
+      external_session_url text,
+      delivery_receipt_json text,
+      blocker_code text,
+      blocker_reason text,
+      dispatched_at text,
+      accepted_at text,
+      picked_up_at text,
+      inspecting_at text,
+      settled_at text,
+      pickup_deadline_at text,
+      created_at text not null,
+      updated_at text not null
+    );
+    create unique index if not exists reviewer_invocations_handoff_route_epoch_unique
+      on reviewer_invocations(handoff_id, route_epoch)
+      where handoff_id is not null and state not in ('superseded', 'cancelled', 'expired');
+    create index if not exists reviewer_invocations_enrollment_state_idx
+      on reviewer_invocations(enrollment_id, state, created_at);
+    create index if not exists reviewer_invocations_workspace_state_idx
+      on reviewer_invocations(workspace_session_id, state, created_at);
+    create index if not exists reviewer_invocations_work_session_idx
+      on reviewer_invocations(work_session_id, state);
+
+    create table if not exists reviewer_event_subscriptions (
+      id text primary key,
+      principal_id text not null,
+      connector_identity text not null,
+      enrollment_id text not null,
+      event_type text not null,
+      filter_json text not null default '{}',
+      callback_url text not null,
+      signing_secret_ref text not null,
+      verified_at text,
+      expires_at text not null,
+      status text not null default 'active',
+      created_at text not null,
+      updated_at text not null
+    );
+    create index if not exists reviewer_event_subs_event_status_idx
+      on reviewer_event_subscriptions(event_type, status);
+    create index if not exists reviewer_event_subs_principal_idx
+      on reviewer_event_subscriptions(principal_id, connector_identity, status);
+    create index if not exists reviewer_event_subs_enrollment_idx
+      on reviewer_event_subscriptions(enrollment_id, status);
   `);
 }

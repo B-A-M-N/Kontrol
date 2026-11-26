@@ -90,6 +90,10 @@ import { createScheduledJobStore } from "./scheduling/scheduled-job-store.js";
 import { createReviewRouteStore } from "./review-handoff/route-store.js";
 import { createReviewThreadStore } from "./review-thread/thread-store.js";
 import { createReviewerJobStore } from "./review-thread/reviewer-job-store.js";
+import { createReviewerInvocationDispatcher } from "./reviewer-invocation/dispatcher.js";
+import { createReviewerInvocationBroker } from "./reviewer-invocation/broker.js";
+import { ReviewerInvocationStore } from "./reviewer-invocation/invocation-store.js";
+import { deriveContextPolicyFromRouteMode, deriveInvocationMode } from "./reviewer-invocation/types.js";
 import { createReviewerBrowserController, createWebUiProjectBrowserAdapter } from "./review-browser/browser-controller.js";
 import { createDefaultWebUiProviderRegistry } from "./review-browser/provider-registry.js";
 import { createWebUiProjectBindingStore } from "./webui-projects/store.js";
@@ -690,6 +694,23 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
               conversationPolicy: route.mode === "pinned_conversation" ? "pinned" : "fresh",
             },
           });
+        } else if (route.reviewerTransport && !["mcp_app", "native_cdp", "manual"].includes(route.reviewerTransport)) {
+          // K-WAKE-015: Notification-only approval notice; never grants autonomous approval authority.
+          createReviewerInvocationBroker({
+            invocations: new ReviewerInvocationStore(db),
+            dispatchOutbox,
+          }).enqueue({
+            routeId: route.id,
+            routeEpoch: route.routeEpoch,
+            workSessionId,
+            workspaceSessionId,
+            protocol: "kontrol.human-approval-notice.v1",
+            purpose: "human_approval_notice",
+            enrollmentId: route.enrollmentId,
+            invocationMode: route.invocationMode ?? deriveInvocationMode(route.reviewerTransport),
+            transport: route.reviewerTransport,
+            contextPolicy: route.contextPolicy ?? deriveContextPolicyFromRouteMode(route.mode),
+          });
         }
       }
     } catch {
@@ -814,6 +835,12 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   });
   reviewerTurnDispatcherRef = reviewerTurnDispatcher;
   reviewerTurnDispatcher.start();
+  const reviewerInvocationDispatcher = createReviewerInvocationDispatcher({
+    db,
+    outbox: dispatchOutbox,
+    config,
+  });
+  reviewerInvocationDispatcher.start();
   const supervisorRuns = createSupervisorRuns(db);
   const approvalRequests = createApprovalRequestManager(db, {
     directReattachGraceMs: config.policyDirectApprovalReattachGraceMs,
@@ -1480,6 +1507,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     close: async () => {
       const peerJobRoutesHandle = (peerApp?.locals as { peerJobRoutesHandle?: { close?: () => Promise<void> } } | undefined)?.peerJobRoutesHandle;
       await peerJobRoutesHandle?.close?.();
+      await reviewerInvocationDispatcher.stop();
       await shutdown.close();
     },
     drain: shutdown.drain,

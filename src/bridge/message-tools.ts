@@ -8,6 +8,9 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import { isAutomatedWebUiReviewer } from "./context.js";
+import { createReviewerInvocationBroker } from "../reviewer-invocation/broker.js";
+import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
+import { deriveContextPolicyFromRouteMode, deriveInvocationMode } from "../reviewer-invocation/types.js";
 import {
   authorizeWebUiClientAgentMessageDelivery,
   authorizeWebUiTurn,
@@ -360,6 +363,24 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
               });
               browserWakeQueued = true;
             }
+          } else if (route && config.db && route.reviewerTransport && !["mcp_app", "native_cdp", "manual"].includes(route.reviewerTransport)) {
+            const broker = createReviewerInvocationBroker({
+              invocations: new ReviewerInvocationStore(config.db),
+              dispatchOutbox: config.dispatchOutbox,
+            });
+            broker.enqueue({
+              routeId: route.id,
+              routeEpoch: route.routeEpoch,
+              workSessionId: sessionId,
+              workspaceSessionId: session.workspaceSessionId,
+              protocol: "kontrol.webui-agent-message.v1",
+              purpose: "consultation",
+              enrollmentId: route.enrollmentId,
+              invocationMode: route.invocationMode ?? deriveInvocationMode(route.reviewerTransport),
+              transport: route.reviewerTransport,
+              contextPolicy: route.contextPolicy ?? deriveContextPolicyFromRouteMode(route.mode),
+            });
+            browserWakeQueued = true;
           }
         }
         if (expectsReply === true) {

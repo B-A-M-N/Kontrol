@@ -9,6 +9,13 @@ import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-r
 import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
 import { isActionableReviewerContext } from "../review-routing/defaults.js";
 import { closeReviewAuthorityForTerminalSession } from "../review-routing/terminal-cleanup.js";
+import {
+  deriveContextPolicyFromRouteMode,
+  deriveInvocationMode,
+  type ReviewerContextPolicy,
+  type ReviewerInvocationMode,
+  type ReviewerTransport,
+} from "../reviewer-invocation/types.js";
 
 export type { ReviewRouteMode };
 export type ReviewRoutePurpose = "review_loop" | "supervisor_transport";
@@ -36,6 +43,10 @@ export interface ReviewRoute {
   purpose: ReviewRoutePurpose;
   deliveryPolicy: "explicit_user_action" | "inbox_only";
   deliveryTransport: ReviewDeliveryTransport;
+  invocationMode?: ReviewerInvocationMode;
+  reviewerTransport?: ReviewerTransport;
+  contextPolicy?: ReviewerContextPolicy;
+  enrollmentId?: string;
   settlementMode: ReviewSettlementMode;
   expectedReturnPathPrincipalId?: string;
   expectedConnectorIdentity?: string;
@@ -93,6 +104,10 @@ export interface ConfigureReviewLoopInput {
   pinnedConversationId?: string;
   expectedRevision?: number;
   deliveryTransport?: ReviewDeliveryTransport;
+  invocationMode?: ReviewerInvocationMode;
+  reviewerTransport?: ReviewerTransport;
+  contextPolicy?: ReviewerContextPolicy;
+  enrollmentId?: string;
   settlementMode?: ReviewSettlementMode;
   expectedReturnPathPrincipalId?: string;
   expectedConnectorIdentity?: string;
@@ -187,6 +202,10 @@ function rowToRoute(row: ReviewRouteRow): ReviewRoute {
     purpose: ((row.purpose as ReviewRoutePurpose | undefined) ?? "review_loop"),
     deliveryPolicy: row.deliveryPolicy as "explicit_user_action" | "inbox_only",
     deliveryTransport: row.deliveryTransport as ReviewDeliveryTransport,
+    invocationMode: (row.invocationMode as ReviewerInvocationMode | null) ?? undefined,
+    reviewerTransport: (row.reviewerTransport as ReviewerTransport | null) ?? undefined,
+    contextPolicy: (row.contextPolicy as ReviewerContextPolicy | null) ?? undefined,
+    enrollmentId: row.enrollmentId ?? undefined,
     settlementMode: (row.settlementMode ?? "reviewer_only") as ReviewSettlementMode,
     expectedReturnPathPrincipalId: row.expectedReturnPathPrincipalId ?? undefined,
     expectedConnectorIdentity: row.expectedConnectorIdentity ?? undefined,
@@ -291,6 +310,15 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
       sql`${reviewThreadMessages.threadId} in (select id from review_threads where route_id = ${routeId} and route_epoch = ${routeEpoch})`,
       sql`${reviewThreadMessages.status} in ('awaiting_activation', 'queued', 'presenting', 'reviewer_claimed')`,
     )).run();
+    // K-WAKE-005: Fence any non-settled external reviewer invocations for the superseded route epoch.
+    database.sqlite.prepare(`
+      update reviewer_invocations
+         set state = 'superseded',
+             revision = revision + 1,
+             updated_at = ?
+       where route_id = ? and route_epoch = ?
+         and state not in ('settled', 'superseded', 'cancelled')
+    `).run(now, routeId, routeEpoch);
     if (emit) {
       const route = database.db.select({ workSessionId: reviewRoutes.workSessionId }).from(reviewRoutes).where(eq(reviewRoutes.id, routeId)).get();
       if (route) {
@@ -446,6 +474,10 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
             purpose: input.purpose ?? "review_loop",
             deliveryPolicy: "explicit_user_action",
             deliveryTransport: requestedTransport,
+            invocationMode: input.invocationMode ?? deriveInvocationMode(input.reviewerTransport ?? requestedTransport),
+            reviewerTransport: input.reviewerTransport ?? requestedTransport,
+            contextPolicy: input.contextPolicy ?? deriveContextPolicyFromRouteMode(input.mode),
+            enrollmentId: input.enrollmentId ?? null,
             settlementMode: requestedSettlementMode,
             expectedReturnPathPrincipalId: input.expectedReturnPathPrincipalId?.trim() || null,
             expectedConnectorIdentity: input.expectedConnectorIdentity?.trim() || null,
@@ -560,6 +592,10 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
           mode: input.mode,
           purpose: nextPurpose,
           deliveryTransport: nextTransport,
+          invocationMode: input.invocationMode ?? existing.invocationMode ?? deriveInvocationMode(input.reviewerTransport ?? nextTransport),
+          reviewerTransport: input.reviewerTransport ?? existing.reviewerTransport ?? nextTransport,
+          contextPolicy: input.contextPolicy ?? existing.contextPolicy ?? deriveContextPolicyFromRouteMode(input.mode),
+          enrollmentId: input.enrollmentId !== undefined ? (input.enrollmentId || null) : (existing.enrollmentId ?? null),
           settlementMode: nextSettlementMode,
           expectedReturnPathPrincipalId: nextReturnPathPrincipalId ?? null,
           expectedConnectorIdentity: nextConnectorIdentity ?? null,
@@ -791,6 +827,20 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
           if (!thread || thread.status !== "active") throw new Error("Review thread is not active for this route epoch.");
           if (thread.reviewerPrincipalId !== input.principalId) throw new Error("Reviewer principal does not match the activated review thread.");
           if (thread.reviewerContextId !== input.ownerContextId) throw new Error("Reviewer context is not bound to the activated review thread.");
+        } else if (route.mode === "isolated_invocation") {
+          if (!input.ownerContextId.startsWith("enrollment:")) {
+            throw new Error("Isolated external invocation handoff must be claimed via an authenticated external reviewer enrollment.");
+          }
+          const enrollmentId = input.ownerContextId.slice("enrollment:".length);
+          if (route.enrollmentId && route.enrollmentId !== enrollmentId) {
+            throw new Error(`Review handoff is bound to enrollment ${route.enrollmentId}, not ${enrollmentId}.`);
+          }
+          const enrRow = database.sqlite.prepare(
+            "select reviewer_principal_id, status from external_reviewer_enrollments where id = ? limit 1",
+          ).get(enrollmentId) as { reviewer_principal_id?: string; status?: string } | undefined;
+          if (!enrRow || enrRow.status !== "active" || enrRow.reviewer_principal_id !== input.principalId) {
+            throw new Error("External reviewer enrollment is inactive or does not match the authenticated reviewer principal.");
+          }
         } else {
           const required = route.pinnedConversationId ?? route.ownerContextId;
           if (input.principalId !== route.ownerPrincipalId || input.ownerContextId !== required) {

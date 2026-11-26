@@ -21,6 +21,7 @@ export const WEBUI_SUBJECT_KEYS = [
   "buildId", "toolSurfaceVersion", "provider", "conversationMode", "settlementMode",
   "returnPathPrincipalId", "connectorIdentity", "browserProfileId", "browserAuthRevision",
   "webuiProjectBindingId", "webuiProjectBindingRevision", "managedContextSha256",
+  "invocationMode", "transportVersion", "enrollmentGeneration", "reviewerCatalogFingerprint",
 ] as const;
 
 export const HERMES_SUBJECT_KEYS = [
@@ -39,7 +40,7 @@ export interface WebUiSubjectMaterial {
   buildId: string;
   toolSurfaceVersion: string;
   provider?: string;
-  conversationMode?: "isolated_review" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
+  conversationMode?: "isolated_review" | "isolated_invocation" | "persistent_session_thread" | "persistent_project_thread" | "pinned_conversation";
   settlementMode?: "reviewer_only" | "delivery_scoped_client";
   returnPathPrincipalId?: string;
   connectorIdentity?: string;
@@ -48,6 +49,10 @@ export interface WebUiSubjectMaterial {
   webuiProjectBindingId?: string;
   webuiProjectBindingRevision?: string;
   managedContextSha256?: string;
+  invocationMode?: string;
+  transportVersion?: string;
+  enrollmentGeneration?: number;
+  reviewerCatalogFingerprint?: string;
 }
 
 export function normalizeWebUiSubjectMaterial(material: WebUiSubjectMaterial): Record<string, string> {
@@ -67,6 +72,10 @@ export function normalizeWebUiSubjectMaterial(material: WebUiSubjectMaterial): R
     webuiProjectBindingId: material.webuiProjectBindingId,
     webuiProjectBindingRevision: material.webuiProjectBindingRevision,
     managedContextSha256: material.managedContextSha256,
+    ...(material.invocationMode?.trim() ? { invocationMode: material.invocationMode.trim() } : {}),
+    ...(material.transportVersion?.trim() ? { transportVersion: material.transportVersion.trim() } : {}),
+    ...(material.enrollmentGeneration !== undefined ? { enrollmentGeneration: material.enrollmentGeneration } : {}),
+    ...(material.reviewerCatalogFingerprint?.trim() ? { reviewerCatalogFingerprint: material.reviewerCatalogFingerprint.trim() } : {}),
   };
   return Object.fromEntries(
     Object.entries(raw)

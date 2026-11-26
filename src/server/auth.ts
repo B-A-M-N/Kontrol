@@ -29,7 +29,10 @@ export interface DerivedAuth {
 }
 
 export function deriveAuth(config: ServerConfig): DerivedAuth {
-  const oauthEnabled = config.authMode === "oauth";
+  // K-WAKE-014: Support concurrent tunnel + scoped OAuth public ingress when
+  // publicMcp is explicitly enabled alongside tunnel mode (never exposing the
+  // loopback tunnel-mode unauthenticated owner listener).
+  const oauthEnabled = config.authMode === "oauth" || Boolean(config.publicMcp?.enabled && config.publicBaseUrl);
   let oauthProvider: SingleUserOAuthProvider | null = null;
   let bearerAuth:
     | ((req: Request, res: Response, next: (error?: unknown) => void) => void)

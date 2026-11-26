@@ -12,6 +12,9 @@ import type { ReviewHandoff } from "../review-handoff/route-store.js";
 import { browserDispatchPolicy } from "../review-thread/conversation-policy.js";
 import { createReviewPacket } from "../review-thread/review-packet.js";
 import { resolveWorkerExecutionIdentity, verifyExecutionIdentity } from "../review-thread/worker-execution-identity.js";
+import { createReviewerInvocationBroker } from "../reviewer-invocation/broker.js";
+import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
+import { deriveContextPolicyFromRouteMode, deriveInvocationMode, type ReviewerTransport } from "../reviewer-invocation/types.js";
 import {
   SUBMITTABLE_STATUSES,
   TERMINAL_STATUSES,
@@ -281,16 +284,17 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
             priorFeedback,
             workerExecution: resolveWorkerExecutionIdentity(agentRegistry, run, producerAttempt),
           });
-          // Manual delivery intentionally creates review_handoffs without
-          // synthetic review_thread_messages rows (see route-store.ts); only
-          // thread-backed transports (mcp_app, native_cdp) persist a packet
-          // row into review_thread_messages.
+          const effectiveTransport: ReviewerTransport = route.reviewerTransport ?? route.deliveryTransport;
+          const payloadJson = JSON.stringify(reviewPacket);
+          const packetSha256 = createHash("sha256").update(payloadJson).digest("hex");
+          // Manual delivery without an external reviewer transport intentionally
+          // avoids synthetic review_thread_messages rows (see route-store.ts);
+          // thread-backed and external reviewer transports persist the canonical packet.
           if (route.deliveryTransport !== "manual") {
-            const payloadJson = JSON.stringify(reviewPacket);
             reviewRoutes.setReviewPacket({
               handoffId: handoff.id,
               payloadJson,
-              payloadSha256: createHash("sha256").update(payloadJson).digest("hex"),
+              payloadSha256: packetSha256,
             });
           }
           const currentRoute = reviewRoutes.getRouteBySession(input.workSessionId);
@@ -299,13 +303,15 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           const dispatchPolicy = currentRoute
             ? browserDispatchPolicy(currentRoute, thread)
             : undefined;
-          if (currentRoute?.deliveryTransport === "native_cdp" && thread?.status === "active"
-            && dispatchPolicy && message?.status === "queued") {
-            dispatchOutbox?.enqueue({
-              eventType: "reviewer.browser_turn.ready",
-              aggregateId: message.id,
-              aggregateRevision: message.revision,
-              payload: {
+          const broker = createReviewerInvocationBroker({
+            invocations: new ReviewerInvocationStore(db),
+            dispatchOutbox,
+          });
+          const browserTurnPayload = currentRoute?.deliveryTransport === "native_cdp"
+            && thread?.status === "active"
+            && dispatchPolicy
+            && message?.status === "queued"
+            ? {
                 messageId: message.id,
                 threadId: thread.id,
                 profileId: currentRoute.browserProfileId,
@@ -313,7 +319,25 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
                 routeEpoch: currentRoute.routeEpoch,
                 revision: message.revision,
                 conversationPolicy: dispatchPolicy.kind,
-              },
+              }
+            : undefined;
+          if (currentRoute && (effectiveTransport !== "manual" || currentRoute.enrollmentId)) {
+            broker.enqueue({
+              routeId: currentRoute.id,
+              routeEpoch: currentRoute.routeEpoch,
+              handoffId: handoff.id,
+              workSessionId: input.workSessionId,
+              workspaceSessionId: liveSession?.workspaceSessionId ?? session.workspaceSessionId,
+              submissionId: submission.id,
+              reviewEpoch: submission.reviewEpoch,
+              packetSha256,
+              protocol: "kontrol.review-browser-prompt.v1",
+              purpose: "review_loop",
+              enrollmentId: currentRoute.enrollmentId,
+              invocationMode: currentRoute.invocationMode ?? deriveInvocationMode(effectiveTransport),
+              transport: effectiveTransport,
+              contextPolicy: currentRoute.contextPolicy ?? deriveContextPolicyFromRouteMode(currentRoute.mode),
+              browserTurnPayload,
             });
           }
         }

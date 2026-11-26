@@ -1147,6 +1147,10 @@ export const reviewRoutes = sqliteTable("review_routes", {
   purpose: text("purpose").notNull().default("review_loop"),
   deliveryPolicy: text("delivery_policy").notNull().default("explicit_user_action"),
   deliveryTransport: text("delivery_transport").notNull().default("mcp_app"),
+  invocationMode: text("invocation_mode"),
+  reviewerTransport: text("reviewer_transport"),
+  contextPolicy: text("context_policy"),
+  enrollmentId: text("enrollment_id"),
   settlementMode: text("settlement_mode").notNull().default("reviewer_only"),
   expectedReturnPathPrincipalId: text("expected_return_path_principal_id"),
   expectedConnectorIdentity: text("expected_connector_identity"),
@@ -1765,3 +1769,106 @@ export type ParticipantRow = typeof participants.$inferSelect;
 export type ParticipantTaskClaimRow = typeof participantTaskClaims.$inferSelect;
 export type QualificationRunRow = typeof qualificationRuns.$inferSelect;
 export type WorkSessionCancellationIntentRow = typeof workSessionCancellationIntents.$inferSelect;
+
+/**
+ * Durable external reviewer enrollment (K-WAKE-001): binds an authenticated
+ * external reviewer installation to explicit owner-granted workspaces, routes,
+ * invocation mode, transport, and capability set.
+ */
+export const externalReviewerEnrollments = sqliteTable("external_reviewer_enrollments", {
+  id: text("id").primaryKey(),
+  ownerPrincipalId: text("owner_principal_id").notNull(),
+  reviewerPrincipalId: text("reviewer_principal_id").notNull(),
+  connectorIdentity: text("connector_identity").notNull(),
+  provider: text("provider").notNull(),
+  invocationMode: text("invocation_mode").notNull().default("scheduled_pull"),
+  transport: text("transport").notNull().default("scheduled_pull"),
+  contextPolicy: text("context_policy").notNull().default("isolated_invocation"),
+  allowedWorkspaceIdsJson: text("allowed_workspace_ids_json").notNull().default("[]"),
+  allowedRouteIdsJson: text("allowed_route_ids_json"),
+  capabilitiesJson: text("capabilities_json").notNull().default("[]"),
+  generation: integer("generation").notNull().default(1),
+  status: text("status", { enum: ["active", "paused", "revoked"] }).notNull().default("active"),
+  expiresAt: text("expires_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  index("ext_reviewer_enrollments_principal_idx").on(table.reviewerPrincipalId, table.connectorIdentity, table.status),
+  index("ext_reviewer_enrollments_owner_idx").on(table.ownerPrincipalId, table.status),
+]);
+
+/**
+ * Transport-independent external reviewer invocation record (K-WAKE-003..005, K-WAKE-015).
+ * Tracks 6-stage pickup/liveness/settlement receipts separately from dispatch_outbox mechanics.
+ */
+export const reviewerInvocations = sqliteTable("reviewer_invocations", {
+  id: text("id").primaryKey(),
+  routeId: text("route_id").notNull(),
+  routeEpoch: integer("route_epoch").notNull(),
+  handoffId: text("handoff_id"),
+  workSessionId: text("work_session_id").notNull(),
+  workspaceSessionId: text("workspace_session_id").notNull(),
+  submissionId: text("submission_id"),
+  reviewEpoch: integer("review_epoch"),
+  packetSha256: text("packet_sha256"),
+  protocol: text("protocol").notNull().default("kontrol.review-browser-prompt.v1"),
+  purpose: text("purpose").notNull().default("review_loop"),
+  enrollmentId: text("enrollment_id"),
+  invocationMode: text("invocation_mode").notNull().default("scheduled_pull"),
+  transport: text("transport").notNull().default("scheduled_pull"),
+  contextPolicy: text("context_policy").notNull().default("isolated_invocation"),
+  state: text("state").notNull().default("pending"),
+  revision: integer("revision").notNull().default(1),
+  claimedByPrincipalId: text("claimed_by_principal_id"),
+  claimedByEnrollmentId: text("claimed_by_enrollment_id"),
+  claimLeaseExpiresAt: text("claim_lease_expires_at"),
+  claimFencingToken: text("claim_fencing_token"),
+  externalExecutionId: text("external_execution_id"),
+  externalSessionUrl: text("external_session_url"),
+  deliveryReceiptJson: text("delivery_receipt_json"),
+  blockerCode: text("blocker_code"),
+  blockerReason: text("blocker_reason"),
+  dispatchedAt: text("dispatched_at"),
+  acceptedAt: text("accepted_at"),
+  pickedUpAt: text("picked_up_at"),
+  inspectingAt: text("inspecting_at"),
+  settledAt: text("settled_at"),
+  pickupDeadlineAt: text("pickup_deadline_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  uniqueIndex("reviewer_invocations_handoff_route_epoch_unique")
+    .on(table.handoffId, table.routeEpoch)
+    .where(sql`${table.handoffId} is not null and ${table.state} not in ('superseded', 'cancelled', 'expired')`),
+  index("reviewer_invocations_enrollment_state_idx").on(table.enrollmentId, table.state, table.createdAt),
+  index("reviewer_invocations_workspace_state_idx").on(table.workspaceSessionId, table.state, table.createdAt),
+  index("reviewer_invocations_work_session_idx").on(table.workSessionId, table.state),
+]);
+
+/**
+ * Durable MCP Events subscriptions for event-driven reviewers (K-WAKE-009).
+ * Signing secrets live in protected secret storage referenced by signingSecretRef.
+ */
+export const reviewerEventSubscriptions = sqliteTable("reviewer_event_subscriptions", {
+  id: text("id").primaryKey(),
+  principalId: text("principal_id").notNull(),
+  connectorIdentity: text("connector_identity").notNull(),
+  enrollmentId: text("enrollment_id").notNull(),
+  eventType: text("event_type").notNull(),
+  filterJson: text("filter_json").notNull().default("{}"),
+  callbackUrl: text("callback_url").notNull(),
+  signingSecretRef: text("signing_secret_ref").notNull(),
+  verifiedAt: text("verified_at"),
+  expiresAt: text("expires_at").notNull(),
+  status: text("status", { enum: ["active", "expired", "revoked"] }).notNull().default("active"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+}, (table) => [
+  index("reviewer_event_subs_event_status_idx").on(table.eventType, table.status),
+  index("reviewer_event_subs_principal_idx").on(table.principalId, table.connectorIdentity, table.status),
+  index("reviewer_event_subs_enrollment_idx").on(table.enrollmentId, table.status),
+]);
+
+export type ExternalReviewerEnrollmentRow = typeof externalReviewerEnrollments.$inferSelect;
+export type ReviewerInvocationRow = typeof reviewerInvocations.$inferSelect;
+export type ReviewerEventSubscriptionRow = typeof reviewerEventSubscriptions.$inferSelect;

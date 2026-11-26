@@ -229,11 +229,10 @@ export function resolveEffectiveReviewRouteSpec(
     ? providers.getCapabilities(effectiveProvider ?? "chatgpt")
     : undefined;
   const supportsPersistentSessionThread = Boolean(nativeProviderCaps?.supportsPersistentSessionThread);
-  const resolvedMode: WebUiConversationMode =
-    effectiveMode
-    ?? (input.deliveryTransport && input.deliveryTransport !== existingRoute?.deliveryTransport
-      ? resolveDefaultConversationMode({ transport: normalizedTransport, hasProjectBinding, supportsPersistentSessionThread })
-      : existingRoute?.mode ?? resolveDefaultConversationMode({ transport: normalizedTransport, hasProjectBinding, supportsPersistentSessionThread }));
+  const existingWebUiMode: WebUiConversationMode | undefined = existingRoute?.mode === "isolated_invocation" ? "isolated_review" : existingRoute?.mode;
+  const resolvedMode: WebUiConversationMode = effectiveMode ?? (input.deliveryTransport && input.deliveryTransport !== existingRoute?.deliveryTransport
+    ? resolveDefaultConversationMode({ transport: normalizedTransport, hasProjectBinding, supportsPersistentSessionThread })
+    : existingWebUiMode ?? resolveDefaultConversationMode({ transport: normalizedTransport, hasProjectBinding, supportsPersistentSessionThread }));
 
   const resolvedSettlementMode: ReviewSettlementMode =
     effectiveSettlementMode

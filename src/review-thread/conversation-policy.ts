@@ -29,6 +29,7 @@
 export type ReviewRouteMode =
   | "pinned_conversation"
   | "isolated_review"
+  | "isolated_invocation"
   | "persistent_session_thread"
   | "persistent_project_thread";
 
@@ -138,6 +139,14 @@ export function conversationBehavior(mode: ReviewRouteMode): {
         ephemeralPerTurn: true,
         label: "Isolated review",
       };
+    case "isolated_invocation":
+      return {
+        mode,
+        requiresPreboundConversation: false,
+        promotesFirstConversationToThread: false,
+        ephemeralPerTurn: true,
+        label: "Isolated external invocation",
+      };
   }
 }
 
@@ -149,7 +158,7 @@ export function createsFreshConversation(
   mode: ReviewRouteMode,
   thread?: ThreadBindingProjection | null,
 ): boolean {
-  if (mode === "isolated_review") return true;
+  if (mode === "isolated_review" || mode === "isolated_invocation") return true;
   if (mode === "persistent_project_thread" || mode === "persistent_session_thread") {
     return !hasDurableConversationBinding(thread);
   }
@@ -243,6 +252,7 @@ export function browserDispatchPolicy(
       }
       return { kind: "fresh_persistent" };
     case "isolated_review":
+    case "isolated_invocation":
       return { kind: "fresh_ephemeral" };
   }
 }
@@ -251,7 +261,7 @@ export function handoffInitialStatus(
   route: RoutePolicyProjection,
   thread?: ThreadBindingProjection | null,
 ): "ready" | "awaiting_attachment" {
-  if (route.mode === "pinned_conversation") return "ready";
+  if (route.mode === "pinned_conversation" || route.mode === "isolated_invocation") return "ready";
   if ((route.mode === "persistent_project_thread" || route.mode === "persistent_session_thread") && hasDurableConversationBinding(thread)) {
     return "ready";
   }

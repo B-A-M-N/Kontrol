@@ -38,6 +38,7 @@ import {
 import type { Request, Response } from "express";
 import { fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
 import type { McpHttpDeps } from "./request-context.js";
+import { maybeHandleMcpEventsRpc } from "./mcp-events-handler.js";
 import { authenticatedConnection, isLoopbackAddress, presentsPtyReviewScope, ptyReviewCredential } from "./session-authority.js";
 import {
   type CatalogRefreshPhase,
@@ -153,6 +154,9 @@ export async function handleModernMcpHttpRequest(
   };
 
   const requestId = res.locals.requestId as string | undefined;
+  if (await maybeHandleMcpEventsRpc({ deps, req, res, connectionContext: contextForModernRequest })) {
+    return;
+  }
   if (
     deps.config.mcpToolCatalogAckRequired === true
     && requestBody?.method === "tools/call"

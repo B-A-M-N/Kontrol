@@ -28,6 +28,10 @@ import type { SupervisorRuns } from "../supervisor-runs.js";
 import type { WorkSessionManager } from "../work-sessions.js";
 import type { SupervisorModelDecisionStore } from "../supervisor-model/decision-store.js";
 import { buildCloudSupervisorInput } from "../supervisor-model/packet.js";
+import type { DatabaseHandle } from "../db/client.js";
+import { createReviewerInvocationBroker } from "../reviewer-invocation/broker.js";
+import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
+import { deriveContextPolicyFromRouteMode, deriveInvocationMode } from "../reviewer-invocation/types.js";
 import { reconcileCloudDecision } from "../supervisor-model/reconcile.js";
 import type { EligibleAcpAgent } from "../supervisor-model/types.js";
 import {
@@ -40,6 +44,7 @@ import type { SupervisorEvaluation, SupervisorSemanticPlan } from "./types.js";
 const DEFAULT_WEBUI_DECISION_TIMEOUT_MS = 10 * 60_000;
 
 export interface WebUiSupervisorCoordinatorDeps extends DeterministicDecisionEngineDeps {
+  db?: DatabaseHandle;
   agentRegistry?: Pick<AgentRegistryManager, "listAlive">;
   /** P1.6: Optional dispatchability-probed agent provider matching normal ACP readiness. */
   listDispatchableAgents?: () => Promise<EligibleAcpAgent[]>;
@@ -233,19 +238,40 @@ export function createWebUiSupervisorCoordinator(deps: WebUiSupervisorCoordinato
         }
 
         decisionStore.recordDispatched(decisionRow.id);
-        dispatchOutbox.enqueue({
-          eventType: "reviewer.browser_turn.ready",
-          aggregateId: queued.id,
-          aggregateRevision: queued.revision,
-          payload: {
-            messageId: queued.id,
-            threadId: thread.id,
-            profileId: route.browserProfileId,
-            provider: route.webuiProvider?.trim().toLowerCase() || "chatgpt",
+        if (route.reviewerTransport && !["mcp_app", "native_cdp", "manual"].includes(route.reviewerTransport) && deps.db) {
+          createReviewerInvocationBroker({
+            invocations: new ReviewerInvocationStore(deps.db),
+            dispatchOutbox,
+          }).enqueue({
+            routeId: route.id,
             routeEpoch: route.routeEpoch,
-            revision: queued.revision,
-          },
-        });
+            workSessionId,
+            workspaceSessionId: workSessions.get(workSessionId)?.workspaceSessionId ?? "",
+            submissionId: built.submissionId,
+            reviewEpoch: built.reviewEpoch,
+            packetSha256: built.input.inputSha256,
+            protocol: "kontrol.webui-supervisor-decision.v1",
+            purpose: "supervisor_transport",
+            enrollmentId: route.enrollmentId,
+            invocationMode: route.invocationMode ?? deriveInvocationMode(route.reviewerTransport),
+            transport: route.reviewerTransport,
+            contextPolicy: route.contextPolicy ?? deriveContextPolicyFromRouteMode(route.mode),
+          });
+        } else {
+          dispatchOutbox.enqueue({
+            eventType: "reviewer.browser_turn.ready",
+            aggregateId: queued.id,
+            aggregateRevision: queued.revision,
+            payload: {
+              messageId: queued.id,
+              threadId: thread.id,
+              profileId: route.browserProfileId,
+              provider: route.webuiProvider?.trim().toLowerCase() || "chatgpt",
+              routeEpoch: route.routeEpoch,
+              revision: queued.revision,
+            },
+          });
+        }
         // P0-13: Durable delayed watchdog — terminates unresolved WebUI waits cleanly
         // to awaiting_human without holding the supervisor lease or polling.
         dispatchOutbox.enqueue({

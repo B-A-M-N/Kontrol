@@ -25,7 +25,7 @@ Never mutate a live Kontrol SQLite database offline. Follow the staged lifecycle
    - Run `begin_reviewer_browser_auth` (launches official Chrome without remote debugging), sign in to ChatGPT manually, close Chrome, then run `complete_reviewer_browser_auth` (relaunches under loopback CDP and atomically increments `auth_revision`).
 4. **Register the dedicated narrow ChatGPT app ("Kontrol Supervisor"):**
    - Point **Kontrol Supervisor** at `kontrol-webui-tunnel.service` (`X-Kontrol-WebUI-Reviewer-Token`).
-   - Automated WebUI sessions receive only the **13-tool narrow automation catalog** (`read`, `grep`, `glob`, `ls`, `git_status`, `git_log`, `git_diff`, `git_show`, `get_review_submission`, `get_supervisor_decision_input`, `resolve_agent_message`, `provide_review_feedback`, `submit_supervisor_decision`), well under ChatGPT's ~55-tool host cap.
+   - Automated WebUI sessions receive only the **14-tool narrow automation catalog** (`read`, `grep`, `glob`, `ls`, `git_status`, `git_log`, `git_diff`, `git_show`, `get_review_submission`, `get_supervisor_decision_input`, `resolve_agent_message`, `provide_review_feedback`, `submit_supervisor_decision`, `acknowledge_human_approval_notice`), well under ChatGPT's ~55-tool host cap.
 5. **Enable `webui_guarded` default once qualified:**
    ```bash
    kontrol webui enable && kontrol service restart
