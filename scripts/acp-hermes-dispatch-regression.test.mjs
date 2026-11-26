@@ -36,7 +36,7 @@ mkdirSync(join(fakeSite, "acp_adapter"), { recursive: true });
 mkdirSync(fakeBin, { recursive: true });
 mkdirSync(fakeProfile, { recursive: true });
 writeFileSync(join(fakeHermesRoot, "pyproject.toml"), 'version = "0.0.0-regression"\n');
-writeFileSync(join(fakeProfile, "config.yaml"), "model:\n  provider: regression-provider\n  default: regression-model\n");
+writeFileSync(join(fakeProfile, "config.yaml"), "model:\n  provider: chatgpt\n  default: regression-model\n");
 writeFileSync(join(fakeSite, "acp", "__init__.py"), "");
 writeFileSync(join(fakeSite, "acp", "core.py"), "async def connect_to_agent(*args, **kwargs):\n    raise RuntimeError('stub')\n");
 writeFileSync(join(fakeSite, "acp", "schema.py"), "class ClientCapabilities: pass\nclass FileSystemCapabilities: pass\nclass Implementation: pass\nclass TextContentBlock: pass\n");

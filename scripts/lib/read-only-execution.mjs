@@ -1,6 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
-import { basename, delimiter, dirname, isAbsolute, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 
 export const READ_ONLY_EXECUTION_ISSUER = "kontrol";
@@ -203,6 +204,15 @@ function addMountTree(path, args, createdDirectories) {
   }
 }
 
+/** The host scratch root may be TMPDIR, not literally /tmp (K-151 build environment). */
+function isHostScratchPath(path) {
+  const absolute = resolve(path);
+  if (absolute === "/tmp" || absolute.startsWith(`/tmp${sep}`)) return true;
+  let hostScratch;
+  try { hostScratch = realpathSync(tmpdir()); } catch { return false; }
+  return absolute === hostScratch || absolute.startsWith(`${hostScratch}${sep}`);
+}
+
 /** Build a fail-closed Linux execution boundary: workspace/toolchain read-only, private scratch, no network. */
 export function buildReadOnlySandboxCommand({
   workspaceRoot,
@@ -229,7 +239,7 @@ export function buildReadOnlySandboxCommand({
   const runtimePaths = parseToolchainPaths(toolchainPaths, sourceRoot);
   const runtimeTargets = new Map(runtimePaths.map((path) => [
     path,
-    path.startsWith("/tmp/")
+    isHostScratchPath(path)
       ? `/opt/kontrol/toolchains/${createHash("sha256").update(path).digest("hex").slice(0, 16)}`
       : path,
   ]));
