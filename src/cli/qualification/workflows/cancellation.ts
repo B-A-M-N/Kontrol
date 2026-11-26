@@ -86,7 +86,8 @@ export function observeServerFenceEvent(input: { workSessionId: string; runId: s
   try {
     const out = execFileSync(
       "journalctl",
-      ["--user", "-u", "kontrol-core.service", "--since", input.sinceIso, "-o", "cat", "--no-pager"],
+      ["--user", "-u", "kontrol-core.service", "--since", input.sinceIso, // `@<epoch seconds>` is timezone-unambiguous
+      "-o", "cat", "--no-pager"],
       { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024 * 1024 },
     );
     return out.split("\n").some((line) => {
@@ -231,7 +232,7 @@ export async function runQualifyCancellation(args: string[]): Promise<Record<str
         });
         try {
           budget.assertNotExpired("cancellation");
-          const probeStartedIso = new Date(Date.now() - 2_000).toISOString().replace("T", " ").slice(0, 19);
+          const probeStartedIso = `@${Math.floor((Date.now() - 2_000) / 1000)}`;
           await staleClient.connect(staleTransport);
           const probe = await staleClient.callTool({
             name: "post_agent_message",
