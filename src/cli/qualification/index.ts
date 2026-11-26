@@ -110,7 +110,8 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
     const artifact = flagValue(args, "--artifact") ?? active?.artifactPath;
     const stateDir = flagValue(args, "--state-dir") ?? (verifyEnv.KONTROL_STATE_DIR?.trim() || active?.stateDir);
     if (!artifact || !stateDir) throw new Error("verify-candidate requires --artifact and --state-dir or a resolvable active generation");
-    const repoRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+    const moduleRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+    const repoRoot = existsSync(join(moduleRoot, ".git")) ? moduleRoot : process.cwd();
     const result = await runCandidateVerification({ artifactPath: artifact, stateDir, repoRoot, env: verifyEnv });
     if (args.includes("--json")) console.log(JSON.stringify(result, null, 2));
     else {
@@ -126,7 +127,8 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
     const artifact = flagValue(args, "--artifact") ?? active?.artifactPath;
     const stateDir = flagValue(args, "--state-dir") ?? (preflightEnv.KONTROL_STATE_DIR?.trim() || active?.stateDir);
     if (!artifact || !stateDir) throw new Error("provider-preflight requires --artifact and --state-dir or a resolvable active generation");
-    const repoRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+    const moduleRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+    const repoRoot = existsSync(join(moduleRoot, ".git")) ? moduleRoot : process.cwd();
     const candidateScript = join(artifact, "scripts", "hermes-provider-preflight.mjs");
     const script = existsSync(candidateScript) ? candidateScript : join(repoRoot, "scripts", "hermes-provider-preflight.mjs");
     const result = spawnSync(process.execPath, [script, "--artifact", artifact, "--state-dir", stateDir], {
