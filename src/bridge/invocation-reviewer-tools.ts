@@ -490,7 +490,7 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
         qualificationWindowId: z.string().min(1),
         invocationId: z.string().min(1),
         observedExecutionStartedAt: z.string().min(1),
-        observedInvocationClaimedAt: z.string().min(1),
+        observedInvocationClaimedAt: z.string().min(1).optional(),
         externalExecutionId: z.string().min(1).optional(),
         supportingEvidenceRef: z.string().min(1).optional(),
         notes: z.string().max(1000).optional(),
@@ -499,10 +499,13 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
         observationId: z.string(),
         qualificationWindowId: z.string(),
         buildId: z.string(),
+        deploymentId: z.string().optional(),
+        candidateContentSha256: z.string().optional(),
         enrollmentId: z.string(),
         enrollmentGeneration: z.number(),
         invocationId: z.string(),
         claimGeneration: z.number(),
+        observedInvocationClaimedAt: z.string(),
         authenticatedObserverId: z.string(),
         observationKind: z.literal("operator_controlled"),
         evidenceStage: z.literal("external_execution_observed"),
@@ -524,17 +527,25 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       if (!config.db) return err("Database unavailable.");
       try {
         const obsStore = new ExternalExecutionObservationStore(config.db);
-        const buildId = config.serverConfig?.stateDir
-          ? readRuntimeIdentity(config.serverConfig.stateDir)?.buildId
+        const runtimeIdentity = config.serverConfig?.stateDir
+          ? readRuntimeIdentity(config.serverConfig.stateDir)
           : undefined;
+        const runtimeAuth = config.runtimeQualificationAuthority?.getRuntimeIdentity?.();
+        const expectedBuildId = runtimeAuth?.buildId
+          ?? config.runtimeQualificationAuthority?.buildId
+          ?? runtimeIdentity?.buildId;
+        const expectedCandidateContentSha256 = runtimeAuth?.candidateContentSha256
+          ?? config.runtimeQualificationAuthority?.candidateContentSha256;
         const obs = obsStore.recordOperatorControlledObservation({
           qualificationWindowId,
           invocationId,
           authenticatedObserverId: auth.operatorPrincipalId,
           observedExecutionStartedAt,
-          observedInvocationClaimedAt,
-          stateDir: config.serverConfig?.stateDir,
-          expectedBuildId: buildId,
+          ...(observedInvocationClaimedAt ? { observedInvocationClaimedAt } : {}),
+          stateDir: config.runtimeQualificationAuthority?.stateDir ?? config.serverConfig?.stateDir,
+          expectedBuildId,
+          expectedCandidateContentSha256,
+          executionMode: config.runtimeQualificationAuthority?.executionMode ?? "deployment_qualification",
           externalExecutionId,
           supportingEvidenceRef,
           notes,
@@ -548,10 +559,13 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
             observationId: obs.id,
             qualificationWindowId: obs.qualificationWindowId,
             buildId: obs.buildId,
+            ...(obs.deploymentId ? { deploymentId: obs.deploymentId } : {}),
+            ...(obs.candidateContentSha256 ? { candidateContentSha256: obs.candidateContentSha256 } : {}),
             enrollmentId: obs.enrollmentId,
             enrollmentGeneration: obs.enrollmentGeneration,
             invocationId: obs.invocationId,
             claimGeneration: obs.claimGeneration,
+            observedInvocationClaimedAt: obs.observedInvocationClaimedAt,
             authenticatedObserverId: obs.authenticatedObserverId,
             observationKind: "operator_controlled" as const,
             evidenceStage: "external_execution_observed" as const,

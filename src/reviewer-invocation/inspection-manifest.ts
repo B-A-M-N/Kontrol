@@ -55,6 +55,7 @@ export interface ReviewInspectionManifest {
   version: 1;
   submissionId: string;
   reviewEpoch: number;
+  snapshotKind?: string;
   snapshotRef: string;
   diffSha256: string;
   packetSha256: string;
@@ -82,6 +83,7 @@ const reviewInspectionManifestSchema = z.object({
   version: z.literal(1),
   submissionId: z.string().min(1),
   reviewEpoch: z.number().int().min(0),
+  snapshotKind: z.string().min(1).optional(),
   snapshotRef: z.string(),
   diffSha256: z.string(),
   packetSha256: z.string(),
@@ -153,6 +155,7 @@ export function requiresSubmissionDiffInspection(changedFiles?: readonly Changed
 export function buildReviewInspectionManifest(input: {
   submissionId: string;
   reviewEpoch: number;
+  snapshotKind?: string;
   snapshotRef: string;
   diffSha256: string;
   packetSha256: string;
@@ -204,6 +207,7 @@ export function buildReviewInspectionManifest(input: {
     version: 1,
     submissionId: input.submissionId,
     reviewEpoch: input.reviewEpoch,
+    ...(input.snapshotKind?.trim() ? { snapshotKind: input.snapshotKind.trim() } : {}),
     snapshotRef: input.snapshotRef,
     diffSha256: input.diffSha256,
     packetSha256: input.packetSha256,
@@ -571,6 +575,26 @@ export function evaluateCanonicalInspectionEvidence(input: {
     }
   };
 
+  const resolveCanonicalSnapshotKind = (
+    submissionId: string,
+    manifest: ReviewInspectionManifest,
+    snapshotRef?: string | null,
+  ): string => {
+    if (manifest.snapshotKind?.trim()) return manifest.snapshotKind.trim();
+    if (input.db && submissionId) {
+      try {
+        const subRow = input.db.sqlite.prepare(
+          "select snapshot_kind as snapshotKind from work_session_submissions where id = ? limit 1",
+        ).get(submissionId) as { snapshotKind?: string | null } | undefined;
+        if (subRow?.snapshotKind?.trim()) return subRow.snapshotKind.trim();
+      } catch {
+        // unit fixture without work_session_submissions row
+      }
+    }
+    if (snapshotRef?.startsWith("fs:")) return "filesystem";
+    return "git";
+  };
+
   const inferSnapshotKind = (snapshotRef?: string | null, explicitKind?: string | null): string => {
     if (explicitKind?.trim()) return explicitKind.trim();
     if (snapshotRef?.startsWith("fs:")) return "filesystem";
@@ -642,6 +666,15 @@ export function evaluateCanonicalInspectionEvidence(input: {
           reason: `Automated approval denied (verification_receipt_snapshot_mismatch): verification receipt "${requirement.receiptId}" snapshot "${rowSnap}" does not match "${manifest.snapshotRef}".`,
         };
       }
+      // K-WAKE-R11-010: Enforce canonical snapshotKind on explicit receiptId path too!
+      const expectedReceiptSnapshotKind = resolveCanonicalSnapshotKind(manifest.submissionId, manifest, manifest.snapshotRef);
+      const rowSnapshotKind = inferSnapshotKind(rowSnap, row.snapshotKind);
+      if (row.snapshotKind?.trim() && rowSnapshotKind !== expectedReceiptSnapshotKind) {
+        return {
+          ok: false,
+          reason: `Automated approval denied (verification_receipt_snapshot_kind_mismatch): verification receipt "${requirement.receiptId}" snapshotKind "${rowSnapshotKind}" does not match "${expectedReceiptSnapshotKind}".`,
+        };
+      }
       // K-WAKE-R9-009: Fail closed on null/missing reviewEpoch for strict manifests!
       if (row.reviewEpoch === null || row.reviewEpoch === undefined || row.reviewEpoch !== manifest.reviewEpoch) {
         return {
@@ -670,7 +703,7 @@ export function evaluateCanonicalInspectionEvidence(input: {
     const critId = requirement.criterionId!;
     const reqSubmissionId = requirement.submissionId ?? manifest.submissionId;
     const reqSnapshotRef = requirement.snapshotRef ?? manifest.snapshotRef;
-    const expectedSnapshotKind = inferSnapshotKind(reqSnapshotRef);
+    const expectedSnapshotKind = resolveCanonicalSnapshotKind(reqSubmissionId, manifest, reqSnapshotRef);
     const verificationType = requirement.requiredVerificationType ?? "test";
 
     const rows = input.db.sqlite.prepare(`

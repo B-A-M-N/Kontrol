@@ -153,7 +153,12 @@ try {
   const reviewRoutes = createReviewRouteStore(db);
   const enrollments = new ExternalReviewerEnrollmentStore(db);
   const invocations = new ReviewerInvocationStore(db);
-  const receiptStore = new RuntimeQualificationReceiptStore(db.db);
+  const receiptStore = new RuntimeQualificationReceiptStore(db.db, {
+    stateDir,
+    buildId: "build-r8",
+    toolSurfaceVersion: "ts-r8",
+    executionMode: "isolated_development",
+  });
 
   const reviewWorkflow = createReviewWorkflowService({
     workSessions,
@@ -432,6 +437,7 @@ try {
       observedExecutionStartedAt: inv1Row.pickedUpAt ?? winStartedAt,
       observedInvocationClaimedAt: inv1Row.pickedUpAt ?? winStartedAt,
       expectedBuildId: "build-r8",
+      executionMode: "isolated_development",
     });
     const obs2 = obsStore.recordOperatorControlledObservation({
       qualificationWindowId: qualWindowId,
@@ -440,6 +446,7 @@ try {
       observedExecutionStartedAt: inv2Row.pickedUpAt ?? winStartedAt,
       observedInvocationClaimedAt: inv2Row.pickedUpAt ?? winStartedAt,
       expectedBuildId: "build-r8",
+      executionMode: "isolated_development",
     });
 
     // Now test R8-001, R8-002, R8-003 through the ACTUAL RuntimeQualificationReceiptStore.record()!
@@ -583,6 +590,7 @@ try {
     // Positive: Complete authoritative two-round execution -> ACCEPTED by store.record()!
     const directCheck = verifyExternalReviewerRoundTripEvidenceInDb(db.sqlite, validEvidence, {
       expectedBuildId: "build-r8",
+      executionMode: "isolated_development",
     });
     assert.equal(directCheck.ok, true, `R8-001/003: direct DB check failed: ${!directCheck.ok ? directCheck.reason : ""}`);
     if (directCheck.ok) {

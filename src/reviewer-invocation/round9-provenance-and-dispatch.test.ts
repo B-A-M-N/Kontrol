@@ -103,7 +103,12 @@ try {
   const reviewRoutes = createReviewRouteStore(db);
   const enrollments = new ExternalReviewerEnrollmentStore(db);
   const invocations = new ReviewerInvocationStore(db);
-  const receiptStore = new RuntimeQualificationReceiptStore(db.db);
+  const receiptStore = new RuntimeQualificationReceiptStore(db.db, {
+    stateDir,
+    buildId: "build-r9",
+    toolSurfaceVersion: "ts-r9",
+    executionMode: "isolated_development",
+  });
   const obsStore = new ExternalExecutionObservationStore(db);
 
   const reviewWorkflow = createReviewWorkflowService({
@@ -344,6 +349,7 @@ try {
       observedExecutionStartedAt: inv1Live.pickedUpAt ?? winStartedAt,
       observedInvocationClaimedAt: inv1Live.pickedUpAt ?? winStartedAt,
       expectedBuildId: "build-r9",
+      executionMode: "isolated_development",
     });
     const obs2 = obsStore.recordOperatorControlledObservation({
       qualificationWindowId: "qwin-r9-1",
@@ -352,6 +358,7 @@ try {
       observedExecutionStartedAt: inv2Live.pickedUpAt ?? winStartedAt,
       observedInvocationClaimedAt: inv2Live.pickedUpAt ?? winStartedAt,
       expectedBuildId: "build-r9",
+      executionMode: "isolated_development",
     });
 
     const baseEv = {

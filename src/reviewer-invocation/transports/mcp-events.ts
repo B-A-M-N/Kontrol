@@ -91,6 +91,8 @@ export function createMcpEventsTransport(deps: {
               enrollmentGeneration: sub.enrollmentGeneration,
               callbackUrl: sub.callbackUrl,
               signingSecretRef: sub.signingSecretRef,
+              verifiedAt: sub.verifiedAt,
+              updatedAt: sub.updatedAt,
               workspaceId: invocation.workspaceSessionId,
               routeId: invocation.routeId,
               protocol: invocation.protocol,

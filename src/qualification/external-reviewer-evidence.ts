@@ -13,6 +13,7 @@ import {
   type ExternalExecutionEvidenceStage,
   type ExternalExecutionObservation,
   type ExternalExecutionObservationKind,
+  type QualificationExecutionMode,
   type RecordOperatorObservationInput,
   type ResolvedExternalQualificationWindow,
   type SqliteQueryLike,
@@ -25,6 +26,7 @@ export {
   type ExternalExecutionEvidenceStage,
   type ExternalExecutionObservation,
   type ExternalExecutionObservationKind,
+  type QualificationExecutionMode,
   type RecordOperatorObservationInput,
   type ResolvedExternalQualificationWindow,
   type SqliteQueryLike,
@@ -47,29 +49,46 @@ export type ExternalReviewerRoundTripVerificationResult =
       enrollmentId: string;
       enrollmentGeneration: number;
       transport: string;
+      protocol: string;
+      subscriptionId?: string;
       executionOriginStatus: "provider_attested" | "operator_controlled" | "unverified";
       evidenceStage: ExternalExecutionEvidenceStage;
       observationReceiptIds: [string, string] | [];
       qualificationWindowId?: string;
+      deploymentId?: string;
       verifiedBuildId?: string;
+      verifiedCandidateContentSha256?: string;
     }
   | { ok: false; code: string; reason: string };
 
 /**
- * K-WAKE-R8-001..003, R9-001..006 & R10-002..006: Authoritative SQLite verifier
- * for `external_reviewer_round_trip` qualification receipts.
+ * K-WAKE-R8-001..003, R9-001..006, R10-002..006 & R11-003..008: Authoritative
+ * SQLite verifier for `external_reviewer_round_trip` qualification receipts.
  */
 export function verifyExternalReviewerRoundTripEvidenceInDb(
   sqlite: SqliteQueryLike,
   evidence: Record<string, unknown>,
-  options?: { expectedBuildId?: string; stateDir?: string; now?: Date },
+  options?: {
+    expectedBuildId?: string;
+    expectedCandidateContentSha256?: string;
+    stateDir?: string;
+    executionMode?: QualificationExecutionMode;
+    now?: Date;
+  },
 ): ExternalReviewerRoundTripVerificationResult {
   const enrollmentId = String(evidence.enrollmentId ?? "").trim();
   const enrollmentGeneration = Number(evidence.enrollmentGeneration ?? 0);
   const transport = String(evidence.transport ?? "").trim();
   const enr = sqlite.prepare(
-    "select id, generation, transport, status from external_reviewer_enrollments where id = ? limit 1",
-  ).get(enrollmentId) as { id?: string; generation?: number; transport?: string; status?: string } | undefined;
+    "select id, generation, transport, status, reviewer_principal_id as reviewerPrincipalId, connector_identity as connectorIdentity from external_reviewer_enrollments where id = ? limit 1",
+  ).get(enrollmentId) as {
+    id?: string;
+    generation?: number;
+    transport?: string;
+    status?: string;
+    reviewerPrincipalId?: string | null;
+    connectorIdentity?: string | null;
+  } | undefined;
   if (!enr?.id || enr.status !== "active" || enr.generation !== enrollmentGeneration) {
     return {
       ok: false,
@@ -122,10 +141,14 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     routeId?: string;
     routeEpoch?: number;
     submissionId?: string;
+    protocol?: string;
     state?: string;
     claimGeneration?: number;
+    claimedByPrincipalId?: string | null;
     claimedByEnrollmentId?: string;
     claimedEnrollmentGeneration?: number;
+    pickedUpAt?: string | null;
+    settledAt?: string | null;
     externalExecutionId?: string | null;
   };
   type SettlementRow = {
@@ -159,10 +182,14 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
              route_id as routeId,
              route_epoch as routeEpoch,
              submission_id as submissionId,
+             protocol,
              state,
              claim_generation as claimGeneration,
+             claimed_by_principal_id as claimedByPrincipalId,
              claimed_by_enrollment_id as claimedByEnrollmentId,
              claimed_enrollment_generation as claimedEnrollmentGeneration,
+             picked_up_at as pickedUpAt,
+             settled_at as settledAt,
              external_execution_id as externalExecutionId
         from reviewer_invocations
        where id = ?
@@ -360,19 +387,25 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
   const contDeliveredMs = cont?.deliveredAt ? Date.parse(cont.deliveredAt) : NaN;
   const contConsumedMs = cont?.consumedAt ? Date.parse(cont.consumedAt) : NaN;
   const sub2CreatedMs = round2.sub.createdAt ? Date.parse(round2.sub.createdAt) : NaN;
+  const settle1Ms = round1.rec.committedAt ? Date.parse(round1.rec.committedAt) : NaN;
+  const settle2Ms = round2.rec.committedAt ? Date.parse(round2.rec.committedAt) : NaN;
   if (
     !cont?.id
     || (cont.status !== "completed" && cont.status !== "consumed")
     || !Number.isFinite(contDeliveredMs)
     || !Number.isFinite(contConsumedMs)
     || !Number.isFinite(sub2CreatedMs)
+    || !Number.isFinite(settle1Ms)
+    || !Number.isFinite(settle2Ms)
+    || settle1Ms > contDeliveredMs
     || contDeliveredMs > contConsumedMs
     || contConsumedMs > sub2CreatedMs
+    || sub2CreatedMs > settle2Ms
   ) {
     return {
       ok: false,
       code: "worker_continuation_not_causally_consumed",
-      reason: `No confirmed delivered-and-consumed continuation with valid causal timestamps bound to feedback "${round1.rec.feedbackId}" preceding submission "${secondSubId}" was found for work session "${workSessionId}".`,
+      reason: `No confirmed delivered-and-consumed continuation with valid causal timestamps (settlement1 <= delivered <= consumed <= submission2 <= settlement2) bound to feedback "${round1.rec.feedbackId}" preceding submission "${secondSubId}" was found for work session "${workSessionId}".`,
     };
   }
 
@@ -505,9 +538,49 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     }
   }
 
-  // K-WAKE-R10-001..003: Resolve authoritative observation receipts from
-  // `external_execution_observations` bound to exact claimGeneration and active
-  // qualification window!
+  // K-WAKE-R11-006: Derive exact protocol and (for mcp_events) exact accepted
+  // subscriptionId directly from the verified invocations & delivery receipts!
+  const protocol1 = round1.inv.protocol?.trim() || "kontrol.review-browser-prompt.v1";
+  const protocol2 = round2.inv.protocol?.trim() || "kontrol.review-browser-prompt.v1";
+  if (protocol1 !== protocol2) {
+    return {
+      ok: false,
+      code: "invocation_protocol_mismatch",
+      reason: `Round 1 protocol "${protocol1}" does not match Round 2 protocol "${protocol2}".`,
+    };
+  }
+  const verifiedProtocol = protocol1;
+  let verifiedSubscriptionId: string | undefined;
+  if (transport === "mcp_events") {
+    const dlvRows1 = (sqlite.prepare(`
+      select distinct subscription_id as subscriptionId
+        from reviewer_event_deliveries
+       where invocation_id = ? and state = 'accepted'
+    `).all?.(firstInvId) ?? []) as Array<{ subscriptionId?: string }>;
+    const dlvRows2 = (sqlite.prepare(`
+      select distinct subscription_id as subscriptionId
+        from reviewer_event_deliveries
+       where invocation_id = ? and state = 'accepted'
+    `).all?.(secondInvId) ?? []) as Array<{ subscriptionId?: string }>;
+    const subs1 = new Set(dlvRows1.map((r) => r.subscriptionId?.trim()).filter((v): v is string => Boolean(v)));
+    const shared = dlvRows2
+      .map((r) => r.subscriptionId?.trim())
+      .filter((v): v is string => typeof v === "string" && v.length > 0 && subs1.has(v));
+    const uniqueShared = [...new Set(shared)];
+    if (uniqueShared.length !== 1) {
+      return {
+        ok: false,
+        code: "mcp_events_subscription_unverified",
+        reason: `MCP Events qualification requires one exact accepted subscription across both rounds (found ${uniqueShared.length}).`,
+      };
+    }
+    verifiedSubscriptionId = uniqueShared[0];
+  }
+
+  // K-WAKE-R10-001..003 & K-WAKE-R11-003..005: Resolve authoritative observation
+  // receipts from `external_execution_observations` bound to complete schema-153
+  // identity (deploymentId, candidateContentSha256, principal, connector,
+  // claimGeneration, canonical claim timestamp) and active qualification window!
   const originEv = evidence.executionOriginEvidence as Record<string, unknown> | undefined;
   const obsIds = Array.isArray(originEv?.observationReceiptIds)
     ? (originEv.observationReceiptIds as unknown[]).map((x) => (typeof x === "string" ? x.trim() : "")).filter(Boolean)
@@ -523,6 +596,8 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       enrollmentId,
       enrollmentGeneration,
       transport,
+      protocol: verifiedProtocol,
+      ...(verifiedSubscriptionId ? { subscriptionId: verifiedSubscriptionId } : {}),
       executionOriginStatus: "unverified",
       evidenceStage: hasProviderId ? "external_execution_identified" : "canonical_settlement_observed",
       observationReceiptIds: [],
@@ -533,10 +608,14 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     id?: string;
     qualificationWindowId?: string;
     buildId?: string;
+    deploymentId?: string | null;
+    candidateContentSha256?: string | null;
     enrollmentId?: string;
     enrollmentGeneration?: number;
     invocationId?: string;
     claimGeneration?: number | null;
+    authenticatedPrincipalId?: string | null;
+    connectorIdentity?: string | null;
     authenticatedObserverId?: string;
     observedExecutionStartedAt?: string;
     observedInvocationClaimedAt?: string;
@@ -548,10 +627,14 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       select id,
              qualification_window_id as qualificationWindowId,
              build_id as buildId,
+             deployment_id as deploymentId,
+             candidate_content_sha256 as candidateContentSha256,
              enrollment_id as enrollmentId,
              enrollment_generation as enrollmentGeneration,
              invocation_id as invocationId,
              claim_generation as claimGeneration,
+             authenticated_principal_id as authenticatedPrincipalId,
+             connector_identity as connectorIdentity,
              authenticated_observer_id as authenticatedObserverId,
              observed_execution_started_at as observedExecutionStartedAt,
              observed_invocation_claimed_at as observedInvocationClaimedAt,
@@ -577,16 +660,33 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     if (options?.expectedBuildId && row.buildId !== options.expectedBuildId) {
       return undefined;
     }
+    // K-WAKE-R11-004: Verify persisted principal & connector identity!
+    const expectedPrincipal = expectedInv.claimedByPrincipalId ?? enr.reviewerPrincipalId ?? undefined;
+    if (expectedPrincipal && row.authenticatedPrincipalId !== expectedPrincipal) {
+      return undefined;
+    }
+    if (enr.connectorIdentity && row.connectorIdentity !== enr.connectorIdentity) {
+      return undefined;
+    }
     if (row.observationKind !== "provider_attested" && row.observationKind !== "operator_controlled") {
       return undefined;
     }
+    // K-WAKE-R11-005: Verify canonical invocation claim timestamp (`picked_up_at`)
+    // and strict ordering: started <= actualClaim <= settlement!
+    const actualClaimIso = expectedInv.pickedUpAt ?? "";
+    const actualClaimMs = Date.parse(actualClaimIso);
     const sMs = Date.parse(row.observedExecutionStartedAt ?? "");
     const cMs = Date.parse(row.observedInvocationClaimedAt ?? "");
     const settledMs = Date.parse(expectedSettlement.committedAt ?? "");
-    if (!Number.isFinite(sMs) || !Number.isFinite(cMs) || sMs > cMs) {
-      return undefined;
-    }
-    if (Number.isFinite(settledMs) && cMs > settledMs) {
+    if (
+      !Number.isFinite(actualClaimMs)
+      || !Number.isFinite(sMs)
+      || !Number.isFinite(cMs)
+      || !Number.isFinite(settledMs)
+      || row.observedInvocationClaimedAt !== actualClaimIso
+      || sMs > actualClaimMs
+      || actualClaimMs > settledMs
+    ) {
       return undefined;
     }
     return row;
@@ -594,19 +694,29 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
 
   const obs1 = loadObs(obsIds[0]!, round1.inv, round1.rec);
   const obs2 = loadObs(obsIds[1]!, round2.inv, round2.rec);
-  if (!obs1 || !obs2 || obs1.qualificationWindowId !== obs2.qualificationWindowId || obs1.buildId !== obs2.buildId) {
+  if (
+    !obs1
+    || !obs2
+    || obs1.qualificationWindowId !== obs2.qualificationWindowId
+    || obs1.buildId !== obs2.buildId
+    || (obs1.deploymentId ?? null) !== (obs2.deploymentId ?? null)
+    || (obs1.candidateContentSha256 ?? null) !== (obs2.candidateContentSha256 ?? null)
+  ) {
     return {
       ok: false,
       code: "external_execution_observation_invalid",
-      reason: "Authoritative external_execution_observations records for both rounds must exist, match exact invocations, claim generations, enrollment, and buildId, and share one qualification window.",
+      reason: "Authoritative external_execution_observations records for both rounds must exist, match exact invocations, claim generations, canonical claim timestamps, enrollment, principal, connector, buildId, deploymentId, and candidateContentSha256, and share one qualification window.",
     };
   }
 
-  // K-WAKE-R10-002: Mandatory fail-closed qualification window validation (NO optional fallback!).
+  const executionMode: QualificationExecutionMode = options?.executionMode ?? "deployment_qualification";
+  // K-WAKE-R10-002 & K-WAKE-R11-003..004: Mandatory fail-closed qualification window validation!
   const winCheck = resolveActiveExternalQualificationWindow(sqlite, {
     qualificationWindowId: obs1.qualificationWindowId!,
     stateDir: options?.stateDir,
     expectedBuildId: options?.expectedBuildId ?? obs1.buildId,
+    expectedCandidateContentSha256: options?.expectedCandidateContentSha256 ?? obs1.candidateContentSha256 ?? undefined,
+    executionMode,
     now: options?.now,
     allowAcceptedDeploymentWindow: true,
   });
@@ -615,6 +725,51 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       ok: false,
       code: winCheck.code,
       reason: winCheck.reason,
+    };
+  }
+
+  // K-WAKE-R11-004: In deployment_qualification mode, BOTH observations MUST carry
+  // exact deploymentId and candidateContentSha256 matching the active deployment window
+  // and (when supplied) the authoritative runtime candidate digest!
+  if (executionMode === "deployment_qualification") {
+    if (
+      !obs1.deploymentId
+      || !obs1.candidateContentSha256
+      || obs1.deploymentId !== winCheck.window.deploymentId
+      || obs1.candidateContentSha256 !== winCheck.window.candidateContentSha256
+      || (options?.expectedCandidateContentSha256 && obs1.candidateContentSha256 !== options.expectedCandidateContentSha256)
+    ) {
+      return {
+        ok: false,
+        code: "external_execution_deployment_identity_mismatch",
+        reason: "External execution observations do not match the authoritative deploymentId and candidateContentSha256 of the active qualification window.",
+      };
+    }
+  } else if (
+    options?.expectedCandidateContentSha256
+    && obs1.candidateContentSha256
+    && obs1.candidateContentSha256 !== options.expectedCandidateContentSha256
+  ) {
+    return {
+      ok: false,
+      code: "external_execution_deployment_identity_mismatch",
+      reason: "External execution observation candidateContentSha256 does not match expected candidate digest.",
+    };
+  }
+
+  // K-WAKE-R11-005: Verify BOTH observations and settlements fall inside the qualification window!
+  const winOpenedMs = Date.parse(winCheck.window.openedAt);
+  const winExpiresMs = winCheck.window.expiresAt ? Date.parse(winCheck.window.expiresAt) : NaN;
+  const obs1StartMs = Date.parse(obs1.observedExecutionStartedAt ?? "");
+  const obs2StartMs = Date.parse(obs2.observedExecutionStartedAt ?? "");
+  if (
+    (Number.isFinite(winOpenedMs) && (obs1StartMs < winOpenedMs || obs2StartMs < winOpenedMs))
+    || (Number.isFinite(winExpiresMs) && (settle1Ms > winExpiresMs || settle2Ms > winExpiresMs))
+  ) {
+    return {
+      ok: false,
+      code: "observation_outside_qualification_window",
+      reason: "Observed executions and canonical settlements must occur within the active qualification window interval.",
     };
   }
 
@@ -627,10 +782,14 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     enrollmentId,
     enrollmentGeneration,
     transport,
+    protocol: verifiedProtocol,
+    ...(verifiedSubscriptionId ? { subscriptionId: verifiedSubscriptionId } : {}),
     executionOriginStatus: bothProviderAttested ? "provider_attested" : "operator_controlled",
     evidenceStage: bothProviderAttested ? "external_execution_verified" : "external_execution_observed",
     observationReceiptIds: [obs1.id!, obs2.id!],
     qualificationWindowId: obs1.qualificationWindowId,
+    ...(obs1.deploymentId ? { deploymentId: obs1.deploymentId } : {}),
     verifiedBuildId: obs1.buildId,
+    ...(obs1.candidateContentSha256 ? { verifiedCandidateContentSha256: obs1.candidateContentSha256 } : {}),
   };
 }

@@ -359,6 +359,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
             const { manifest: inspManifest, manifestSha256: inspManifestSha256 } = buildReviewInspectionManifest({
               submissionId: submission.id,
               reviewEpoch: submission.reviewEpoch,
+              snapshotKind: submission.snapshotKind ?? input.snapshotKind ?? "git",
               snapshotRef: submission.snapshotRef ?? submission.snapshotCommit ?? "",
               diffSha256: submission.diffSha256 ?? "",
               packetSha256: packetSha256 ?? "",

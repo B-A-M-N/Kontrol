@@ -523,10 +523,77 @@ function toReceipt(row: typeof runtimeQualificationReceipts.$inferSelect): Quali
  * old receipt is STALE, never "close enough". Strict evidence validation is
  * enforced at this durable store boundary by default for all operational
  * assurance classes. */
+export interface ResolvedRuntimeQualificationIdentity {
+  buildId: string;
+  toolSurfaceVersion: string;
+  candidateContentSha256?: string;
+}
+
 export interface RuntimeQualificationAuthorityContext {
-  stateDir?: string;
+  stateDir: string;
+  getRuntimeIdentity?: () => ResolvedRuntimeQualificationIdentity | undefined;
+  /** Optional static fields (supported alongside `getRuntimeIdentity`). */
   buildId?: string;
   toolSurfaceVersion?: string;
+  candidateContentSha256?: string;
+  executionMode?: "deployment_qualification" | "isolated_development";
+}
+
+/**
+ * K-WAKE-R11-001 & K-WAKE-R11-002: Single shared runtime qualification authority
+ * constructor used by BOTH production `createServer()` AND strict CLI receipt import.
+ */
+export function resolveRuntimeQualificationAuthority(input: {
+  stateDir: string;
+  buildId?: string;
+  candidateContentSha256?: string;
+  toolSurfaceVersion?: string;
+  getToolSurfaceVersion?: () => string | undefined;
+  executionMode?: "deployment_qualification" | "isolated_development";
+}): RuntimeQualificationAuthorityContext {
+  const executionMode = input.executionMode ?? "deployment_qualification";
+  return {
+    stateDir: input.stateDir,
+    executionMode,
+    getRuntimeIdentity: () => {
+      const buildId = input.buildId?.trim();
+      const toolSurfaceVersion = (input.getToolSurfaceVersion?.() ?? input.toolSurfaceVersion)?.trim();
+      if (!buildId || !toolSurfaceVersion) return undefined;
+      const candidateContentSha256 = input.candidateContentSha256?.trim();
+      return {
+        buildId,
+        toolSurfaceVersion,
+        ...(candidateContentSha256 ? { candidateContentSha256 } : {}),
+      };
+    },
+  };
+}
+
+function resolveAuthoritativeIdentityFromContext(
+  authority?: RuntimeQualificationAuthorityContext,
+): ResolvedRuntimeQualificationIdentity | undefined {
+  if (!authority) return undefined;
+  if (authority.getRuntimeIdentity) {
+    const resolved = authority.getRuntimeIdentity();
+    if (!resolved?.buildId?.trim() || !resolved?.toolSurfaceVersion?.trim()) return undefined;
+    return {
+      buildId: resolved.buildId.trim(),
+      toolSurfaceVersion: resolved.toolSurfaceVersion.trim(),
+      ...(resolved.candidateContentSha256?.trim()
+        ? { candidateContentSha256: resolved.candidateContentSha256.trim() }
+        : {}),
+    };
+  }
+  const buildId = authority.buildId?.trim();
+  const toolSurfaceVersion = authority.toolSurfaceVersion?.trim();
+  if (!buildId || !toolSurfaceVersion) return undefined;
+  return {
+    buildId,
+    toolSurfaceVersion,
+    ...(authority.candidateContentSha256?.trim()
+      ? { candidateContentSha256: authority.candidateContentSha256.trim() }
+      : {}),
+  };
 }
 
 export class RuntimeQualificationReceiptStore {
@@ -534,6 +601,10 @@ export class RuntimeQualificationReceiptStore {
     private readonly db: AppDatabase,
     private readonly authority?: RuntimeQualificationAuthorityContext,
   ) {}
+
+  getAuthority(): RuntimeQualificationAuthorityContext | undefined {
+    return this.authority;
+  }
 
   record(input: QualificationReceiptInput, options?: { allowLegacy?: boolean }): QualificationReceipt {
     const assuranceClass: QualificationAssuranceClass = input.assuranceClass
@@ -568,23 +639,30 @@ export class RuntimeQualificationReceiptStore {
             "Authoritative SQLite database handle is required to verify external_reviewer_round_trip qualification receipts.",
           );
         }
-        // K-WAKE-R10-005: Reject caller-supplied runtime identity/stateDir overrides
-        // that conflict with server-owned runtime qualification authority!
-        if (this.authority?.buildId && input.buildId !== this.authority.buildId) {
+        // K-WAKE-R10-005 & K-WAKE-R11-001: Passing operational external qualification
+        // MUST be backed by complete server-owned runtime qualification authority!
+        // NEVER fall back to caller-supplied buildId, toolSurfaceVersion, or stateDir.
+        const authIdentity = resolveAuthoritativeIdentityFromContext(this.authority);
+        if (!this.authority?.stateDir?.trim() || !authIdentity) {
           throw new QualificationEvidenceError(
-            "qualification_build_mismatch",
-            `Receipt buildId "${input.buildId}" does not match authoritative server build "${this.authority.buildId}".`,
+            "qualification_runtime_authority_unavailable",
+            "Complete server-owned runtime qualification authority (stateDir, buildId, toolSurfaceVersion) is required to admit passing operational external_reviewer_round_trip receipts.",
           );
         }
-        if (this.authority?.toolSurfaceVersion && input.toolSurfaceVersion !== this.authority.toolSurfaceVersion) {
+        if (input.buildId !== authIdentity.buildId) {
+          throw new QualificationEvidenceError(
+            "qualification_build_mismatch",
+            `Receipt buildId "${input.buildId}" does not match authoritative server build "${authIdentity.buildId}".`,
+          );
+        }
+        if (input.toolSurfaceVersion !== authIdentity.toolSurfaceVersion) {
           throw new QualificationEvidenceError(
             "qualification_tool_surface_mismatch",
             `Receipt toolSurfaceVersion "${input.toolSurfaceVersion}" does not match authoritative server tool surface.`,
           );
         }
         if (
-          this.authority?.stateDir
-          && typeof input.evidence.stateDir === "string"
+          typeof input.evidence.stateDir === "string"
           && input.evidence.stateDir.trim()
           && input.evidence.stateDir.trim() !== this.authority.stateDir
         ) {
@@ -593,12 +671,14 @@ export class RuntimeQualificationReceiptStore {
             "Caller-supplied stateDir conflicts with server-owned qualification authority.",
           );
         }
-        // Always resolve stateDir strictly from server-owned authority (NEVER caller-supplied evidence!).
-        const authoritativeStateDir = this.authority?.stateDir;
+        const authoritativeStateDir = this.authority.stateDir;
+        const executionMode = this.authority.executionMode ?? "deployment_qualification";
 
         const verified = verifyExternalReviewerRoundTripEvidenceInDb(sqlite, input.evidence, {
-          expectedBuildId: this.authority?.buildId ?? input.buildId,
+          expectedBuildId: authIdentity.buildId,
+          expectedCandidateContentSha256: authIdentity.candidateContentSha256,
           stateDir: authoritativeStateDir,
+          executionMode,
         });
         if (!verified.ok) {
           throw new QualificationEvidenceError(verified.code, verified.reason);
@@ -623,11 +703,16 @@ export class RuntimeQualificationReceiptStore {
             `Receipt routeId "${input.routeId}" does not match verified routeId "${verified.routeId}".`,
           );
         }
+        // K-WAKE-R11-006: Pass verified invocation protocol and (for mcp_events)
+        // exact verified subscriptionId so receipt admission and operational
+        // acceptance derive the EXACT same canonical subject fingerprint!
         const canonicalSubject = resolveExternalReviewerQualificationSubject(sqlite as unknown as SqliteDatabase, {
-          buildId: this.authority?.buildId ?? input.buildId,
-          toolSurfaceVersion: this.authority?.toolSurfaceVersion ?? input.toolSurfaceVersion,
+          buildId: authIdentity.buildId,
+          toolSurfaceVersion: authIdentity.toolSurfaceVersion,
           enrollmentId: verified.enrollmentId,
           stateDir: authoritativeStateDir,
+          protocol: verified.protocol,
+          ...(verified.subscriptionId ? { subscriptionId: verified.subscriptionId } : {}),
         });
         if (!canonicalSubject.ok) {
           throw new QualificationEvidenceError(
@@ -648,10 +733,16 @@ export class RuntimeQualificationReceiptStore {
           ...input.evidence,
           verifiedWorkSessionId: verified.workSessionId,
           verifiedRouteId: verified.routeId,
+          verifiedProtocol: verified.protocol,
+          ...(verified.subscriptionId ? { verifiedSubscriptionId: verified.subscriptionId } : {}),
           verifiedExecutionOriginStatus: verified.executionOriginStatus,
           verifiedEvidenceStage: verified.evidenceStage,
           verifiedObservationReceiptIds: verified.observationReceiptIds,
           ...(verified.qualificationWindowId ? { verifiedQualificationWindowId: verified.qualificationWindowId } : {}),
+          ...(verified.deploymentId ? { verifiedDeploymentId: verified.deploymentId } : {}),
+          ...(verified.verifiedCandidateContentSha256
+            ? { verifiedCandidateContentSha256: verified.verifiedCandidateContentSha256 }
+            : {}),
         };
       }
 

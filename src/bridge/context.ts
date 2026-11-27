@@ -70,6 +70,8 @@ export interface BridgeConfig {
   adapterSecret?: string;
   /** Server config for skill discovery (P1 #10). */
   serverConfig?: ServerConfig;
+  /** Server-owned runtime qualification authority shared across observation admission and receipt verification (K-WAKE-R11-001). */
+  runtimeQualificationAuthority?: import("../qualification/runtime-receipts.js").RuntimeQualificationAuthorityContext;
   /**
    * The role of the caller presenting this MCP connection. The WebUI connects
    * as a WebUI reviewer or ordinary MCP client; the coding agent connects as a worker. Role checks

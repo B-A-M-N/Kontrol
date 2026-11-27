@@ -241,6 +241,7 @@ export function createMcpServer(
     observedAt: string;
   }) => void,
   onApprovalAttentionTarget?: (workspaceSessionId: string, available: boolean) => void,
+  runtimeQualificationAuthority?: import("../qualification/runtime-receipts.js").RuntimeQualificationAuthorityContext,
 ): McpServer {
   // note: parameters remain in declared order; scheduledJobs precedes reviewRoutes.
   const serverConstructionStartedAt = performance.now();
@@ -597,6 +598,7 @@ export function createMcpServer(
       reviewBrowserJobs,
       qualificationEvidence,
       toolSurfaceVersion: mcpToolSurface.version,
+      runtimeQualificationAuthority,
     };
     registerBridgeToolsFront(server, bridgeConfig);
   }

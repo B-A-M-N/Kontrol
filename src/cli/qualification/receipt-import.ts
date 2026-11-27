@@ -7,6 +7,7 @@ import { openDatabase } from "../../db/client.js";
 import {
   QUALIFICATION_KINDS,
   RuntimeQualificationReceiptStore,
+  resolveRuntimeQualificationAuthority,
   validateQualificationReceiptEvidence,
   type QualificationKind,
 } from "../../qualification/runtime-receipts.js";
@@ -188,7 +189,16 @@ export function importQualificationReceipt(
 
   const db = openDatabase(config.stateDir);
   try {
-    const store = new RuntimeQualificationReceiptStore(db.db);
+    // K-WAKE-R11-002: Strict CLI receipt import MUST use the exact same shared
+    // runtime qualification authority resolver as production `createServer()`.
+    const authority = resolveRuntimeQualificationAuthority({
+      stateDir: config.stateDir,
+      buildId: buildMeta?.buildId ?? active?.buildId,
+      candidateContentSha256: buildMeta?.contentSha256,
+      toolSurfaceVersion: artifactSurface || process.env.KONTROL_TOOL_SURFACE_VERSION || undefined,
+      executionMode: "deployment_qualification",
+    });
+    const store = new RuntimeQualificationReceiptStore(db.db, authority);
     const isStrict = options?.strict ?? true;
     const receipt = store.record({
       kind,

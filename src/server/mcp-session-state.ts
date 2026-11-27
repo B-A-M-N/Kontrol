@@ -308,6 +308,8 @@ export interface RunningServer {
    */
   publicApp?: Express;
   config: ServerConfig;
+  qualificationReceipts: import("../qualification/runtime-receipts.js").RuntimeQualificationReceiptStore;
+  runtimeQualificationAuthority: import("../qualification/runtime-receipts.js").RuntimeQualificationAuthorityContext;
   dispatcher?: ContinuationDispatcher;
   close(): Promise<void>;
   drain(): Promise<void>;

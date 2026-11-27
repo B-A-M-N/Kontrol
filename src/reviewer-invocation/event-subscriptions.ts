@@ -543,6 +543,8 @@ export class ReviewerEventSubscriptionStore {
       enrollmentGeneration: number;
       callbackUrl: string;
       signingSecretRef: string;
+      verifiedAt?: string;
+      updatedAt?: string;
       workspaceId: string;
       routeId: string;
       protocol: ReviewerInvocationProtocol;
@@ -590,6 +592,17 @@ export class ReviewerEventSubscriptionStore {
         ok: false,
         code: "subscription_changed_before_dispatch",
         reason: `MCP event subscription "${prepared.subscriptionId}" binding changed between preparation and transmission.`,
+      };
+    }
+    // K-WAKE-R11-011: Verify exact subscription verification & update revision!
+    if (
+      (prepared.verifiedAt && row.verifiedAt !== prepared.verifiedAt)
+      || (prepared.updatedAt && row.updatedAt !== prepared.updatedAt)
+    ) {
+      return {
+        ok: false,
+        code: "subscription_revision_changed_before_dispatch",
+        reason: `MCP event subscription "${prepared.subscriptionId}" verification/update revision changed between preparation and transmission.`,
       };
     }
     const filter = parseFilter(row.filterJson);

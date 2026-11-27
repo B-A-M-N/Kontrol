@@ -61,9 +61,14 @@ export interface SqliteQueryLike {
   transaction?<T>(fn: () => T): () => T;
 }
 
+export type QualificationExecutionMode =
+  | "isolated_development"
+  | "deployment_qualification";
+
 export interface ResolvedExternalQualificationWindow {
   qualificationWindowId: string;
   buildId: string;
+  executionMode: QualificationExecutionMode;
   deploymentId?: string;
   candidateContentSha256?: string;
   openedAt: string;
@@ -71,10 +76,12 @@ export interface ResolvedExternalQualificationWindow {
 }
 
 /**
- * K-WAKE-R10-002: Fail-closed qualification window validation binding BOTH
- * deployment qualification-window authority (`qualification-window.json`) AND
- * persisted `qualification_runs` execution records. Nonexistent, expired,
- * cancelled, or mismatched windows are ALWAYS rejected (zero silent catch).
+ * K-WAKE-R10-002 & K-WAKE-R11-003: Fail-closed qualification window validation
+ * that explicitly distinguishes `deployment_qualification` (production default,
+ * requiring an active authorized `qualification-window.json` deployment window)
+ * from `isolated_development` (allowing `qualification_runs` records for local
+ * non-production testing). Missing deployment windows NEVER silently downgrade
+ * to weaker semantics in `deployment_qualification` mode.
  */
 export function resolveActiveExternalQualificationWindow(
   sqlite: SqliteQueryLike,
@@ -83,6 +90,7 @@ export function resolveActiveExternalQualificationWindow(
     stateDir?: string;
     expectedBuildId?: string;
     expectedCandidateContentSha256?: string;
+    executionMode?: QualificationExecutionMode;
     now?: Date;
     allowAcceptedDeploymentWindow?: boolean;
   },
@@ -95,6 +103,7 @@ export function resolveActiveExternalQualificationWindow(
       reason: "qualificationWindowId is required.",
     };
   }
+  const executionMode: QualificationExecutionMode = input.executionMode ?? "deployment_qualification";
   const nowMs = (input.now ?? new Date()).getTime();
 
   // 1. Check deployment qualification-window authority when stateDir is available.
@@ -172,6 +181,16 @@ export function resolveActiveExternalQualificationWindow(
     }
   }
 
+  // K-WAKE-R11-003: In deployment_qualification mode, an active authorized
+  // deployment window is MANDATORY (never fall back to a bare qualification_runs row!).
+  if (executionMode === "deployment_qualification" && !depWin) {
+    return {
+      ok: false,
+      code: "deployment_qualification_window_required",
+      reason: "Deployment qualification requires an active, operator-confirmed deployment qualification window (qualification-window.json).",
+    };
+  }
+
   // 2. Check persisted `qualification_runs` execution record in SQLite (no silent catch!).
   const runRow = sqlite.prepare(`
     select qualification_id as id,
@@ -203,18 +222,36 @@ export function resolveActiveExternalQualificationWindow(
         reason: `Qualification execution "${windowId}" build "${runRow.buildId}" does not match "${input.expectedBuildId}".`,
       };
     }
-    if (depWin && depWin.candidateBuildId !== runRow.buildId) {
-      return {
-        ok: false,
-        code: "qualification_window_build_mismatch",
-        reason: `Qualification execution "${windowId}" build "${runRow.buildId}" disagrees with deployment window build "${depWin.candidateBuildId}".`,
-      };
+    if (depWin) {
+      if (depWin.candidateBuildId !== runRow.buildId) {
+        return {
+          ok: false,
+          code: "qualification_window_build_mismatch",
+          reason: `Qualification execution "${windowId}" build "${runRow.buildId}" disagrees with deployment window build "${depWin.candidateBuildId}".`,
+        };
+      }
+      // Explicitly bind the execution record into the active deployment window interval!
+      const runCreatedMs = Date.parse(runRow.createdAt ?? "");
+      const depOpenedMs = Date.parse(depWin.openedAt);
+      const depExpiresMs = Date.parse(depWin.expiresAt);
+      if (
+        !Number.isFinite(runCreatedMs)
+        || (Number.isFinite(depOpenedMs) && runCreatedMs < depOpenedMs)
+        || (Number.isFinite(depExpiresMs) && runCreatedMs > depExpiresMs)
+      ) {
+        return {
+          ok: false,
+          code: "qualification_window_deployment_mismatch",
+          reason: `Qualification execution "${windowId}" (createdAt=${runRow.createdAt ?? "missing"}) does not belong to active deployment window "${depWin.deploymentId}".`,
+        };
+      }
     }
     return {
       ok: true,
       window: {
         qualificationWindowId: runRow.id,
         buildId: runRow.buildId!,
+        executionMode,
         ...(depWin ? {
           deploymentId: depWin.deploymentId,
           candidateContentSha256: depWin.candidateContentSha256,
@@ -233,6 +270,7 @@ export function resolveActiveExternalQualificationWindow(
       window: {
         qualificationWindowId: depWin.deploymentId,
         buildId: depWin.candidateBuildId,
+        executionMode,
         deploymentId: depWin.deploymentId,
         candidateContentSha256: depWin.candidateContentSha256,
         openedAt: depWin.openedAt,
@@ -253,10 +291,12 @@ export interface RecordOperatorObservationInput {
   invocationId: string;
   authenticatedObserverId: string;
   observedExecutionStartedAt: string;
-  observedInvocationClaimedAt: string;
+  /** Optional human-observed claim timestamp; canonical claim timestamp is always derived from `reviewer_invocations.picked_up_at` (K-WAKE-R11-005). */
+  observedInvocationClaimedAt?: string;
   stateDir?: string;
   expectedBuildId?: string;
   expectedCandidateContentSha256?: string;
+  executionMode?: QualificationExecutionMode;
   externalExecutionId?: string;
   supportingEvidenceRef?: string;
   notes?: string;
@@ -295,6 +335,7 @@ export class ExternalExecutionObservationStore {
       stateDir: input.stateDir,
       expectedBuildId: input.expectedBuildId,
       expectedCandidateContentSha256: input.expectedCandidateContentSha256,
+      executionMode: input.executionMode,
       now,
     });
     if (!winRes.ok) {
@@ -303,11 +344,10 @@ export class ExternalExecutionObservationStore {
     const win = winRes.window;
 
     const startedMs = Date.parse(input.observedExecutionStartedAt);
-    const claimedMs = Date.parse(input.observedInvocationClaimedAt);
-    if (!Number.isFinite(startedMs) || !Number.isFinite(claimedMs) || startedMs > claimedMs) {
+    if (!Number.isFinite(startedMs)) {
       throw new QualificationEvidenceError(
         "observation_timestamps_invalid",
-        "Observation requires valid ISO timestamps with observedExecutionStartedAt <= observedInvocationClaimedAt.",
+        "Observation requires a valid ISO observedExecutionStartedAt timestamp.",
       );
     }
     const winOpenedMs = Date.parse(win.openedAt);
@@ -317,18 +357,10 @@ export class ExternalExecutionObservationStore {
         `Observed execution start (${input.observedExecutionStartedAt}) precedes qualification window open (${win.openedAt}).`,
       );
     }
-    if (win.expiresAt) {
-      const winExpiresMs = Date.parse(win.expiresAt);
-      if (Number.isFinite(winExpiresMs) && claimedMs > winExpiresMs) {
-        throw new QualificationEvidenceError(
-          "observation_after_window_expiry",
-          `Observed claim (${input.observedInvocationClaimedAt}) exceeds qualification window expiry (${win.expiresAt}).`,
-        );
-      }
-    }
 
-    // K-WAKE-R10-003: Derive exact claimGeneration, enrollmentId, enrollmentGeneration,
-    // principalId, connectorIdentity, and claim/settlement timestamps from authoritative DB!
+    // K-WAKE-R10-003 & K-WAKE-R11-005: Derive exact claimGeneration, enrollmentId,
+    // enrollmentGeneration, principalId, connectorIdentity, AND canonical claim
+    // timestamp (`picked_up_at`) strictly from authoritative DB!
     const inv = this.db.sqlite.prepare(`
       select id,
              state,
@@ -364,12 +396,71 @@ export class ExternalExecutionObservationStore {
       );
     }
 
+    const actualClaimIso = inv.pickedUpAt ?? "";
+    const actualClaimMs = Date.parse(actualClaimIso);
+    if (!Number.isFinite(actualClaimMs)) {
+      throw new QualificationEvidenceError(
+        "canonical_claim_timestamp_missing",
+        `Invocation "${invocationId}" has no valid persisted canonical claim timestamp (picked_up_at).`,
+      );
+    }
+    if (startedMs > actualClaimMs) {
+      throw new QualificationEvidenceError(
+        "execution_started_after_claim",
+        `Observed execution start (${input.observedExecutionStartedAt}) cannot be after canonical invocation claim (${actualClaimIso}).`,
+      );
+    }
+    if (Number.isFinite(winOpenedMs) && actualClaimMs < winOpenedMs) {
+      throw new QualificationEvidenceError(
+        "observation_precedes_window",
+        `Canonical invocation claim (${actualClaimIso}) precedes qualification window open (${win.openedAt}).`,
+      );
+    }
+    const winExpiresMs = win.expiresAt ? Date.parse(win.expiresAt) : NaN;
+    if (Number.isFinite(winExpiresMs) && actualClaimMs > winExpiresMs) {
+      throw new QualificationEvidenceError(
+        "observation_after_window_expiry",
+        `Canonical invocation claim (${actualClaimIso}) exceeds qualification window expiry (${win.expiresAt}).`,
+      );
+    }
+
+    if (input.observedInvocationClaimedAt !== undefined) {
+      const suppliedClaimMs = Date.parse(input.observedInvocationClaimedAt);
+      if (!Number.isFinite(suppliedClaimMs) || startedMs > suppliedClaimMs) {
+        throw new QualificationEvidenceError(
+          "observation_timestamps_invalid",
+          "Supplied observedInvocationClaimedAt must be a valid ISO timestamp >= observedExecutionStartedAt.",
+        );
+      }
+      if (Number.isFinite(winExpiresMs) && suppliedClaimMs > winExpiresMs) {
+        throw new QualificationEvidenceError(
+          "observation_after_window_expiry",
+          `Observed claim (${input.observedInvocationClaimedAt}) exceeds qualification window expiry (${win.expiresAt}).`,
+        );
+      }
+      if (inv.settledAt) {
+        const settledMs = Date.parse(inv.settledAt);
+        if (Number.isFinite(settledMs) && suppliedClaimMs > settledMs) {
+          throw new QualificationEvidenceError(
+            "observation_claim_after_settlement",
+            `Observed invocation claim (${input.observedInvocationClaimedAt}) is after canonical settlement (${inv.settledAt}).`,
+          );
+        }
+      }
+    }
+
     if (inv.settledAt) {
       const settledMs = Date.parse(inv.settledAt);
-      if (Number.isFinite(settledMs) && claimedMs > settledMs) {
+      if (Number.isFinite(settledMs) && actualClaimMs > settledMs) {
         throw new QualificationEvidenceError(
           "observation_claim_after_settlement",
-          `Observed invocation claim (${input.observedInvocationClaimedAt}) is after canonical settlement (${inv.settledAt}).`,
+          `Canonical invocation claim (${actualClaimIso}) is after canonical settlement (${inv.settledAt}).`,
+        );
+      }
+      if (Number.isFinite(settledMs) && Number.isFinite(winExpiresMs) && settledMs > winExpiresMs) {
+        throw new QualificationEvidenceError(
+          "settlement_after_window_expiry",
+          `Canonical settlement (${inv.settledAt}) exceeds qualification window expiry (${win.expiresAt}).`,
         );
       }
     }
@@ -412,7 +503,7 @@ export class ExternalExecutionObservationStore {
       connectorIdentity: enr.connectorIdentity ?? null,
       authenticatedObserverId: observerId,
       observedExecutionStartedAt: input.observedExecutionStartedAt,
-      observedInvocationClaimedAt: input.observedInvocationClaimedAt,
+      observedInvocationClaimedAt: actualClaimIso,
       observationKind,
       evidenceStage,
       externalExecutionId: input.externalExecutionId?.trim() || null,
@@ -437,7 +528,7 @@ export class ExternalExecutionObservationStore {
       ...(enr.connectorIdentity ? { connectorIdentity: enr.connectorIdentity } : {}),
       authenticatedObserverId: observerId,
       observedExecutionStartedAt: input.observedExecutionStartedAt,
-      observedInvocationClaimedAt: input.observedInvocationClaimedAt,
+      observedInvocationClaimedAt: actualClaimIso,
       observationKind,
       evidenceStage,
       ...(input.externalExecutionId?.trim() ? { externalExecutionId: input.externalExecutionId.trim() } : {}),

@@ -50,7 +50,10 @@ import { createDatabaseIntegrityMonitor } from "./runtime/database-integrity.js"
 import { createStartupReconciliation, inspectWorkflowLifecycleRecovery } from "./server/startup-recovery.js";
 import { createShutdownController, McpDrainIncompleteError } from "./server/shutdown.js";
 import { createAcpRuntime } from "./server/acp-runtime.js";
-import { RuntimeQualificationReceiptStore } from "./qualification/runtime-receipts.js";
+import {
+  RuntimeQualificationReceiptStore,
+  resolveRuntimeQualificationAuthority,
+} from "./qualification/runtime-receipts.js";
 import {
   deriveApprovalSubjectFingerprint,
   deriveWebUiSubjectFingerprint,
@@ -490,11 +493,19 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   const mcpCapacityRejectionsByTool = sessionLifecycle.capacityRejectionsByTool;
   const mcpCapacityRejectionsByWeight = sessionLifecycle.capacityRejectionsByWeight;
 
-  const qualificationReceipts = new RuntimeQualificationReceiptStore(db.db, {
-    stateDir: config.stateDir,
-  });
-  const effectiveBuildId = buildMeta.buildId ?? config.expectedBuildId;
+  // K-WAKE-R11-001: Resolve complete server-owned runtime qualification authority
+  // BEFORE constructing `RuntimeQualificationReceiptStore` so buildId, dynamic
+  // toolSurfaceVersion, candidateContentSha256, and stateDir are ALWAYS enforced.
+  const effectiveBuildId = buildMeta.buildId ?? deploymentContext.expectedBuildId ?? config.expectedBuildId;
   const currentToolSurfaceVersion = () => readMcpToolSurface().version;
+  const runtimeQualificationAuthority = resolveRuntimeQualificationAuthority({
+    stateDir: config.stateDir,
+    buildId: effectiveBuildId,
+    candidateContentSha256: buildMeta.contentSha256,
+    getToolSurfaceVersion: currentToolSurfaceVersion,
+    executionMode: "deployment_qualification",
+  });
+  const qualificationReceipts = new RuntimeQualificationReceiptStore(db.db, runtimeQualificationAuthority);
   const currentWebUiSubjectMaterial = (
     provider?: string,
     workspaceSessionId?: string,
@@ -1310,6 +1321,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       webuiReviewBootstrap,
       onToolCatalogDiscovered,
       onApprovalAttentionTarget,
+      runtimeQualificationAuthority,
     ),
     mutationReceipts,
     workspaces,
@@ -1592,6 +1604,8 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     publicApp,
     config,
     dispatcher,
+    qualificationReceipts,
+    runtimeQualificationAuthority,
     close: async () => {
       const peerJobRoutesHandle = (peerApp?.locals as { peerJobRoutesHandle?: { close?: () => Promise<void> } } | undefined)?.peerJobRoutesHandle;
       await peerJobRoutesHandle?.close?.();

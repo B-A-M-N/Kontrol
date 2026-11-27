@@ -610,9 +610,10 @@ export function resolveExternalReviewerQualificationSubject(
   } catch {
     return { ok: false, code: "qualification_subject_unresolved", missingFields: ["enrollment.store"] };
   }
+  const effectiveProtocol = input.protocol?.trim() || "kontrol.review-browser-prompt.v1";
   const withProtocol: WebUiSubjectMaterial = {
     ...material,
-    ...(input.protocol ? { protocol: input.protocol } : {}),
+    protocol: effectiveProtocol,
     ...(mcpEventsIdentity ?? {}),
   };
   return {

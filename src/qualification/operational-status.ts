@@ -316,35 +316,72 @@ export function evaluateOperationalQualification(
         ...(executionMode ? { executionMode } : {}),
       });
 
-    const READ_ONLY_OR_NON_EXECUTION_CAPABILITIES = new Set([
-      "read_only",
-      "read-only",
-      "read_only_audit",
-      "read-only-audit",
-      "read_only_only",
-      "read-only-only",
-      "audit",
-      "audit_only",
-      "audit-only",
-      "inspect",
-      "inspect_only",
-      "inspect-only",
-    ]);
     const INCOMPATIBLE_CONTINUATION_CAPABILITIES = new Set([
       "read_only_only",
       "read-only-only",
+      "read_only_audit",
+      "read-only-audit",
       "audit_only",
       "audit-only",
+      "inspect_only",
+      "inspect-only",
       "no_continuation",
       "no-continuation",
       "no_review_continuation",
       "no-review-continuation",
     ]);
-    const isCompatibleExternalReviewWorker = (worker: { id: string; name: string; capabilities?: string[] }): boolean => {
+    // K-WAKE-R11-007: Positive capability contract for external-review-loop worker
+    // compatibility. Workers with empty/unknown capability sets are NEVER assumed
+    // compatible by default!
+    const POSITIVE_REVIEW_EXECUTION_CAPABILITIES = new Set([
+      "code_edit",
+      "code-edit",
+      "workspace_edit",
+      "workspace-edit",
+      "code_execution",
+      "code-execution",
+      "coding",
+      "edit",
+      "write",
+      "review_loop",
+      "review-loop",
+      "submit_review",
+      "submit-review",
+      "acp_worker",
+      "acp-worker",
+      "native-reply-resume",
+      "native_reply_resume",
+      "continuation",
+    ]);
+    const KNOWN_CODING_PROVIDERS = new Set([
+      "codex",
+      "claude",
+      "claude-code",
+      "hermes",
+      "crush",
+      "opencode",
+      "pi",
+      "gemini",
+    ]);
+    const resolveWorkerReviewExecutionReadiness = (worker: { id: string; name: string; capabilities?: string[] }) => {
       const caps = (worker.capabilities ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean);
-      if (caps.some((c) => INCOMPATIBLE_CONTINUATION_CAPABILITIES.has(c))) return false;
-      if (caps.length > 0 && caps.every((c) => READ_ONLY_OR_NON_EXECUTION_CAPABILITIES.has(c))) return false;
-      return true;
+      if (caps.some((c) => INCOMPATIBLE_CONTINUATION_CAPABILITIES.has(c))) {
+        return { compatible: false, continuationSupported: false };
+      }
+      const hasPositiveCapability = caps.some((c) => POSITIVE_REVIEW_EXECUTION_CAPABILITIES.has(c));
+      const meta = registry?.getAgentAdapterMetadata(worker.id);
+      const hasPositiveAdapterEvidence = Boolean(
+        meta?.provider && KNOWN_CODING_PROVIDERS.has(meta.provider.trim().toLowerCase()),
+      );
+      if (!hasPositiveCapability && !hasPositiveAdapterEvidence) {
+        return { compatible: false, continuationSupported: false };
+      }
+      const drift = Boolean(meta?.adapterBuildId && meta.adapterBuildId !== buildId);
+      if (drift) {
+        return { compatible: false, continuationSupported: false };
+      }
+      const continuationSupported = hasPositiveCapability || hasPositiveAdapterEvidence;
+      return { compatible: true, continuationSupported };
     };
 
     const evaluateExternalReadiness = (): ExternalQualificationReadiness => {
@@ -368,9 +405,9 @@ export function evaluateOperationalQualification(
       const candidateWorkers = input.targetAgentName
         ? aliveWorkers.filter((a) => a.name === input.targetAgentName || a.id === input.targetAgentName)
         : aliveWorkers;
-      const compatibleWorkers = candidateWorkers.filter(isCompatibleExternalReviewWorker);
-      const compatibleWorkerAvailable = compatibleWorkers.length > 0;
-      const continuationSupported = compatibleWorkerAvailable;
+      const evaluated = candidateWorkers.map((w) => resolveWorkerReviewExecutionReadiness(w));
+      const compatibleWorkerAvailable = evaluated.some((r) => r.compatible);
+      const continuationSupported = evaluated.some((r) => r.compatible && r.continuationSupported);
       return {
         installationReady,
         compatibleWorkerAvailable,
