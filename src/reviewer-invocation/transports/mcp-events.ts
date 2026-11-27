@@ -65,15 +65,8 @@ export function createMcpEventsTransport(deps: {
           continue;
         }
 
-        deps.subscriptions.recordRecipientDelivery({
-          invocationId: invocation.id,
-          subscriptionId: sub.id,
-          eventId,
-          eventType,
-          state: "dispatch_boundary_crossed",
-        });
-
         const signature = signEventWebhookPayload(secret, timestamp, body, eventId);
+        let recipientBoundaryCrossed = false;
         const res = await safeOutboundPost({
           url: sub.callbackUrl,
           policy,
@@ -87,7 +80,36 @@ export function createMcpEventsTransport(deps: {
           },
           body,
           fetchImpl: deps.fetchImpl,
-          beforeSend: context?.revalidateAuthority,
+          // K-WAKE-R10-010 & R10-011: Revalidate BOTH live subscription state AND
+          // broker authority immediately before wire transmission, and ONLY mark
+          // per-recipient `dispatch_boundary_crossed` synchronously once all
+          // pre-send checks succeed!
+          beforeSend: () => {
+            const subCheck = deps.subscriptions.revalidatePreparedRecipient({
+              subscriptionId: sub.id,
+              enrollmentId: sub.enrollmentId,
+              enrollmentGeneration: sub.enrollmentGeneration,
+              callbackUrl: sub.callbackUrl,
+              signingSecretRef: sub.signingSecretRef,
+              workspaceId: invocation.workspaceSessionId,
+              routeId: invocation.routeId,
+              protocol: invocation.protocol,
+            });
+            if (!subCheck.ok) return subCheck;
+            if (context?.revalidateAuthority) {
+              const authCheck = context.revalidateAuthority();
+              if (!authCheck.ok) return authCheck;
+            }
+            deps.subscriptions.recordRecipientDelivery({
+              invocationId: invocation.id,
+              subscriptionId: sub.id,
+              eventId,
+              eventType,
+              state: "dispatch_boundary_crossed",
+            });
+            recipientBoundaryCrossed = true;
+            return { ok: true };
+          },
         });
 
         if (!res.ok) {
@@ -110,7 +132,7 @@ export function createMcpEventsTransport(deps: {
               reason: res.reason,
             };
           }
-          if (res.ambiguous) {
+          if (recipientBoundaryCrossed && res.ambiguous) {
             uncertainCount++;
             lastError = res.reason;
             deps.subscriptions.recordRecipientDelivery({

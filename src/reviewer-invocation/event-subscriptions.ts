@@ -529,4 +529,115 @@ export class ReviewerEventSubscriptionStore {
   getSigningSecret(ref: string): string | undefined {
     return this.secrets.get(ref);
   }
+
+  /**
+   * K-WAKE-R10-010: Synchronous final-boundary revalidation of a prepared MCP
+   * Events recipient immediately before wire transmission. Rejects revoked,
+   * expired, unverified, mutated, or enrollment-revoked subscriptions before
+   * crossing the send boundary!
+   */
+  revalidatePreparedRecipient(
+    prepared: {
+      subscriptionId: string;
+      enrollmentId: string;
+      enrollmentGeneration: number;
+      callbackUrl: string;
+      signingSecretRef: string;
+      workspaceId: string;
+      routeId: string;
+      protocol: ReviewerInvocationProtocol;
+    },
+    now = new Date(),
+  ): { ok: true } | { ok: false; code: string; reason: string } {
+    const row = this.db.db.select().from(reviewerEventSubscriptions)
+      .where(eq(reviewerEventSubscriptions.id, prepared.subscriptionId))
+      .get();
+    if (!row) {
+      return {
+        ok: false,
+        code: "subscription_missing_before_dispatch",
+        reason: `MCP event subscription "${prepared.subscriptionId}" no longer exists before dispatch.`,
+      };
+    }
+    if (row.status !== "active") {
+      return {
+        ok: false,
+        code: "subscription_revoked_before_dispatch",
+        reason: `MCP event subscription "${prepared.subscriptionId}" is "${row.status}" before dispatch.`,
+      };
+    }
+    if (!row.verifiedAt) {
+      return {
+        ok: false,
+        code: "subscription_unverified_before_dispatch",
+        reason: `MCP event subscription "${prepared.subscriptionId}" is not verified before dispatch.`,
+      };
+    }
+    if (Date.parse(row.expiresAt) <= now.getTime()) {
+      return {
+        ok: false,
+        code: "subscription_expired_before_dispatch",
+        reason: `MCP event subscription "${prepared.subscriptionId}" expired at ${row.expiresAt} before dispatch.`,
+      };
+    }
+    if (
+      row.callbackUrl !== prepared.callbackUrl
+      || row.signingSecretRef !== prepared.signingSecretRef
+      || row.enrollmentId !== prepared.enrollmentId
+      || (row.enrollmentGeneration ?? 1) !== prepared.enrollmentGeneration
+    ) {
+      return {
+        ok: false,
+        code: "subscription_changed_before_dispatch",
+        reason: `MCP event subscription "${prepared.subscriptionId}" binding changed between preparation and transmission.`,
+      };
+    }
+    const filter = parseFilter(row.filterJson);
+    if (filter.workspaceIds?.length && !filter.workspaceIds.includes(prepared.workspaceId)) {
+      return {
+        ok: false,
+        code: "subscription_scope_changed_before_dispatch",
+        reason: `MCP event subscription "${prepared.subscriptionId}" no longer matches workspace "${prepared.workspaceId}".`,
+      };
+    }
+    if (filter.routeIds?.length && !filter.routeIds.includes(prepared.routeId)) {
+      return {
+        ok: false,
+        code: "subscription_scope_changed_before_dispatch",
+        reason: `MCP event subscription "${prepared.subscriptionId}" no longer matches route "${prepared.routeId}".`,
+      };
+    }
+    if (filter.protocols?.length && !filter.protocols.includes(prepared.protocol)) {
+      return {
+        ok: false,
+        code: "subscription_scope_changed_before_dispatch",
+        reason: `MCP event subscription "${prepared.subscriptionId}" no longer matches protocol "${prepared.protocol}".`,
+      };
+    }
+    const authz = this.enrollments.authorize({
+      enrollmentId: row.enrollmentId,
+      authenticatedPrincipalId: row.principalId,
+      connectorIdentity: row.connectorIdentity,
+      expectedGeneration: prepared.enrollmentGeneration,
+      workspaceId: prepared.workspaceId,
+      routeId: prepared.routeId,
+      requiredCapability: "subscribe_events",
+      now,
+    });
+    if (!authz.ok) {
+      return {
+        ok: false,
+        code: "subscription_enrollment_unauthorized_before_dispatch",
+        reason: `Enrollment authority for MCP event subscription "${prepared.subscriptionId}" failed before dispatch: ${authz.message}`,
+      };
+    }
+    if (!this.secrets.get(prepared.signingSecretRef)) {
+      return {
+        ok: false,
+        code: "subscription_secret_missing_before_dispatch",
+        reason: `Signing secret for MCP event subscription "${prepared.subscriptionId}" is no longer available before dispatch.`,
+      };
+    }
+    return { ok: true };
+  }
 }

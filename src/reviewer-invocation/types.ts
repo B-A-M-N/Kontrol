@@ -173,6 +173,14 @@ export interface ReviewerDispatchAttempt {
   transport: ReviewerTransport;
   state: ReviewerDispatchAttemptState;
   claimToken?: string;
+  enrollmentGeneration?: number;
+  routeEpoch?: number;
+  transportConfigId?: string;
+  transportConfigRevision?: string;
+  credentialRefId?: string;
+  credentialGeneration?: number;
+  authoritySnapshotJson?: string;
+  authoritySnapshotSha256?: string;
   externalExecutionId?: string;
   externalSessionUrl?: string;
   httpStatus?: number;

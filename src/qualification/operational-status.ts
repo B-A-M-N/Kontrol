@@ -14,6 +14,7 @@ import {
 import { normalizeQualificationContext } from "./qualification-context.js";
 import {
   AmbiguousQualificationTargetError,
+  UnconfiguredQualificationTargetError,
   resolveExternalQualificationTarget,
   resolveQualificationSubject,
   resolveWebUiSubjectMaterialForContext,
@@ -44,6 +45,13 @@ export type OperationalQualificationItemState =
   | "stale"
   | "unavailable";
 
+export interface ExternalQualificationReadiness {
+  installationReady: boolean;
+  compatibleWorkerAvailable: boolean;
+  continuationSupported: boolean;
+  externalHostVerified: boolean;
+}
+
 export interface OperationalQualificationItem {
   kind: QualificationKind;
   required: boolean;
@@ -54,6 +62,7 @@ export interface OperationalQualificationItem {
   mismatchedFields?: QualificationFieldMismatch[];
   receiptId?: string;
   reason?: string;
+  externalReadiness?: ExternalQualificationReadiness;
 }
 
 export interface ReviewedTaskModeQualificationStatus {
@@ -307,19 +316,45 @@ export function evaluateOperationalQualification(
         ...(executionMode ? { executionMode } : {}),
       });
 
-    const isAvailableToExecute = (kind: QualificationKind): boolean => {
-      if (kind === "workspace_app_human_control") return true;
-      if (kind === "webui_round_trip") return Boolean(defaultWebuiSubject.browserProfileId);
-      if (kind === "persistent_review_loop") return Boolean(defaultWebuiSubject.browserProfileId) && aliveWorkers.length > 0;
-      if (kind === "external_reviewer_round_trip") {
-        // K-WAKE-R8-012: Explicit availability check separating target/transport/worker
-        // readiness from qualification receipt status!
-        const target = resolveExternalQualificationTarget({
-          db: input.db,
-          context: qualContext,
-          candidateWorkspaceSessionId: qualContext.workspaceSessionId,
-        });
-        if (target.status !== "resolved") return false;
+    const READ_ONLY_OR_NON_EXECUTION_CAPABILITIES = new Set([
+      "read_only",
+      "read-only",
+      "read_only_audit",
+      "read-only-audit",
+      "read_only_only",
+      "read-only-only",
+      "audit",
+      "audit_only",
+      "audit-only",
+      "inspect",
+      "inspect_only",
+      "inspect-only",
+    ]);
+    const INCOMPATIBLE_CONTINUATION_CAPABILITIES = new Set([
+      "read_only_only",
+      "read-only-only",
+      "audit_only",
+      "audit-only",
+      "no_continuation",
+      "no-continuation",
+      "no_review_continuation",
+      "no-review-continuation",
+    ]);
+    const isCompatibleExternalReviewWorker = (worker: { id: string; name: string; capabilities?: string[] }): boolean => {
+      const caps = (worker.capabilities ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean);
+      if (caps.some((c) => INCOMPATIBLE_CONTINUATION_CAPABILITIES.has(c))) return false;
+      if (caps.length > 0 && caps.every((c) => READ_ONLY_OR_NON_EXECUTION_CAPABILITIES.has(c))) return false;
+      return true;
+    };
+
+    const evaluateExternalReadiness = (): ExternalQualificationReadiness => {
+      const target = resolveExternalQualificationTarget({
+        db: input.db,
+        context: qualContext,
+        candidateWorkspaceSessionId: qualContext.workspaceSessionId,
+      });
+      let installationReady = false;
+      if (target.status === "resolved") {
         const resolved = resolveExternalReviewerQualificationSubject(input.db.sqlite, {
           buildId,
           toolSurfaceVersion,
@@ -328,11 +363,31 @@ export function evaluateOperationalQualification(
           protocol: target.protocol,
           subscriptionId: target.subscriptionId,
         });
-        if (!resolved.ok) return false;
-        if (input.targetAgentName) {
-          return aliveWorkers.some((a) => a.name === input.targetAgentName || a.id === input.targetAgentName);
-        }
-        return aliveWorkers.length > 0;
+        installationReady = resolved.ok;
+      }
+      const candidateWorkers = input.targetAgentName
+        ? aliveWorkers.filter((a) => a.name === input.targetAgentName || a.id === input.targetAgentName)
+        : aliveWorkers;
+      const compatibleWorkers = candidateWorkers.filter(isCompatibleExternalReviewWorker);
+      const compatibleWorkerAvailable = compatibleWorkers.length > 0;
+      const continuationSupported = compatibleWorkerAvailable;
+      return {
+        installationReady,
+        compatibleWorkerAvailable,
+        continuationSupported,
+        externalHostVerified: false,
+      };
+    };
+
+    const isAvailableToExecute = (kind: QualificationKind): boolean => {
+      if (kind === "workspace_app_human_control") return true;
+      if (kind === "webui_round_trip") return Boolean(defaultWebuiSubject.browserProfileId);
+      if (kind === "persistent_review_loop") return Boolean(defaultWebuiSubject.browserProfileId) && aliveWorkers.length > 0;
+      if (kind === "external_reviewer_round_trip") {
+        // K-WAKE-R8-012 & R10-007: Separate installation/transport readiness from
+        // compatible review-continuation worker availability and external-host proof!
+        const readiness = evaluateExternalReadiness();
+        return readiness.installationReady && readiness.compatibleWorkerAvailable && readiness.continuationSupported;
       }
       if (
         kind === "native_surface_round_trip"
@@ -394,7 +449,10 @@ export function evaluateOperationalQualification(
 
     const items: OperationalQualificationItem[] = QUALIFICATION_KINDS.map((kind) => {
       const required = requiredSet.has(kind);
-      const availableToExecute = isAvailableToExecute(kind);
+      const externalReadiness = kind === "external_reviewer_round_trip" ? evaluateExternalReadiness() : undefined;
+      const availableToExecute = kind === "external_reviewer_round_trip"
+        ? Boolean(externalReadiness?.installationReady && externalReadiness?.compatibleWorkerAvailable && externalReadiness?.continuationSupported)
+        : isAvailableToExecute(kind);
       const requestedWebUiProvider = input.webuiProvider?.trim().toLowerCase();
       const allPrior = (kind === "webui_round_trip" || kind === "persistent_review_loop") && requestedWebUiProvider
         ? store.list(kind, 20)
@@ -408,14 +466,16 @@ export function evaluateOperationalQualification(
         resolvedSubject = resolveSubjectFor(kind, prior[0]);
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
-        const isAmbiguous = error instanceof AmbiguousQualificationTargetError;
+        const isDirectReason = error instanceof AmbiguousQualificationTargetError
+          || error instanceof UnconfiguredQualificationTargetError;
         return {
           kind,
           required,
           state: required ? "missing" : "unavailable",
           availableToExecute: false,
           expectedSubjectFingerprint: "",
-          reason: isAmbiguous ? msg : `qualification target unresolved: ${msg}`,
+          reason: isDirectReason ? msg : `qualification target unresolved: ${msg}`,
+          ...(externalReadiness ? { externalReadiness } : {}),
         };
       }
       const expectedSubjectFingerprint = resolvedSubject.expectedSubjectFingerprint;
@@ -449,6 +509,7 @@ export function evaluateOperationalQualification(
           expectedSubjectFingerprint,
           ...(subjectMaterial ? { subjectMaterial } : {}),
           receiptId: current.id,
+          ...(externalReadiness ? { externalReadiness: { ...externalReadiness, externalHostVerified: true } } : {}),
         };
       }
 
@@ -470,6 +531,7 @@ export function evaluateOperationalQualification(
           ...(subjectMaterial ? { subjectMaterial } : {}),
           ...(diag.mismatchedFields.length > 0 ? { mismatchedFields: diag.mismatchedFields } : {}),
           reason: diag.summary,
+          ...(externalReadiness ? { externalReadiness } : {}),
         };
       }
 
@@ -482,6 +544,7 @@ export function evaluateOperationalQualification(
           expectedSubjectFingerprint,
           ...(subjectMaterial ? { subjectMaterial } : {}),
           reason: "not required by current deployment contract",
+          ...(externalReadiness ? { externalReadiness } : {}),
         };
       }
 
@@ -495,6 +558,7 @@ export function evaluateOperationalQualification(
         reason: availableToExecute
           ? "no receipt of this kind"
           : "no receipt of this kind (required runtime target currently unavailable)",
+        ...(externalReadiness ? { externalReadiness } : {}),
       };
     });
 

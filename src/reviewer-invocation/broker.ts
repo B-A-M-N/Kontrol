@@ -11,6 +11,7 @@
  *   5. Non-retryable transport failures transition the invocation to `blocked_confirmation`
  *      so an outbox completion never leaves an invocation silently stranded in `pending`.
  */
+import { createHash } from "node:crypto";
 import type { DatabaseHandle } from "../db/client.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import type { EventStore } from "../event-log.js";
@@ -424,13 +425,24 @@ export function createReviewerInvocationBroker(deps: {
       const isPushTransport = invocation.transport !== "scheduled_pull" && invocation.transport !== "manual";
       let boundaryCrossed = false;
 
+      // K-WAKE-R10-012: Persist the complete non-secret authority snapshot
+      // (including transportConfigId, credentialRefId, credentialGeneration,
+      // and canonical SHA-256 digest) durably on the attempt record!
+      const authoritySnapshotJson = JSON.stringify(reservedSnapshot);
+      const authoritySnapshotSha256 = createHash("sha256").update(authoritySnapshotJson).digest("hex");
+
       const attempt = deps.invocations.reserveDispatchAttempt({
         invocationId: invocation.id,
         transport: invocation.transport,
         claimToken,
         enrollmentGeneration: reservedSnapshot.enrollmentGeneration,
         routeEpoch: reservedSnapshot.routeEpoch,
+        transportConfigId: reservedSnapshot.transportConfigId,
         transportConfigRevision: reservedSnapshot.transportConfigRevision,
+        credentialRefId: reservedSnapshot.credentialRefId,
+        credentialGeneration: reservedSnapshot.credentialGeneration,
+        authoritySnapshotJson,
+        authoritySnapshotSha256,
         now,
       });
 

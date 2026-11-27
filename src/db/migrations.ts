@@ -175,6 +175,7 @@ const migrations: Migration[] = [
   { version: 150, name: "external-reviewer-inspection-manifest-and-dispatch-generations", up: migrateExternalReviewerInspectionManifestAndDispatchGenerations },
   { version: 151, name: "external-reviewer-egress-policy-sha-and-mandatory-manifest", up: migrateExternalReviewerEgressPolicyShaAndMandatoryManifest },
   { version: 152, name: "external-execution-observations-table", up: migrateExternalExecutionObservationsTable },
+  { version: 153, name: "external-observation-claim-and-dispatch-authority", up: migrateExternalObservationClaimAndDispatchAuthority },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -2971,7 +2972,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections" | "external_execution_observations",
   column: string,
   definition: string,
 ): void {
@@ -3616,4 +3617,18 @@ function migrateExternalExecutionObservationsTable(sqlite: Database.Database): v
     create index if not exists ext_exec_obs_window_idx
       on external_execution_observations(qualification_window_id, build_id);
   `);
+}
+
+function migrateExternalObservationClaimAndDispatchAuthority(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "external_execution_observations", "claim_generation", "integer");
+  addColumnIfMissing(sqlite, "external_execution_observations", "authenticated_principal_id", "text");
+  addColumnIfMissing(sqlite, "external_execution_observations", "connector_identity", "text");
+  addColumnIfMissing(sqlite, "external_execution_observations", "deployment_id", "text");
+  addColumnIfMissing(sqlite, "external_execution_observations", "candidate_content_sha256", "text");
+  addColumnIfMissing(sqlite, "external_execution_observations", "supporting_evidence_ref", "text");
+  addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "transport_config_id", "text");
+  addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "credential_ref_id", "text");
+  addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "credential_generation", "integer");
+  addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "authority_snapshot_json", "text");
+  addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "authority_snapshot_sha256", "text");
 }

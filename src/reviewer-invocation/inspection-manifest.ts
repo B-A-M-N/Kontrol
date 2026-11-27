@@ -13,6 +13,12 @@ import {
   buildEffectiveCloudEgressPolicy,
   isCloudProtectedPath,
 } from "../review-browser/webui-cloud-projection.js";
+import {
+  isEvidenceSourceAllowed,
+  selectEffectiveEvidenceResult,
+  type EvidenceRecord,
+} from "../mission/evidence-authority.js";
+import type { MissionEvidenceSource } from "../mission-ledger.js";
 import { CLOUD_EGRESS_POLICY_VERSION } from "./claim-service.js";
 
 export interface InspectionEvidenceRecord {
@@ -556,6 +562,21 @@ export function evaluateCanonicalInspectionEvidence(input: {
     return { ok: true };
   };
 
+  const parseEvidenceDetails = (raw?: string | null): unknown => {
+    if (!raw) return {};
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  };
+
+  const inferSnapshotKind = (snapshotRef?: string | null, explicitKind?: string | null): string => {
+    if (explicitKind?.trim()) return explicitKind.trim();
+    if (snapshotRef?.startsWith("fs:")) return "filesystem";
+    return "git";
+  };
+
   const validateVerificationReceiptRequirement = (
     requirement: Extract<ReviewInspectionRequirement, { kind: "verification_receipt" }>,
     manifest: ReviewInspectionManifest,
@@ -570,21 +591,31 @@ export function evaluateCanonicalInspectionEvidence(input: {
     if (requirement.receiptId) {
       const row = input.db.sqlite.prepare(`
         select id,
+               criterion_id as criterionId,
                submission_id as submissionId,
                review_epoch as reviewEpoch,
+               snapshot_kind as snapshotKind,
                snapshot_ref as snapshotRef,
                snapshot_commit as snapshotCommit,
-               status
+               status,
+               attempt,
+               created_at as createdAt,
+               details_json as detailsJson
           from mission_evidence
          where id = ?
          limit 1
       `).get(requirement.receiptId) as {
         id?: string;
+        criterionId?: string | null;
         submissionId?: string | null;
         reviewEpoch?: number | null;
+        snapshotKind?: string | null;
         snapshotRef?: string | null;
         snapshotCommit?: string | null;
         status?: string;
+        attempt?: number | null;
+        createdAt?: string | null;
+        detailsJson?: string | null;
       } | undefined;
       if (!row?.id) {
         return {
@@ -618,49 +649,101 @@ export function evaluateCanonicalInspectionEvidence(input: {
           reason: `Automated approval denied (verification_receipt_epoch_mismatch): verification receipt "${requirement.receiptId}" reviewEpoch ${String(row.reviewEpoch)} does not match ${manifest.reviewEpoch}.`,
         };
       }
+      // K-WAKE-R10-008: Enforce authoritative evidence source when verificationType is declared!
+      if (requirement.requiredVerificationType) {
+        const details = parseEvidenceDetails(row.detailsJson);
+        const source = (typeof details === "object" && details ? (details as Record<string, unknown>).source : undefined) as MissionEvidenceSource | undefined;
+        if (!source || !isEvidenceSourceAllowed(requirement.requiredVerificationType, source)) {
+          return {
+            ok: false,
+            reason: `Automated approval denied (verification_receipt_unauthorized_source): verification receipt "${requirement.receiptId}" source "${String(source ?? "(missing)")}" is not allowed for verificationType "${requirement.requiredVerificationType}".`,
+          };
+        }
+      }
       return { ok: true };
     }
 
-    // K-WAKE-R9-009: Criterion-bound verification requirement admitted from mission acceptance criteria.
+    // K-WAKE-R9-009 & R10-008: Criterion-bound verification requirement evaluated
+    // strictly through `src/mission/evidence-authority.ts` (`selectEffectiveEvidenceResult`
+    // + `isEvidenceSourceAllowed`) so later failed/inconclusive attempts supersede
+    // earlier passes and unauthorized evidence sources are always rejected!
     const critId = requirement.criterionId!;
     const reqSubmissionId = requirement.submissionId ?? manifest.submissionId;
     const reqSnapshotRef = requirement.snapshotRef ?? manifest.snapshotRef;
+    const expectedSnapshotKind = inferSnapshotKind(reqSnapshotRef);
+    const verificationType = requirement.requiredVerificationType ?? "test";
+
     const rows = input.db.sqlite.prepare(`
       select id,
              mission_id as missionId,
              criterion_id as criterionId,
              submission_id as submissionId,
              review_epoch as reviewEpoch,
+             snapshot_kind as snapshotKind,
              snapshot_ref as snapshotRef,
              snapshot_commit as snapshotCommit,
-             status
+             status,
+             attempt,
+             created_at as createdAt,
+             details_json as detailsJson
         from mission_evidence
        where criterion_id = ?
          and submission_id = ?
-         and status = 'passed'
     `).all(critId, reqSubmissionId) as Array<{
-      id?: string;
+      id: string;
       missionId?: string;
       criterionId?: string | null;
       submissionId?: string | null;
       reviewEpoch?: number | null;
+      snapshotKind?: string | null;
       snapshotRef?: string | null;
       snapshotCommit?: string | null;
-      status?: string;
+      status: string;
+      attempt?: number | null;
+      createdAt?: string | null;
+      detailsJson?: string | null;
     }>;
-    const matching = rows.find((row) => {
-      if (requirement.missionId && row.missionId !== requirement.missionId) return false;
-      const rowSnap = row.snapshotRef ?? row.snapshotCommit ?? "";
-      if (reqSnapshotRef && rowSnap !== reqSnapshotRef) return false;
-      if (row.reviewEpoch === null || row.reviewEpoch === undefined || row.reviewEpoch !== manifest.reviewEpoch) {
-        return false;
-      }
-      return true;
-    });
-    if (!matching) {
+
+    const evidenceRecords: EvidenceRecord[] = rows
+      .filter((row) => !requirement.missionId || row.missionId === requirement.missionId)
+      .map((row) => {
+        const rowSnap = row.snapshotRef ?? row.snapshotCommit ?? "";
+        return {
+          id: row.id,
+          status: row.status,
+          submissionId: row.submissionId ?? undefined,
+          reviewEpoch: row.reviewEpoch ?? undefined,
+          snapshotKind: inferSnapshotKind(rowSnap, row.snapshotKind),
+          snapshotRef: rowSnap,
+          criterionId: row.criterionId ?? undefined,
+          attempt: typeof row.attempt === "number" ? row.attempt : undefined,
+          createdAt: row.createdAt ?? undefined,
+          details: parseEvidenceDetails(row.detailsJson),
+        };
+      });
+
+    const effective = selectEffectiveEvidenceResult(
+      evidenceRecords,
+      { criterionId: critId },
+      {
+        submissionId: reqSubmissionId,
+        snapshotKind: expectedSnapshotKind,
+        snapshotRef: reqSnapshotRef,
+        reviewEpoch: manifest.reviewEpoch,
+      },
+      (source) => isEvidenceSourceAllowed(verificationType, source),
+    );
+
+    if (!effective) {
       return {
         ok: false,
-        reason: `Automated approval denied (verification_criterion_unverified): required mission criterion "${critId}" has no passing verification evidence bound to submission "${reqSubmissionId}", snapshot "${reqSnapshotRef}", and reviewEpoch ${manifest.reviewEpoch}.`,
+        reason: `Automated approval denied (verification_criterion_unverified): required mission criterion "${critId}" has no qualifying verification evidence for verificationType "${verificationType}" bound to submission "${reqSubmissionId}", snapshot "${reqSnapshotRef}", and reviewEpoch ${manifest.reviewEpoch}.`,
+      };
+    }
+    if (effective.status !== "passed") {
+      return {
+        ok: false,
+        reason: `Automated approval denied (verification_criterion_not_passed): latest qualifying verification evidence "${effective.id}" for mission criterion "${critId}" has status "${effective.status}" (passing result required).`,
       };
     }
     return { ok: true };

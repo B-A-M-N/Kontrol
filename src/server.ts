@@ -490,7 +490,9 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   const mcpCapacityRejectionsByTool = sessionLifecycle.capacityRejectionsByTool;
   const mcpCapacityRejectionsByWeight = sessionLifecycle.capacityRejectionsByWeight;
 
-  const qualificationReceipts = new RuntimeQualificationReceiptStore(db.db);
+  const qualificationReceipts = new RuntimeQualificationReceiptStore(db.db, {
+    stateDir: config.stateDir,
+  });
   const effectiveBuildId = buildMeta.buildId ?? config.expectedBuildId;
   const currentToolSurfaceVersion = () => readMcpToolSurface().version;
   const currentWebUiSubjectMaterial = (

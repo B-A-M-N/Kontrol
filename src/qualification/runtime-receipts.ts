@@ -523,8 +523,17 @@ function toReceipt(row: typeof runtimeQualificationReceipts.$inferSelect): Quali
  * old receipt is STALE, never "close enough". Strict evidence validation is
  * enforced at this durable store boundary by default for all operational
  * assurance classes. */
+export interface RuntimeQualificationAuthorityContext {
+  stateDir?: string;
+  buildId?: string;
+  toolSurfaceVersion?: string;
+}
+
 export class RuntimeQualificationReceiptStore {
-  constructor(private readonly db: AppDatabase) {}
+  constructor(
+    private readonly db: AppDatabase,
+    private readonly authority?: RuntimeQualificationAuthorityContext,
+  ) {}
 
   record(input: QualificationReceiptInput, options?: { allowLegacy?: boolean }): QualificationReceipt {
     const assuranceClass: QualificationAssuranceClass = input.assuranceClass
@@ -559,8 +568,37 @@ export class RuntimeQualificationReceiptStore {
             "Authoritative SQLite database handle is required to verify external_reviewer_round_trip qualification receipts.",
           );
         }
+        // K-WAKE-R10-005: Reject caller-supplied runtime identity/stateDir overrides
+        // that conflict with server-owned runtime qualification authority!
+        if (this.authority?.buildId && input.buildId !== this.authority.buildId) {
+          throw new QualificationEvidenceError(
+            "qualification_build_mismatch",
+            `Receipt buildId "${input.buildId}" does not match authoritative server build "${this.authority.buildId}".`,
+          );
+        }
+        if (this.authority?.toolSurfaceVersion && input.toolSurfaceVersion !== this.authority.toolSurfaceVersion) {
+          throw new QualificationEvidenceError(
+            "qualification_tool_surface_mismatch",
+            `Receipt toolSurfaceVersion "${input.toolSurfaceVersion}" does not match authoritative server tool surface.`,
+          );
+        }
+        if (
+          this.authority?.stateDir
+          && typeof input.evidence.stateDir === "string"
+          && input.evidence.stateDir.trim()
+          && input.evidence.stateDir.trim() !== this.authority.stateDir
+        ) {
+          throw new QualificationEvidenceError(
+            "qualification_state_dir_mismatch",
+            "Caller-supplied stateDir conflicts with server-owned qualification authority.",
+          );
+        }
+        // Always resolve stateDir strictly from server-owned authority (NEVER caller-supplied evidence!).
+        const authoritativeStateDir = this.authority?.stateDir;
+
         const verified = verifyExternalReviewerRoundTripEvidenceInDb(sqlite, input.evidence, {
-          expectedBuildId: input.buildId,
+          expectedBuildId: this.authority?.buildId ?? input.buildId,
+          stateDir: authoritativeStateDir,
         });
         if (!verified.ok) {
           throw new QualificationEvidenceError(verified.code, verified.reason);
@@ -572,7 +610,7 @@ export class RuntimeQualificationReceiptStore {
           );
         }
         // K-WAKE-R9-006: Verify and bind workSessionId, routeId, and canonical
-        // subjectFingerprint derived from the verified enrollment and runtime!
+        // subjectFingerprint derived from the verified enrollment and server runtime!
         if (input.workSessionId && input.workSessionId !== verified.workSessionId) {
           throw new QualificationEvidenceError(
             "qualification_subject_mismatch",
@@ -586,12 +624,10 @@ export class RuntimeQualificationReceiptStore {
           );
         }
         const canonicalSubject = resolveExternalReviewerQualificationSubject(sqlite as unknown as SqliteDatabase, {
-          buildId: input.buildId,
-          toolSurfaceVersion: input.toolSurfaceVersion,
+          buildId: this.authority?.buildId ?? input.buildId,
+          toolSurfaceVersion: this.authority?.toolSurfaceVersion ?? input.toolSurfaceVersion,
           enrollmentId: verified.enrollmentId,
-          stateDir: typeof input.evidence.stateDir === "string" ? input.evidence.stateDir : undefined,
-          protocol: typeof input.evidence.protocol === "string" ? input.evidence.protocol : undefined,
-          subscriptionId: typeof input.evidence.subscriptionId === "string" ? input.evidence.subscriptionId : undefined,
+          stateDir: authoritativeStateDir,
         });
         if (!canonicalSubject.ok) {
           throw new QualificationEvidenceError(

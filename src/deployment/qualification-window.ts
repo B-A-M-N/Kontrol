@@ -74,7 +74,9 @@ export type QualificationWindowReadResult =
   | { status: "valid"; record: QualificationWindowRecord }
   | { status: "invalid"; reason: string };
 
-const VALID_KINDS = new Set<string>(QUALIFICATION_KINDS);
+function isValidQualificationKind(kind: string): kind is QualificationKind {
+  return (QUALIFICATION_KINDS as readonly string[]).includes(kind);
+}
 const HEX_DIGEST_RE = /^[a-f0-9]{16,64}$/;
 
 export function qualificationWindowPath(stateDir: string): string {
@@ -137,7 +139,7 @@ function normalizeRequiredKinds(kinds: readonly QualificationKind[]): Qualificat
   }
   const seen = new Set<QualificationKind>();
   for (const kind of kinds) {
-    if (typeof kind !== "string" || !VALID_KINDS.has(kind)) {
+    if (typeof kind !== "string" || !isValidQualificationKind(kind)) {
       throw new Error(`Qualification window contains unknown qualification kind: ${String(kind)}`);
     }
     seen.add(kind as QualificationKind);
@@ -172,7 +174,7 @@ function validateRecordShape(raw: unknown): { ok: true; record: QualificationWin
     return { ok: false, reason: "missing requiredQualificationKinds in qualification window" };
   }
   for (const kind of parsed.requiredQualificationKinds) {
-    if (typeof kind !== "string" || !VALID_KINDS.has(kind)) {
+    if (typeof kind !== "string" || !isValidQualificationKind(kind)) {
       return { ok: false, reason: `invalid qualification kind in window: ${String(kind)}` };
     }
   }

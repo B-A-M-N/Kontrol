@@ -42,6 +42,14 @@ export class AmbiguousQualificationTargetError extends Error {
   }
 }
 
+export class UnconfiguredQualificationTargetError extends Error {
+  readonly code = "unconfigured_external_reviewer_target";
+  constructor(message: string) {
+    super(message);
+    this.name = "UnconfiguredQualificationTargetError";
+  }
+}
+
 export type ExternalQualificationTargetResolution =
   | {
       status: "resolved";
@@ -320,8 +328,9 @@ export function resolveQualificationSubject(input: {
   }
 
   if (kind === "external_reviewer_round_trip") {
-    // K-WAKE-R8-011: Historical receipts MUST NOT override or select the
-    // installation against which current production acceptance is evaluated!
+    // K-WAKE-R8-011 & R10-013: Historical receipts MUST NOT override or select
+    // the installation, and an unconfigured external target MUST NEVER fall back
+    // to a browser/WebUI qualification subject!
     const target = resolveExternalQualificationTarget({
       db,
       context,
@@ -330,26 +339,23 @@ export function resolveQualificationSubject(input: {
     if (target.status === "ambiguous") {
       throw new AmbiguousQualificationTargetError(target.candidateEnrollmentIds, target.reason);
     }
-    if (target.status === "resolved") {
-      const strict = resolveExternalReviewerQualificationSubject(db.sqlite, {
-        buildId,
-        toolSurfaceVersion,
-        enrollmentId: target.enrollmentId,
-        stateDir: context.stateDir,
-        protocol: target.protocol,
-        subscriptionId: target.subscriptionId,
-      });
-      if (!strict.ok) {
-        throw new Error(`${strict.code}: missing ${strict.missingFields.join(", ")}`);
-      }
-      return {
-        expectedSubjectFingerprint: strict.fingerprint,
-        subjectMaterial: normalizeWebUiSubjectMaterial(strict.subject),
-      };
+    if (target.status === "unconfigured") {
+      throw new UnconfiguredQualificationTargetError(target.reason);
+    }
+    const strict = resolveExternalReviewerQualificationSubject(db.sqlite, {
+      buildId,
+      toolSurfaceVersion,
+      enrollmentId: target.enrollmentId,
+      stateDir: context.stateDir,
+      protocol: target.protocol,
+      subscriptionId: target.subscriptionId,
+    });
+    if (!strict.ok) {
+      throw new Error(`${strict.code}: missing ${strict.missingFields.join(", ")}`);
     }
     return {
-      expectedSubjectFingerprint: deriveWebUiSubjectFingerprint(defaultWebuiSubject),
-      subjectMaterial: normalizeWebUiSubjectMaterial(defaultWebuiSubject),
+      expectedSubjectFingerprint: strict.fingerprint,
+      subjectMaterial: normalizeWebUiSubjectMaterial(strict.subject),
     };
   }
 

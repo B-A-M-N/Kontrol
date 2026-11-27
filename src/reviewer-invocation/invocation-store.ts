@@ -134,6 +134,18 @@ function rowToAttempt(row: ReviewerDispatchAttemptRow): ReviewerDispatchAttempt 
     transport: row.transport as ReviewerTransport,
     state: row.state as ReviewerDispatchAttemptState,
     ...(row.claimToken ? { claimToken: row.claimToken } : {}),
+    ...(row.enrollmentGeneration !== null && row.enrollmentGeneration !== undefined
+      ? { enrollmentGeneration: row.enrollmentGeneration }
+      : {}),
+    ...(row.routeEpoch !== null && row.routeEpoch !== undefined ? { routeEpoch: row.routeEpoch } : {}),
+    ...(row.transportConfigId ? { transportConfigId: row.transportConfigId } : {}),
+    ...(row.transportConfigRevision ? { transportConfigRevision: row.transportConfigRevision } : {}),
+    ...(row.credentialRefId ? { credentialRefId: row.credentialRefId } : {}),
+    ...(row.credentialGeneration !== null && row.credentialGeneration !== undefined
+      ? { credentialGeneration: row.credentialGeneration }
+      : {}),
+    ...(row.authoritySnapshotJson ? { authoritySnapshotJson: row.authoritySnapshotJson } : {}),
+    ...(row.authoritySnapshotSha256 ? { authoritySnapshotSha256: row.authoritySnapshotSha256 } : {}),
     ...(row.externalExecutionId ? { externalExecutionId: row.externalExecutionId } : {}),
     ...(row.externalSessionUrl ? { externalSessionUrl: row.externalSessionUrl } : {}),
     ...(row.httpStatus !== null && row.httpStatus !== undefined ? { httpStatus: row.httpStatus } : {}),
@@ -887,7 +899,12 @@ export class ReviewerInvocationStore {
     claimToken?: string;
     enrollmentGeneration?: number;
     routeEpoch?: number;
+    transportConfigId?: string;
     transportConfigRevision?: string;
+    credentialRefId?: string;
+    credentialGeneration?: number;
+    authoritySnapshotJson?: string;
+    authoritySnapshotSha256?: string;
     now?: Date;
   }): ReviewerDispatchAttempt {
     const nowIso = (input.now ?? new Date()).toISOString();
@@ -907,7 +924,12 @@ export class ReviewerInvocationStore {
         claimToken: input.claimToken ?? null,
         enrollmentGeneration: input.enrollmentGeneration ?? null,
         routeEpoch: input.routeEpoch ?? null,
+        transportConfigId: input.transportConfigId ?? null,
         transportConfigRevision: input.transportConfigRevision ?? null,
+        credentialRefId: input.credentialRefId ?? null,
+        credentialGeneration: input.credentialGeneration ?? null,
+        authoritySnapshotJson: input.authoritySnapshotJson ?? null,
+        authoritySnapshotSha256: input.authoritySnapshotSha256 ?? null,
         startedAt: nowIso,
         updatedAt: nowIso,
       }).run();

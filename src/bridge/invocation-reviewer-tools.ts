@@ -29,6 +29,11 @@ import {
 import { createInvocationSettlementService } from "../reviewer-invocation/settlement-service.js";
 import { ReviewerTransportConfigRegistry } from "../reviewer-invocation/transports/registry.js";
 import {
+  ExternalExecutionObservationStore,
+  QualificationEvidenceError,
+} from "../qualification/external-execution-observations.js";
+import { readRuntimeIdentity } from "../runtime-identity.js";
+import {
   ALL_REVIEWER_CAPABILITIES,
   type ReviewerCapability,
 } from "../reviewer-invocation/types.js";
@@ -468,6 +473,94 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
         content: [{ type: "text" as const, text: `Reconciled invocation ${invocationId} -> ${res.invocation.state}.` }],
         structuredContent: { invocationId: res.invocation.id, state: res.invocation.state },
       };
+    },
+  );
+
+  // K-WAKE-R10-001..004: Production owner/operator-only external execution
+  // observation admission surface. Derives authenticatedObserverId, buildId,
+  // enrollmentId, enrollmentGeneration, claimGeneration, observationKind, and
+  // evidenceStage strictly from server authority.
+  registerAppTool(
+    server,
+    "record_external_execution_observation",
+    {
+      title: "Record operator-controlled external execution observation",
+      description: "Owner/operator-only: record an authenticated server-owned observation binding an independently initiated external reviewer execution to an active qualification window and exact invocation claim generation.",
+      inputSchema: {
+        qualificationWindowId: z.string().min(1),
+        invocationId: z.string().min(1),
+        observedExecutionStartedAt: z.string().min(1),
+        observedInvocationClaimedAt: z.string().min(1),
+        externalExecutionId: z.string().min(1).optional(),
+        supportingEvidenceRef: z.string().min(1).optional(),
+        notes: z.string().max(1000).optional(),
+      },
+      outputSchema: {
+        observationId: z.string(),
+        qualificationWindowId: z.string(),
+        buildId: z.string(),
+        enrollmentId: z.string(),
+        enrollmentGeneration: z.number(),
+        invocationId: z.string(),
+        claimGeneration: z.number(),
+        authenticatedObserverId: z.string(),
+        observationKind: z.literal("operator_controlled"),
+        evidenceStage: z.literal("external_execution_observed"),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: false },
+    },
+    async ({
+      qualificationWindowId,
+      invocationId,
+      observedExecutionStartedAt,
+      observedInvocationClaimedAt,
+      externalExecutionId,
+      supportingEvidenceRef,
+      notes,
+    }) => {
+      const auth = authorizeEnrollmentGovernance(config, "reviewer:manage_enrollment");
+      if (!auth.allowed) return err(auth.message, auth.code);
+      if (!config.db) return err("Database unavailable.");
+      try {
+        const obsStore = new ExternalExecutionObservationStore(config.db);
+        const buildId = config.serverConfig?.stateDir
+          ? readRuntimeIdentity(config.serverConfig.stateDir)?.buildId
+          : undefined;
+        const obs = obsStore.recordOperatorControlledObservation({
+          qualificationWindowId,
+          invocationId,
+          authenticatedObserverId: auth.operatorPrincipalId,
+          observedExecutionStartedAt,
+          observedInvocationClaimedAt,
+          stateDir: config.serverConfig?.stateDir,
+          expectedBuildId: buildId,
+          externalExecutionId,
+          supportingEvidenceRef,
+          notes,
+        });
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Recorded operator-controlled observation ${obs.id} for invocation ${obs.invocationId} (claimGen=${obs.claimGeneration}, window=${obs.qualificationWindowId}).`,
+          }],
+          structuredContent: {
+            observationId: obs.id,
+            qualificationWindowId: obs.qualificationWindowId,
+            buildId: obs.buildId,
+            enrollmentId: obs.enrollmentId,
+            enrollmentGeneration: obs.enrollmentGeneration,
+            invocationId: obs.invocationId,
+            claimGeneration: obs.claimGeneration,
+            authenticatedObserverId: obs.authenticatedObserverId,
+            observationKind: "operator_controlled" as const,
+            evidenceStage: "external_execution_observed" as const,
+          },
+        };
+      } catch (error) {
+        const code = error instanceof QualificationEvidenceError ? error.code : "observation_admission_failed";
+        return err(error instanceof Error ? error.message : String(error), code);
+      }
     },
   );
 

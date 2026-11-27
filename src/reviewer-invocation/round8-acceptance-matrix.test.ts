@@ -341,8 +341,8 @@ try {
     const pendingCont = continuations.listPending(session.id)[0];
     assert.ok(pendingCont, "Expected durable continuation after changes_requested");
     const contNow = new Date().toISOString();
-    db.sqlite.prepare("update continuations set status = 'completed', delivered_at = ?, consumed_at = ? where id = ?")
-      .run(contNow, contNow, pendingCont.id);
+    db.sqlite.prepare("update continuations set status = 'completed', target = ?, delivered_at = ?, consumed_at = ? where id = ?")
+      .run(workerRunId, contNow, contNow, pendingCont.id);
 
     // Round 2 submission
     writeFileSync(join(repoDir, "src", "feature.ts"), "export const v = 2;\n", "utf8");
@@ -411,31 +411,35 @@ try {
     });
     assert.equal(settle2.ok, true, `R8-007: permissible approval under non-default egress policy failed: ${!settle2.ok ? settle2.message : ""}`);
 
-    // R9-001: Record server-owned authoritative external execution observations for both rounds!
+    // R9-001 & R10-001..003: Record server-owned authoritative external execution
+    // observations bound to an active qualification window and exact claim generation!
     const obsStore = new ExternalExecutionObservationStore(db);
     const qualWindowId = `qwin_r8_${randomUUID()}`;
-    const obsTime = new Date().toISOString();
-    const obs1 = obsStore.record({
+    const winStartedAt = new Date(Date.now() - 60_000).toISOString();
+    db.sqlite.prepare(`
+      insert into qualification_runs (
+        qualification_id, work_session_id, workspace_session_id, owner_principal_id,
+        kind, admission_build_id, admission_tool_surface_version, admission_subject_fingerprint,
+        execution_status, fixture_lifecycle, created_at, updated_at
+      ) values (?, ?, ?, 'owner-r8', 'external_reviewer_round_trip', 'build-r8', 'ts-r8', 'fp-r8', 'pending', 'active', ?, ?)
+    `).run(qualWindowId, twoRoundSessionId, ws.id, winStartedAt, winStartedAt);
+    const inv1Row = invocations.get(firstInvId)!;
+    const inv2Row = invocations.get(secondInvId)!;
+    const obs1 = obsStore.recordOperatorControlledObservation({
       qualificationWindowId: qualWindowId,
-      buildId: "build-r8",
-      enrollmentId: enr1.id,
-      enrollmentGeneration: enr1.generation,
       invocationId: firstInvId,
       authenticatedObserverId: "operator-r8",
-      observedExecutionStartedAt: obsTime,
-      observedInvocationClaimedAt: obsTime,
-      observationKind: "operator_controlled",
+      observedExecutionStartedAt: inv1Row.pickedUpAt ?? winStartedAt,
+      observedInvocationClaimedAt: inv1Row.pickedUpAt ?? winStartedAt,
+      expectedBuildId: "build-r8",
     });
-    const obs2 = obsStore.record({
+    const obs2 = obsStore.recordOperatorControlledObservation({
       qualificationWindowId: qualWindowId,
-      buildId: "build-r8",
-      enrollmentId: enr1.id,
-      enrollmentGeneration: enr1.generation,
       invocationId: secondInvId,
       authenticatedObserverId: "operator-r8",
-      observedExecutionStartedAt: obsTime,
-      observedInvocationClaimedAt: obsTime,
-      observationKind: "operator_controlled",
+      observedExecutionStartedAt: inv2Row.pickedUpAt ?? winStartedAt,
+      observedInvocationClaimedAt: inv2Row.pickedUpAt ?? winStartedAt,
+      expectedBuildId: "build-r8",
     });
 
     // Now test R8-001, R8-002, R8-003 through the ACTUAL RuntimeQualificationReceiptStore.record()!

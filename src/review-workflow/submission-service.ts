@@ -321,9 +321,10 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
               }
             : undefined;
           if (currentRoute && (effectiveTransport !== "manual" || currentRoute.enrollmentId)) {
-            // K-WAKE-R7-006, R8-007, R8-009 & R9-009: Build and persist typed immutable
-            // inspection manifest under the canonical server egress policy AND active
-            // mission verification criteria at submission admission!
+            // K-WAKE-R7-006, R8-007, R8-009, R9-009 & R10-009: Build and persist typed
+            // immutable inspection manifest under the canonical server egress policy AND
+            // active mission verification criteria at submission admission. Fail closed
+            // if mission criteria cannot be queried (never silently drop requirements)!
             let verificationCriteria: Array<{ criterionId: string; missionId: string; requiredVerificationType: string }> = [];
             try {
               const critRows = db.sqlite.prepare(`
@@ -346,10 +347,14 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
                 .map((r) => ({
                   criterionId: String(r.criterionId),
                   missionId: String(r.missionId),
-                  requiredVerificationType: String(r.verificationType ?? "command"),
+                  requiredVerificationType: String(r.verificationType ?? "test"),
                 }));
-            } catch {
-              // minimal fixture without mission_acceptance_criteria
+            } catch (error) {
+              throw new WorkflowError(
+                `Unable to resolve mission verification requirements for inspection manifest: ${error instanceof Error ? error.message : String(error)}`,
+                "server_error",
+                500,
+              );
             }
             const { manifest: inspManifest, manifestSha256: inspManifestSha256 } = buildReviewInspectionManifest({
               submissionId: submission.id,

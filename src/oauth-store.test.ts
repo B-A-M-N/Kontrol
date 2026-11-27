@@ -193,6 +193,7 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 150, name: "external-reviewer-inspection-manifest-and-dispatch-generations" },
       { version: 151, name: "external-reviewer-egress-policy-sha-and-mandatory-manifest" },
       { version: 152, name: "external-execution-observations-table" },
+      { version: 153, name: "external-observation-claim-and-dispatch-authority" },
     ]);
   } finally {
     database.close();

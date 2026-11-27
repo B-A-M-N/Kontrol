@@ -327,28 +327,31 @@ try {
       identitySource: "peer_acceptance",
     };
 
-    const obsTime = new Date().toISOString();
-    const obs1 = obsStore.record({
+    const winStartedAt = new Date(Date.now() - 60_000).toISOString();
+    db.sqlite.prepare(`
+      insert into qualification_runs (
+        qualification_id, work_session_id, workspace_session_id, owner_principal_id,
+        kind, admission_build_id, admission_tool_surface_version, admission_subject_fingerprint,
+        execution_status, fixture_lifecycle, created_at, updated_at
+      ) values ('qwin-r9-1', ?, ?, 'owner-r9', 'external_reviewer_round_trip', 'build-r9', 'ts-r9', 'fp-r9', 'pending', 'active', ?, ?)
+    `).run(session.id, ws.id, winStartedAt, winStartedAt);
+    const inv1Live = invocations.get(claim1.invocation.id)!;
+    const inv2Live = invocations.get(claim2.invocation.id)!;
+    const obs1 = obsStore.recordOperatorControlledObservation({
       qualificationWindowId: "qwin-r9-1",
-      buildId: "build-r9",
-      enrollmentId: enr.id,
-      enrollmentGeneration: enr.generation,
       invocationId: claim1.invocation.id,
       authenticatedObserverId: "op-auth-r9",
-      observedExecutionStartedAt: obsTime,
-      observedInvocationClaimedAt: obsTime,
-      observationKind: "operator_controlled",
+      observedExecutionStartedAt: inv1Live.pickedUpAt ?? winStartedAt,
+      observedInvocationClaimedAt: inv1Live.pickedUpAt ?? winStartedAt,
+      expectedBuildId: "build-r9",
     });
-    const obs2 = obsStore.record({
+    const obs2 = obsStore.recordOperatorControlledObservation({
       qualificationWindowId: "qwin-r9-1",
-      buildId: "build-r9",
-      enrollmentId: enr.id,
-      enrollmentGeneration: enr.generation,
       invocationId: claim2.invocation.id,
       authenticatedObserverId: "op-auth-r9",
-      observedExecutionStartedAt: obsTime,
-      observedInvocationClaimedAt: obsTime,
-      observationKind: "operator_controlled",
+      observedExecutionStartedAt: inv2Live.pickedUpAt ?? winStartedAt,
+      observedInvocationClaimedAt: inv2Live.pickedUpAt ?? winStartedAt,
+      expectedBuildId: "build-r9",
     });
 
     const baseEv = {
@@ -639,7 +642,7 @@ try {
     `).run(mSess.id, ws.id, nowIso, nowIso);
     db.sqlite.prepare(`
       insert into mission_acceptance_criteria (id, mission_id, description, priority, verification_type, verification_command, created_at, updated_at)
-      values ('crit_r9_1', 'mc_r9_adm', 'Unit tests pass', 'required', 'command', 'npm test', ?, ?)
+      values ('crit_r9_1', 'mc_r9_adm', 'Unit tests pass', 'required', 'test', 'npm test', ?, ?)
     `).run(nowIso, nowIso);
 
     writeFileSync(join(repoDir, "src", "mission-ok.ts"), "export const ok = true;\n", "utf8");
@@ -703,11 +706,11 @@ try {
     });
     assert.equal(deniedBeforeVerify.ok, false, "R9-009: approval MUST be denied before required mission criterion is verified");
 
-    // Record passing mission_evidence for crit_r9_1 -> approval SUCCEEDS!
+    // Record passing mission_evidence for crit_r9_1 from authoritative server_test_runner -> approval SUCCEEDS!
     db.sqlite.prepare(`
-      insert into mission_evidence (id, mission_id, criterion_id, submission_id, review_epoch, snapshot_ref, status, details_json, created_at)
-      values ('mev_r9_1', 'mc_r9_adm', 'crit_r9_1', ?, ?, ?, 'passed', '{}', ?)
-    `).run(subM.submissionId, subM.reviewEpoch, snapM.snapshotRef, nowIso);
+      insert into mission_evidence (id, mission_id, criterion_id, submission_id, review_epoch, snapshot_kind, snapshot_ref, status, attempt, details_json, created_at)
+      values ('mev_r9_1', 'mc_r9_adm', 'crit_r9_1', ?, ?, ?, ?, 'passed', 1, ?, ?)
+    `).run(subM.submissionId, subM.reviewEpoch, snapM.snapshotKind, snapM.snapshotRef, JSON.stringify({ source: "server_test_runner" }), nowIso);
     const approvedAfterVerify = await settlements.submitReviewVerdict({
       principalRole: "reviewer",
       authenticatedPrincipalId: "rev-r9",
