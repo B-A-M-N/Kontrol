@@ -7,6 +7,7 @@
  * authoritative definition of automated approval inspection completeness.
  */
 import { createHash } from "node:crypto";
+import { z } from "zod/v4";
 import type { DatabaseHandle } from "../db/client.js";
 import {
   buildEffectiveCloudEgressPolicy,
@@ -20,6 +21,7 @@ export interface InspectionEvidenceRecord {
   packetSha256?: string | null;
   externalPacketSha256?: string | null;
   cloudEgressPolicyVersion?: string | null;
+  cloudEgressPolicySha256?: string | null;
   snapshotRef?: string | null;
   relativePath?: string | null;
   byteOffset?: number | null;
@@ -33,7 +35,15 @@ export interface InspectionEvidenceRecord {
 export type ReviewInspectionRequirement =
   | { kind: "snapshot_file"; relativePath: string }
   | { kind: "submission_diff"; diffSha256: string }
-  | { kind: "verification_receipt"; receiptId: string };
+  | {
+      kind: "verification_receipt";
+      receiptId?: string;
+      criterionId?: string;
+      missionId?: string;
+      requiredVerificationType?: string;
+      submissionId?: string;
+      snapshotRef?: string;
+    };
 
 export interface ReviewInspectionManifest {
   version: 1;
@@ -44,6 +54,53 @@ export interface ReviewInspectionManifest {
   packetSha256: string;
   egressPolicySha256: string;
   requirements: ReviewInspectionRequirement[];
+}
+
+const reviewInspectionRequirementSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("snapshot_file"), relativePath: z.string().min(1) }).strict(),
+  z.object({ kind: z.literal("submission_diff"), diffSha256: z.string() }).strict(),
+  z.object({
+    kind: z.literal("verification_receipt"),
+    receiptId: z.string().min(1).optional(),
+    criterionId: z.string().min(1).optional(),
+    missionId: z.string().min(1).optional(),
+    requiredVerificationType: z.string().min(1).optional(),
+    submissionId: z.string().min(1).optional(),
+    snapshotRef: z.string().optional(),
+  }).strict().refine((v) => Boolean(v.receiptId || v.criterionId), {
+    message: "verification_receipt requires receiptId or criterionId",
+  }),
+]);
+
+const reviewInspectionManifestSchema = z.object({
+  version: z.literal(1),
+  submissionId: z.string().min(1),
+  reviewEpoch: z.number().int().min(0),
+  snapshotRef: z.string(),
+  diffSha256: z.string(),
+  packetSha256: z.string(),
+  egressPolicySha256: z.string().min(1),
+  requirements: z.array(reviewInspectionRequirementSchema),
+}).strict();
+
+/**
+ * K-WAKE-R8-009: Runtime schema validation for persisted inspection manifests
+ * (replaces unchecked `JSON.parse(...) as ReviewInspectionManifest`).
+ */
+export function parseReviewInspectionManifest(
+  rawJson: string,
+): { ok: true; manifest: ReviewInspectionManifest } | { ok: false; reason: string } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return { ok: false, reason: "persisted inspection manifest is not valid JSON." };
+  }
+  const validated = reviewInspectionManifestSchema.safeParse(parsed);
+  if (!validated.success) {
+    return { ok: false, reason: "persisted inspection manifest failed runtime schema validation." };
+  }
+  return { ok: true, manifest: validated.data };
 }
 
 /** Merge byte ranges and verify full `[0, totalBytes)` coverage without gaps. */
@@ -98,6 +155,11 @@ export function buildReviewInspectionManifest(input: {
   uncoveredPaths?: readonly string[];
   extraProtectedPaths?: readonly string[];
   verificationReceiptIds?: readonly string[];
+  verificationCriteria?: ReadonlyArray<{
+    criterionId: string;
+    missionId?: string;
+    requiredVerificationType?: string;
+  }>;
 }): { manifest: ReviewInspectionManifest; manifestSha256: string } {
   const egressPolicy = buildEffectiveCloudEgressPolicy(input.extraProtectedPaths, CLOUD_EGRESS_POLICY_VERSION);
   const requiredSnapshotFiles = deriveRequiredInspectionFiles({
@@ -114,6 +176,23 @@ export function buildReviewInspectionManifest(input: {
   }
   for (const receiptId of [...new Set(input.verificationReceiptIds ?? [])].sort()) {
     if (receiptId.trim()) requirements.push({ kind: "verification_receipt", receiptId: receiptId.trim() });
+  }
+  const sortedCriteria = [...(input.verificationCriteria ?? [])]
+    .filter((c) => c.criterionId.trim().length > 0)
+    .sort((a, b) => a.criterionId.localeCompare(b.criterionId));
+  const seenCriteria = new Set<string>();
+  for (const crit of sortedCriteria) {
+    const cid = crit.criterionId.trim();
+    if (seenCriteria.has(cid)) continue;
+    seenCriteria.add(cid);
+    requirements.push({
+      kind: "verification_receipt",
+      criterionId: cid,
+      ...(crit.missionId?.trim() ? { missionId: crit.missionId.trim() } : {}),
+      ...(crit.requiredVerificationType?.trim() ? { requiredVerificationType: crit.requiredVerificationType.trim() } : {}),
+      submissionId: input.submissionId,
+      snapshotRef: input.snapshotRef,
+    });
   }
   const manifest: ReviewInspectionManifest = {
     version: 1,
@@ -176,6 +255,7 @@ export function loadClaimInspectionEvidence(
                packet_sha256 as packetSha256,
                external_packet_sha256 as externalPacketSha256,
                cloud_egress_policy_version as cloudEgressPolicyVersion,
+               cloud_egress_policy_sha256 as cloudEgressPolicySha256,
                snapshot_ref as snapshotRef,
                relative_path as relativePath,
                byte_offset as byteOffset,
@@ -195,6 +275,7 @@ export function loadClaimInspectionEvidence(
                packet_sha256 as packetSha256,
                external_packet_sha256 as externalPacketSha256,
                cloud_egress_policy_version as cloudEgressPolicyVersion,
+               cloud_egress_policy_sha256 as cloudEgressPolicySha256,
                snapshot_ref as snapshotRef,
                relative_path as relativePath,
                byte_offset as byteOffset,
@@ -214,6 +295,7 @@ export function loadClaimInspectionEvidence(
     packetSha256: typeof r.packetSha256 === "string" ? r.packetSha256 : null,
     externalPacketSha256: typeof r.externalPacketSha256 === "string" ? r.externalPacketSha256 : null,
     cloudEgressPolicyVersion: typeof r.cloudEgressPolicyVersion === "string" ? r.cloudEgressPolicyVersion : null,
+    cloudEgressPolicySha256: typeof r.cloudEgressPolicySha256 === "string" ? r.cloudEgressPolicySha256 : null,
     snapshotRef: typeof r.snapshotRef === "string" ? r.snapshotRef : null,
     relativePath: typeof r.relativePath === "string" ? r.relativePath : null,
     byteOffset: typeof r.byteOffset === "number" ? r.byteOffset : null,
@@ -246,6 +328,8 @@ export type CanonicalInspectionEvaluationResult =
 export function evaluateCanonicalInspectionEvidence(input: {
   receipts: readonly InspectionEvidenceRecord[];
   manifest?: ReviewInspectionManifest;
+  requiresImmutableInspectionManifest?: boolean;
+  db?: DatabaseHandle;
   expectedPacketSha256?: string;
   expectedManifestSha256?: string;
   expectedSnapshotRef?: string;
@@ -256,6 +340,16 @@ export function evaluateCanonicalInspectionEvidence(input: {
   requiredSnapshotFiles?: readonly string[];
   extraProtectedPaths?: readonly string[];
 }): CanonicalInspectionEvaluationResult {
+  // K-WAKE-R8-009: Newly admitted invocations MUST NOT silently fall back to
+  // legacy dynamic inspection semantics when the immutable manifest is missing!
+  if (input.requiresImmutableInspectionManifest && (!input.manifest || !input.expectedManifestSha256)) {
+    return {
+      complete: false,
+      reason: "Automated approval denied (canonical_inspection_manifest_missing): invocation requires an immutable inspection manifest.",
+    };
+  }
+
+  const currentPolicy = buildEffectiveCloudEgressPolicy(input.extraProtectedPaths, CLOUD_EGRESS_POLICY_VERSION);
   const expectedPacketSha256 = input.manifest?.packetSha256 ?? input.expectedPacketSha256;
   const expectedSnapshotRef = input.manifest?.snapshotRef ?? input.expectedSnapshotRef;
   const expectedDiffSha256 = input.manifest?.diffSha256 ?? input.expectedDiffSha256;
@@ -268,26 +362,37 @@ export function evaluateCanonicalInspectionEvidence(input: {
         reason: "Automated approval denied: persisted inspection manifest hash mismatch.",
       };
     }
-    const currentPolicy = buildEffectiveCloudEgressPolicy(input.extraProtectedPaths, CLOUD_EGRESS_POLICY_VERSION);
     if (input.manifest.egressPolicySha256 !== currentPolicy.policySha256) {
       return {
         complete: false,
-        reason: "Automated approval denied: effective cloud egress policy changed after submission admission.",
+        reason: "Automated approval denied (egress_policy_drift): effective cloud egress policy changed after submission admission.",
       };
     }
   }
+
+  // K-WAKE-R8-008: Verify every approval-eligible inspection receipt matches
+  // the exact effective egress policy fingerprint!
+  const receiptMatchesPolicy = (r: InspectionEvidenceRecord): boolean => {
+    if (r.cloudEgressPolicyVersion !== CLOUD_EGRESS_POLICY_VERSION) return false;
+    if (r.cloudEgressPolicySha256) {
+      return r.cloudEgressPolicySha256 === currentPolicy.policySha256;
+    }
+    // Pre-migration legacy receipts without a persisted policy SHA are rejected
+    // for manifest-backed invocations.
+    return !input.requiresImmutableInspectionManifest && !input.manifest;
+  };
 
   const validPacketReceipt = input.receipts.find((r) =>
     r.inspectionKind === "packet"
     && !r.incomplete
     && !r.omitted
-    && r.cloudEgressPolicyVersion === CLOUD_EGRESS_POLICY_VERSION
+    && receiptMatchesPolicy(r)
     && (!expectedPacketSha256 || r.packetSha256 === expectedPacketSha256),
   );
   if (!validPacketReceipt) {
     return {
       complete: false,
-      reason: "Server has not observed a valid canonical review packet inspection under current egress policy; call get_review_packet before approving.",
+      reason: "Server has not observed a valid canonical review packet inspection under current effective egress policy; call get_review_packet before approving.",
     };
   }
   if (input.receipts.some((r) => r.omitted)) {
@@ -306,22 +411,89 @@ export function evaluateCanonicalInspectionEvidence(input: {
     };
   }
 
-  const partialByPath = new Map<string, { totalBytes: number; ranges: Array<{ offset: number; length: number }> }>();
+  // K-WAKE-R9-007: Group snapshot page coverage by full representation identity
+  // (snapshotRef, relativePath, canonicalContentSha256, externalContentSha256,
+  // canonicalTotalBytes, egressPolicySha256) and reject conflicting hashes,
+  // inconsistent lengths, or invalid ranges!
+  interface SnapshotEvidenceGroup {
+    snapshotRef: string;
+    relativePath: string;
+    canonicalContentSha256: string;
+    externalContentSha256: string;
+    canonicalTotalBytes: number;
+    egressPolicySha256: string;
+    ranges: Array<{ offset: number; length: number }>;
+  }
+  const strictManifestMode = Boolean(input.manifest || input.requiresImmutableInspectionManifest);
+  const snapshotGroupsByPath = new Map<string, SnapshotEvidenceGroup>();
   const completeReadPaths = new Set<string>();
   for (const r of input.receipts) {
     if (r.inspectionKind !== "snapshot_file" || !r.relativePath) continue;
     // K-WAKE-R7-006: Stale snapshot inspection receipts MUST NOT satisfy current snapshot requirements!
     if (expectedSnapshotRef && r.snapshotRef !== expectedSnapshotRef) continue;
+    // K-WAKE-R8-008: Snapshot receipts under a stale egress policy MUST NOT satisfy current requirements!
+    if (!receiptMatchesPolicy(r)) continue;
+    if (
+      typeof r.totalBytes !== "number"
+      || typeof r.byteOffset !== "number"
+      || typeof r.byteLength !== "number"
+    ) {
+      if (!r.incomplete && !r.omitted && !strictManifestMode) {
+        completeReadPaths.add(r.relativePath);
+      }
+      continue;
+    }
+    if (
+      r.totalBytes < 0
+      || r.byteOffset < 0
+      || r.byteLength < 0
+      || r.byteOffset + r.byteLength > r.totalBytes
+    ) {
+      return {
+        complete: false,
+        reason: `Automated approval denied: snapshot inspection receipt for "${r.relativePath}" has out-of-bounds byte range (${r.byteOffset}+${r.byteLength} > ${r.totalBytes}).`,
+      };
+    }
+    const canonicalSha = r.packetSha256 ?? "";
+    const externalSha = r.externalPacketSha256 ?? canonicalSha;
+    const policySha = r.cloudEgressPolicySha256 ?? currentPolicy.policySha256;
+    if (strictManifestMode && !r.omitted && canonicalSha && externalSha && canonicalSha !== externalSha) {
+      return {
+        complete: false,
+        reason: `Automated approval denied: non-redacted snapshot inspection for "${r.relativePath}" has mismatched canonical and external content hashes.`,
+      };
+    }
+    const existing = snapshotGroupsByPath.get(r.relativePath);
+    if (existing) {
+      if (
+        existing.canonicalTotalBytes !== r.totalBytes
+        || (existing.canonicalContentSha256 && canonicalSha && existing.canonicalContentSha256 !== canonicalSha)
+        || (existing.externalContentSha256 && externalSha && existing.externalContentSha256 !== externalSha)
+        || existing.egressPolicySha256 !== policySha
+      ) {
+        return {
+          complete: false,
+          reason: `Automated approval denied: conflicting snapshot representation identities observed across pages for "${r.relativePath}".`,
+        };
+      }
+      existing.ranges.push({ offset: r.byteOffset, length: r.byteLength });
+    } else {
+      snapshotGroupsByPath.set(r.relativePath, {
+        snapshotRef: r.snapshotRef ?? expectedSnapshotRef ?? "",
+        relativePath: r.relativePath,
+        canonicalContentSha256: canonicalSha,
+        externalContentSha256: externalSha,
+        canonicalTotalBytes: r.totalBytes,
+        egressPolicySha256: policySha,
+        ranges: [{ offset: r.byteOffset, length: r.byteLength }],
+      });
+    }
     if (!r.incomplete && !r.omitted) {
       completeReadPaths.add(r.relativePath);
     }
-    if (typeof r.totalBytes !== "number" || typeof r.byteOffset !== "number" || typeof r.byteLength !== "number") continue;
-    const entry = partialByPath.get(r.relativePath) ?? { totalBytes: r.totalBytes, ranges: [] };
-    entry.ranges.push({ offset: r.byteOffset, length: r.byteLength });
-    partialByPath.set(r.relativePath, entry);
   }
-  for (const [path, info] of partialByPath.entries()) {
-    if (!isByteRangeFullyCovered(info.ranges, info.totalBytes)) {
+  for (const [path, info] of snapshotGroupsByPath.entries()) {
+    if (!isByteRangeFullyCovered(info.ranges, info.canonicalTotalBytes)) {
       return {
         complete: false,
         reason: `Automated approval denied: paginated snapshot inspection of "${path}" is incomplete (not all byte ranges retrieved).`,
@@ -341,63 +513,220 @@ export function evaluateCanonicalInspectionEvidence(input: {
     };
   }
 
-  const manifestSnapshotFiles = input.manifest
-    ? input.manifest.requirements
-        .filter((req): req is { kind: "snapshot_file"; relativePath: string } => req.kind === "snapshot_file")
-        .map((req) => req.relativePath)
-    : undefined;
-  const requiredFiles = [
-    ...new Set((manifestSnapshotFiles ?? input.requiredSnapshotFiles ?? []).map((p) => p.trim()).filter(Boolean)),
-  ].sort();
-
-  for (const reqPath of requiredFiles) {
+  const validateSnapshotRequirement = (reqPath: string): { ok: true } | { ok: false; reason: string } => {
     if (isCloudProtectedPath(reqPath, input.extraProtectedPaths)) {
       return {
-        complete: false,
+        ok: false,
         reason: `Automated approval denied: required evidence path "${reqPath}" is cloud-protected; human review required.`,
       };
     }
     if (!completeReadPaths.has(reqPath)) {
       return {
-        complete: false,
+        ok: false,
         reason: `Automated approval denied: required snapshot file "${reqPath}" has not been inspected for the current snapshot in this claim.`,
       };
     }
-  }
+    return { ok: true };
+  };
 
-  // K-WAKE-R7-003: Deleted and renamed files require a verified `submission_diff`
-  // inspection receipt bound to the exact canonical diffSha256 in this claim!
-  const diffReqs = input.manifest
-    ? input.manifest.requirements.filter(
-        (req): req is { kind: "submission_diff"; diffSha256: string } => req.kind === "submission_diff",
-      )
-    : input.requiresSubmissionDiff
-      ? [{ kind: "submission_diff" as const, diffSha256: expectedDiffSha256 ?? "" }]
-      : [];
-  for (const diffReq of diffReqs) {
-    const validDiffReceipt = input.receipts.find((r) =>
-      r.inspectionKind === "submission_diff"
-      && !r.incomplete
-      && !r.omitted
-      && r.cloudEgressPolicyVersion === CLOUD_EGRESS_POLICY_VERSION
-      && (!diffReq.diffSha256 || r.packetSha256 === diffReq.diffSha256)
-      && (!expectedSnapshotRef || !r.snapshotRef || r.snapshotRef === expectedSnapshotRef),
-    );
+  const validateDiffRequirement = (diffSha256: string): { ok: true } | { ok: false; reason: string } => {
+    const validDiffReceipt = input.receipts.find((r) => {
+      if (
+        r.inspectionKind !== "submission_diff"
+        || r.incomplete
+        || r.omitted
+        || !receiptMatchesPolicy(r)
+        || (diffSha256 && r.packetSha256 !== diffSha256)
+      ) {
+        return false;
+      }
+      // K-WAKE-R9-010: Strict manifest-backed invocations MUST require exact
+      // snapshotRef match on submission_diff receipts (missing snapshotRef is rejected)!
+      if (strictManifestMode && expectedSnapshotRef) {
+        return r.snapshotRef === expectedSnapshotRef;
+      }
+      return !expectedSnapshotRef || !r.snapshotRef || r.snapshotRef === expectedSnapshotRef;
+    });
     if (!validDiffReceipt) {
       return {
-        complete: false,
-        reason: "Automated approval denied: submission includes deleted or renamed files and requires inspecting the full authorized diff via get_review_submission before approving.",
+        ok: false,
+        reason: "Automated approval denied: submission includes deleted or renamed files and requires inspecting the full authorized diff bound to the exact snapshot via get_review_submission before approving.",
       };
+    }
+    return { ok: true };
+  };
+
+  const validateVerificationReceiptRequirement = (
+    requirement: Extract<ReviewInspectionRequirement, { kind: "verification_receipt" }>,
+    manifest: ReviewInspectionManifest,
+  ): { ok: true } | { ok: false; reason: string } => {
+    const label = requirement.receiptId ?? requirement.criterionId ?? "unknown";
+    if (!input.db) {
+      return {
+        ok: false,
+        reason: `Automated approval denied (verification_receipt_authority_unavailable): cannot verify required verification requirement "${label}" without authoritative mission evidence store.`,
+      };
+    }
+    if (requirement.receiptId) {
+      const row = input.db.sqlite.prepare(`
+        select id,
+               submission_id as submissionId,
+               review_epoch as reviewEpoch,
+               snapshot_ref as snapshotRef,
+               snapshot_commit as snapshotCommit,
+               status
+          from mission_evidence
+         where id = ?
+         limit 1
+      `).get(requirement.receiptId) as {
+        id?: string;
+        submissionId?: string | null;
+        reviewEpoch?: number | null;
+        snapshotRef?: string | null;
+        snapshotCommit?: string | null;
+        status?: string;
+      } | undefined;
+      if (!row?.id) {
+        return {
+          ok: false,
+          reason: `Automated approval denied (verification_receipt_missing): required verification receipt "${requirement.receiptId}" does not exist.`,
+        };
+      }
+      if (row.status !== "passed") {
+        return {
+          ok: false,
+          reason: `Automated approval denied (verification_receipt_not_passed): verification receipt "${requirement.receiptId}" has status "${row.status ?? "unknown"}".`,
+        };
+      }
+      if (row.submissionId !== manifest.submissionId) {
+        return {
+          ok: false,
+          reason: `Automated approval denied (verification_receipt_submission_mismatch): verification receipt "${requirement.receiptId}" belongs to submission "${row.submissionId ?? "(none)"}", expected "${manifest.submissionId}".`,
+        };
+      }
+      const rowSnap = row.snapshotRef ?? row.snapshotCommit ?? "";
+      if (manifest.snapshotRef && rowSnap !== manifest.snapshotRef) {
+        return {
+          ok: false,
+          reason: `Automated approval denied (verification_receipt_snapshot_mismatch): verification receipt "${requirement.receiptId}" snapshot "${rowSnap}" does not match "${manifest.snapshotRef}".`,
+        };
+      }
+      // K-WAKE-R9-009: Fail closed on null/missing reviewEpoch for strict manifests!
+      if (row.reviewEpoch === null || row.reviewEpoch === undefined || row.reviewEpoch !== manifest.reviewEpoch) {
+        return {
+          ok: false,
+          reason: `Automated approval denied (verification_receipt_epoch_mismatch): verification receipt "${requirement.receiptId}" reviewEpoch ${String(row.reviewEpoch)} does not match ${manifest.reviewEpoch}.`,
+        };
+      }
+      return { ok: true };
+    }
+
+    // K-WAKE-R9-009: Criterion-bound verification requirement admitted from mission acceptance criteria.
+    const critId = requirement.criterionId!;
+    const reqSubmissionId = requirement.submissionId ?? manifest.submissionId;
+    const reqSnapshotRef = requirement.snapshotRef ?? manifest.snapshotRef;
+    const rows = input.db.sqlite.prepare(`
+      select id,
+             mission_id as missionId,
+             criterion_id as criterionId,
+             submission_id as submissionId,
+             review_epoch as reviewEpoch,
+             snapshot_ref as snapshotRef,
+             snapshot_commit as snapshotCommit,
+             status
+        from mission_evidence
+       where criterion_id = ?
+         and submission_id = ?
+         and status = 'passed'
+    `).all(critId, reqSubmissionId) as Array<{
+      id?: string;
+      missionId?: string;
+      criterionId?: string | null;
+      submissionId?: string | null;
+      reviewEpoch?: number | null;
+      snapshotRef?: string | null;
+      snapshotCommit?: string | null;
+      status?: string;
+    }>;
+    const matching = rows.find((row) => {
+      if (requirement.missionId && row.missionId !== requirement.missionId) return false;
+      const rowSnap = row.snapshotRef ?? row.snapshotCommit ?? "";
+      if (reqSnapshotRef && rowSnap !== reqSnapshotRef) return false;
+      if (row.reviewEpoch === null || row.reviewEpoch === undefined || row.reviewEpoch !== manifest.reviewEpoch) {
+        return false;
+      }
+      return true;
+    });
+    if (!matching) {
+      return {
+        ok: false,
+        reason: `Automated approval denied (verification_criterion_unverified): required mission criterion "${critId}" has no passing verification evidence bound to submission "${reqSubmissionId}", snapshot "${reqSnapshotRef}", and reviewEpoch ${manifest.reviewEpoch}.`,
+      };
+    }
+    return { ok: true };
+  };
+
+  const requiredFiles: string[] = [];
+  let requiresSubmissionDiff = false;
+
+  if (input.manifest) {
+    // K-WAKE-R8-006: Exhaustive discriminated-union manifest evaluator.
+    // Every declared requirement kind MUST be enforced; unknown kinds fail closed!
+    for (const requirement of input.manifest.requirements) {
+      switch (requirement.kind) {
+        case "snapshot_file": {
+          const path = requirement.relativePath.trim();
+          if (path) {
+            requiredFiles.push(path);
+            const check = validateSnapshotRequirement(path);
+            if (!check.ok) return { complete: false, reason: check.reason };
+          }
+          break;
+        }
+        case "submission_diff": {
+          requiresSubmissionDiff = true;
+          const check = validateDiffRequirement(requirement.diffSha256);
+          if (!check.ok) return { complete: false, reason: check.reason };
+          break;
+        }
+        case "verification_receipt": {
+          const check = validateVerificationReceiptRequirement(requirement, input.manifest);
+          if (!check.ok) return { complete: false, reason: check.reason };
+          break;
+        }
+        default: {
+          const exhaustiveCheck: never = requirement;
+          return {
+            complete: false,
+            reason: `Automated approval denied: unsupported inspection manifest requirement kind "${String((exhaustiveCheck as { kind?: unknown })?.kind)}".`,
+          };
+        }
+      }
+    }
+  } else {
+    const legacyRequired = [
+      ...new Set((input.requiredSnapshotFiles ?? []).map((p) => p.trim()).filter(Boolean)),
+    ].sort();
+    for (const reqPath of legacyRequired) {
+      requiredFiles.push(reqPath);
+      const check = validateSnapshotRequirement(reqPath);
+      if (!check.ok) return { complete: false, reason: check.reason };
+    }
+    if (input.requiresSubmissionDiff) {
+      requiresSubmissionDiff = true;
+      const check = validateDiffRequirement(expectedDiffSha256 ?? "");
+      if (!check.ok) return { complete: false, reason: check.reason };
     }
   }
 
+  const sortedRequiredFiles = [...new Set(requiredFiles)].sort();
   const manifestSha256 = input.manifest
     ? computeReviewInspectionManifestSha256(input.manifest)
     : createHash("sha256").update(JSON.stringify({
         policyVersion: CLOUD_EGRESS_POLICY_VERSION,
         packetSha256: validPacketReceipt.packetSha256 ?? "",
-        requiredSnapshotFiles: requiredFiles,
-        requiresSubmissionDiff: diffReqs.length > 0,
+        requiredSnapshotFiles: sortedRequiredFiles,
+        requiresSubmissionDiff,
       })).digest("hex");
 
   if (input.expectedManifestSha256 && input.expectedManifestSha256 !== manifestSha256) {
@@ -413,6 +742,6 @@ export function evaluateCanonicalInspectionEvidence(input: {
     packetReceiptId: validPacketReceipt.id,
     externalPacketSha256: validPacketReceipt.externalPacketSha256 ?? undefined,
     cloudEgressPolicyVersion: CLOUD_EGRESS_POLICY_VERSION,
-    requiredSnapshotFiles: requiredFiles,
+    requiredSnapshotFiles: sortedRequiredFiles,
   };
 }

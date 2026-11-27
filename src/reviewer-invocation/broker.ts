@@ -42,6 +42,7 @@ export interface EnqueueReviewerInvocationInput {
   packetSha256?: string;
   inspectionManifestJson?: string;
   inspectionManifestSha256?: string;
+  requiresImmutableInspectionManifest?: boolean;
   protocol?: ReviewerInvocationProtocol;
   purpose?: ReviewerInvocationPurpose;
   enrollmentId?: string;
@@ -84,6 +85,8 @@ export function createAuthorizedInvocationDispatcher(deps: {
   dispatchOutbox?: Pick<DispatchOutbox, "enqueue">;
   eventStore?: Pick<EventStore, "appendEvent">;
   transports?: Partial<Record<ReviewerTransport, ReviewerTransportAdapter>>;
+  resolveCredentialGeneration?: (credentialRefId: string) => number | undefined;
+  clock?: () => Date;
 }): AuthorizedInvocationDispatcher {
   const broker = createReviewerInvocationBroker(deps);
   return { dispatch: broker.dispatch };
@@ -95,6 +98,8 @@ export function createReviewerInvocationBroker(deps: {
   dispatchOutbox?: Pick<DispatchOutbox, "enqueue">;
   eventStore?: Pick<EventStore, "appendEvent">;
   transports?: Partial<Record<ReviewerTransport, ReviewerTransportAdapter>>;
+  resolveCredentialGeneration?: (credentialRefId: string) => number | undefined;
+  clock?: () => Date;
 }): ReviewerInvocationBroker {
   return {
     enqueue(input, now = new Date()) {
@@ -113,6 +118,7 @@ export function createReviewerInvocationBroker(deps: {
         packetSha256: input.packetSha256,
         inspectionManifestJson: input.inspectionManifestJson,
         inspectionManifestSha256: input.inspectionManifestSha256,
+        requiresImmutableInspectionManifest: input.requiresImmutableInspectionManifest,
         protocol: input.protocol ?? "kontrol.review-browser-prompt.v1",
         purpose: input.purpose ?? "review_loop",
         enrollmentId: input.enrollmentId,
@@ -223,10 +229,20 @@ export function createReviewerInvocationBroker(deps: {
         };
       }
 
-      // K-WAKE-R3-018, R4-014, R5-014, R6-010 & R7-012: Mandatory fail-closed
-      // pre-transmission dispatch authorization (zero missing-DB fallback!).
-      const checkDispatchAuthority = ():
-        | { ok: true; enrollmentGeneration?: number; routeEpoch?: number; transportConfigRevision?: string }
+      // K-WAKE-R3-018, R4-014, R5-014, R6-010, R7-012 & R9-011..012:
+      // Mandatory fail-closed dispatch authorization re-reading LIVE invocation
+      // state, LIVE clock, enrollment/route/config revisions, and scoped
+      // transport credential generation (never storing the credential secret).
+      const checkDispatchAuthority = (checkNow: Date):
+        | {
+            ok: true;
+            enrollmentGeneration?: number;
+            routeEpoch: number;
+            transportConfigId?: string;
+            transportConfigRevision?: string;
+            credentialRefId?: string;
+            credentialGeneration?: number;
+          }
         | { ok: false; code: string; reason: string } => {
         if (!deps.db) {
           return {
@@ -235,16 +251,53 @@ export function createReviewerInvocationBroker(deps: {
             reason: "Database authority is required before outbound invocation dispatch.",
           };
         }
-        const isPushTransport = invocation.transport !== "scheduled_pull" && invocation.transport !== "manual";
-        if (isPushTransport && !invocation.enrollmentId) {
-          return { ok: false, code: "enrollment_missing_before_dispatch", reason: `Outbound ${invocation.transport} invocation ${invocation.id} has no assigned enrollmentId.` };
+        // K-WAKE-R9-012: Re-read LIVE invocation state and validate against checkNow!
+        const liveInv = deps.invocations.get(invocation.id);
+        if (!liveInv) {
+          return { ok: false, code: "invocation_missing_before_dispatch", reason: `Invocation "${invocation.id}" no longer exists.` };
+        }
+        if (liveInv.state !== "pending" && liveInv.state !== "dispatched") {
+          return {
+            ok: false,
+            code: "invocation_no_longer_dispatchable",
+            reason: `Invocation "${invocation.id}" transitioned to "${liveInv.state}" before outbound transmission.`,
+          };
+        }
+        if (liveInv.routeEpoch !== invocation.routeEpoch) {
+          return {
+            ok: false,
+            code: "invocation_route_epoch_changed",
+            reason: `Invocation "${invocation.id}" routeEpoch changed (${invocation.routeEpoch} -> ${liveInv.routeEpoch}).`,
+          };
+        }
+        if (liveInv.maxLifetimeAt && checkNow.getTime() >= Date.parse(liveInv.maxLifetimeAt)) {
+          return {
+            ok: false,
+            code: "invocation_lifetime_expired_before_dispatch",
+            reason: `Invocation "${invocation.id}" exceeded maxLifetimeAt (${liveInv.maxLifetimeAt}) before transmission.`,
+          };
+        }
+        if (liveInv.pickupDeadlineAt && checkNow.getTime() >= Date.parse(liveInv.pickupDeadlineAt)) {
+          return {
+            ok: false,
+            code: "invocation_pickup_deadline_expired_before_dispatch",
+            reason: `Invocation "${invocation.id}" exceeded pickupDeadlineAt (${liveInv.pickupDeadlineAt}) before transmission.`,
+          };
+        }
+
+        const isPushTransport = liveInv.transport !== "scheduled_pull" && liveInv.transport !== "manual";
+        if (isPushTransport && !liveInv.enrollmentId) {
+          return { ok: false, code: "enrollment_missing_before_dispatch", reason: `Outbound ${liveInv.transport} invocation ${liveInv.id} has no assigned enrollmentId.` };
         }
         let enrollmentGeneration: number | undefined;
+        let transportConfigId: string | undefined;
         let transportConfigRevision: string | undefined;
-        if (invocation.enrollmentId) {
+        let credentialRefId: string | undefined;
+        let credentialGeneration: number | undefined;
+        if (liveInv.enrollmentId) {
           const enrRow = deps.db.sqlite.prepare(
             "select status, generation, expires_at as expiresAt, transport, owner_principal_id as ownerPrincipalId, transport_config_id as transportConfigId from external_reviewer_enrollments where id = ? limit 1",
-          ).get(invocation.enrollmentId) as {
+          ).get(liveInv.enrollmentId) as {
             status?: string;
             generation?: number;
             expiresAt?: string | null;
@@ -252,54 +305,78 @@ export function createReviewerInvocationBroker(deps: {
             ownerPrincipalId?: string;
             transportConfigId?: string | null;
           } | undefined;
-          if (!enrRow || enrRow.status !== "active" || (enrRow.expiresAt && now.getTime() >= Date.parse(enrRow.expiresAt))) {
-            return { ok: false, code: "enrollment_inactive_before_dispatch", reason: `Enrollment "${invocation.enrollmentId}" is inactive or expired before outbound dispatch.` };
+          if (!enrRow || enrRow.status !== "active" || (enrRow.expiresAt && checkNow.getTime() >= Date.parse(enrRow.expiresAt))) {
+            return { ok: false, code: "enrollment_inactive_before_dispatch", reason: `Enrollment "${liveInv.enrollmentId}" is inactive or expired before outbound dispatch.` };
           }
           enrollmentGeneration = enrRow.generation;
-          if (enrRow.transport !== invocation.transport) {
-            return { ok: false, code: "enrollment_transport_mismatch", reason: `Enrollment "${invocation.enrollmentId}" transport "${enrRow.transport}" does not match invocation transport "${invocation.transport}".` };
+          if (enrRow.transport !== liveInv.transport) {
+            return { ok: false, code: "enrollment_transport_mismatch", reason: `Enrollment "${liveInv.enrollmentId}" transport "${enrRow.transport}" does not match invocation transport "${liveInv.transport}".` };
           }
-          if (invocation.transport === "https_webhook" || invocation.transport === "email_relay") {
+          if (liveInv.transport === "https_webhook" || liveInv.transport === "email_relay") {
             if (!enrRow.transportConfigId) {
-              return { ok: false, code: "transport_config_missing_before_dispatch", reason: `Outbound ${invocation.transport} enrollment "${invocation.enrollmentId}" has no active transportConfigId.` };
+              return { ok: false, code: "transport_config_missing_before_dispatch", reason: `Outbound ${liveInv.transport} enrollment "${liveInv.enrollmentId}" has no active transportConfigId.` };
             }
             const cfgRow = deps.db.sqlite.prepare(
-              "select status, kind, owner_principal_id as ownerPrincipalId, updated_at as updatedAt from reviewer_transport_configs where id = ? limit 1",
-            ).get(enrRow.transportConfigId) as { status?: string; kind?: string; ownerPrincipalId?: string; updatedAt?: string } | undefined;
-            if (!cfgRow || cfgRow.status !== "active" || cfgRow.kind !== invocation.transport || cfgRow.ownerPrincipalId !== enrRow.ownerPrincipalId) {
+              "select status, kind, owner_principal_id as ownerPrincipalId, config_json as configJson, updated_at as updatedAt from reviewer_transport_configs where id = ? limit 1",
+            ).get(enrRow.transportConfigId) as {
+              status?: string;
+              kind?: string;
+              ownerPrincipalId?: string;
+              configJson?: string;
+              updatedAt?: string;
+            } | undefined;
+            if (!cfgRow || cfgRow.status !== "active" || cfgRow.kind !== liveInv.transport || cfgRow.ownerPrincipalId !== enrRow.ownerPrincipalId) {
               return { ok: false, code: "transport_config_invalid_before_dispatch", reason: `Transport config "${enrRow.transportConfigId}" is inactive, mismatched, or unauthorized.` };
             }
+            transportConfigId = enrRow.transportConfigId;
             transportConfigRevision = `${cfgRow.status}:${cfgRow.updatedAt ?? ""}`;
+            // K-WAKE-R9-011: Bind scoped transport credential reference + generation!
+            if (liveInv.transport === "https_webhook" && cfgRow.configJson) {
+              try {
+                const parsedCfg = JSON.parse(cfgRow.configJson) as { credentialRef?: unknown };
+                if (typeof parsedCfg.credentialRef === "string" && parsedCfg.credentialRef.trim()) {
+                  credentialRefId = parsedCfg.credentialRef.trim();
+                  if (deps.resolveCredentialGeneration) {
+                    credentialGeneration = deps.resolveCredentialGeneration(credentialRefId);
+                  }
+                }
+              } catch {
+                // ignore malformed configJson
+              }
+            }
           }
         }
         // K-WAKE-R6-010: For external push transports, canonical route row MUST exist,
         // be active, match routeEpoch, and explicitly assign this enrollmentId!
         const routeRow = deps.db.sqlite.prepare(
           "select id, status, route_epoch as routeEpoch, enrollment_id as enrollmentId from review_routes where id = ? limit 1",
-        ).get(invocation.routeId) as { id?: string; status?: string; routeEpoch?: number; enrollmentId?: string | null } | undefined;
+        ).get(liveInv.routeId) as { id?: string; status?: string; routeEpoch?: number; enrollmentId?: string | null } | undefined;
         if (isPushTransport && !routeRow) {
-          return { ok: false, code: "route_missing_before_dispatch", reason: `Canonical route "${invocation.routeId}" does not exist before outbound dispatch.` };
+          return { ok: false, code: "route_missing_before_dispatch", reason: `Canonical route "${liveInv.routeId}" does not exist before outbound dispatch.` };
         }
         if (routeRow) {
           if (routeRow.status !== "active") {
-            return { ok: false, code: "route_inactive_before_dispatch", reason: `Route "${invocation.routeId}" is ${routeRow.status} before outbound dispatch.` };
+            return { ok: false, code: "route_inactive_before_dispatch", reason: `Route "${liveInv.routeId}" is ${routeRow.status} before outbound dispatch.` };
           }
-          if (routeRow.routeEpoch !== invocation.routeEpoch) {
-            return { ok: false, code: "route_epoch_stale_before_dispatch", reason: `Route "${invocation.routeId}" epoch ${routeRow.routeEpoch} supersedes invocation epoch ${invocation.routeEpoch}.` };
+          if (routeRow.routeEpoch !== liveInv.routeEpoch) {
+            return { ok: false, code: "route_epoch_stale_before_dispatch", reason: `Route "${liveInv.routeId}" epoch ${routeRow.routeEpoch} supersedes invocation epoch ${liveInv.routeEpoch}.` };
           }
-          if (invocation.enrollmentId && routeRow.enrollmentId !== invocation.enrollmentId) {
-            return { ok: false, code: "route_enrollment_changed_before_dispatch", reason: `Route "${invocation.routeId}" enrollment "${routeRow.enrollmentId ?? "(none)"}" does not match "${invocation.enrollmentId}".` };
+          if (liveInv.enrollmentId && routeRow.enrollmentId !== liveInv.enrollmentId) {
+            return { ok: false, code: "route_enrollment_changed_before_dispatch", reason: `Route "${liveInv.routeId}" enrollment "${routeRow.enrollmentId ?? "(none)"}" does not match "${liveInv.enrollmentId}".` };
           }
         }
         return {
           ok: true,
           enrollmentGeneration,
-          routeEpoch: routeRow?.routeEpoch ?? invocation.routeEpoch,
+          routeEpoch: routeRow?.routeEpoch ?? liveInv.routeEpoch,
+          transportConfigId,
           transportConfigRevision,
+          credentialRefId,
+          credentialGeneration,
         };
       };
 
-      const preAuth = checkDispatchAuthority();
+      const preAuth = checkDispatchAuthority(now);
       if (!preAuth.ok) {
         const blocked = deps.invocations.markBlocked(
           invocation.id,
@@ -332,48 +409,95 @@ export function createReviewerInvocationBroker(deps: {
       }
 
       // Stage 1: Reserve durable dispatch attempt BEFORE crossing the network boundary,
-      // binding exact authority generations (K-WAKE-R7-012).
+      // binding exact immutable authority & credential generations (K-WAKE-R7-012, R8-013, R9-011).
+      const reservedSnapshot = Object.freeze({
+        invocationId: invocation.id,
+        ...(invocation.enrollmentId ? { enrollmentId: invocation.enrollmentId } : {}),
+        ...(preAuth.enrollmentGeneration !== undefined ? { enrollmentGeneration: preAuth.enrollmentGeneration } : {}),
+        routeEpoch: preAuth.routeEpoch,
+        ...(preAuth.transportConfigId !== undefined ? { transportConfigId: preAuth.transportConfigId } : {}),
+        ...(preAuth.transportConfigRevision !== undefined ? { transportConfigRevision: preAuth.transportConfigRevision } : {}),
+        ...(preAuth.credentialRefId !== undefined ? { credentialRefId: preAuth.credentialRefId } : {}),
+        ...(preAuth.credentialGeneration !== undefined ? { credentialGeneration: preAuth.credentialGeneration } : {}),
+      });
+
+      const isPushTransport = invocation.transport !== "scheduled_pull" && invocation.transport !== "manual";
+      let boundaryCrossed = false;
+
       const attempt = deps.invocations.reserveDispatchAttempt({
         invocationId: invocation.id,
         transport: invocation.transport,
         claimToken,
-        enrollmentGeneration: preAuth.enrollmentGeneration,
-        routeEpoch: preAuth.routeEpoch,
-        transportConfigRevision: preAuth.transportConfigRevision,
+        enrollmentGeneration: reservedSnapshot.enrollmentGeneration,
+        routeEpoch: reservedSnapshot.routeEpoch,
+        transportConfigRevision: reservedSnapshot.transportConfigRevision,
         now,
       });
 
-      // K-WAKE-R7-012: Revalidate authority immediately before crossing the send boundary!
-      const boundaryAuth = checkDispatchAuthority();
-      if (!boundaryAuth.ok) {
-        deps.invocations.completeDispatchAttempt(attempt.id, "failed", {
-          errorCode: boundaryAuth.code,
-          errorReason: boundaryAuth.reason,
-        }, now);
-        const blocked = deps.invocations.markBlocked(
-          invocation.id,
-          "blocked_auth",
-          boundaryAuth.code,
-          boundaryAuth.reason,
-          undefined,
-          now,
-        ) ?? invocation;
-        return {
-          invocation: blocked,
-          outcome: { status: "blocked_auth", code: boundaryAuth.code, reason: boundaryAuth.reason },
-        };
-      }
-
-      // Stage 2: Mark boundary crossed immediately prior to outbound call AND verify transition succeeded (K-WAKE-R3-019).
-      if (invocation.transport !== "scheduled_pull" && invocation.transport !== "manual") {
-        const crossed = deps.invocations.markDispatchBoundaryCrossed(attempt.id, now);
-        if (!crossed) {
+      // K-WAKE-R9-011, R9-012 & R9-013: Final synchronous authority revalidation
+      // AND durable send-boundary commit invoked IMMEDIATELY before wire transmission!
+      const authorizeAndCommitSendBoundary = (prepared?: {
+        credentialRefId?: string;
+        credentialGeneration?: number;
+      }): { ok: true } | { ok: false; code: string; reason: string } => {
+        const liveNow = deps.clock ? deps.clock() : new Date();
+        const liveAuth = checkDispatchAuthority(liveNow);
+        if (!liveAuth.ok) return liveAuth;
+        if (
+          liveAuth.enrollmentGeneration !== reservedSnapshot.enrollmentGeneration
+          || liveAuth.routeEpoch !== reservedSnapshot.routeEpoch
+          || liveAuth.transportConfigId !== reservedSnapshot.transportConfigId
+          || liveAuth.transportConfigRevision !== reservedSnapshot.transportConfigRevision
+        ) {
           return {
-            invocation,
-            outcome: { status: "failed", retryable: true, reason: "Failed to persist dispatch_boundary_crossed before network transmission." },
+            ok: false,
+            code: "dispatch_authority_changed",
+            reason: `Dispatch authority snapshot changed between reservation and transmission (enrGen ${String(reservedSnapshot.enrollmentGeneration)}->${String(liveAuth.enrollmentGeneration)}, routeEpoch ${reservedSnapshot.routeEpoch}->${liveAuth.routeEpoch}, cfgRev ${String(reservedSnapshot.transportConfigRevision)}->${String(liveAuth.transportConfigRevision)}).`,
           };
         }
-      }
+        // K-WAKE-R9-011: Verify scoped credential ref & generation did NOT rotate during preparation!
+        if (
+          reservedSnapshot.credentialRefId !== undefined
+          && (
+            liveAuth.credentialRefId !== reservedSnapshot.credentialRefId
+            || liveAuth.credentialGeneration !== reservedSnapshot.credentialGeneration
+          )
+        ) {
+          return {
+            ok: false,
+            code: "dispatch_credential_rotated",
+            reason: `Scoped transport credential "${reservedSnapshot.credentialRefId}" changed generation (${String(reservedSnapshot.credentialGeneration)} -> ${String(liveAuth.credentialGeneration)}) before transmission.`,
+          };
+        }
+        if (
+          prepared?.credentialRefId
+          && prepared.credentialGeneration !== undefined
+          && deps.resolveCredentialGeneration
+        ) {
+          const liveCredGen = deps.resolveCredentialGeneration(prepared.credentialRefId);
+          if (liveCredGen !== prepared.credentialGeneration) {
+            return {
+              ok: false,
+              code: "dispatch_credential_rotated",
+              reason: `Prepared transport credential "${prepared.credentialRefId}" rotated (gen ${prepared.credentialGeneration} -> ${String(liveCredGen)}) before transmission.`,
+            };
+          }
+        }
+        // K-WAKE-R9-013: Persist durable `dispatch_boundary_crossed` SYNCHRONOUSLY
+        // immediately before actual wire transmission (never before preparation/DNS)!
+        if (isPushTransport && !boundaryCrossed) {
+          const crossed = deps.invocations.markDispatchBoundaryCrossed(attempt.id, liveNow);
+          if (!crossed) {
+            return {
+              ok: false,
+              code: "dispatch_boundary_persist_failed",
+              reason: "Failed to persist dispatch_boundary_crossed immediately before network transmission.",
+            };
+          }
+          boundaryCrossed = true;
+        }
+        return { ok: true };
+      };
 
       let outcome: TransportDispatchOutcome;
       try {
@@ -381,14 +505,24 @@ export function createReviewerInvocationBroker(deps: {
           attemptId: attempt.id,
           attemptNumber: attempt.attemptNumber,
           dispatchIdempotencyKey: attempt.dispatchIdempotencyKey,
+          authoritySnapshot: reservedSnapshot,
+          revalidateAuthority: authorizeAndCommitSendBoundary,
         });
       } catch (error) {
-        const reason = `Uncaught transport adapter error after send boundary: ${error instanceof Error ? error.message : String(error)}`;
+        const reason = boundaryCrossed
+          ? `Uncaught transport adapter error after send boundary: ${error instanceof Error ? error.message : String(error)}`
+          : `Uncaught transport adapter error before send boundary: ${error instanceof Error ? error.message : String(error)}`;
         const live = deps.invocations.get(invocation.id);
-        deps.invocations.completeDispatchAttempt(attempt.id, "uncertain", {
-          errorCode: "adapter_threw_after_boundary",
+        deps.invocations.completeDispatchAttempt(attempt.id, boundaryCrossed ? "uncertain" : "failed", {
+          errorCode: boundaryCrossed ? "adapter_threw_after_boundary" : "adapter_threw_before_boundary",
           errorReason: reason,
         }, now);
+        if (!boundaryCrossed) {
+          return {
+            invocation: live ?? invocation,
+            outcome: { status: "failed", retryable: true, reason },
+          };
+        }
         // K-WAKE-R3-020: Never overwrite an active authenticated reviewer claim (`picked_up`/`inspecting`/`settled`)!
         const fenced = live && ["picked_up", "inspecting", "settled"].includes(live.state)
           ? live

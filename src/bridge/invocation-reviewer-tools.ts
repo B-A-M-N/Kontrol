@@ -14,6 +14,7 @@ import { z } from "zod/v4";
 import type { BridgeConfig } from "./context.js";
 import { livePrincipalId } from "./shared.js";
 import { authorizeReviewerInvocationOperation } from "../reviewer-invocation/authority.js";
+import { REVIEWER_TOOL_ZOD_SCHEMAS } from "../reviewer-invocation/catalog-descriptor.js";
 import { createInvocationClaimService } from "../reviewer-invocation/claim-service.js";
 import {
   authorizeEnrollmentGovernance,
@@ -66,6 +67,7 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       db: config.db,
       reviewRoutes: config.reviewRoutes,
       workspaces: config.workspaces,
+      extraProtectedPaths: config.serverConfig?.webuiExtraProtectedPaths,
     });
     const inspections = createInvocationInspectionService({
       db: config.db,
@@ -89,6 +91,7 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       modelDecisions: config.modelDecisions,
       onSupervisorDecisionCommitted: config.onSupervisorResume,
       eventStore: config.eventStore,
+      extraProtectedPaths: config.serverConfig?.webuiExtraProtectedPaths,
     });
     return { governance, claims, inspections, settlements };
   };
@@ -470,30 +473,13 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
 
   // ---- External Invocation Reviewer Tools ----
 
-  const claimOutputSchema = {
-    status: z.enum(["claimed", "no_pending_review", "already_settled"]),
-    recoveredFromIdempotency: z.boolean().optional(),
-    settlementVerdict: z.string().optional(),
-    settlementFeedbackId: z.string().optional(),
-    invocationId: z.string().optional(),
-    fencingToken: z.string().optional(),
-    leaseExpiresAt: z.string().optional(),
-    routeId: z.string().optional(),
-    routeEpoch: z.number().optional(),
-    workSessionId: z.string().optional(),
-    workspaceSessionId: z.string().optional(),
-    handoffId: z.string().optional(),
-    submissionId: z.string().optional(),
-    reviewEpoch: z.number().optional(),
-    packetSha256: z.string().optional(),
-    externalPacketSha256: z.string().optional(),
-    packetRepresentation: z.string().optional(),
-    snapshotKind: z.string().optional(),
-    snapshotRef: z.string().optional(),
-    packet: z.record(z.string(), z.unknown()).optional(),
-  };
-
-  const handleClaim = (args: { enrollmentId?: string; invocationId?: string; clientMutationId?: string; leaseMs?: number }) => {
+  const handleClaim = (args: {
+    enrollmentId?: string;
+    invocationId?: string;
+    clientMutationId?: string;
+    leaseMs?: number;
+    continuationToken?: string;
+  }) => {
     const svc = getServices();
     if (!svc) return err("Database unavailable.");
     const res = svc.claims.claim({
@@ -504,12 +490,23 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       invocationId: args.invocationId,
       clientMutationId: args.clientMutationId,
       leaseMs: args.leaseMs,
+      continuationToken: args.continuationToken,
     });
     if (!res.ok) return err(res.message, res.code);
     if (res.status === "no_pending_review") {
       return {
         content: [{ type: "text" as const, text: "No pending review available for this enrollment." }],
         structuredContent: { status: "no_pending_review" as const },
+      };
+    }
+    if (res.status === "pickup_scan_incomplete") {
+      return {
+        content: [{ type: "text" as const, text: "Pickup scan reached page budget; call claim_next_review with continuationToken to continue scanning." }],
+        structuredContent: {
+          status: "pickup_scan_incomplete" as const,
+          continuationAvailable: true,
+          ...(res.continuationToken ? { continuationToken: res.continuationToken } : {}),
+        },
       };
     }
     if (res.status === "already_settled") {
@@ -559,16 +556,13 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     {
       title: "Claim next eligible scheduled review",
       description: "Atomically claim the oldest explicitly authorized pending review invocation and canonical handoff, with durable clientMutationId idempotency.",
-      inputSchema: {
-        enrollmentId: z.string().min(1).optional(),
-        clientMutationId: z.string().min(1).max(200).optional(),
-        leaseMs: z.number().int().min(10_000).max(3_600_000).optional(),
-      },
-      outputSchema: claimOutputSchema,
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.claim_next_review.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.claim_next_review.output,
       _meta: {},
-      annotations: { readOnlyHint: false },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.claim_next_review.annotations,
     },
-    async ({ enrollmentId, clientMutationId, leaseMs }) => handleClaim({ enrollmentId, clientMutationId, leaseMs }),
+    async ({ enrollmentId, clientMutationId, leaseMs, continuationToken }) =>
+      handleClaim({ enrollmentId, clientMutationId, leaseMs, continuationToken }),
   );
 
   registerAppTool(
@@ -577,15 +571,10 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     {
       title: "Claim exact event-delivered review invocation",
       description: "Atomically claim a specific external reviewer invocation and canonical handoff by ID.",
-      inputSchema: {
-        enrollmentId: z.string().min(1).optional(),
-        invocationId: z.string().min(1),
-        clientMutationId: z.string().min(1).max(200).optional(),
-        leaseMs: z.number().int().min(10_000).max(3_600_000).optional(),
-      },
-      outputSchema: claimOutputSchema,
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.claim_review_invocation.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.claim_review_invocation.output,
       _meta: {},
-      annotations: { readOnlyHint: false },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.claim_review_invocation.annotations,
     },
     async ({ enrollmentId, invocationId, clientMutationId, leaseMs }) =>
       handleClaim({ enrollmentId, invocationId, clientMutationId, leaseMs }),
@@ -597,22 +586,10 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     {
       title: "Get canonical review packet for claimed invocation",
       description: "Return the cloud-safe canonical review packet for an actively claimed invocation, recording a server-owned inspection receipt.",
-      inputSchema: {
-        enrollmentId: z.string().min(1).optional(),
-        invocationId: z.string().min(1),
-        fencingToken: z.string().min(1),
-      },
-      outputSchema: {
-        invocationId: z.string(),
-        state: z.string(),
-        packetRepresentation: z.string(),
-        packetSha256: z.string(),
-        externalPacketSha256: z.string(),
-        inspectionReceiptId: z.string(),
-        packet: z.record(z.string(), z.unknown()),
-      },
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.get_review_packet.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.get_review_packet.output,
       _meta: {},
-      annotations: { readOnlyHint: true },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.get_review_packet.annotations,
     },
     async ({ enrollmentId, invocationId, fencingToken }) => {
       const svc = getServices();
@@ -647,29 +624,10 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     {
       title: "Read file from exact submitted review snapshot",
       description: "Asynchronously read a file from the exact submitted immutable snapshot via Kontrol's checkpoint service, omitting cloud-protected paths and recording a server-owned inspection receipt.",
-      inputSchema: {
-        enrollmentId: z.string().min(1).optional(),
-        invocationId: z.string().min(1),
-        fencingToken: z.string().min(1),
-        snapshotRef: z.string().min(1),
-        relativePath: z.string().min(1),
-        offset: z.number().int().min(0).optional(),
-        limit: z.number().int().min(1).max(200_000).optional(),
-      },
-      outputSchema: {
-        snapshotRef: z.string(),
-        relativePath: z.string(),
-        omitted: z.boolean(),
-        binary: z.boolean().optional(),
-        truncated: z.boolean().optional(),
-        totalBytes: z.number().optional(),
-        inspectionComplete: z.boolean(),
-        inspectionReceiptId: z.string(),
-        content: z.string().optional(),
-        reason: z.string().optional(),
-      },
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.read_review_snapshot.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.read_review_snapshot.output,
       _meta: {},
-      annotations: { readOnlyHint: true },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.read_review_snapshot.annotations,
     },
     async ({ enrollmentId, invocationId, fencingToken, snapshotRef, relativePath, offset, limit }) => {
       const svc = getServices();
@@ -696,6 +654,13 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
           ...(res.binary !== undefined ? { binary: res.binary } : {}),
           ...(res.truncated !== undefined ? { truncated: res.truncated } : {}),
           ...(res.totalBytes !== undefined ? { totalBytes: res.totalBytes } : {}),
+          ...(res.canonicalContentSha256 ? { canonicalContentSha256: res.canonicalContentSha256 } : {}),
+          ...(res.canonicalTotalBytes !== undefined ? { canonicalTotalBytes: res.canonicalTotalBytes } : {}),
+          ...(res.externalContentSha256 ? { externalContentSha256: res.externalContentSha256 } : {}),
+          ...(res.externalTotalBytes !== undefined ? { externalTotalBytes: res.externalTotalBytes } : {}),
+          ...(res.offsetBytes !== undefined ? { offsetBytes: res.offsetBytes } : {}),
+          ...(res.returnedBytes !== undefined ? { returnedBytes: res.returnedBytes } : {}),
+          ...(res.nextOffsetBytes !== undefined ? { nextOffsetBytes: res.nextOffsetBytes } : {}),
           inspectionComplete: res.inspectionComplete,
           inspectionReceiptId: res.inspectionReceiptId,
           ...(res.content !== undefined ? { content: res.content } : {}),
@@ -711,18 +676,10 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     {
       title: "Renew active review invocation claim lease",
       description: "Atomically extend both the invocation and canonical handoff claim lease within configured lifetime bounds.",
-      inputSchema: {
-        enrollmentId: z.string().min(1).optional(),
-        invocationId: z.string().min(1),
-        fencingToken: z.string().min(1),
-        leaseMs: z.number().int().min(10_000).max(3_600_000).optional(),
-      },
-      outputSchema: {
-        renewed: z.boolean(),
-        leaseExpiresAt: z.string().optional(),
-      },
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.renew_review_claim.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.renew_review_claim.output,
       _meta: {},
-      annotations: { readOnlyHint: false },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.renew_review_claim.annotations,
     },
     async ({ enrollmentId, invocationId, fencingToken, leaseMs }) => {
       const svc = getServices();
@@ -754,17 +711,10 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     {
       title: "Release unused or abandoned review invocation claim",
       description: "Atomically release both the active invocation claim and its underlying canonical handoff claim.",
-      inputSchema: {
-        enrollmentId: z.string().min(1).optional(),
-        invocationId: z.string().min(1),
-        fencingToken: z.string().min(1),
-      },
-      outputSchema: {
-        released: z.boolean(),
-        state: z.string(),
-      },
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.release_review_claim.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.release_review_claim.output,
       _meta: {},
-      annotations: { readOnlyHint: false },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.release_review_claim.annotations,
     },
     async ({ enrollmentId, invocationId, fencingToken }) => {
       const svc = getServices();
@@ -791,20 +741,10 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     {
       title: "Report external review blocker",
       description: "Record why an actively claimed invocation cannot complete (requires valid claim fencing token and scope).",
-      inputSchema: {
-        enrollmentId: z.string().min(1).optional(),
-        invocationId: z.string().min(1),
-        fencingToken: z.string().min(1),
-        blockerState: z.enum(["blocked_auth", "blocked_confirmation", "blocked_quota", "uncertain"]),
-        blockerCode: z.string().min(1).max(128),
-        reason: z.string().min(1).max(2_000),
-      },
-      outputSchema: {
-        invocationId: z.string(),
-        state: z.string(),
-      },
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.report_review_blocker.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.report_review_blocker.output,
       _meta: {},
-      annotations: { readOnlyHint: false },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.report_review_blocker.annotations,
     },
     async ({ enrollmentId, invocationId, fencingToken, blockerState, blockerCode, reason }) => {
       if (!config.db) return err("Database unavailable.");
@@ -841,25 +781,10 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     {
       title: "Submit external review verdict via canonical feedback authority",
       description: "Atomically settle a claimed review invocation (`kontrol.review-browser-prompt.v1`) via Kontrol's canonical reviewWorkflow.provideFeedback with server-owned inspection completeness and automated actor classification.",
-      inputSchema: {
-        enrollmentId: z.string().min(1).optional(),
-        invocationId: z.string().min(1),
-        fencingToken: z.string().min(1),
-        packetSha256: z.string().min(1),
-        verdict: z.enum(["approve", "changes_requested", "reject"]),
-        comments: z.string().min(1),
-        requiredActions: z.array(z.string()).optional(),
-      },
-      outputSchema: {
-        settled: z.boolean(),
-        idempotentReplay: z.boolean().optional(),
-        invocationId: z.string(),
-        workSessionId: z.string(),
-        verdict: z.string(),
-        feedbackId: z.string().optional(),
-      },
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.submit_review_verdict.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.submit_review_verdict.output,
       _meta: {},
-      annotations: { readOnlyHint: false },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.submit_review_verdict.annotations,
     },
     async ({ enrollmentId, invocationId, fencingToken, packetSha256, verdict, comments, requiredActions }) => {
       const svc = getServices();
@@ -897,20 +822,10 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     {
       title: "Resolve external reviewer consultation invocation",
       description: "Atomically settle a claimed consultation invocation (`kontrol.webui-agent-message.v1`) via Kontrol's canonical agent-message reply authority.",
-      inputSchema: {
-        enrollmentId: z.string().min(1).optional(),
-        invocationId: z.string().min(1),
-        fencingToken: z.string().min(1),
-        replyBody: z.string().min(1),
-      },
-      outputSchema: {
-        settled: z.boolean(),
-        idempotentReplay: z.boolean().optional(),
-        invocationId: z.string(),
-        replyId: z.string(),
-      },
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.resolve_consultation.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.resolve_consultation.output,
       _meta: {},
-      annotations: { readOnlyHint: false },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.resolve_consultation.annotations,
     },
     async ({ enrollmentId, invocationId, fencingToken, replyBody }) => {
       const svc = getServices();
@@ -943,29 +858,10 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     {
       title: "Submit external reviewer supervisor decision",
       description: "Atomically settle a claimed supervisor-decision invocation (`kontrol.webui-supervisor-decision.v1`) under automated-reviewer supervisor phase authority.",
-      inputSchema: {
-        enrollmentId: z.string().min(1).optional(),
-        invocationId: z.string().min(1),
-        fencingToken: z.string().min(1),
-        decision: z.enum([
-          "approve",
-          "request_correction",
-          "escalate_human",
-          "approval_pending",
-          "correction_pending",
-          "awaiting_human",
-        ]),
-        rationale: z.string().min(1),
-        requiredActions: z.array(z.string()).optional(),
-      },
-      outputSchema: {
-        settled: z.boolean(),
-        idempotentReplay: z.boolean().optional(),
-        invocationId: z.string(),
-        decision: z.string(),
-      },
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.submit_invocation_supervisor_decision.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.submit_invocation_supervisor_decision.output,
       _meta: {},
-      annotations: { readOnlyHint: false },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.submit_invocation_supervisor_decision.annotations,
     },
     async ({ enrollmentId, invocationId, fencingToken, decision, rationale, requiredActions }) => {
       const svc = getServices();
@@ -1000,19 +896,10 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     {
       title: "Acknowledge human approval attention notice",
       description: "Acknowledge receipt of a claimed human approval notice (`kontrol.human-approval-notice.v1`). NEVER approves or settles the underlying permission request.",
-      inputSchema: {
-        enrollmentId: z.string().min(1).optional(),
-        invocationId: z.string().min(1),
-        fencingToken: z.string().min(1),
-        note: z.string().max(1000).optional(),
-      },
-      outputSchema: {
-        acknowledged: z.boolean(),
-        idempotentReplay: z.boolean().optional(),
-        invocationId: z.string(),
-      },
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.acknowledge_approval_notice.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.acknowledge_approval_notice.output,
       _meta: {},
-      annotations: { readOnlyHint: false },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.acknowledge_approval_notice.annotations,
     },
     async ({ enrollmentId, invocationId, fencingToken, note }) => {
       const svc = getServices();

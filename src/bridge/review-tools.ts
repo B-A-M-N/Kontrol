@@ -33,6 +33,7 @@ import { assertWorkerSessionBinding, defaultLiveWaiters, forbidden, isReviewer, 
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { createWebUiSafeSubmissionProjection } from "../review-browser/webui-cloud-projection.js";
+import { REVIEWER_TOOL_ZOD_SCHEMAS } from "../reviewer-invocation/catalog-descriptor.js";
 import { createInvocationInspectionService } from "../reviewer-invocation/inspection-service.js";
 import { prepareWorkSessionHandoff, type PreparedWorkSessionHandoff } from "../work-session-handoff/service.js";
 import { WorkflowError } from "../review-workflow.js";
@@ -343,42 +344,12 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
     {
       title: "Get review submission",
       description: "Fetch the full immutable submission diff. An activated reviewer can read only its claimed submission; the tool does not create a reviewer-facing card.",
-      inputSchema: {
-        sessionId: z.string().describe("Work session ID."),
-        submissionId: z.string().optional().describe("Specific submission ID; defaults to the latest."),
-        invocationId: z.string().optional().describe("Exact external reviewer invocation ID; mandatory for external invocation reviewers."),
-        fencingToken: z.string().optional().describe("Exact active claim fencing token; mandatory for external invocation reviewers."),
-        deliveryId: z.string().optional().describe("Exact WebUI browser deliveryId; mandatory for automated WebUI reviewers."),
-        settlementCapability: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional().describe("Opaque capability included only in the exact browser-delivered review packet. Valid only for that delivery."),
-        reviewEpoch: z.number().int().optional().describe("Exact review epoch from the browser-delivered review packet."),
-        diffSha256: z.string().optional().describe("Exact submitted diff SHA-256 from the browser-delivered review packet."),
-        handoffId: z.string().optional().describe("Exact review handoff ID from the browser-delivered review packet."),
-        routeEpoch: z.number().int().optional().describe("Exact active route epoch from the browser-delivered review packet."),
-      },
-      outputSchema: {
-        submissionId: z.string(),
-        sessionId: z.string(),
-        status: z.string(),
-        submissionNumber: z.number(),
-        reviewEpoch: z.number(),
-        snapshotKind: z.enum(["git", "filesystem"]).optional(),
-        snapshotRef: z.string().optional(),
-        diffSha256: z.string().optional(),
-        patch: z.string(),
-        files: z.array(z.object({ path: z.string(), previousPath: z.string().optional(), type: z.string().optional(), operation: z.string().optional(), additions: z.number(), removals: z.number() })),
-        fileCount: z.number(),
-        additions: z.number(),
-        removals: z.number(),
-        message: z.string().optional(),
-        inspectionComplete: z.boolean().optional(),
-        inspectionLimitations: z.array(z.string()).optional(),
-        cloudProjectionSha256: z.string().optional(),
-        coverage: z.object({ status: z.enum(["complete", "incomplete", "unknown"]), backend: z.enum(["git", "filesystem", "unknown"]), uncoveredPaths: z.array(z.string()), reasons: z.array(z.string()), assessedAt: z.string(), errorCode: z.string().optional() }).optional(),
-      },
+      inputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.get_review_submission.input,
+      outputSchema: REVIEWER_TOOL_ZOD_SCHEMAS.get_review_submission.output,
       _meta: workspaceAppModelAndAppMeta(),
       // A first valid delivery read atomically claims the delivery to the
       // authenticated principal, so this operation has a durable side effect.
-      annotations: { readOnlyHint: false },
+      annotations: REVIEWER_TOOL_ZOD_SCHEMAS.get_review_submission.annotations,
     },
     async ({ sessionId, submissionId, invocationId, fencingToken, deliveryId, settlementCapability, reviewEpoch, diffSha256, handoffId, routeEpoch }) => {
       const startedAt = performance.now();

@@ -32,6 +32,7 @@ import { ReviewerInvocationStore } from "./invocation-store.js";
 import {
   evaluateCanonicalInspectionEvidence,
   isByteRangeFullyCovered,
+  parseReviewInspectionManifest,
 } from "./inspection-manifest.js";
 import { createInvocationProtocolPacketReader, type InvocationProtocolPacketReader } from "./protocol-packet-reader.js";
 export { isByteRangeFullyCovered };
@@ -41,9 +42,61 @@ import type { InvocationInspectionReceipt } from "./types.js";
 export interface ExtendedInspectionReceipt extends InvocationInspectionReceipt {
   externalPacketSha256?: string;
   cloudEgressPolicyVersion?: string;
+  cloudEgressPolicySha256?: string;
   byteOffset?: number;
   byteLength?: number;
   totalBytes?: number;
+}
+
+/**
+ * K-WAKE-R8-005: Slice a UTF-8 Buffer strictly in UTF-8 byte coordinates while
+ * preserving valid UTF-8 codepoint boundaries (never emitting U+FFFD or losing
+ * bytes across page boundaries, and always making forward progress).
+ */
+export function sliceUtf8BytesSafe(
+  buf: Buffer,
+  requestedOffsetBytes: number,
+  requestedLimitBytes?: number,
+): {
+  offsetBytes: number;
+  returnedBytes: number;
+  nextOffsetBytes?: number;
+  truncated: boolean;
+  content: string;
+} {
+  const total = buf.byteLength;
+  let start = Math.max(0, Math.min(Math.trunc(requestedOffsetBytes), total));
+  // Align start backwards to the leading byte if a caller supplied a mid-codepoint offset.
+  while (start > 0 && start < total && (buf[start]! & 0xc0) === 0x80) {
+    start--;
+  }
+  if (start >= total) {
+    return { offsetBytes: total, returnedBytes: 0, truncated: false, content: "" };
+  }
+  let end = requestedLimitBytes !== undefined
+    ? Math.min(start + Math.max(1, Math.trunc(requestedLimitBytes)), total)
+    : total;
+  if (end < total) {
+    // Back off end to a clean UTF-8 codepoint boundary.
+    while (end > start && (buf[end]! & 0xc0) === 0x80) {
+      end--;
+    }
+    // If limit was smaller than a single multibyte codepoint at `start`, include that full codepoint
+    // so pagination always makes forward progress without splitting UTF-8.
+    if (end === start) {
+      end = start + 1;
+      while (end < total && (buf[end]! & 0xc0) === 0x80) {
+        end++;
+      }
+    }
+  }
+  return {
+    offsetBytes: start,
+    returnedBytes: end - start,
+    ...(end < total ? { nextOffsetBytes: end } : {}),
+    truncated: end < total,
+    content: buf.subarray(start, end).toString("utf8"),
+  };
 }
 
 export interface ReadInvocationSubmissionInput {
@@ -131,6 +184,7 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
       packetSha256: receipt.packetSha256 ?? null,
       externalPacketSha256: receipt.externalPacketSha256 ?? null,
       cloudEgressPolicyVersion: receipt.cloudEgressPolicyVersion ?? null,
+      cloudEgressPolicySha256: receipt.cloudEgressPolicySha256 ?? null,
       snapshotRef: receipt.snapshotRef ?? null,
       relativePath: receipt.relativePath ?? null,
       byteOffset: receipt.byteOffset ?? null,
@@ -151,6 +205,7 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
              inspection_kind as inspectionKind, packet_representation as packetRepresentation,
              packet_sha256 as packetSha256, external_packet_sha256 as externalPacketSha256,
              cloud_egress_policy_version as cloudEgressPolicyVersion,
+             cloud_egress_policy_sha256 as cloudEgressPolicySha256,
              snapshot_ref as snapshotRef, relative_path as relativePath,
              byte_offset as byteOffset, byte_length as byteLength, total_bytes as totalBytes,
              omitted, incomplete, reason, created_at as createdAt
@@ -169,6 +224,7 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
       ...(r.packetSha256 ? { packetSha256: String(r.packetSha256) } : {}),
       ...(r.externalPacketSha256 ? { externalPacketSha256: String(r.externalPacketSha256) } : {}),
       ...(r.cloudEgressPolicyVersion ? { cloudEgressPolicyVersion: String(r.cloudEgressPolicyVersion) } : {}),
+      ...(r.cloudEgressPolicySha256 ? { cloudEgressPolicySha256: String(r.cloudEgressPolicySha256) } : {}),
       ...(r.snapshotRef ? { snapshotRef: String(r.snapshotRef) } : {}),
       ...(r.relativePath ? { relativePath: String(r.relativePath) } : {}),
       ...(typeof r.byteOffset === "number" ? { byteOffset: r.byteOffset } : {}),
@@ -291,6 +347,7 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
           packetSha256: canonicalSha,
           externalPacketSha256: nonReviewProj.externalPacketSha256,
           cloudEgressPolicyVersion: nonReviewProj.egressPolicy.version,
+          cloudEgressPolicySha256: nonReviewProj.egressPolicy.policySha256,
           omitted: redactionOccurred,
           incomplete: redactionOccurred,
           ...(redactionOccurred
@@ -352,8 +409,9 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
         };
       }
 
-      // K-WAKE-R7-004: Record actual redaction and omission status for ordinary
-      // review packets instead of hardcoded false/false!
+      // K-WAKE-R7-004 & K-WAKE-R8-008: Record actual redaction/omission status
+      // AND effective egress policy SHA-256 on review packet receipts!
+      const packetEgressPolicy = buildEffectiveCloudEgressPolicy(deps.extraProtectedPaths, CLOUD_EGRESS_POLICY_VERSION);
       const receipt = recordReceipt({
         invocationId: updated.id,
         claimGeneration: updated.claimGeneration,
@@ -364,6 +422,7 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
         packetSha256: projected.canonicalPacketSha256,
         externalPacketSha256: projected.externalPacketSha256,
         cloudEgressPolicyVersion: projected.cloudEgressPolicyVersion,
+        cloudEgressPolicySha256: packetEgressPolicy.policySha256,
         omitted: projected.omitted,
         incomplete: projected.incomplete,
         ...(projected.inspectionLimitations.length > 0
@@ -483,6 +542,7 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
         packetSha256: canonicalDiffSha256,
         externalPacketSha256: projection.cloudProjectionSha256,
         cloudEgressPolicyVersion: egressPolicy.version,
+        cloudEgressPolicySha256: egressPolicy.policySha256,
         snapshotRef: submission.snapshotRef ?? submission.snapshotCommit,
         omitted,
         incomplete,
@@ -526,6 +586,13 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
           binary?: boolean;
           truncated?: boolean;
           totalBytes?: number;
+          canonicalContentSha256?: string;
+          canonicalTotalBytes?: number;
+          externalContentSha256?: string;
+          externalTotalBytes?: number;
+          offsetBytes?: number;
+          returnedBytes?: number;
+          nextOffsetBytes?: number;
           inspectionComplete: boolean;
           content?: string;
           reason?: string;
@@ -604,16 +671,62 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
       }
 
       const ws = deps.workspaces.getWorkspace(inv.workspaceSessionId);
+      const egressPolicy = buildEffectiveCloudEgressPolicy(deps.extraProtectedPaths, CLOUD_EGRESS_POLICY_VERSION);
       try {
-        const readResult = await deps.reviewCheckpoints.readFile({
-          workspaceId: inv.workspaceSessionId,
-          root: ws.root,
-          snapshotKind: handoff.snapshotKind,
-          snapshotRef: input.snapshotRef,
-          relativePath: input.relativePath,
-          offset: input.offset,
-          limit: input.limit,
-        });
+        // K-WAKE-R8-004: Always retrieve the COMPLETE bounded canonical file for
+        // cloud projection before external pagination. Never fall back to
+        // page-local redaction or operate on a silently truncated prefix!
+        const completeRead = typeof deps.reviewCheckpoints.readCompleteFile === "function"
+          ? await deps.reviewCheckpoints.readCompleteFile({
+              workspaceId: inv.workspaceSessionId,
+              root: ws.root,
+              snapshotKind: handoff.snapshotKind,
+              snapshotRef: input.snapshotRef,
+              relativePath: input.relativePath,
+            })
+          : await (async () => {
+              const fallback = await deps.reviewCheckpoints!.readFile({
+                workspaceId: inv.workspaceSessionId,
+                root: ws.root,
+                snapshotKind: handoff.snapshotKind,
+                snapshotRef: input.snapshotRef,
+                relativePath: input.relativePath,
+                offset: 0,
+              });
+              if (fallback.binary) {
+                return {
+                  snapshotKind: fallback.snapshotKind,
+                  snapshotRef: fallback.snapshotRef,
+                  relativePath: fallback.relativePath,
+                  complete: false,
+                  binary: true,
+                  totalBytes: fallback.totalBytes,
+                  reason: "binary_file_uninspectable",
+                };
+              }
+              if (fallback.truncated || fallback.content === undefined) {
+                return {
+                  snapshotKind: fallback.snapshotKind,
+                  snapshotRef: fallback.snapshotRef,
+                  relativePath: fallback.relativePath,
+                  complete: false,
+                  binary: false,
+                  totalBytes: fallback.totalBytes,
+                  reason: fallback.content === undefined
+                    ? "file_exceeds_max_snapshot_size"
+                    : "complete_cloud_projection_unavailable",
+                };
+              }
+              return {
+                snapshotKind: fallback.snapshotKind,
+                snapshotRef: fallback.snapshotRef,
+                relativePath: fallback.relativePath,
+                complete: true,
+                binary: false,
+                totalBytes: fallback.totalBytes,
+                content: Buffer.from(fallback.content, "utf8"),
+              };
+            })();
 
         // K-WAKE-R3-012: Revalidate active claim & enrollment AFTER async snapshot read
         // and BEFORE returning content so revocation/cancellation during read blocks egress!
@@ -638,16 +751,18 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
           };
         }
 
-        if (readResult.binary) {
+        if (completeRead.binary) {
           const receipt = recordReceipt({
             invocationId: inv.id,
             claimGeneration: inv.claimGeneration,
             enrollmentId: auth.enrollment.id,
             enrollmentGeneration: auth.enrollment.generation,
             inspectionKind: "snapshot_file",
+            cloudEgressPolicyVersion: egressPolicy.version,
+            cloudEgressPolicySha256: egressPolicy.policySha256,
             snapshotRef: input.snapshotRef,
-            relativePath: readResult.relativePath,
-            totalBytes: readResult.totalBytes,
+            relativePath: completeRead.relativePath,
+            totalBytes: completeRead.totalBytes,
             omitted: false,
             incomplete: true,
             reason: "binary_file_uninspectable",
@@ -655,87 +770,102 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
           return {
             ok: true,
             snapshotRef: input.snapshotRef,
-            relativePath: readResult.relativePath,
+            relativePath: completeRead.relativePath,
             omitted: false,
             binary: true,
             truncated: false,
-            totalBytes: readResult.totalBytes,
+            totalBytes: completeRead.totalBytes,
+            canonicalTotalBytes: completeRead.totalBytes,
             inspectionComplete: false,
             reason: "binary_file_uninspectable",
             inspectionReceiptId: receipt.id,
           };
         }
 
-        if (readResult.truncated && readResult.content === undefined) {
+        if (!completeRead.complete || !completeRead.content) {
+          const blockReason = completeRead.reason ?? "complete_cloud_projection_unavailable";
           const receipt = recordReceipt({
             invocationId: inv.id,
             claimGeneration: inv.claimGeneration,
             enrollmentId: auth.enrollment.id,
             enrollmentGeneration: auth.enrollment.generation,
             inspectionKind: "snapshot_file",
+            cloudEgressPolicyVersion: egressPolicy.version,
+            cloudEgressPolicySha256: egressPolicy.policySha256,
             snapshotRef: input.snapshotRef,
-            relativePath: readResult.relativePath,
-            totalBytes: readResult.totalBytes,
+            relativePath: completeRead.relativePath,
+            totalBytes: completeRead.totalBytes,
             omitted: false,
             incomplete: true,
-            reason: "file_exceeds_max_snapshot_size",
+            reason: blockReason,
           });
           return {
             ok: true,
             snapshotRef: input.snapshotRef,
-            relativePath: readResult.relativePath,
+            relativePath: completeRead.relativePath,
             omitted: false,
             binary: false,
             truncated: true,
-            totalBytes: readResult.totalBytes,
+            totalBytes: completeRead.totalBytes,
+            canonicalTotalBytes: completeRead.totalBytes,
             inspectionComplete: false,
-            reason: "file_exceeds_max_snapshot_size",
+            reason: blockReason,
             inspectionReceiptId: receipt.id,
           };
         }
 
-        const rawContent = readResult.content ?? "";
-        const offset = Math.max(0, input.offset ?? 0);
-        const byteLength = Buffer.byteLength(rawContent, "utf8");
-        const isPartial = readResult.truncated || offset > 0;
-        const egressPolicy = buildEffectiveCloudEgressPolicy(deps.extraProtectedPaths, CLOUD_EGRESS_POLICY_VERSION);
-
-        // K-WAKE-R7-005: Redact against the full immutable file when paginated
-        // (up to 512 KiB) so secrets spanning two pagination boundaries cannot
-        // leak unredacted, AND track metadata so redacted bytes are never
-        // counted as fully disclosed/inspected!
-        let redacted = "";
-        let redactionCount = 0;
-        if (isPartial && readResult.totalBytes > 0 && readResult.totalBytes <= 512 * 1024) {
-          const fullRead = await deps.reviewCheckpoints.readFile({
-            workspaceId: inv.workspaceSessionId,
-            root: ws.root,
-            snapshotKind: handoff.snapshotKind,
+        // K-WAKE-R8-004, R8-005 & R9-008: Strictly validate UTF-8 losslessly before
+        // constructing an approval-eligible textual projection!
+        const canonicalBuf = completeRead.content;
+        const canonicalTotalBytes = canonicalBuf.byteLength;
+        const canonicalContentSha256 = createHash("sha256").update(canonicalBuf).digest("hex");
+        let canonicalText: string;
+        try {
+          canonicalText = new TextDecoder("utf-8", { fatal: true }).decode(canonicalBuf);
+        } catch {
+          const receipt = recordReceipt({
+            invocationId: inv.id,
+            claimGeneration: inv.claimGeneration,
+            enrollmentId: auth.enrollment.id,
+            enrollmentGeneration: auth.enrollment.generation,
+            inspectionKind: "snapshot_file",
+            packetSha256: canonicalContentSha256,
+            cloudEgressPolicyVersion: egressPolicy.version,
+            cloudEgressPolicySha256: egressPolicy.policySha256,
             snapshotRef: input.snapshotRef,
-            relativePath: input.relativePath,
-            offset: 0,
-            limit: readResult.totalBytes,
+            relativePath: completeRead.relativePath,
+            totalBytes: canonicalTotalBytes,
+            omitted: false,
+            incomplete: true,
+            reason: "unsupported_text_encoding",
           });
-          const fullRaw = fullRead.content ?? rawContent;
-          const fullRedacted = redactCloudTextWithMeta(fullRaw);
-          if (fullRedacted.redactionCount > 0) {
-            const fullBuf = Buffer.from(fullRedacted.text, "utf8");
-            const windowLimit = input.limit !== undefined ? Math.max(0, input.limit) : byteLength;
-            redacted = fullBuf.subarray(Math.min(offset, fullBuf.length), Math.min(offset + windowLimit, fullBuf.length)).toString("utf8");
-            redactionCount = fullRedacted.redactionCount;
-          } else {
-            const sliceMeta = redactCloudTextWithMeta(rawContent);
-            redacted = sliceMeta.text;
-            redactionCount = sliceMeta.redactionCount;
-          }
-        } else {
-          const sliceMeta = redactCloudTextWithMeta(rawContent);
-          redacted = sliceMeta.text;
-          redactionCount = sliceMeta.redactionCount;
+          return {
+            ok: true,
+            snapshotRef: input.snapshotRef,
+            relativePath: completeRead.relativePath,
+            omitted: false,
+            binary: false,
+            truncated: false,
+            totalBytes: canonicalTotalBytes,
+            canonicalContentSha256,
+            canonicalTotalBytes,
+            inspectionComplete: false,
+            reason: "unsupported_text_encoding",
+            inspectionReceiptId: receipt.id,
+          };
         }
-        const wasRedacted = redactionCount > 0;
-        const rawSliceSha256 = createHash("sha256").update(rawContent).digest("hex");
-        const externalSliceSha256 = createHash("sha256").update(redacted).digest("hex");
+        const fullRedacted = redactCloudTextWithMeta(canonicalText);
+        const wasRedacted = fullRedacted.redactionCount > 0;
+        const externalBuf = wasRedacted ? Buffer.from(fullRedacted.text, "utf8") : canonicalBuf;
+        const externalTotalBytes = externalBuf.byteLength;
+        const externalContentSha256 = wasRedacted
+          ? createHash("sha256").update(externalBuf).digest("hex")
+          : canonicalContentSha256;
+
+        const requestedOffset = Math.max(0, input.offset ?? 0);
+        const requestedLimit = input.limit !== undefined ? Math.max(1, Math.min(input.limit, 200_000)) : undefined;
+        const page = sliceUtf8BytesSafe(externalBuf, requestedOffset, requestedLimit);
+        const isPartial = page.truncated || page.offsetBytes > 0;
 
         const receipt = recordReceipt({
           invocationId: inv.id,
@@ -744,14 +874,15 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
           enrollmentGeneration: auth.enrollment.generation,
           inspectionKind: "snapshot_file",
           packetRepresentation: "cloud_redacted_external",
-          packetSha256: rawSliceSha256,
-          externalPacketSha256: externalSliceSha256,
+          packetSha256: canonicalContentSha256,
+          externalPacketSha256: externalContentSha256,
           cloudEgressPolicyVersion: egressPolicy.version,
+          cloudEgressPolicySha256: egressPolicy.policySha256,
           snapshotRef: input.snapshotRef,
-          relativePath: readResult.relativePath,
-          byteOffset: offset,
-          byteLength,
-          totalBytes: readResult.totalBytes,
+          relativePath: completeRead.relativePath,
+          byteOffset: page.offsetBytes,
+          byteLength: page.returnedBytes,
+          totalBytes: canonicalTotalBytes,
           omitted: wasRedacted,
           incomplete: wasRedacted || isPartial,
           ...(wasRedacted
@@ -761,30 +892,39 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
               : {}),
         });
 
-        // Compute merged range coverage for this file across all non-omitted reads in this claim generation.
+        // Compute merged UTF-8 byte-range coverage for this file across all non-omitted
+        // reads in this claim generation under the current effective egress policy.
         const claimReceipts = listReceiptsForClaim(inv.id, inv.claimGeneration)
           .filter((r) =>
             r.inspectionKind === "snapshot_file"
-            && r.relativePath === readResult.relativePath
+            && r.relativePath === completeRead.relativePath
             && r.snapshotRef === input.snapshotRef
-            && r.reason !== "snapshot_read_failed",
+            && r.reason !== "snapshot_read_failed"
+            && (!r.cloudEgressPolicySha256 || r.cloudEgressPolicySha256 === egressPolicy.policySha256),
           );
         const anyOmittedForFile = wasRedacted || claimReceipts.some((r) => r.omitted);
         const fileRanges = claimReceipts
           .filter((r) => r.byteOffset !== undefined && r.byteLength !== undefined && !r.omitted)
           .map((r) => ({ offset: r.byteOffset!, length: r.byteLength! }));
-        const fullyCovered = !anyOmittedForFile && isByteRangeFullyCovered(fileRanges, readResult.totalBytes);
+        const fullyCovered = !anyOmittedForFile && isByteRangeFullyCovered(fileRanges, canonicalTotalBytes);
 
         return {
           ok: true,
           snapshotRef: input.snapshotRef,
-          relativePath: readResult.relativePath,
+          relativePath: completeRead.relativePath,
           omitted: wasRedacted,
           binary: false,
-          truncated: readResult.truncated,
-          totalBytes: readResult.totalBytes,
+          truncated: page.truncated,
+          totalBytes: canonicalTotalBytes,
+          canonicalContentSha256,
+          canonicalTotalBytes,
+          externalContentSha256,
+          externalTotalBytes,
+          offsetBytes: page.offsetBytes,
+          returnedBytes: page.returnedBytes,
+          ...(page.nextOffsetBytes !== undefined ? { nextOffsetBytes: page.nextOffsetBytes } : {}),
           inspectionComplete: fullyCovered,
-          content: redacted,
+          content: page.content,
           ...(wasRedacted ? { reason: "secret_values_redacted" } : {}),
           inspectionReceiptId: receipt.id,
         };
@@ -836,16 +976,18 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
       const inv = invocations.get(input.invocationId);
       let persistedManifest: import("./inspection-manifest.js").ReviewInspectionManifest | undefined;
       if (inv?.inspectionManifestJson) {
-        try {
-          persistedManifest = JSON.parse(inv.inspectionManifestJson) as import("./inspection-manifest.js").ReviewInspectionManifest;
-        } catch {
-          return { complete: false, reason: "Automated approval denied: persisted inspection manifest is corrupted." };
+        const parsed = parseReviewInspectionManifest(inv.inspectionManifestJson);
+        if (!parsed.ok) {
+          return { complete: false, reason: `Automated approval denied: ${parsed.reason}` };
         }
+        persistedManifest = parsed.manifest;
       }
       const receipts = listReceiptsForClaim(input.invocationId, input.claimGeneration);
       return evaluateCanonicalInspectionEvidence({
         receipts,
         manifest: persistedManifest,
+        requiresImmutableInspectionManifest: Boolean(inv?.requiresImmutableInspectionManifest),
+        db: deps.db,
         expectedPacketSha256: input.expectedPacketSha256,
         expectedManifestSha256: inv?.inspectionManifestSha256,
         expectedSnapshotRef: input.expectedSnapshotRef,

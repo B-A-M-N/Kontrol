@@ -8,10 +8,13 @@ import {
   type QualificationReceipt,
 } from "./runtime-receipts.js";
 import {
+  resolveExternalReviewerQualificationSubject,
   type ReviewedTaskExecutionMode,
 } from "./runtime-qualification.js";
 import { normalizeQualificationContext } from "./qualification-context.js";
 import {
+  AmbiguousQualificationTargetError,
+  resolveExternalQualificationTarget,
   resolveQualificationSubject,
   resolveWebUiSubjectMaterialForContext,
 } from "./subject-resolver.js";
@@ -308,6 +311,29 @@ export function evaluateOperationalQualification(
       if (kind === "workspace_app_human_control") return true;
       if (kind === "webui_round_trip") return Boolean(defaultWebuiSubject.browserProfileId);
       if (kind === "persistent_review_loop") return Boolean(defaultWebuiSubject.browserProfileId) && aliveWorkers.length > 0;
+      if (kind === "external_reviewer_round_trip") {
+        // K-WAKE-R8-012: Explicit availability check separating target/transport/worker
+        // readiness from qualification receipt status!
+        const target = resolveExternalQualificationTarget({
+          db: input.db,
+          context: qualContext,
+          candidateWorkspaceSessionId: qualContext.workspaceSessionId,
+        });
+        if (target.status !== "resolved") return false;
+        const resolved = resolveExternalReviewerQualificationSubject(input.db.sqlite, {
+          buildId,
+          toolSurfaceVersion,
+          enrollmentId: target.enrollmentId,
+          stateDir: qualContext.stateDir,
+          protocol: target.protocol,
+          subscriptionId: target.subscriptionId,
+        });
+        if (!resolved.ok) return false;
+        if (input.targetAgentName) {
+          return aliveWorkers.some((a) => a.name === input.targetAgentName || a.id === input.targetAgentName);
+        }
+        return aliveWorkers.length > 0;
+      }
       if (
         kind === "native_surface_round_trip"
         || kind === "reviewed_task_real_agent"
@@ -377,7 +403,21 @@ export function evaluateOperationalQualification(
         ? allPrior.filter((r) => (r.provider ?? "chatgpt").trim().toLowerCase() === requestedWebUiProvider)
         : allPrior;
       const priorAnyProvider = allPrior;
-      const resolvedSubject = resolveSubjectFor(kind, prior[0]);
+      let resolvedSubject: ReturnType<typeof resolveSubjectFor>;
+      try {
+        resolvedSubject = resolveSubjectFor(kind, prior[0]);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const isAmbiguous = error instanceof AmbiguousQualificationTargetError;
+        return {
+          kind,
+          required,
+          state: required ? "missing" : "unavailable",
+          availableToExecute: false,
+          expectedSubjectFingerprint: "",
+          reason: isAmbiguous ? msg : `qualification target unresolved: ${msg}`,
+        };
+      }
       const expectedSubjectFingerprint = resolvedSubject.expectedSubjectFingerprint;
       const subjectMaterial = resolvedSubject.subjectMaterial;
       const driftReason = crossGenerationDriftFor(kind, prior[0]);

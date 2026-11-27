@@ -71,8 +71,9 @@ export function redactString(text: string): string {
     result = result.replace(pattern, replacement);
   }
   // key=value / key: value forms where the key looks sensitive
+  // Use a non-identifier lookbehind so long unbroken identifier runs cannot cause O(N^2) backtracking.
   result = result.replace(
-    /([A-Za-z0-9_\-]*(?:token|secret|password|credential|private[_\-]?key|api[_\-]?key)[a-z0-9_\-]*)\s*[=:]\s*("[^"]*"|'[^']*'|[^\s&"'`]+)/gi,
+    /(?<![A-Za-z0-9_\-])([A-Za-z0-9_\-]*(?:token|secret|password|credential|private[_\-]?key|api[_\-]?key)[a-z0-9_\-]*)\s*[=:]\s*("[^"]*"|'[^']*'|[^\s&"'`]+)/gi,
     (_match, key: string) => `${key}=${REDACTED}`,
   );
   // Control-plane namespaces never belong in telemetry values.
@@ -109,9 +110,9 @@ export function redactStringWithMeta(text: string): { text: string } & Redaction
     }
   }
 
-  // key=value forms
+  // key=value forms (non-identifier lookbehind prevents O(N^2) backtracking on long lines)
   const after1 = result.replace(
-    /([A-Za-z0-9_\-]*(?:token|secret|password|credential|private[_\-]?key|api[_\-]?key)[a-z0-9_\-]*)\s*[=:]\s*("[^"]*"|'[^']*'|[^\s&"'`]+)/gi,
+    /(?<![A-Za-z0-9_\-])([A-Za-z0-9_\-]*(?:token|secret|password|credential|private[_\-]?key|api[_\-]?key)[a-z0-9_\-]*)\s*[=:]\s*("[^"]*"|'[^']*'|[^\s&"'`]+)/gi,
     (_match, key: string) => `${key}=${REDACTED}`,
   );
   if (after1 !== result) { redactionCount += 1; redactionClassSet.add("key_value"); result = after1; }

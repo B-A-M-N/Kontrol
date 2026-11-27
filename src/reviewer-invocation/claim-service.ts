@@ -30,12 +30,14 @@ export interface ClaimServiceDeps {
   db: DatabaseHandle;
   reviewRoutes?: ReviewRouteStore;
   workspaces?: WorkspaceRegistry;
+  extraProtectedPaths?: readonly string[];
 }
 
 export interface ClaimInvocationResult {
   ok: true;
   status: "claimed" | "no_pending_review" | "pickup_scan_incomplete" | "already_settled";
   continuationAvailable?: boolean;
+  continuationToken?: string;
   recoveredFromIdempotency?: boolean;
   invocation?: ReviewerInvocation;
   fencingToken?: string;
@@ -119,6 +121,7 @@ export function createInvocationClaimService(deps: ClaimServiceDeps) {
       invocationId?: string;
       clientMutationId?: string;
       leaseMs?: number;
+      continuationToken?: string;
       now?: Date;
     }): ClaimInvocationResult | ClaimServiceError {
       const now = input.now ?? new Date();
@@ -221,7 +224,7 @@ export function createInvocationClaimService(deps: ClaimServiceDeps) {
               }
               const handoff = liveInv.handoffId ? deps.reviewRoutes?.getHandoffById(liveInv.handoffId) : undefined;
               const projected = liveInv.resourceKind === "review"
-                ? projectExternalReviewPacket(deps.reviewRoutes, liveInv.handoffId)
+                ? projectExternalReviewPacket(deps.reviewRoutes, liveInv.handoffId, deps.extraProtectedPaths)
                 : undefined;
               return {
                 ok: true,
@@ -247,6 +250,7 @@ export function createInvocationClaimService(deps: ClaimServiceDeps) {
             principalId: auth.principalId,
             invocationId: input.invocationId,
             leaseMs: input.leaseMs,
+            continuationToken: input.continuationToken,
             projectKeysByWorkspace: (wsId) => resolveWorkspaceProjectKeys(deps.workspaces, wsId),
             now,
           });
@@ -255,7 +259,12 @@ export function createInvocationClaimService(deps: ClaimServiceDeps) {
               return { ok: true, status: "no_pending_review" };
             }
             if (claimed.reason === "pickup_scan_incomplete") {
-              return { ok: true, status: "pickup_scan_incomplete", continuationAvailable: true };
+              return {
+                ok: true,
+                status: "pickup_scan_incomplete",
+                continuationAvailable: true,
+                ...(claimed.continuationToken ? { continuationToken: claimed.continuationToken } : {}),
+              };
             }
             return {
               ok: false,
@@ -303,7 +312,7 @@ export function createInvocationClaimService(deps: ClaimServiceDeps) {
           }
 
           const projected = inv.resourceKind === "review"
-            ? projectExternalReviewPacket(deps.reviewRoutes, inv.handoffId)
+            ? projectExternalReviewPacket(deps.reviewRoutes, inv.handoffId, deps.extraProtectedPaths)
             : undefined;
 
           const result: ClaimInvocationResult = {
@@ -405,7 +414,7 @@ export function createInvocationClaimService(deps: ClaimServiceDeps) {
           if (handoff.claimedByPrincipalId !== auth.principalId || handoff.claimedByOwnerContextId !== ownerCtx) {
             throw new Error("Canonical review handoff claim is owned by a different reviewer.");
           }
-          const nextMs = Math.max(60_000, Date.parse(renewed.claimLeaseExpiresAt) - now.getTime());
+          const nextMs = Math.max(1_000, Date.parse(renewed.claimLeaseExpiresAt) - now.getTime());
           deps.reviewRoutes.renewHandoffClaim({
             handoffId: handoff.id,
             expectedRevision: handoff.revision,

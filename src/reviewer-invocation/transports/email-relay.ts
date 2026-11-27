@@ -21,6 +21,7 @@ export type EmailSender = (message: {
   subject: string;
   body: string;
   metadata: Record<string, unknown>;
+  beforeSend?: () => { ok: true } | { ok: false; code: string; reason: string };
 }) => Promise<EmailSendResult | { deliveryId?: string }>;
 
 /** Production HTTP email-service API sender (e.g. Resend/Postmark/relay endpoint). */
@@ -56,6 +57,7 @@ export function createHttpEmailSender(deps: {
         text: message.body,
       }),
       fetchImpl: deps.fetchImpl,
+      beforeSend: message.beforeSend,
     });
     if (!res.ok) {
       return { ok: false, ambiguous: Boolean(res.ambiguous), retryable: !res.ambiguous, reason: res.reason };
@@ -84,7 +86,7 @@ export function createEmailRelayTransport(deps: {
 }): ReviewerTransportAdapter {
   return {
     transport: "email_relay",
-    async dispatch(invocation): Promise<TransportDispatchOutcome> {
+    async dispatch(invocation, context): Promise<TransportDispatchOutcome> {
       const timestamp = new Date().toISOString();
       const eventType = eventTypeForProtocol(invocation.protocol);
       const metadata = buildMetadataOnlyEventPayload(eventType, invocation);
@@ -94,6 +96,7 @@ export function createEmailRelayTransport(deps: {
           subject: `[Kontrol] ${eventType} (${invocation.id})`,
           body: `Kontrol external reviewer invocation ready.\ninvocationId=${invocation.id}\nworkspaceId=${invocation.workspaceSessionId}\nprotocol=${invocation.protocol}`,
           metadata,
+          beforeSend: context?.revalidateAuthority,
         });
         if ("ok" in raw && raw.ok === false) {
           if (raw.ambiguous) {

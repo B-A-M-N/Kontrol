@@ -188,6 +188,11 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 145, name: "federated-participants-and-delegation" },
       { version: 146, name: "federation-execution-and-qualification-durability" },
       { version: 147, name: "participant-execution-authority-and-qualification-phases" },
+      { version: 148, name: "external-reviewer-invocations-and-mcp-events" },
+      { version: 149, name: "external-reviewer-invocation-hardening" },
+      { version: 150, name: "external-reviewer-inspection-manifest-and-dispatch-generations" },
+      { version: 151, name: "external-reviewer-egress-policy-sha-and-mandatory-manifest" },
+      { version: 152, name: "external-execution-observations-table" },
     ]);
   } finally {
     database.close();

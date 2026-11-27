@@ -242,6 +242,8 @@ export interface ReviewWorkflowDeps {
   interruptWorkSessionForCorrection?: (workSessionId: string) => Promise<void>;
   reviewBrowserJobs?: ReviewerJobStore;
   onBrowserTargetsSettled?: (targets: Array<{ profileId: string; targetId: string }>) => Promise<void>;
+  /** Canonical server-owned cloud egress extraProtectedPaths authority (K-WAKE-R8-007). */
+  extraProtectedPaths?: readonly string[];
 }
 
 export const VALID_ACTION_CLASSES = [

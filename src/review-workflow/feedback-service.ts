@@ -81,7 +81,8 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
       // AND exact canonical resource binding INSIDE the SQLite commit transaction.
       if (input.invocationSettlement) {
         settledInvocation = settleInvocationInFeedbackTx({
-          db, reviewRoutes, workspaces, invocationSettlement: input.invocationSettlement,
+          db, reviewRoutes, workspaces, extraProtectedPaths: deps.extraProtectedPaths,
+          invocationSettlement: input.invocationSettlement,
           reviewerPrincipalId: input.reviewerPrincipalId, sessionId: input.sessionId,
           submissionId: input.submissionId, reviewEpoch: currentPending.reviewEpoch, verdict: input.verdict, validatedClaim,
         });

@@ -22,7 +22,7 @@ export function createMcpEventsTransport(deps: {
 }): ReviewerTransportAdapter {
   return {
     transport: "mcp_events",
-    async dispatch(invocation): Promise<TransportDispatchOutcome> {
+    async dispatch(invocation, context): Promise<TransportDispatchOutcome> {
       const eventType = eventTypeForProtocol(invocation.protocol);
       const subs = deps.subscriptions.findMatchingSubscriptions(eventType, invocation);
       if (subs.length === 0) {
@@ -87,9 +87,29 @@ export function createMcpEventsTransport(deps: {
           },
           body,
           fetchImpl: deps.fetchImpl,
+          beforeSend: context?.revalidateAuthority,
         });
 
         if (!res.ok) {
+          if (
+            res.code === "dispatch_authority_changed"
+            || res.code.endsWith("_before_dispatch")
+          ) {
+            deps.subscriptions.recordRecipientDelivery({
+              invocationId: invocation.id,
+              subscriptionId: sub.id,
+              eventId,
+              eventType,
+              state: "failed",
+              errorCode: res.code,
+              errorReason: res.reason,
+            });
+            return {
+              status: "blocked_auth",
+              code: res.code,
+              reason: res.reason,
+            };
+          }
           if (res.ambiguous) {
             uncertainCount++;
             lastError = res.reason;

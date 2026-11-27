@@ -251,6 +251,7 @@ export interface ReviewerInvocation {
   packetSha256?: string;
   inspectionManifestJson?: string;
   inspectionManifestSha256?: string;
+  requiresImmutableInspectionManifest?: boolean;
   protocol: ReviewerInvocationProtocol;
   purpose: ReviewerInvocationPurpose;
   enrollmentId?: string;

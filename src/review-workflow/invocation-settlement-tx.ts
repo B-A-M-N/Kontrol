@@ -15,6 +15,7 @@ import { authorizeReviewerInvocationOperation } from "../reviewer-invocation/aut
 import {
   evaluateCanonicalInspectionEvidence,
   loadClaimInspectionEvidence,
+  parseReviewInspectionManifest,
 } from "../reviewer-invocation/inspection-manifest.js";
 import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
 import type { InvocationSettlementReceipt } from "../reviewer-invocation/types.js";
@@ -32,6 +33,7 @@ export function settleInvocationInFeedbackTx(input: {
   db: DatabaseHandle;
   reviewRoutes?: ReviewRouteStore;
   workspaces?: WorkspaceRegistry;
+  extraProtectedPaths?: readonly string[];
   invocationSettlement: InvocationSettlementContext;
   reviewerPrincipalId?: string;
   sessionId: string;
@@ -126,15 +128,15 @@ export function settleInvocationInFeedbackTx(input: {
   if (input.verdict === "approve") {
     let persistedManifest: import("../reviewer-invocation/inspection-manifest.js").ReviewInspectionManifest | undefined;
     if (liveInv.inspectionManifestJson) {
-      try {
-        persistedManifest = JSON.parse(liveInv.inspectionManifestJson) as import("../reviewer-invocation/inspection-manifest.js").ReviewInspectionManifest;
-      } catch {
+      const parsed = parseReviewInspectionManifest(liveInv.inspectionManifestJson);
+      if (!parsed.ok) {
         throw new WorkflowError(
-          "Automated approval rejected at commit: persisted inspection manifest is corrupted.",
+          `Automated approval rejected at commit: ${parsed.reason}`,
           "conflict",
           409,
         );
       }
+      persistedManifest = parsed.manifest;
     }
     const receipts = loadClaimInspectionEvidence(
       db,
@@ -142,9 +144,14 @@ export function settleInvocationInFeedbackTx(input: {
       liveInv.claimGeneration,
       liveAuth.enrollment.generation,
     );
+    // K-WAKE-R8-007: Prefer canonical server egress policy injected into the
+    // feedback transaction composition over incidental caller-supplied context.
+    const effectiveExtraProtectedPaths = input.extraProtectedPaths ?? invCtx.extraProtectedPaths;
     const evaluated = evaluateCanonicalInspectionEvidence({
       receipts,
       manifest: persistedManifest,
+      requiresImmutableInspectionManifest: Boolean(liveInv.requiresImmutableInspectionManifest),
+      db,
       expectedPacketSha256: invCtx.packetSha256,
       expectedManifestSha256: liveInv.inspectionManifestSha256 ?? invCtx.inspectionManifestSha256,
       expectedSnapshotRef: invCtx.expectedSnapshotRef,
@@ -153,7 +160,7 @@ export function settleInvocationInFeedbackTx(input: {
       changedFilePaths: invCtx.changedFilePaths,
       uncoveredPaths: invCtx.uncoveredPaths,
       requiredSnapshotFiles: invCtx.requiredSnapshotFiles,
-      extraProtectedPaths: invCtx.extraProtectedPaths,
+      extraProtectedPaths: effectiveExtraProtectedPaths,
     });
     if (!evaluated.complete) {
       throw new WorkflowError(

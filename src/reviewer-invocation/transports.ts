@@ -12,10 +12,36 @@ import type {
   ReviewerTransport,
 } from "./types.js";
 
+export interface DispatchAuthoritySnapshot {
+  invocationId: string;
+  enrollmentId?: string;
+  enrollmentGeneration?: number;
+  routeEpoch: number;
+  transportConfigId?: string;
+  transportConfigRevision?: string;
+  credentialRefId?: string;
+  credentialGeneration?: number;
+  destinationPolicySha256?: string;
+}
+
+export type DispatchAuthorityValidator = (prepared?: {
+  credentialRefId?: string;
+  credentialGeneration?: number;
+}) =>
+  | { ok: true }
+  | { ok: false; code: string; reason: string };
+
 export interface TransportDispatchContext {
   attemptId: string;
   attemptNumber: number;
   dispatchIdempotencyKey: string;
+  authoritySnapshot?: DispatchAuthoritySnapshot;
+  /**
+   * K-WAKE-R8-013 & K-WAKE-R9-011..013: Synchronous final authority
+   * revalidation AND durable send-boundary commit invoked immediately before
+   * initiating the actual outbound network call.
+   */
+  revalidateAuthority?: DispatchAuthorityValidator;
 }
 
 export type TransportDispatchOutcome =

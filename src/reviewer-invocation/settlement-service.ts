@@ -72,6 +72,7 @@ export interface SettlementServiceDeps {
   modelDecisions?: SupervisorModelDecisionStore;
   onSupervisorDecisionCommitted?: (workSessionId: string) => void;
   eventStore?: EventStore;
+  extraProtectedPaths?: readonly string[];
 }
 
 export function createInvocationSettlementService(deps: SettlementServiceDeps) {
@@ -287,6 +288,7 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
             expectedSnapshotRef,
             expectedDiffSha256: latest.diffSha256,
             requiresSubmissionDiff: requiresDiff,
+            extraProtectedPaths: deps.extraProtectedPaths,
           },
         });
         const receipt = result.settlementReceipt ?? invocations.getSettlementReceipt(inv.id);

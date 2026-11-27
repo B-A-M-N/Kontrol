@@ -16,6 +16,8 @@ export interface HttpsWebhookTarget {
   endpointUrl: string;
   authHeader: string;
   providerAdapterId?: "claude_routines" | "chatgpt_workspace_agents" | "generic_webhook" | string;
+  credentialRefId?: string;
+  credentialGeneration?: number;
 }
 
 function parseProviderReceipt(
@@ -54,14 +56,14 @@ export function createHttpsWebhookTransport(deps: {
   allowedHosts: readonly string[];
   allowLoopbackHttp?: boolean;
   resolveAuthHeader?: () => string | undefined;
-  resolveTarget?: (invocation: ReviewerInvocation) => HttpsWebhookTarget | undefined;
+  resolveTarget?: (invocation: ReviewerInvocation) => HttpsWebhookTarget | undefined | Promise<HttpsWebhookTarget | undefined>;
   fetchImpl?: typeof fetch;
 }): ReviewerTransportAdapter {
   return {
     transport: "https_webhook",
     async dispatch(invocation, context?: TransportDispatchContext): Promise<TransportDispatchOutcome> {
       const target: HttpsWebhookTarget | undefined = deps.resolveTarget
-        ? deps.resolveTarget(invocation)
+        ? await deps.resolveTarget(invocation)
         : (deps.endpointUrl && deps.resolveAuthHeader?.()
             ? { endpointUrl: deps.endpointUrl, authHeader: deps.resolveAuthHeader()! }
             : undefined);
@@ -93,9 +95,28 @@ export function createHttpsWebhookTransport(deps: {
         },
         body,
         fetchImpl: deps.fetchImpl,
+        beforeSend: context?.revalidateAuthority
+          ? () => context.revalidateAuthority!({
+              ...(target.credentialRefId ? { credentialRefId: target.credentialRefId } : {}),
+              ...(target.credentialGeneration !== undefined ? { credentialGeneration: target.credentialGeneration } : {}),
+            })
+          : undefined,
       });
 
       if (!res.ok) {
+        if (
+          res.code === "dispatch_authority_changed"
+          || res.code === "dispatch_credential_rotated"
+          || res.code === "invocation_no_longer_dispatchable"
+          || res.code === "invocation_route_epoch_changed"
+          || res.code.endsWith("_before_dispatch")
+        ) {
+          return {
+            status: "blocked_auth",
+            code: res.code,
+            reason: res.reason,
+          };
+        }
         if (res.ambiguous) {
           return {
             status: "uncertain",

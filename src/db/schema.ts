@@ -1828,6 +1828,7 @@ export const reviewerInvocations = sqliteTable("reviewer_invocations", {
   packetSha256: text("packet_sha256"),
   inspectionManifestJson: text("inspection_manifest_json"),
   inspectionManifestSha256: text("inspection_manifest_sha256"),
+  requiresImmutableInspectionManifest: integer("requires_immutable_inspection_manifest").notNull().default(0),
   protocol: text("protocol").notNull().default("kontrol.review-browser-prompt.v1"),
   purpose: text("purpose").notNull().default("review_loop"),
   enrollmentId: text("enrollment_id"),
@@ -1940,6 +1941,7 @@ export const reviewerInvocationInspections = sqliteTable("reviewer_invocation_in
   packetSha256: text("packet_sha256"),
   externalPacketSha256: text("external_packet_sha256"),
   cloudEgressPolicyVersion: text("cloud_egress_policy_version"),
+  cloudEgressPolicySha256: text("cloud_egress_policy_sha256"),
   snapshotRef: text("snapshot_ref"),
   relativePath: text("relative_path"),
   byteOffset: integer("byte_offset"),
@@ -1951,6 +1953,27 @@ export const reviewerInvocationInspections = sqliteTable("reviewer_invocation_in
   createdAt: text("created_at").notNull(),
 }, (table) => [
   index("reviewer_inv_inspections_inv_gen_idx").on(table.invocationId, table.claimGeneration),
+]);
+
+/** Server-owned authenticated external execution observations (K-WAKE-R9-001 & R9-002). */
+export const externalExecutionObservations = sqliteTable("external_execution_observations", {
+  id: text("id").primaryKey(),
+  qualificationWindowId: text("qualification_window_id").notNull(),
+  buildId: text("build_id").notNull(),
+  enrollmentId: text("enrollment_id").notNull(),
+  enrollmentGeneration: integer("enrollment_generation").notNull(),
+  invocationId: text("invocation_id").notNull(),
+  authenticatedObserverId: text("authenticated_observer_id").notNull(),
+  observedExecutionStartedAt: text("observed_execution_started_at").notNull(),
+  observedInvocationClaimedAt: text("observed_invocation_claimed_at").notNull(),
+  observationKind: text("observation_kind", { enum: ["provider_attested", "operator_controlled"] }).notNull(),
+  evidenceStage: text("evidence_stage").notNull(),
+  externalExecutionId: text("external_execution_id"),
+  notes: text("notes"),
+  createdAt: text("created_at").notNull(),
+}, (table) => [
+  index("ext_exec_obs_inv_idx").on(table.invocationId, table.enrollmentId, table.enrollmentGeneration),
+  index("ext_exec_obs_window_idx").on(table.qualificationWindowId, table.buildId),
 ]);
 
 /** Pre-transmission durable outbound dispatch attempts (K-WAKE-R2-009). */

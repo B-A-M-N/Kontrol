@@ -71,6 +71,7 @@ function rowToInvocation(row: ReviewerInvocationRow): ReviewerInvocation {
     ...(row.packetSha256 ? { packetSha256: row.packetSha256 } : {}),
     ...(row.inspectionManifestJson ? { inspectionManifestJson: row.inspectionManifestJson } : {}),
     ...(row.inspectionManifestSha256 ? { inspectionManifestSha256: row.inspectionManifestSha256 } : {}),
+    ...(row.requiresImmutableInspectionManifest ? { requiresImmutableInspectionManifest: true } : {}),
     protocol: row.protocol as ReviewerInvocationProtocol,
     purpose: row.purpose as ReviewerInvocationPurpose,
     ...(row.enrollmentId ? { enrollmentId: row.enrollmentId } : {}),
@@ -182,6 +183,86 @@ export function computeClampedLeaseExpiry(input: {
   return new Date(Math.min(...candidates)).toISOString();
 }
 
+/**
+ * K-WAKE-R8-014: Opaque, installation-bound continuation token for bounded
+ * pickup scans so >500 older ineligible invocations never starve an eligible
+ * invocation.
+ */
+export function encodePickupContinuationToken(
+  enrollmentId: string,
+  cursorCreatedAt: string,
+  cursorId: string,
+): string {
+  return Buffer.from(
+    JSON.stringify({ v: 1, enrollmentId, cursorCreatedAt, cursorId }),
+    "utf8",
+  ).toString("base64url");
+}
+
+export function decodePickupContinuationToken(
+  token: string,
+  expectedEnrollmentId: string,
+): { cursorCreatedAt: string; cursorId: string } | undefined {
+  try {
+    const parsed = JSON.parse(Buffer.from(token, "base64url").toString("utf8")) as {
+      v?: unknown;
+      enrollmentId?: unknown;
+      cursorCreatedAt?: unknown;
+      cursorId?: unknown;
+    };
+    if (
+      parsed.v !== 1
+      || parsed.enrollmentId !== expectedEnrollmentId
+      || typeof parsed.cursorCreatedAt !== "string"
+      || typeof parsed.cursorId !== "string"
+      || !parsed.cursorCreatedAt
+      || !parsed.cursorId
+    ) {
+      return undefined;
+    }
+    return { cursorCreatedAt: parsed.cursorCreatedAt, cursorId: parsed.cursorId };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * K-WAKE-R8-015: Single shared canonical lease-bound resolver used by BOTH
+ * initial claim acquisition AND claim renewal so `work_sessions.root_deadline_at`,
+ * `enrollment.expiresAt`, and `invocation.maxLifetimeAt` are always enforced
+ * identically.
+ */
+export function resolveCanonicalInvocationLeaseBounds(input: {
+  db: DatabaseHandle;
+  workSessionId: string;
+  enrollmentExpiresAt?: string;
+  invocationMaxLifetimeAt?: string;
+  workSessionDeadlineAt?: string;
+}): {
+  enrollmentExpiresAt?: string;
+  invocationMaxLifetimeAt?: string;
+  workSessionDeadlineAt?: string;
+} {
+  let workSessionDeadlineAt = input.workSessionDeadlineAt;
+  if (!workSessionDeadlineAt) {
+    try {
+      const wsRow = input.db.sqlite.prepare(
+        "select root_deadline_at as rootDeadlineAt from work_sessions where id = ? limit 1",
+      ).get(input.workSessionId) as { rootDeadlineAt?: string | null } | undefined;
+      if (wsRow?.rootDeadlineAt) {
+        workSessionDeadlineAt = wsRow.rootDeadlineAt;
+      }
+    } catch {
+      // minimal fixture without work_sessions.root_deadline_at
+    }
+  }
+  return {
+    ...(input.enrollmentExpiresAt ? { enrollmentExpiresAt: input.enrollmentExpiresAt } : {}),
+    ...(input.invocationMaxLifetimeAt ? { invocationMaxLifetimeAt: input.invocationMaxLifetimeAt } : {}),
+    ...(workSessionDeadlineAt ? { workSessionDeadlineAt } : {}),
+  };
+}
+
 export interface CreateInvocationInput {
   id?: string;
   routeId: string;
@@ -197,6 +278,7 @@ export interface CreateInvocationInput {
   packetSha256?: string;
   inspectionManifestJson?: string;
   inspectionManifestSha256?: string;
+  requiresImmutableInspectionManifest?: boolean;
   protocol?: ReviewerInvocationProtocol;
   purpose?: ReviewerInvocationPurpose;
   enrollmentId?: string;
@@ -271,6 +353,8 @@ export class ReviewerInvocationStore {
         packetSha256: input.packetSha256 ?? null,
         inspectionManifestJson: input.inspectionManifestJson ?? null,
         inspectionManifestSha256: input.inspectionManifestSha256 ?? null,
+        requiresImmutableInspectionManifest:
+          (input.requiresImmutableInspectionManifest ?? Boolean(input.inspectionManifestJson)) ? 1 : 0,
         protocol,
         purpose: input.purpose ?? "review_loop",
         enrollmentId: input.enrollmentId ?? null,
@@ -445,12 +529,26 @@ export class ReviewerInvocationStore {
     principalId: string;
     invocationId?: string;
     leaseMs?: number;
+    continuationToken?: string;
     workSessionDeadlineAt?: string;
     projectKeysByWorkspace?: (workspaceId: string) => string[];
     now?: Date;
   }):
     | { claimed: true; invocation: ReviewerInvocation; fencingToken: string }
-    | { claimed: false; reason: "no_pending_review" | "pickup_scan_incomplete" | "not_found" | "already_claimed" | "scope_forbidden" | "terminal" | "lifetime_exceeded"; continuationAvailable?: boolean } {
+    | {
+        claimed: false;
+        reason:
+          | "no_pending_review"
+          | "pickup_scan_incomplete"
+          | "invalid_continuation_token"
+          | "not_found"
+          | "already_claimed"
+          | "scope_forbidden"
+          | "terminal"
+          | "lifetime_exceeded";
+        continuationAvailable?: boolean;
+        continuationToken?: string;
+      } {
     const now = input.now ?? new Date();
     const nowIso = now.toISOString();
 
@@ -499,9 +597,18 @@ export class ReviewerInvocationStore {
 
         let cursorCreatedAt = "";
         let cursorId = "";
+        if (input.continuationToken) {
+          const decoded = decodePickupContinuationToken(input.continuationToken, input.enrollment.id);
+          if (!decoded) {
+            return { claimed: false as const, reason: "invalid_continuation_token" as const };
+          }
+          cursorCreatedAt = decoded.cursorCreatedAt;
+          cursorId = decoded.cursorId;
+        }
         const PAGE_SIZE = 50;
         const MAX_PAGES = 10;
         let scanTruncated = false;
+        let lastCursor: { createdAt: string; id: string } | undefined;
         for (let page = 0; page < MAX_PAGES && !target; page++) {
           const rows = this.db.sqlite.prepare(`
             select i.id, i.created_at as createdAt
@@ -546,44 +653,48 @@ export class ReviewerInvocationStore {
             break;
           }
           if (rows.length < PAGE_SIZE) break;
+          const last = rows[rows.length - 1]!;
+          lastCursor = { createdAt: last.createdAt, id: last.id };
           if (page === MAX_PAGES - 1 && !target) {
             scanTruncated = true;
             break;
           }
-          const last = rows[rows.length - 1]!;
           cursorCreatedAt = last.createdAt;
           cursorId = last.id;
         }
         if (!target) {
-          if (scanTruncated) {
-            return { claimed: false as const, reason: "pickup_scan_incomplete" as const, continuationAvailable: true };
+          if (scanTruncated && lastCursor) {
+            return {
+              claimed: false as const,
+              reason: "pickup_scan_incomplete" as const,
+              continuationAvailable: true,
+              continuationToken: encodePickupContinuationToken(
+                input.enrollment.id,
+                lastCursor.createdAt,
+                lastCursor.id,
+              ),
+            };
           }
           return { claimed: false as const, reason: "no_pending_review" as const };
         }
       }
 
-      // K-WAKE-R7-013: Clamp claim lease to the authoritative work-session deadline
-      // (`work_sessions.root_deadline_at`) when applicable!
-      let effectiveWorkSessionDeadlineAt = input.workSessionDeadlineAt;
-      if (!effectiveWorkSessionDeadlineAt) {
-        try {
-          const wsRow = this.db.sqlite.prepare(
-            "select root_deadline_at as rootDeadlineAt from work_sessions where id = ? limit 1",
-          ).get(target.workSessionId) as { rootDeadlineAt?: string | null } | undefined;
-          if (wsRow?.rootDeadlineAt) {
-            effectiveWorkSessionDeadlineAt = wsRow.rootDeadlineAt;
-          }
-        } catch {
-          // minimal fixture without work_sessions.root_deadline_at
-        }
-      }
+      // K-WAKE-R7-013 & K-WAKE-R8-015: Resolve canonical lease bounds (including
+      // `work_sessions.root_deadline_at`) via the single shared helper!
+      const leaseBounds = resolveCanonicalInvocationLeaseBounds({
+        db: this.db,
+        workSessionId: target.workSessionId,
+        enrollmentExpiresAt: input.enrollment.expiresAt,
+        invocationMaxLifetimeAt: target.maxLifetimeAt,
+        workSessionDeadlineAt: input.workSessionDeadlineAt,
+      });
 
       const leaseExpiresAt = computeClampedLeaseExpiry({
         now,
         requestedLeaseMs: input.leaseMs,
-        enrollmentExpiresAt: input.enrollment.expiresAt,
-        invocationMaxLifetimeAt: target.maxLifetimeAt,
-        workSessionDeadlineAt: effectiveWorkSessionDeadlineAt,
+        enrollmentExpiresAt: leaseBounds.enrollmentExpiresAt,
+        invocationMaxLifetimeAt: leaseBounds.invocationMaxLifetimeAt,
+        workSessionDeadlineAt: leaseBounds.workSessionDeadlineAt,
       });
       if (Date.parse(leaseExpiresAt) <= now.getTime()) {
         return { claimed: false as const, reason: "lifetime_exceeded" as const };
@@ -650,13 +761,22 @@ export class ReviewerInvocationStore {
     if (!ACTIVE_CLAIMED_STATES.includes(existing.state)) return undefined;
     if (existing.claimLeaseExpiresAt && Date.parse(existing.claimLeaseExpiresAt) <= now.getTime()) return undefined;
     const nowIso = now.toISOString();
+    // K-WAKE-R8-015: Resolve canonical lease bounds (including
+    // `work_sessions.root_deadline_at`) via the same shared helper as claimAtomic!
+    const leaseBounds = resolveCanonicalInvocationLeaseBounds({
+      db: this.db,
+      workSessionId: existing.workSessionId,
+      enrollmentExpiresAt: bounds?.enrollmentExpiresAt,
+      invocationMaxLifetimeAt: existing.maxLifetimeAt,
+      workSessionDeadlineAt: bounds?.workSessionDeadlineAt,
+    });
     const nextExpiry = computeClampedLeaseExpiry({
       now,
       requestedLeaseMs: leaseMs,
-      enrollmentExpiresAt: bounds?.enrollmentExpiresAt,
-      invocationMaxLifetimeAt: existing.maxLifetimeAt,
+      enrollmentExpiresAt: leaseBounds.enrollmentExpiresAt,
+      invocationMaxLifetimeAt: leaseBounds.invocationMaxLifetimeAt,
       pickedUpAt: existing.pickedUpAt,
-      workSessionDeadlineAt: bounds?.workSessionDeadlineAt,
+      workSessionDeadlineAt: leaseBounds.workSessionDeadlineAt,
     });
     if (Date.parse(nextExpiry) <= now.getTime()) return undefined;
     const res = this.db.sqlite.prepare(`

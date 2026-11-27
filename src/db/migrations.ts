@@ -173,6 +173,8 @@ const migrations: Migration[] = [
   { version: 148, name: "external-reviewer-invocations-and-mcp-events", up: migrateExternalReviewerInvocationsAndMcpEvents },
   { version: 149, name: "external-reviewer-invocation-hardening", up: migrateExternalReviewerInvocationHardening },
   { version: 150, name: "external-reviewer-inspection-manifest-and-dispatch-generations", up: migrateExternalReviewerInspectionManifestAndDispatchGenerations },
+  { version: 151, name: "external-reviewer-egress-policy-sha-and-mandatory-manifest", up: migrateExternalReviewerEgressPolicyShaAndMandatoryManifest },
+  { version: 152, name: "external-execution-observations-table", up: migrateExternalExecutionObservationsTable },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -2969,7 +2971,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_dispatch_attempts",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections",
   column: string,
   definition: string,
 ): void {
@@ -3584,4 +3586,34 @@ function migrateExternalReviewerInspectionManifestAndDispatchGenerations(sqlite:
   addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "enrollment_generation", "integer");
   addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "route_epoch", "integer");
   addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "transport_config_revision", "text");
+}
+
+function migrateExternalReviewerEgressPolicyShaAndMandatoryManifest(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "reviewer_invocation_inspections", "cloud_egress_policy_sha256", "text");
+  addColumnIfMissing(sqlite, "reviewer_invocations", "requires_immutable_inspection_manifest", "integer not null default 0");
+}
+
+function migrateExternalExecutionObservationsTable(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists external_execution_observations (
+      id text primary key,
+      qualification_window_id text not null,
+      build_id text not null,
+      enrollment_id text not null,
+      enrollment_generation integer not null,
+      invocation_id text not null,
+      authenticated_observer_id text not null,
+      observed_execution_started_at text not null,
+      observed_invocation_claimed_at text not null,
+      observation_kind text not null,
+      evidence_stage text not null,
+      external_execution_id text,
+      notes text,
+      created_at text not null
+    );
+    create index if not exists ext_exec_obs_inv_idx
+      on external_execution_observations(invocation_id, enrollment_id, enrollment_generation);
+    create index if not exists ext_exec_obs_window_idx
+      on external_execution_observations(qualification_window_id, build_id);
+  `);
 }

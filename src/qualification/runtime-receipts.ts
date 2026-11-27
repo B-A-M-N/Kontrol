@@ -1,7 +1,30 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq, sql } from "drizzle-orm";
-import type { AppDatabase } from "../db/client.js";
+import type { AppDatabase, SqliteDatabase } from "../db/client.js";
 import { runtimeQualificationReceipts } from "../db/schema.js";
+import { resolveExternalReviewerQualificationSubject } from "./runtime-qualification.js";
+import {
+  ExternalExecutionObservationStore,
+  QualificationEvidenceError,
+  verifyExternalReviewerRoundTripEvidenceInDb,
+  type ExternalExecutionEvidenceStage,
+  type ExternalExecutionObservation,
+  type ExternalExecutionObservationKind,
+  type ExternalReviewerRoundTripVerificationResult,
+  type QualifiedWorkerExecutionIdentity,
+  type SqliteQueryLike,
+} from "./external-reviewer-evidence.js";
+
+export {
+  ExternalExecutionObservationStore,
+  QualificationEvidenceError,
+  verifyExternalReviewerRoundTripEvidenceInDb,
+  type ExternalExecutionEvidenceStage,
+  type ExternalExecutionObservation,
+  type ExternalExecutionObservationKind,
+  type ExternalReviewerRoundTripVerificationResult,
+  type QualifiedWorkerExecutionIdentity,
+};
 
 export const QUALIFICATION_KINDS = [
   "webui_round_trip",
@@ -46,56 +69,6 @@ export function canonicalJson(value: unknown): string {
     return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
   }
   return JSON.stringify(value);
-}
-
-/**
- * K-WAKE-R7-008: Verify `external_reviewer_round_trip` evidence against
- * authoritative persisted SQLite records (enrollments, invocations, submissions,
- * and canonical settlements) so receipt admission never relies solely on
- * caller-supplied booleans.
- */
-export function verifyExternalReviewerRoundTripEvidenceInDb(
-  sqlite: { prepare(sql: string): { get(...params: unknown[]): unknown } },
-  evidence: Record<string, unknown>,
-): { ok: true } | { ok: false; reason: string } {
-  const enrollmentId = String(evidence.enrollmentId ?? "");
-  const enrollmentGeneration = Number(evidence.enrollmentGeneration ?? 0);
-  const enr = sqlite.prepare(
-    "select id, generation, transport, status from external_reviewer_enrollments where id = ? limit 1",
-  ).get(enrollmentId) as { id?: string; generation?: number; transport?: string; status?: string } | undefined;
-  if (!enr?.id || enr.status !== "active" || enr.generation !== enrollmentGeneration) {
-    return { ok: false, reason: `Authoritative enrollment "${enrollmentId}" (gen=${enrollmentGeneration}) not found or not active.` };
-  }
-  if (enr.transport !== evidence.transport) {
-    return { ok: false, reason: `Enrollment transport "${enr.transport}" does not match evidence transport "${String(evidence.transport)}".` };
-  }
-  for (const [invKey, subKey, recKey] of [
-    ["firstInvocationId", "firstSubmissionId", "firstSettlementReceiptId"],
-    ["secondInvocationId", "secondSubmissionId", "secondSettlementReceiptId"],
-  ] as const) {
-    const invId = String(evidence[invKey] ?? "");
-    const subId = String(evidence[subKey] ?? "");
-    const recId = String(evidence[recKey] ?? "");
-    const inv = sqlite.prepare(
-      "select id, submission_id as submissionId, state, claimed_by_enrollment_id as claimedByEnrollmentId from reviewer_invocations where id = ? limit 1",
-    ).get(invId) as { id?: string; submissionId?: string; state?: string; claimedByEnrollmentId?: string } | undefined;
-    if (!inv?.id || inv.state !== "settled" || inv.submissionId !== subId || inv.claimedByEnrollmentId !== enrollmentId) {
-      return { ok: false, reason: `Persisted settled invocation "${invId}" does not match submission "${subId}" and enrollment "${enrollmentId}".` };
-    }
-    const rec = sqlite.prepare(
-      "select id, invocation_id as invocationId from reviewer_invocation_settlements where id = ? limit 1",
-    ).get(recId) as { id?: string; invocationId?: string } | undefined;
-    if (!rec?.id || rec.invocationId !== invId) {
-      return { ok: false, reason: `Persisted settlement receipt "${recId}" does not match invocation "${invId}".` };
-    }
-    const sub = sqlite.prepare(
-      "select id from work_session_submissions where id = ? limit 1",
-    ).get(subId) as { id?: string } | undefined;
-    if (!sub?.id) {
-      return { ok: false, reason: `Persisted submission "${subId}" not found.` };
-    }
-  }
-  return { ok: true };
 }
 
 export function canonicalEvidenceSha256(evidence: unknown): string {
@@ -377,11 +350,14 @@ export function validateQualificationReceiptEvidence(
     if (evidence.firstSettlementReceiptId === evidence.secondSettlementReceiptId) {
       throw new Error("external_reviewer_round_trip requires two distinct settlement receipt IDs");
     }
-    if (evidence.independentlyInitiated !== true || evidence.browserAutomationUsed !== false) {
-      throw new Error("external_reviewer_round_trip requires independentlyInitiated=true and browserAutomationUsed=false");
+    if (
+      evidence.firstSettlementReceiptId !== evidence.firstInvocationId
+      || evidence.secondSettlementReceiptId !== evidence.secondInvocationId
+    ) {
+      throw new Error("external_reviewer_round_trip settlement receipt IDs must match their canonical invocation IDs");
     }
-    if (evidence.correctionObserved !== true || evidence.terminalSettlementObserved !== true) {
-      throw new Error("external_reviewer_round_trip requires correctionObserved=true and terminalSettlementObserved=true");
+    if (evidence.browserAutomationUsed !== false) {
+      throw new Error("external_reviewer_round_trip requires browserAutomationUsed=false");
     }
     const workers = evidence.workerExecutionIdentities;
     if (!Array.isArray(workers) || workers.length === 0) {
@@ -555,49 +531,150 @@ export class RuntimeQualificationReceiptStore {
       ?? (options?.allowLegacy ? "legacy_import" : "live_server_issued");
     const contractVersion = input.contractVersion
       ?? (assuranceClass === "legacy_import" ? 1 : CURRENT_QUALIFICATION_CONTRACT_VERSION);
+    // K-WAKE-R9-006: Legacy-import options MUST NEVER bypass strict verification
+    // while retaining an operational assurance class or current contract version!
+    if (
+      options?.allowLegacy
+      && (OPERATIONAL_ASSURANCE_CLASSES.has(assuranceClass) || contractVersion >= CURRENT_QUALIFICATION_CONTRACT_VERSION)
+    ) {
+      throw new QualificationEvidenceError(
+        "legacy_bypass_forbidden",
+        "allowLegacy cannot bypass strict verification for an operational assuranceClass or current contractVersion.",
+      );
+    }
     const enforceStrict = !options?.allowLegacy && OPERATIONAL_ASSURANCE_CLASSES.has(assuranceClass);
     validateQualificationReceiptEvidence(input.kind, input.evidence, input.status, { strict: enforceStrict });
-    const now = input.createdAt ?? new Date().toISOString();
-    const evidenceJson = canonicalJson(redactEvidence(input.evidence));
-    const receipt: QualificationReceipt = {
-      ...input,
-      id: randomUUID(),
-      evidenceJson,
-      evidenceSha256: canonicalEvidenceSha256(input.evidence),
-      assuranceClass,
-      contractVersion,
-      createdAt: now,
+
+    const executeRecord = (): QualificationReceipt => {
+      let persistedEvidence: Record<string, unknown> = input.evidence;
+      let verifiedSubjectFingerprint = input.subjectFingerprint;
+      let verifiedWorkSessionId = input.workSessionId;
+      let verifiedRouteId = input.routeId;
+
+      if (input.kind === "external_reviewer_round_trip" && input.status === "passed" && enforceStrict) {
+        const sqlite = (this.db as unknown as { $client?: SqliteQueryLike }).$client;
+        if (!sqlite) {
+          throw new QualificationEvidenceError(
+            "authoritative_database_unavailable",
+            "Authoritative SQLite database handle is required to verify external_reviewer_round_trip qualification receipts.",
+          );
+        }
+        const verified = verifyExternalReviewerRoundTripEvidenceInDb(sqlite, input.evidence, {
+          expectedBuildId: input.buildId,
+        });
+        if (!verified.ok) {
+          throw new QualificationEvidenceError(verified.code, verified.reason);
+        }
+        if (verified.executionOriginStatus === "unverified") {
+          throw new QualificationEvidenceError(
+            "external_execution_origin_unverified",
+            "External reviewer execution origin is unverified; passing operational qualification requires authoritative provider-attested or operator-controlled observation receipts for both rounds.",
+          );
+        }
+        // K-WAKE-R9-006: Verify and bind workSessionId, routeId, and canonical
+        // subjectFingerprint derived from the verified enrollment and runtime!
+        if (input.workSessionId && input.workSessionId !== verified.workSessionId) {
+          throw new QualificationEvidenceError(
+            "qualification_subject_mismatch",
+            `Receipt workSessionId "${input.workSessionId}" does not match verified workSessionId "${verified.workSessionId}".`,
+          );
+        }
+        if (input.routeId && input.routeId !== verified.routeId) {
+          throw new QualificationEvidenceError(
+            "qualification_subject_mismatch",
+            `Receipt routeId "${input.routeId}" does not match verified routeId "${verified.routeId}".`,
+          );
+        }
+        const canonicalSubject = resolveExternalReviewerQualificationSubject(sqlite as unknown as SqliteDatabase, {
+          buildId: input.buildId,
+          toolSurfaceVersion: input.toolSurfaceVersion,
+          enrollmentId: verified.enrollmentId,
+          stateDir: typeof input.evidence.stateDir === "string" ? input.evidence.stateDir : undefined,
+          protocol: typeof input.evidence.protocol === "string" ? input.evidence.protocol : undefined,
+          subscriptionId: typeof input.evidence.subscriptionId === "string" ? input.evidence.subscriptionId : undefined,
+        });
+        if (!canonicalSubject.ok) {
+          throw new QualificationEvidenceError(
+            "qualification_subject_unresolved",
+            `Unable to derive canonical qualification subject for verified enrollment "${verified.enrollmentId}": ${canonicalSubject.code} (missing ${canonicalSubject.missingFields.join(", ")}).`,
+          );
+        }
+        if (input.subjectFingerprint && input.subjectFingerprint !== canonicalSubject.fingerprint) {
+          throw new QualificationEvidenceError(
+            "qualification_subject_mismatch",
+            `Receipt subjectFingerprint "${input.subjectFingerprint}" does not match verified canonical subject "${canonicalSubject.fingerprint}".`,
+          );
+        }
+        verifiedSubjectFingerprint = canonicalSubject.fingerprint;
+        verifiedWorkSessionId = verified.workSessionId;
+        verifiedRouteId = verified.routeId;
+        persistedEvidence = {
+          ...input.evidence,
+          verifiedWorkSessionId: verified.workSessionId,
+          verifiedRouteId: verified.routeId,
+          verifiedExecutionOriginStatus: verified.executionOriginStatus,
+          verifiedEvidenceStage: verified.evidenceStage,
+          verifiedObservationReceiptIds: verified.observationReceiptIds,
+          ...(verified.qualificationWindowId ? { verifiedQualificationWindowId: verified.qualificationWindowId } : {}),
+        };
+      }
+
+      const now = input.createdAt ?? new Date().toISOString();
+      const evidenceJson = canonicalJson(redactEvidence(persistedEvidence));
+      const receipt: QualificationReceipt = {
+        ...input,
+        subjectFingerprint: verifiedSubjectFingerprint,
+        ...(verifiedWorkSessionId ? { workSessionId: verifiedWorkSessionId } : {}),
+        ...(verifiedRouteId ? { routeId: verifiedRouteId } : {}),
+        id: randomUUID(),
+        evidenceJson,
+        evidenceSha256: canonicalEvidenceSha256(persistedEvidence),
+        assuranceClass,
+        contractVersion,
+        createdAt: now,
+      };
+      this.db.insert(runtimeQualificationReceipts).values({
+        id: receipt.id,
+        kind: receipt.kind,
+        buildId: receipt.buildId,
+        serverVersion: receipt.serverVersion,
+        toolSurfaceVersion: receipt.toolSurfaceVersion,
+        subjectFingerprint: receipt.subjectFingerprint,
+        workspaceSessionId: receipt.workspaceSessionId ?? null,
+        workSessionId: receipt.workSessionId ?? null,
+        browserProfileId: receipt.browserProfileId ?? null,
+        browserAuthRevision: receipt.browserAuthRevision ?? null,
+        webuiProjectBindingId: receipt.webuiProjectBindingId ?? null,
+        webuiProjectBindingRevision: receipt.webuiProjectBindingRevision ?? null,
+        routeId: receipt.routeId ?? null,
+        routeEpoch: receipt.routeEpoch ?? null,
+        agentId: receipt.agentId ?? null,
+        agentName: receipt.agentName ?? null,
+        agentGeneration: receipt.agentGeneration ?? null,
+        provider: receipt.provider ?? null,
+        model: receipt.model ?? null,
+        providerConfigSha256: receipt.providerConfigSha256 ?? null,
+        evidenceJson: receipt.evidenceJson,
+        evidenceSha256: receipt.evidenceSha256,
+        status: receipt.status,
+        assuranceClass: receipt.assuranceClass,
+        contractVersion: receipt.contractVersion,
+        createdAt: receipt.createdAt,
+        expiresAt: receipt.expiresAt ?? null,
+      }).run();
+      return receipt;
     };
-    this.db.insert(runtimeQualificationReceipts).values({
-      id: receipt.id,
-      kind: receipt.kind,
-      buildId: receipt.buildId,
-      serverVersion: receipt.serverVersion,
-      toolSurfaceVersion: receipt.toolSurfaceVersion,
-      subjectFingerprint: receipt.subjectFingerprint,
-      workspaceSessionId: receipt.workspaceSessionId ?? null,
-      workSessionId: receipt.workSessionId ?? null,
-      browserProfileId: receipt.browserProfileId ?? null,
-      browserAuthRevision: receipt.browserAuthRevision ?? null,
-      webuiProjectBindingId: receipt.webuiProjectBindingId ?? null,
-      webuiProjectBindingRevision: receipt.webuiProjectBindingRevision ?? null,
-      routeId: receipt.routeId ?? null,
-      routeEpoch: receipt.routeEpoch ?? null,
-      agentId: receipt.agentId ?? null,
-      agentName: receipt.agentName ?? null,
-      agentGeneration: receipt.agentGeneration ?? null,
-      provider: receipt.provider ?? null,
-      model: receipt.model ?? null,
-      providerConfigSha256: receipt.providerConfigSha256 ?? null,
-      evidenceJson: receipt.evidenceJson,
-      evidenceSha256: receipt.evidenceSha256,
-      status: receipt.status,
-      assuranceClass: receipt.assuranceClass,
-      contractVersion: receipt.contractVersion,
-      createdAt: receipt.createdAt,
-      expiresAt: receipt.expiresAt ?? null,
-    }).run();
-    return receipt;
+
+    const sqlite = (this.db as unknown as { $client?: SqliteQueryLike }).$client;
+    if (
+      input.kind === "external_reviewer_round_trip"
+      && input.status === "passed"
+      && enforceStrict
+      && sqlite?.transaction
+    ) {
+      return sqlite.transaction(executeRecord)();
+    }
+    return executeRecord();
   }
 
   current(params: {

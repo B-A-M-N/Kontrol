@@ -164,6 +164,12 @@ export async function safeOutboundPost(input: {
   headers: Record<string, string>;
   body: string;
   fetchImpl?: typeof fetch;
+  /**
+   * K-WAKE-R8-013: Final synchronous authority revalidation invoked AFTER URL
+   * validation and asynchronous DNS resolution and IMMEDIATELY BEFORE actual
+   * network transmission. Returning `{ ok: false }` aborts without sending.
+   */
+  beforeSend?: () => { ok: true } | { ok: false; code: string; reason: string };
 }): Promise<
   | { ok: true; status: number; bodyText: string; responseHeaders: Headers }
   | { ok: false; code: string; reason: string; ambiguous?: boolean }
@@ -226,6 +232,20 @@ export async function safeOutboundPost(input: {
           ambiguous: false,
         };
       }
+    }
+  }
+
+  // K-WAKE-R8-013: Revalidate exact dispatch authority immediately before
+  // crossing the actual wire (after DNS resolution and all async preparation).
+  if (input.beforeSend) {
+    const authCheck = input.beforeSend();
+    if (!authCheck.ok) {
+      return {
+        ok: false,
+        code: authCheck.code,
+        reason: authCheck.reason,
+        ambiguous: false,
+      };
     }
   }
 

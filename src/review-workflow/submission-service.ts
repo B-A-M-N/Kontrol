@@ -321,7 +321,36 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
               }
             : undefined;
           if (currentRoute && (effectiveTransport !== "manual" || currentRoute.enrollmentId)) {
-            // K-WAKE-R7-006: Build and persist typed immutable inspection manifest at canonical admission!
+            // K-WAKE-R7-006, R8-007, R8-009 & R9-009: Build and persist typed immutable
+            // inspection manifest under the canonical server egress policy AND active
+            // mission verification criteria at submission admission!
+            let verificationCriteria: Array<{ criterionId: string; missionId: string; requiredVerificationType: string }> = [];
+            try {
+              const critRows = db.sqlite.prepare(`
+                select c.id as criterionId,
+                       c.mission_id as missionId,
+                       c.verification_type as verificationType
+                  from mission_acceptance_criteria c
+                  inner join mission_contracts m on m.id = c.mission_id
+                 where m.work_session_id = ?
+                   and c.priority = 'required'
+                   and c.verification_type != 'manual_review'
+                 order by c.id asc
+              `).all(input.workSessionId) as Array<{
+                criterionId?: string;
+                missionId?: string;
+                verificationType?: string;
+              }>;
+              verificationCriteria = critRows
+                .filter((r) => Boolean(r.criterionId && r.missionId))
+                .map((r) => ({
+                  criterionId: String(r.criterionId),
+                  missionId: String(r.missionId),
+                  requiredVerificationType: String(r.verificationType ?? "command"),
+                }));
+            } catch {
+              // minimal fixture without mission_acceptance_criteria
+            }
             const { manifest: inspManifest, manifestSha256: inspManifestSha256 } = buildReviewInspectionManifest({
               submissionId: submission.id,
               reviewEpoch: submission.reviewEpoch,
@@ -330,6 +359,8 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
               packetSha256: packetSha256 ?? "",
               changedFiles: submission.files ?? [],
               uncoveredPaths: submission.coverage?.uncoveredPaths ?? [],
+              extraProtectedPaths: deps.extraProtectedPaths,
+              verificationCriteria,
             });
             broker.enqueue({
               routeId: currentRoute.id,
@@ -342,6 +373,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
               packetSha256,
               inspectionManifestJson: JSON.stringify(inspManifest),
               inspectionManifestSha256: inspManifestSha256,
+              requiresImmutableInspectionManifest: true,
               protocol: "kontrol.review-browser-prompt.v1",
               purpose: "review_loop",
               enrollmentId: currentRoute.enrollmentId,

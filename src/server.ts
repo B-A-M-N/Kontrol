@@ -989,6 +989,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     missionLedger,
     supervisorRuns,
     dispatchOutbox,
+    extraProtectedPaths: config.webuiExtraProtectedPaths,
     reviewRoutes,
     reviewBrowserJobs,
     onBrowserTargetsSettled: async (targets) => {

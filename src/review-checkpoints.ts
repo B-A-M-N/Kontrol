@@ -18,6 +18,17 @@ export interface SnapshotReadResult {
   limit?: number;
 }
 
+export interface CompleteSnapshotFileResult {
+  snapshotKind: WorkspaceSnapshotKind;
+  snapshotRef: string;
+  relativePath: string;
+  complete: boolean;
+  binary: boolean;
+  totalBytes: number;
+  content?: Buffer;
+  reason?: string;
+}
+
 export interface ReviewSnapshotReader {
   readFile(input: {
     workspaceId: string;
@@ -28,6 +39,14 @@ export interface ReviewSnapshotReader {
     offset?: number;
     limit?: number;
   }): Promise<SnapshotReadResult>;
+  readCompleteFile?(input: {
+    workspaceId: string;
+    root: string;
+    snapshotKind: WorkspaceSnapshotKind;
+    snapshotRef: string;
+    relativePath: string;
+    maxBytes?: number;
+  }): Promise<CompleteSnapshotFileResult>;
 }
 import { tmpdir } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
@@ -240,6 +259,14 @@ export interface ReviewCheckpointManager {
     offset?: number;
     limit?: number;
   }): Promise<SnapshotReadResult>;
+  readCompleteFile(input: {
+    workspaceId: string;
+    root: string;
+    snapshotKind: WorkspaceSnapshotKind;
+    snapshotRef: string;
+    relativePath: string;
+    maxBytes?: number;
+  }): Promise<CompleteSnapshotFileResult>;
   /**
    * Commit the review checkpoint to an exact previously-captured snapshot.
    * Advances baselineRef to `snapshotCommit` WITHOUT recomputing the working
@@ -873,19 +900,22 @@ export function createReviewCheckpointManager(options: {
       return { reassessmentId, operationIds, coverage };
     },
 
-    async readFile(input: {
+    async readCompleteFile(input: {
       workspaceId: string;
       root: string;
       snapshotKind: WorkspaceSnapshotKind;
       snapshotRef: string;
       relativePath: string;
-      offset?: number;
-      limit?: number;
-    }): Promise<SnapshotReadResult> {
+      maxBytes?: number;
+    }): Promise<CompleteSnapshotFileResult> {
       const normalizedPath = input.relativePath.replace(/^\.\//, "").trim();
       if (!normalizedPath || normalizedPath.includes("..") || normalizedPath.startsWith("/") || normalizedPath.includes("\\") || normalizedPath.includes("\0")) {
         throw new Error("relativePath must be a normalized workspace-relative path.");
       }
+      const effectiveMaxBytes = Math.max(
+        1,
+        Math.min(input.maxBytes ?? MAX_SNAPSHOT_FILE_BYTES, MAX_SNAPSHOT_FILE_BYTES),
+      );
       let rawBuf: Buffer;
       if (input.snapshotKind === "git") {
         const state = states.get(input.workspaceId);
@@ -900,21 +930,22 @@ export function createReviewCheckpointManager(options: {
           maxBuffer: 64 * 1024,
         });
         const blobBytes = Number(sizeRes.stdout.trim());
-        if (Number.isFinite(blobBytes) && blobBytes > MAX_SNAPSHOT_FILE_BYTES) {
+        if (Number.isFinite(blobBytes) && blobBytes > effectiveMaxBytes) {
           return {
             snapshotKind: "git",
             snapshotRef: input.snapshotRef,
             relativePath: normalizedPath,
+            complete: false,
             binary: false,
-            truncated: true,
             totalBytes: blobBytes,
+            reason: "file_exceeds_max_snapshot_size",
           };
         }
         const res = await execFileAsync("git", ["show", `${input.snapshotRef}:${gitPath}`], {
           cwd,
           encoding: "buffer",
           timeout: 15_000,
-          maxBuffer: MAX_SNAPSHOT_FILE_BYTES + 1024,
+          maxBuffer: effectiveMaxBytes + 1024,
         });
         rawBuf = Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout);
       } else {
@@ -924,28 +955,30 @@ export function createReviewCheckpointManager(options: {
         if (!entry) {
           throw new Error(`Path "${normalizedPath}" was not found in filesystem snapshot ${input.snapshotRef}.`);
         }
-        if (typeof entry.size === "number" && entry.size > MAX_SNAPSHOT_FILE_BYTES) {
+        if (typeof entry.size === "number" && entry.size > effectiveMaxBytes) {
           return {
             snapshotKind: "filesystem",
             snapshotRef: input.snapshotRef,
             relativePath: normalizedPath,
+            complete: false,
             binary: false,
-            truncated: true,
             totalBytes: entry.size,
+            reason: "file_exceeds_max_snapshot_size",
           };
         }
         rawBuf = await fsStore.readBlobBuffer(entry.sha256);
       }
 
       const totalBytes = rawBuf.byteLength;
-      if (totalBytes > MAX_SNAPSHOT_FILE_BYTES) {
+      if (totalBytes > effectiveMaxBytes) {
         return {
           snapshotKind: input.snapshotKind,
           snapshotRef: input.snapshotRef,
           relativePath: normalizedPath,
+          complete: false,
           binary: false,
-          truncated: true,
           totalBytes,
+          reason: "file_exceeds_max_snapshot_size",
         };
       }
 
@@ -956,25 +989,74 @@ export function createReviewCheckpointManager(options: {
           snapshotKind: input.snapshotKind,
           snapshotRef: input.snapshotRef,
           relativePath: normalizedPath,
+          complete: false,
           binary: true,
-          truncated: false,
           totalBytes,
+          reason: "binary_file_uninspectable",
         };
       }
 
-      const fullText = rawBuf.toString("utf8");
+      return {
+        snapshotKind: input.snapshotKind,
+        snapshotRef: input.snapshotRef,
+        relativePath: normalizedPath,
+        complete: true,
+        binary: false,
+        totalBytes,
+        content: rawBuf,
+      };
+    },
+
+    async readFile(input: {
+      workspaceId: string;
+      root: string;
+      snapshotKind: WorkspaceSnapshotKind;
+      snapshotRef: string;
+      relativePath: string;
+      offset?: number;
+      limit?: number;
+    }): Promise<SnapshotReadResult> {
+      const complete = await this.readCompleteFile({
+        workspaceId: input.workspaceId,
+        root: input.root,
+        snapshotKind: input.snapshotKind,
+        snapshotRef: input.snapshotRef,
+        relativePath: input.relativePath,
+      });
+      if (complete.binary) {
+        return {
+          snapshotKind: complete.snapshotKind,
+          snapshotRef: complete.snapshotRef,
+          relativePath: complete.relativePath,
+          binary: true,
+          truncated: false,
+          totalBytes: complete.totalBytes,
+        };
+      }
+      if (!complete.complete || !complete.content) {
+        return {
+          snapshotKind: complete.snapshotKind,
+          snapshotRef: complete.snapshotRef,
+          relativePath: complete.relativePath,
+          binary: false,
+          truncated: true,
+          totalBytes: complete.totalBytes,
+        };
+      }
+
+      const fullText = complete.content.toString("utf8");
       const offset = Math.max(0, input.offset ?? 0);
       const limit = input.limit !== undefined ? Math.max(1, Math.min(input.limit, 200_000)) : undefined;
       const sliced = limit !== undefined ? fullText.slice(offset, offset + limit) : (offset > 0 ? fullText.slice(offset) : fullText);
       const truncated = limit !== undefined ? (offset + limit < fullText.length) : false;
 
       return {
-        snapshotKind: input.snapshotKind,
-        snapshotRef: input.snapshotRef,
-        relativePath: normalizedPath,
+        snapshotKind: complete.snapshotKind,
+        snapshotRef: complete.snapshotRef,
+        relativePath: complete.relativePath,
         binary: false,
         truncated,
-        totalBytes,
+        totalBytes: complete.totalBytes,
         content: sliced,
         ...(offset > 0 ? { offset } : {}),
         ...(limit !== undefined ? { limit } : {}),

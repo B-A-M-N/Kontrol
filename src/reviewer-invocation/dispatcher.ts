@@ -85,6 +85,7 @@ export function createReviewerInvocationDispatcher(deps: {
         return undefined;
       }
       let credential: string | undefined;
+      let credentialGeneration: number | undefined;
       if (deps.resolveSecret) {
         credential = deps.resolveSecret(stored.config.credentialRef);
       } else {
@@ -97,12 +98,15 @@ export function createReviewerInvocationDispatcher(deps: {
         });
         if (!scoped.ok) return undefined;
         credential = scoped.secretValue;
+        credentialGeneration = scoped.reference.generation;
       }
       if (!credential) return undefined;
       return {
         endpointUrl: stored.config.endpointRef,
         authHeader: credential.startsWith("Bearer ") ? credential : `Bearer ${credential}`,
         providerAdapterId: stored.config.providerAdapterId,
+        credentialRefId: stored.config.credentialRef,
+        ...(credentialGeneration !== undefined ? { credentialGeneration } : {}),
       };
     },
   });
@@ -148,6 +152,7 @@ export function createReviewerInvocationDispatcher(deps: {
     invocations,
     dispatchOutbox: deps.outbox,
     eventStore: deps.eventStore,
+    resolveCredentialGeneration: (refId) => transportCredentials.getReference(refId)?.generation,
     transports: {
       scheduled_pull: createScheduledPullTransport(),
       mcp_events: createMcpEventsTransport({ subscriptions }),

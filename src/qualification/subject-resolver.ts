@@ -32,6 +32,128 @@ export interface AliveWorkerSummary {
   capabilities?: string[];
 }
 
+export class AmbiguousQualificationTargetError extends Error {
+  readonly code = "ambiguous_external_reviewer_target";
+  readonly candidateEnrollmentIds: readonly string[];
+  constructor(candidateEnrollmentIds: readonly string[], message: string) {
+    super(message);
+    this.name = "AmbiguousQualificationTargetError";
+    this.candidateEnrollmentIds = candidateEnrollmentIds;
+  }
+}
+
+export type ExternalQualificationTargetResolution =
+  | {
+      status: "resolved";
+      enrollmentId: string;
+      source: "configured_target" | "unambiguous_workspace_route";
+      protocol?: string;
+      subscriptionId?: string;
+    }
+  | {
+      status: "ambiguous";
+      candidateEnrollmentIds: string[];
+      reason: string;
+    }
+  | {
+      status: "unconfigured";
+      reason: string;
+    };
+
+/**
+ * K-WAKE-R8-011: Resolve the external reviewer qualification target using
+ * strict target precedence:
+ *   1. Exact server-configured qualification installation (explicit arg or context)
+ *   2. Unambiguous active isolated_invocation route for target workspace
+ * Never silently selects the latest row when multiple enrollments exist, and
+ * never lets historical receipts override or choose the current target.
+ */
+export function resolveExternalQualificationTarget(input: {
+  db: DatabaseHandle;
+  context: EffectiveQualificationContext;
+  enrollmentId?: string;
+  protocol?: string;
+  subscriptionId?: string;
+  candidateWorkspaceSessionId?: string;
+}): ExternalQualificationTargetResolution {
+  const configuredEnrollmentId = input.enrollmentId?.trim()
+    || (input.context.reviewerTarget?.kind === "external_invocation"
+      ? input.context.reviewerTarget.enrollmentId.trim()
+      : undefined)
+    || input.context.enrollmentId?.trim();
+  const effectiveProtocol = input.protocol?.trim()
+    || (input.context.reviewerTarget?.kind === "external_invocation"
+      ? input.context.reviewerTarget.protocol?.trim()
+      : undefined);
+  const effectiveSubscriptionId = input.subscriptionId?.trim()
+    || (input.context.reviewerTarget?.kind === "external_invocation"
+      ? input.context.reviewerTarget.subscriptionId?.trim()
+      : undefined);
+
+  if (configuredEnrollmentId) {
+    return {
+      status: "resolved",
+      enrollmentId: configuredEnrollmentId,
+      source: "configured_target",
+      ...(effectiveProtocol ? { protocol: effectiveProtocol } : {}),
+      ...(effectiveSubscriptionId ? { subscriptionId: effectiveSubscriptionId } : {}),
+    };
+  }
+
+  let targetWs = input.context.workspaceSessionId;
+  if (!targetWs && input.candidateWorkspaceSessionId) {
+    try {
+      const exists = input.db.sqlite
+        .prepare("select id from workspace_sessions where id = ? limit 1")
+        .get(input.candidateWorkspaceSessionId);
+      if (exists) targetWs = input.candidateWorkspaceSessionId;
+    } catch {
+      // minimal fixture without workspace_sessions
+    }
+  }
+
+  if (targetWs) {
+    try {
+      const rows = input.db.sqlite.prepare(`
+        select distinct rr.enrollment_id as enrollmentId
+          from review_routes rr
+          inner join work_sessions ws on ws.id = rr.work_session_id
+         where ws.workspace_session_id = ?
+           and rr.status = 'active'
+           and rr.context_policy = 'isolated_invocation'
+           and rr.enrollment_id is not null
+         order by rr.enrollment_id asc
+      `).all(targetWs) as Array<{ enrollmentId?: string | null }>;
+      const distinctIds = rows
+        .map((r) => (typeof r.enrollmentId === "string" ? r.enrollmentId.trim() : ""))
+        .filter(Boolean);
+      if (distinctIds.length === 1) {
+        return {
+          status: "resolved",
+          enrollmentId: distinctIds[0]!,
+          source: "unambiguous_workspace_route",
+          ...(effectiveProtocol ? { protocol: effectiveProtocol } : {}),
+          ...(effectiveSubscriptionId ? { subscriptionId: effectiveSubscriptionId } : {}),
+        };
+      }
+      if (distinctIds.length > 1) {
+        return {
+          status: "ambiguous",
+          candidateEnrollmentIds: distinctIds,
+          reason: `Multiple active external reviewer installations (${distinctIds.join(", ")}) exist for workspace "${targetWs}"; specify an exact qualification enrollmentId.`,
+        };
+      }
+    } catch {
+      // minimal fixture without review_routes/work_sessions
+    }
+  }
+
+  return {
+    status: "unconfigured",
+    reason: "No configured external reviewer qualification target or unambiguous workspace installation found.",
+  };
+}
+
 export function resolveWebUiSubjectMaterialForContext(input: {
   db: DatabaseHandle;
   buildId: string;
@@ -64,52 +186,27 @@ export function resolveWebUiSubjectMaterialForContext(input: {
     || input.candidateProvider?.trim().toLowerCase()
     || "chatgpt";
 
-  // K-WAKE-R6-012, R7-007 & R7-009: Resolve external reviewer enrollment from
-  // explicit input, authoritative qualification context target, OR active
-  // server-owned isolated_invocation route for targetWs, and pass canonical stateDir!
-  let effectiveEnrollmentId = input.enrollmentId?.trim()
-    || (input.context.reviewerTarget?.kind === "external_invocation"
-      ? input.context.reviewerTarget.enrollmentId.trim()
-      : undefined)
-    || input.context.enrollmentId?.trim();
-  const effectiveProtocol = input.protocol?.trim()
-    || (input.context.reviewerTarget?.kind === "external_invocation"
-      ? input.context.reviewerTarget.protocol?.trim()
-      : undefined);
-  const effectiveSubscriptionId = input.subscriptionId?.trim()
-    || (input.context.reviewerTarget?.kind === "external_invocation"
-      ? input.context.reviewerTarget.subscriptionId?.trim()
-      : undefined);
-
-  if (!effectiveEnrollmentId && targetWs) {
-    try {
-      const activeExtRoute = input.db.sqlite.prepare(`
-        select rr.enrollment_id as enrollmentId
-          from review_routes rr
-          inner join work_sessions ws on ws.id = rr.work_session_id
-         where ws.workspace_session_id = ?
-           and rr.status = 'active'
-           and rr.context_policy = 'isolated_invocation'
-           and rr.enrollment_id is not null
-         order by rr.updated_at desc
-         limit 1
-      `).get(targetWs) as { enrollmentId?: string | null } | undefined;
-      if (activeExtRoute?.enrollmentId) {
-        effectiveEnrollmentId = activeExtRoute.enrollmentId;
-      }
-    } catch {
-      // minimal fixture without review_routes/work_sessions
-    }
+  // K-WAKE-R6-012, R7-007, R7-009 & R8-011: Resolve external reviewer target
+  // using strict target precedence and fail closed on ambiguity.
+  const externalTarget = resolveExternalQualificationTarget({
+    db: input.db,
+    context: input.context,
+    enrollmentId: input.enrollmentId,
+    protocol: input.protocol,
+    subscriptionId: input.subscriptionId,
+    candidateWorkspaceSessionId: targetWs,
+  });
+  if (externalTarget.status === "ambiguous") {
+    throw new AmbiguousQualificationTargetError(externalTarget.candidateEnrollmentIds, externalTarget.reason);
   }
-
-  if (effectiveEnrollmentId) {
+  if (externalTarget.status === "resolved") {
     const strict = resolveExternalReviewerQualificationSubject(input.db.sqlite, {
       buildId: input.buildId,
       toolSurfaceVersion: input.toolSurfaceVersion,
-      enrollmentId: effectiveEnrollmentId,
+      enrollmentId: externalTarget.enrollmentId,
       stateDir: input.stateDir ?? input.context.stateDir,
-      protocol: effectiveProtocol,
-      subscriptionId: effectiveSubscriptionId,
+      protocol: externalTarget.protocol,
+      subscriptionId: externalTarget.subscriptionId,
     });
     if (!strict.ok) {
       throw new Error(`${strict.code}: missing ${strict.missingFields.join(", ")}`);
@@ -223,32 +320,36 @@ export function resolveQualificationSubject(input: {
   }
 
   if (kind === "external_reviewer_round_trip") {
-    let candidateEnrollmentId: string | undefined;
-    let candidateSubscriptionId: string | undefined;
-    if (latestReceipt) {
-      try {
-        const ev = JSON.parse(latestReceipt.evidenceJson) as Record<string, unknown>;
-        if (typeof ev.enrollmentId === "string" && ev.enrollmentId.trim()) {
-          candidateEnrollmentId = ev.enrollmentId.trim();
-        }
-        if (typeof ev.subscriptionId === "string" && ev.subscriptionId.trim()) {
-          candidateSubscriptionId = ev.subscriptionId.trim();
-        }
-      } catch {
-        // ignore malformed evidence
-      }
-    }
-    const subject = resolveWebUiSubjectMaterialForContext({
+    // K-WAKE-R8-011: Historical receipts MUST NOT override or select the
+    // installation against which current production acceptance is evaluated!
+    const target = resolveExternalQualificationTarget({
       db,
-      buildId,
-      toolSurfaceVersion,
       context,
-      enrollmentId: candidateEnrollmentId,
-      subscriptionId: candidateSubscriptionId,
+      candidateWorkspaceSessionId: context.workspaceSessionId,
     });
+    if (target.status === "ambiguous") {
+      throw new AmbiguousQualificationTargetError(target.candidateEnrollmentIds, target.reason);
+    }
+    if (target.status === "resolved") {
+      const strict = resolveExternalReviewerQualificationSubject(db.sqlite, {
+        buildId,
+        toolSurfaceVersion,
+        enrollmentId: target.enrollmentId,
+        stateDir: context.stateDir,
+        protocol: target.protocol,
+        subscriptionId: target.subscriptionId,
+      });
+      if (!strict.ok) {
+        throw new Error(`${strict.code}: missing ${strict.missingFields.join(", ")}`);
+      }
+      return {
+        expectedSubjectFingerprint: strict.fingerprint,
+        subjectMaterial: normalizeWebUiSubjectMaterial(strict.subject),
+      };
+    }
     return {
-      expectedSubjectFingerprint: deriveWebUiSubjectFingerprint(subject),
-      subjectMaterial: normalizeWebUiSubjectMaterial(subject),
+      expectedSubjectFingerprint: deriveWebUiSubjectFingerprint(defaultWebuiSubject),
+      subjectMaterial: normalizeWebUiSubjectMaterial(defaultWebuiSubject),
     };
   }
 
