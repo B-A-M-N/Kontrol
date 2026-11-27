@@ -100,6 +100,8 @@ try {
     stateDir,
     buildId: "build-r10",
     toolSurfaceVersion: "ts-r10",
+    candidateContentSha256: "c".repeat(64),
+    executionMode: "deployment_qualification",
   });
 
   const reviewWorkflow = createReviewWorkflowService({

@@ -16,6 +16,7 @@ import { readReleaseEvidence } from "../../release-evidence.js";
 import { runCandidateVerification } from "../../candidate-verification.js";
 import { runQualifyAgentMessage } from "./workflows/agent-message.js";
 import { runQualifyCancellation } from "./workflows/cancellation.js";
+import { runQualifyExternalReviewer } from "./workflows/external-reviewer.js";
 import { runQualifyFederation } from "./workflows/federation.js";
 import { runQualifyHandoff } from "./workflows/handoff.js";
 import { runQualifyHumanControls } from "./workflows/human-controls.js";
@@ -42,6 +43,7 @@ function usage(): never {
     "  kontrol qualify agent-message [--workspace <path>] [--agent <name>]",
     "  kontrol qualify native-surface [--workspace <path>] [--agent <name>]",
     "  kontrol qualify persistent-review-loop [--workspace <path>] [--agent <name>] [--provider <chatgpt|gemini|claude>] [--mode <persistent_project_thread|persistent_session_thread>] [--timeout-ms <ms>] [--keep-on-failure] [--json]",
+    "  kontrol qualify external-reviewer --enrollment-id <id> [--agent <name>] [--workspace <path>] [--obs1 <id>] [--obs2 <id>] [--timeout-ms <ms>] [--json]",
     "  kontrol qualify federation [--workspace <path>] [--keep-on-failure] [--json]",
     "  kontrol qualify import <receipt.json> [--allow-legacy]",
     "  kontrol qualify list [kind]",
@@ -251,6 +253,10 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
   }
   if (sub === "persistent-review-loop") {
     console.log(JSON.stringify(await runQualifyPersistentReviewLoop(args.slice(1)), null, 2));
+    return;
+  }
+  if (sub === "external-reviewer") {
+    console.log(JSON.stringify(await runQualifyExternalReviewer(args.slice(1)), null, 2));
     return;
   }
   if (sub === "federation") {

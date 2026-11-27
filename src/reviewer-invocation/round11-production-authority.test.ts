@@ -172,7 +172,24 @@ try {
     KONTROL_PEER_PORT: "0",
   });
 
-  const serverHandle = createServer(prodConfig, { expectedBuildId: expectedBuildId as never });
+  const prodArtifactDir = join(tmpRoot, "prod-artifact-r11");
+  mkdirSync(prodArtifactDir, { recursive: true });
+  writeFileSync(
+    join(prodArtifactDir, "build-meta.json"),
+    JSON.stringify({
+      version: "1.0.4",
+      buildId: expectedBuildId,
+      contentSha256: candidateDigestA,
+      gitSha: "1".repeat(40),
+      gitDirty: 0,
+      schemaVersion: 153,
+    }),
+    "utf8",
+  );
+  const serverHandle = createServer(prodConfig, {
+    expectedBuildId: expectedBuildId as never,
+    artifactPath: prodArtifactDir as never,
+  });
   const httpServer = await new Promise<import("node:http").Server>((resolve) => {
     const s = (serverHandle.publicApp ?? serverHandle.app).listen(0, "127.0.0.1", () => resolve(s));
   });
@@ -192,6 +209,11 @@ try {
     assert.equal(srvAuth.executionMode, "deployment_qualification");
     const srvId = srvAuth.getRuntimeIdentity?.();
     assert.equal(srvId?.buildId, expectedBuildId, "R11-001: createServer() authority MUST expose effectiveBuildId");
+    assert.equal(
+      srvId?.candidateContentSha256,
+      candidateDigestA,
+      "R12-001: createServer() authority MUST expose packaged artifact candidateContentSha256",
+    );
     assert.equal(
       srvId?.toolSurfaceVersion,
       actualToolSurfaceVersion,
@@ -290,12 +312,12 @@ try {
       assert.equal(itemEmpty.externalReadiness?.compatibleWorkerAvailable, false);
       assert.equal(itemEmpty.externalReadiness?.continuationSupported, false);
 
-      // (c) Positive coding capability -> compatible!
+      // (c) Positive coding + continuation capability -> compatible & continuationSupported!
       const workerAgent = agents.register({
         name: "codex-r11-worker",
         url: "http://127.0.0.1:44003",
         role: "agent",
-        capabilities: ["code_edit"],
+        capabilities: ["code_edit", "continuation"],
         ttlSeconds: 300,
       });
       const statusPositive = evaluateOperationalQualification({

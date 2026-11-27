@@ -246,7 +246,11 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     );
   }
 
-  const buildMeta = readBuildIdentity(join(dirname(fileURLToPath(import.meta.url)), "build-meta.json"));
+  const moduleBuildMeta = readBuildIdentity(join(dirname(fileURLToPath(import.meta.url)), "build-meta.json"));
+  const artifactBuildMeta = deploymentContext.artifactPath
+    ? readBuildIdentity(join(deploymentContext.artifactPath, "build-meta.json"))
+    : {};
+  const buildMeta = moduleBuildMeta.buildId ? moduleBuildMeta : artifactBuildMeta;
   const transports = new Map<string, Transport>();
   const mcpServers = new Map<string, McpServer>();
   const mcpSessions = new Map<string, McpSessionState>();
@@ -1629,7 +1633,11 @@ export async function runServer(config = loadConfig()): Promise<void> {
   // entrypoint, and passed explicitly downstream. Implementation code no
   // longer reads these fields from process.env.
   const deploymentContext = resolveDeploymentContext();
-  const buildMeta = readBuildIdentity(join(dirname(fileURLToPath(import.meta.url)), "build-meta.json"));
+  const moduleBuildMeta = readBuildIdentity(join(dirname(fileURLToPath(import.meta.url)), "build-meta.json"));
+  const artifactBuildMeta = deploymentContext.artifactPath
+    ? readBuildIdentity(join(deploymentContext.artifactPath, "build-meta.json"))
+    : {};
+  const buildMeta = moduleBuildMeta.buildId ? moduleBuildMeta : artifactBuildMeta;
   const inheritedLockToken = process.env.KONTROL_RUNTIME_LOCK_TOKEN;
   const runtimeLock: RuntimeLockHandle = inheritedLockToken
     ? { path: runtimeLockPath(config.stateDir), record: assertRuntimeLock(config.stateDir, inheritedLockToken) }

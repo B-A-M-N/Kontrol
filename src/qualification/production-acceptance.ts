@@ -33,6 +33,7 @@ import {
   type TestReportEvidence,
 } from "../release-states.js";
 import { readBuildIdentity } from "../runtime-identity.js";
+import { RuntimeQualificationReceiptStore } from "./runtime-receipts.js";
 import {
   projectLiveOperationalQualification,
   type LiveOperationalQualificationProjection,
@@ -235,6 +236,35 @@ export function acceptProductionRelease(input: ProductionAcceptanceInput): Produ
     const windowMissing = win.requiredQualificationKinds.filter((kind) => !passedSet.has(kind));
     if (windowMissing.length > 0) {
       blockers.push(`qualification window required kinds not yet passed: ${windowMissing.join(", ")}`);
+    }
+    // K-WAKE-R12-003: For external_reviewer_round_trip required by an active
+    // deployment window, verify that a passing operational receipt is explicitly
+    // bound to THIS active deploymentId, candidateContentSha256, deployment_qualification
+    // mode, and window interval (never reusing a receipt from an earlier deployment)!
+    if (win.requiredQualificationKinds.includes("external_reviewer_round_trip")) {
+      const extItem = projection.items.find((item) => item.kind === "external_reviewer_round_trip");
+      const extSubjectFp = extItem?.expectedSubjectFingerprint ?? "";
+      const receiptStore = new RuntimeQualificationReceiptStore(input.db.db);
+      const deploymentBoundReceipt = extSubjectFp
+        ? receiptStore.current({
+            kind: "external_reviewer_round_trip",
+            buildId,
+            subjectFingerprint: extSubjectFp,
+            toolSurfaceVersion: projection.toolSurfaceVersion,
+            at: now.toISOString(),
+            acceptanceContext: {
+              deploymentId: win.deploymentId,
+              candidateContentSha256: win.candidateContentSha256,
+              openedAt: win.openedAt,
+              expiresAt: win.expiresAt,
+            },
+          })
+        : undefined;
+      if (!deploymentBoundReceipt) {
+        blockers.push(
+          `external_reviewer_round_trip receipt is not bound to active deployment window ${win.deploymentId} (${win.candidateContentSha256})`,
+        );
+      }
     }
     effectiveDeploymentId = win.deploymentId;
   }

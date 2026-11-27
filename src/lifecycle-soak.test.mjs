@@ -360,17 +360,39 @@ try {
 
   // Keep probing throughout the deliberately slow diagnostic. This is the
   // regression guard for the old synchronous quick_check/event-loop stall.
-  const diagnosticWindowEnds = Date.now() + 5200;
+  // K-WAKE-R12-010: Preserve full latency and probe-count diagnostics so any
+  // host-scheduling contention vs event-loop starvation is explicitly visible.
+  const diagnosticWindowStartMs = Date.now();
+  const diagnosticWindowEnds = diagnosticWindowStartMs + 5200;
   let responsiveProbes = 0;
+  let attemptedProbes = 0;
+  const probeLatenciesMs = [];
   while (Date.now() < diagnosticWindowEnds) {
+    attemptedProbes++;
     const startedAt = performance.now();
     const statuses = await Promise.all([httpStatus("/healthz"), httpStatus("/core-readyz")]);
+    const elapsedProbeMs = performance.now() - startedAt;
+    probeLatenciesMs.push(elapsedProbeMs);
     assert.deepEqual(statuses, [200, 200]);
-    assert.ok(performance.now() - startedAt < 1000, "health/readiness exceeded the local liveness budget during integrity scan");
+    assert.ok(elapsedProbeMs < 1000, `health/readiness exceeded the local liveness budget during integrity scan (${elapsedProbeMs.toFixed(1)}ms)`);
     responsiveProbes++;
     await delay(100);
   }
-  assert.ok(responsiveProbes >= 30, `too few responsive probes during integrity scan: ${responsiveProbes}`);
+  const sortedLatencies = [...probeLatenciesMs].sort((a, b) => a - b);
+  const percentile = (p) => sortedLatencies[Math.min(sortedLatencies.length - 1, Math.floor(sortedLatencies.length * p))] ?? 0;
+  const probeTelemetry = {
+    responsiveProbeCount: responsiveProbes,
+    attemptedProbeCount: attemptedProbes,
+    elapsedMs: Date.now() - diagnosticWindowStartMs,
+    probeLatencyP50Ms: Number(percentile(0.5).toFixed(2)),
+    probeLatencyP95Ms: Number(percentile(0.95).toFixed(2)),
+    probeLatencyMaxMs: Number((sortedLatencies.at(-1) ?? 0).toFixed(2)),
+  };
+  assert.ok(
+    responsiveProbes >= 30,
+    `too few responsive probes during integrity scan: ${responsiveProbes} (${JSON.stringify(probeTelemetry)})`,
+  );
+  console.log(`lifecycle-soak.test.mjs: integrity-scan probe telemetry ${JSON.stringify(probeTelemetry)}`);
   await waitFor(async () => {
     const snapshot = await diagnostics();
     return snapshot.databaseIntegrity?.checkedAt && snapshot.databaseIntegrity.durationMs >= 5000;

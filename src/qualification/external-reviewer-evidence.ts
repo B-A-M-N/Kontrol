@@ -6,6 +6,7 @@
  * `external-execution-observations.ts`; this module owns the causal two-round
  * execution-chain verifier.
  */
+import { createHash } from "node:crypto";
 import {
   ExternalExecutionObservationStore,
   QualificationEvidenceError,
@@ -58,6 +59,9 @@ export type ExternalReviewerRoundTripVerificationResult =
       deploymentId?: string;
       verifiedBuildId?: string;
       verifiedCandidateContentSha256?: string;
+      verifiedTransportConfigId?: string;
+      verifiedCredentialRefId?: string;
+      verifiedCredentialGeneration?: number;
     }
   | { ok: false; code: string; reason: string };
 
@@ -553,28 +557,140 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
   let verifiedSubscriptionId: string | undefined;
   if (transport === "mcp_events") {
     const dlvRows1 = (sqlite.prepare(`
-      select distinct subscription_id as subscriptionId
+      select subscription_id as subscriptionId, created_at as createdAt
         from reviewer_event_deliveries
        where invocation_id = ? and state = 'accepted'
-    `).all?.(firstInvId) ?? []) as Array<{ subscriptionId?: string }>;
+    `).all?.(firstInvId) ?? []) as Array<{ subscriptionId?: string; createdAt?: string }>;
     const dlvRows2 = (sqlite.prepare(`
-      select distinct subscription_id as subscriptionId
+      select subscription_id as subscriptionId, created_at as createdAt
         from reviewer_event_deliveries
        where invocation_id = ? and state = 'accepted'
-    `).all?.(secondInvId) ?? []) as Array<{ subscriptionId?: string }>;
-    const subs1 = new Set(dlvRows1.map((r) => r.subscriptionId?.trim()).filter((v): v is string => Boolean(v)));
-    const shared = dlvRows2
-      .map((r) => r.subscriptionId?.trim())
-      .filter((v): v is string => typeof v === "string" && v.length > 0 && subs1.has(v));
-    const uniqueShared = [...new Set(shared)];
-    if (uniqueShared.length !== 1) {
+    `).all?.(secondInvId) ?? []) as Array<{ subscriptionId?: string; createdAt?: string }>;
+    const subs1 = new Map<string, string>();
+    for (const r of dlvRows1) {
+      const sid = r.subscriptionId?.trim();
+      if (sid && !subs1.has(sid)) subs1.set(sid, r.createdAt ?? "");
+    }
+    const sharedEntries: Array<{ sid: string; dlv1At: string; dlv2At: string }> = [];
+    const seenShared = new Set<string>();
+    for (const r of dlvRows2) {
+      const sid = r.subscriptionId?.trim();
+      if (sid && subs1.has(sid) && !seenShared.has(sid)) {
+        seenShared.add(sid);
+        sharedEntries.push({ sid, dlv1At: subs1.get(sid)!, dlv2At: r.createdAt ?? "" });
+      }
+    }
+    if (sharedEntries.length !== 1) {
       return {
         ok: false,
         code: "mcp_events_subscription_unverified",
-        reason: `MCP Events qualification requires one exact accepted subscription across both rounds (found ${uniqueShared.length}).`,
+        reason: `MCP Events qualification requires one exact accepted subscription across both rounds (found ${sharedEntries.length}).`,
       };
     }
-    verifiedSubscriptionId = uniqueShared[0];
+    const chosen = sharedEntries[0]!;
+    // K-WAKE-R12-006: Verify subscription revision immutability — the subscription
+    // must be active, verified prior to BOTH accepted deliveries, and unmodified
+    // since verification (updated_at === verified_at)!
+    const subRow = sqlite.prepare(`
+      select id, status, verified_at as verifiedAt, updated_at as updatedAt
+        from reviewer_event_subscriptions
+       where id = ? and enrollment_id = ?
+       limit 1
+    `).get(chosen.sid, enrollmentId) as {
+      id?: string;
+      status?: string;
+      verifiedAt?: string | null;
+      updatedAt?: string | null;
+    } | undefined;
+    const subVerMs = Date.parse(subRow?.verifiedAt ?? "");
+    const dlv1Ms = Date.parse(chosen.dlv1At);
+    const dlv2Ms = Date.parse(chosen.dlv2At);
+    if (
+      !subRow?.id
+      || subRow.status !== "active"
+      || !subRow.verifiedAt
+      || !Number.isFinite(subVerMs)
+      || subRow.updatedAt !== subRow.verifiedAt
+      || (Number.isFinite(dlv1Ms) && subVerMs > dlv1Ms)
+      || (Number.isFinite(dlv2Ms) && subVerMs > dlv2Ms)
+    ) {
+      return {
+        ok: false,
+        code: "mcp_events_subscription_revision_mismatch",
+        reason: `MCP Events subscription "${chosen.sid}" revision changed or was not verified prior to both accepted deliveries.`,
+      };
+    }
+    verifiedSubscriptionId = chosen.sid;
+  }
+
+  // K-WAKE-R12-007: For HTTPS webhook qualification, consume and verify the
+  // persisted durable `reviewer_dispatch_attempts` authority snapshot for BOTH
+  // rounds so historical transport config and credential generation are proven!
+  let verifiedTransportConfigId: string | undefined;
+  let verifiedCredentialRefId: string | undefined;
+  let verifiedCredentialGeneration: number | undefined;
+  if (transport === "https_webhook") {
+    type WebhookAttemptRow = {
+      id?: string;
+      enrollmentGeneration?: number | null;
+      routeEpoch?: number | null;
+      transportConfigId?: string | null;
+      credentialRefId?: string | null;
+      credentialGeneration?: number | null;
+      authoritySnapshotJson?: string | null;
+      authoritySnapshotSha256?: string | null;
+    };
+    const loadAcceptedWebhookAttempt = (inv: InvRow): WebhookAttemptRow | undefined => {
+      const row = sqlite.prepare(`
+        select id,
+               enrollment_generation as enrollmentGeneration,
+               route_epoch as routeEpoch,
+               transport_config_id as transportConfigId,
+               credential_ref_id as credentialRefId,
+               credential_generation as credentialGeneration,
+               authority_snapshot_json as authoritySnapshotJson,
+               authority_snapshot_sha256 as authoritySnapshotSha256
+          from reviewer_dispatch_attempts
+         where invocation_id = ?
+           and transport = 'https_webhook'
+           and state = 'accepted'
+         order by attempt_number desc
+         limit 1
+      `).get(inv.id) as WebhookAttemptRow | undefined;
+      if (
+        !row?.id
+        || !row.authoritySnapshotJson
+        || !row.authoritySnapshotSha256
+        || !row.transportConfigId
+        || !row.credentialRefId
+        || typeof row.credentialGeneration !== "number"
+      ) {
+        return undefined;
+      }
+      const computedSha = createHash("sha256").update(row.authoritySnapshotJson).digest("hex");
+      if (computedSha !== row.authoritySnapshotSha256) return undefined;
+      if (row.enrollmentGeneration !== enrollmentGeneration) return undefined;
+      if (row.routeEpoch !== inv.routeEpoch) return undefined;
+      return row;
+    };
+    const wh1 = loadAcceptedWebhookAttempt(round1.inv);
+    const wh2 = loadAcceptedWebhookAttempt(round2.inv);
+    if (
+      !wh1
+      || !wh2
+      || wh1.transportConfigId !== wh2.transportConfigId
+      || wh1.credentialRefId !== wh2.credentialRefId
+      || wh1.credentialGeneration !== wh2.credentialGeneration
+    ) {
+      return {
+        ok: false,
+        code: "webhook_dispatch_authority_unverified",
+        reason: "HTTPS webhook qualification requires verified accepted dispatch authority snapshots with matching transportConfigId, credentialRefId, and credentialGeneration across both rounds.",
+      };
+    }
+    verifiedTransportConfigId = wh1.transportConfigId!;
+    verifiedCredentialRefId = wh1.credentialRefId!;
+    verifiedCredentialGeneration = wh1.credentialGeneration!;
   }
 
   // K-WAKE-R10-001..003 & K-WAKE-R11-003..005: Resolve authoritative observation
@@ -791,5 +907,8 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     ...(obs1.deploymentId ? { deploymentId: obs1.deploymentId } : {}),
     verifiedBuildId: obs1.buildId,
     ...(obs1.candidateContentSha256 ? { verifiedCandidateContentSha256: obs1.candidateContentSha256 } : {}),
+    ...(verifiedTransportConfigId ? { verifiedTransportConfigId } : {}),
+    ...(verifiedCredentialRefId ? { verifiedCredentialRefId } : {}),
+    ...(verifiedCredentialGeneration !== undefined ? { verifiedCredentialGeneration } : {}),
   };
 }

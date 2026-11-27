@@ -107,7 +107,8 @@ try {
     stateDir,
     buildId: "build-r9",
     toolSurfaceVersion: "ts-r9",
-    executionMode: "isolated_development",
+    candidateContentSha256: "9".repeat(64),
+    executionMode: "deployment_qualification",
   });
   const obsStore = new ExternalExecutionObservationStore(db);
 
@@ -333,13 +334,22 @@ try {
     };
 
     const winStartedAt = new Date(Date.now() - 60_000).toISOString();
-    db.sqlite.prepare(`
-      insert into qualification_runs (
-        qualification_id, work_session_id, workspace_session_id, owner_principal_id,
-        kind, admission_build_id, admission_tool_surface_version, admission_subject_fingerprint,
-        execution_status, fixture_lifecycle, created_at, updated_at
-      ) values ('qwin-r9-1', ?, ?, 'owner-r9', 'external_reviewer_round_trip', 'build-r9', 'ts-r9', 'fp-r9', 'pending', 'active', ?, ?)
-    `).run(session.id, ws.id, winStartedAt, winStartedAt);
+    writeFileSync(
+      join(stateDir, "qualification-window.json"),
+      JSON.stringify({
+        version: 1,
+        deploymentId: "qwin-r9-1",
+        candidateBuildId: "build-r9",
+        candidateContentSha256: "9".repeat(64),
+        requiredQualificationKinds: ["external_reviewer_round_trip"],
+        authorization: { operatorConfirmed: true, confirmationId: "op-confirm-r9" },
+        openedAt: winStartedAt,
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        failureDisposition: "rollback",
+        status: "active",
+      }),
+      "utf8",
+    );
     const inv1Live = invocations.get(claim1.invocation.id)!;
     const inv2Live = invocations.get(claim2.invocation.id)!;
     const obs1 = obsStore.recordOperatorControlledObservation({
@@ -348,8 +358,10 @@ try {
       authenticatedObserverId: "op-auth-r9",
       observedExecutionStartedAt: inv1Live.pickedUpAt ?? winStartedAt,
       observedInvocationClaimedAt: inv1Live.pickedUpAt ?? winStartedAt,
+      stateDir,
       expectedBuildId: "build-r9",
-      executionMode: "isolated_development",
+      expectedCandidateContentSha256: "9".repeat(64),
+      executionMode: "deployment_qualification",
     });
     const obs2 = obsStore.recordOperatorControlledObservation({
       qualificationWindowId: "qwin-r9-1",
@@ -357,8 +369,10 @@ try {
       authenticatedObserverId: "op-auth-r9",
       observedExecutionStartedAt: inv2Live.pickedUpAt ?? winStartedAt,
       observedInvocationClaimedAt: inv2Live.pickedUpAt ?? winStartedAt,
+      stateDir,
       expectedBuildId: "build-r9",
-      executionMode: "isolated_development",
+      expectedCandidateContentSha256: "9".repeat(64),
+      executionMode: "deployment_qualification",
     });
 
     const baseEv = {

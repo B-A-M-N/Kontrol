@@ -45,11 +45,20 @@ export type OperationalQualificationItemState =
   | "stale"
   | "unavailable";
 
+export interface ExternalReviewWorkerReadiness {
+  taskDispatchSupported: boolean;
+  codeModificationSupported: boolean;
+  submissionSupported: boolean;
+  continuationSupported: "verified" | "advertised" | "unsupported" | "unknown";
+  adapterGenerationCurrent: boolean;
+}
+
 export interface ExternalQualificationReadiness {
   installationReady: boolean;
   compatibleWorkerAvailable: boolean;
   continuationSupported: boolean;
   externalHostVerified: boolean;
+  workerReadiness?: ExternalReviewWorkerReadiness;
 }
 
 export interface OperationalQualificationItem {
@@ -330,10 +339,11 @@ export function evaluateOperationalQualification(
       "no_review_continuation",
       "no-review-continuation",
     ]);
-    // K-WAKE-R11-007: Positive capability contract for external-review-loop worker
-    // compatibility. Workers with empty/unknown capability sets are NEVER assumed
-    // compatible by default!
-    const POSITIVE_REVIEW_EXECUTION_CAPABILITIES = new Set([
+    // K-WAKE-R11-007 & K-WAKE-R12-009: Separate worker capability dimensions
+    // explicitly. Provider naming NEVER counts as proof of continuation support;
+    // continuation is `"verified"` (current passing reviewed-task receipt),
+    // `"advertised"` (explicit continuation capability), `"unsupported"`, or `"unknown"`.
+    const POSITIVE_CODE_MOD_CAPABILITIES = new Set([
       "code_edit",
       "code-edit",
       "workspace_edit",
@@ -343,45 +353,61 @@ export function evaluateOperationalQualification(
       "coding",
       "edit",
       "write",
+      "acp_worker",
+      "acp-worker",
+    ]);
+    const EXPLICIT_CONTINUATION_CAPABILITIES = new Set([
+      "continuation",
       "review_loop",
       "review-loop",
       "submit_review",
       "submit-review",
-      "acp_worker",
-      "acp-worker",
       "native-reply-resume",
       "native_reply_resume",
-      "continuation",
     ]);
-    const KNOWN_CODING_PROVIDERS = new Set([
-      "codex",
-      "claude",
-      "claude-code",
-      "hermes",
-      "crush",
-      "opencode",
-      "pi",
-      "gemini",
-    ]);
+    const recentWorkerReceipts = store.list("reviewed_task_real_agent", 20);
+    const verifiedContinuationAgentIds = new Set(
+      recentWorkerReceipts
+        .filter((r) => r.status === "passed" && r.buildId === buildId && r.agentId)
+        .map((r) => r.agentId!),
+    );
     const resolveWorkerReviewExecutionReadiness = (worker: { id: string; name: string; capabilities?: string[] }) => {
       const caps = (worker.capabilities ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean);
-      if (caps.some((c) => INCOMPATIBLE_CONTINUATION_CAPABILITIES.has(c))) {
-        return { compatible: false, continuationSupported: false };
-      }
-      const hasPositiveCapability = caps.some((c) => POSITIVE_REVIEW_EXECUTION_CAPABILITIES.has(c));
       const meta = registry?.getAgentAdapterMetadata(worker.id);
-      const hasPositiveAdapterEvidence = Boolean(
-        meta?.provider && KNOWN_CODING_PROVIDERS.has(meta.provider.trim().toLowerCase()),
-      );
-      if (!hasPositiveCapability && !hasPositiveAdapterEvidence) {
-        return { compatible: false, continuationSupported: false };
+      const adapterGenerationCurrent = !(meta?.adapterBuildId && meta.adapterBuildId !== buildId);
+      if (caps.some((c) => INCOMPATIBLE_CONTINUATION_CAPABILITIES.has(c))) {
+        return {
+          compatible: false,
+          readiness: {
+            taskDispatchSupported: false,
+            codeModificationSupported: false,
+            submissionSupported: false,
+            continuationSupported: "unsupported" as const,
+            adapterGenerationCurrent,
+          },
+        };
       }
-      const drift = Boolean(meta?.adapterBuildId && meta.adapterBuildId !== buildId);
-      if (drift) {
-        return { compatible: false, continuationSupported: false };
-      }
-      const continuationSupported = hasPositiveCapability || hasPositiveAdapterEvidence;
-      return { compatible: true, continuationSupported };
+      const codeModificationSupported = caps.some((c) => POSITIVE_CODE_MOD_CAPABILITIES.has(c));
+      const advertisesContinuation = caps.some((c) => EXPLICIT_CONTINUATION_CAPABILITIES.has(c));
+      const verifiedContinuation = verifiedContinuationAgentIds.has(worker.id);
+      const continuationState: "verified" | "advertised" | "unsupported" | "unknown" = verifiedContinuation
+        ? "verified"
+        : advertisesContinuation
+          ? "advertised"
+          : "unknown";
+      const taskDispatchSupported = codeModificationSupported || advertisesContinuation || verifiedContinuation;
+      const submissionSupported = taskDispatchSupported;
+      const compatible = taskDispatchSupported && adapterGenerationCurrent;
+      return {
+        compatible,
+        readiness: {
+          taskDispatchSupported,
+          codeModificationSupported,
+          submissionSupported,
+          continuationSupported: continuationState,
+          adapterGenerationCurrent,
+        },
+      };
     };
 
     const evaluateExternalReadiness = (): ExternalQualificationReadiness => {
@@ -406,13 +432,19 @@ export function evaluateOperationalQualification(
         ? aliveWorkers.filter((a) => a.name === input.targetAgentName || a.id === input.targetAgentName)
         : aliveWorkers;
       const evaluated = candidateWorkers.map((w) => resolveWorkerReviewExecutionReadiness(w));
+      const bestCompatible = evaluated.find((r) => r.compatible && (r.readiness.continuationSupported === "verified" || r.readiness.continuationSupported === "advertised"))
+        ?? evaluated.find((r) => r.compatible)
+        ?? evaluated[0];
       const compatibleWorkerAvailable = evaluated.some((r) => r.compatible);
-      const continuationSupported = evaluated.some((r) => r.compatible && r.continuationSupported);
+      const continuationSupported = evaluated.some(
+        (r) => r.compatible && (r.readiness.continuationSupported === "verified" || r.readiness.continuationSupported === "advertised"),
+      );
       return {
         installationReady,
         compatibleWorkerAvailable,
         continuationSupported,
         externalHostVerified: false,
+        ...(bestCompatible ? { workerReadiness: bestCompatible.readiness } : {}),
       };
     };
 
@@ -421,10 +453,10 @@ export function evaluateOperationalQualification(
       if (kind === "webui_round_trip") return Boolean(defaultWebuiSubject.browserProfileId);
       if (kind === "persistent_review_loop") return Boolean(defaultWebuiSubject.browserProfileId) && aliveWorkers.length > 0;
       if (kind === "external_reviewer_round_trip") {
-        // K-WAKE-R8-012 & R10-007: Separate installation/transport readiness from
-        // compatible review-continuation worker availability and external-host proof!
+        // K-WAKE-R8-012, R10-007 & R12-009: Separate installation/transport readiness from
+        // compatible worker availability and continuation proof!
         const readiness = evaluateExternalReadiness();
-        return readiness.installationReady && readiness.compatibleWorkerAvailable && readiness.continuationSupported;
+        return readiness.installationReady && readiness.compatibleWorkerAvailable;
       }
       if (
         kind === "native_surface_round_trip"
@@ -488,7 +520,7 @@ export function evaluateOperationalQualification(
       const required = requiredSet.has(kind);
       const externalReadiness = kind === "external_reviewer_round_trip" ? evaluateExternalReadiness() : undefined;
       const availableToExecute = kind === "external_reviewer_round_trip"
-        ? Boolean(externalReadiness?.installationReady && externalReadiness?.compatibleWorkerAvailable && externalReadiness?.continuationSupported)
+        ? Boolean(externalReadiness?.installationReady && externalReadiness?.compatibleWorkerAvailable)
         : isAvailableToExecute(kind);
       const requestedWebUiProvider = input.webuiProvider?.trim().toLowerCase();
       const allPrior = (kind === "webui_round_trip" || kind === "persistent_review_loop") && requestedWebUiProvider

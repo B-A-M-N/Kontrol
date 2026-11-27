@@ -157,7 +157,8 @@ try {
     stateDir,
     buildId: "build-r8",
     toolSurfaceVersion: "ts-r8",
-    executionMode: "isolated_development",
+    candidateContentSha256: "8".repeat(64),
+    executionMode: "deployment_qualification",
   });
 
   const reviewWorkflow = createReviewWorkflowService({
@@ -421,13 +422,22 @@ try {
     const obsStore = new ExternalExecutionObservationStore(db);
     const qualWindowId = `qwin_r8_${randomUUID()}`;
     const winStartedAt = new Date(Date.now() - 60_000).toISOString();
-    db.sqlite.prepare(`
-      insert into qualification_runs (
-        qualification_id, work_session_id, workspace_session_id, owner_principal_id,
-        kind, admission_build_id, admission_tool_surface_version, admission_subject_fingerprint,
-        execution_status, fixture_lifecycle, created_at, updated_at
-      ) values (?, ?, ?, 'owner-r8', 'external_reviewer_round_trip', 'build-r8', 'ts-r8', 'fp-r8', 'pending', 'active', ?, ?)
-    `).run(qualWindowId, twoRoundSessionId, ws.id, winStartedAt, winStartedAt);
+    writeFileSync(
+      join(stateDir, "qualification-window.json"),
+      JSON.stringify({
+        version: 1,
+        deploymentId: qualWindowId,
+        candidateBuildId: "build-r8",
+        candidateContentSha256: "8".repeat(64),
+        requiredQualificationKinds: ["external_reviewer_round_trip"],
+        authorization: { operatorConfirmed: true, confirmationId: "op-confirm-r8" },
+        openedAt: winStartedAt,
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        failureDisposition: "rollback",
+        status: "active",
+      }),
+      "utf8",
+    );
     const inv1Row = invocations.get(firstInvId)!;
     const inv2Row = invocations.get(secondInvId)!;
     const obs1 = obsStore.recordOperatorControlledObservation({
@@ -436,8 +446,10 @@ try {
       authenticatedObserverId: "operator-r8",
       observedExecutionStartedAt: inv1Row.pickedUpAt ?? winStartedAt,
       observedInvocationClaimedAt: inv1Row.pickedUpAt ?? winStartedAt,
+      stateDir,
       expectedBuildId: "build-r8",
-      executionMode: "isolated_development",
+      expectedCandidateContentSha256: "8".repeat(64),
+      executionMode: "deployment_qualification",
     });
     const obs2 = obsStore.recordOperatorControlledObservation({
       qualificationWindowId: qualWindowId,
@@ -445,8 +457,10 @@ try {
       authenticatedObserverId: "operator-r8",
       observedExecutionStartedAt: inv2Row.pickedUpAt ?? winStartedAt,
       observedInvocationClaimedAt: inv2Row.pickedUpAt ?? winStartedAt,
+      stateDir,
       expectedBuildId: "build-r8",
-      executionMode: "isolated_development",
+      expectedCandidateContentSha256: "8".repeat(64),
+      executionMode: "deployment_qualification",
     });
 
     // Now test R8-001, R8-002, R8-003 through the ACTUAL RuntimeQualificationReceiptStore.record()!
@@ -590,7 +604,9 @@ try {
     // Positive: Complete authoritative two-round execution -> ACCEPTED by store.record()!
     const directCheck = verifyExternalReviewerRoundTripEvidenceInDb(db.sqlite, validEvidence, {
       expectedBuildId: "build-r8",
-      executionMode: "isolated_development",
+      expectedCandidateContentSha256: "8".repeat(64),
+      stateDir,
+      executionMode: "deployment_qualification",
     });
     assert.equal(directCheck.ok, true, `R8-001/003: direct DB check failed: ${!directCheck.ok ? directCheck.reason : ""}`);
     if (directCheck.ok) {

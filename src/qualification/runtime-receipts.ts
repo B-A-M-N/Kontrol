@@ -363,10 +363,14 @@ export function validateQualificationReceiptEvidence(
     if (!Array.isArray(workers) || workers.length === 0) {
       throw new Error("external_reviewer_round_trip requires workerExecutionIdentities");
     }
-    if (evidence.transport !== "scheduled_pull") {
-      if (typeof evidence.externalExecutionId !== "string" || !evidence.externalExecutionId.trim()) {
-        throw new Error("external_reviewer_round_trip for event-driven transports requires externalExecutionId");
-      }
+    // K-WAKE-R12-008: Do NOT require manufactured `externalExecutionId` for
+    // notification-only transports (`mcp_events`, `email_relay`) or `scheduled_pull`.
+    // When `externalExecutionId` is supplied, require it to be a non-empty string.
+    if (
+      evidence.externalExecutionId !== undefined
+      && (typeof evidence.externalExecutionId !== "string" || !evidence.externalExecutionId.trim())
+    ) {
+      throw new Error("external_reviewer_round_trip externalExecutionId must be a non-empty string when provided");
     }
   } else if (kind === "native_surface_round_trip") {
     if (evidence.capabilityNegotiated !== true || evidence.protocolVersion !== 1) {
@@ -523,10 +527,25 @@ function toReceipt(row: typeof runtimeQualificationReceipts.$inferSelect): Quali
  * old receipt is STALE, never "close enough". Strict evidence validation is
  * enforced at this durable store boundary by default for all operational
  * assurance classes. */
+const CANDIDATE_DIGEST_RE = /^[a-f0-9]{64}$/i;
+
 export interface ResolvedRuntimeQualificationIdentity {
   buildId: string;
   toolSurfaceVersion: string;
   candidateContentSha256?: string;
+}
+
+export interface DeploymentQualificationIdentity {
+  buildId: string;
+  toolSurfaceVersion: string;
+  candidateContentSha256: string;
+}
+
+export interface QualificationAcceptanceContext {
+  deploymentId: string;
+  candidateContentSha256: string;
+  openedAt: string;
+  expiresAt: string;
 }
 
 export interface RuntimeQualificationAuthorityContext {
@@ -540,8 +559,10 @@ export interface RuntimeQualificationAuthorityContext {
 }
 
 /**
- * K-WAKE-R11-001 & K-WAKE-R11-002: Single shared runtime qualification authority
- * constructor used by BOTH production `createServer()` AND strict CLI receipt import.
+ * K-WAKE-R11-001, K-WAKE-R11-002 & K-WAKE-R12-001: Single shared runtime
+ * qualification authority constructor used by BOTH production `createServer()`
+ * AND strict CLI receipt import. In `deployment_qualification` mode, a valid
+ * 64-hex `candidateContentSha256` from the validated release identity is MANDATORY.
  */
 export function resolveRuntimeQualificationAuthority(input: {
   stateDir: string;
@@ -560,6 +581,13 @@ export function resolveRuntimeQualificationAuthority(input: {
       const toolSurfaceVersion = (input.getToolSurfaceVersion?.() ?? input.toolSurfaceVersion)?.trim();
       if (!buildId || !toolSurfaceVersion) return undefined;
       const candidateContentSha256 = input.candidateContentSha256?.trim();
+      if (executionMode === "deployment_qualification") {
+        if (!candidateContentSha256 || !CANDIDATE_DIGEST_RE.test(candidateContentSha256)) {
+          return undefined;
+        }
+      } else if (candidateContentSha256 && !CANDIDATE_DIGEST_RE.test(candidateContentSha256)) {
+        return undefined;
+      }
       return {
         buildId,
         toolSurfaceVersion,
@@ -573,26 +601,25 @@ function resolveAuthoritativeIdentityFromContext(
   authority?: RuntimeQualificationAuthorityContext,
 ): ResolvedRuntimeQualificationIdentity | undefined {
   if (!authority) return undefined;
-  if (authority.getRuntimeIdentity) {
-    const resolved = authority.getRuntimeIdentity();
-    if (!resolved?.buildId?.trim() || !resolved?.toolSurfaceVersion?.trim()) return undefined;
-    return {
-      buildId: resolved.buildId.trim(),
-      toolSurfaceVersion: resolved.toolSurfaceVersion.trim(),
-      ...(resolved.candidateContentSha256?.trim()
-        ? { candidateContentSha256: resolved.candidateContentSha256.trim() }
-        : {}),
-    };
+  const executionMode = authority.executionMode ?? "deployment_qualification";
+  const resolved = authority.getRuntimeIdentity
+    ? authority.getRuntimeIdentity()
+    : {
+        buildId: authority.buildId?.trim() ?? "",
+        toolSurfaceVersion: authority.toolSurfaceVersion?.trim() ?? "",
+        candidateContentSha256: authority.candidateContentSha256?.trim(),
+      };
+  if (!resolved?.buildId?.trim() || !resolved?.toolSurfaceVersion?.trim()) return undefined;
+  const digest = resolved.candidateContentSha256?.trim();
+  if (executionMode === "deployment_qualification") {
+    if (!digest || !CANDIDATE_DIGEST_RE.test(digest)) return undefined;
+  } else if (digest && !CANDIDATE_DIGEST_RE.test(digest)) {
+    return undefined;
   }
-  const buildId = authority.buildId?.trim();
-  const toolSurfaceVersion = authority.toolSurfaceVersion?.trim();
-  if (!buildId || !toolSurfaceVersion) return undefined;
   return {
-    buildId,
-    toolSurfaceVersion,
-    ...(authority.candidateContentSha256?.trim()
-      ? { candidateContentSha256: authority.candidateContentSha256.trim() }
-      : {}),
+    buildId: resolved.buildId.trim(),
+    toolSurfaceVersion: resolved.toolSurfaceVersion.trim(),
+    ...(digest ? { candidateContentSha256: digest } : {}),
   };
 }
 
@@ -639,14 +666,23 @@ export class RuntimeQualificationReceiptStore {
             "Authoritative SQLite database handle is required to verify external_reviewer_round_trip qualification receipts.",
           );
         }
-        // K-WAKE-R10-005 & K-WAKE-R11-001: Passing operational external qualification
-        // MUST be backed by complete server-owned runtime qualification authority!
-        // NEVER fall back to caller-supplied buildId, toolSurfaceVersion, or stateDir.
+        // K-WAKE-R10-005, K-WAKE-R11-001, K-WAKE-R12-001 & K-WAKE-R12-002:
+        // Passing operational external qualification MUST be backed by complete
+        // server-owned deployment_qualification authority (including 64-hex
+        // candidateContentSha256). Isolated development execution CANNOT issue
+        // an operational assurance receipt!
+        const executionMode = this.authority?.executionMode ?? "deployment_qualification";
+        if (executionMode === "isolated_development" && OPERATIONAL_ASSURANCE_CLASSES.has(assuranceClass)) {
+          throw new QualificationEvidenceError(
+            "development_evidence_not_operational",
+            "Isolated development execution cannot issue an operational qualification receipt; use a non-operational assuranceClass or deployment_qualification mode.",
+          );
+        }
         const authIdentity = resolveAuthoritativeIdentityFromContext(this.authority);
         if (!this.authority?.stateDir?.trim() || !authIdentity) {
           throw new QualificationEvidenceError(
             "qualification_runtime_authority_unavailable",
-            "Complete server-owned runtime qualification authority (stateDir, buildId, toolSurfaceVersion) is required to admit passing operational external_reviewer_round_trip receipts.",
+            "Complete server-owned runtime qualification authority (stateDir, buildId, toolSurfaceVersion, and candidateContentSha256 for deployment_qualification) is required to admit passing operational external_reviewer_round_trip receipts.",
           );
         }
         if (input.buildId !== authIdentity.buildId) {
@@ -672,7 +708,6 @@ export class RuntimeQualificationReceiptStore {
           );
         }
         const authoritativeStateDir = this.authority.stateDir;
-        const executionMode = this.authority.executionMode ?? "deployment_qualification";
 
         const verified = verifyExternalReviewerRoundTripEvidenceInDb(sqlite, input.evidence, {
           expectedBuildId: authIdentity.buildId,
@@ -720,6 +755,22 @@ export class RuntimeQualificationReceiptStore {
             `Unable to derive canonical qualification subject for verified enrollment "${verified.enrollmentId}": ${canonicalSubject.code} (missing ${canonicalSubject.missingFields.join(", ")}).`,
           );
         }
+        // K-WAKE-R12-007: For HTTPS webhook qualification, verify that the
+        // historical persisted dispatch authority snapshot matches the current
+        // subject's transport config and credential generation (preventing a
+        // rotated credential from retroactively inheriting old dispatch proof)!
+        if (verified.transport === "https_webhook") {
+          if (
+            verified.verifiedTransportConfigId !== canonicalSubject.subject.transportConfigId
+            || verified.verifiedCredentialRefId !== canonicalSubject.subject.transportCredentialRefId
+            || verified.verifiedCredentialGeneration !== canonicalSubject.subject.transportCredentialGeneration
+          ) {
+            throw new QualificationEvidenceError(
+              "webhook_dispatch_authority_stale",
+              `Historical webhook dispatch authority (config=${verified.verifiedTransportConfigId ?? "none"}, cred=${verified.verifiedCredentialRefId ?? "none"}@gen=${String(verified.verifiedCredentialGeneration)}) does not match current installation subject (config=${canonicalSubject.subject.transportConfigId ?? "none"}, cred=${canonicalSubject.subject.transportCredentialRefId ?? "none"}@gen=${String(canonicalSubject.subject.transportCredentialGeneration)}).`,
+            );
+          }
+        }
         if (input.subjectFingerprint && input.subjectFingerprint !== canonicalSubject.fingerprint) {
           throw new QualificationEvidenceError(
             "qualification_subject_mismatch",
@@ -738,10 +789,16 @@ export class RuntimeQualificationReceiptStore {
           verifiedExecutionOriginStatus: verified.executionOriginStatus,
           verifiedEvidenceStage: verified.evidenceStage,
           verifiedObservationReceiptIds: verified.observationReceiptIds,
+          verifiedQualificationExecutionMode: executionMode,
           ...(verified.qualificationWindowId ? { verifiedQualificationWindowId: verified.qualificationWindowId } : {}),
           ...(verified.deploymentId ? { verifiedDeploymentId: verified.deploymentId } : {}),
           ...(verified.verifiedCandidateContentSha256
             ? { verifiedCandidateContentSha256: verified.verifiedCandidateContentSha256 }
+            : {}),
+          ...(verified.verifiedTransportConfigId ? { verifiedTransportConfigId: verified.verifiedTransportConfigId } : {}),
+          ...(verified.verifiedCredentialRefId ? { verifiedCredentialRefId: verified.verifiedCredentialRefId } : {}),
+          ...(verified.verifiedCredentialGeneration !== undefined
+            ? { verifiedCredentialGeneration: verified.verifiedCredentialGeneration }
             : {}),
         };
       }
@@ -810,6 +867,8 @@ export class RuntimeQualificationReceiptStore {
     subjectFingerprint: string;
     toolSurfaceVersion?: string;
     at?: string;
+    /** K-WAKE-R12-003: Optional deployment-window acceptance context requiring receipt provenance bound to the exact active deployment! */
+    acceptanceContext?: QualificationAcceptanceContext;
   }): QualificationReceipt | undefined {
     const at = params.at ?? new Date().toISOString();
     const filters = [
@@ -824,12 +883,36 @@ export class RuntimeQualificationReceiptStore {
     if (params.toolSurfaceVersion) {
       filters.push(eq(runtimeQualificationReceipts.toolSurfaceVersion, params.toolSurfaceVersion));
     }
-    const [row] = this.db.select().from(runtimeQualificationReceipts)
+    const rows = this.db.select().from(runtimeQualificationReceipts)
       .where(and(...filters))
       .orderBy(desc(runtimeQualificationReceipts.createdAt))
-      .limit(1)
+      .limit(params.acceptanceContext ? 50 : 1)
       .all();
-    return row ? toReceipt(row) : undefined;
+    if (!params.acceptanceContext) {
+      return rows[0] ? toReceipt(rows[0]) : undefined;
+    }
+    const ctx = params.acceptanceContext;
+    const openedMs = Date.parse(ctx.openedAt);
+    const expiresMs = Date.parse(ctx.expiresAt);
+    for (const row of rows) {
+      const receipt = toReceipt(row);
+      let ev: Record<string, unknown> = {};
+      try {
+        ev = JSON.parse(receipt.evidenceJson) as Record<string, unknown>;
+      } catch {
+        continue;
+      }
+      if (params.kind === "external_reviewer_round_trip") {
+        if (ev.verifiedQualificationExecutionMode !== "deployment_qualification") continue;
+        if (ev.verifiedDeploymentId !== ctx.deploymentId) continue;
+        if (ev.verifiedCandidateContentSha256 !== ctx.candidateContentSha256) continue;
+      }
+      const createdMs = Date.parse(receipt.createdAt);
+      if (Number.isFinite(openedMs) && Number.isFinite(createdMs) && createdMs < openedMs) continue;
+      if (Number.isFinite(expiresMs) && Number.isFinite(createdMs) && createdMs > expiresMs) continue;
+      return receipt;
+    }
+    return undefined;
   }
 
   hasCurrent(params: Parameters<RuntimeQualificationReceiptStore["current"]>[0]): boolean {
