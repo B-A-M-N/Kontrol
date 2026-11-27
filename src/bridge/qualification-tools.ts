@@ -149,6 +149,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
             toolSurfaceVersion,
             context: qualCtx,
             candidateConversationMode: conversationMode,
+            stateDir: qualCtx.stateDir ?? config.serverConfig?.stateDir,
           })
         : {
             buildId,

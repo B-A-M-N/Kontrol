@@ -41,6 +41,9 @@ export function resolveWebUiSubjectMaterialForContext(input: {
   candidateProvider?: string;
   candidateConversationMode?: WebUiConversationMode | "isolated_invocation";
   enrollmentId?: string;
+  stateDir?: string;
+  protocol?: string;
+  subscriptionId?: string;
   invocationMode?: string;
   transportVersion?: string;
   enrollmentGeneration?: number;
@@ -60,13 +63,53 @@ export function resolveWebUiSubjectMaterialForContext(input: {
   const effectiveProvider = input.context.webuiProvider
     || input.candidateProvider?.trim().toLowerCase()
     || "chatgpt";
-  // K-WAKE-R6-012: Route external reviewer enrollments through the strict
-  // fail-closed qualification subject resolver when enrollmentId is specified.
-  if (input.enrollmentId?.trim()) {
+
+  // K-WAKE-R6-012, R7-007 & R7-009: Resolve external reviewer enrollment from
+  // explicit input, authoritative qualification context target, OR active
+  // server-owned isolated_invocation route for targetWs, and pass canonical stateDir!
+  let effectiveEnrollmentId = input.enrollmentId?.trim()
+    || (input.context.reviewerTarget?.kind === "external_invocation"
+      ? input.context.reviewerTarget.enrollmentId.trim()
+      : undefined)
+    || input.context.enrollmentId?.trim();
+  const effectiveProtocol = input.protocol?.trim()
+    || (input.context.reviewerTarget?.kind === "external_invocation"
+      ? input.context.reviewerTarget.protocol?.trim()
+      : undefined);
+  const effectiveSubscriptionId = input.subscriptionId?.trim()
+    || (input.context.reviewerTarget?.kind === "external_invocation"
+      ? input.context.reviewerTarget.subscriptionId?.trim()
+      : undefined);
+
+  if (!effectiveEnrollmentId && targetWs) {
+    try {
+      const activeExtRoute = input.db.sqlite.prepare(`
+        select rr.enrollment_id as enrollmentId
+          from review_routes rr
+          inner join work_sessions ws on ws.id = rr.work_session_id
+         where ws.workspace_session_id = ?
+           and rr.status = 'active'
+           and rr.context_policy = 'isolated_invocation'
+           and rr.enrollment_id is not null
+         order by rr.updated_at desc
+         limit 1
+      `).get(targetWs) as { enrollmentId?: string | null } | undefined;
+      if (activeExtRoute?.enrollmentId) {
+        effectiveEnrollmentId = activeExtRoute.enrollmentId;
+      }
+    } catch {
+      // minimal fixture without review_routes/work_sessions
+    }
+  }
+
+  if (effectiveEnrollmentId) {
     const strict = resolveExternalReviewerQualificationSubject(input.db.sqlite, {
       buildId: input.buildId,
       toolSurfaceVersion: input.toolSurfaceVersion,
-      enrollmentId: input.enrollmentId.trim(),
+      enrollmentId: effectiveEnrollmentId,
+      stateDir: input.stateDir ?? input.context.stateDir,
+      protocol: effectiveProtocol,
+      subscriptionId: effectiveSubscriptionId,
     });
     if (!strict.ok) {
       throw new Error(`${strict.code}: missing ${strict.missingFields.join(", ")}`);
@@ -176,6 +219,36 @@ export function resolveQualificationSubject(input: {
         browserAuthRevision: defaultWebuiSubject.browserAuthRevision,
       }),
       subjectMaterial: material,
+    };
+  }
+
+  if (kind === "external_reviewer_round_trip") {
+    let candidateEnrollmentId: string | undefined;
+    let candidateSubscriptionId: string | undefined;
+    if (latestReceipt) {
+      try {
+        const ev = JSON.parse(latestReceipt.evidenceJson) as Record<string, unknown>;
+        if (typeof ev.enrollmentId === "string" && ev.enrollmentId.trim()) {
+          candidateEnrollmentId = ev.enrollmentId.trim();
+        }
+        if (typeof ev.subscriptionId === "string" && ev.subscriptionId.trim()) {
+          candidateSubscriptionId = ev.subscriptionId.trim();
+        }
+      } catch {
+        // ignore malformed evidence
+      }
+    }
+    const subject = resolveWebUiSubjectMaterialForContext({
+      db,
+      buildId,
+      toolSurfaceVersion,
+      context,
+      enrollmentId: candidateEnrollmentId,
+      subscriptionId: candidateSubscriptionId,
+    });
+    return {
+      expectedSubjectFingerprint: deriveWebUiSubjectFingerprint(subject),
+      subjectMaterial: normalizeWebUiSubjectMaterial(subject),
     };
   }
 

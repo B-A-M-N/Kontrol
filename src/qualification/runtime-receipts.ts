@@ -6,6 +6,7 @@ import { runtimeQualificationReceipts } from "../db/schema.js";
 export const QUALIFICATION_KINDS = [
   "webui_round_trip",
   "persistent_review_loop",
+  "external_reviewer_round_trip",
   "workspace_app_human_control",
   "reviewed_task_real_agent",
   "worker_cancellation",
@@ -45,6 +46,56 @@ export function canonicalJson(value: unknown): string {
     return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
   }
   return JSON.stringify(value);
+}
+
+/**
+ * K-WAKE-R7-008: Verify `external_reviewer_round_trip` evidence against
+ * authoritative persisted SQLite records (enrollments, invocations, submissions,
+ * and canonical settlements) so receipt admission never relies solely on
+ * caller-supplied booleans.
+ */
+export function verifyExternalReviewerRoundTripEvidenceInDb(
+  sqlite: { prepare(sql: string): { get(...params: unknown[]): unknown } },
+  evidence: Record<string, unknown>,
+): { ok: true } | { ok: false; reason: string } {
+  const enrollmentId = String(evidence.enrollmentId ?? "");
+  const enrollmentGeneration = Number(evidence.enrollmentGeneration ?? 0);
+  const enr = sqlite.prepare(
+    "select id, generation, transport, status from external_reviewer_enrollments where id = ? limit 1",
+  ).get(enrollmentId) as { id?: string; generation?: number; transport?: string; status?: string } | undefined;
+  if (!enr?.id || enr.status !== "active" || enr.generation !== enrollmentGeneration) {
+    return { ok: false, reason: `Authoritative enrollment "${enrollmentId}" (gen=${enrollmentGeneration}) not found or not active.` };
+  }
+  if (enr.transport !== evidence.transport) {
+    return { ok: false, reason: `Enrollment transport "${enr.transport}" does not match evidence transport "${String(evidence.transport)}".` };
+  }
+  for (const [invKey, subKey, recKey] of [
+    ["firstInvocationId", "firstSubmissionId", "firstSettlementReceiptId"],
+    ["secondInvocationId", "secondSubmissionId", "secondSettlementReceiptId"],
+  ] as const) {
+    const invId = String(evidence[invKey] ?? "");
+    const subId = String(evidence[subKey] ?? "");
+    const recId = String(evidence[recKey] ?? "");
+    const inv = sqlite.prepare(
+      "select id, submission_id as submissionId, state, claimed_by_enrollment_id as claimedByEnrollmentId from reviewer_invocations where id = ? limit 1",
+    ).get(invId) as { id?: string; submissionId?: string; state?: string; claimedByEnrollmentId?: string } | undefined;
+    if (!inv?.id || inv.state !== "settled" || inv.submissionId !== subId || inv.claimedByEnrollmentId !== enrollmentId) {
+      return { ok: false, reason: `Persisted settled invocation "${invId}" does not match submission "${subId}" and enrollment "${enrollmentId}".` };
+    }
+    const rec = sqlite.prepare(
+      "select id, invocation_id as invocationId from reviewer_invocation_settlements where id = ? limit 1",
+    ).get(recId) as { id?: string; invocationId?: string } | undefined;
+    if (!rec?.id || rec.invocationId !== invId) {
+      return { ok: false, reason: `Persisted settlement receipt "${recId}" does not match invocation "${invId}".` };
+    }
+    const sub = sqlite.prepare(
+      "select id from work_session_submissions where id = ? limit 1",
+    ).get(subId) as { id?: string } | undefined;
+    if (!sub?.id) {
+      return { ok: false, reason: `Persisted submission "${subId}" not found.` };
+    }
+  }
+  return { ok: true };
 }
 
 export function canonicalEvidenceSha256(evidence: unknown): string {
@@ -295,6 +346,51 @@ export function validateQualificationReceiptEvidence(
     const workers = evidence.workerExecutionIdentities;
     if (!Array.isArray(workers) || workers.length === 0) {
       throw new Error("persistent_review_loop requires workerExecutionIdentities");
+    }
+  } else if (kind === "external_reviewer_round_trip") {
+    for (const field of [
+      "enrollmentId",
+      "transport",
+      "firstInvocationId",
+      "firstSubmissionId",
+      "firstSettlementReceiptId",
+      "secondInvocationId",
+      "secondSubmissionId",
+      "secondSettlementReceiptId",
+    ]) {
+      if (typeof evidence[field] !== "string" || !(evidence[field] as string).trim()) {
+        throw new Error(`external_reviewer_round_trip requires ${field}`);
+      }
+    }
+    if (typeof evidence.enrollmentGeneration !== "number" || !Number.isInteger(evidence.enrollmentGeneration) || evidence.enrollmentGeneration < 1) {
+      throw new Error("external_reviewer_round_trip requires integer enrollmentGeneration >= 1");
+    }
+    if (!["scheduled_pull", "mcp_events", "https_webhook", "email_relay"].includes(String(evidence.transport))) {
+      throw new Error("external_reviewer_round_trip requires a valid external transport");
+    }
+    if (evidence.firstInvocationId === evidence.secondInvocationId) {
+      throw new Error("external_reviewer_round_trip requires two distinct invocation IDs");
+    }
+    if (evidence.firstSubmissionId === evidence.secondSubmissionId) {
+      throw new Error("external_reviewer_round_trip requires two distinct submission IDs");
+    }
+    if (evidence.firstSettlementReceiptId === evidence.secondSettlementReceiptId) {
+      throw new Error("external_reviewer_round_trip requires two distinct settlement receipt IDs");
+    }
+    if (evidence.independentlyInitiated !== true || evidence.browserAutomationUsed !== false) {
+      throw new Error("external_reviewer_round_trip requires independentlyInitiated=true and browserAutomationUsed=false");
+    }
+    if (evidence.correctionObserved !== true || evidence.terminalSettlementObserved !== true) {
+      throw new Error("external_reviewer_round_trip requires correctionObserved=true and terminalSettlementObserved=true");
+    }
+    const workers = evidence.workerExecutionIdentities;
+    if (!Array.isArray(workers) || workers.length === 0) {
+      throw new Error("external_reviewer_round_trip requires workerExecutionIdentities");
+    }
+    if (evidence.transport !== "scheduled_pull") {
+      if (typeof evidence.externalExecutionId !== "string" || !evidence.externalExecutionId.trim()) {
+        throw new Error("external_reviewer_round_trip for event-driven transports requires externalExecutionId");
+      }
     }
   } else if (kind === "native_surface_round_trip") {
     if (evidence.capabilityNegotiated !== true || evidence.protocolVersion !== 1) {

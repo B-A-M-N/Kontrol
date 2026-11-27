@@ -13,6 +13,7 @@ import { browserDispatchPolicy } from "../review-thread/conversation-policy.js";
 import { createReviewPacket } from "../review-thread/review-packet.js";
 import { resolveWorkerExecutionIdentity, verifyExecutionIdentity } from "../review-thread/worker-execution-identity.js";
 import { createReviewerInvocationBroker } from "../reviewer-invocation/broker.js";
+import { buildReviewInspectionManifest } from "../reviewer-invocation/inspection-manifest.js";
 import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
 import { deriveContextPolicyFromRouteMode, deriveInvocationMode, type ReviewerTransport } from "../reviewer-invocation/types.js";
 import {
@@ -320,6 +321,16 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
               }
             : undefined;
           if (currentRoute && (effectiveTransport !== "manual" || currentRoute.enrollmentId)) {
+            // K-WAKE-R7-006: Build and persist typed immutable inspection manifest at canonical admission!
+            const { manifest: inspManifest, manifestSha256: inspManifestSha256 } = buildReviewInspectionManifest({
+              submissionId: submission.id,
+              reviewEpoch: submission.reviewEpoch,
+              snapshotRef: submission.snapshotRef ?? submission.snapshotCommit ?? "",
+              diffSha256: submission.diffSha256 ?? "",
+              packetSha256: packetSha256 ?? "",
+              changedFiles: submission.files ?? [],
+              uncoveredPaths: submission.coverage?.uncoveredPaths ?? [],
+            });
             broker.enqueue({
               routeId: currentRoute.id,
               routeEpoch: currentRoute.routeEpoch,
@@ -329,6 +340,8 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
               submissionId: submission.id,
               reviewEpoch: submission.reviewEpoch,
               packetSha256,
+              inspectionManifestJson: JSON.stringify(inspManifest),
+              inspectionManifestSha256: inspManifestSha256,
               protocol: "kontrol.review-browser-prompt.v1",
               purpose: "review_loop",
               enrollmentId: currentRoute.enrollmentId,

@@ -249,6 +249,8 @@ export interface ReviewerInvocation {
   submissionId?: string;
   reviewEpoch?: number;
   packetSha256?: string;
+  inspectionManifestJson?: string;
+  inspectionManifestSha256?: string;
   protocol: ReviewerInvocationProtocol;
   purpose: ReviewerInvocationPurpose;
   enrollmentId?: string;

@@ -40,6 +40,8 @@ export interface EnqueueReviewerInvocationInput {
   submissionId?: string;
   reviewEpoch?: number;
   packetSha256?: string;
+  inspectionManifestJson?: string;
+  inspectionManifestSha256?: string;
   protocol?: ReviewerInvocationProtocol;
   purpose?: ReviewerInvocationPurpose;
   enrollmentId?: string;
@@ -52,11 +54,39 @@ export interface EnqueueReviewerInvocationInput {
   browserTurnPayload?: Record<string, unknown>;
 }
 
-export interface ReviewerInvocationBroker {
+export interface InvocationAdmissionService {
   enqueue(input: EnqueueReviewerInvocationInput, now?: Date): { invocation: ReviewerInvocation; created: boolean; outboxEnqueued: boolean };
+}
+
+export interface AuthorizedInvocationDispatcher {
   dispatch(invocationId: string, now?: Date, claimToken?: string): Promise<{ invocation?: ReviewerInvocation; outcome: TransportDispatchOutcome }>;
+}
+
+export interface ReviewerInvocationBroker extends InvocationAdmissionService, AuthorizedInvocationDispatcher {
   reconcileStartup(now?: Date): { safeToRetry: string[]; fencedUncertain: string[]; restoredAccepted: string[] };
   sweepWatchdogs(now?: Date): { expiredIds: string[] };
+}
+
+/** Admission-only broker composition for callers that enqueue without outbound dispatch (K-WAKE-R7-012). */
+export function createInvocationAdmissionService(deps: {
+  invocations: ReviewerInvocationStore;
+  dispatchOutbox?: Pick<DispatchOutbox, "enqueue">;
+  eventStore?: Pick<EventStore, "appendEvent">;
+}): InvocationAdmissionService {
+  const broker = createReviewerInvocationBroker(deps);
+  return { enqueue: broker.enqueue };
+}
+
+/** Authorized outbound dispatcher composition requiring mandatory database authority (K-WAKE-R7-012). */
+export function createAuthorizedInvocationDispatcher(deps: {
+  db: DatabaseHandle;
+  invocations: ReviewerInvocationStore;
+  dispatchOutbox?: Pick<DispatchOutbox, "enqueue">;
+  eventStore?: Pick<EventStore, "appendEvent">;
+  transports?: Partial<Record<ReviewerTransport, ReviewerTransportAdapter>>;
+}): AuthorizedInvocationDispatcher {
+  const broker = createReviewerInvocationBroker(deps);
+  return { dispatch: broker.dispatch };
 }
 
 export function createReviewerInvocationBroker(deps: {
@@ -81,6 +111,8 @@ export function createReviewerInvocationBroker(deps: {
         submissionId: input.submissionId,
         reviewEpoch: input.reviewEpoch,
         packetSha256: input.packetSha256,
+        inspectionManifestJson: input.inspectionManifestJson,
+        inspectionManifestSha256: input.inspectionManifestSha256,
         protocol: input.protocol ?? "kontrol.review-browser-prompt.v1",
         purpose: input.purpose ?? "review_loop",
         enrollmentId: input.enrollmentId,
@@ -191,19 +223,30 @@ export function createReviewerInvocationBroker(deps: {
         };
       }
 
-      // K-WAKE-R3-018, R4-014 & R5-014: Full fail-closed pre-transmission dispatch
-      // authorization when DB authority is present.
-      const checkDispatchAuthority = (): { ok: true } | { ok: false; code: string; reason: string } => {
-        if (!deps.db) return { ok: true };
+      // K-WAKE-R3-018, R4-014, R5-014, R6-010 & R7-012: Mandatory fail-closed
+      // pre-transmission dispatch authorization (zero missing-DB fallback!).
+      const checkDispatchAuthority = ():
+        | { ok: true; enrollmentGeneration?: number; routeEpoch?: number; transportConfigRevision?: string }
+        | { ok: false; code: string; reason: string } => {
+        if (!deps.db) {
+          return {
+            ok: false,
+            code: "dispatch_authority_unavailable",
+            reason: "Database authority is required before outbound invocation dispatch.",
+          };
+        }
         const isPushTransport = invocation.transport !== "scheduled_pull" && invocation.transport !== "manual";
         if (isPushTransport && !invocation.enrollmentId) {
           return { ok: false, code: "enrollment_missing_before_dispatch", reason: `Outbound ${invocation.transport} invocation ${invocation.id} has no assigned enrollmentId.` };
         }
+        let enrollmentGeneration: number | undefined;
+        let transportConfigRevision: string | undefined;
         if (invocation.enrollmentId) {
           const enrRow = deps.db.sqlite.prepare(
-            "select status, expires_at as expiresAt, transport, owner_principal_id as ownerPrincipalId, transport_config_id as transportConfigId from external_reviewer_enrollments where id = ? limit 1",
+            "select status, generation, expires_at as expiresAt, transport, owner_principal_id as ownerPrincipalId, transport_config_id as transportConfigId from external_reviewer_enrollments where id = ? limit 1",
           ).get(invocation.enrollmentId) as {
             status?: string;
+            generation?: number;
             expiresAt?: string | null;
             transport?: string;
             ownerPrincipalId?: string;
@@ -212,6 +255,7 @@ export function createReviewerInvocationBroker(deps: {
           if (!enrRow || enrRow.status !== "active" || (enrRow.expiresAt && now.getTime() >= Date.parse(enrRow.expiresAt))) {
             return { ok: false, code: "enrollment_inactive_before_dispatch", reason: `Enrollment "${invocation.enrollmentId}" is inactive or expired before outbound dispatch.` };
           }
+          enrollmentGeneration = enrRow.generation;
           if (enrRow.transport !== invocation.transport) {
             return { ok: false, code: "enrollment_transport_mismatch", reason: `Enrollment "${invocation.enrollmentId}" transport "${enrRow.transport}" does not match invocation transport "${invocation.transport}".` };
           }
@@ -220,11 +264,12 @@ export function createReviewerInvocationBroker(deps: {
               return { ok: false, code: "transport_config_missing_before_dispatch", reason: `Outbound ${invocation.transport} enrollment "${invocation.enrollmentId}" has no active transportConfigId.` };
             }
             const cfgRow = deps.db.sqlite.prepare(
-              "select status, kind, owner_principal_id as ownerPrincipalId from reviewer_transport_configs where id = ? limit 1",
-            ).get(enrRow.transportConfigId) as { status?: string; kind?: string; ownerPrincipalId?: string } | undefined;
+              "select status, kind, owner_principal_id as ownerPrincipalId, updated_at as updatedAt from reviewer_transport_configs where id = ? limit 1",
+            ).get(enrRow.transportConfigId) as { status?: string; kind?: string; ownerPrincipalId?: string; updatedAt?: string } | undefined;
             if (!cfgRow || cfgRow.status !== "active" || cfgRow.kind !== invocation.transport || cfgRow.ownerPrincipalId !== enrRow.ownerPrincipalId) {
               return { ok: false, code: "transport_config_invalid_before_dispatch", reason: `Transport config "${enrRow.transportConfigId}" is inactive, mismatched, or unauthorized.` };
             }
+            transportConfigRevision = `${cfgRow.status}:${cfgRow.updatedAt ?? ""}`;
           }
         }
         // K-WAKE-R6-010: For external push transports, canonical route row MUST exist,
@@ -246,7 +291,12 @@ export function createReviewerInvocationBroker(deps: {
             return { ok: false, code: "route_enrollment_changed_before_dispatch", reason: `Route "${invocation.routeId}" enrollment "${routeRow.enrollmentId ?? "(none)"}" does not match "${invocation.enrollmentId}".` };
           }
         }
-        return { ok: true };
+        return {
+          ok: true,
+          enrollmentGeneration,
+          routeEpoch: routeRow?.routeEpoch ?? invocation.routeEpoch,
+          transportConfigRevision,
+        };
       };
 
       const preAuth = checkDispatchAuthority();
@@ -281,13 +331,38 @@ export function createReviewerInvocationBroker(deps: {
         };
       }
 
-      // Stage 1: Reserve durable dispatch attempt BEFORE crossing the network boundary.
+      // Stage 1: Reserve durable dispatch attempt BEFORE crossing the network boundary,
+      // binding exact authority generations (K-WAKE-R7-012).
       const attempt = deps.invocations.reserveDispatchAttempt({
         invocationId: invocation.id,
         transport: invocation.transport,
         claimToken,
+        enrollmentGeneration: preAuth.enrollmentGeneration,
+        routeEpoch: preAuth.routeEpoch,
+        transportConfigRevision: preAuth.transportConfigRevision,
         now,
       });
+
+      // K-WAKE-R7-012: Revalidate authority immediately before crossing the send boundary!
+      const boundaryAuth = checkDispatchAuthority();
+      if (!boundaryAuth.ok) {
+        deps.invocations.completeDispatchAttempt(attempt.id, "failed", {
+          errorCode: boundaryAuth.code,
+          errorReason: boundaryAuth.reason,
+        }, now);
+        const blocked = deps.invocations.markBlocked(
+          invocation.id,
+          "blocked_auth",
+          boundaryAuth.code,
+          boundaryAuth.reason,
+          undefined,
+          now,
+        ) ?? invocation;
+        return {
+          invocation: blocked,
+          outcome: { status: "blocked_auth", code: boundaryAuth.code, reason: boundaryAuth.reason },
+        };
+      }
 
       // Stage 2: Mark boundary crossed immediately prior to outbound call AND verify transition succeeded (K-WAKE-R3-019).
       if (invocation.transport !== "scheduled_pull" && invocation.transport !== "manual") {

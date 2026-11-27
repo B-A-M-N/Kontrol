@@ -69,6 +69,8 @@ function rowToInvocation(row: ReviewerInvocationRow): ReviewerInvocation {
     ...(row.submissionId ? { submissionId: row.submissionId } : {}),
     ...(row.reviewEpoch !== null && row.reviewEpoch !== undefined ? { reviewEpoch: row.reviewEpoch } : {}),
     ...(row.packetSha256 ? { packetSha256: row.packetSha256 } : {}),
+    ...(row.inspectionManifestJson ? { inspectionManifestJson: row.inspectionManifestJson } : {}),
+    ...(row.inspectionManifestSha256 ? { inspectionManifestSha256: row.inspectionManifestSha256 } : {}),
     protocol: row.protocol as ReviewerInvocationProtocol,
     purpose: row.purpose as ReviewerInvocationPurpose,
     ...(row.enrollmentId ? { enrollmentId: row.enrollmentId } : {}),
@@ -193,6 +195,8 @@ export interface CreateInvocationInput {
   submissionId?: string;
   reviewEpoch?: number;
   packetSha256?: string;
+  inspectionManifestJson?: string;
+  inspectionManifestSha256?: string;
   protocol?: ReviewerInvocationProtocol;
   purpose?: ReviewerInvocationPurpose;
   enrollmentId?: string;
@@ -265,6 +269,8 @@ export class ReviewerInvocationStore {
         submissionId: input.submissionId ?? null,
         reviewEpoch: input.reviewEpoch ?? null,
         packetSha256: input.packetSha256 ?? null,
+        inspectionManifestJson: input.inspectionManifestJson ?? null,
+        inspectionManifestSha256: input.inspectionManifestSha256 ?? null,
         protocol,
         purpose: input.purpose ?? "review_loop",
         enrollmentId: input.enrollmentId ?? null,
@@ -442,7 +448,9 @@ export class ReviewerInvocationStore {
     workSessionDeadlineAt?: string;
     projectKeysByWorkspace?: (workspaceId: string) => string[];
     now?: Date;
-  }): { claimed: true; invocation: ReviewerInvocation; fencingToken: string } | { claimed: false; reason: "no_pending_review" | "not_found" | "already_claimed" | "scope_forbidden" | "terminal" | "lifetime_exceeded" } {
+  }):
+    | { claimed: true; invocation: ReviewerInvocation; fencingToken: string }
+    | { claimed: false; reason: "no_pending_review" | "pickup_scan_incomplete" | "not_found" | "already_claimed" | "scope_forbidden" | "terminal" | "lifetime_exceeded"; continuationAvailable?: boolean } {
     const now = input.now ?? new Date();
     const nowIso = now.toISOString();
 
@@ -493,6 +501,7 @@ export class ReviewerInvocationStore {
         let cursorId = "";
         const PAGE_SIZE = 50;
         const MAX_PAGES = 10;
+        let scanTruncated = false;
         for (let page = 0; page < MAX_PAGES && !target; page++) {
           const rows = this.db.sqlite.prepare(`
             select i.id, i.created_at as createdAt
@@ -537,11 +546,36 @@ export class ReviewerInvocationStore {
             break;
           }
           if (rows.length < PAGE_SIZE) break;
+          if (page === MAX_PAGES - 1 && !target) {
+            scanTruncated = true;
+            break;
+          }
           const last = rows[rows.length - 1]!;
           cursorCreatedAt = last.createdAt;
           cursorId = last.id;
         }
-        if (!target) return { claimed: false as const, reason: "no_pending_review" as const };
+        if (!target) {
+          if (scanTruncated) {
+            return { claimed: false as const, reason: "pickup_scan_incomplete" as const, continuationAvailable: true };
+          }
+          return { claimed: false as const, reason: "no_pending_review" as const };
+        }
+      }
+
+      // K-WAKE-R7-013: Clamp claim lease to the authoritative work-session deadline
+      // (`work_sessions.root_deadline_at`) when applicable!
+      let effectiveWorkSessionDeadlineAt = input.workSessionDeadlineAt;
+      if (!effectiveWorkSessionDeadlineAt) {
+        try {
+          const wsRow = this.db.sqlite.prepare(
+            "select root_deadline_at as rootDeadlineAt from work_sessions where id = ? limit 1",
+          ).get(target.workSessionId) as { rootDeadlineAt?: string | null } | undefined;
+          if (wsRow?.rootDeadlineAt) {
+            effectiveWorkSessionDeadlineAt = wsRow.rootDeadlineAt;
+          }
+        } catch {
+          // minimal fixture without work_sessions.root_deadline_at
+        }
       }
 
       const leaseExpiresAt = computeClampedLeaseExpiry({
@@ -549,7 +583,7 @@ export class ReviewerInvocationStore {
         requestedLeaseMs: input.leaseMs,
         enrollmentExpiresAt: input.enrollment.expiresAt,
         invocationMaxLifetimeAt: target.maxLifetimeAt,
-        workSessionDeadlineAt: input.workSessionDeadlineAt,
+        workSessionDeadlineAt: effectiveWorkSessionDeadlineAt,
       });
       if (Date.parse(leaseExpiresAt) <= now.getTime()) {
         return { claimed: false as const, reason: "lifetime_exceeded" as const };
@@ -731,6 +765,9 @@ export class ReviewerInvocationStore {
     invocationId: string;
     transport: ReviewerTransport;
     claimToken?: string;
+    enrollmentGeneration?: number;
+    routeEpoch?: number;
+    transportConfigRevision?: string;
     now?: Date;
   }): ReviewerDispatchAttempt {
     const nowIso = (input.now ?? new Date()).toISOString();
@@ -748,6 +785,9 @@ export class ReviewerInvocationStore {
         transport: input.transport,
         state: "reserved",
         claimToken: input.claimToken ?? null,
+        enrollmentGeneration: input.enrollmentGeneration ?? null,
+        routeEpoch: input.routeEpoch ?? null,
+        transportConfigRevision: input.transportConfigRevision ?? null,
         startedAt: nowIso,
         updatedAt: nowIso,
       }).run();

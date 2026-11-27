@@ -30,6 +30,10 @@ export interface InvocationSettlementContext {
   changedFilePaths?: readonly string[];
   uncoveredPaths?: readonly string[];
   inspectionManifestSha256?: string;
+  expectedSnapshotRef?: string;
+  expectedDiffSha256?: string;
+  requiresSubmissionDiff?: boolean;
+  extraProtectedPaths?: readonly string[];
 }
 
 export type WorkflowVerdict = "approve" | "changes_requested" | "reject";

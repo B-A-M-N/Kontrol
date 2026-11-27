@@ -124,6 +124,18 @@ export function settleInvocationInFeedbackTx(input: {
   // `evaluateCanonicalInspectionEvidence` authority (including requiredSnapshotFiles
   // and manifestSha256)!
   if (input.verdict === "approve") {
+    let persistedManifest: import("../reviewer-invocation/inspection-manifest.js").ReviewInspectionManifest | undefined;
+    if (liveInv.inspectionManifestJson) {
+      try {
+        persistedManifest = JSON.parse(liveInv.inspectionManifestJson) as import("../reviewer-invocation/inspection-manifest.js").ReviewInspectionManifest;
+      } catch {
+        throw new WorkflowError(
+          "Automated approval rejected at commit: persisted inspection manifest is corrupted.",
+          "conflict",
+          409,
+        );
+      }
+    }
     const receipts = loadClaimInspectionEvidence(
       db,
       liveInv.id,
@@ -132,11 +144,16 @@ export function settleInvocationInFeedbackTx(input: {
     );
     const evaluated = evaluateCanonicalInspectionEvidence({
       receipts,
+      manifest: persistedManifest,
       expectedPacketSha256: invCtx.packetSha256,
-      expectedManifestSha256: invCtx.inspectionManifestSha256,
+      expectedManifestSha256: liveInv.inspectionManifestSha256 ?? invCtx.inspectionManifestSha256,
+      expectedSnapshotRef: invCtx.expectedSnapshotRef,
+      expectedDiffSha256: invCtx.expectedDiffSha256,
+      requiresSubmissionDiff: invCtx.requiresSubmissionDiff,
       changedFilePaths: invCtx.changedFilePaths,
       uncoveredPaths: invCtx.uncoveredPaths,
       requiredSnapshotFiles: invCtx.requiredSnapshotFiles,
+      extraProtectedPaths: invCtx.extraProtectedPaths,
     });
     if (!evaluated.complete) {
       throw new WorkflowError(

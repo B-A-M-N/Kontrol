@@ -8,7 +8,10 @@
  */
 import { createHash } from "node:crypto";
 import type { DatabaseHandle } from "../db/client.js";
-import { isCloudProtectedPath } from "../review-browser/webui-cloud-projection.js";
+import {
+  buildEffectiveCloudEgressPolicy,
+  isCloudProtectedPath,
+} from "../review-browser/webui-cloud-projection.js";
 import { CLOUD_EGRESS_POLICY_VERSION } from "./claim-service.js";
 
 export interface InspectionEvidenceRecord {
@@ -17,6 +20,7 @@ export interface InspectionEvidenceRecord {
   packetSha256?: string | null;
   externalPacketSha256?: string | null;
   cloudEgressPolicyVersion?: string | null;
+  snapshotRef?: string | null;
   relativePath?: string | null;
   byteOffset?: number | null;
   byteLength?: number | null;
@@ -24,6 +28,22 @@ export interface InspectionEvidenceRecord {
   omitted: boolean;
   incomplete: boolean;
   reason?: string | null;
+}
+
+export type ReviewInspectionRequirement =
+  | { kind: "snapshot_file"; relativePath: string }
+  | { kind: "submission_diff"; diffSha256: string }
+  | { kind: "verification_receipt"; receiptId: string };
+
+export interface ReviewInspectionManifest {
+  version: 1;
+  submissionId: string;
+  reviewEpoch: number;
+  snapshotRef: string;
+  diffSha256: string;
+  packetSha256: string;
+  egressPolicySha256: string;
+  requirements: ReviewInspectionRequirement[];
 }
 
 /** Merge byte ranges and verify full `[0, totalBytes)` coverage without gaps. */
@@ -48,8 +68,69 @@ export function isByteRangeFullyCovered(
 
 export interface ChangedFileDescriptor {
   path: string;
+  previousPath?: string;
   type?: string;
   status?: string;
+}
+
+export function requiresSubmissionDiffInspection(changedFiles?: readonly ChangedFileDescriptor[]): boolean {
+  return (changedFiles ?? []).some((f) =>
+    f.type === "deleted"
+    || f.status === "deleted"
+    || f.type === "rename-pure"
+    || f.type === "rename-changed"
+    || Boolean(f.previousPath),
+  );
+}
+
+/**
+ * K-WAKE-R7-003 & R7-006: Build a typed, immutable inspection manifest at
+ * canonical submission admission.
+ */
+export function buildReviewInspectionManifest(input: {
+  submissionId: string;
+  reviewEpoch: number;
+  snapshotRef: string;
+  diffSha256: string;
+  packetSha256: string;
+  changedFiles?: readonly ChangedFileDescriptor[];
+  changedFilePaths?: readonly string[];
+  uncoveredPaths?: readonly string[];
+  extraProtectedPaths?: readonly string[];
+  verificationReceiptIds?: readonly string[];
+}): { manifest: ReviewInspectionManifest; manifestSha256: string } {
+  const egressPolicy = buildEffectiveCloudEgressPolicy(input.extraProtectedPaths, CLOUD_EGRESS_POLICY_VERSION);
+  const requiredSnapshotFiles = deriveRequiredInspectionFiles({
+    changedFiles: input.changedFiles,
+    changedFilePaths: input.changedFilePaths,
+    uncoveredPaths: input.uncoveredPaths,
+  });
+  const requirements: ReviewInspectionRequirement[] = requiredSnapshotFiles.map((relativePath) => ({
+    kind: "snapshot_file" as const,
+    relativePath,
+  }));
+  if (requiresSubmissionDiffInspection(input.changedFiles) && input.diffSha256) {
+    requirements.push({ kind: "submission_diff", diffSha256: input.diffSha256 });
+  }
+  for (const receiptId of [...new Set(input.verificationReceiptIds ?? [])].sort()) {
+    if (receiptId.trim()) requirements.push({ kind: "verification_receipt", receiptId: receiptId.trim() });
+  }
+  const manifest: ReviewInspectionManifest = {
+    version: 1,
+    submissionId: input.submissionId,
+    reviewEpoch: input.reviewEpoch,
+    snapshotRef: input.snapshotRef,
+    diffSha256: input.diffSha256,
+    packetSha256: input.packetSha256,
+    egressPolicySha256: egressPolicy.policySha256,
+    requirements,
+  };
+  const manifestSha256 = computeReviewInspectionManifestSha256(manifest);
+  return { manifest, manifestSha256 };
+}
+
+export function computeReviewInspectionManifestSha256(manifest: ReviewInspectionManifest): string {
+  return createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
 }
 
 /**
@@ -95,6 +176,7 @@ export function loadClaimInspectionEvidence(
                packet_sha256 as packetSha256,
                external_packet_sha256 as externalPacketSha256,
                cloud_egress_policy_version as cloudEgressPolicyVersion,
+               snapshot_ref as snapshotRef,
                relative_path as relativePath,
                byte_offset as byteOffset,
                byte_length as byteLength,
@@ -113,6 +195,7 @@ export function loadClaimInspectionEvidence(
                packet_sha256 as packetSha256,
                external_packet_sha256 as externalPacketSha256,
                cloud_egress_policy_version as cloudEgressPolicyVersion,
+               snapshot_ref as snapshotRef,
                relative_path as relativePath,
                byte_offset as byteOffset,
                byte_length as byteLength,
@@ -131,6 +214,7 @@ export function loadClaimInspectionEvidence(
     packetSha256: typeof r.packetSha256 === "string" ? r.packetSha256 : null,
     externalPacketSha256: typeof r.externalPacketSha256 === "string" ? r.externalPacketSha256 : null,
     cloudEgressPolicyVersion: typeof r.cloudEgressPolicyVersion === "string" ? r.cloudEgressPolicyVersion : null,
+    snapshotRef: typeof r.snapshotRef === "string" ? r.snapshotRef : null,
     relativePath: typeof r.relativePath === "string" ? r.relativePath : null,
     byteOffset: typeof r.byteOffset === "number" ? r.byteOffset : null,
     byteLength: typeof r.byteLength === "number" ? r.byteLength : null,
@@ -157,23 +241,48 @@ export type CanonicalInspectionEvaluationResult =
 
 /**
  * Pure canonical inspection completeness evaluator shared by preflight and
- * transactional commit (K-WAKE-R5-007 & K-WAKE-R5-008).
+ * transactional commit (K-WAKE-R5-007, R5-008, R7-003, R7-006).
  */
 export function evaluateCanonicalInspectionEvidence(input: {
   receipts: readonly InspectionEvidenceRecord[];
+  manifest?: ReviewInspectionManifest;
   expectedPacketSha256?: string;
   expectedManifestSha256?: string;
+  expectedSnapshotRef?: string;
+  expectedDiffSha256?: string;
+  requiresSubmissionDiff?: boolean;
   changedFilePaths?: readonly string[];
   uncoveredPaths?: readonly string[];
   requiredSnapshotFiles?: readonly string[];
   extraProtectedPaths?: readonly string[];
 }): CanonicalInspectionEvaluationResult {
+  const expectedPacketSha256 = input.manifest?.packetSha256 ?? input.expectedPacketSha256;
+  const expectedSnapshotRef = input.manifest?.snapshotRef ?? input.expectedSnapshotRef;
+  const expectedDiffSha256 = input.manifest?.diffSha256 ?? input.expectedDiffSha256;
+
+  if (input.manifest) {
+    const computedManifestSha = computeReviewInspectionManifestSha256(input.manifest);
+    if (input.expectedManifestSha256 && input.expectedManifestSha256 !== computedManifestSha) {
+      return {
+        complete: false,
+        reason: "Automated approval denied: persisted inspection manifest hash mismatch.",
+      };
+    }
+    const currentPolicy = buildEffectiveCloudEgressPolicy(input.extraProtectedPaths, CLOUD_EGRESS_POLICY_VERSION);
+    if (input.manifest.egressPolicySha256 !== currentPolicy.policySha256) {
+      return {
+        complete: false,
+        reason: "Automated approval denied: effective cloud egress policy changed after submission admission.",
+      };
+    }
+  }
+
   const validPacketReceipt = input.receipts.find((r) =>
     r.inspectionKind === "packet"
     && !r.incomplete
     && !r.omitted
     && r.cloudEgressPolicyVersion === CLOUD_EGRESS_POLICY_VERSION
-    && (!input.expectedPacketSha256 || r.packetSha256 === input.expectedPacketSha256),
+    && (!expectedPacketSha256 || r.packetSha256 === expectedPacketSha256),
   );
   if (!validPacketReceipt) {
     return {
@@ -184,7 +293,7 @@ export function evaluateCanonicalInspectionEvidence(input: {
   if (input.receipts.some((r) => r.omitted)) {
     return {
       complete: false,
-      reason: "Automated approval denied: server-observed inspection omitted cloud-protected paths; human review required.",
+      reason: "Automated approval denied: server-observed inspection omitted or redacted cloud-protected content; human review required.",
     };
   }
   const hardIncomplete = input.receipts.find((r) =>
@@ -201,6 +310,8 @@ export function evaluateCanonicalInspectionEvidence(input: {
   const completeReadPaths = new Set<string>();
   for (const r of input.receipts) {
     if (r.inspectionKind !== "snapshot_file" || !r.relativePath) continue;
+    // K-WAKE-R7-006: Stale snapshot inspection receipts MUST NOT satisfy current snapshot requirements!
+    if (expectedSnapshotRef && r.snapshotRef !== expectedSnapshotRef) continue;
     if (!r.incomplete && !r.omitted) {
       completeReadPaths.add(r.relativePath);
     }
@@ -230,7 +341,15 @@ export function evaluateCanonicalInspectionEvidence(input: {
     };
   }
 
-  const requiredFiles = [...new Set((input.requiredSnapshotFiles ?? []).map((p) => p.trim()).filter(Boolean))].sort();
+  const manifestSnapshotFiles = input.manifest
+    ? input.manifest.requirements
+        .filter((req): req is { kind: "snapshot_file"; relativePath: string } => req.kind === "snapshot_file")
+        .map((req) => req.relativePath)
+    : undefined;
+  const requiredFiles = [
+    ...new Set((manifestSnapshotFiles ?? input.requiredSnapshotFiles ?? []).map((p) => p.trim()).filter(Boolean)),
+  ].sort();
+
   for (const reqPath of requiredFiles) {
     if (isCloudProtectedPath(reqPath, input.extraProtectedPaths)) {
       return {
@@ -241,16 +360,45 @@ export function evaluateCanonicalInspectionEvidence(input: {
     if (!completeReadPaths.has(reqPath)) {
       return {
         complete: false,
-        reason: `Automated approval denied: required snapshot file "${reqPath}" has not been inspected in this claim.`,
+        reason: `Automated approval denied: required snapshot file "${reqPath}" has not been inspected for the current snapshot in this claim.`,
       };
     }
   }
 
-  const manifestSha256 = createHash("sha256").update(JSON.stringify({
-    policyVersion: CLOUD_EGRESS_POLICY_VERSION,
-    packetSha256: validPacketReceipt.packetSha256 ?? "",
-    requiredSnapshotFiles: requiredFiles,
-  })).digest("hex");
+  // K-WAKE-R7-003: Deleted and renamed files require a verified `submission_diff`
+  // inspection receipt bound to the exact canonical diffSha256 in this claim!
+  const diffReqs = input.manifest
+    ? input.manifest.requirements.filter(
+        (req): req is { kind: "submission_diff"; diffSha256: string } => req.kind === "submission_diff",
+      )
+    : input.requiresSubmissionDiff
+      ? [{ kind: "submission_diff" as const, diffSha256: expectedDiffSha256 ?? "" }]
+      : [];
+  for (const diffReq of diffReqs) {
+    const validDiffReceipt = input.receipts.find((r) =>
+      r.inspectionKind === "submission_diff"
+      && !r.incomplete
+      && !r.omitted
+      && r.cloudEgressPolicyVersion === CLOUD_EGRESS_POLICY_VERSION
+      && (!diffReq.diffSha256 || r.packetSha256 === diffReq.diffSha256)
+      && (!expectedSnapshotRef || !r.snapshotRef || r.snapshotRef === expectedSnapshotRef),
+    );
+    if (!validDiffReceipt) {
+      return {
+        complete: false,
+        reason: "Automated approval denied: submission includes deleted or renamed files and requires inspecting the full authorized diff via get_review_submission before approving.",
+      };
+    }
+  }
+
+  const manifestSha256 = input.manifest
+    ? computeReviewInspectionManifestSha256(input.manifest)
+    : createHash("sha256").update(JSON.stringify({
+        policyVersion: CLOUD_EGRESS_POLICY_VERSION,
+        packetSha256: validPacketReceipt.packetSha256 ?? "",
+        requiredSnapshotFiles: requiredFiles,
+        requiresSubmissionDiff: diffReqs.length > 0,
+      })).digest("hex");
 
   if (input.expectedManifestSha256 && input.expectedManifestSha256 !== manifestSha256) {
     return {

@@ -49,7 +49,7 @@ try {
     migrateDatabase(mem);
     const contract = inspectDatabaseSchemaContract(mem);
     assert.equal(contract.appliedVersion, LATEST_SCHEMA_VERSION);
-    assert.equal(contract.appliedVersion, 149);
+    assert.ok(contract.appliedVersion >= 150);
     assert.deepEqual(contract.missing, []);
     // Verify v149 columns exist on existing tables
     const enrCols = (mem.prepare("pragma table_info(external_reviewer_enrollments)").all() as Array<{ name: string }>).map((c) => c.name);

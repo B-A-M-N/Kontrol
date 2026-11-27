@@ -148,6 +148,7 @@ export function projectLiveOperationalQualification(input: {
     toolSurfaceVersion,
     context: qualCtx,
     candidateConversationMode: q.conversationMode,
+    stateDir: qualCtx.stateDir ?? input.serverConfig?.stateDir,
   });
   const normalizedSubject = normalizeWebUiSubjectMaterial(webuiSubject);
   const browserHealth = projectRedactedBrowserHealth(input.db, {

@@ -19,9 +19,23 @@ import type { ConfiguredAgentContract } from "./operational-status.js";
 import type { ReviewedTaskExecutionMode } from "./runtime-qualification.js";
 import type { QualificationKind } from "./runtime-receipts.js";
 
+export type QualificationReviewerTarget =
+  | {
+      kind: "browser";
+      browserProfileId?: string;
+      provider: string;
+    }
+  | {
+      kind: "external_invocation";
+      enrollmentId: string;
+      protocol?: string;
+      subscriptionId?: string;
+    };
+
 export interface ResolveQualificationContextInput {
   serverConfig?: Partial<ServerConfig>;
   env?: NodeJS.ProcessEnv;
+  stateDir?: string;
   deploymentProfile?: string;
   requiredCapabilities?: readonly string[];
   requiredKinds?: readonly QualificationKind[];
@@ -29,11 +43,14 @@ export interface ResolveQualificationContextInput {
   defaultConversationMode?: WebUiConversationMode;
   requireAgentMessageReceipt?: boolean;
   requirePersistentReviewLoop?: boolean;
+  requireExternalReviewerRoundTrip?: boolean;
   configuredProfileId?: string;
   webuiProvider?: string;
   webuiSettlementMode?: "reviewer_only" | "delivery_scoped_client";
   webuiReturnPathPrincipalId?: string;
   webuiConnectorIdentity?: string;
+  reviewerTarget?: QualificationReviewerTarget;
+  enrollmentId?: string;
   reviewedTaskMode?: ReviewedTaskExecutionMode;
   workspaceSessionId?: string;
   targetAgentName?: string;
@@ -42,6 +59,7 @@ export interface ResolveQualificationContextInput {
 }
 
 export interface EffectiveQualificationContext {
+  stateDir?: string;
   deploymentProfile?: string;
   requiredCapabilities?: readonly string[];
   requiredKinds?: readonly QualificationKind[];
@@ -49,11 +67,14 @@ export interface EffectiveQualificationContext {
   defaultConversationMode?: WebUiConversationMode;
   requireAgentMessageReceipt: boolean;
   requirePersistentReviewLoop: boolean;
+  requireExternalReviewerRoundTrip: boolean;
   configuredProfileId?: string;
   webuiProvider: string;
   webuiSettlementMode?: "reviewer_only" | "delivery_scoped_client";
   webuiReturnPathPrincipalId?: string;
   webuiConnectorIdentity?: string;
+  reviewerTarget?: QualificationReviewerTarget;
+  enrollmentId?: string;
   reviewedTaskMode?: ReviewedTaskExecutionMode;
   workspaceSessionId?: string;
   targetAgentName?: string;
@@ -69,7 +90,12 @@ export function normalizeQualificationContext(
   input: Omit<ResolveQualificationContextInput, "serverConfig" | "env"> = {},
 ): EffectiveQualificationContext {
   const webuiProvider = (input.webuiProvider ?? "chatgpt").trim().toLowerCase() || "chatgpt";
+  const enrollmentId = input.enrollmentId?.trim()
+    || (input.reviewerTarget?.kind === "external_invocation" ? input.reviewerTarget.enrollmentId.trim() : undefined);
+  const reviewerTarget: QualificationReviewerTarget | undefined = input.reviewerTarget
+    ?? (enrollmentId ? { kind: "external_invocation", enrollmentId } : undefined);
   return {
+    ...(input.stateDir ? { stateDir: input.stateDir } : {}),
     ...(input.deploymentProfile ? { deploymentProfile: input.deploymentProfile } : {}),
     ...(input.requiredCapabilities ? { requiredCapabilities: input.requiredCapabilities } : {}),
     ...(input.requiredKinds ? { requiredKinds: input.requiredKinds } : {}),
@@ -77,11 +103,14 @@ export function normalizeQualificationContext(
     ...(input.defaultConversationMode ? { defaultConversationMode: input.defaultConversationMode } : {}),
     requireAgentMessageReceipt: Boolean(input.requireAgentMessageReceipt),
     requirePersistentReviewLoop: Boolean(input.requirePersistentReviewLoop),
+    requireExternalReviewerRoundTrip: Boolean(input.requireExternalReviewerRoundTrip || reviewerTarget?.kind === "external_invocation"),
     ...(input.configuredProfileId ? { configuredProfileId: input.configuredProfileId } : {}),
     webuiProvider,
     ...(input.webuiSettlementMode ? { webuiSettlementMode: input.webuiSettlementMode } : {}),
     ...(input.webuiReturnPathPrincipalId ? { webuiReturnPathPrincipalId: input.webuiReturnPathPrincipalId } : {}),
     ...(input.webuiConnectorIdentity ? { webuiConnectorIdentity: input.webuiConnectorIdentity } : {}),
+    ...(reviewerTarget ? { reviewerTarget } : {}),
+    ...(enrollmentId ? { enrollmentId } : {}),
     ...(input.reviewedTaskMode ? { reviewedTaskMode: input.reviewedTaskMode } : {}),
     ...(input.workspaceSessionId ? { workspaceSessionId: input.workspaceSessionId } : {}),
     ...(input.targetAgentName ? { targetAgentName: input.targetAgentName } : {}),
@@ -168,7 +197,19 @@ export function resolveQualificationContext(
     || env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
   );
 
+  const effectiveEnrollmentId = input.enrollmentId?.trim()
+    || (input.reviewerTarget?.kind === "external_invocation" ? input.reviewerTarget.enrollmentId.trim() : undefined);
+  const effectiveReviewerTarget: QualificationReviewerTarget | undefined = input.reviewerTarget
+    ?? (effectiveEnrollmentId ? { kind: "external_invocation", enrollmentId: effectiveEnrollmentId } : undefined);
+  const requireExternalReviewerRoundTrip = Boolean(
+    input.requireExternalReviewerRoundTrip
+    || env.KONTROL_REQUIRE_EXTERNAL_REVIEWER_ROUND_TRIP === "1"
+    || effectiveReviewerTarget?.kind === "external_invocation",
+  );
+  const stateDir = input.stateDir ?? serverCfg?.stateDir;
+
   return {
+    ...(stateDir ? { stateDir } : {}),
     ...(deploymentProfile ? { deploymentProfile } : {}),
     ...(requiredCapabilities ? { requiredCapabilities } : {}),
     ...(input.requiredKinds ? { requiredKinds: input.requiredKinds } : {}),
@@ -176,11 +217,14 @@ export function resolveQualificationContext(
     ...(defaultConversationMode ? { defaultConversationMode } : {}),
     requireAgentMessageReceipt,
     requirePersistentReviewLoop,
+    requireExternalReviewerRoundTrip,
     ...(configuredProfileId ? { configuredProfileId } : {}),
     webuiProvider,
     webuiSettlementMode,
     ...(webuiReturnPathPrincipalId ? { webuiReturnPathPrincipalId } : {}),
     ...(webuiConnectorIdentity ? { webuiConnectorIdentity } : {}),
+    ...(effectiveReviewerTarget ? { reviewerTarget: effectiveReviewerTarget } : {}),
+    ...(effectiveEnrollmentId ? { enrollmentId: effectiveEnrollmentId } : {}),
     ...(input.reviewedTaskMode ? { reviewedTaskMode: input.reviewedTaskMode } : {}),
     ...(input.workspaceSessionId ? { workspaceSessionId: input.workspaceSessionId } : {}),
     ...(input.targetAgentName ? { targetAgentName: input.targetAgentName } : {}),

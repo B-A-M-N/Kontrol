@@ -1826,6 +1826,8 @@ export const reviewerInvocations = sqliteTable("reviewer_invocations", {
   submissionId: text("submission_id"),
   reviewEpoch: integer("review_epoch"),
   packetSha256: text("packet_sha256"),
+  inspectionManifestJson: text("inspection_manifest_json"),
+  inspectionManifestSha256: text("inspection_manifest_sha256"),
   protocol: text("protocol").notNull().default("kontrol.review-browser-prompt.v1"),
   purpose: text("purpose").notNull().default("review_loop"),
   enrollmentId: text("enrollment_id"),
@@ -1965,6 +1967,9 @@ export const reviewerDispatchAttempts = sqliteTable("reviewer_dispatch_attempts"
   httpStatus: integer("http_status"),
   errorCode: text("error_code"),
   errorReason: text("error_reason"),
+  enrollmentGeneration: integer("enrollment_generation"),
+  routeEpoch: integer("route_epoch"),
+  transportConfigRevision: text("transport_config_revision"),
   startedAt: text("started_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 }, (table) => [

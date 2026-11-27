@@ -67,6 +67,10 @@ export interface WebUiSubjectMaterial {
   reviewerCatalogFingerprint?: string;
   cloudEgressPolicyVersion?: string;
   protocol?: string;
+  mcpEventsSubscriptionId?: string;
+  mcpEventsCallbackIdentitySha256?: string;
+  mcpEventsVerificationGeneration?: string;
+  mcpEventsProtocolVersion?: string;
 }
 
 export function normalizeWebUiSubjectMaterial(material: WebUiSubjectMaterial): Record<string, string> {
@@ -98,6 +102,10 @@ export function normalizeWebUiSubjectMaterial(material: WebUiSubjectMaterial): R
     ...(material.reviewerCatalogFingerprint?.trim() ? { reviewerCatalogFingerprint: material.reviewerCatalogFingerprint.trim() } : {}),
     ...(material.cloudEgressPolicyVersion?.trim() ? { cloudEgressPolicyVersion: material.cloudEgressPolicyVersion.trim() } : {}),
     ...(material.protocol?.trim() ? { protocol: material.protocol.trim() } : {}),
+    ...(material.mcpEventsSubscriptionId?.trim() ? { mcpEventsSubscriptionId: material.mcpEventsSubscriptionId.trim() } : {}),
+    ...(material.mcpEventsCallbackIdentitySha256?.trim() ? { mcpEventsCallbackIdentitySha256: material.mcpEventsCallbackIdentitySha256.trim() } : {}),
+    ...(material.mcpEventsVerificationGeneration?.trim() ? { mcpEventsVerificationGeneration: material.mcpEventsVerificationGeneration.trim() } : {}),
+    ...(material.mcpEventsProtocolVersion?.trim() ? { mcpEventsProtocolVersion: material.mcpEventsProtocolVersion.trim() } : {}),
   };
   return Object.fromEntries(
     Object.entries(raw)
@@ -517,10 +525,13 @@ export function resolveExternalReviewerQualificationSubject(
     enrollmentId: string;
     stateDir?: string;
     protocol?: string;
+    subscriptionId?: string;
+    now?: Date;
   },
 ):
   | { ok: true; subject: WebUiSubjectMaterial; fingerprint: string }
   | { ok: false; code: "qualification_subject_unresolved"; missingFields: string[] } {
+  const now = input.now ?? new Date();
   const material = readCurrentWebUiSubjectMaterial(sqlite, {
     buildId: input.buildId,
     toolSurfaceVersion: input.toolSurfaceVersion,
@@ -540,13 +551,23 @@ export function resolveExternalReviewerQualificationSubject(
   if (missingFields.length > 0) {
     return { ok: false, code: "qualification_subject_unresolved", missingFields };
   }
-  // K-WAKE-R6-013: Enforce enrollment liveness AND transport-specific mandatory identity!
+  let mcpEventsIdentity: {
+    mcpEventsSubscriptionId: string;
+    mcpEventsCallbackIdentitySha256: string;
+    mcpEventsVerificationGeneration: string;
+    mcpEventsProtocolVersion: string;
+  } | undefined;
+  // K-WAKE-R6-013 & K-WAKE-R7-010: Enforce enrollment liveness, expiration, AND
+  // transport-specific mandatory identity (including MCP Events subscription identity)!
   try {
     const enr = sqlite.prepare(
-      "select status, transport from external_reviewer_enrollments where id = ? limit 1",
-    ).get(input.enrollmentId) as { status?: string; transport?: string } | undefined;
+      "select status, transport, expires_at as expiresAt from external_reviewer_enrollments where id = ? limit 1",
+    ).get(input.enrollmentId) as { status?: string; transport?: string; expiresAt?: string | null } | undefined;
     if (!enr || enr.status !== "active") {
       return { ok: false, code: "qualification_subject_unresolved", missingFields: ["enrollment.active"] };
+    }
+    if (enr.expiresAt && Number.isFinite(Date.parse(enr.expiresAt)) && now.getTime() >= Date.parse(enr.expiresAt)) {
+      return { ok: false, code: "qualification_subject_unresolved", missingFields: ["enrollment.unexpired"] };
     }
     if (enr.transport === "https_webhook") {
       if (!material.transportConfigId) missingFields.push("transportConfigId");
@@ -557,10 +578,31 @@ export function resolveExternalReviewerQualificationSubject(
       if (!material.transportConfigId) missingFields.push("transportConfigId");
       if (!material.transportConfigRevision || !material.transportConfigRevision.startsWith("active:")) missingFields.push("transportConfigRevision.active");
     } else if (enr.transport === "mcp_events") {
-      const sub = sqlite.prepare(
-        "select id from reviewer_event_subscriptions where enrollment_id = ? and status = 'active' and verified_at is not null limit 1",
-      ).get(input.enrollmentId) as { id?: string } | undefined;
-      if (!sub?.id) missingFields.push("mcpEvents.verifiedActiveSubscription");
+      const sub = (input.subscriptionId?.trim()
+        ? sqlite.prepare(
+            "select id, callback_url as callbackUrl, verified_at as verifiedAt, updated_at as updatedAt, expires_at as expiresAt from reviewer_event_subscriptions where id = ? and enrollment_id = ? and status = 'active' and verified_at is not null limit 1",
+          ).get(input.subscriptionId.trim(), input.enrollmentId)
+        : sqlite.prepare(
+            "select id, callback_url as callbackUrl, verified_at as verifiedAt, updated_at as updatedAt, expires_at as expiresAt from reviewer_event_subscriptions where enrollment_id = ? and status = 'active' and verified_at is not null order by verified_at desc, id desc limit 1",
+          ).get(input.enrollmentId)) as {
+            id?: string;
+            callbackUrl?: string;
+            verifiedAt?: string | null;
+            updatedAt?: string;
+            expiresAt?: string | null;
+          } | undefined;
+      if (!sub?.id || !sub.callbackUrl || !sub.verifiedAt) {
+        missingFields.push("mcpEvents.verifiedActiveSubscription");
+      } else if (sub.expiresAt && Number.isFinite(Date.parse(sub.expiresAt)) && now.getTime() >= Date.parse(sub.expiresAt)) {
+        missingFields.push("mcpEvents.subscriptionUnexpired");
+      } else {
+        mcpEventsIdentity = {
+          mcpEventsSubscriptionId: sub.id,
+          mcpEventsCallbackIdentitySha256: createHash("sha256").update(sub.callbackUrl).digest("hex"),
+          mcpEventsVerificationGeneration: createHash("sha256").update(`${sub.verifiedAt}:${sub.updatedAt ?? ""}`).digest("hex").slice(0, 16),
+          mcpEventsProtocolVersion: "mcp-events:v1",
+        };
+      }
     }
     if (missingFields.length > 0) {
       return { ok: false, code: "qualification_subject_unresolved", missingFields };
@@ -571,6 +613,7 @@ export function resolveExternalReviewerQualificationSubject(
   const withProtocol: WebUiSubjectMaterial = {
     ...material,
     ...(input.protocol ? { protocol: input.protocol } : {}),
+    ...(mcpEventsIdentity ?? {}),
   };
   return {
     ok: true,

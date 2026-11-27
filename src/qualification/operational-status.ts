@@ -189,6 +189,9 @@ export function resolveRequiredQualificationKinds(options: {
   ) {
     required.add("agent_message_round_trip");
   }
+  if ((options as { requireExternalReviewerRoundTrip?: boolean }).requireExternalReviewerRoundTrip === true) {
+    required.add("external_reviewer_round_trip");
+  }
   return required;
 }
 
@@ -227,13 +230,17 @@ export function evaluateOperationalQualification(
     requiredKinds: input.requiredKinds,
     requireAgentMessageReceipt: input.requireAgentMessageReceipt,
     requirePersistentReviewLoop: input.requirePersistentReviewLoop,
-  });
+    ...(Boolean((input as { requireExternalReviewerRoundTrip?: boolean }).requireExternalReviewerRoundTrip)
+      ? { requireExternalReviewerRoundTrip: true }
+      : {}),
+  } as Parameters<typeof resolveRequiredQualificationKinds>[0]);
   let registry: AgentRegistryManager | undefined;
   try {
     registry = createAgentRegistryManager(input.db);
     const aliveWorkers = registry.listAlive().filter((a) => a.role === "agent");
 
     const qualContext = normalizeQualificationContext({
+      stateDir: (input as { stateDir?: string }).stateDir,
       deploymentProfile: input.deploymentProfile,
       requiredCapabilities: input.requiredCapabilities,
       requiredKinds: input.requiredKinds,
@@ -241,11 +248,14 @@ export function evaluateOperationalQualification(
       defaultConversationMode: input.defaultConversationMode,
       requireAgentMessageReceipt: input.requireAgentMessageReceipt,
       requirePersistentReviewLoop: input.requirePersistentReviewLoop,
+      requireExternalReviewerRoundTrip: (input as { requireExternalReviewerRoundTrip?: boolean }).requireExternalReviewerRoundTrip,
       configuredProfileId: input.configuredProfileId,
       webuiProvider: input.webuiProvider,
       webuiSettlementMode: input.webuiSettlementMode,
       webuiReturnPathPrincipalId: input.webuiReturnPathPrincipalId,
       webuiConnectorIdentity: input.webuiConnectorIdentity,
+      reviewerTarget: (input as { reviewerTarget?: import("./qualification-context.js").QualificationReviewerTarget }).reviewerTarget,
+      enrollmentId: (input as { enrollmentId?: string }).enrollmentId,
       reviewedTaskMode: input.reviewedTaskMode,
       workspaceSessionId: input.workspaceSessionId,
       targetAgentName: input.targetAgentName,
@@ -258,6 +268,7 @@ export function evaluateOperationalQualification(
       buildId,
       toolSurfaceVersion,
       context: qualContext,
+      stateDir: qualContext.stateDir,
     });
 
     const resolveTargetWorker = (kind: QualificationKind, candidateReceiptAgentId?: string) => {

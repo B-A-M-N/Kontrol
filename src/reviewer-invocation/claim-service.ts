@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import type { DatabaseHandle } from "../db/client.js";
 import type { ConnectionContext } from "../mcp/connection-context.js";
-import { sanitizeCloudReviewPayload } from "../review-browser/webui-cloud-projection.js";
+import { projectCloudPacketWithMeta } from "../review-browser/webui-cloud-projection.js";
 import type { ReviewRouteStore } from "../review-handoff/route-store.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
 import {
@@ -34,7 +34,8 @@ export interface ClaimServiceDeps {
 
 export interface ClaimInvocationResult {
   ok: true;
-  status: "claimed" | "no_pending_review" | "already_settled";
+  status: "claimed" | "no_pending_review" | "pickup_scan_incomplete" | "already_settled";
+  continuationAvailable?: boolean;
   recoveredFromIdempotency?: boolean;
   invocation?: ReviewerInvocation;
   fencingToken?: string;
@@ -52,10 +53,11 @@ export interface ClaimInvocationResult {
 
 export type ClaimServiceError = { ok: false; code: string; message: string };
 
-/** Single canonical external packet projector shared by claim & inspection services (K-WAKE-R3-013). */
+/** Single canonical external packet projector shared by claim & inspection services (K-WAKE-R3-013, K-WAKE-R7-002, K-WAKE-R7-004). */
 export function projectExternalReviewPacket(
   reviewRoutes: ReviewRouteStore | undefined,
   handoffId: string | undefined,
+  extraProtectedPaths?: readonly string[],
 ):
   | {
       ok: true;
@@ -64,6 +66,12 @@ export function projectExternalReviewPacket(
       externalPacketSha256: string;
       packetRepresentation: "cloud_redacted_external";
       cloudEgressPolicyVersion: string;
+      cloudEgressPolicySha256: string;
+      omitted: boolean;
+      incomplete: boolean;
+      redactionCount: number;
+      omittedProtectedPaths: string[];
+      inspectionLimitations: string[];
     }
   | { ok: false; code: "packet_unavailable" | "packet_integrity_failed"; message: string } {
   if (!handoffId || !reviewRoutes) {
@@ -81,15 +89,21 @@ export function projectExternalReviewPacket(
         };
       })();
   if (!lookup.ok) return lookup;
-  const externalPacket = sanitizeCloudReviewPayload(lookup.packet);
-  const externalPacketSha256 = createHash("sha256").update(JSON.stringify(externalPacket)).digest("hex");
+  const projected = projectCloudPacketWithMeta(lookup.packet, extraProtectedPaths, CLOUD_EGRESS_POLICY_VERSION);
+  const omitted = projected.omittedProtectedPaths.length > 0 || projected.redactionCount > 0;
   return {
     ok: true,
-    packet: externalPacket,
+    packet: projected.packet,
     canonicalPacketSha256: lookup.payloadSha256,
-    externalPacketSha256,
+    externalPacketSha256: projected.externalPacketSha256,
     packetRepresentation: "cloud_redacted_external",
     cloudEgressPolicyVersion: CLOUD_EGRESS_POLICY_VERSION,
+    cloudEgressPolicySha256: projected.egressPolicy.policySha256,
+    omitted,
+    incomplete: !projected.requiredEvidenceComplete,
+    redactionCount: projected.redactionCount,
+    omittedProtectedPaths: projected.omittedProtectedPaths,
+    inspectionLimitations: projected.inspectionLimitations,
   };
 }
 
@@ -239,6 +253,9 @@ export function createInvocationClaimService(deps: ClaimServiceDeps) {
           if (!claimed.claimed) {
             if (claimed.reason === "no_pending_review") {
               return { ok: true, status: "no_pending_review" };
+            }
+            if (claimed.reason === "pickup_scan_incomplete") {
+              return { ok: true, status: "pickup_scan_incomplete", continuationAvailable: true };
             }
             return {
               ok: false,

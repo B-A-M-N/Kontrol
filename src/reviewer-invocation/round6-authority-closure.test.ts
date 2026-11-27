@@ -619,6 +619,35 @@ try {
       fencingToken: dc.ok ? dc.fencingToken! : "",
     });
     assert.equal(dp.ok, true);
+    // K-WAKE-R7-003: Premature approval of deletion-only review WITHOUT inspecting
+    // the full authorized deletion diff via `get_review_submission` MUST BE DENIED!
+    const prematureDelVerdict = await settleSvc.submitReviewVerdict({
+      principalRole: "reviewer",
+      authenticatedPrincipalId: "rev-r6",
+      connectionContext: revCtx,
+      invocationId: delInv.id,
+      fencingToken: dc.ok ? dc.fencingToken! : "",
+      packetSha256: delInv.packetSha256!,
+      verdict: "approve",
+      comments: "Claimed verified without retrieving deletion diff",
+    });
+    assert.equal(prematureDelVerdict.ok, false, "R7-003: deletion approval without diff inspection MUST be denied");
+
+    // Now retrieve the exact authorized deletion diff -> records canonical `submission_diff` receipt!
+    const delSub = workSessions.get(delSess.id)!.latestSubmission!;
+    const delDiffRead = inspSvc.readSubmissionDiff({
+      principalRole: "reviewer",
+      authenticatedPrincipalId: "rev-r6",
+      connectionContext: revCtx,
+      invocationId: delInv.id,
+      fencingToken: dc.ok ? dc.fencingToken! : "",
+      workSessionId: delSess.id,
+      submissionId: delSub.id,
+      reviewEpoch: delSub.reviewEpoch,
+      diffSha256: delSub.diffSha256,
+    });
+    assert.equal(delDiffRead.ok, true, "R7-003: authorized deletion diff read succeeds");
+
     const dVerdict = await settleSvc.submitReviewVerdict({
       principalRole: "reviewer",
       authenticatedPrincipalId: "rev-r6",
@@ -629,7 +658,7 @@ try {
       verdict: "approve",
       comments: "Verified deletion diff of obsolete.ts",
     });
-    assert.equal(dVerdict.ok, true, `R6-008: deletion-only review should approve cleanly: ${JSON.stringify(dVerdict)}`);
+    assert.equal(dVerdict.ok, true, `R6-008 & R7-003: deletion-only review approves after authorized diff receipt: ${JSON.stringify(dVerdict)}`);
   }
 
   // =========================================================================

@@ -33,6 +33,7 @@ import { assertWorkerSessionBinding, defaultLiveWaiters, forbidden, isReviewer, 
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { createWebUiSafeSubmissionProjection } from "../review-browser/webui-cloud-projection.js";
+import { createInvocationInspectionService } from "../reviewer-invocation/inspection-service.js";
 import { prepareWorkSessionHandoff, type PreparedWorkSessionHandoff } from "../work-session-handoff/service.js";
 import { WorkflowError } from "../review-workflow.js";
 
@@ -345,6 +346,8 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       inputSchema: {
         sessionId: z.string().describe("Work session ID."),
         submissionId: z.string().optional().describe("Specific submission ID; defaults to the latest."),
+        invocationId: z.string().optional().describe("Exact external reviewer invocation ID; mandatory for external invocation reviewers."),
+        fencingToken: z.string().optional().describe("Exact active claim fencing token; mandatory for external invocation reviewers."),
         deliveryId: z.string().optional().describe("Exact WebUI browser deliveryId; mandatory for automated WebUI reviewers."),
         settlementCapability: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional().describe("Opaque capability included only in the exact browser-delivered review packet. Valid only for that delivery."),
         reviewEpoch: z.number().int().optional().describe("Exact review epoch from the browser-delivered review packet."),
@@ -377,7 +380,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       // authenticated principal, so this operation has a durable side effect.
       annotations: { readOnlyHint: false },
     },
-    async ({ sessionId, submissionId, deliveryId, settlementCapability, reviewEpoch, diffSha256, handoffId, routeEpoch }) => {
+    async ({ sessionId, submissionId, invocationId, fencingToken, deliveryId, settlementCapability, reviewEpoch, diffSha256, handoffId, routeEpoch }) => {
       const startedAt = performance.now();
       try {
       const session = config.workSessions.get(sessionId);
@@ -403,32 +406,80 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         || config.connectionContext?.authSource === "external_reviewer_token",
       );
       if (isExternalInvocationReviewer) {
-        const principalId = config.connectionContext?.authenticatedPrincipalId ?? config.principalId;
-        const enrollmentId = config.connectionContext?.externalEnrollmentId;
-        if (!config.db || !principalId || !enrollmentId || !submission) {
+        // K-WAKE-R7-001, R7-002 & R7-003: Delegate EXCLUSIVELY to the canonical
+        // invocation inspection service (fencing token, enrollment generation,
+        // inspect_snapshot capability, route epoch, non-null unexpired lease,
+        // effective cloud egress policy, and durable submission_diff receipt).
+        if (!config.db) {
           return {
-            content: [{ type: "text" as const, text: "External invocation reviewer requires an authenticated enrollment and active claimed invocation to read submissions." }],
+            content: [{ type: "text" as const, text: "External invocation inspection authority is unavailable." }],
             isError: true,
           };
         }
-        const nowIso = new Date().toISOString();
-        const activeClaim = config.db.sqlite.prepare(`
-          select id from reviewer_invocations
-           where work_session_id = ?
-             and submission_id = ?
-             and claimed_by_principal_id = ?
-             and claimed_by_enrollment_id = ?
-             and state in ('picked_up', 'inspecting')
-             and (claim_lease_expires_at is null or claim_lease_expires_at > ?)
-           limit 1
-        `).get(sessionId, submission.id, principalId, enrollmentId, nowIso) as { id?: string } | undefined;
-        if (!activeClaim?.id) {
+        if (!invocationId?.trim() || !fencingToken?.trim()) {
           return {
-            content: [{ type: "text" as const, text: "Forbidden: external reviewer has no active unexpired invocation claim for this submission." }],
+            content: [{ type: "text" as const, text: "External invocation reviewers must provide exact invocationId and fencingToken to get_review_submission." }],
             isError: true,
           };
         }
-        reviewerScopedRead = true;
+        if (!submission) {
+          return {
+            content: [{ type: "text" as const, text: `Submission ${submissionId ?? "(latest)"} was not found for session ${sessionId}.` }],
+            isError: true,
+          };
+        }
+        const inspSvc = createInvocationInspectionService({
+          db: config.db,
+          reviewRoutes: config.reviewRoutes,
+          reviewCheckpoints: config.reviewCheckpoints,
+          workspaces: config.workspaces,
+          workSessions: config.workSessions,
+          extraProtectedPaths: config.serverConfig?.webuiExtraProtectedPaths,
+        });
+        const inspected = inspSvc.readSubmissionDiff({
+          principalRole: config.principalRole,
+          authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+          connectionContext: config.connectionContext,
+          invocationId: invocationId.trim(),
+          fencingToken: fencingToken.trim(),
+          workSessionId: sessionId,
+          submissionId: submission.id,
+          ...(reviewEpoch !== undefined ? { reviewEpoch } : {}),
+          ...(diffSha256 !== undefined ? { diffSha256 } : {}),
+        });
+        if (!inspected.ok) {
+          return {
+            content: [{ type: "text" as const, text: `External submission inspection denied (${inspected.code}): ${inspected.message}` }],
+            isError: true,
+          };
+        }
+        const summary = submission.summaryJson ? (JSON.parse(submission.summaryJson) as Record<string, unknown>) : {};
+        const dto: ReviewSubmissionDTO = {
+          submissionId: submission.id,
+          sessionId,
+          submissionNumber: submission.submissionNumber,
+          reviewEpoch: submission.reviewEpoch,
+          status: submission.status,
+          snapshotKind: submission.snapshotKind,
+          snapshotRef: submission.snapshotRef,
+          diffSha256: submission.diffSha256,
+          patch: inspected.projection.patch,
+          files: inspected.projection.files as any,
+          fileCount: inspected.projection.files.length,
+          additions: Number(summary.additions ?? 0),
+          removals: Number(summary.removals ?? 0),
+          message: inspected.projection.message ?? undefined,
+          inspectionComplete: inspected.projection.inspectionComplete,
+          inspectionLimitations: inspected.projection.inspectionLimitations,
+          cloudProjectionSha256: inspected.projection.cloudProjectionSha256,
+          coverage: inspected.projection.coverage && inspected.projection.coverage.status !== "complete"
+            ? inspected.projection.coverage
+            : undefined,
+        };
+        return {
+          content: [{ type: "text" as const, text: `Submission #${submission.submissionNumber}: ${inspected.projection.files.length} file(s).` }],
+          structuredContent: dto,
+        };
       } else if (isReadDeliveryScoped) {
         const authenticatedPrincipalId = config.connectionContext?.authenticatedPrincipalId ?? config.principalId;
         const authenticatedConnectorIdentity = config.connectionContext?.connectorIdentity;
@@ -495,10 +546,16 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
 
       const summary = submission.summaryJson ? (JSON.parse(submission.summaryJson) as Record<string, unknown>) : {};
       const deliveryScopedAutomation = isReadDeliveryScoped && reviewerScopedRead;
-      // P0 #1: automated WebUI reviewers only ever receive the structural cloud
-      // projection (protected files omitted, remaining text redacted).
-      const cloudProjection = (isAutomatedWebUiReviewer(config, deliveryScopedAutomation) || isExternalInvocationReviewer)
-        ? createWebUiSafeSubmissionProjection({ diff: submission.diff, files: submission.files ?? parsePatchFiles(submission.diff ?? ""), message: submission.message })
+      // P0 #1 & K-WAKE-R7-002: automated WebUI reviewers only ever receive the
+      // structural cloud projection with operator-configured extraProtectedPaths!
+      const cloudProjection = isAutomatedWebUiReviewer(config, deliveryScopedAutomation)
+        ? createWebUiSafeSubmissionProjection({
+            diff: submission.diff,
+            files: submission.files ?? parsePatchFiles(submission.diff ?? ""),
+            message: submission.message,
+            coverage: submission.coverage ?? null,
+            extraProtectedPaths: config.serverConfig?.webuiExtraProtectedPaths,
+          })
         : undefined;
       const patch = cloudProjection ? cloudProjection.patch : (submission.diff ?? "");
       const files = cloudProjection ? (cloudProjection.files as any) : (submission.files ?? parsePatchFiles(patch));

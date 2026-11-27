@@ -8,8 +8,21 @@
  * adapter, destination origin, and `reviewer_trigger` purpose.
  */
 import { randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 export interface TransportCredentialReference {
   id: string;
@@ -43,15 +56,42 @@ export class ScopedTransportCredentialStore {
     this.filePath = join(stateDir, "reviewer-transport-credentials.json");
   }
 
-  private readAll(): Record<string, StoredTransportCredentialEntry> {
-    if (!existsSync(this.filePath)) return {};
-    const st = statSync(this.filePath);
+  private assertSafeStoreFile(): void {
+    const dir = dirname(this.filePath);
+    if (existsSync(dir)) {
+      const dirSt = lstatSync(dir);
+      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
+        throw new TransportCredentialStoreError(
+          "insecure_permissions",
+          `Transport credential store directory ${dir} is a symlink or not a directory.`,
+        );
+      }
+    }
+    if (!existsSync(this.filePath)) return;
+    const st = lstatSync(this.filePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new TransportCredentialStoreError(
+        "insecure_permissions",
+        `Transport credential store ${this.filePath} must be a regular file (symlinks rejected).`,
+      );
+    }
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      throw new TransportCredentialStoreError(
+        "insecure_permissions",
+        `Transport credential store ${this.filePath} is owned by uid ${st.uid}, expected ${process.getuid()}.`,
+      );
+    }
     if ((st.mode & 0o077) !== 0) {
       throw new TransportCredentialStoreError(
         "insecure_permissions",
         `Transport credential store ${this.filePath} has insecure permissions (${(st.mode & 0o777).toString(8)}); expected 0600.`,
       );
     }
+  }
+
+  private readAll(): Record<string, StoredTransportCredentialEntry> {
+    this.assertSafeStoreFile();
+    if (!existsSync(this.filePath)) return {};
     try {
       const raw = readFileSync(this.filePath, "utf8");
       const parsed = JSON.parse(raw) as unknown;
@@ -87,13 +127,47 @@ export class ScopedTransportCredentialStore {
     }
   }
 
+  /**
+   * Single-process durable atomic replacement (K-WAKE-R7-014):
+   * - Enforces single-process ownership under Kontrol's `runtime.lock`.
+   * - Writes to a 0600 temp file with `fsync`, atomically renames, fsyncs parent
+   *   directory, and cleans abandoned `.tmp-*` files safely.
+   */
   private writeAll(entries: Record<string, StoredTransportCredentialEntry>): void {
-    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
+    const dir = dirname(this.filePath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    this.assertSafeStoreFile();
     const tmpPath = `${this.filePath}.tmp-${randomBytes(8).toString("hex")}`;
-    writeFileSync(tmpPath, JSON.stringify(entries, null, 2), { mode: 0o600, flag: "wx" });
-    chmodSync(tmpPath, 0o600);
-    renameSync(tmpPath, this.filePath);
-    chmodSync(this.filePath, 0o600);
+    const payload = Buffer.from(JSON.stringify(entries, null, 2), "utf8");
+    let fd: number | undefined;
+    try {
+      fd = openSync(tmpPath, "wx", 0o600);
+      writeSync(fd, payload, 0, payload.length, 0);
+      fsyncSync(fd);
+      closeSync(fd);
+      fd = undefined;
+      chmodSync(tmpPath, 0o600);
+      renameSync(tmpPath, this.filePath);
+      chmodSync(this.filePath, 0o600);
+      try {
+        const dirFd = openSync(dir, "r");
+        try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+      } catch {
+        // fsync on directory unsupported on some virtual filesystems
+      }
+      // Clean abandoned temporary files from prior crashed writes.
+      const prefix = `${basename(this.filePath)}.tmp-`;
+      for (const name of readdirSync(dir)) {
+        if (!name.startsWith(prefix)) continue;
+        try { unlinkSync(join(dir, name)); } catch { /* ignore */ }
+      }
+    } catch (error) {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+      try { unlinkSync(tmpPath); } catch { /* ignore */ }
+      throw error;
+    }
   }
 
   /**

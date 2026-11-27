@@ -507,9 +507,33 @@ try {
   }
 
   // ── 12. Restart before dispatch & 13. Restart after ambiguous delivery & 15. Provider quota exhaustion ──
+  const whTcfg = new ReviewerTransportConfigRegistry(db).register({
+    ownerPrincipalId: "owner-1",
+    config: {
+      kind: "https_webhook",
+      providerAdapterId: "claude_routines",
+      endpointRef: "https://hooks.example.com/routines/fire",
+      credentialRef: "tcred_wh_test",
+    },
+  });
+  db.sqlite.prepare("update external_reviewer_enrollments set transport_config_id = ? where id = ?").run(whTcfg.id, activeEnr2.id);
+  const whRoute = createReviewRouteStore(db).configure({
+    workSessionId: session.id,
+    ownerPrincipalId: "owner-1",
+    ownerContextId: "owner-1-ctx",
+    enabled: true,
+    mode: "isolated_invocation",
+    deliveryTransport: "manual",
+    reviewerTransport: "https_webhook",
+    invocationMode: "event_push",
+    contextPolicy: "isolated_invocation",
+    enrollmentId: activeEnr2.id,
+    maxReviewRounds: 3,
+  });
   const quotaInv = invocations.createOrGet({
-    routeId: "route-quota",
-    routeEpoch: 1,
+    routeId: whRoute.id,
+    routeEpoch: whRoute.routeEpoch,
+    resourceId: "res-quota",
     workSessionId: session.id,
     workspaceSessionId: wsA.id,
     enrollmentId: activeEnr2.id,
@@ -518,6 +542,7 @@ try {
     contextPolicy: "isolated_invocation",
   }).invocation;
   const quotaBroker = createReviewerInvocationBroker({
+    db,
     invocations,
     dispatchOutbox,
     transports: {
@@ -533,8 +558,9 @@ try {
   assert.equal(quotaRes.invocation?.state, "blocked_quota", "HTTP 429 transitions to durable blocked_quota");
 
   const ambigInv = invocations.createOrGet({
-    routeId: "route-ambig",
-    routeEpoch: 1,
+    routeId: whRoute.id,
+    routeEpoch: whRoute.routeEpoch,
+    resourceId: "res-ambig",
     workSessionId: session.id,
     workspaceSessionId: wsA.id,
     enrollmentId: activeEnr2.id,
@@ -543,6 +569,7 @@ try {
     contextPolicy: "isolated_invocation",
   }).invocation;
   const ambigBroker = createReviewerInvocationBroker({
+    db,
     invocations,
     dispatchOutbox,
     transports: {
@@ -615,10 +642,25 @@ try {
   });
   assert.equal(badHostSub.ok, false);
 
+  const evSess = workSessions.create({ workspaceSessionId: wsA.id, submittedBy: "owner-1", title: "Events dispatch test" });
+  const evRoute = createReviewRouteStore(db).configure({
+    workSessionId: evSess.id,
+    ownerPrincipalId: "owner-1",
+    ownerContextId: "owner-1-ctx",
+    enabled: true,
+    mode: "isolated_invocation",
+    deliveryTransport: "manual",
+    reviewerTransport: "mcp_events",
+    invocationMode: "event_push",
+    contextPolicy: "isolated_invocation",
+    enrollmentId: activeEnrEvents.id,
+    maxReviewRounds: 3,
+  });
   const eventInv = invocations.createOrGet({
-    routeId: "route-events",
-    routeEpoch: 1,
-    workSessionId: session.id,
+    routeId: evRoute.id,
+    routeEpoch: evRoute.routeEpoch,
+    resourceId: "res-events",
+    workSessionId: evSess.id,
     workspaceSessionId: wsA.id,
     submissionId: sub1.submissionId,
     reviewEpoch: 1,
@@ -641,6 +683,7 @@ try {
     },
   });
   const evBroker = createReviewerInvocationBroker({
+    db,
     invocations,
     dispatchOutbox,
     transports: { mcp_events: eventsTransport },

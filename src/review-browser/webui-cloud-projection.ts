@@ -280,14 +280,143 @@ export function projectGitStatusForCloud(output: string, extraProtectedPaths?: r
 /* Submission projection                                               */
 /* ------------------------------------------------------------------ */
 
+export interface EffectiveCloudEgressPolicy {
+  version: string;
+  extraProtectedPaths: readonly string[];
+  policySha256: string;
+}
+
+export const DEFAULT_CLOUD_EGRESS_POLICY_VERSION = "cloud-egress:v2";
+
+export function buildEffectiveCloudEgressPolicy(
+  extraProtectedPaths?: readonly string[],
+  version = DEFAULT_CLOUD_EGRESS_POLICY_VERSION,
+): EffectiveCloudEgressPolicy {
+  const normalized = [...new Set((extraProtectedPaths ?? []).map((p) => p.trim()).filter(Boolean))].sort();
+  const policySha256 = createHash("sha256")
+    .update(JSON.stringify({ version, extraProtectedPaths: normalized }))
+    .digest("hex");
+  return { version, extraProtectedPaths: normalized, policySha256 };
+}
+
+export interface CloudPacketProjectionResult {
+  canonicalPacketSha256: string;
+  externalPacketSha256: string;
+  packet: Record<string, unknown>;
+  redactionCount: number;
+  omittedProtectedPaths: string[];
+  inspectionLimitations: string[];
+  requiredEvidenceComplete: boolean;
+  egressPolicy: EffectiveCloudEgressPolicy;
+}
+
+function sanitizePacketValueWithMeta(
+  value: unknown,
+  extraProtectedPaths: readonly string[],
+  omittedProtectedPaths: Set<string>,
+  counts: { redactionCount: number },
+): unknown {
+  if (typeof value === "string") {
+    const res = redactCloudTextWithMeta(value);
+    counts.redactionCount += res.redactionCount;
+    return res.text;
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        const candidatePaths = [rec.path, rec.previousPath].filter((p): p is string => typeof p === "string");
+        if (candidatePaths.length > 0 && candidatePaths.some((p) => isCloudProtectedPath(p, extraProtectedPaths))) {
+          for (const p of candidatePaths) {
+            if (isCloudProtectedPath(p, extraProtectedPaths)) omittedProtectedPaths.add(p);
+          }
+          continue;
+        }
+      }
+      out.push(sanitizePacketValueWithMeta(item, extraProtectedPaths, omittedProtectedPaths, counts));
+    }
+    return out;
+  }
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      if (k === "uncoveredPaths" && Array.isArray(v)) {
+        const keptPaths: string[] = [];
+        for (const p of v) {
+          if (typeof p === "string" && isCloudProtectedPath(p, extraProtectedPaths)) {
+            omittedProtectedPaths.add(p);
+            continue;
+          }
+          keptPaths.push(String(sanitizePacketValueWithMeta(p, extraProtectedPaths, omittedProtectedPaths, counts)));
+        }
+        out[k] = keptPaths;
+        continue;
+      }
+      out[k] = sanitizePacketValueWithMeta(v, extraProtectedPaths, omittedProtectedPaths, counts);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * K-WAKE-R7-002 & R7-004: Single canonical cloud packet projector with full
+ * redaction, protected-path omission, and completeness metadata.
+ */
+export function projectCloudPacketWithMeta(
+  canonicalPacket: Record<string, unknown>,
+  extraProtectedPaths?: readonly string[],
+  policyVersion = DEFAULT_CLOUD_EGRESS_POLICY_VERSION,
+): CloudPacketProjectionResult {
+  const egressPolicy = buildEffectiveCloudEgressPolicy(extraProtectedPaths, policyVersion);
+  const canonicalJson = JSON.stringify(canonicalPacket);
+  const canonicalPacketSha256 = createHash("sha256").update(canonicalJson).digest("hex");
+  const omittedProtectedPaths = new Set<string>();
+  const counts = { redactionCount: 0 };
+  const projected = sanitizePacketValueWithMeta(
+    canonicalPacket,
+    egressPolicy.extraProtectedPaths,
+    omittedProtectedPaths,
+    counts,
+  ) as Record<string, unknown>;
+  const externalPacketSha256 = createHash("sha256").update(JSON.stringify(projected)).digest("hex");
+  const omittedList = [...omittedProtectedPaths].sort();
+  const inspectionLimitations: string[] = [];
+  if (omittedList.length > 0) inspectionLimitations.push("protected_paths_omitted");
+  if (counts.redactionCount > 0) inspectionLimitations.push("secret_values_redacted");
+  return {
+    canonicalPacketSha256,
+    externalPacketSha256,
+    packet: projected,
+    redactionCount: counts.redactionCount,
+    omittedProtectedPaths: omittedList,
+    inspectionLimitations,
+    requiredEvidenceComplete: omittedList.length === 0 && counts.redactionCount === 0,
+    egressPolicy,
+  };
+}
+
 export interface CloudSubmissionProjection {
   patch: string;
   files: Array<Record<string, unknown>>;
   message: string | null;
   omittedProtectedCount: number;
+  omittedProtectedPaths: string[];
+  redactionCount: number;
   inspectionComplete: boolean;
   inspectionLimitations: string[];
   cloudProjectionSha256: string;
+  egressPolicy: EffectiveCloudEgressPolicy;
+  coverage?: {
+    status: "complete" | "incomplete" | "unknown";
+    backend: "git" | "filesystem" | "unknown";
+    uncoveredPaths: string[];
+    reasons: string[];
+    assessedAt: string;
+    errorCode?: string;
+  };
 }
 
 function filePath(file: unknown): string[] {
@@ -303,33 +432,78 @@ export function createWebUiSafeSubmissionProjection(input: {
   diff?: string | null;
   files?: unknown[] | null;
   message?: string | null;
+  coverage?: {
+    status: "complete" | "incomplete" | "unknown";
+    backend: "git" | "filesystem" | "unknown";
+    uncoveredPaths: string[];
+    reasons: string[];
+    assessedAt: string;
+    errorCode?: string;
+  } | null;
   extraProtectedPaths?: readonly string[];
 }): CloudSubmissionProjection {
-  const diffProjection = projectDiffForCloud(input.diff ?? "", input.extraProtectedPaths);
+  const egressPolicy = buildEffectiveCloudEgressPolicy(input.extraProtectedPaths);
+  const diffProjection = projectDiffForCloud(input.diff ?? "", egressPolicy.extraProtectedPaths);
   let omittedFiles = 0;
+  const omittedProtectedPaths = new Set<string>();
   const files: Array<Record<string, unknown>> = [];
   for (const file of input.files ?? []) {
-    if (filePath(file).some((p) => isCloudProtectedPath(p, input.extraProtectedPaths))) { omittedFiles += 1; continue; }
+    const paths = filePath(file);
+    const matchedProtected = paths.filter((p) => isCloudProtectedPath(p, egressPolicy.extraProtectedPaths));
+    if (matchedProtected.length > 0) {
+      omittedFiles += 1;
+      for (const p of matchedProtected) omittedProtectedPaths.add(p);
+      continue;
+    }
     files.push(sanitizeCloudReviewPayload(typeof file === "string" ? { path: file } : (file as Record<string, unknown>)));
   }
-  const omittedProtectedCount = Math.max(diffProjection.omittedProtectedCount, omittedFiles);
+  let omittedCoverage = 0;
+  let projectedCoverage: CloudSubmissionProjection["coverage"];
+  if (input.coverage) {
+    const keptUncovered: string[] = [];
+    for (const p of input.coverage.uncoveredPaths ?? []) {
+      if (isCloudProtectedPath(p, egressPolicy.extraProtectedPaths)) {
+        omittedCoverage += 1;
+        omittedProtectedPaths.add(p);
+      } else {
+        keptUncovered.push(redactCloudText(p));
+      }
+    }
+    projectedCoverage = {
+      ...input.coverage,
+      uncoveredPaths: keptUncovered,
+      reasons: (input.coverage.reasons ?? []).map((r) => redactCloudText(r)),
+    };
+  }
+  const omittedProtectedCount = Math.max(diffProjection.omittedProtectedCount, omittedFiles, omittedCoverage);
   const messageMeta = input.message ? redactCloudTextWithMeta(input.message) : null;
   const message = messageMeta ? messageMeta.text : null;
   const inspectionLimitations: string[] = [];
   if (omittedProtectedCount > 0) inspectionLimitations.push("protected_paths_omitted");
   // If any textual redaction fired (credential values stripped from non-protected files), flag it.
-  const anyTextRedaction = (messageMeta?.redactionCount ?? 0) > 0 || diffProjection.redactionCount > 0;
+  const redactionCount = (messageMeta?.redactionCount ?? 0) + diffProjection.redactionCount;
+  const anyTextRedaction = redactionCount > 0;
   if (anyTextRedaction) inspectionLimitations.push("secret_values_redacted");
   const cloudProjectionSha256 = createHash("sha256")
-    .update(JSON.stringify({ patch: diffProjection.patch, files, message, inspectionLimitations }))
+    .update(JSON.stringify({
+      patch: diffProjection.patch,
+      files,
+      message,
+      inspectionLimitations,
+      egressPolicySha256: egressPolicy.policySha256,
+    }))
     .digest("hex");
   return {
     patch: diffProjection.patch,
     files,
     message,
     omittedProtectedCount,
+    omittedProtectedPaths: [...omittedProtectedPaths].sort(),
+    redactionCount,
     inspectionComplete: omittedProtectedCount === 0 && !anyTextRedaction,
     inspectionLimitations,
     cloudProjectionSha256,
+    egressPolicy,
+    ...(projectedCoverage ? { coverage: projectedCoverage } : {}),
   };
 }

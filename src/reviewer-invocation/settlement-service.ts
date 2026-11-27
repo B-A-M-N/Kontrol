@@ -33,7 +33,10 @@ import {
   authorizeSettlementReceiptRead,
 } from "./authority.js";
 import type { createInvocationInspectionService } from "./inspection-service.js";
-import { deriveRequiredInspectionFiles } from "./inspection-manifest.js";
+import {
+  deriveRequiredInspectionFiles,
+  requiresSubmissionDiffInspection,
+} from "./inspection-manifest.js";
 import { ReviewerInvocationStore } from "./invocation-store.js";
 import type { InvocationSettlementReceipt } from "./types.js";
 
@@ -53,7 +56,9 @@ export interface SettlementServiceDeps {
         id: string;
         diffSha256?: string;
         reviewEpoch: number;
-        files?: Array<{ path: string; status?: string }>;
+        snapshotRef?: string;
+        snapshotCommit?: string;
+        files?: Array<{ path: string; previousPath?: string; type?: string; status?: string }>;
         coverage?: { uncoveredPaths?: string[] };
       };
     } | undefined;
@@ -222,8 +227,9 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
         };
       }
 
-      // K-WAKE-R5-007 & K-WAKE-R6-008: Derive deletion-aware canonical required-inspection
-      // manifest from submission metadata and enforce it in BOTH preflight AND commit!
+      // K-WAKE-R5-007, R6-008, R7-003 & R7-006: Derive/enforce deletion-aware canonical
+      // required-inspection manifest (including submission_diff for deleted/renamed files
+      // and persisted admission manifest verification) in BOTH preflight AND commit!
       const changedFiles = latest.files ?? [];
       const changedFilePaths = changedFiles.map((f) => f.path);
       const uncoveredPaths = latest.coverage?.uncoveredPaths ?? [];
@@ -231,6 +237,8 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
         changedFiles,
         uncoveredPaths,
       });
+      const expectedSnapshotRef = latest.snapshotRef ?? latest.snapshotCommit;
+      const requiresDiff = requiresSubmissionDiffInspection(changedFiles);
       let inspectionManifestSha256: string | undefined;
 
       if (input.verdict === "approve") {
@@ -238,6 +246,9 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
           invocationId: inv.id,
           claimGeneration: inv.claimGeneration,
           expectedPacketSha256: input.packetSha256,
+          expectedSnapshotRef,
+          expectedDiffSha256: latest.diffSha256,
+          requiresSubmissionDiff: requiresDiff,
           changedFilePaths,
           uncoveredPaths,
           requiredSnapshotFiles,
@@ -273,6 +284,9 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
             changedFilePaths,
             uncoveredPaths,
             inspectionManifestSha256,
+            expectedSnapshotRef,
+            expectedDiffSha256: latest.diffSha256,
+            requiresSubmissionDiff: requiresDiff,
           },
         });
         const receipt = result.settlementReceipt ?? invocations.getSettlementReceipt(inv.id);
