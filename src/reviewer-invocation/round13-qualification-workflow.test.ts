@@ -324,6 +324,7 @@ try {
             schemaVersion: pick("schemaVersion", 153),
             schemaContractOk: pick("schemaContractOk", true),
             activeQualificationDeploymentId: pick("activeQualificationDeploymentId", depId),
+            authenticatedPrincipalId: "owner-r13",
             approvalSubjectFingerprint: "",
             webuiSubjectFingerprint: "",
             webuiSubject: {},

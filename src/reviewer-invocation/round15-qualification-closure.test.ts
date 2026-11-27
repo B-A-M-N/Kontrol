@@ -292,7 +292,7 @@ try {
   });
 
   const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
-  const makeClient = (options?: { principalId?: string }): Client => ({
+  const makeClient = (options?: { principalId?: string; omitPrincipal?: boolean }): Client => ({
     callTool: async ({ name, arguments: args }: { name: string; arguments?: Record<string, unknown> }) => {
       toolCalls.push({ name, args: args ?? {} });
       if (name === "get_runtime_qualification_identity") {
@@ -305,7 +305,7 @@ try {
             schemaVersion: expectedSchemaVersion,
             schemaContractOk: true,
             activeQualificationDeploymentId: depId,
-            authenticatedPrincipalId: options?.principalId ?? "owner-r15",
+            ...(options?.omitPrincipal ? {} : { authenticatedPrincipalId: options?.principalId ?? "owner-r15" }),
             approvalSubjectFingerprint: "",
             webuiSubjectFingerprint: "",
             webuiSubject: {},
@@ -861,6 +861,127 @@ try {
     assert.equal(reconciled.ok, true);
     assert.equal(reconciled.status, "qualified");
     assert.equal((reconciled.receipt as { id: string }).id, admittedReceiptId);
+  }
+
+  // =========================================================================
+  // 5. K-WAKE-R16-001: Omitted authenticatedPrincipalId fails closed before
+  //    any mutation (never falls back to enrollment owner metadata).
+  // =========================================================================
+  {
+    toolCalls.length = 0;
+    const noPrincipalClient = makeClient({ omitPrincipal: true });
+    await assert.rejects(
+      () =>
+        executeExternalReviewerQualification(
+          ["--enrollment-id", enrPull.id, "--agent", workerAgent.name, "--workspace", repoDir, "--no-wait"],
+          { client: noPrincipalClient, stateDir, artifactPath: artifactDir },
+        ),
+      /Authenticated dispatch principal identity unavailable/i,
+      "R16-001: missing authenticatedPrincipalId MUST fail closed on fresh run",
+    );
+    assert.deepEqual(
+      toolCalls.map((c) => c.name),
+      ["get_runtime_qualification_identity"],
+      "R16-001: missing authenticatedPrincipalId MUST NOT execute any mutating tool",
+    );
+
+    await assert.rejects(
+      () =>
+        executeExternalReviewerQualification(
+          ["--enrollment-id", enrPull.id, "--resume", wsId1, "--no-wait"],
+          { client: noPrincipalClient, stateDir, artifactPath: artifactDir },
+        ),
+      /Authenticated dispatch principal identity unavailable/i,
+      "R16-001: missing authenticatedPrincipalId MUST fail closed on resume",
+    );
+  }
+
+  // =========================================================================
+  // 6. K-WAKE-R16-002: Two simultaneous reclaimers competing for an abandoned
+  //    dead lock NEVER displace a newly acquired live owner!
+  // =========================================================================
+  {
+    const raceLockId = `extqual_r16_race_${randomUUID().slice(0, 8)}`;
+    const holderScript = `
+      import { acquireQualificationJournalLock } from ${JSON.stringify(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts"))};
+      acquireQualificationJournalLock(${JSON.stringify(stateDir)}, ${JSON.stringify(raceLockId)});
+      process.stdout.write("DEAD_HOLDER_READY\\n");
+      setInterval(() => {}, 1000);
+    `;
+    const deadHolder = spawn(process.execPath, ["--import", "tsx", "-e", holderScript], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await new Promise<void>((resolve, reject) => {
+      let buf = "";
+      deadHolder.stdout.on("data", (c) => {
+        buf += c.toString("utf8");
+        if (buf.includes("DEAD_HOLDER_READY")) resolve();
+      });
+      deadHolder.once("exit", (code) => reject(new Error(`deadHolder exited early (${String(code)})`)));
+    });
+    deadHolder.kill("SIGKILL");
+    await new Promise<void>((resolve) => deadHolder.once("exit", () => resolve()));
+
+    // Spawn two reclaimers that synchronize at a stdin barrier AFTER loading tsx
+    // so both hit acquireQualificationJournalLock() simultaneously against the
+    // exact same abandoned lock! Whichever wins holds for 400ms (longer than
+    // the loser's ~200ms wait budget) and verifies its holderId is STILL intact.
+    const reclaimerScript = `
+      import { readFileSync } from "node:fs";
+      import {
+        acquireQualificationJournalLock,
+        releaseQualificationJournalLock,
+      } from ${JSON.stringify(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts"))};
+      process.stdout.write("BARRIER_READY\\n");
+      await new Promise((resolve) => process.stdin.once("data", resolve));
+      try {
+        const handle = acquireQualificationJournalLock(${JSON.stringify(stateDir)}, ${JSON.stringify(raceLockId)});
+        await new Promise((r) => setTimeout(r, 400));
+        const onDisk = JSON.parse(readFileSync(handle.lockPath, "utf8"));
+        const intact = onDisk.holderId === handle.holderId && onDisk.pid === process.pid;
+        releaseQualificationJournalLock(handle);
+        process.stdout.write("RESULT:" + JSON.stringify({ acquired: true, intact }) + "\\n");
+      } catch (err) {
+        process.stdout.write("RESULT:" + JSON.stringify({ acquired: false, error: String(err) }) + "\\n");
+      }
+    `;
+    const spawnBarrierReclaimer = () => {
+      const proc = spawn(process.execPath, ["--import", "tsx", "-e", reclaimerScript], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let out = "";
+      let errOut = "";
+      const ready = new Promise<void>((resolve, reject) => {
+        proc.stdout.on("data", (c) => {
+          out += c.toString("utf8");
+          if (out.includes("BARRIER_READY")) resolve();
+        });
+        proc.stderr.on("data", (c) => { errOut += c.toString("utf8"); });
+        proc.once("exit", (code) => reject(new Error(`reclaimer exited before barrier (${String(code)}): ${errOut}`)));
+      });
+      const done = new Promise<{ acquired: boolean; intact?: boolean; error?: string }>((resolve, reject) => {
+        proc.once("exit", (code) => {
+          if (code !== 0) return reject(new Error(`reclaimer exited ${String(code)}: ${errOut}`));
+          const line = out.split("\n").find((l) => l.startsWith("RESULT:"));
+          if (!line) return reject(new Error(`missing RESULT line in "${out}"`));
+          resolve(JSON.parse(line.slice("RESULT:".length)) as { acquired: boolean; intact?: boolean; error?: string });
+        });
+      });
+      return { proc, ready, done };
+    };
+
+    const rA = spawnBarrierReclaimer();
+    const rB = spawnBarrierReclaimer();
+    await Promise.all([rA.ready, rB.ready]);
+    rA.proc.stdin.end("GO\n");
+    rB.proc.stdin.end("GO\n");
+    const [resA, resB] = await Promise.all([rA.done, rB.done]);
+    const winners = [resA, resB].filter((r) => r.acquired);
+    const losers = [resA, resB].filter((r) => !r.acquired);
+    assert.equal(winners.length, 1, `R16-002: exactly one simultaneous reclaimer must win the abandoned lock (got A=${JSON.stringify(resA)}, B=${JSON.stringify(resB)})`);
+    assert.equal(winners[0]!.intact, true, "R16-002: live winner's lock MUST NOT be displaced by concurrent reclaimer");
+    assert.equal(losers.length, 1);
+    assert.match(losers[0]!.error ?? "", /lock busy/i);
   }
 
   db.close();

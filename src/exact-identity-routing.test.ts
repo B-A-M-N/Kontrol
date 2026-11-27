@@ -625,7 +625,7 @@ try {
             select m.id as messageId, m.handoff_id as handoffId, t.route_id as routeId, t.route_epoch as routeEpoch, t.work_session_id as workSessionId
               from review_thread_messages m
               join review_threads t on t.id = m.thread_id
-             where m.status = 'queued'
+             where m.status not in ('settled', 'feedback_committed')
           `).all() as Array<{ messageId: string; handoffId: string; routeId: string; routeEpoch: number; workSessionId: string }>;
           for (const row of queuedRows) {
             sdb.sqlite.prepare(`
@@ -646,7 +646,7 @@ try {
               JSON.stringify({ ok: true }),
               new Date().toISOString(),
             );
-            sdb.sqlite.prepare("update review_thread_messages set status = ?, revision = revision + 1 where id = ? and status = 'queued'")
+            sdb.sqlite.prepare("update review_thread_messages set status = ?, revision = revision + 1 where id = ? and status not in ('settled', 'feedback_committed')")
               .run(targetStatus, row.messageId);
           }
         } finally {

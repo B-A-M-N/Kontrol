@@ -519,16 +519,43 @@ export function acquireQualificationJournalLock(
       }
       const existingMeta = parseLockMetadata(lockPath);
       if (existingMeta && isLockOwnerPositivelyDead(existingMeta)) {
-        // Atomically move the dead lockfile aside before unlinking so concurrent
-        // reclaimers cannot delete a newly acquired live lockfile.
-        const reclaimPath = `${lockPath}.reclaimed.${process.pid}.${randomUUID().slice(0, 8)}`;
+        // K-WAKE-R16-002: Ownership-safe dead-lock reclamation.
+        // Serialize reclamation per exact dead holderId via O_EXCL and re-verify
+        // that lockPath still belongs to that exact dead holderId before unlinking,
+        // so concurrent reclaimers can NEVER displace a newly acquired live lock.
+        const reclaimGatePath = `${lockPath}.reclaim-${existingMeta.holderId}`;
+        let gateFd: number | undefined;
         try {
-          renameSync(lockPath, reclaimPath);
-          try { unlinkSync(reclaimPath); } catch { /* ignore */ }
-          continue;
-        } catch {
-          // Another process reclaimed or replaced it concurrently; retry loop.
+          gateFd = openSync(reclaimGatePath, "wx", 0o600);
+          const gateMeta: JournalLockMetadata = {
+            pid: process.pid,
+            bootId: readHostBootId(),
+            holderId,
+            createdAt: new Date().toISOString(),
+          };
+          writeSync(gateFd, `${JSON.stringify(gateMeta)}\n`, undefined, "utf8");
+          fsyncSync(gateFd);
+          const currentLockMeta = parseLockMetadata(lockPath);
+          if (currentLockMeta && currentLockMeta.holderId === existingMeta.holderId && isLockOwnerPositivelyDead(currentLockMeta)) {
+            try {
+              unlinkSync(lockPath);
+            } catch { /* already gone */ }
+          }
+        } catch (reclaimErr) {
+          const rCode = (reclaimErr as NodeJS.ErrnoException | undefined)?.code;
+          if (rCode === "EEXIST") {
+            const gateOwner = parseLockMetadata(reclaimGatePath);
+            if (gateOwner && isLockOwnerPositivelyDead(gateOwner)) {
+              try { unlinkSync(reclaimGatePath); } catch { /* ignore */ }
+            }
+          }
+        } finally {
+          if (gateFd !== undefined) {
+            try { closeSync(gateFd); } catch { /* ignore */ }
+            try { unlinkSync(reclaimGatePath); } catch { /* ignore */ }
+          }
         }
+        continue;
       }
       // Brief synchronous spin-wait bounded to ~200ms total for live concurrent writers.
       const until = Date.now() + 5;
@@ -1142,7 +1169,7 @@ function assertJournalMatchesPreflight(
   preflight: ExternalReviewerQualificationPreflight,
   enrollmentId: string,
   resumeId: string,
-  currentDispatchPrincipalId?: string,
+  currentDispatchPrincipalId: string,
 ): void {
   if (prior.enrollmentId !== enrollmentId) {
     throw new Error(
@@ -1185,12 +1212,11 @@ function assertJournalMatchesPreflight(
     );
   }
   if (
-    prior.dispatchPrincipalId
-    && currentDispatchPrincipalId
-    && prior.dispatchPrincipalId !== currentDispatchPrincipalId
+    !isNonEmptyString(prior.dispatchPrincipalId)
+    || prior.dispatchPrincipalId !== currentDispatchPrincipalId
   ) {
     throw new Error(
-      `Resumed qualification "${resumeId}" belongs to dispatch principal "${prior.dispatchPrincipalId}", not current authenticated principal "${currentDispatchPrincipalId}"; refusing to resume across credentials.`,
+      `Resumed qualification "${resumeId}" belongs to dispatch principal "${String(prior.dispatchPrincipalId ?? "missing")}", not current authenticated principal "${currentDispatchPrincipalId}"; refusing to resume across credentials.`,
     );
   }
 }
@@ -1480,7 +1506,14 @@ export async function executeExternalReviewerQualification(
       expectedSchemaVersion: preflight.expectedSchemaVersion!,
     });
 
-    const currentDispatchPrincipalId = live.authenticatedPrincipalId ?? preflight.enrollmentOwnerPrincipalId;
+    // K-WAKE-R16-001: Require positively authenticated dispatch principal identity
+    // from the connected runtime (never fall back to enrollment owner metadata).
+    const currentDispatchPrincipalId = live.authenticatedPrincipalId?.trim();
+    if (!currentDispatchPrincipalId) {
+      throw new Error(
+        "Authenticated dispatch principal identity unavailable from connected runtime; refusing to mutate or resume qualification.",
+      );
+    }
     const acceptanceContext: QualificationAcceptanceContext = {
       deploymentId: preflight.deploymentId!,
       candidateContentSha256: preflight.candidateContentSha256!,
