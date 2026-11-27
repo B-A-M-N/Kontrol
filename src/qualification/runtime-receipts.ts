@@ -755,19 +755,20 @@ export class RuntimeQualificationReceiptStore {
             `Unable to derive canonical qualification subject for verified enrollment "${verified.enrollmentId}": ${canonicalSubject.code} (missing ${canonicalSubject.missingFields.join(", ")}).`,
           );
         }
-        // K-WAKE-R12-007: For HTTPS webhook qualification, verify that the
-        // historical persisted dispatch authority snapshot matches the current
-        // subject's transport config and credential generation (preventing a
-        // rotated credential from retroactively inheriting old dispatch proof)!
+        // K-WAKE-R12-007 & K-WAKE-R13-005: For HTTPS webhook qualification, verify
+        // that the historical persisted dispatch authority snapshot matches the
+        // current subject's transport config, transportConfigRevision, and
+        // credential generation!
         if (verified.transport === "https_webhook") {
           if (
             verified.verifiedTransportConfigId !== canonicalSubject.subject.transportConfigId
+            || verified.verifiedTransportConfigRevision !== canonicalSubject.subject.transportConfigRevision
             || verified.verifiedCredentialRefId !== canonicalSubject.subject.transportCredentialRefId
             || verified.verifiedCredentialGeneration !== canonicalSubject.subject.transportCredentialGeneration
           ) {
             throw new QualificationEvidenceError(
               "webhook_dispatch_authority_stale",
-              `Historical webhook dispatch authority (config=${verified.verifiedTransportConfigId ?? "none"}, cred=${verified.verifiedCredentialRefId ?? "none"}@gen=${String(verified.verifiedCredentialGeneration)}) does not match current installation subject (config=${canonicalSubject.subject.transportConfigId ?? "none"}, cred=${canonicalSubject.subject.transportCredentialRefId ?? "none"}@gen=${String(canonicalSubject.subject.transportCredentialGeneration)}).`,
+              `Historical webhook dispatch authority (config=${verified.verifiedTransportConfigId ?? "none"}@${verified.verifiedTransportConfigRevision ?? "none"}, cred=${verified.verifiedCredentialRefId ?? "none"}@gen=${String(verified.verifiedCredentialGeneration)}) does not match current installation subject (config=${canonicalSubject.subject.transportConfigId ?? "none"}@${canonicalSubject.subject.transportConfigRevision ?? "none"}, cred=${canonicalSubject.subject.transportCredentialRefId ?? "none"}@gen=${String(canonicalSubject.subject.transportCredentialGeneration)}).`,
             );
           }
         }
@@ -796,6 +797,9 @@ export class RuntimeQualificationReceiptStore {
             ? { verifiedCandidateContentSha256: verified.verifiedCandidateContentSha256 }
             : {}),
           ...(verified.verifiedTransportConfigId ? { verifiedTransportConfigId: verified.verifiedTransportConfigId } : {}),
+          ...(verified.verifiedTransportConfigRevision
+            ? { verifiedTransportConfigRevision: verified.verifiedTransportConfigRevision }
+            : {}),
           ...(verified.verifiedCredentialRefId ? { verifiedCredentialRefId: verified.verifiedCredentialRefId } : {}),
           ...(verified.verifiedCredentialGeneration !== undefined
             ? { verifiedCredentialGeneration: verified.verifiedCredentialGeneration }

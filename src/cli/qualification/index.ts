@@ -43,7 +43,7 @@ function usage(): never {
     "  kontrol qualify agent-message [--workspace <path>] [--agent <name>]",
     "  kontrol qualify native-surface [--workspace <path>] [--agent <name>]",
     "  kontrol qualify persistent-review-loop [--workspace <path>] [--agent <name>] [--provider <chatgpt|gemini|claude>] [--mode <persistent_project_thread|persistent_session_thread>] [--timeout-ms <ms>] [--keep-on-failure] [--json]",
-    "  kontrol qualify external-reviewer --enrollment-id <id> [--agent <name>] [--workspace <path>] [--obs1 <id>] [--obs2 <id>] [--timeout-ms <ms>] [--json]",
+    "  kontrol qualify external-reviewer --enrollment-id <id> [--agent <name>] [--workspace <path>] [--resume <workSessionId>] [--obs1 <id>] [--obs2 <id>] [--no-wait] [--timeout-ms <ms>] [--json]",
     "  kontrol qualify federation [--workspace <path>] [--keep-on-failure] [--json]",
     "  kontrol qualify import <receipt.json> [--allow-legacy]",
     "  kontrol qualify list [kind]",

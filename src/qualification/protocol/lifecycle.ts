@@ -42,6 +42,7 @@ export function createProtocolQualificationLifecycle(config: BridgeConfig, build
     return {
       buildId,
       workspaceAppBuildId: buildMeta.workspaceAppBuildId,
+      candidateContentSha256: buildMeta.contentSha256,
       toolSurfaceVersion,
     };
   }

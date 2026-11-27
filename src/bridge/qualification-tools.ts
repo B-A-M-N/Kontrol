@@ -13,6 +13,7 @@ import { z } from "zod/v4";
 import type { BridgeConfig } from "./context.js";
 import { forbidden, isReviewer } from "./shared.js";
 import { readMcpServerVersion } from "../mcp/tool-logging.js";
+import { readQualificationWindowState } from "../deployment/qualification-window.js";
 import {
   deriveApprovalSubjectFingerprint,
   deriveWebUiSubjectFingerprint,
@@ -109,6 +110,8 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         serverVersion: z.string(),
         toolSurfaceVersion: z.string(),
         workspaceAppBuildId: z.string().optional(),
+        candidateContentSha256: z.string().optional(),
+        activeQualificationDeploymentId: z.string().optional(),
         schemaVersion: z.number(),
         schemaContractOk: z.boolean(),
         schemaContractDetail: z.string().optional(),
@@ -130,9 +133,15 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
       connectorIdentity?: string;
     }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "get_runtime_qualification_identity");
-      const { buildId, workspaceAppBuildId, toolSurfaceVersion } = lifecycle.readLiveIdentity();
+      const { buildId, workspaceAppBuildId, candidateContentSha256, toolSurfaceVersion } = lifecycle.readLiveIdentity();
       const serverVersion = readMcpServerVersion();
       const schemaStatus = lifecycle.readLiveSchemaStatus(buildId);
+      const effectiveStateDir = config.serverConfig?.stateDir;
+      const winState = effectiveStateDir ? readQualificationWindowState(effectiveStateDir) : undefined;
+      const activeQualificationDeploymentId =
+        winState?.status === "valid" && winState.record.status === "active"
+          ? winState.record.deploymentId
+          : undefined;
       const qualCtx = resolveQualificationContext({
         serverConfig: config.serverConfig,
         webuiProvider: provider,
@@ -172,6 +181,8 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         serverVersion,
         toolSurfaceVersion,
         ...(workspaceAppBuildId ? { workspaceAppBuildId } : {}),
+        ...(candidateContentSha256 ? { candidateContentSha256 } : {}),
+        ...(activeQualificationDeploymentId ? { activeQualificationDeploymentId } : {}),
         schemaVersion: schemaStatus.schemaVersion,
         schemaContractOk: schemaStatus.schemaContractOk,
         ...(schemaStatus.schemaContractDetail ? { schemaContractDetail: schemaStatus.schemaContractDetail } : {}),

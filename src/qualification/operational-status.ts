@@ -365,12 +365,48 @@ export function evaluateOperationalQualification(
       "native-reply-resume",
       "native_reply_resume",
     ]);
-    const recentWorkerReceipts = store.list("reviewed_task_real_agent", 20);
-    const verifiedContinuationAgentIds = new Set(
-      recentWorkerReceipts
-        .filter((r) => r.status === "passed" && r.buildId === buildId && r.agentId)
-        .map((r) => r.agentId!),
-    );
+    const EXPLICIT_SUBMISSION_CAPABILITIES = new Set([
+      "continuation",
+      "review_loop",
+      "review-loop",
+      "submit_review",
+      "submit-review",
+      "submit_for_review",
+      "submit-for-review",
+    ]);
+    // K-WAKE-R13-006: Use the canonical current receipt authority (`store.current`)
+    // bound to exact build, toolSurfaceVersion, unexpired interval, operational
+    // assuranceClass, and worker subjectFingerprint — never raw `store.list()`.
+    const hasCurrentVerifiedReviewedTask = (worker: { id: string; name: string; capabilities?: string[] }): boolean => {
+      for (const executionMode of ["direct_reviewer", "webui_supervised"] as const) {
+        try {
+          const workerSubject = resolveQualificationSubject({
+            db: input.db,
+            registry: registry!,
+            aliveWorkers,
+            buildId,
+            workspaceAppBuildId,
+            toolSurfaceVersion,
+            context: { ...qualContext, targetAgentName: worker.name },
+            kind: "reviewed_task_real_agent",
+            executionMode,
+          });
+          const cur = store.current({
+            kind: "reviewed_task_real_agent",
+            buildId,
+            subjectFingerprint: workerSubject.expectedSubjectFingerprint,
+            toolSurfaceVersion,
+            at: input.at,
+          });
+          if (cur && (!cur.agentId || cur.agentId === worker.id)) {
+            return true;
+          }
+        } catch {
+          // Subject unresolved for this execution mode; continue checking.
+        }
+      }
+      return false;
+    };
     const resolveWorkerReviewExecutionReadiness = (worker: { id: string; name: string; capabilities?: string[] }) => {
       const caps = (worker.capabilities ?? []).map((c) => c.trim().toLowerCase()).filter(Boolean);
       const meta = registry?.getAgentAdapterMetadata(worker.id);
@@ -389,14 +425,15 @@ export function evaluateOperationalQualification(
       }
       const codeModificationSupported = caps.some((c) => POSITIVE_CODE_MOD_CAPABILITIES.has(c));
       const advertisesContinuation = caps.some((c) => EXPLICIT_CONTINUATION_CAPABILITIES.has(c));
-      const verifiedContinuation = verifiedContinuationAgentIds.has(worker.id);
+      const advertisesSubmission = caps.some((c) => EXPLICIT_SUBMISSION_CAPABILITIES.has(c));
+      const verifiedContinuation = adapterGenerationCurrent && hasCurrentVerifiedReviewedTask(worker);
       const continuationState: "verified" | "advertised" | "unsupported" | "unknown" = verifiedContinuation
         ? "verified"
         : advertisesContinuation
           ? "advertised"
           : "unknown";
       const taskDispatchSupported = codeModificationSupported || advertisesContinuation || verifiedContinuation;
-      const submissionSupported = taskDispatchSupported;
+      const submissionSupported = verifiedContinuation || advertisesSubmission;
       const compatible = taskDispatchSupported && adapterGenerationCurrent;
       return {
         compatible,

@@ -60,6 +60,7 @@ export type ExternalReviewerRoundTripVerificationResult =
       verifiedBuildId?: string;
       verifiedCandidateContentSha256?: string;
       verifiedTransportConfigId?: string;
+      verifiedTransportConfigRevision?: string;
       verifiedCredentialRefId?: string;
       verifiedCredentialGeneration?: number;
     }
@@ -623,10 +624,13 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     verifiedSubscriptionId = chosen.sid;
   }
 
-  // K-WAKE-R12-007: For HTTPS webhook qualification, consume and verify the
-  // persisted durable `reviewer_dispatch_attempts` authority snapshot for BOTH
-  // rounds so historical transport config and credential generation are proven!
+  // K-WAKE-R12-007 & K-WAKE-R13-005: For HTTPS webhook qualification, consume and
+  // verify the COMPLETE persisted durable `reviewer_dispatch_attempts` authority
+  // snapshot (including `transportConfigRevision`, invocationId, enrollmentId,
+  // enrollmentGeneration, routeEpoch, transportConfigId, credentialRefId, and
+  // credentialGeneration) for BOTH rounds!
   let verifiedTransportConfigId: string | undefined;
+  let verifiedTransportConfigRevision: string | undefined;
   let verifiedCredentialRefId: string | undefined;
   let verifiedCredentialGeneration: number | undefined;
   if (transport === "https_webhook") {
@@ -635,6 +639,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       enrollmentGeneration?: number | null;
       routeEpoch?: number | null;
       transportConfigId?: string | null;
+      transportConfigRevision?: string | null;
       credentialRefId?: string | null;
       credentialGeneration?: number | null;
       authoritySnapshotJson?: string | null;
@@ -646,6 +651,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
                enrollment_generation as enrollmentGeneration,
                route_epoch as routeEpoch,
                transport_config_id as transportConfigId,
+               transport_config_revision as transportConfigRevision,
                credential_ref_id as credentialRefId,
                credential_generation as credentialGeneration,
                authority_snapshot_json as authoritySnapshotJson,
@@ -662,6 +668,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
         || !row.authoritySnapshotJson
         || !row.authoritySnapshotSha256
         || !row.transportConfigId
+        || !row.transportConfigRevision
         || !row.credentialRefId
         || typeof row.credentialGeneration !== "number"
       ) {
@@ -671,6 +678,26 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       if (computedSha !== row.authoritySnapshotSha256) return undefined;
       if (row.enrollmentGeneration !== enrollmentGeneration) return undefined;
       if (row.routeEpoch !== inv.routeEpoch) return undefined;
+      let snap: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(row.authoritySnapshotJson) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+        snap = parsed as Record<string, unknown>;
+      } catch {
+        return undefined;
+      }
+      if (
+        snap.invocationId !== inv.id
+        || snap.enrollmentId !== enrollmentId
+        || snap.enrollmentGeneration !== enrollmentGeneration
+        || snap.routeEpoch !== inv.routeEpoch
+        || snap.transportConfigId !== row.transportConfigId
+        || snap.transportConfigRevision !== row.transportConfigRevision
+        || snap.credentialRefId !== row.credentialRefId
+        || snap.credentialGeneration !== row.credentialGeneration
+      ) {
+        return undefined;
+      }
       return row;
     };
     const wh1 = loadAcceptedWebhookAttempt(round1.inv);
@@ -679,16 +706,18 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       !wh1
       || !wh2
       || wh1.transportConfigId !== wh2.transportConfigId
+      || wh1.transportConfigRevision !== wh2.transportConfigRevision
       || wh1.credentialRefId !== wh2.credentialRefId
       || wh1.credentialGeneration !== wh2.credentialGeneration
     ) {
       return {
         ok: false,
         code: "webhook_dispatch_authority_unverified",
-        reason: "HTTPS webhook qualification requires verified accepted dispatch authority snapshots with matching transportConfigId, credentialRefId, and credentialGeneration across both rounds.",
+        reason: "HTTPS webhook qualification requires verified accepted dispatch authority snapshots with matching transportConfigId, transportConfigRevision, credentialRefId, and credentialGeneration across both rounds.",
       };
     }
     verifiedTransportConfigId = wh1.transportConfigId!;
+    verifiedTransportConfigRevision = wh1.transportConfigRevision!;
     verifiedCredentialRefId = wh1.credentialRefId!;
     verifiedCredentialGeneration = wh1.credentialGeneration!;
   }
@@ -908,6 +937,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     verifiedBuildId: obs1.buildId,
     ...(obs1.candidateContentSha256 ? { verifiedCandidateContentSha256: obs1.candidateContentSha256 } : {}),
     ...(verifiedTransportConfigId ? { verifiedTransportConfigId } : {}),
+    ...(verifiedTransportConfigRevision ? { verifiedTransportConfigRevision } : {}),
     ...(verifiedCredentialRefId ? { verifiedCredentialRefId } : {}),
     ...(verifiedCredentialGeneration !== undefined ? { verifiedCredentialGeneration } : {}),
   };

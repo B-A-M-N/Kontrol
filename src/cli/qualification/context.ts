@@ -142,6 +142,10 @@ export interface LiveServerIdentity {
   serverVersion: string;
   toolSurfaceVersion: string;
   workspaceAppBuildId?: string;
+  candidateContentSha256?: string;
+  activeQualificationDeploymentId?: string;
+  schemaVersion?: number;
+  schemaContractOk?: boolean;
   approvalSubjectFingerprint: string;
   webuiSubjectFingerprint: string;
   webuiSubject: Record<string, unknown>;
@@ -187,6 +191,10 @@ export async function fetchLiveServerIdentity(
     serverVersion,
     toolSurfaceVersion,
     workspaceAppBuildId: typeof id.workspaceAppBuildId === "string" ? id.workspaceAppBuildId : undefined,
+    candidateContentSha256: typeof id.candidateContentSha256 === "string" ? id.candidateContentSha256 : undefined,
+    activeQualificationDeploymentId: typeof id.activeQualificationDeploymentId === "string" ? id.activeQualificationDeploymentId : undefined,
+    schemaVersion: typeof id.schemaVersion === "number" ? id.schemaVersion : undefined,
+    schemaContractOk: typeof id.schemaContractOk === "boolean" ? id.schemaContractOk : undefined,
     approvalSubjectFingerprint: String(id.approvalSubjectFingerprint ?? ""),
     webuiSubjectFingerprint: String(id.webuiSubjectFingerprint ?? ""),
     webuiSubject: (id.webuiSubject && typeof id.webuiSubject === "object" ? id.webuiSubject : {}) as Record<string, unknown>,
