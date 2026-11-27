@@ -256,15 +256,34 @@ try {
     // 2. R4-001, R4-003, R4-013: Supervisor decision packet (verified canonical_input_json)
     //    + fail-closed missing modelDecisions + exact verdict + durable outbox reconciliation!
     // =========================================================================
+    const supSess = workSessions.create({
+      workspaceSessionId: ws.id,
+      submittedBy: "owner-r4",
+      title: "Round 4 supervisor verification",
+      completionPolicy: "webui_approval_required",
+    });
+    const supRoute = reviewRoutes.configure({
+      workSessionId: supSess.id,
+      ownerPrincipalId: "owner-r4",
+      ownerContextId: "owner-r4-ctx",
+      enabled: true,
+      mode: "isolated_invocation",
+      deliveryTransport: "manual",
+      reviewerTransport: "scheduled_pull",
+      invocationMode: "scheduled_pull",
+      contextPolicy: "isolated_invocation",
+      enrollmentId: enr.id,
+      maxReviewRounds: 3,
+    });
     const supMission = missionLedger.createMission({
-      workSessionId: sess.id,
+      workSessionId: supSess.id,
       workspaceSessionId: ws.id,
       objective: "R4 supervisor test",
       acceptanceCriteria: [{ description: "Passes review", priority: "required", verificationType: "manual_review" }],
     });
     const supRun = supervisorRuns.create({
       missionId: supMission.id,
-      workSessionId: sess.id,
+      workSessionId: supSess.id,
       workspaceSessionId: ws.id,
       decisionMode: "webui_guarded",
     });
@@ -274,16 +293,25 @@ try {
       expectedRevision: supRun.revision,
       nextStatus: "evaluation_pending",
     })!;
+    await reviewWorkflow.submitForReview({
+      workSessionId: supSess.id,
+      diff: "diff --git a/app.ts b/app.ts\n",
+      diffSha256: "d".repeat(64),
+      snapshotKind: "git",
+      snapshotRef: "HEAD",
+      message: "R4 supervisor submission",
+    });
+    const evalSub = workSessions.get(supSess.id)!.latestSubmission!;
     const evalInputJson = JSON.stringify({ objective: "R4 supervisor test", failingCriteria: ["unit-tests"] });
     const evalInputSha = createHash("sha256").update(evalInputJson).digest("hex");
     const decRow = modelDecisions.createOrGet({
       supervisorRunId: supRun.id,
-      workSessionId: sess.id,
+      workSessionId: supSess.id,
       missionId: supMission.id,
       supervisorRevision: evalRun.revision,
       cycleNumber: 1,
-      submissionId: "sub_r4_1",
-      reviewEpoch: 1,
+      submissionId: evalSub.id,
+      reviewEpoch: evalSub.reviewEpoch,
       decisionMode: "webui_guarded",
       provider: "external_reviewer",
       endpointIdentity: enr.id,
@@ -298,12 +326,12 @@ try {
     modelDecisions.recordDispatched(decRow.id);
 
     const supInv = invocations.createOrGet({
-      routeId: route.id,
-      routeEpoch: route.routeEpoch,
+      routeId: supRoute.id,
+      routeEpoch: supRoute.routeEpoch,
       resourceKind: "supervisor_decision",
       resourceId: decRow.id,
       resourceRevision: supRun.revision,
-      workSessionId: sess.id,
+      workSessionId: supSess.id,
       workspaceSessionId: ws.id,
       protocol: "kontrol.webui-supervisor-decision.v1",
       purpose: "supervisor_transport",
@@ -369,7 +397,7 @@ try {
       "select id from dispatch_outbox where event_type = 'supervisor.evaluation.reconcile' and aggregate_id = ?",
     ).get(supRun.id) as { id?: string } | undefined;
     assert.ok(supOutbox?.id, "K-WAKE-R4-003: supervisor decision commits durable supervisor.evaluation.reconcile outbox entry");
-    assert.ok(supervisorResumedSessions.includes(sess.id), "supervisor resume callback notified");
+    assert.ok(supervisorResumedSessions.includes(supSess.id), "supervisor resume callback notified");
 
     // =========================================================================
     // 3. R4-001 & R4-004: Approval notice without browser review thread,

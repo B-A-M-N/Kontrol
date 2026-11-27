@@ -280,6 +280,13 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       if (!args.deliveryProfileId || !args.recipientRef) {
         return err("email_relay transport configuration requires deliveryProfileId and recipientRef.", "invalid_transport_config");
       }
+      // K-WAKE-R6-015: Explicitly constrain email_relay to the single supported global profile.
+      if (args.deliveryProfileId !== "global") {
+        return err(
+          `Unsupported email deliveryProfileId "${args.deliveryProfileId}". Only the single global profile ("global") is supported.`,
+          "unsupported_delivery_profile",
+        );
+      }
       const stored = registry.register({
         ownerPrincipalId: auth.operatorPrincipalId,
         config: {

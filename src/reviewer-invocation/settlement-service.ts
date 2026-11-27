@@ -53,7 +53,7 @@ export interface SettlementServiceDeps {
         id: string;
         diffSha256?: string;
         reviewEpoch: number;
-        files?: Array<{ path: string }>;
+        files?: Array<{ path: string; status?: string }>;
         coverage?: { uncoveredPaths?: string[] };
       };
     } | undefined;
@@ -222,12 +222,13 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
         };
       }
 
-      // K-WAKE-R5-007: Derive canonical required-inspection manifest from submission
-      // metadata and enforce it in BOTH preflight AND the atomic commit transaction!
-      const changedFilePaths = latest.files?.map((f) => f.path) ?? [];
+      // K-WAKE-R5-007 & K-WAKE-R6-008: Derive deletion-aware canonical required-inspection
+      // manifest from submission metadata and enforce it in BOTH preflight AND commit!
+      const changedFiles = latest.files ?? [];
+      const changedFilePaths = changedFiles.map((f) => f.path);
       const uncoveredPaths = latest.coverage?.uncoveredPaths ?? [];
       const requiredSnapshotFiles = deriveRequiredInspectionFiles({
-        changedFilePaths,
+        changedFiles,
         uncoveredPaths,
       });
       let inspectionManifestSha256: string | undefined;
@@ -529,12 +530,12 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
         };
       }
       const canonicalDecision: CloudSupervisorDecision = parsed.decision;
+      // K-WAKE-R6-005: Hash the COMPLETE normalized canonical decision (including
+      // findings, workOrder, routing, requestedVerification, uncertainty, reasons).
       const requestFingerprint = computeRequestFingerprint({
         op: "submit_supervisor_decision",
         invocationId: input.invocationId,
-        decision: canonicalDecision.decision,
-        summary: canonicalDecision.summary,
-        reasons: canonicalDecision.reasons,
+        canonicalDecision,
       });
       const replay = checkAuthorizedReplay({
         principalRole: input.principalRole,
@@ -559,12 +560,13 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
         };
       }
 
-      // K-WAKE-R4-003: Both canonical supervisor stores are REQUIRED (fail closed, no receipt-only fallback).
-      if (!deps.supervisorRuns || !deps.modelDecisions) {
+      // K-WAKE-R4-003 & K-WAKE-R6-011: Canonical supervisor stores AND durable
+      // continuation outbox are ALL REQUIRED (fail closed, no receipt-only fallback).
+      if (!deps.supervisorRuns || !deps.modelDecisions || !deps.dispatchOutbox) {
         return {
           ok: false,
           code: "supervisor_authority_unavailable",
-          message: "Canonical supervisor decision authority (supervisorRuns + modelDecisions) is required.",
+          message: "Canonical supervisor decision authority (supervisorRuns + modelDecisions + dispatchOutbox) is required.",
         };
       }
 
@@ -610,27 +612,39 @@ export function createInvocationSettlementService(deps: SettlementServiceDeps) {
         if (!existingDecision || existingDecision.workSessionId !== inv.workSessionId) {
           return { ok: false as const, code: "decision_not_found", message: `Canonical supervisor decision ${decisionId} not found for work session ${inv.workSessionId}.` };
         }
-        // K-WAKE-R5-003: Verify exact supervisor revision & submission freshness!
-        if (!activeRun || activeRun.revision !== existingDecision.supervisorRevision) {
-          deps.modelDecisions!.markSuperseded(existingDecision.id, "Supervisor run revision advanced before external decision commit.");
-          return { ok: false as const, code: "decision_stale", message: `Supervisor decision ${decisionId} is stale: supervisor revision has advanced.` };
+        // K-WAKE-R5-003 & K-WAKE-R6-004: Require current work session, current
+        // submission, supervisor run identity, revision, submissionId, and reviewEpoch
+        // to match the canonical decision (fail closed if latestSubmission is missing!).
+        if (
+          !activeRun
+          || !session
+          || !session.latestSubmission
+          || activeRun.id !== existingDecision.supervisorRunId
+          || activeRun.revision !== existingDecision.supervisorRevision
+          || session.latestSubmission.id !== existingDecision.submissionId
+          || session.latestSubmission.reviewEpoch !== existingDecision.reviewEpoch
+        ) {
+          deps.modelDecisions!.markSuperseded(existingDecision.id, "Supervisor run or submission state is missing or advanced before external decision commit.");
+          return {
+            ok: false as const,
+            code: "decision_stale",
+            message: `Supervisor decision ${decisionId} is stale or unbound: current run/submission does not match decision (${existingDecision.supervisorRevision}/${existingDecision.submissionId}).`,
+          };
         }
-        if (session?.latestSubmission) {
-          if (
-            session.latestSubmission.id !== existingDecision.submissionId
-            || session.latestSubmission.reviewEpoch !== existingDecision.reviewEpoch
-          ) {
-            deps.modelDecisions!.markSuperseded(existingDecision.id, "Submission or reviewEpoch advanced before external decision commit.");
-            return { ok: false as const, code: "decision_stale", message: `Supervisor decision ${decisionId} is stale: submission or review epoch has advanced.` };
-          }
-        }
-        // K-WAKE-R5-003: Approval recommendation requires durable input-delivery evidence!
+        // K-WAKE-R5-003 & K-WAKE-R6-002: Approval recommendation requires durable
+        // input-delivery evidence bound to the EXACT CURRENT invocation, claim
+        // generation, and enrollment generation (never carried over from a prior claim!).
         if (canonicalDecision.decision === "approval_pending") {
-          if (!existingDecision.inputDeliveredSha256 || existingDecision.inputDeliveredSha256 !== existingDecision.inputSha256) {
+          const expectedAttemptId = `invocation:${inv.id}:claim:${inv.claimGeneration}:enr:${auth.enrollment.generation}`;
+          if (
+            !existingDecision.inputDeliveredSha256
+            || existingDecision.inputDeliveredSha256 !== existingDecision.inputSha256
+            || existingDecision.inputDeliveryAttemptId !== expectedAttemptId
+          ) {
             return {
               ok: false as const,
-              code: "supervisor_input_not_delivered",
-              message: `Approval rejected (fail-closed): canonical supervisor evaluation input has not been delivered for decision ${decisionId}. Call get_review_packet first.`,
+              code: "supervisor_input_not_delivered_for_claim",
+              message: `Approval rejected (fail-closed): current claim (${expectedAttemptId}) has not inspected complete canonical evaluation input for decision ${decisionId}. Call get_review_packet first.`,
             };
           }
         }

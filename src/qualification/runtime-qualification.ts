@@ -471,8 +471,9 @@ export function readCurrentWebUiSubjectMaterial(
     } catch {
       // Minimal test fixture without external_reviewer_enrollments table.
     }
-    // K-WAKE-R5-016: Derive fingerprint from the canonical registered restricted catalog descriptor.
-    effectiveCatalogFingerprint = effectiveCatalogFingerprint ?? computeCanonicalExternalReviewerCatalogFingerprint();
+    // K-WAKE-R5-016 & K-WAKE-R6-014: Authoritative runtime catalog descriptor
+    // fingerprint ALWAYS takes precedence over caller-supplied values.
+    effectiveCatalogFingerprint = computeCanonicalExternalReviewerCatalogFingerprint();
   } else if (effectiveInvocationMode && !effectiveTransportVersion) {
     effectiveTransportVersion = `${effectiveInvocationMode}:${EXTERNAL_REVIEWER_TRANSPORT_VERSION}`;
   }
@@ -538,6 +539,34 @@ export function resolveExternalReviewerQualificationSubject(
   if (!material.cloudEgressPolicyVersion) missingFields.push("cloudEgressPolicyVersion");
   if (missingFields.length > 0) {
     return { ok: false, code: "qualification_subject_unresolved", missingFields };
+  }
+  // K-WAKE-R6-013: Enforce enrollment liveness AND transport-specific mandatory identity!
+  try {
+    const enr = sqlite.prepare(
+      "select status, transport from external_reviewer_enrollments where id = ? limit 1",
+    ).get(input.enrollmentId) as { status?: string; transport?: string } | undefined;
+    if (!enr || enr.status !== "active") {
+      return { ok: false, code: "qualification_subject_unresolved", missingFields: ["enrollment.active"] };
+    }
+    if (enr.transport === "https_webhook") {
+      if (!material.transportConfigId) missingFields.push("transportConfigId");
+      if (!material.transportConfigRevision || !material.transportConfigRevision.startsWith("active:")) missingFields.push("transportConfigRevision.active");
+      if (!material.transportCredentialRefId) missingFields.push("transportCredentialRefId");
+      if (material.transportCredentialGeneration === undefined) missingFields.push("transportCredentialGeneration");
+    } else if (enr.transport === "email_relay") {
+      if (!material.transportConfigId) missingFields.push("transportConfigId");
+      if (!material.transportConfigRevision || !material.transportConfigRevision.startsWith("active:")) missingFields.push("transportConfigRevision.active");
+    } else if (enr.transport === "mcp_events") {
+      const sub = sqlite.prepare(
+        "select id from reviewer_event_subscriptions where enrollment_id = ? and status = 'active' and verified_at is not null limit 1",
+      ).get(input.enrollmentId) as { id?: string } | undefined;
+      if (!sub?.id) missingFields.push("mcpEvents.verifiedActiveSubscription");
+    }
+    if (missingFields.length > 0) {
+      return { ok: false, code: "qualification_subject_unresolved", missingFields };
+    }
+  } catch {
+    return { ok: false, code: "qualification_subject_unresolved", missingFields: ["enrollment.store"] };
   }
   const withProtocol: WebUiSubjectMaterial = {
     ...material,

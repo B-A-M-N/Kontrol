@@ -46,19 +46,39 @@ export function isByteRangeFullyCovered(
   return coveredEnd >= totalBytes;
 }
 
+export interface ChangedFileDescriptor {
+  path: string;
+  type?: string;
+  status?: string;
+}
+
 /**
- * Derive the canonical sorted list of required snapshot file paths from
- * submission metadata (`changedFilePaths` + `uncoveredPaths`).
+ * Derive the canonical sorted list of required post-snapshot file paths from
+ * submission metadata (`changedFiles` / `changedFilePaths` + `uncoveredPaths`).
+ * K-WAKE-R6-008: Deleted files (`type === "deleted"` or `status === "deleted"`)
+ * are satisfied by the canonical packet's deletion diff rather than requiring
+ * a nonexistent post-snapshot file read!
  */
 export function deriveRequiredInspectionFiles(input: {
+  changedFiles?: readonly ChangedFileDescriptor[];
   changedFilePaths?: readonly string[];
   uncoveredPaths?: readonly string[];
 }): string[] {
+  const deletedPaths = new Set(
+    (input.changedFiles ?? [])
+      .filter((f) => f.type === "deleted" || f.status === "deleted")
+      .map((f) => f.path.trim())
+      .filter(Boolean),
+  );
+  const fromDescriptors = (input.changedFiles ?? [])
+    .filter((f) => f.type !== "deleted" && f.status !== "deleted")
+    .map((f) => f.path);
   return [
     ...new Set([
+      ...fromDescriptors,
       ...(input.changedFilePaths ?? []),
       ...(input.uncoveredPaths ?? []),
-    ].map((p) => p.trim()).filter(Boolean)),
+    ].map((p) => p.trim()).filter((p) => Boolean(p) && !deletedPaths.has(p))),
   ].sort();
 }
 

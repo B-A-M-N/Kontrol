@@ -17,6 +17,7 @@ import {
   deriveWebUiSubjectFingerprint,
   normalizeWebUiSubjectMaterial,
   readCurrentWebUiSubjectMaterial,
+  resolveExternalReviewerQualificationSubject,
 } from "./runtime-qualification.js";
 import type { QualificationKind, QualificationReceipt } from "./runtime-receipts.js";
 
@@ -59,6 +60,19 @@ export function resolveWebUiSubjectMaterialForContext(input: {
   const effectiveProvider = input.context.webuiProvider
     || input.candidateProvider?.trim().toLowerCase()
     || "chatgpt";
+  // K-WAKE-R6-012: Route external reviewer enrollments through the strict
+  // fail-closed qualification subject resolver when enrollmentId is specified.
+  if (input.enrollmentId?.trim()) {
+    const strict = resolveExternalReviewerQualificationSubject(input.db.sqlite, {
+      buildId: input.buildId,
+      toolSurfaceVersion: input.toolSurfaceVersion,
+      enrollmentId: input.enrollmentId.trim(),
+    });
+    if (!strict.ok) {
+      throw new Error(`${strict.code}: missing ${strict.missingFields.join(", ")}`);
+    }
+    return strict.subject;
+  }
   return readCurrentWebUiSubjectMaterial(input.db.sqlite, {
     buildId: input.buildId,
     toolSurfaceVersion: input.toolSurfaceVersion,

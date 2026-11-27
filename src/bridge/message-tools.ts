@@ -11,7 +11,8 @@ import { isAutomatedWebUiReviewer } from "./context.js";
 import { commitCanonicalConsultationReply } from "../agent-messaging/reply-commit-service.js";
 import { createReviewerInvocationBroker } from "../reviewer-invocation/broker.js";
 import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
-import { deriveContextPolicyFromRouteMode, deriveInvocationMode } from "../reviewer-invocation/types.js";
+import { createInvocationProtocolPacketReader } from "../reviewer-invocation/protocol-packet-reader.js";
+import { deriveContextPolicyFromRouteMode, deriveInvocationMode, isExternalReviewerTransport } from "../reviewer-invocation/types.js";
 import {
   authorizeWebUiClientAgentMessageDelivery,
   authorizeWebUiTurn,
@@ -328,44 +329,62 @@ export function registerMessageTools(server: McpServer, config: BridgeConfig): v
         const requiresWebUiAction = kind === "clarification_request" || kind === "blocker" || expectsReply === true;
         if (requiresWebUiAction) {
           const route = config.reviewRoutes?.getRouteBySession(sessionId);
-          const thread = route && route.deliveryTransport === "native_cdp"
-            ? config.reviewThreads?.getForRoute(route.id, route.routeEpoch)
-            : undefined;
-          if (thread) {
-            const queued = config.reviewThreads?.queueAgentMessage({
-              threadId: thread.id, agentMessageId: message.id,
-              kind: (kind === "clarification_request" || kind === "blocker" ? kind : "note"), title, body,
+          // K-WAKE-R6-007 & K-WAKE-R6-006: Select external consultation transport
+          // BEFORE checking residual browser-thread state, and persist canonical
+          // immutable packetSha256 at admission!
+          if (route && config.db && isExternalReviewerTransport(route.reviewerTransport)) {
+            const admittedPacket = createInvocationProtocolPacketReader({
+              db: config.db,
+              agentMessages: config.agentMessages,
+            }).readConsultation({
+              resourceId: message.id,
+              protocol: "kontrol.webui-agent-message.v1",
+              workSessionId: sessionId,
+              workspaceSessionId: session.workspaceSessionId,
             });
-            if (queued && route?.browserProfileId) {
-              config.dispatchOutbox?.enqueue({
-                eventType: "reviewer.browser_turn.ready",
-                aggregateId: queued.id,
-                aggregateRevision: queued.revision,
-                payload: { messageId: queued.id, threadId: thread.id, profileId: route.browserProfileId, provider: route.webuiProvider?.trim().toLowerCase() || "chatgpt", routeEpoch: route.routeEpoch, revision: queued.revision },
+            if (admittedPacket.ok) {
+              const broker = createReviewerInvocationBroker({
+                db: config.db,
+                invocations: new ReviewerInvocationStore(config.db),
+                dispatchOutbox: config.dispatchOutbox,
+              });
+              broker.enqueue({
+                routeId: route.id,
+                routeEpoch: route.routeEpoch,
+                resourceKind: "consultation",
+                resourceId: message.id,
+                resourceRevision: 1,
+                workSessionId: sessionId,
+                workspaceSessionId: session.workspaceSessionId,
+                packetSha256: admittedPacket.canonicalPacketSha256,
+                protocol: "kontrol.webui-agent-message.v1",
+                purpose: "consultation",
+                enrollmentId: route.enrollmentId,
+                invocationMode: route.invocationMode ?? deriveInvocationMode(route.reviewerTransport),
+                transport: route.reviewerTransport,
+                contextPolicy: route.contextPolicy ?? deriveContextPolicyFromRouteMode(route.mode),
               });
               browserWakeQueued = true;
             }
-          } else if (route && config.db && route.reviewerTransport && !["mcp_app", "native_cdp", "manual"].includes(route.reviewerTransport)) {
-            const broker = createReviewerInvocationBroker({
-              invocations: new ReviewerInvocationStore(config.db),
-              dispatchOutbox: config.dispatchOutbox,
-            });
-            broker.enqueue({
-              routeId: route.id,
-              routeEpoch: route.routeEpoch,
-              resourceKind: "consultation",
-              resourceId: message.id,
-              resourceRevision: 1,
-              workSessionId: sessionId,
-              workspaceSessionId: session.workspaceSessionId,
-              protocol: "kontrol.webui-agent-message.v1",
-              purpose: "consultation",
-              enrollmentId: route.enrollmentId,
-              invocationMode: route.invocationMode ?? deriveInvocationMode(route.reviewerTransport),
-              transport: route.reviewerTransport,
-              contextPolicy: route.contextPolicy ?? deriveContextPolicyFromRouteMode(route.mode),
-            });
-            browserWakeQueued = true;
+          } else {
+            const thread = route && route.deliveryTransport === "native_cdp"
+              ? config.reviewThreads?.getForRoute(route.id, route.routeEpoch)
+              : undefined;
+            if (thread) {
+              const queued = config.reviewThreads?.queueAgentMessage({
+                threadId: thread.id, agentMessageId: message.id,
+                kind: (kind === "clarification_request" || kind === "blocker" ? kind : "note"), title, body,
+              });
+              if (queued && route?.browserProfileId) {
+                config.dispatchOutbox?.enqueue({
+                  eventType: "reviewer.browser_turn.ready",
+                  aggregateId: queued.id,
+                  aggregateRevision: queued.revision,
+                  payload: { messageId: queued.id, threadId: thread.id, profileId: route.browserProfileId, provider: route.webuiProvider?.trim().toLowerCase() || "chatgpt", routeEpoch: route.routeEpoch, revision: queued.revision },
+                });
+                browserWakeQueued = true;
+              }
+            }
           }
         }
         if (expectsReply === true) {

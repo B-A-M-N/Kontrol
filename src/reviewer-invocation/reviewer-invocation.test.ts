@@ -26,6 +26,7 @@ import { INVOCATION_REVIEWER_TOOL_NAMES } from "../mcp/workspace-server.js";
 import { ExternalReviewerEnrollmentStore } from "./enrollment-store.js";
 import { ReviewerInvocationStore } from "./invocation-store.js";
 import { createReviewerInvocationBroker } from "./broker.js";
+import { ReviewerTransportConfigRegistry } from "./transports.js";
 import {
   ReviewerEventSubscriptionStore,
   SubscriptionSecretStore,
@@ -726,13 +727,37 @@ try {
   }
 
   // ── K-WAKE-004: Outbox dispatcher drains reviewer.invocation.ready end-to-end ──
+  const outboxTcfg = new ReviewerTransportConfigRegistry(db).register({
+    ownerPrincipalId: "owner-1",
+    config: {
+      kind: "https_webhook",
+      providerAdapterId: "claude_routines",
+      endpointRef: "https://hooks.example.com/trigger",
+      credentialRef: "tcred_outbox_drain",
+    },
+  });
+  db.sqlite.prepare("update external_reviewer_enrollments set transport_config_id = ? where id = ?").run(outboxTcfg.id, activeEnr2.id);
+  const outboxRoute = createReviewRouteStore(db).configure({
+    workSessionId: session.id,
+    ownerPrincipalId: "owner-1",
+    ownerContextId: "owner-1-ctx",
+    enabled: true,
+    mode: "isolated_invocation",
+    deliveryTransport: "manual",
+    reviewerTransport: "https_webhook",
+    invocationMode: "event_push",
+    contextPolicy: "isolated_invocation",
+    enrollmentId: activeEnr2.id,
+    maxReviewRounds: 3,
+  });
   const outboxBroker = createReviewerInvocationBroker({
+    db,
     invocations,
     dispatchOutbox,
   });
   const outboxEnqueued = outboxBroker.enqueue({
-    routeId: "route-outbox-drain",
-    routeEpoch: 1,
+    routeId: outboxRoute.id,
+    routeEpoch: outboxRoute.routeEpoch,
     workSessionId: session.id,
     workspaceSessionId: wsA.id,
     enrollmentId: activeEnr2.id,

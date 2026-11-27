@@ -233,6 +233,9 @@ export function createWebUiSupervisorCoordinator(deps: WebUiSupervisorCoordinato
             workSessionId,
             workspaceSessionId,
           });
+          if (!admittedPacket.ok) {
+            return failNoDispatch("supervisor_packet_unavailable", admittedPacket.message);
+          }
           createReviewerInvocationBroker({
             db: deps.db,
             invocations: new ReviewerInvocationStore(deps.db),
@@ -247,7 +250,7 @@ export function createWebUiSupervisorCoordinator(deps: WebUiSupervisorCoordinato
             workspaceSessionId,
             submissionId: built.submissionId,
             reviewEpoch: built.reviewEpoch,
-            packetSha256: admittedPacket.ok ? admittedPacket.canonicalPacketSha256 : built.input.inputSha256,
+            packetSha256: admittedPacket.canonicalPacketSha256,
             protocol: "kontrol.webui-supervisor-decision.v1",
             purpose: "supervisor_transport",
             enrollmentId: route.enrollmentId,

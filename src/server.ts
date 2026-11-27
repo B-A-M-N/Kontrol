@@ -94,6 +94,7 @@ import { mountReviewerAdminRoutes } from "./server/reviewer-admin-routes.js";
 import { createReviewerInvocationDispatcher } from "./reviewer-invocation/dispatcher.js";
 import { createReviewerInvocationBroker } from "./reviewer-invocation/broker.js";
 import { ReviewerInvocationStore } from "./reviewer-invocation/invocation-store.js";
+import { createInvocationProtocolPacketReader } from "./reviewer-invocation/protocol-packet-reader.js";
 import { deriveContextPolicyFromRouteMode, deriveInvocationMode } from "./reviewer-invocation/types.js";
 import { createReviewerBrowserController, createWebUiProjectBrowserAdapter } from "./review-browser/browser-controller.js";
 import { createDefaultWebUiProviderRegistry } from "./review-browser/provider-registry.js";
@@ -365,11 +366,11 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     expectedBuildId: deploymentContext.expectedBuildId ?? (buildMeta.buildId ? brandBuildId(buildMeta.buildId) : undefined),
     stateAccess: config.stateAccess,
   });
-  // K-WAKE-R4-005, R4-006 & K-WAKE-R5-005: Owner-only local HTTP routes for
-  // credential exchange redemption and scoped transport credential provisioning.
-  // NEVER accepts reviewer secrets, external `krv_` tokens, worker tokens, or
-  // unsigned `x-kontrol-principal-id` headers; authenticates strictly via
-  // configured owner token or verified OAuth owner access token.
+  // K-WAKE-R4-005, R4-006, R5-005 & K-WAKE-R6-001: Owner-only local HTTP routes.
+  // Authenticates strictly via explicitly configured `config.oauth.ownerToken` OR
+  // an OAuth access token explicitly carrying `kontrol:owner` AND NO reviewer/worker
+  // scopes. Ordinary OAuth reviewer tokens, tunnel/ACP reviewer secrets, external
+  // `krv_` tokens, and unsigned principal headers are ALWAYS rejected.
   app.use("/api/reviewer", express.json({ limit: 64 * 1024 }));
   mountReviewerAdminRoutes(app, {
     db,
@@ -390,7 +391,16 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       if (oauthProvider) {
         try {
           const verified = await oauthProvider.verifyAccessToken(token);
-          if (verified && verified.clientId) {
+          const scopes = Array.isArray(verified?.scopes) ? verified.scopes : [];
+          const hasOwnerAdminScope = scopes.includes("kontrol:owner");
+          const hasRestrictedScope = scopes.some((s) =>
+            s === "kontrol:review"
+            || s === "kontrol:external_reviewer"
+            || s === "kontrol:approve"
+            || s === "kontrol:mission"
+            || s === "kontrol:dispatch",
+          );
+          if (verified && verified.clientId && hasOwnerAdminScope && !hasRestrictedScope) {
             return { principalId: "owner" };
           }
         } catch {
@@ -710,10 +720,16 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     try {
       const route = reviewRoutes.getRouteBySession(workSessionId);
       if (!route || route.status !== "active") return;
-      // K-WAKE-R4-004: External reviewer approval-notice admission runs BEFORE
-      // browser-thread requirements so CDP-free external routes receive notices
-      // with canonical approvalId + resourceRevision.
+      // K-WAKE-R4-004 & K-WAKE-R6-006: External reviewer approval-notice admission
+      // runs BEFORE browser-thread requirements and persists immutable packetSha256 at admission.
       if (route.reviewerTransport && !["mcp_app", "native_cdp", "manual"].includes(route.reviewerTransport)) {
+        const admittedNotice = createInvocationProtocolPacketReader({ db }).readApprovalNotice({
+          resourceId: approvalId,
+          protocol: "kontrol.human-approval-notice.v1",
+          workSessionId,
+          workspaceSessionId,
+        });
+        if (!admittedNotice.ok) return;
         createReviewerInvocationBroker({
           db,
           invocations: new ReviewerInvocationStore(db),
@@ -726,6 +742,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
           resourceRevision: 1,
           workSessionId,
           workspaceSessionId,
+          packetSha256: admittedNotice.canonicalPacketSha256,
           protocol: "kontrol.human-approval-notice.v1",
           purpose: "human_approval_notice",
           enrollmentId: route.enrollmentId,

@@ -137,6 +137,8 @@ export function createReviewerInvocationDispatcher(deps: {
       if (!enrollment?.transportConfigId) return undefined;
       const stored = transportConfigs.get(enrollment.transportConfigId);
       if (!stored || stored.status !== "active" || stored.config.kind !== "email_relay") return undefined;
+      // K-WAKE-R6-015: Fail closed if an unsupported deliveryProfileId is configured.
+      if (stored.config.deliveryProfileId !== "global") return undefined;
       return stored.config.recipientRef;
     },
   });

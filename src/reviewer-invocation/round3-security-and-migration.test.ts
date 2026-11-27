@@ -35,6 +35,7 @@ import { ReviewerInvocationStore } from "./invocation-store.js";
 import { isPrivateOrReservedIp } from "./outbound-http-policy.js";
 import { buildInvocationOperatorProjections, reconcileInvocationForOperator } from "./recovery.js";
 import { createInvocationSettlementService } from "./settlement-service.js";
+import { ReviewerTransportConfigRegistry } from "./transports.js";
 
 const tmpRoot = mkdtempSync(join(tmpdir(), "kontrol-kwake-r3-reg-"));
 
@@ -382,14 +383,23 @@ try {
     expectedRevision: supRun.revision,
     nextStatus: "evaluation_pending",
   })!;
+  await reviewWorkflow.submitForReview({
+    workSessionId: supSess.id,
+    diff: "diff --git a/a.ts b/a.ts\n",
+    diffSha256: "c".repeat(64),
+    snapshotKind: "git",
+    snapshotRef: "HEAD",
+    message: "Initial supervisor submission",
+  });
+  const supSub = workSessions.get(supSess.id)!.latestSubmission!;
   const decRow = modelDecisions.createOrGet({
     supervisorRunId: supRun.id,
     workSessionId: supSess.id,
     missionId: supMission.id,
     supervisorRevision: evalRun.revision,
     cycleNumber: 1,
-    submissionId: "sub_sup_1",
-    reviewEpoch: 1,
+    submissionId: supSub.id,
+    reviewEpoch: supSub.reviewEpoch,
     decisionMode: "webui_guarded",
     provider: "external_reviewer",
     endpointIdentity: enrA.id,
@@ -427,7 +437,7 @@ try {
   let supervisorNotified = false;
   const supSettleSvc = createInvocationSettlementService({
     db, reviewRoutes, workspaces, workSessions, reviewWorkflow,
-    inspectionService: inspSvc, supervisorRuns, modelDecisions, eventStore,
+    inspectionService: inspSvc, supervisorRuns, modelDecisions, dispatchOutbox, eventStore,
     onSupervisorDecisionCommitted: () => { supervisorNotified = true; },
   });
   const supSettled = supSettleSvc.submitSupervisorDecision({
@@ -465,20 +475,44 @@ try {
   assert.equal(invocations.get(accInv.id)?.state, "accepted");
 
   // Late transport error after authenticated pickup preserves active claim!
+  const raceTcfg = new ReviewerTransportConfigRegistry(db).register({
+    ownerPrincipalId: "owner-A",
+    config: {
+      kind: "https_webhook",
+      providerAdapterId: "claude_routines",
+      endpointRef: "https://hooks.example.com/race",
+      credentialRef: "tcred_race",
+    },
+  });
   const enrWebhook = enrollments.create({
     ownerPrincipalId: "owner-A",
     reviewerPrincipalId: "rev-A",
     connectorIdentity: "conn-A-wh",
     provider: "claude",
     transport: "https_webhook",
+    transportConfigId: raceTcfg.id,
     allowedWorkspaceIds: [ws.id],
     capabilities: ["claim_review", "inspect_snapshot", "submit_verdict"],
   });
+  const raceSess = workSessions.create({ workspaceSessionId: ws.id, submittedBy: "owner-A", title: "Race test" });
+  const raceRoute = reviewRoutes.configure({
+    workSessionId: raceSess.id,
+    ownerPrincipalId: "owner-A",
+    ownerContextId: "owner-A-ctx",
+    enabled: true,
+    mode: "isolated_invocation",
+    deliveryTransport: "manual",
+    reviewerTransport: "https_webhook",
+    invocationMode: "event_push",
+    contextPolicy: "isolated_invocation",
+    enrollmentId: enrWebhook.id,
+    maxReviewRounds: 3,
+  });
   const raceInv = invocations.createOrGet({
-    routeId: "route-race",
-    routeEpoch: 1,
+    routeId: raceRoute.id,
+    routeEpoch: raceRoute.routeEpoch,
     resourceId: "res-race-1",
-    workSessionId: supSess.id,
+    workSessionId: raceSess.id,
     workspaceSessionId: ws.id,
     enrollmentId: enrWebhook.id,
     invocationMode: "event_push",

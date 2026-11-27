@@ -47,6 +47,14 @@ export class ReviewerTransportConfigRegistry {
     ownerPrincipalId: string;
     config: ReviewerTransportConfiguration;
   }): StoredTransportConfig {
+    if (input.config.kind === "email_relay") {
+      const profile = input.config.deliveryProfileId?.trim() || "global";
+      if (profile !== "global") {
+        throw new Error(
+          `unsupported_delivery_profile: email_relay currently supports only deliveryProfileId="global" (received "${profile}").`,
+        );
+      }
+    }
     const id = input.id?.trim() || `tcfg_${randomUUID()}`;
     const now = new Date().toISOString();
     const providerAdapterId = input.config.kind === "https_webhook" ? input.config.providerAdapterId : null;
@@ -85,6 +93,16 @@ export class ReviewerTransportConfigRegistry {
     expectedUpdatedAt?: string;
     now?: Date;
   }): { ok: true; config: StoredTransportConfig } | { ok: false; code: string; message: string } {
+    if (input.config.kind === "email_relay") {
+      const profile = input.config.deliveryProfileId?.trim() || "global";
+      if (profile !== "global") {
+        return {
+          ok: false,
+          code: "unsupported_delivery_profile",
+          message: `email_relay currently supports only deliveryProfileId="global" (received "${profile}").`,
+        };
+      }
+    }
     const existing = this.get(input.id);
     if (!existing || existing.ownerPrincipalId !== input.ownerPrincipalId) {
       return { ok: false, code: "not_found", message: `Transport config "${input.id}" not found or not owned by caller.` };

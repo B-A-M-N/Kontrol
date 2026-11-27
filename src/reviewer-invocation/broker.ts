@@ -215,7 +215,10 @@ export function createReviewerInvocationBroker(deps: {
           if (enrRow.transport !== invocation.transport) {
             return { ok: false, code: "enrollment_transport_mismatch", reason: `Enrollment "${invocation.enrollmentId}" transport "${enrRow.transport}" does not match invocation transport "${invocation.transport}".` };
           }
-          if ((invocation.transport === "https_webhook" || invocation.transport === "email_relay") && enrRow.transportConfigId) {
+          if (invocation.transport === "https_webhook" || invocation.transport === "email_relay") {
+            if (!enrRow.transportConfigId) {
+              return { ok: false, code: "transport_config_missing_before_dispatch", reason: `Outbound ${invocation.transport} enrollment "${invocation.enrollmentId}" has no active transportConfigId.` };
+            }
             const cfgRow = deps.db.sqlite.prepare(
               "select status, kind, owner_principal_id as ownerPrincipalId from reviewer_transport_configs where id = ? limit 1",
             ).get(enrRow.transportConfigId) as { status?: string; kind?: string; ownerPrincipalId?: string } | undefined;
@@ -224,10 +227,14 @@ export function createReviewerInvocationBroker(deps: {
             }
           }
         }
-        // Check live route state/epoch when a route row exists for this work session.
+        // K-WAKE-R6-010: For external push transports, canonical route row MUST exist,
+        // be active, match routeEpoch, and explicitly assign this enrollmentId!
         const routeRow = deps.db.sqlite.prepare(
           "select id, status, route_epoch as routeEpoch, enrollment_id as enrollmentId from review_routes where id = ? limit 1",
         ).get(invocation.routeId) as { id?: string; status?: string; routeEpoch?: number; enrollmentId?: string | null } | undefined;
+        if (isPushTransport && !routeRow) {
+          return { ok: false, code: "route_missing_before_dispatch", reason: `Canonical route "${invocation.routeId}" does not exist before outbound dispatch.` };
+        }
         if (routeRow) {
           if (routeRow.status !== "active") {
             return { ok: false, code: "route_inactive_before_dispatch", reason: `Route "${invocation.routeId}" is ${routeRow.status} before outbound dispatch.` };
@@ -235,8 +242,8 @@ export function createReviewerInvocationBroker(deps: {
           if (routeRow.routeEpoch !== invocation.routeEpoch) {
             return { ok: false, code: "route_epoch_stale_before_dispatch", reason: `Route "${invocation.routeId}" epoch ${routeRow.routeEpoch} supersedes invocation epoch ${invocation.routeEpoch}.` };
           }
-          if (invocation.enrollmentId && routeRow.enrollmentId && routeRow.enrollmentId !== invocation.enrollmentId) {
-            return { ok: false, code: "route_enrollment_changed_before_dispatch", reason: `Route "${invocation.routeId}" enrollment changed before dispatch.` };
+          if (invocation.enrollmentId && routeRow.enrollmentId !== invocation.enrollmentId) {
+            return { ok: false, code: "route_enrollment_changed_before_dispatch", reason: `Route "${invocation.routeId}" enrollment "${routeRow.enrollmentId ?? "(none)"}" does not match "${invocation.enrollmentId}".` };
           }
         }
         return { ok: true };

@@ -40,6 +40,7 @@ import {
 } from "../qualification/runtime-qualification.js";
 import { resolveTestGitIdentity } from "../test-git-identity.js";
 import { createReviewerInvocationBroker } from "./broker.js";
+import { computeCanonicalExternalReviewerCatalogFingerprint } from "./catalog-descriptor.js";
 import { createReviewerInvocationDispatcher } from "./dispatcher.js";
 import { ExternalReviewerEnrollmentStore } from "./enrollment-store.js";
 import { ReviewerInvocationStore } from "./invocation-store.js";
@@ -689,7 +690,7 @@ try {
     });
     assert.equal(subjGen1.invocationMode, "scheduled_pull");
     assert.equal(subjGen1.enrollmentGeneration, 2);
-    assert.equal(subjGen1.reviewerCatalogFingerprint, catalogFp);
+    assert.equal(subjGen1.reviewerCatalogFingerprint, computeCanonicalExternalReviewerCatalogFingerprint());
     const fp1 = deriveWebUiSubjectFingerprint(subjGen1);
 
     // Native-CDP subject MUST produce a different fingerprint than scheduled_pull!

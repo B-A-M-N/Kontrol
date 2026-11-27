@@ -226,10 +226,14 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
           };
         }
         const canonicalSha = built.canonicalPacketSha256;
-        // K-WAKE-R5-011: Keep mutable `liveStatus` OUT of the immutable external
-        // packet representation so externalPacketSha256 never drifts on status changes.
+        // K-WAKE-R5-011 & K-WAKE-R6-003: Keep mutable `liveStatus` OUT of the
+        // immutable external packet representation, AND detect whether cloud
+        // sanitization redacted/omitted decision-critical content!
+        const rawCanonicalJson = JSON.stringify(built.canonicalPacket);
         const externalPacket = sanitizeCloudReviewPayload(built.canonicalPacket);
-        const externalSha = createHash("sha256").update(JSON.stringify(externalPacket)).digest("hex");
+        const sanitizedJson = JSON.stringify(externalPacket);
+        const redactionOccurred = sanitizedJson !== rawCanonicalJson;
+        const externalSha = createHash("sha256").update(sanitizedJson).digest("hex");
         const receipt = recordReceipt({
           invocationId: updated.id,
           claimGeneration: updated.claimGeneration,
@@ -240,12 +244,14 @@ export function createInvocationInspectionService(deps: InspectionServiceDeps) {
           packetSha256: canonicalSha,
           externalPacketSha256: externalSha,
           cloudEgressPolicyVersion: CLOUD_EGRESS_POLICY_VERSION,
-          omitted: false,
-          incomplete: false,
+          omitted: redactionOccurred,
+          incomplete: redactionOccurred,
+          ...(redactionOccurred ? { reason: "cloud_egress_redacted_content" } : {}),
         });
-        // K-WAKE-R5-003: Record canonical supervisor input-delivery evidence
-        // bound to exact decisionId, inputSha256, invocation, claim & enrollment.
-        if (updated.resourceKind === "supervisor_decision" && updated.resourceId) {
+        // K-WAKE-R5-003 & K-WAKE-R6-003: Record approval-eligible canonical
+        // supervisor input-delivery evidence ONLY when required semantic input
+        // was delivered completely without disqualifying redaction/omission!
+        if (updated.resourceKind === "supervisor_decision" && updated.resourceId && !redactionOccurred) {
           createSupervisorModelDecisionStore(deps.db).recordInputDelivery(updated.resourceId, {
             inputSha256: built.canonicalResourceSha256,
             attemptId: `invocation:${updated.id}:claim:${updated.claimGeneration}:enr:${auth.enrollment.generation}`,
