@@ -300,26 +300,30 @@ try {
 
   const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const makeClient = (identityOverride?: Partial<{
-    buildId: string;
-    serverVersion: string;
-    toolSurfaceVersion: string;
-    candidateContentSha256: string;
-    schemaVersion: number;
-    schemaContractOk: boolean;
-    activeQualificationDeploymentId: string;
+    buildId: string | undefined;
+    serverVersion: string | undefined;
+    toolSurfaceVersion: string | undefined;
+    candidateContentSha256: string | undefined;
+    schemaVersion: number | undefined;
+    schemaContractOk: boolean | undefined;
+    activeQualificationDeploymentId: string | undefined;
   }>): Client => ({
     callTool: async ({ name, arguments: args }: { name: string; arguments?: Record<string, unknown> }) => {
       toolCalls.push({ name, args: args ?? {} });
       if (name === "get_runtime_qualification_identity") {
+        const pick = <K extends keyof NonNullable<typeof identityOverride>>(
+          key: K,
+          fallback: NonNullable<typeof identityOverride>[K],
+        ) => (identityOverride && key in identityOverride ? identityOverride[key] : fallback);
         return {
           structuredContent: {
-            buildId: identityOverride?.buildId ?? buildId,
-            serverVersion: identityOverride?.serverVersion ?? "1.0.4",
-            toolSurfaceVersion: identityOverride?.toolSurfaceVersion ?? toolSurfaceVersion,
-            candidateContentSha256: identityOverride?.candidateContentSha256 ?? digestA,
-            schemaVersion: identityOverride?.schemaVersion ?? 153,
-            schemaContractOk: identityOverride?.schemaContractOk ?? true,
-            activeQualificationDeploymentId: identityOverride?.activeQualificationDeploymentId ?? depId,
+            buildId: pick("buildId", buildId),
+            serverVersion: pick("serverVersion", "1.0.4"),
+            toolSurfaceVersion: pick("toolSurfaceVersion", toolSurfaceVersion),
+            candidateContentSha256: pick("candidateContentSha256", digestA),
+            schemaVersion: pick("schemaVersion", 153),
+            schemaContractOk: pick("schemaContractOk", true),
+            activeQualificationDeploymentId: pick("activeQualificationDeploymentId", depId),
             approvalSubjectFingerprint: "",
             webuiSubjectFingerprint: "",
             webuiSubject: {},
@@ -378,10 +382,13 @@ try {
             candidateContentSha256: "d".repeat(64),
             schemaVersion: 153,
             schemaContractOk: true,
+            activeQualificationDeploymentId: depId,
           },
           candidateBuildId: buildId,
           candidateContentSha256: digestA,
+          expectedToolSurfaceVersion: toolSurfaceVersion,
           expectedDeploymentId: depId,
+          expectedSchemaVersion: 153,
         }),
       /candidateContentSha256/i,
       "R13-004: mismatched candidateContentSha256 MUST fail closed",

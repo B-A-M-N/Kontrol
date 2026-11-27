@@ -809,6 +809,40 @@ export class RuntimeQualificationReceiptStore {
 
       const now = input.createdAt ?? new Date().toISOString();
       const evidenceJson = canonicalJson(redactEvidence(persistedEvidence));
+      const evidenceSha256 = canonicalEvidenceSha256(persistedEvidence);
+
+      // K-WAKE-R14-003: Idempotent terminal receipt admission for the exact same
+      // verified external_reviewer_round_trip qualification execution and evidence.
+      // Never deduplicate merely by buildId + subjectFingerprint, since distinct
+      // qualification executions can legitimately share those attributes.
+      if (
+        input.kind === "external_reviewer_round_trip"
+        && input.status === "passed"
+        && enforceStrict
+        && verifiedWorkSessionId
+        && verifiedRouteId
+      ) {
+        const existingRow = this.db.select().from(runtimeQualificationReceipts)
+          .where(and(
+            eq(runtimeQualificationReceipts.kind, input.kind),
+            eq(runtimeQualificationReceipts.buildId, input.buildId),
+            eq(runtimeQualificationReceipts.toolSurfaceVersion, input.toolSurfaceVersion),
+            eq(runtimeQualificationReceipts.subjectFingerprint, verifiedSubjectFingerprint),
+            eq(runtimeQualificationReceipts.workSessionId, verifiedWorkSessionId),
+            eq(runtimeQualificationReceipts.routeId, verifiedRouteId),
+            eq(runtimeQualificationReceipts.evidenceSha256, evidenceSha256),
+            eq(runtimeQualificationReceipts.status, "passed"),
+            eq(runtimeQualificationReceipts.assuranceClass, assuranceClass),
+            eq(runtimeQualificationReceipts.contractVersion, contractVersion),
+          ))
+          .orderBy(desc(runtimeQualificationReceipts.createdAt))
+          .limit(1)
+          .get();
+        if (existingRow) {
+          return toReceipt(existingRow);
+        }
+      }
+
       const receipt: QualificationReceipt = {
         ...input,
         subjectFingerprint: verifiedSubjectFingerprint,
@@ -816,7 +850,7 @@ export class RuntimeQualificationReceiptStore {
         ...(verifiedRouteId ? { routeId: verifiedRouteId } : {}),
         id: randomUUID(),
         evidenceJson,
-        evidenceSha256: canonicalEvidenceSha256(persistedEvidence),
+        evidenceSha256,
         assuranceClass,
         contractVersion,
         createdAt: now,

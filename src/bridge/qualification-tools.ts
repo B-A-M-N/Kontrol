@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod/v4";
 import type { BridgeConfig } from "./context.js";
-import { forbidden, isReviewer } from "./shared.js";
+import { forbidden, isReviewer, livePrincipalId } from "./shared.js";
 import { readMcpServerVersion } from "../mcp/tool-logging.js";
 import { readQualificationWindowState } from "../deployment/qualification-window.js";
 import {
@@ -112,6 +112,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         workspaceAppBuildId: z.string().optional(),
         candidateContentSha256: z.string().optional(),
         activeQualificationDeploymentId: z.string().optional(),
+        authenticatedPrincipalId: z.string().optional(),
         schemaVersion: z.number(),
         schemaContractOk: z.boolean(),
         schemaContractDetail: z.string().optional(),
@@ -176,6 +177,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
             configuredProfileId: qualCtx.configuredProfileId,
           })
         : undefined;
+      const authenticatedPrincipalId = livePrincipalId(config) ?? config.principalId;
       const payload = {
         buildId,
         serverVersion,
@@ -183,6 +185,7 @@ export function registerQualificationTools(server: McpServer, config: BridgeConf
         ...(workspaceAppBuildId ? { workspaceAppBuildId } : {}),
         ...(candidateContentSha256 ? { candidateContentSha256 } : {}),
         ...(activeQualificationDeploymentId ? { activeQualificationDeploymentId } : {}),
+        ...(authenticatedPrincipalId ? { authenticatedPrincipalId } : {}),
         schemaVersion: schemaStatus.schemaVersion,
         schemaContractOk: schemaStatus.schemaContractOk,
         ...(schemaStatus.schemaContractDetail ? { schemaContractDetail: schemaStatus.schemaContractDetail } : {}),

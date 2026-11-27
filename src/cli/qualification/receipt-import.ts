@@ -232,6 +232,8 @@ export function importQualificationReceipt(
       buildId: receipt.buildId,
       subjectFingerprint: receipt.subjectFingerprint,
       status: receipt.status,
+      evidenceSha256: receipt.evidenceSha256,
+      createdAt: receipt.createdAt,
     };
   } finally {
     db.close();
