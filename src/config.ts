@@ -685,24 +685,20 @@ function parsePeerConfig(
 }
 
 /**
- * Public OAuth MCP listener configuration (P0-02). Parsed only when
- * KONTROL_PUBLIC_MCP_ENABLED is "1"/"true"; otherwise the field stays
+ * Public OAuth MCP listener configuration (P0-02, K-WAKE-INGRESS-001). Parsed
+ * only when KONTROL_PUBLIC_MCP_ENABLED is "1"/"true"; otherwise the field stays
  * undefined and startup is unchanged (no app, no listener, no behavior).
+ * Coexists with both authMode=oauth and authMode=tunnel (the owner loopback
+ * tunnel listener stays strictly separate from public OAuth ingress).
  * Ambiguity fails fast at load with the stable "public_mcp_invalid: " prefix:
- * enabling outside OAuth mode (the tunnel-mode owner listener is
- * unauthenticated and must never be exposed), wildcard bind hosts, and
- * out-of-range ports.
+ * wildcard bind hosts, out-of-range ports, and port collision with the primary
+ * listener.
  */
-function parsePublicMcpConfig(env: NodeJS.ProcessEnv, authMode: AuthMode): ServerConfig["publicMcp"] {
+function parsePublicMcpConfig(env: NodeJS.ProcessEnv, ownerPort: number): ServerConfig["publicMcp"] {
   const enabled = env.KONTROL_PUBLIC_MCP_ENABLED?.trim().toLowerCase();
   if (enabled !== "1" && enabled !== "true") return undefined;
 
   const PREFIX = "public_mcp_invalid: ";
-  if (authMode !== "oauth") {
-    throw new Error(
-      `${PREFIX}public listener requires authMode=oauth; the tunnel-mode owner listener is unauthenticated and must never be exposed`,
-    );
-  }
   const bindHost = env.KONTROL_PUBLIC_MCP_BIND_HOST?.trim() || "127.0.0.1";
   if (isUnspecifiedAddress(bindHost)) {
     throw new Error(
@@ -719,6 +715,11 @@ function parsePublicMcpConfig(env: NodeJS.ProcessEnv, authMode: AuthMode): Serve
   }
   if (port < 1 || port > 65535) {
     throw new Error(`${PREFIX}KONTROL_PUBLIC_MCP_PORT=${port} is outside the valid port range 1-65535.`);
+  }
+  if (ownerPort > 0 && port === ownerPort) {
+    throw new Error(
+      `${PREFIX}KONTROL_PUBLIC_MCP_PORT=${port} conflicts with primary listener PORT=${ownerPort}; public OAuth ingress must bind a distinct port.`,
+    );
   }
   const parseEdgeCap = (name: string, fallback: number): number => {
     try {
@@ -783,10 +784,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     );
   }
 
-  // P0-02: parsed immediately after authMode so a public-listener misconfig
-  // (tunnel mode, wildcard bind) fails before any other validation — the
-  // stable "public_mcp_invalid: " prefix must be the error an operator sees.
-  const publicMcp = parsePublicMcpConfig(env, authMode);
+  // P0-02 & K-WAKE-INGRESS-001: parsed immediately after authMode so a
+  // public-listener misconfig (wildcard bind, port collision) fails before any
+  // other validation with the stable "public_mcp_invalid: " prefix.
+  const publicMcp = parsePublicMcpConfig(env, port);
 
   const policy = loadPolicyConfig(env);
   const allowedRoots = parseAllowedRoots(env.KONTROL_ALLOWED_ROOTS ?? files.config.allowedRoots);
@@ -832,10 +833,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     launcherContext: stateResolution.launcherContext,
   };
 
+  const requiresOAuthCredentials = authMode === "oauth" || publicMcp?.enabled === true;
+
   const config: ServerConfig = {
     host,
     port,
-    oauth: parseOAuthConfig(env, files.auth.ownerToken, authMode === "oauth"),
+    oauth: parseOAuthConfig(env, files.auth.ownerToken, requiresOAuthCredentials),
     allowedRoots: allowedRoots,
     allowedHosts: parseAllowedHosts(env.KONTROL_ALLOWED_HOSTS, derivedAllowedHosts),
     publicBaseUrl,

@@ -13,6 +13,7 @@
  *     HTTP 302 redirect rejection, per-recipient delivery receipts, fail-closed secret store
  */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -226,35 +227,35 @@ try {
   db.close();
 
   // =========================================================================
-  // 2. K-WAKE-R2-011 & K-WAKE-R2-005: Live Dual-Ingress HTTP Matrix
-  //    (Tunnel Owner Listener + Public OAuth/External-Reviewer Listener)
+  // 2. K-WAKE-R2-011, K-WAKE-R2-005 & K-WAKE-INGRESS-001..005:
+  //    Real `loadConfig()`-driven Dual-Ingress HTTP Matrix
+  //    (Tunnel Owner/Supervisor Listener + Public OAuth/External-Reviewer Listener)
   // =========================================================================
   const dualStateDir = join(tmpRoot, "dual-state");
-  const baseTunnelConfig = loadConfig({
+  const webuiSecret = "w".repeat(48);
+  const dualConfig = loadConfig({
     KONTROL_ALLOWED_ROOTS: tmpRoot,
     KONTROL_STATE_DIR: dualStateDir,
     KONTROL_AUTH_MODE: "tunnel",
     KONTROL_PUBLIC_BASE_URL: "https://kontrol.example.test",
-    KONTROL_PORT: "0",
-    KONTROL_HOST: "127.0.0.1",
+    PORT: "7676",
+    HOST: "127.0.0.1",
+    KONTROL_PUBLIC_MCP_ENABLED: "1",
+    KONTROL_PUBLIC_MCP_BIND_HOST: "127.0.0.1",
+    KONTROL_PUBLIC_MCP_PORT: "17678",
     KONTROL_ALLOWED_HOSTS: "127.0.0.1,localhost",
     KONTROL_TUNNEL_REVIEWER_SECRET: "tunnel-secret-test-1234",
+    KONTROL_WEBUI_REVIEWER_SECRET: webuiSecret,
     KONTROL_OAUTH_OWNER_TOKEN: "owner-oauth-pass-1234",
+    KONTROL_OAUTH_SCOPES: "kontrol,kontrol:external_reviewer",
+    KONTROL_OAUTH_ALLOWED_REDIRECT_HOSTS: "chatgpt.com,127.0.0.1",
     KONTROL_ACP_AGENT_SECRET: "a".repeat(64),
     KONTROL_ACP_REVIEWER_SECRET: "b".repeat(64),
     KONTROL_ACP_ADAPTER_SECRET: "c".repeat(64),
   });
-  const dualConfig = {
-    ...baseTunnelConfig,
-    publicMcp: {
-      enabled: true as const,
-      bindHost: "127.0.0.1",
-      port: 0,
-      edgeOAuthSurfaceMaxPerMinute: 60,
-      edgeMcpMaxPerMinute: 240,
-      edgeAuthorizeMaxAttemptsPerWindow: 20,
-    },
-  };
+  assert.equal(dualConfig.publicMcp?.enabled, true, "loadConfig() must enable publicMcp alongside tunnel mode");
+  assert.equal(dualConfig.publicMcp?.port, 17678);
+  assert.equal(dualConfig.publicMcp?.bindHost, "127.0.0.1");
 
   // Verify deriveAuth keeps owner tunnel auth SEPARATE from public OAuth!
   const derived = deriveAuth(dualConfig);
@@ -276,7 +277,8 @@ try {
   const ownerPort = (ownerHttp.address() as { port: number }).port;
   const publicPort = (publicHttp.address() as { port: number }).port;
   const ownerUrl = `http://127.0.0.1:${ownerPort}/mcp`;
-  const publicUrl = `http://127.0.0.1:${publicPort}/mcp`;
+  const publicBase = `http://127.0.0.1:${publicPort}`;
+  const publicUrl = `${publicBase}/mcp`;
 
   try {
     // Issue a dedicated external reviewer credential (`krv_...`) in the live server DB
@@ -294,14 +296,30 @@ try {
     const extToken = liveEnr.credentialToken!;
     liveDb.close();
 
-    // (a) Trusted tunnel listener preserves existing unauthenticated tunnel access!
-    const tunnelInit = await postJson(ownerUrl, {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "tunnel-test", version: "1.0" } },
-    });
-    assert.equal(tunnelInit.status, 200, `tunnel listener MUST still accept unauthenticated tunnel initialize (got ${tunnelInit.status})`);
+    // (a) Trusted tunnel listener preserves existing owner tunnel & supervisor WebUI auth!
+    const tunnelInit = await postJson(
+      ownerUrl,
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "tunnel-test", version: "1.0" } },
+      },
+      { "x-kontrol-tunnel-reviewer": "tunnel-secret-test-1234" },
+    );
+    assert.equal(tunnelInit.status, 200, `tunnel listener MUST still accept owner tunnel initialize (got ${tunnelInit.status})`);
+
+    const supervisorInit = await postJson(
+      ownerUrl,
+      {
+        jsonrpc: "2.0",
+        id: 11,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "supervisor-test", version: "1.0" } },
+      },
+      { "x-kontrol-webui-reviewer-token": webuiSecret },
+    );
+    assert.equal(supervisorInit.status, 200, `owner listener MUST preserve supervisor WebUI auth (got ${supervisorInit.status})`);
 
     // (b) Public listener denies unauthenticated requests!
     const pubUnauth = await postJson(publicUrl, {
@@ -367,13 +385,186 @@ try {
     for (const name of toolList) {
       assert.ok(INVOCATION_REVIEWER_TOOL_NAMES.has(name), `tool ${name} must be inside INVOCATION_REVIEWER_TOOL_NAMES`);
     }
+
+    // (f) K-WAKE-INGRESS-002 & 005: Real OAuth `kontrol:external_reviewer`-only
+    //     client (WITHOUT broad "kontrol" scope!):
+    //     - Register narrow client via real HTTP POST /register
+    //     - Verify client CANNOT authorize broad "kontrol" scope (per-client scope policy!)
+    //     - Complete PKCE authorization + token exchange for "kontrol:external_reviewer" ONLY
+    //     - Bind enrollment to `oauth-client:<client_id>` in shared canonical SQLite state
+    //     - Verify public ingress admits token, resolves enrollment automatically, enforces
+    //       narrow catalog on discovery + execution, and enforces immediate revocation!
+    const regRes = await fetch(`${publicBase}/register`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        client_name: "Scoped External Reviewer",
+        redirect_uris: ["https://chatgpt.com/connector_platform_oauth_redirect"],
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+        scope: "kontrol:external_reviewer",
+      }),
+    });
+    assert.equal(regRes.status, 201, `OAuth DCR /register must succeed (got ${regRes.status})`);
+    const registeredClient = (await regRes.json()) as { client_id: string };
+    assert.ok(registeredClient.client_id);
+
+    const codeVerifier = "v".repeat(64);
+    const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
+    const resource = "https://kontrol.example.test/mcp";
+
+    // Attempt to request broad "kontrol" scope with a narrow client -> MUST be rejected!
+    const broadAuthRes = await fetch(
+      `${publicBase}/authorize?${new URLSearchParams({
+        response_type: "code",
+        client_id: registeredClient.client_id,
+        redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256",
+        scope: "kontrol",
+        resource,
+      }).toString()}`,
+      { redirect: "manual" },
+    );
+    assert.ok(
+      broadAuthRes.status >= 400 || (broadAuthRes.status === 302 && (broadAuthRes.headers.get("location") ?? "").includes("error=")),
+      `K-WAKE-INGRESS-002: narrow client requesting broad 'kontrol' scope MUST be rejected (got ${broadAuthRes.status})`,
+    );
+
+    // Authorize ONLY "kontrol:external_reviewer"
+    const narrowAuthRes = await fetch(`${publicBase}/authorize`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      redirect: "manual",
+      body: new URLSearchParams({
+        response_type: "code",
+        client_id: registeredClient.client_id,
+        redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256",
+        scope: "kontrol:external_reviewer",
+        resource,
+        owner_token: "owner-oauth-pass-1234",
+      }).toString(),
+    });
+    assert.equal(narrowAuthRes.status, 302, `OAuth narrow authorize must redirect with code (got ${narrowAuthRes.status})`);
+    const redirectLoc = new URL(narrowAuthRes.headers.get("location")!);
+    const authCode = redirectLoc.searchParams.get("code");
+    assert.ok(authCode, "OAuth authorize must issue authorization code");
+
+    const tokenRes = await fetch(`${publicBase}/token`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: authCode,
+        client_id: registeredClient.client_id,
+        redirect_uri: "https://chatgpt.com/connector_platform_oauth_redirect",
+        code_verifier: codeVerifier,
+        resource,
+      }).toString(),
+    });
+    assert.equal(tokenRes.status, 200, `OAuth /token exchange must succeed (got ${tokenRes.status})`);
+    const tokenBody = (await tokenRes.json()) as { access_token: string; scope?: string };
+    assert.equal(tokenBody.scope, "kontrol:external_reviewer", "issued token must carry ONLY kontrol:external_reviewer");
+
+    // Create matching enrollment in the shared canonical SQLite DB (same DB as owner listener)
+    const oauthPrincipal = `oauth-client:${registeredClient.client_id}`;
+    const sharedDb = openDatabase(dualStateDir);
+    const oauthEnr = new ExternalReviewerEnrollmentStore(sharedDb).create({
+      ownerPrincipalId: "owner-1",
+      reviewerPrincipalId: oauthPrincipal,
+      connectorIdentity: oauthPrincipal,
+      provider: "chatgpt",
+      transport: "scheduled_pull",
+      allowedWorkspaceIds: ["ws-http-1"],
+      capabilities: ["claim_review", "inspect_snapshot", "submit_verdict"],
+    });
+    sharedDb.close();
+
+    // Connect to public MCP listener with ONLY the narrow OAuth access token (ZERO custom headers!)
+    const oauthInit = await postJson(
+      publicUrl,
+      {
+        jsonrpc: "2.0",
+        id: 20,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "oauth-ext-rev", version: "1.0" } },
+      },
+      { authorization: `Bearer ${tokenBody.access_token}` },
+    );
+    assert.equal(
+      oauthInit.status,
+      200,
+      `K-WAKE-INGRESS-002: kontrol:external_reviewer-only OAuth token MUST pass public bearer admission (got ${oauthInit.status}: ${oauthInit.text})`,
+    );
+    const oauthSessionId = oauthInit.headers.get("mcp-session-id");
+    assert.ok(oauthSessionId);
+
+    const oauthToolsRes = await postJson(
+      publicUrl,
+      { jsonrpc: "2.0", id: 21, method: "tools/list", params: {} },
+      { authorization: `Bearer ${tokenBody.access_token}`, "mcp-session-id": oauthSessionId },
+    );
+    assert.equal(oauthToolsRes.status, 200);
+    const oauthToolList = ((oauthToolsRes.json?.result as { tools?: Array<{ name: string }> })?.tools ?? []).map((t) => t.name);
+    assert.ok(oauthToolList.includes("claim_next_review"));
+    assert.equal(oauthToolList.includes("bash"), false);
+    assert.equal(oauthToolList.includes("enroll_external_reviewer"), false);
+    for (const name of oauthToolList) {
+      assert.ok(INVOCATION_REVIEWER_TOOL_NAMES.has(name), `OAuth external reviewer tool ${name} must stay within narrow catalog`);
+    }
+
+    // Calling an unauthorized tool ("bash") MUST be rejected at execution!
+    const oauthForbiddenTool = await postJson(
+      publicUrl,
+      { jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "bash", arguments: { cmd: "echo nope" } } },
+      { authorization: `Bearer ${tokenBody.access_token}`, "mcp-session-id": oauthSessionId },
+    );
+    assert.ok(
+      oauthForbiddenTool.status >= 400
+      || Boolean((oauthForbiddenTool.json as { error?: unknown })?.error)
+      || Boolean((oauthForbiddenTool.json?.result as { isError?: boolean })?.isError),
+      "Unauthorized tool 'bash' MUST be rejected for kontrol:external_reviewer OAuth session",
+    );
+
+    // Calling claim_next_review succeeds (resolved to oauthEnr automatically; returns empty queue, not forbidden!)
+    const oauthClaimBeforeRevoke = await postJson(
+      publicUrl,
+      { jsonrpc: "2.0", id: 23, method: "tools/call", params: { name: "claim_next_review", arguments: {} } },
+      { authorization: `Bearer ${tokenBody.access_token}`, "mcp-session-id": oauthSessionId },
+    );
+    assert.equal(oauthClaimBeforeRevoke.status, 200);
+    assert.equal(
+      Boolean((oauthClaimBeforeRevoke.json?.result as { isError?: boolean })?.isError),
+      false,
+      `claim_next_review must succeed for active OAuth enrollment (got ${oauthClaimBeforeRevoke.text})`,
+    );
+
+    // Revoke the enrollment in shared SQLite (WITHOUT restarting either listener!)
+    const revokeDb = openDatabase(dualStateDir);
+    new ExternalReviewerEnrollmentStore(revokeDb).revoke(oauthEnr.id);
+    revokeDb.close();
+
+    // Subsequent claim_next_review on a new request MUST fail closed immediately!
+    const oauthClaimAfterRevoke = await postJson(
+      publicUrl,
+      { jsonrpc: "2.0", id: 24, method: "tools/call", params: { name: "claim_next_review", arguments: {} } },
+      { authorization: `Bearer ${tokenBody.access_token}`, "mcp-session-id": oauthSessionId },
+    );
+    assert.equal(
+      Boolean((oauthClaimAfterRevoke.json?.result as { isError?: boolean })?.isError),
+      true,
+      `Revoked OAuth enrollment MUST be rejected immediately without restart (got ${oauthClaimAfterRevoke.text})`,
+    );
   } finally {
     await new Promise<void>((r) => ownerHttp.close(() => r()));
     await new Promise<void>((r) => publicHttp.close(() => r()));
     await srv.close();
   }
 
-  console.log("http-ingress-and-events.test.ts: all K-WAKE-R2-005/010/011 live HTTP assertions passed");
+  console.log("http-ingress-and-events.test.ts: all K-WAKE-R2-005/010/011 & K-WAKE-INGRESS-001..005 live HTTP assertions passed");
 } finally {
   rmSync(tmpRoot, { recursive: true, force: true });
 }

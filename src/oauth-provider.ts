@@ -140,8 +140,15 @@ ${hiddenFields}
 </html>`;
 }
 
-function requestedScopesAllowed(requested: string[], supported: string[]): boolean {
-  return requested.every((scope) => supported.includes(scope));
+function clientAllowedScopes(client: OAuthClientInformationFull, supported: string[]): string[] {
+  const raw = typeof client.scope === "string" ? client.scope.trim() : "";
+  if (!raw) return supported;
+  const declared = raw.split(/\s+/).filter(Boolean);
+  return declared.filter((scope) => supported.includes(scope));
+}
+
+function requestedScopesAllowed(requested: string[], allowed: string[]): boolean {
+  return requested.every((scope) => allowed.includes(scope));
 }
 
 export class SingleUserOAuthProvider implements OAuthServerProvider {
@@ -285,8 +292,13 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     if (!params.resource || !checkResourceAllowed({ requestedResource: params.resource, configuredResource: this.resourceServerUrl })) {
       throw new InvalidRequestError("Invalid or missing OAuth resource");
     }
-    if (!requestedScopesAllowed(params.scopes ?? [], this.config.scopes)) {
-      throw new InvalidRequestError("Requested scope is not supported");
+    const allowedScopes = clientAllowedScopes(client, this.config.scopes);
+    if (allowedScopes.length === 0) {
+      throw new InvalidRequestError("Client has no authorized scopes on this server");
+    }
+    const effectiveScopes = params.scopes && params.scopes.length > 0 ? params.scopes : allowedScopes;
+    if (!requestedScopesAllowed(effectiveScopes, allowedScopes)) {
+      throw new InvalidRequestError("Requested scope is not authorized for this client");
     }
 
     if (res.req.method !== "POST") {
@@ -294,9 +306,9 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       res.send(
         formHtml({
           clientName: client.client_name ?? client.client_id,
-          scopes: params.scopes ?? this.config.scopes,
+          scopes: effectiveScopes,
           resource: params.resource,
-          fields: authorizationFormFields(client, params),
+          fields: authorizationFormFields(client, { ...params, scopes: effectiveScopes }),
         }),
       );
       return;
@@ -343,7 +355,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     const code = `code-${randomUUID()}`;
     this.codes.set(code, {
       clientId: client.client_id,
-      params,
+      params: { ...params, scopes: effectiveScopes },
       expiresAtMs: Date.now() + CODE_TTL_MS,
     });
 
@@ -377,7 +389,12 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }
 
     this.codes.delete(authorizationCode);
-    return this.issueTokens(client.client_id, record.params.scopes ?? this.config.scopes, record.params.resource);
+    const allowedScopes = clientAllowedScopes(client, this.config.scopes);
+    const grantScopes = record.params.scopes && record.params.scopes.length > 0 ? record.params.scopes : allowedScopes;
+    if (!requestedScopesAllowed(grantScopes, allowedScopes)) {
+      throw new InvalidGrantError("Authorized scope is no longer permitted for this client");
+    }
+    return this.issueTokens(client.client_id, grantScopes, record.params.resource);
   }
 
   async exchangeRefreshToken(

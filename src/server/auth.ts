@@ -57,11 +57,38 @@ export function deriveAuth(config: ServerConfig): DerivedAuth {
     const mcpUrl = new URL("/mcp", config.publicBaseUrl);
     resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
     oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir, config.stateAccess);
-    sharedBearerAuth = requireBearerAuth({
+    const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(resourceServerUrl);
+    const admissibleScopes = new Set(config.oauth.scopes.length > 0 ? config.oauth.scopes : ["kontrol"]);
+    const baseBearerAuth = requireBearerAuth({
       verifier: oauthProvider,
-      requiredScopes: [config.oauth.scopes[0] ?? "kontrol"],
-      resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceServerUrl),
+      // K-WAKE-INGRESS-002: Do NOT require broad scopes[0] ("kontrol") on every
+      // bearer token; narrow scopes such as "kontrol:external_reviewer" must be
+      // admitted at the bearer boundary and enforced by session-authority.
+      requiredScopes: [],
+      resourceMetadataUrl,
     });
+    sharedBearerAuth = (req: Request, res: Response, next: (error?: unknown) => void) => {
+      baseBearerAuth(req, res, (err?: unknown) => {
+        if (err) {
+          next(err);
+          return;
+        }
+        const grantedScopes = Array.isArray(req.auth?.scopes) ? req.auth.scopes : [];
+        const hasAdmissibleScope = grantedScopes.some((scope) => admissibleScopes.has(scope));
+        if (!hasAdmissibleScope) {
+          res.setHeader(
+            "WWW-Authenticate",
+            `Bearer error="insufficient_scope", error_description="Token lacks an authorized Kontrol scope", resource_metadata="${resourceMetadataUrl}"`,
+          );
+          res.status(403).json({
+            error: "insufficient_scope",
+            error_description: "Token lacks an authorized Kontrol scope.",
+          });
+          return;
+        }
+        next();
+      });
+    };
     if (ownerOAuthEnabled) {
       ownerOAuthRouter = mcpAuthRouter({
         provider: oauthProvider,

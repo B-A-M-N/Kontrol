@@ -542,9 +542,31 @@ assert.equal(
   "any non-1/true value stays disabled",
 );
 assert.throws(
-  () => loadConfig({ ...baseEnv, KONTROL_AUTH_MODE: "tunnel", KONTROL_PUBLIC_MCP_ENABLED: "1" }),
-  /public_mcp_invalid: public listener requires authMode=oauth; the tunnel-mode owner listener is unauthenticated and must never be exposed/,
-  "public listener in tunnel mode fails at load",
+  () => loadConfig({ ...baseEnv, KONTROL_AUTH_MODE: "tunnel", KONTROL_TUNNEL_REVIEWER_SECRET: "tunnel-secret-test-1234", KONTROL_PUBLIC_MCP_ENABLED: "1", KONTROL_OAUTH_OWNER_TOKEN: "" }),
+  /KONTROL_OAUTH_OWNER_TOKEN/,
+  "K-WAKE-INGRESS-001: public OAuth listener alongside tunnel mode requires OAuth owner credentials",
+);
+assert.throws(
+  () => loadConfig({
+    ...baseEnv,
+    KONTROL_AUTH_MODE: "tunnel",
+    KONTROL_TUNNEL_REVIEWER_SECRET: "tunnel-secret-test-1234",
+    KONTROL_PUBLIC_MCP_ENABLED: "1",
+    PORT: "7676",
+    KONTROL_PUBLIC_MCP_PORT: "7676",
+  }),
+  /public_mcp_invalid:.*conflicts with primary listener PORT=7676/,
+  "K-WAKE-INGRESS-001: public OAuth port must not conflict with primary listener port",
+);
+assert.deepEqual(
+  loadConfig({
+    ...baseEnv,
+    KONTROL_AUTH_MODE: "tunnel",
+    KONTROL_TUNNEL_REVIEWER_SECRET: "tunnel-secret-test-1234",
+    KONTROL_PUBLIC_MCP_ENABLED: "1",
+  }).publicMcp,
+  { enabled: true, port: 7678, bindHost: "127.0.0.1", edgeOAuthSurfaceMaxPerMinute: 60, edgeMcpMaxPerMinute: 240, edgeAuthorizeMaxAttemptsPerWindow: 20 },
+  "K-WAKE-INGRESS-001: public OAuth listener coexists with loopback tunnel mode when OAuth credentials are configured",
 );
 assert.throws(
   () => loadConfig({ ...baseEnv, KONTROL_PUBLIC_MCP_ENABLED: "1", KONTROL_PUBLIC_MCP_BIND_HOST: "0.0.0.0" }),
