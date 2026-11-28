@@ -387,7 +387,11 @@ export class ExternalReviewerEnrollmentStore {
       .map(rowToEnrollment);
   }
 
-  listActiveForReviewer(reviewerPrincipalId: string, connectorIdentity?: string): ExternalReviewerEnrollment[] {
+  listActiveForReviewer(
+    reviewerPrincipalId: string,
+    connectorIdentity?: string,
+    now = new Date(),
+  ): ExternalReviewerEnrollment[] {
     const cond = connectorIdentity
       ? and(
           eq(externalReviewerEnrollments.reviewerPrincipalId, reviewerPrincipalId),
@@ -398,7 +402,16 @@ export class ExternalReviewerEnrollmentStore {
           eq(externalReviewerEnrollments.reviewerPrincipalId, reviewerPrincipalId),
           eq(externalReviewerEnrollments.status, "active"),
         );
-    return this.db.db.select().from(externalReviewerEnrollments).where(cond).all().map(rowToEnrollment);
+    const nowMs = now.getTime();
+    return this.db.db.select().from(externalReviewerEnrollments)
+      .where(cond)
+      .all()
+      .map(rowToEnrollment)
+      .filter((enrollment) => {
+        if (!enrollment.expiresAt) return true;
+        const expiration = Date.parse(enrollment.expiresAt);
+        return Number.isFinite(expiration) && expiration > nowMs;
+      });
   }
 
   /**

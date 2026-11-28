@@ -82,6 +82,39 @@ export class SqliteOAuthStore {
     return row ? (JSON.parse(row.client_json) as OAuthClientInformationFull) : undefined;
   }
 
+  /**
+   * Administratively update a registered client's durable scope ceiling in
+   * `oauth_clients` without requiring a schema change (K-WAKE-MI-004).
+   */
+  updateClientScope(clientId: string, scope: string | undefined): OAuthClientInformationFull | undefined {
+    const existing = this.getClient(clientId);
+    if (!existing) return undefined;
+    const updated: OAuthClientInformationFull = { ...existing };
+    if (scope && scope.trim()) {
+      updated.scope = scope.trim();
+    } else {
+      delete updated.scope;
+    }
+    this.database.sqlite
+      .prepare("update oauth_clients set client_json = ? where client_id = ?")
+      .run(JSON.stringify(updated), clientId);
+    return updated;
+  }
+
+  /**
+   * Atomically revoke an OAuth client and all of its issued access and refresh
+   * tokens in one SQLite transaction (K-WAKE-MI-004).
+   */
+  revokeClient(clientId: string): boolean {
+    const revoke = this.database.sqlite.transaction(() => {
+      this.database.sqlite.prepare("delete from oauth_access_tokens where client_id = ?").run(clientId);
+      this.database.sqlite.prepare("delete from oauth_refresh_tokens where client_id = ?").run(clientId);
+      const res = this.database.sqlite.prepare("delete from oauth_clients where client_id = ?").run(clientId);
+      return res.changes > 0;
+    });
+    return revoke.immediate();
+  }
+
   registerClient(
     client: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at">,
     allowedRedirectHosts: string[],

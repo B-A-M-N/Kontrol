@@ -18,10 +18,9 @@
  */
 import { randomUUID } from "node:crypto";
 import express, { type Express, type NextFunction, type Request, type Response } from "express";
-import { mcpAuthRouter } from "@modelcontextprotocol/server-legacy/auth";
 import type { ServerConfig } from "../config.js";
 import { OAUTH_FAILURE_DOMAIN, type SingleUserOAuthProvider } from "../oauth-provider.js";
-import type { DerivedAuth } from "./auth.js";
+import { createKontrolOAuthRouter, type DerivedAuth } from "./auth.js";
 import { logEvent, requestPath } from "../logger.js";
 import { hostMatchesAllowlist, normalizeHostAllowlist, strictHostHeaderValidation } from "../ingress/host-policy.js";
 import { normalizeIpLiteral, resolveClientIp, type TrustedProxyPolicy } from "../ingress/proxy-context.js";
@@ -420,7 +419,7 @@ export function createPublicMcpApp(deps: PublicMcpAppDeps): { app: Express } {
   //    no MemoryStore, no setInterval) so the two listeners' budgets stay
   //    separate and the public surface adds zero timers. Rate protection on
   //    this surface is entirely the edge limiter above.
-  app.use(mcpAuthRouter({
+  app.use(createKontrolOAuthRouter({
     provider: deps.oauthProvider,
     issuerUrl: new URL(config.publicBaseUrl),
     baseUrl: new URL(config.publicBaseUrl),

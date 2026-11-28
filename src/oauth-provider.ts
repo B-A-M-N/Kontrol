@@ -98,6 +98,13 @@ function formHtml(params: {
     .map(([name, value]) => `        <input type="hidden" name="${htmlEscape(name)}" value="${htmlEscape(value)}" />`)
     .join("\n");
 
+  const scopeCheckboxes = (params.scopes.length > 0 ? params.scopes : ["kontrol"])
+    .map(
+      (scope) =>
+        `          <label class="scope-option"><input type="checkbox" name="authorized_scopes" value="${htmlEscape(scope)}" checked /> <span>${htmlEscape(scope)}</span></label>`,
+    )
+    .join("\n");
+
   return `<!doctype html>
 <html lang="en">
   <head>
@@ -113,6 +120,10 @@ function formHtml(params: {
       dt { color: #94a3b8; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; }
       dd { margin: 4px 0 12px; word-break: break-word; }
       label { display: block; margin: 18px 0 8px; font-weight: 600; }
+      fieldset.scopes { margin: 16px 0 0; padding: 12px 14px; border-radius: 10px; border: 1px solid #334155; background: #020617; }
+      fieldset.scopes legend { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: #94a3b8; padding: 0 6px; }
+      label.scope-option { display: flex; align-items: center; gap: 10px; margin: 6px 0; font-weight: 500; cursor: pointer; }
+      label.scope-option input[type="checkbox"] { width: auto; margin: 0; }
       input { box-sizing: border-box; width: 100%; padding: 12px 14px; border-radius: 10px; border: 1px solid #475569; background: #020617; color: #e2e8f0; font-size: 16px; }
       button { margin-top: 18px; width: 100%; border: 0; border-radius: 10px; padding: 12px 14px; font-weight: 700; color: #020617; background: #38bdf8; cursor: pointer; }
       .error { color: #fecaca; background: #7f1d1d; border-radius: 10px; padding: 10px 12px; }
@@ -126,11 +137,15 @@ function formHtml(params: {
       ${error}
       <dl>
         <dt>Client</dt><dd>${htmlEscape(params.clientName)}</dd>
-        <dt>Scope</dt><dd>${htmlEscape(scopeText)}</dd>
+        <dt>Requested Scope</dt><dd>${htmlEscape(scopeText)}</dd>
         <dt>Resource</dt><dd>${htmlEscape(resourceText)}</dd>
       </dl>
       <form method="post">
 ${hiddenFields}
+        <fieldset class="scopes">
+          <legend>Authorized Scopes</legend>
+${scopeCheckboxes}
+        </fieldset>
         <label for="owner_token">Owner password</label>
         <input id="owner_token" name="owner_token" type="password" autocomplete="current-password" autofocus required />
         <button type="submit">Authorize Kontrol</button>
@@ -338,9 +353,9 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         formHtml({
           error: `Too many failed attempts. Try again in ${retryAfter} seconds.`,
           clientName: client.client_name ?? client.client_id,
-          scopes: params.scopes ?? this.config.scopes,
+          scopes: effectiveScopes,
           resource: params.resource,
-          fields: authorizationFormFields(client, params),
+          fields: authorizationFormFields(client, { ...params, scopes: effectiveScopes }),
         }),
       );
       return;
@@ -352,9 +367,9 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         formHtml({
           error: "The Owner password was not accepted.",
           clientName: client.client_name ?? client.client_id,
-          scopes: params.scopes ?? this.config.scopes,
+          scopes: effectiveScopes,
           resource: params.resource,
-          fields: authorizationFormFields(client, params),
+          fields: authorizationFormFields(client, { ...params, scopes: effectiveScopes }),
         }),
       );
       return;
@@ -362,14 +377,15 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     this.clearFailures(failureKey, domain);
 
     // Owner may explicitly narrow the granted scopes during approval via
-    // `authorized_scopes` (space-delimited); granted scopes MUST be a non-empty
-    // subset of effectiveScopes (which is already within clientPolicy.allowed).
-    const rawOwnerScopes = typeof res.req.body?.authorized_scopes === "string"
-      ? res.req.body.authorized_scopes.trim()
-      : "";
-    const ownerGrantedScopes = rawOwnerScopes
-      ? rawOwnerScopes.split(/\s+/).filter(Boolean)
-      : effectiveScopes;
+    // `authorized_scopes` (either space-delimited string or checkbox array);
+    // granted scopes MUST be a non-empty subset of effectiveScopes (which is
+    // already within clientPolicy.allowed).
+    const rawOwnerScopesInput = res.req.body?.authorized_scopes;
+    const ownerGrantedScopes = Array.isArray(rawOwnerScopesInput)
+      ? rawOwnerScopesInput.flatMap((entry) => String(entry).trim().split(/\s+/).filter(Boolean))
+      : typeof rawOwnerScopesInput === "string" && rawOwnerScopesInput.trim().length > 0
+        ? rawOwnerScopesInput.trim().split(/\s+/).filter(Boolean)
+        : effectiveScopes;
     if (ownerGrantedScopes.length === 0 || !requestedScopesAllowed(ownerGrantedScopes, effectiveScopes)) {
       throw new InvalidRequestError("Owner-authorized scopes must be a non-empty subset of requested scopes");
     }
@@ -413,7 +429,11 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }
 
     this.codes.delete(authorizationCode);
-    const clientPolicy = clientAllowedScopes(client, this.config.scopes);
+    const liveClient = this.oauthStore.getClient(client.client_id);
+    if (!liveClient) {
+      throw new InvalidGrantError("OAuth client is revoked or unknown");
+    }
+    const clientPolicy = clientAllowedScopes(liveClient, this.config.scopes);
     const grantScopes = record.params.scopes && record.params.scopes.length > 0 ? record.params.scopes : clientPolicy.defaultScopes;
     if (grantScopes.length === 0 || !requestedScopesAllowed(grantScopes, clientPolicy.allowed)) {
       throw new InvalidGrantError("Authorized scope is no longer permitted for this client");
@@ -427,6 +447,10 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     scopes?: string[],
     resource?: URL,
   ): Promise<OAuthTokens> {
+    const liveClient = this.oauthStore.getClient(client.client_id);
+    if (!liveClient) {
+      throw new InvalidGrantError("OAuth client is revoked or unknown");
+    }
     const refreshTokenHash = hashToken(refreshToken);
     const record = this.oauthStore.getRefreshToken(refreshTokenHash);
     if (!record || record.clientId !== client.client_id || record.expiresAt < Math.floor(Date.now() / 1000)) {
@@ -436,9 +460,14 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError("Invalid resource");
     }
 
+    const clientPolicy = clientAllowedScopes(liveClient, this.config.scopes);
     const requestedScopes = scopes ?? record.scopes;
-    if (!requestedScopes.every((scope) => record.scopes.includes(scope))) {
-      throw new AccessDeniedError("Refresh token cannot grant requested scopes");
+    if (
+      requestedScopes.length === 0
+      || !requestedScopes.every((scope) => record.scopes.includes(scope))
+      || !requestedScopesAllowed(requestedScopes, clientPolicy.allowed)
+    ) {
+      throw new AccessDeniedError("Refresh token cannot grant requested scopes under current client policy");
     }
 
     return this.issueTokens(
@@ -454,6 +483,14 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     if (!record || record.expiresAt < Math.floor(Date.now() / 1000)) {
       throw new InvalidTokenError("Invalid or expired access token");
     }
+    const liveClient = this.oauthStore.getClient(record.clientId);
+    if (!liveClient) {
+      throw new InvalidTokenError("OAuth client has been revoked");
+    }
+    const clientPolicy = clientAllowedScopes(liveClient, this.config.scopes);
+    if (record.scopes.length === 0 || !requestedScopesAllowed(record.scopes, clientPolicy.allowed)) {
+      throw new InvalidTokenError("Access token scopes exceed current client policy");
+    }
 
     return {
       token,
@@ -462,6 +499,29 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       expiresAt: record.expiresAt,
       resource: record.resource ? new URL(record.resource) : undefined,
     };
+  }
+
+  /**
+   * Administratively narrow (or set) a registered client's durable scope ceiling.
+   * Immediately fences existing access tokens and future refresh/code exchanges
+   * whose scopes exceed the updated ceiling (K-WAKE-MI-004).
+   */
+  setClientScopeCeiling(clientId: string, scopes: string[]): OAuthClientInformationFull | undefined {
+    const normalized = scopes.map((s) => s.trim()).filter(Boolean);
+    return this.oauthStore.updateClientScope(clientId, normalized.join(" "));
+  }
+
+  /**
+   * Revoke an OAuth client, purging its pending authorization codes and all
+   * persisted access and refresh tokens (K-WAKE-MI-004).
+   */
+  revokeClient(clientId: string): boolean {
+    for (const [code, record] of this.codes) {
+      if (record.clientId === clientId) {
+        this.codes.delete(code);
+      }
+    }
+    return this.oauthStore.revokeClient(clientId);
   }
 
   async revokeToken(_client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {

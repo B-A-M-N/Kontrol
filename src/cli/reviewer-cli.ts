@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { loadConfig } from "../config.js";
+import { resolveMcpResourceUrl } from "../server/auth.js";
 
 export interface ReviewerCliDeps {
   baseUrl?: string;
@@ -73,7 +74,7 @@ async function callLocalMcpTool(
 ): Promise<Record<string, unknown>> {
   const baseUrl = deps.baseUrl ?? "http://127.0.0.1:7676";
   const headers = buildAuthHeaders(deps);
-  const transport = new StreamableHTTPClientTransport(new URL("/mcp", baseUrl), {
+  const transport = new StreamableHTTPClientTransport(resolveMcpResourceUrl(baseUrl), {
     requestInit: { headers },
   });
   const client = new Client({ name: "kontrol-reviewer-cli", version: "1.0.0" });

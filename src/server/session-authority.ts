@@ -646,22 +646,21 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
       };
     }
     if (!requestedEnrollmentId) {
-      // K-WAKE-MULTI-INGRESS: For an authenticated trusted tunnel-reviewer
-      // connector (e.g., existing ChatGPT OpenAI tunnel) that cannot dynamically
-      // inject x-kontrol-external-enrollment-id, bind an owner-authorized active
-      // enrollment matching (effectivePrincipalId, effectiveConnectorIdentity)
-      // when unambiguous (exactly 1 active unexpired enrollment). Preserves the
-      // trusted connector's existing operator profile while enforcing full
-      // server-side enrollment authorization on every invocation operation.
-      if (
-        verifiedTunnelReviewer
+      // K-WAKE-MULTI-INGRESS / K-WAKE-MI-006: For an authenticated trusted
+      // operator connector (tunnel, local reviewer token, or broad-scope OAuth)
+      // that cannot dynamically inject x-kontrol-external-enrollment-id, bind an
+      // owner-authorized active unexpired enrollment matching
+      // (effectivePrincipalId, effectiveConnectorIdentity) when unambiguous
+      // (exactly 1 active unexpired enrollment). Preserves the operator's
+      // existing profile while enforcing full server-side enrollment
+      // authorization on every invocation operation.
+      const isBroadOAuthOperator = verifiedOAuthReviewer && !isOAuthExternalReviewerScope;
+      const isTrustedOperatorIngress = (verifiedTunnelReviewer || verifiedReviewer || isBroadOAuthOperator)
         && !verifiedWebUiReviewer
         && !workerClaims
         && !authenticatedParticipant
-        && participantAuthError !== "conflicting_auth_headers"
-        && effectivePrincipalId
-        && deps.db
-      ) {
+        && participantAuthError !== "conflicting_auth_headers";
+      if (isTrustedOperatorIngress && effectivePrincipalId && deps.db) {
         const active = new ExternalReviewerEnrollmentStore(deps.db).listActiveForReviewer(
           effectivePrincipalId,
           effectiveConnectorIdentity,

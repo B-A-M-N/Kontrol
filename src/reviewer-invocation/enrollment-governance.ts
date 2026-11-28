@@ -54,7 +54,7 @@ export function authorizeEnrollmentGovernance(
   if (
     ctx?.invocationReviewerCatalog
     || ctx?.effectiveMcpProfile === "external_invocation_reviewer"
-    || (ctx?.externalEnrollmentId && ctx.authSource !== "tunnel_reviewer")
+    || ctx?.authSource === "external_reviewer_token"
   ) {
     return {
       allowed: false,

@@ -12,6 +12,7 @@
  */
 import type { DatabaseHandle } from "../db/client.js";
 import type { ConnectionContext } from "../mcp/connection-context.js";
+import { isVerifiedTrustedOperator } from "../participants/governance-authority.js";
 import { createReviewRouteStore, type ReviewRoute, type ReviewRouteStore } from "../review-handoff/route-store.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
 import {
@@ -154,27 +155,73 @@ export function authorizeReviewerInvocationOperation(
     };
   }
 
-  // K-WAKE-R3-001: Require SERVER-AUTHENTICATED externalEnrollmentId (NO fallback to tool args!).
+  const enrollments = new ExternalReviewerEnrollmentStore(input.db);
   const serverEnrollmentId = input.connectionContext?.externalEnrollmentId?.trim();
-  if (!serverEnrollmentId) {
-    return {
-      ok: false,
-      code: "external_enrollment_required",
-      message: "An authenticated external reviewer installation is required (ordinary reviewers cannot impersonate an enrollment via tool arguments).",
-    };
-  }
   const requestedEnrollmentId = input.requestedEnrollmentId?.trim();
-  if (requestedEnrollmentId && requestedEnrollmentId !== serverEnrollmentId) {
-    return {
-      ok: false,
-      code: "enrollment_mismatch",
-      message: `Requested enrollmentId "${requestedEnrollmentId}" does not match server-authenticated enrollment "${serverEnrollmentId}".`,
-    };
+  const trustedOperator = isVerifiedTrustedOperator(input.connectionContext);
+
+  // K-WAKE-R3-001 / K-WAKE-MI-002 / K-WAKE-MI-003:
+  // - Restricted external reviewers and unverified contexts MUST use their
+  //   server-authenticated `externalEnrollmentId` and CANNOT select another
+  //   enrollment via tool arguments.
+  // - Verified trusted operators (tunnel, reviewer token, or broad-scope OAuth)
+  //   resolve enrollment eligibility at request time via canonical
+  //   `listActiveForReviewer(principalId, connectorIdentity, now)`:
+  //     * Explicit `requestedEnrollmentId`: allowed only when authorized for
+  //       (principalId, connectorIdentity) — tool arg expresses selection, never
+  //       authority; active-claim operations still enforce `claimedByEnrollmentId`.
+  //     * Omitted `requestedEnrollmentId`: resolves unambiguously when 1 active
+  //       unexpired enrollment exists; when >1 exist, stays pinned to an active
+  //       session-bound enrollment or fails closed with `enrollment_selection_required`
+  //       (never silently switching enrollments).
+  let effectiveEnrollmentId: string | undefined;
+  if (!trustedOperator) {
+    if (!serverEnrollmentId) {
+      return {
+        ok: false,
+        code: "external_enrollment_required",
+        message: "An authenticated external reviewer installation is required (ordinary reviewers cannot impersonate an enrollment via tool arguments).",
+      };
+    }
+    if (requestedEnrollmentId && requestedEnrollmentId !== serverEnrollmentId) {
+      return {
+        ok: false,
+        code: "enrollment_mismatch",
+        message: `Requested enrollmentId "${requestedEnrollmentId}" does not match server-authenticated enrollment "${serverEnrollmentId}".`,
+      };
+    }
+    effectiveEnrollmentId = serverEnrollmentId;
+  } else if (requestedEnrollmentId) {
+    effectiveEnrollmentId = requestedEnrollmentId;
+  } else {
+    const active = enrollments.listActiveForReviewer(principalId, connectorIdentity, now);
+    if (active.length === 1) {
+      effectiveEnrollmentId = active[0]!.id;
+    } else if (active.length > 1) {
+      if (serverEnrollmentId && active.some((enr) => enr.id === serverEnrollmentId)) {
+        effectiveEnrollmentId = serverEnrollmentId;
+      } else {
+        return {
+          ok: false,
+          code: "enrollment_selection_required",
+          message: `Multiple active enrollments (${active.length}) match this reviewer; specify enrollmentId explicitly.`,
+        };
+      }
+    } else if (serverEnrollmentId) {
+      // Preserve canonical denial code (enrollment_revoked / enrollment_expired / enrollment_paused)
+      // when a previously bound enrollment is no longer active.
+      effectiveEnrollmentId = serverEnrollmentId;
+    } else {
+      return {
+        ok: false,
+        code: "external_enrollment_required",
+        message: "No active external reviewer enrollment is authorized for this reviewer principal and connector.",
+      };
+    }
   }
 
-  const enrollments = new ExternalReviewerEnrollmentStore(input.db);
   const authz = enrollments.authorize({
-    enrollmentId: serverEnrollmentId,
+    enrollmentId: effectiveEnrollmentId,
     authenticatedPrincipalId: principalId,
     connectorIdentity,
     requiredCapability: REQUIRED_CAPABILITY_BY_OP[input.operation],
@@ -376,30 +423,61 @@ export function authorizeSettlementReceiptRead(input: {
   const principalId = (input.connectionContext?.authenticatedPrincipalId ?? input.authenticatedPrincipalId)?.trim();
   const connectorIdentity = input.connectionContext?.connectorIdentity?.trim();
   const serverEnrollmentId = input.connectionContext?.externalEnrollmentId?.trim();
-  if (role !== "reviewer" || !principalId || !connectorIdentity || !serverEnrollmentId) {
+  const requestedEnrollmentId = input.requestedEnrollmentId?.trim();
+  const trustedOperator = isVerifiedTrustedOperator(input.connectionContext);
+  if (role !== "reviewer" || !principalId || !connectorIdentity) {
     return {
       ok: false,
       code: "replay_unauthorized",
       message: "Authenticated external reviewer installation is required to read settlement receipts.",
     };
   }
-  if (input.requestedEnrollmentId?.trim() && input.requestedEnrollmentId.trim() !== serverEnrollmentId) {
-    return {
-      ok: false,
-      code: "enrollment_mismatch",
-      message: "Requested enrollmentId does not match authenticated external reviewer installation.",
-    };
+  const enrollments = new ExternalReviewerEnrollmentStore(input.db);
+  let effectiveEnrollmentId: string | undefined;
+  if (!trustedOperator) {
+    if (!serverEnrollmentId) {
+      return {
+        ok: false,
+        code: "replay_unauthorized",
+        message: "Authenticated external reviewer installation is required to read settlement receipts.",
+      };
+    }
+    if (requestedEnrollmentId && requestedEnrollmentId !== serverEnrollmentId) {
+      return {
+        ok: false,
+        code: "enrollment_mismatch",
+        message: "Requested enrollmentId does not match authenticated external reviewer installation.",
+      };
+    }
+    effectiveEnrollmentId = serverEnrollmentId;
+  } else if (requestedEnrollmentId) {
+    effectiveEnrollmentId = requestedEnrollmentId;
+  } else {
+    const active = enrollments.listActiveForReviewer(principalId, connectorIdentity, now);
+    if (active.length === 1) {
+      effectiveEnrollmentId = active[0]!.id;
+    } else if (active.length > 1 && serverEnrollmentId && active.some((enr) => enr.id === serverEnrollmentId)) {
+      effectiveEnrollmentId = serverEnrollmentId;
+    } else {
+      effectiveEnrollmentId = serverEnrollmentId;
+    }
+    if (!effectiveEnrollmentId) {
+      return {
+        ok: false,
+        code: "replay_unauthorized",
+        message: "Authenticated external reviewer installation is required to read settlement receipts.",
+      };
+    }
   }
-  if (input.receipt.enrollmentId !== serverEnrollmentId) {
+  if (input.receipt.enrollmentId !== effectiveEnrollmentId) {
     return {
       ok: false,
       code: "receipt_owner_mismatch",
       message: `Settlement receipt for invocation ${input.invocationId} belongs to a different enrollment.`,
     };
   }
-  const enrollments = new ExternalReviewerEnrollmentStore(input.db);
   const authz = enrollments.authorize({
-    enrollmentId: serverEnrollmentId,
+    enrollmentId: effectiveEnrollmentId,
     authenticatedPrincipalId: principalId,
     connectorIdentity,
     now,

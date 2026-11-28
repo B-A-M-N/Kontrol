@@ -10,6 +10,7 @@ import * as prompts from "@clack/prompts";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { satisfies } from "semver";
 import { loadConfig } from "./config.js";
+import { resolveMcpResourceUrl } from "./server/auth.js";
 import { databasePath, inspectDatabase, openDatabase } from "./db/client.js";
 import { inspectDeploymentReconciliation, inspectUnifiedDeploymentReconciliation } from "./deployment-reconciliation.js";
 import { servicePaths } from "./service.js";
@@ -1429,7 +1430,7 @@ async function runDoctor(options: { strict?: boolean } = {}): Promise<void> {
       doctorResult("Tunnel MCP initialize", tunnelReady.status === 200 ? "PASS" : tunnelReady.status === 0 ? "UNAVAILABLE" : "FAIL", tunnelReady.text);
       doctorResult("Tunnel MCP auth", "PASS", "delegated; no local bearer header");
     } else {
-      const publicProbe = await probeMcpInitialize(`${new URL("/mcp", config.publicBaseUrl).toString()}`);
+      const publicProbe = await probeMcpInitialize(resolveMcpResourceUrl(config.publicBaseUrl).toString());
       doctorResult("External MCP initialize", publicProbe.status === 200 ? "PASS" : publicProbe.status === 0 ? "UNAVAILABLE" : "WARN", publicProbe.text);
     }
     if (config.supervisorDecisionMode === "webui_guarded") {
