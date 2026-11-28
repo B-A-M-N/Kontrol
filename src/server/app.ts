@@ -10,6 +10,7 @@ import { hostHeaderValidation, localhostHostValidation } from "@modelcontextprot
 import type { ServerConfig } from "../config.js";
 import type { DerivedAuth } from "./auth.js";
 import type { SingleUserOAuthProvider } from "../oauth-provider.js";
+import { resolveMcpResourceUrl } from "./auth.js";
 import { logEvent, requestPath } from "../logger.js";
 import { requestLogFields } from "../mcp/workspace-server.js";
 import {
@@ -95,7 +96,7 @@ export function createHttpApp(deps: HttpAppDeps): { app: Express } {
     // probes these discovery paths during readiness. Serve static metadata so
     // discovery succeeds and the tunnel reports ready; we do NOT actually
     // authenticate on /mcp (access is the loopback + tunnel boundary).
-    const mcpResource = new URL("/mcp", config.publicBaseUrl).href;
+    const mcpResource = resolveMcpResourceUrl(config.publicBaseUrl).href;
     const metadata = {
       resource: mcpResource,
       authorization_servers: [],

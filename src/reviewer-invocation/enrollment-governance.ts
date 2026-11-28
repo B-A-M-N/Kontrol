@@ -51,7 +51,11 @@ export function authorizeEnrollmentGovernance(
   capability: ExternalReviewerGovernanceCapability,
 ): { allowed: true; operatorPrincipalId: string } | { allowed: false; code: string; message: string } {
   const ctx = config.connectionContext;
-  if (ctx?.invocationReviewerCatalog || ctx?.externalEnrollmentId) {
+  if (
+    ctx?.invocationReviewerCatalog
+    || ctx?.effectiveMcpProfile === "external_invocation_reviewer"
+    || (ctx?.externalEnrollmentId && ctx.authSource !== "tunnel_reviewer")
+  ) {
     return {
       allowed: false,
       code: "governance_forbidden",

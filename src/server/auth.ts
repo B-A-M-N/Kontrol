@@ -38,6 +38,20 @@ export interface DerivedAuth {
   readonly publicIngressProfile: IngressAuthorityProfile | undefined;
 }
 
+/**
+ * Resolve the canonical MCP resource URL from `publicBaseUrl`, preserving any
+ * publication path prefix (e.g. Ocliv `https://host/r/<pub_id>` ->
+ * `https://host/r/<pub_id>/mcp`) instead of discarding it via `new URL("/mcp", ...)`.
+ */
+export function resolveMcpResourceUrl(publicBaseUrl: string): URL {
+  const base = new URL(publicBaseUrl);
+  const normalizedPath = base.pathname.replace(/\/+$/, "");
+  base.pathname = normalizedPath.endsWith("/mcp") ? normalizedPath : `${normalizedPath}/mcp`;
+  base.search = "";
+  base.hash = "";
+  return base;
+}
+
 export function deriveAuth(config: ServerConfig): DerivedAuth {
   // K-WAKE-R2-011: Separate OAuth service initialization from listener-specific
   // authentication policy so enabling publicMcp alongside tunnel mode NEVER
@@ -54,7 +68,7 @@ export function deriveAuth(config: ServerConfig): DerivedAuth {
   let ownerOAuthRouter: import("express").RequestHandler | undefined;
 
   if (initializeOAuthService) {
-    const mcpUrl = new URL("/mcp", config.publicBaseUrl);
+    const mcpUrl = resolveMcpResourceUrl(config.publicBaseUrl);
     resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
     oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir, config.stateAccess);
     const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(resourceServerUrl);

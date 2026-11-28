@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../db/client.js";
 import { loadConfig } from "../config.js";
-import { deriveAuth } from "../server/auth.js";
+import { deriveAuth, resolveMcpResourceUrl } from "../server/auth.js";
 import { createServer } from "../server.js";
 import { INVOCATION_REVIEWER_TOOL_NAMES } from "../mcp/workspace-server.js";
 import { ExternalReviewerEnrollmentStore } from "./enrollment-store.js";
@@ -557,6 +557,114 @@ try {
       Boolean((oauthClaimAfterRevoke.json?.result as { isError?: boolean })?.isError),
       true,
       `Revoked OAuth enrollment MUST be rejected immediately without restart (got ${oauthClaimAfterRevoke.text})`,
+    );
+
+    // (g) K-WAKE-MULTI-INGRESS: Existing trusted OpenAI tunnel connector
+    //     (`X-Kontrol-Tunnel-Reviewer`, ZERO custom enrollment header, ZERO OAuth)
+    //     automatically binds to an unambiguous owner-authorized active enrollment
+    //     for (tunnel-reviewer, tunnel-reviewer), blocks enrollment impersonation
+    //     via tool args, preserves operator governance, and enforces revocation!
+    const tunnelEnrDb = openDatabase(dualStateDir);
+    const tunnelEnr = new ExternalReviewerEnrollmentStore(tunnelEnrDb).create({
+      ownerPrincipalId: "owner-1",
+      reviewerPrincipalId: "tunnel-reviewer",
+      connectorIdentity: "tunnel-reviewer",
+      provider: "chatgpt",
+      transport: "scheduled_pull",
+      allowedWorkspaceIds: ["ws-http-1"],
+      capabilities: ["claim_review", "inspect_snapshot", "submit_verdict"],
+    });
+    tunnelEnrDb.close();
+
+    const trustedInit = await postJson(
+      ownerUrl,
+      {
+        jsonrpc: "2.0",
+        id: 30,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "chatgpt-existing-tunnel", version: "1.0" } },
+      },
+      { "x-kontrol-tunnel-reviewer": "tunnel-secret-test-1234" },
+    );
+    assert.equal(trustedInit.status, 200);
+    const trustedSessionId = trustedInit.headers.get("mcp-session-id");
+    assert.ok(trustedSessionId);
+
+    const trustedClaim = await postJson(
+      ownerUrl,
+      { jsonrpc: "2.0", id: 31, method: "tools/call", params: { name: "claim_next_review", arguments: {} } },
+      { "x-kontrol-tunnel-reviewer": "tunnel-secret-test-1234", "mcp-session-id": trustedSessionId },
+    );
+    assert.equal(trustedClaim.status, 200);
+    assert.equal(
+      Boolean((trustedClaim.json?.result as { isError?: boolean })?.isError),
+      false,
+      `Trusted tunnel connector with active enrollment MUST execute claim_next_review without custom header (got ${trustedClaim.text})`,
+    );
+
+    // Attempting to impersonate another enrollment via tool args MUST be rejected!
+    const trustedImpersonate = await postJson(
+      ownerUrl,
+      {
+        jsonrpc: "2.0",
+        id: 32,
+        method: "tools/call",
+        params: { name: "claim_next_review", arguments: { enrollmentId: liveEnr.enrollment.id } },
+      },
+      { "x-kontrol-tunnel-reviewer": "tunnel-secret-test-1234", "mcp-session-id": trustedSessionId },
+    );
+    assert.equal(
+      Boolean((trustedImpersonate.json?.result as { isError?: boolean })?.isError),
+      true,
+      "Trusted tunnel connector MUST NOT impersonate another enrollment via tool arguments",
+    );
+
+    // Trusted tunnel connector retains existing operator governance capabilities!
+    const trustedListEnr = await postJson(
+      ownerUrl,
+      { jsonrpc: "2.0", id: 33, method: "tools/call", params: { name: "list_external_reviewers", arguments: {} } },
+      { "x-kontrol-tunnel-reviewer": "tunnel-secret-test-1234", "mcp-session-id": trustedSessionId },
+    );
+    assert.equal(trustedListEnr.status, 200);
+    assert.equal(
+      Boolean((trustedListEnr.json?.result as { isError?: boolean })?.isError),
+      false,
+      "Trusted tunnel connector must retain operator governance tools",
+    );
+
+    // Revoking the tunnel enrollment immediately blocks subsequent claim_next_review!
+    const revokeTunnelDb = openDatabase(dualStateDir);
+    new ExternalReviewerEnrollmentStore(revokeTunnelDb).revoke(tunnelEnr.id);
+    revokeTunnelDb.close();
+
+    const trustedClaimAfterRevoke = await postJson(
+      ownerUrl,
+      { jsonrpc: "2.0", id: 34, method: "tools/call", params: { name: "claim_next_review", arguments: {} } },
+      { "x-kontrol-tunnel-reviewer": "tunnel-secret-test-1234", "mcp-session-id": trustedSessionId },
+    );
+    assert.equal(
+      Boolean((trustedClaimAfterRevoke.json?.result as { isError?: boolean })?.isError),
+      true,
+      `Revoking trusted tunnel enrollment MUST immediately block claim_next_review (got ${trustedClaimAfterRevoke.text})`,
+    );
+
+    // (h) Path-prefixed OAuth resource URL preservation (e.g. Ocliv /r/<pub_id>)
+    assert.equal(
+      resolveMcpResourceUrl("https://bamnlabs.duckdns.org/r/AeKeMjLOjWI08UM2aM6Luw").href,
+      "https://bamnlabs.duckdns.org/r/AeKeMjLOjWI08UM2aM6Luw/mcp",
+    );
+    assert.equal(
+      resolveMcpResourceUrl("https://kontrol.example.test").href,
+      "https://kontrol.example.test/mcp",
+    );
+    const prefixedDerived = deriveAuth({
+      ...dualConfig,
+      publicBaseUrl: "https://bamnlabs.duckdns.org/r/AeKeMjLOjWI08UM2aM6Luw",
+    });
+    assert.equal(
+      prefixedDerived.resourceServerUrl?.href,
+      "https://bamnlabs.duckdns.org/r/AeKeMjLOjWI08UM2aM6Luw/mcp",
+      "deriveAuth must preserve Ocliv path prefix in OAuth resourceServerUrl",
     );
   } finally {
     await new Promise<void>((r) => ownerHttp.close(() => r()));

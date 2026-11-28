@@ -645,7 +645,34 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
         effectiveMcpProfile: "external_invocation_reviewer" as const,
       };
     }
-    if (!requestedEnrollmentId || !effectivePrincipalId || !deps.db || workerClaims || participantAuthError === "conflicting_auth_headers") {
+    if (!requestedEnrollmentId) {
+      // K-WAKE-MULTI-INGRESS: For an authenticated trusted tunnel-reviewer
+      // connector (e.g., existing ChatGPT OpenAI tunnel) that cannot dynamically
+      // inject x-kontrol-external-enrollment-id, bind an owner-authorized active
+      // enrollment matching (effectivePrincipalId, effectiveConnectorIdentity)
+      // when unambiguous (exactly 1 active unexpired enrollment). Preserves the
+      // trusted connector's existing operator profile while enforcing full
+      // server-side enrollment authorization on every invocation operation.
+      if (
+        verifiedTunnelReviewer
+        && !verifiedWebUiReviewer
+        && !workerClaims
+        && !authenticatedParticipant
+        && participantAuthError !== "conflicting_auth_headers"
+        && effectivePrincipalId
+        && deps.db
+      ) {
+        const active = new ExternalReviewerEnrollmentStore(deps.db).listActiveForReviewer(
+          effectivePrincipalId,
+          effectiveConnectorIdentity,
+        );
+        if (active.length === 1) {
+          return { externalEnrollmentId: active[0]!.id };
+        }
+      }
+      return {};
+    }
+    if (!effectivePrincipalId || !deps.db || workerClaims || participantAuthError === "conflicting_auth_headers") {
       return {};
     }
     const authz = new ExternalReviewerEnrollmentStore(deps.db).authorize({

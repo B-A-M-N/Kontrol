@@ -140,11 +140,22 @@ ${hiddenFields}
 </html>`;
 }
 
-function clientAllowedScopes(client: OAuthClientInformationFull, supported: string[]): string[] {
+function clientAllowedScopes(client: OAuthClientInformationFull, supported: string[]): {
+  declared: boolean;
+  allowed: string[];
+  defaultScopes: string[];
+} {
   const raw = typeof client.scope === "string" ? client.scope.trim() : "";
-  if (!raw) return supported;
+  if (!raw) {
+    // Omitted registration scope metadata must NOT silently default to every
+    // server-supported scope; default only to the primary scope unless the
+    // client explicitly requests (and the owner explicitly approves) others.
+    const primary = supported[0] ? [supported[0]] : [];
+    return { declared: false, allowed: supported, defaultScopes: primary };
+  }
   const declared = raw.split(/\s+/).filter(Boolean);
-  return declared.filter((scope) => supported.includes(scope));
+  const intersection = declared.filter((scope) => supported.includes(scope));
+  return { declared: true, allowed: intersection, defaultScopes: intersection };
 }
 
 function requestedScopesAllowed(requested: string[], allowed: string[]): boolean {
@@ -292,12 +303,12 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     if (!params.resource || !checkResourceAllowed({ requestedResource: params.resource, configuredResource: this.resourceServerUrl })) {
       throw new InvalidRequestError("Invalid or missing OAuth resource");
     }
-    const allowedScopes = clientAllowedScopes(client, this.config.scopes);
-    if (allowedScopes.length === 0) {
+    const clientPolicy = clientAllowedScopes(client, this.config.scopes);
+    if (clientPolicy.allowed.length === 0) {
       throw new InvalidRequestError("Client has no authorized scopes on this server");
     }
-    const effectiveScopes = params.scopes && params.scopes.length > 0 ? params.scopes : allowedScopes;
-    if (!requestedScopesAllowed(effectiveScopes, allowedScopes)) {
+    const effectiveScopes = params.scopes && params.scopes.length > 0 ? params.scopes : clientPolicy.defaultScopes;
+    if (effectiveScopes.length === 0 || !requestedScopesAllowed(effectiveScopes, clientPolicy.allowed)) {
       throw new InvalidRequestError("Requested scope is not authorized for this client");
     }
 
@@ -350,12 +361,25 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }
     this.clearFailures(failureKey, domain);
 
+    // Owner may explicitly narrow the granted scopes during approval via
+    // `authorized_scopes` (space-delimited); granted scopes MUST be a non-empty
+    // subset of effectiveScopes (which is already within clientPolicy.allowed).
+    const rawOwnerScopes = typeof res.req.body?.authorized_scopes === "string"
+      ? res.req.body.authorized_scopes.trim()
+      : "";
+    const ownerGrantedScopes = rawOwnerScopes
+      ? rawOwnerScopes.split(/\s+/).filter(Boolean)
+      : effectiveScopes;
+    if (ownerGrantedScopes.length === 0 || !requestedScopesAllowed(ownerGrantedScopes, effectiveScopes)) {
+      throw new InvalidRequestError("Owner-authorized scopes must be a non-empty subset of requested scopes");
+    }
+
     // Purge expired codes and enforce the outstanding-code cap before adding.
     this.purgeExpiredCodes();
     const code = `code-${randomUUID()}`;
     this.codes.set(code, {
       clientId: client.client_id,
-      params: { ...params, scopes: effectiveScopes },
+      params: { ...params, scopes: ownerGrantedScopes },
       expiresAtMs: Date.now() + CODE_TTL_MS,
     });
 
@@ -389,9 +413,9 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }
 
     this.codes.delete(authorizationCode);
-    const allowedScopes = clientAllowedScopes(client, this.config.scopes);
-    const grantScopes = record.params.scopes && record.params.scopes.length > 0 ? record.params.scopes : allowedScopes;
-    if (!requestedScopesAllowed(grantScopes, allowedScopes)) {
+    const clientPolicy = clientAllowedScopes(client, this.config.scopes);
+    const grantScopes = record.params.scopes && record.params.scopes.length > 0 ? record.params.scopes : clientPolicy.defaultScopes;
+    if (grantScopes.length === 0 || !requestedScopesAllowed(grantScopes, clientPolicy.allowed)) {
       throw new InvalidGrantError("Authorized scope is no longer permitted for this client");
     }
     return this.issueTokens(client.client_id, grantScopes, record.params.resource);
