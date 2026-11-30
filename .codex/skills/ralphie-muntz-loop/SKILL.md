@@ -1,7 +1,7 @@
 ---
 name: ralphie-muntz-loop
 description: Event-driven review rendezvous for Kontrol ACP — the CLI agent submits work to WebUI, blocks until feedback arrives, then continues. Replaces polling with a deterministic wake-up. Use when working with Kontrol work sessions, WebUI review loops, or ACP review feedback.
-version: 0.1.0
+version: 0.2.0
 ---
 
 # Ralphie Muntz Loop
@@ -65,6 +65,25 @@ CLI Agent                          Kontrol Server                    WebUI (Huma
 | `get_work_result` | Principal-scoped read-only result projection; re-read after reconnect instead of redispatching |
 | `await_work_session_events` | Event-driven wait for session events (session-read scoped) |
 | `cancel_work_session` | Abandon a session |
+
+## Which workflow is this?
+
+Distinguish the six Kontrol execution surfaces before entering the loop:
+
+| Surface | Worker role | Entry |
+|---|---|---|
+| Direct reviewer inspection | none — reviewer works directly in the workspace | `open_workspace` + inspection tools; no dispatch |
+| Delegated worker execution | dispatched worker, plain task | `submit_to_coding_agent` (reviewer) → this loop |
+| Mission-governed work | dispatched worker under a mission contract | `begin_supervised_work` / `missionContract` — completion predicate is the mission, not this loop |
+| Native ACP continuation | existing ACP run continues in-session | continuation reload binds the exact provider session; fails closed if unsupported |
+| External participant continuation | enrolled participant claims a task | participant claim + execution generation + lease renewal; reviewer independence still enforced |
+| Automated browser reviewer settlement | reviewer side is a browser turn | delivery identity fixed by the wake prompt; settle only via `provide_review_feedback` with the exact `deliveryId` |
+
+Interactive MCP Apps review (the human reviewing inside the current host conversation) is the default reviewer surface for dispatched work. If you were dispatched into an existing work session, keep using it: never create a duplicate session for an already-assigned task.
+
+## Recovery authority is durable state, not conversation
+
+After any timeout, disconnect, or reconnect, the durable session state — `get_work_session`, `get_work_result`, `list_pending_reviews`, `await_work_session_events` — is the only recovery authority. Never act on a previous conversational claim ("I already submitted", "it was approved earlier"): re-read the session. A response delay or dropped connection is not a rejection, and the reviewer never reduplicates a dispatched task because a connection disconnected; the reviewer re-reads state too.
 
 ## Agent Instructions
 

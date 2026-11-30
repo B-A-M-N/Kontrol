@@ -1,36 +1,45 @@
 ---
 name: kontrol-acp-harness
-description: Healthy role=agent dispatch for Hermes, Muse Code, MuseFI, and OpenMuse through Kontrol ACP. Use when delegating bounded work to a registered coding-agent harness, checking harness health, or diagnosing dispatch failures.
-version: 0.2.0
+description: Healthy role=agent dispatch through Kontrol ACP. Use when delegating bounded work to a registered coding-agent harness, checking harness health, or diagnosing dispatch failures. Works with any registered ACP worker (Codex, Hermes, Crush, Muse, and compatible adapters).
+version: 0.3.0
 ---
 
 # Kontrol ACP Harness
 
-Dispatch bounded work to independent ACP worker harnesses. `webui` is a reviewer and is never dispatchable. Hermes, Muse Code, MuseFI, and OpenMuse are independent workers with independent identities — never aliases for one session, process, port, credential, or adapter.
+Dispatch bounded work to independent ACP worker harnesses. `webui` is a reviewer and is never dispatchable. Registered workers are independent agents with independent identities — never aliases for one session, process, port, credential, or adapter. Harness registration and selection are dynamic: the registry defines which workers exist right now, and the skill does not enumerate a fixed set as the primary abstraction.
 
 ## Dispatch precondition (every time)
 
-1. Call `discover_agents` first.
+1. Call `discover_agents` first. Its result is the only authoritative inventory of currently registered, healthy, `role: "agent"` workers.
 2. Dispatch only to a currently `dispatchable`, healthy `role: "agent"` peer.
-3. Dispatch explicitly by `agentName`. A task requested for MuseFI must never silently run on OpenMuse, Muse Code, or Hermes, and vice versa.
-4. If no healthy worker is available, return to direct workspace work. Do not try an alternate ACP path, and do not treat absence as proof of anything. Never claim an adapter (including Musefi/OpenMuse) is available without a successful `discover_agents` result showing it `dispatchable`.
+3. If the user or review context names a specific worker, honor it exactly — never silently substitute another adapter. If it is not healthy and dispatchable, report that and stop or fall back per `dispatchIntent`.
+4. If no specific worker is requested, prefer the platform-native registered harness, then any healthy `role: "agent"` ACP adapter.
+5. Registration is not success until the adapter is reachable, authenticated, and able to negotiate the required ACP interface. A registered-but-unavailable worker is reported as such, never dispatched into.
 
-## The four profiles
+Availability is not qualification. A worker being `dispatchable` proves transport health, not operational qualification: real provider-backed completion is demonstrated by a completed, independently observed delegated task, not by a `--check`, an HTTP probe, or a synthetic smoke.
 
-| Profile | Transport | Notes |
-|---------|-----------|-------|
-| Hermes | Native ACP adapter (`acp-hermes-native-adapter`) | Ordinary delegation uses worker/run identity plus a valid workspace mutation lease. Signed execution grants apply only to the restricted modes: read-only audit and bounded-file-write execution. |
-| Muse Code | Generic stdio duplex adapter, `muse acp`, ACP v1 | Requires the experimental gate in the launched agent environment. Default to ACP v1; never send ACP v2 methods unless negotiated. |
-| MuseFI | Separately configured adapter instance (`musefi acp`, ACP v1) | A wrapper around the same Muse binary with isolated config/session persistence (`~/.config/muse-fi`). Verify the actual executable and route belong to the MuseFI profile, not standard Muse Code. |
-| OpenMuse | Separately configured adapter instance (`openmuse acp`, ACP v1) | Isolated wrapper/profile (`~/.config/muse-open`, separate identity/session/config from MuseFI). Restricted to OpenRouter free and stealth models only — no paid route, no paid fallback. Never present OpenMuse as paid-capable. |
+## Worker selection (submit_to_coding_agent)
 
-Registration is not success until the adapter is reachable, authenticated, and able to negotiate the required ACP interface. A profile may be registered but unavailable — report that distinction visibly instead of dispatching into it.
+`submit_to_coding_agent` is the primary dispatch tool:
 
-## Result retrieval, events, and reconnection
+- `agentName` is **optional**. When supplied it is honored exactly — an unavailable explicitly-named worker with `required_delegate` fails, it never falls back to another adapter. When omitted, the server's routing policy prefers the platform-native harness, then any healthy `role: "agent"` peer.
+- `dispatchIntent` distinguishes `optional_assist` (delegation is helpful; direct workspace work is an acceptable fallback when nothing is available) from `required_delegate` (delegation is required; unavailability is a visible error, not a silent fallback).
+- `call_acp_agent` requires an explicit `agentName` and is the bounded legacy path; prefer `submit_to_coding_agent` for new dispatches.
 
-- After dispatch, monitor with `await_work_session_events` (event-driven wait; `requireWorkSessionRead`-scoped) instead of polling.
-- Retrieve the durable outcome with `get_work_result` (read-only projection: run/dispatch attempt, submissions/feedback, agent messages, event tail, lease). It never dispatches, mutates, or releases a lease, and `includePatch` is opt-in.
-- `get_work_result` is principal-scoped and survives reconnect: after an MCP reconnect, re-read the same work session with `get_work_result` rather than redispatching. Never redispatch uncertain accepted work.
+Actual capabilities come from the worker's registration (`discover_agents` output) and successful runtime negotiation — never from the skill text or the worker's own claims.
+
+## Dispatch result semantics
+
+- Distinguish dispatch acceptance, worker start/stop outcome, and reviewer approval: three separate lifecycle events. A rejected pre-spawn attempt or a failed worker never reports `workerCompleted: true`.
+- Statuses: `unavailable` (no healthy worker; `optional_assist` returns a fallback notice, `required_delegate` errors), `failed`, `uncertain` (never redispatch uncertain accepted work), or dispatched.
+- Identical retries return the existing dispatch receipt; a retry with changed payload is a conflict. Use bounded retry with backoff for transient transport failures only; terminal authorization failures are not retried.
+- Record the last failure category (timeout, spawn failure, protocol refusal, provider authentication, missing stop reason) with the run identity.
+
+## Monitoring, results, and reconnection
+
+- After dispatch, monitor with `await_work_session_events` (event-driven wait, session-read scoped) instead of polling.
+- Retrieve the durable outcome with `get_work_result` (read-only projection: run/dispatch attempt, submissions/feedback, agent messages, event tail, lease). It never dispatches, mutates, or releases a lease; `includePatch` is opt-in.
+- `get_work_result` is principal-scoped and survives reconnect: after an MCP reconnect, re-read the same work session rather than redispatching.
 - Reviewer→worker messaging: `post_reviewer_message` (reviewer-only) posts a durable message + event and fails closed on terminal sessions. A durable note does not resume a worker parked on `await_agent_reply` — that needs a reply (`resolve_agent_message`) or review-feedback continuation.
 
 ## Session continuity
@@ -39,16 +48,13 @@ ACP provider sessions bind durably to the work session, selected agent, workspac
 
 Only `end_turn` counts as successful completion. Cancellation, refusal, limits, missing stop reasons, and unknown outcomes do not.
 
-## Failure diagnosis and bounded retry
+## Optional harness troubleshooting notes
 
-- Identical retries return the existing dispatch receipt; a retry with changed payload is a conflict. Never redispatch uncertain accepted work.
-- Distinguish dispatch acceptance, worker start/stop outcome, and reviewer approval — they are separate lifecycle events. A rejected pre-spawn attempt or a failed worker never reports `workerCompleted: true`.
-- Use bounded retry with backoff and jitter for transient transport failures. Terminal authorization failures are not retried; no unlimited reconnect loops.
-- Record the last failure category (timeout, spawn failure, protocol refusal, provider authentication, missing stop reason) with the run identity.
+These are troubleshooting references, not the principal workflow. The registry, not this list, defines current workers.
 
-## Live proof vs mock evidence
-
-A healthy HTTP endpoint, a successful `--check`, or a synthetic adapter smoke proves transport only — never real inference. Marking a profile functional requires at least one real provider-backed delegated task, completed and independently observed end to end.
+- **Hermes** — native ACP adapter (`acp-hermes-native-adapter`). Ordinary delegation uses worker/run identity plus a valid workspace mutation lease; signed execution grants apply only to read-only audit and bounded-file-write execution modes.
+- **Generic stdio ACP workers** (Muse Code and similar) — stdio duplex adapter, ACP v1. Default to ACP v1; never send ACP v2 methods unless negotiated.
+- **Isolated adapter instances** (MuseFI, OpenMuse — separately configured wrappers around a shared binary) — verify the actual executable and route belong to the isolated profile, not the base configuration. OpenMuse is restricted to OpenRouter free and stealth models only; never present it as paid-capable.
 
 ## Authority boundaries (do not cross these)
 
@@ -58,7 +64,7 @@ A healthy HTTP endpoint, a successful `--check`, or a synthetic adapter smoke pr
 
 ## When to Use This Skill
 
-- Delegating a bounded task to Hermes, Muse Code, MuseFI, or OpenMuse
-- Checking whether a harness is registered, healthy, and dispatchable
+- Delegating a bounded task to any registered ACP harness
+- Checking whether a worker is registered, healthy, and dispatchable
 - Diagnosing a failed, refused, or uncertain dispatch
-- Distinguishing live provider qualification from synthetic smoke
+- Distinguishing worker availability from operational qualification

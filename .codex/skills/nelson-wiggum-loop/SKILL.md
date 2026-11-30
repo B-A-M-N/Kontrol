@@ -1,7 +1,7 @@
 ---
 name: nelson-wiggum-loop
 description: Reviewer-side Kontrol review rendezvous. Use for direct WebUI review or explicitly delegated bounded worker assistance.
-version: 0.2.0
+version: 0.3.0
 ---
 
 # Nelson Wiggum Loop
@@ -15,13 +15,29 @@ via `provide_review_feedback` with verdict `approve`.
 
 **No polling. No busy loops. The WebUI's "A-okay" is the single completion criterion.**
 
+## Which workflow is this?
+
+Distinguish the review surfaces before acting:
+
+| Surface | Reviewer action |
+|---|---|
+| Direct reviewer inspection | Inspect and edit directly in the workspace; no dispatch, no loop |
+| Delegated worker execution | `submit_to_coding_agent` (bounded task); this loop is the transport |
+| Mission-governed work | Mission contract defines the completion predicate; verdicts still commit through review authority |
+| Native ACP continuation | Continue the existing provider session; never start a replacement conversation |
+| External participant continuation | Participants claim tasks with execution generations and leases; reviewer independence stays server-enforced |
+| Automated browser reviewer settlement | A browser turn carries the review packet; commit the verdict with `provide_review_feedback` using the exact `deliveryId` — prose never settles |
+| Interactive MCP Apps review | Human reviews in the current host conversation; the feedback form is the settlement surface |
+
+Never reduplicate a dispatched task because a connection disconnected or a response was delayed. Durable session state — `get_work_result`, `list_pending_reviews`, `await_work_session_events`, the route/thread stores — is the recovery authority, not a previous conversational claim. After any reconnect, re-read before re-dispatching.
+
 ## Topology (registry roles)
 
 The agent registry makes the split explicit:
 
 | Name | Role | Meaning |
 |------|------|---------|
-| worker agent | `agent` | The worker: Hermes, Muse Code, MuseFI, OpenMuse, a CLI coding agent, or a PTY-backed worker. Registers at runtime via `POST /acp/agents/register`. Executes tasks, submits work for review. Dispatch only a currently `dispatchable` healthy `role: "agent"` peer returned by `discover_agents`; never reroute a task requested for one worker type to another. OpenMuse is restricted to OpenRouter free/stealth models only; never claim any adapter is available without `discover_agents` showing it `dispatchable`. |
+| worker agent | `agent` | The worker: any registered ACP harness (Codex, Hermes, Crush, Muse, or a compatible adapter), a CLI coding agent, or a PTY-backed worker. Registers at runtime via `POST /acp/agents/register`. Executes tasks, submits work for review. Dispatch only a currently `dispatchable` healthy `role: "agent"` peer returned by `discover_agents`; honor an explicitly requested worker exactly and never reroute to another. Availability is not qualification — `discover_agents` proves transport health only. |
 | `webui` | `reviewer` | The reviewer. Seeded by Kontrol as a well-known reviewer entry and the only signer of "A-okay". |
 
 Kontrol is the **broker** that hosts the WebUI's reviewer tool
