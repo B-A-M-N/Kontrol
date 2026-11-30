@@ -194,6 +194,11 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 151, name: "external-reviewer-egress-policy-sha-and-mandatory-manifest" },
       { version: 152, name: "external-execution-observations-table" },
       { version: 153, name: "external-observation-claim-and-dispatch-authority" },
+      { version: 154, name: "approval-presentation-recovery-and-surface-evidence" },
+      { version: 155, name: "approval-surface-evidence-scoping" },
+      { version: 156, name: "review-route-takeover-audit" },
+      { version: 157, name: "reviewer-invocation-replacement-obligations" },
+      { version: 158, name: "approval-presentation-revision" },
     ]);
   } finally {
     database.close();

@@ -99,6 +99,10 @@ try {
       KONTROL_HOST: "127.0.0.1",
       KONTROL_ALLOWED_HOSTS: "127.0.0.1,localhost",
       KONTROL_OAUTH_OWNER_TOKEN: "r6-exact-owner-token-secret",
+      // K-WAKE-MI-004: the scope-ceiling policy verifies tokens against the
+      // server's admissible scopes; this fixture exercises kontrol:owner
+      // authority, so declare the full set the server accepts.
+      KONTROL_OAUTH_SCOPES: "kontrol,kontrol:owner,kontrol:review",
       KONTROL_ACP_AGENT_SECRET: "a".repeat(64),
       KONTROL_ACP_REVIEWER_SECRET: "b".repeat(64),
       KONTROL_ACP_ADAPTER_SECRET: "c".repeat(64),
@@ -126,6 +130,10 @@ try {
       const registeredClient = await oauthStore.registerClient({
         client_name: "R6 OAuth Test Client",
         redirect_uris: ["http://127.0.0.1/callback"],
+        // K-WAKE-MI-004: a token's scopes must be within its client's durable
+        // scope ceiling. This fixture mints owner/reviewer authority tokens
+        // directly, so the client declares the full ceiling they use.
+        scope: "kontrol kontrol:owner kontrol:review",
       }, ["127.0.0.1"]);
       const futureExp = Math.floor(Date.now() / 1000) + 3600;
       const mint = (raw: string, scopes: string[]) => {
