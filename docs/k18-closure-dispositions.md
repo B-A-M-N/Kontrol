@@ -64,10 +64,17 @@ HEAD: `5cd11c180f` on `fix/workspace-approval-visibility` (commits `11481f76`, `
 - Reviewer-invocation suites: dispatch recovery, production composition, send-boundary, route replacement, dispatcher retry scheduling, workflow atomicity, http-ingress-and-events, reviewer-invocation, round10–13: PASS.
 - Approval suites: recovery-pages, surface-recovery, transport-lifecycle, card-delivery, ask-lifecycle, approval-center, approval-status, owner-fallback, e2e: PASS.
 - Plugin: `plugin-tool-contract.test.mjs` 15/15 PASS; deterministic package build (stable `archiveSha256` across runs), version 1.1.0.
-- Release code gate (`npm run gate:beta:code`): running at report time on frozen HEAD `5cd11c180f`; result to be recorded when it completes.
+- Release code gate (`npm run gate:beta:code`): **QUALIFIED** — all 14 phases passed on frozen HEAD `6fe8a7ae5e` (clean tree, dirty=0), immutable candidate `a5f393f689982d1d`: clean-checkout, scheduled-control-plane-lifecycle, scheduled-bundled-adapter-confinement, bundled-adapter-grant-and-receipt, bundled-adapter-crash-recovery, runtime-suite, package-install, immutable-candidate-build, candidate-module-closure, candidate-isolated-boot, installed-product-uat, fault-matrix, fault-matrix-evidence, candidate-source-identity.
+
+## Gate-exposed pre-existing defects fixed during closure
+
+Two latent failures surfaced only when the full `test:unit` chain ran inside the gate; both predate this session's work:
+
+1. Architecture guardrails ratchets (exposed in gate run 2): `participants/governance-authority.ts` (139 > 120) and `review-browser/browser-health-projector.ts` (232 > 210) — decomposed into `participants/trusted-operator.ts` and `review-browser/redacted-health-projection.ts` with re-exports (commit `9733b0afd0`).
+2. K-WAKE-MI-004 OAuth scope ceilings vs stale fixtures (exposed in gate run 2): `round6` and `round11` fixtures minted `kontrol:owner`/`kontrol:admin` tokens against clients with no declared ceiling, correctly rejected by `verifyAccessToken`. Fixtures updated to declare the ceiling and admissible server scopes (commits `0d9574cb88`, `6fe8a7ae5e`). The product invariant was correct; only fixtures were stale.
+3. `oauth-store.test.ts` expected-migration list ended at 153 (gate run 1); extended through 158 (commit `0d9574cb88`).
 
 ## Externally blocked / not claimable
 
 - Live external-host qualification (K-009/K-010, real ChatGPT catalog attestation, MCP-Events real provider pickup): unverified — requires the live provider, not reproducible from source evidence. Not claimed.
-- `round11-production-authority.test.ts` fails at the owner-OAuth initialize step (`401 !== 200` at line 575) identically on clean HEAD — PRE-EXISTING, unrelated to K18 changes; not fixed.
-- Earlier gate run failed only `runtime-suite` (transient: stale `runtime-receipts.test.ts` message assertion, since fixed and the suite re-run PASS) and `candidate-source-identity` (dirty tree at the time; tree now clean at `5cd11c180f`).
+- Earlier gate runs: run 1 failed `runtime-suite` (stale `runtime-receipts.test.ts` message assertion — fixed, suite re-run PASS) and `candidate-source-identity` (report file dirtying the tree); run 2 failed `runtime-suite` (ratchets + scope-ceiling fixtures, both fixed above); final run on `6fe8a7ae5e` fully QUALIFIED.
