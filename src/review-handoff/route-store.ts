@@ -9,7 +9,8 @@ import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-r
 import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
 import { isActionableReviewerContext } from "../review-routing/defaults.js";
 import { closeReviewAuthorityForTerminalSession } from "../review-routing/terminal-cleanup.js";
-import { recordReplacementObligation } from "../reviewer-invocation/replacement-materialization.js";
+import { recordReplacementObligation, recordReplacementObligationWithDispatch } from "../reviewer-invocation/replacement-materialization.js";
+import type { DispatchOutbox } from "../dispatch-outbox.js";
 import {
   deriveContextPolicyFromRouteMode,
   deriveInvocationMode,
@@ -278,6 +279,10 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
   onEvent?: RouteStoreEventSink;
   installationId?: string;
   providers?: Pick<WebUiProviderRegistry, "getCapabilities">;
+  /** K19-007: the real dispatch outbox — when present, replacement
+   * obligations are persisted together with their dedicated
+   * reviewer.replacement.ready dispatch event in the same transaction. */
+  dispatchOutbox?: DispatchOutbox;
 } = {}): ReviewRouteStore {
   const emit = options.onEvent;
   const providers = options.providers ?? createDefaultWebUiProviderRegistry();
@@ -709,25 +714,43 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
           }
         }
         if (changesGeneration) {
-          // K18-009: the pending-submission replacement obligation is written
+          // K18-009: the pending-submission replacement obligations are written
           // INSIDE this same transaction (before supersession touches the
-          // invocations), so a live route replacement can never leave the
+          // invocations), so a live route replacement can never leave a
           // pending submission without an actionable replacement — startup
           // recovery is only the interrupted-obligation backstop.
+          // K19-008: EVERY nonterminal invocation under the superseded epoch
+          // gets its own replacement obligation — one takeover disposition
+          // never silently discards unrelated active executions. The
+          // per-protocol lifecycle rules live in the materialization service;
+          // route DISABLEMENT (no new epoch) never creates obligations that
+          // would keep trying to materialize work under an inactive route.
           const supersedingInvocations = database.sqlite.prepare(`
             select id from reviewer_invocations
              where route_id = ? and route_epoch <= ?
                and state not in ('settled', 'superseded', 'cancelled', 'expired')
-             limit 1
           `).all(existing.id, existing.routeEpoch) as Array<{ id: string }>;
           const nextEpoch = existing.routeEpoch + 1;
           for (const invocationRow of supersedingInvocations) {
-            recordReplacementObligation(database, {
-              routeId: existing.id,
-              newRouteEpoch: nextEpoch,
-              workSessionId: existing.workSessionId,
-              supersededInvocationId: invocationRow.id,
-            });
+            // K19-007: obligation + dedicated reviewer.replacement.ready
+            // dispatch event in ONE transaction when the outbox is available;
+            // startup-recovery callers without the outbox persist the
+            // obligation alone (the recovery backstop re-drives it).
+            if (options.dispatchOutbox) {
+              recordReplacementObligationWithDispatch(database, options.dispatchOutbox, {
+                routeId: existing.id,
+                newRouteEpoch: nextEpoch,
+                workSessionId: existing.workSessionId,
+                supersededInvocationId: invocationRow.id,
+              });
+            } else {
+              recordReplacementObligation(database, {
+                routeId: existing.id,
+                newRouteEpoch: nextEpoch,
+                workSessionId: existing.workSessionId,
+                supersededInvocationId: invocationRow.id,
+              });
+            }
           }
           supersedeRouteEpoch(existing.id, existing.routeEpoch, now);
           try {
@@ -939,6 +962,37 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
         }
         const existing = getHandoffBySubmission(input.workSessionId, input.submissionId, input.reviewEpoch);
         if (existing) {
+          // K19-005: a superseded handoff's authority is dead — returning it
+          // would silently reuse the old reviewer authority. The (submission,
+          // reviewEpoch) unique index permits exactly ONE handoff row per
+          // submission lifecycle, so the canonical replacement materializes
+          // the SAME row under the replacement route epoch: the submission,
+          // snapshot evidence, and diff digest are preserved verbatim; only
+          // the reviewer authority (route epoch, status, round) is replaced.
+          if (existing.status === "superseded") {
+            if (route.admittedReviewRounds >= route.maxReviewRounds) throw new Error("Review round limit reached.");
+            const now = new Date().toISOString();
+            const nextRound = route.admittedReviewRounds + 1;
+            const rematerialized = database.db.update(reviewHandoffs).set({
+              routeId: route.id,
+              routeEpoch: route.routeEpoch,
+              roundNumber: nextRound,
+              status: "ready",
+              revision: existing.revision + 1,
+            }).where(and(
+              eq(reviewHandoffs.id, existing.id),
+              eq(reviewHandoffs.revision, existing.revision),
+              eq(reviewHandoffs.status, "superseded"),
+            )).run();
+            if (rematerialized.changes !== 1) throw new Error("Superseded handoff rematerialization conflict.");
+            const routeUpdate = database.db.update(reviewRoutes).set({
+              admittedReviewRounds: nextRound,
+              revision: route.revision + 1,
+              updatedAt: now,
+            }).where(and(eq(reviewRoutes.id, route.id), eq(reviewRoutes.revision, route.revision), eq(reviewRoutes.admittedReviewRounds, route.admittedReviewRounds))).run();
+            if (routeUpdate.changes !== 1) throw new Error("Review route round admission conflict.");
+            return getHandoffBySubmission(input.workSessionId, input.submissionId, input.reviewEpoch)!;
+          }
           if (existing.snapshotKind !== input.snapshotKind || existing.snapshotRef !== input.snapshotRef || existing.diffSha256 !== input.diffSha256) {
             throw new Error("Review handoff idempotency conflict: submission identity is already bound to different snapshot content.");
           }

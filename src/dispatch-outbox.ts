@@ -82,6 +82,18 @@ export interface DispatchOutbox {
   resumeSuspendedDue(eventType: string, nowIso: string, limit?: number): number;
   /** K18-001: aggregate (invocation) IDs of due quota-blocked suspended rows. */
   dueQuotaBlockedAggregateIds(eventType: string, nowIso: string, limit?: number): string[];
+  /** K19-001: exact due quota-blocked rows (id + aggregateId) for atomic per-row recovery. */
+  dueQuotaBlockedRows(eventType: string, nowIso: string, limit?: number): Array<{ id: string; aggregateId: string }>;
+  /**
+   * K19-001: resume ONE exact outbox row inside the caller's transaction —
+   * the caller must invoke this within the same SQLite transaction as the
+   * invocation recovery so both sides commit or roll back together.
+   * Returns true only when this exact row was still suspended with a
+   * quota blocker and is now pending.
+   */
+  resumeSuspendedRowInTransaction(eventType: string, outboxId: string): boolean;
+  /** K19-001: reconcile terminal-aggregate quota rows out of the due set without resuming. */
+  reconcileTerminalQuotaRows(eventType: string, nowIso: string, limit?: number): number;
   /** Earliest eligibleAt among suspended rows for a reason prefix (ms). */
   earliestSuspendedEligibleAtMs(eventType: string, reasonPrefix: string): number | undefined;
 
@@ -412,6 +424,63 @@ export function createDispatchOutbox(
     return rows.map((row) => row.aggregate_id);
   }
 
+  /** K19-001: exact due quota-blocked rows for per-row atomic recovery. */
+  function dueQuotaBlockedRows(eventType: string, nowIso: string, limit = 50): Array<{ id: string; aggregateId: string }> {
+    const rows = database.sqlite.prepare(`
+      select id, aggregate_id as aggregateId from dispatch_outbox
+      where event_type = ? and status = 'suspended'
+        and available_at is not null and available_at <= ?
+        and substr(coalesce(last_error, ''), 1, ?) = ?
+      order by available_at asc limit ?
+    `).all(eventType, nowIso, "blocked_quota:".length, "blocked_quota:", limit) as Array<{ id: string; aggregateId: string }>;
+    return rows;
+  }
+
+  /**
+   * K19-001: resume ONE exact row, for use INSIDE the caller's transaction.
+   * Never selects "the next eligible row" — the caller binds the invocation
+   * recovery and THIS row in the same commit/rollback.
+   */
+  function resumeSuspendedRowInTransaction(eventType: string, outboxId: string): boolean {
+    const result = database.db.update(dispatchOutbox).set({
+      status: "pending", claimedBy: null, claimExpiresAt: null, claimToken: null,
+    }).where(and(
+      eq(dispatchOutbox.id, outboxId),
+      eq(dispatchOutbox.eventType, eventType),
+      eq(dispatchOutbox.status, "suspended"),
+      like(dispatchOutbox.lastError, "blocked_quota:%"),
+    )).run();
+    return result.changes > 0;
+  }
+
+  /**
+   * K19-001: quota rows whose aggregate invocation is TERMINAL must leave the
+   * due set — dead-letter them with a terminal note instead of resuming, so
+   * they cannot repeatedly obstruct other recovery. Bounded page.
+   */
+  function reconcileTerminalQuotaRows(eventType: string, nowIso: string, limit = 50): number {
+    const rows = dueQuotaBlockedRows(eventType, nowIso, limit);
+    let reconciled = 0;
+    for (const row of rows) {
+      const aggregate = database.sqlite.prepare(
+        "select state from reviewer_invocations where id = ?",
+      ).get(row.aggregateId) as { state?: string } | undefined;
+      if (!aggregate || !["settled", "superseded", "cancelled", "expired"].includes(aggregate.state ?? "")) {
+        continue;
+      }
+      const result = database.db.update(dispatchOutbox).set({
+        status: "dead_lettered",
+        lastError: `blocked_quota: aggregate_terminal (${aggregate.state})`,
+        claimToken: null,
+        claimedBy: null,
+        claimExpiresAt: null,
+        completedAt: nowIso,
+      }).where(and(eq(dispatchOutbox.id, row.id), eq(dispatchOutbox.status, "suspended"))).run();
+      if (result.changes > 0) reconciled++;
+    }
+    return reconciled;
+  }
+
   function earliestSuspendedEligibleAtMs(eventType: string, reasonPrefix: string): number | undefined {
     const rows = database.sqlite.prepare(`
       select available_at from dispatch_outbox
@@ -632,6 +701,9 @@ export function createDispatchOutbox(
     markSuspendedUntil,
     resumeSuspendedDue,
     dueQuotaBlockedAggregateIds,
+    dueQuotaBlockedRows,
+    resumeSuspendedRowInTransaction,
+    reconcileTerminalQuotaRows,
     earliestSuspendedEligibleAtMs,
     resumeSuspended,
     resumeSuspendedForProfileProvider,

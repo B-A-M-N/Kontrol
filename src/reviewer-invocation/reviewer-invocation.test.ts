@@ -549,6 +549,7 @@ try {
     db,
     invocations,
     dispatchOutbox,
+    qualificationMode: true,
     transports: {
       https_webhook: createHttpsWebhookTransport({
         endpointUrl: "https://hooks.example.com/routines/fire",
@@ -576,6 +577,7 @@ try {
     db,
     invocations,
     dispatchOutbox,
+    qualificationMode: true,
     transports: {
       https_webhook: createHttpsWebhookTransport({
         endpointUrl: "https://hooks.example.com/routines/fire",
@@ -817,6 +819,7 @@ try {
     db,
     outbox: dispatchOutbox,
     config: { stateDir, webhookAllowedHosts: ["hooks.example.com"] },
+    qualificationMode: true,
     extraTransports: {
       https_webhook: createHttpsWebhookTransport({
         endpointUrl: "https://hooks.example.com/trigger",

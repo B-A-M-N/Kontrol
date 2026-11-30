@@ -264,6 +264,124 @@ export function resolveRequiredQualificationKinds(options: {
 }
 
 /**
+ * K19-009: capability-SPECIFIC evidence requirements. Declaring
+ * `mcp-events`, `event-driven-review`, `provider-interchangeability`, or
+ * `cross-provider-continuation` maps to external_reviewer_round_trip, but a
+ * generic external-reviewer receipt must NOT satisfy all three. Each declared
+ * capability carries its own evidence predicate evaluated against the
+ * qualifying receipt's verified evidence.
+ */
+export interface ExternalReviewerCapabilityRequirement {
+  /** Transport the qualifying receipt must have used. */
+  transport?: "scheduled_pull" | "mcp_events" | "https_webhook" | "email_relay";
+  /** Receipt evidence must prove an event-triggered (not scheduled) pickup. */
+  requireEventTriggeredPickup?: boolean;
+  /** Receipt evidence must prove cross-provider replacement (both rounds on
+   * distinct provider installations under an authorized replacement). */
+  requireProviderReplacement?: boolean;
+}
+
+const CAPABILITY_EVIDENCE_REQUIREMENTS: Readonly<Record<string, ExternalReviewerCapabilityRequirement>> = {
+  "mcp-events": { transport: "mcp_events", requireEventTriggeredPickup: true },
+  "event-driven-review": { transport: "mcp_events", requireEventTriggeredPickup: true },
+  "event_driven_review": { transport: "mcp_events", requireEventTriggeredPickup: true },
+  "provider-interchangeability": { requireProviderReplacement: true },
+  "cross-provider-continuation": { requireProviderReplacement: true },
+  "cross_provider_continuation": { requireProviderReplacement: true },
+};
+
+/**
+ * Evaluate a qualifying external_reviewer_round_trip receipt's evidence
+ * against the capability-specific requirements. Returns a reason string when
+ * the evidence does NOT satisfy the declared capability, undefined otherwise.
+ */
+export function evaluateExternalReviewerCapabilityEvidence(
+  declaredCapabilities: readonly string[] | undefined,
+  receiptEvidenceJson: string,
+): string | undefined {
+  if (!declaredCapabilities || declaredCapabilities.length === 0) return undefined;
+  const requirements: ExternalReviewerCapabilityRequirement[] = [];
+  for (const raw of declaredCapabilities) {
+    const req = CAPABILITY_EVIDENCE_REQUIREMENTS[raw.trim().toLowerCase()];
+    if (req) requirements.push(req);
+  }
+  if (requirements.length === 0) return undefined;
+  let evidence: Record<string, unknown>;
+  try {
+    evidence = JSON.parse(receiptEvidenceJson) as Record<string, unknown>;
+  } catch {
+    return "receipt evidence is not parseable JSON; capability-specific predicates cannot be evaluated";
+  }
+  for (const req of requirements) {
+    if (req.transport && evidence.transport !== req.transport) {
+      return `declared capability requires transport "${req.transport}" but the qualifying receipt used "${String(evidence.transport ?? "unknown")}"`;
+    }
+    if (req.requireEventTriggeredPickup) {
+      const eventTriggered = evidence.eventTriggeredPickup === true
+        || (typeof evidence.invocationMode === "string" && evidence.invocationMode === "event_push");
+      if (!eventTriggered) {
+        return "declared event-driven capability requires event-triggered pickup evidence (eventTriggeredPickup=true or invocationMode=event_push); a scheduled-pull receipt does not qualify";
+      }
+    }
+    if (req.requireProviderReplacement) {
+      const replacement = evidence.crossProviderReplacement as Record<string, unknown> | undefined;
+      if (!replacement || typeof replacement !== "object") {
+        return "declared provider-interchangeability capability requires crossProviderReplacement evidence (two distinct installations + authorized replacement transaction); a single-provider receipt does not qualify";
+      }
+      for (const field of ["round1Provider", "round2Provider", "replacementTransactionId"]) {
+        if (typeof replacement[field] !== "string" || !(replacement[field] as string).trim()) {
+          return `declared provider-interchangeability capability requires crossProviderReplacement.${field}`;
+        }
+      }
+      if (replacement.round1Provider === replacement.round2Provider) {
+        return "cross-provider qualification requires two DISTINCT provider installations";
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * K19-013: surface-SPECIFIC human-control evidence. Declaring
+ * `workspace-app` (the specific surface) requires the qualifying
+ * workspace_app_human_control receipt's evidence to prove that surface's
+ * presentation lifecycle. Declaring only `human-control` accepts any
+ * presentation surface (owner CLI fallback, native provider approval
+ * interface, Workspace App) — the generic authorization lifecycle.
+ */
+export function evaluateHumanControlSurfaceEvidence(
+  declaredCapabilities: readonly string[] | undefined,
+  receiptEvidenceJson: string,
+): string | undefined {
+  if (!declaredCapabilities?.length) return undefined;
+  const declaresWorkspaceAppSurface = declaredCapabilities.some(
+    (c) => c.trim().toLowerCase() === "workspace-app"
+      || c.trim().toLowerCase() === "workspace_app_human_control",
+  );
+  if (!declaresWorkspaceAppSurface) return undefined;
+  let evidence: Record<string, unknown>;
+  try {
+    evidence = JSON.parse(receiptEvidenceJson) as Record<string, unknown>;
+  } catch {
+    return "workspace_app_human_control receipt evidence is not parseable; surface predicate cannot be evaluated";
+  }
+  const declared = typeof evidence.presentationSurface === "string"
+    ? evidence.presentationSurface.trim().toLowerCase()
+    : "workspace_app";
+  if (declared !== "workspace_app") {
+    return `deployment declares the Workspace App surface but the qualifying receipt presented through "${declared}"; that surface requires its own qualification`;
+  }
+  for (const phase of ["approveOnce", "deny"]) {
+    const entry = evidence[phase] as Record<string, unknown> | undefined;
+    if (!entry) continue;
+    if (entry.sawPresented !== true || entry.sawAcknowledged !== true) {
+      return `deployment declares the Workspace App surface; the qualifying receipt's ${phase} phase lacks Workspace App presentation lifecycle evidence (sawPresented/sawAcknowledged)`;
+    }
+  }
+  return undefined;
+}
+
+/**
  * Evaluate the operational qualification posture of a Kontrol deployment
  * against its exact build, tool surface, and subject fingerprints.
  *
@@ -654,6 +772,34 @@ export function evaluateOperationalQualification(
       });
 
       if (current) {
+        // K19-009: a current receipt qualifies the KIND, but capability-
+        // SPECIFIC predicates (mcp-events transport, cross-provider
+        // replacement, Workspace App presentation surface) must ALSO be
+        // satisfied by its verified evidence.
+        const capabilityGap = kind === "external_reviewer_round_trip"
+          ? evaluateExternalReviewerCapabilityEvidence(
+              input.requiredCapabilities,
+              current.evidenceJson,
+            )
+          : kind === "workspace_app_human_control"
+            ? evaluateHumanControlSurfaceEvidence(
+                input.requiredCapabilities,
+                current.evidenceJson,
+              )
+            : undefined;
+        if (capabilityGap && required) {
+          return {
+            kind,
+            required,
+            state: "stale",
+            availableToExecute,
+            expectedSubjectFingerprint,
+            ...(subjectMaterial ? { subjectMaterial } : {}),
+            receiptId: current.id,
+            reason: `receipt ${current.id} does not satisfy declared capability evidence: ${capabilityGap}`,
+            ...(externalReadiness ? { externalReadiness: { ...externalReadiness, externalHostVerified: true } } : {}),
+          };
+        }
         return {
           kind,
           required,

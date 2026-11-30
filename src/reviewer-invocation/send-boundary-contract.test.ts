@@ -70,6 +70,10 @@ try {
     capabilities: ["claim_review", "inspect_snapshot", "submit_verdict"],
   });
   // Webhook enrollments require an active transport config.
+  // K19-003: this fixture tests the TRANSPORT send boundary with a deliberately
+  // faulty adapter — the adapter code exists but the generic_webhook
+  // execution contract is unverified, so the broker runs in controlled
+  // qualification mode (the documented bypass) to reach the boundary checks.
   const t004Cfg = new ReviewerTransportConfigRegistry(db).register({
     ownerPrincipalId: "owner-t004",
     config: {
@@ -111,6 +115,7 @@ try {
       db,
       invocations,
       transports: { https_webhook: faulty },
+      qualificationMode: true,
     });
     const { invocation } = broker.enqueue({
       routeId: route.id,
@@ -152,6 +157,7 @@ try {
       db,
       invocations,
       transports: { https_webhook: conforming },
+      qualificationMode: true,
     });
     const { invocation } = broker.enqueue({
       routeId: route.id,

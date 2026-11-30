@@ -60,6 +60,10 @@ export function createReviewerInvocationDispatcher(deps: {
    */
   fetchImpl?: typeof fetch;
   onError?: (error: unknown) => void;
+  /** K19-003: controlled-qualification execution context for the inner
+   * broker — supplied only by an authoritative qualification harness,
+   * never from remote request data. Production leaves this undefined. */
+  qualificationMode?: boolean;
 }): ReviewerInvocationDispatcher {
   const enrollments = new ExternalReviewerEnrollmentStore(deps.db);
   const invocations = new ReviewerInvocationStore(deps.db);
@@ -194,6 +198,7 @@ export function createReviewerInvocationDispatcher(deps: {
     dispatchOutbox: deps.outbox,
     eventStore: deps.eventStore,
     resolveCredentialGeneration: (refId) => transportCredentials.getReference(refId)?.generation,
+    qualificationMode: deps.qualificationMode === true ? true : undefined,
     transports: {
       scheduled_pull: createScheduledPullTransport(),
       mcp_events: createMcpEventsTransport({ subscriptions }),
@@ -265,25 +270,27 @@ export function createReviewerInvocationDispatcher(deps: {
     // dispatch outcome (K18-001 broker split), never as a completed no-op.
     try {
       const nowIso = new Date().toISOString();
-      const dueInvocations = deps.outbox.dueQuotaBlockedAggregateIds?.(
+      // K19-001: reconcile terminal aggregates OUT of the due set first so
+      // they cannot obstruct recovery of live work.
+      deps.outbox.reconcileTerminalQuotaRows?.("reviewer.invocation.ready", nowIso);
+      // K19-001: EXACT per-row atomic recovery — the invocation CAS and its
+      // OWN outbox row commit or roll back together. No independent
+      // resumeSuspendedDue(limit=1) selection, so recovering invocation B
+      // can never resume invocation A's obligation.
+      const dueRows = deps.outbox.dueQuotaBlockedRows?.(
         "reviewer.invocation.ready",
         nowIso,
       ) ?? [];
-      for (const invocationId of dueInvocations) {
-        const recovered = invocations.recoverFromBlocker(invocationId, "blocked_quota", undefined);
-        if (recovered) {
-          // Invocation restored to pending: the outbox obligation is resumed
-          // for the same drain so the provider is actually retried.
-          deps.outbox.resumeSuspendedDue("reviewer.invocation.ready", nowIso, 1);
+      for (const row of dueRows) {
+        try {
+          invocations.recoverDueQuotaDispatch({
+            invocationId: row.aggregateId,
+            outboxId: row.id,
+            now: new Date(nowIso),
+          });
+        } catch (recoveryError) {
+          reportError(recoveryError);
         }
-        // When recovery fails (invocation expired/superseded/reconciled), the
-        // outbox row stays suspended; the broker's blocked/terminal outcome
-        // split will resolve it on the next claim without a false completion.
-      }
-      if (dueInvocations.length === 0) {
-        // Nothing canonically recoverable: still sweep rows whose aggregate
-        // is genuinely terminal so they do not linger (completed by broker).
-        deps.outbox.resumeSuspendedDue("reviewer.invocation.ready", nowIso);
       }
     } catch (error) {
       reportError(error);
@@ -312,22 +319,27 @@ export function createReviewerInvocationDispatcher(deps: {
         if (outcome.status === "accepted" || outcome.status === "dispatched" || outcome.status === "no_op_pull") {
           deps.outbox.markCompleted(claim);
         } else if (outcome.status === "blocked_quota") {
-          // K18-003: honor the provider's authoritative cooldown EXACTLY —
-          // bounded only by the invocation's absolute lifetime, never
-          // shortened. A cooldown beyond the invocation's remaining lifetime
-          // expires the invocation per its existing policy instead of
-          // scheduling a retry that can never happen.
+          // K18-003/K19-002: honor the provider's authoritative cooldown
+          // EXACTLY — bounded only by the invocation's OWN effective lifetime
+          // (earliest of pickup deadline and max lifetime), never shortened.
+          // A cooldown beyond the remaining lifetime does NOT advance the
+          // shared watchdog clock: the invocation is dispositioned with a
+          // distinct blocker and the ordinary watchdog expires it at the REAL
+          // current time — other providers' live work is never touched.
           const invocation = invocations.get(invocationId);
-          const invocationDeadlineMs = invocation?.pickupDeadlineAt
-            ? Date.parse(invocation.pickupDeadlineAt)
-            : invocation?.maxLifetimeAt
-              ? Date.parse(invocation.maxLifetimeAt)
-              : undefined;
+          const deadlines = [invocation?.pickupDeadlineAt, invocation?.maxLifetimeAt]
+            .filter((v): v is string => typeof v === "string" && Number.isFinite(Date.parse(v)))
+            .map((v) => Date.parse(v));
+          const invocationDeadlineMs = deadlines.length > 0 ? Math.min(...deadlines) : undefined;
           let eligibleAtMs = Date.parse(outcome.retryAt ?? new Date(Date.now() + 5 * 60_000).toISOString());
           if (invocationDeadlineMs !== undefined && eligibleAtMs >= invocationDeadlineMs) {
             deps.outbox.markCompleted(claim);
-            // Existing policy: expire via the canonical watchdog sweep.
-            invocations.sweepExpiredWatchdogs(new Date(invocationDeadlineMs));
+            // K19-002: per-invocation disposition — no shared future-clock
+            // sweep. The blocked invocation waits for natural expiry.
+            invocations.expireInvocationForQuotaCooldown?.({
+              invocationId,
+              cooldownEligibleAtMs: eligibleAtMs,
+            });
             continue;
           }
           // Minimum delay + bounded jitter prevents repeated immediate

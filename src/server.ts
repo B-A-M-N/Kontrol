@@ -93,7 +93,7 @@ import { createScheduledJobStore } from "./scheduling/scheduled-job-store.js";
 import { createReviewRouteStore } from "./review-handoff/route-store.js";
 import { createReviewThreadStore } from "./review-thread/thread-store.js";
 import { createReviewerJobStore } from "./review-thread/reviewer-job-store.js";
-import { mountReviewerAdminRoutes } from "./server/reviewer-admin-routes.js";
+import { mountReviewerAdminRoutes, reconcileOwnerDecisionReceipts } from "./server/reviewer-admin-routes.js";
 import { providePolicyApprovalAuthority } from "./policy/approval-authority.js";
 import type { PolicyToolConfig } from "./policy/types.js";
 import { createReviewerInvocationDispatcher } from "./reviewer-invocation/dispatcher.js";
@@ -448,6 +448,17 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       : {}),
   });
   mutationReceiptsRef.current = mutationReceipts;
+  // K19-015: settle owner-decision mutation receipts stranded pending by a
+  // crash before the atomic decision+receipt transaction. The durable
+  // approval state is authoritative; the decision is never re-executed.
+  try {
+    const reconciledDecisions = reconcileOwnerDecisionReceipts(db, mutationReceipts);
+    if (reconciledDecisions > 0) {
+      console.warn(`[kontrol] reconciled ${reconciledDecisions} stranded owner-decision mutation receipt(s) at startup`);
+    }
+  } catch (error) {
+    console.warn(`[kontrol] owner-decision receipt reconciliation failed: ${error instanceof Error ? error.message : String(error).slice(0, 200)}`);
+  }
   const workspaceStore = createWorkspaceStore(db);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
   const reviewCheckpoints = createReviewCheckpointManager({
@@ -683,6 +694,9 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     },
     installationId,
     providers: webuiProviders,
+    // K19-007: replacement obligations get their dedicated
+    // reviewer.replacement.ready dispatch event transactionally.
+    dispatchOutbox,
   });
   const reviewThreads = createReviewThreadStore(db, { installationId });
   const reviewBrowserJobs = createReviewerJobStore(db, {
@@ -960,23 +974,41 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     config,
   });
   reviewerInvocationDispatcher.start();
-  // K18-009/K18-010: drain durable replacement obligations LIVE (written in
-  // the route-replacement transaction). Startup recovery only backstops
-  // interrupted obligations — provider switching must not require a restart.
+  // K18-009/K18-010/K19-007: drain durable replacement obligations LIVE.
+  // Single-flight: overlapping drains are collapsed; a drain running while
+  // unrelated outbox activity fires does NOT consume obligation retry
+  // budgets (attempts increment only on real materialization failures).
+  // Startup recovery only backstops interrupted obligations — provider
+  // switching must not require a restart.
+  let replacementDrainInFlight: Promise<unknown> | undefined;
+  let replacementDrainQueuedAgain = false;
   const drainReplacementObligationsLive = (): void => {
-    try {
-      drainReplacementObligations({ db, dispatchOutbox });
-    } catch (error) {
-      console.warn(`[kontrol] replacement-obligation drain error: ${error instanceof Error ? error.message : String(error).slice(0, 200)}`);
+    if (replacementDrainInFlight) {
+      replacementDrainQueuedAgain = true;
+      return;
     }
+    replacementDrainInFlight = (async () => {
+      try {
+        drainReplacementObligations({ db, dispatchOutbox, reviewRoutes });
+      } catch (error) {
+        console.warn(`[kontrol] replacement-obligation drain error: ${error instanceof Error ? error.message : String(error).slice(0, 200)}`);
+      } finally {
+        replacementDrainInFlight = undefined;
+        if (replacementDrainQueuedAgain) {
+          replacementDrainQueuedAgain = false;
+          setImmediate(() => drainReplacementObligationsLive());
+        }
+      }
+    })();
   };
   drainReplacementObligationsLive();
-  dispatchOutbox.subscribe(() => {
-    // Any outbox activity re-checks pending obligations; the drain itself is
-    // bounded and idempotent. The review workflow's handoff materialization
-    // (which the obligation waits for) also lands here.
-    drainReplacementObligationsLive();
-  });
+  dispatchOutbox.subscribe((event) => {
+    // K19-007: the DEDICATED reviewer.replacement.ready event triggers the
+    // bounded drain. Unrelated events no longer spin the scan.
+    if (event?.eventType === "reviewer.replacement.ready") {
+      drainReplacementObligationsLive();
+    }
+  }, ["reviewer.replacement.ready"]);
   const supervisorRuns = createSupervisorRuns(db);
   const approvalRequests = createApprovalRequestManager(db, {
     directReattachGraceMs: config.policyDirectApprovalReattachGraceMs,

@@ -829,6 +829,9 @@ try {
       invocations,
       transports: { https_webhook: whTransport },
       resolveCredentialGeneration: (refId) => credStore.getReference(refId)?.generation,
+      // K19-003: fixture exercises the unverified generic_webhook execution
+      // trigger — controlled qualification mode.
+      qualificationMode: true,
     });
 
     const flowWh = await runTwoRoundFlow({

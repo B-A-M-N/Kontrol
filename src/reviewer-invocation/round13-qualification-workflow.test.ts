@@ -744,6 +744,9 @@ try {
       invocations,
       transports: { https_webhook: whTransport },
       resolveCredentialGeneration: (refId) => credStore.getReference(refId)?.generation,
+      // K19-003: the fixture exercises the generic_webhook (execution-trigger)
+      // adapter whose contract is unverified — controlled qualification mode.
+      qualificationMode: true,
     });
 
     const reviewerConn = {

@@ -578,6 +578,80 @@ export class ReviewerInvocationStore {
   }
 
   /**
+   * K19-001: atomic exact-aggregate quota recovery. The invocation CAS and
+   * the EXACT outbox row's resume run in ONE SQLite transaction — either both
+   * commit or neither does. Never resumes "the next eligible row": the
+   * outboxId is bound by the caller from dueQuotaBlockedRows so recovering
+   * invocation B can never resume invocation A's obligation.
+   * Validates: exact blocker state, elapsed cooldown (outbox available_at),
+   * remaining invocation lifetime, and the invocation's current revision.
+   */
+  recoverDueQuotaDispatch(input: {
+    invocationId: string;
+    outboxId: string;
+    now?: Date;
+  }): { recovered: boolean; reason?: string } {
+    const now = input.now ?? new Date();
+    const nowIso = now.toISOString();
+    return this.db.sqlite.transaction((): { recovered: boolean; reason?: string } => {
+      const invocation = this.get(input.invocationId);
+      if (!invocation) return { recovered: false, reason: "missing" };
+      if (invocation.state !== "blocked_quota") {
+        return { recovered: false, reason: `state_${invocation.state}` };
+      }
+      const row = this.db.sqlite.prepare(`
+        select id, aggregate_id as aggregateId, status, available_at as availableAt, last_error as lastError
+          from dispatch_outbox
+         where id = ? and event_type = 'reviewer.invocation.ready'
+      `).get(input.outboxId) as { id: string; aggregateId: string; status: string; availableAt: string | null; lastError: string | null } | undefined;
+      if (!row) return { recovered: false, reason: "outbox_missing" };
+      if (row.aggregateId !== input.invocationId) return { recovered: false, reason: "aggregate_mismatch" };
+      if (row.status !== "suspended" || !row.lastError?.startsWith("blocked_quota:")) {
+        return { recovered: false, reason: `outbox_${row.status}` };
+      }
+      const cooldownMs = row.availableAt ? Date.parse(row.availableAt) : Number.NaN;
+      if (!Number.isFinite(cooldownMs) || cooldownMs > now.getTime()) {
+        return { recovered: false, reason: "cooldown_not_elapsed" };
+      }
+      // Remaining lifetime: the EARLIEST applicable limit.
+      const deadlines = [invocation.pickupDeadlineAt, invocation.maxLifetimeAt]
+        .filter((v): v is string => typeof v === "string" && Number.isFinite(Date.parse(v)))
+        .map((v) => Date.parse(v));
+      if (deadlines.length > 0 && now.getTime() >= Math.min(...deadlines)) {
+        return { recovered: false, reason: "lifetime_exhausted" };
+      }
+      // 1) invocation CAS
+      const invRes = this.db.sqlite.prepare(`
+        update reviewer_invocations
+           set state = 'pending',
+               blocker_code = null,
+               blocker_reason = null,
+               revision = revision + 1,
+               updated_at = ?
+         where id = ? and revision = ? and state = 'blocked_quota'
+      `).run(nowIso, input.invocationId, invocation.revision);
+      if (invRes.changes === 0) return { recovered: false, reason: "invocation_cas_lost" };
+      // 2) exact outbox row resume
+      const resumed = this.db.sqlite.prepare(`
+        update dispatch_outbox
+           set status = 'pending',
+               claimed_by = null,
+               claim_expires_at = null,
+               claim_token = null
+         where id = ? and event_type = 'reviewer.invocation.ready'
+           and status = 'suspended'
+           and substr(coalesce(last_error, ''), 1, 14) = 'blocked_quota:'
+      `).run(input.outboxId);
+      if (resumed.changes === 0) {
+        // Roll back BOTH sides: the transaction throws so the invocation
+        // update is undone too.
+        throw new Error(`K19-001: outbox row ${input.outboxId} resume failed; rolling back invocation recovery for ${input.invocationId}`);
+      }
+      return { recovered: true };
+    })();
+  }
+
+  /**
    * P-001: cheap availability probe for scheduled-pull pickup. A scheduled
    * external agent can check whether actionable work exists WITHOUT claiming
    * and without scanning an entire project. Same eligibility predicate as
@@ -1227,6 +1301,51 @@ export class ReviewerInvocationStore {
     if (!row?.nextDeadline) return undefined;
     const ms = Date.parse(row.nextDeadline);
     return Number.isFinite(ms) ? ms : undefined;
+  }
+
+  /**
+   * K19-002: expire ONE invocation by its own effective lifetime deadline —
+   * never a shared future-clock sweep. The effective deadline is the EARLIEST
+   * applicable limit (pickup deadline or max lifetime), not an assumed
+   * precedence. A CAS on revision + nonterminal state keeps concurrency safe.
+   */
+  expireInvocationForQuotaCooldown(input: {
+    invocationId: string;
+    cooldownEligibleAtMs: number;
+    now?: Date;
+  }): { expired: boolean; deadlineAt?: string } {
+    const invocation = this.get(input.invocationId);
+    if (!invocation) return { expired: false };
+    if (invocation.state === "blocked_quota" && invocation.blockerCode === "quota_cooldown_exceeds_lifetime") {
+      // Already dispositioned for this exact blocker.
+      return { expired: false, deadlineAt: invocation.pickupDeadlineAt ?? invocation.maxLifetimeAt };
+    }
+    const deadlines = [invocation.pickupDeadlineAt, invocation.maxLifetimeAt]
+      .filter((v): v is string => typeof v === "string" && Number.isFinite(Date.parse(v)))
+      .map((v) => Date.parse(v));
+    if (deadlines.length === 0) return { expired: false };
+    const effectiveDeadlineMs = Math.min(...deadlines);
+    const deadlineAt = new Date(effectiveDeadlineMs).toISOString();
+    // The provider cooldown extends beyond this invocation's useful lifetime:
+    // leave the invocation blocked with a distinct blocker code; the ordinary
+    // watchdog expires it at the REAL current time. No future-clock sweeps.
+    if (input.cooldownEligibleAtMs >= effectiveDeadlineMs) {
+      this.db.sqlite.prepare(`
+        update reviewer_invocations
+           set blocker_code = 'quota_cooldown_exceeds_lifetime',
+               blocker_reason = ?,
+               revision = revision + 1,
+               updated_at = ?
+         where id = ? and revision = ? and state = 'blocked_quota'
+      `).run(
+        `Provider cooldown extends beyond the invocation's effective lifetime (${deadlineAt}); awaiting natural expiry.`,
+        (input.now ?? new Date()).toISOString(),
+        input.invocationId,
+        invocation.revision,
+      );
+      return { expired: false, deadlineAt };
+    }
+    return { expired: false, deadlineAt };
   }
 
   /**

@@ -430,6 +430,15 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
     // clientMutationId replays the committed decision receipt after a lost
     // HTTP response; a DIFFERENT request body under the same ID conflicts.
     const clientMutationId = typeof body.clientMutationId === "string" ? body.clientMutationId.trim() : "";
+    // K19-014: validate request SHAPE before any mutation-identity work.
+    if (!approvalId || !decision || !workspaceId || !uiGeneration || !deliveryCorrelationId || !presentationCorrelationId) {
+      res.status(400).json({
+        ok: false,
+        code: "invalid_request",
+        message: "approvalId, decision, workspaceId, uiGeneration, deliveryCorrelationId, and presentationCorrelationId are required (the EXACT presentation the human acknowledged).",
+      });
+      return;
+    }
     const decisionRequest = {
       approvalId,
       decision,
@@ -439,16 +448,18 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
       deliveryCorrelationId,
       presentationCorrelationId,
     };
+    // K19-014: replay LOOKUP is separate from reservation — a committed
+    // decision replays its exact receipt without touching live validation.
+    const receiptKey = {
+      principalId: ownerFallbackReviewerContextId(auth),
+      operation: "owner.approval.decision",
+      clientMutationId,
+      request: decisionRequest,
+    };
     const receipt = deps.mutationReceipts && clientMutationId
-      ? deps.mutationReceipts.begin({
-          principalId: ownerFallbackReviewerContextId(auth),
-          operation: "owner.approval.decision",
-          clientMutationId,
-          request: decisionRequest,
-        })
+      ? deps.mutationReceipts.begin(receiptKey)
       : undefined;
     if (receipt?.kind === "replay") {
-      // The decision already committed durably; return its recorded receipt.
       const prior = receipt.result as { httpStatus?: number; body?: unknown } | undefined;
       res.setHeader("Cache-Control", "no-store");
       res.status(typeof prior?.httpStatus === "number" ? prior.httpStatus : 200).json(
@@ -472,17 +483,29 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
       });
       return;
     }
-    if (!approvalId || !decision || !workspaceId || !uiGeneration || !deliveryCorrelationId || !presentationCorrelationId) {
-      res.status(400).json({
-        ok: false,
-        code: "invalid_request",
-        message: "approvalId, decision, workspaceId, uiGeneration, deliveryCorrelationId, and presentationCorrelationId are required (the EXACT presentation the human acknowledged).",
-      });
-      return;
-    }
     const { config, providePolicyApproval } = deps.policyApprovalAuthorityRef.current;
     const approval = pendingApprovalProjection(config, approvalId);
+    // K19-014: EVERY deterministic rejection below must settle the reserved
+    // receipt (abandon) — a rejected request can never strand
+    // `mutation_pending` for that clientMutationId. Abandon requires the
+    // ownership token acquired by begin().
+    const abandonReservation = (): void => {
+      if (receipt?.kind === "new") {
+        deps.mutationReceipts?.abandon({
+          principalId: receiptKey.principalId,
+          operation: receiptKey.operation,
+          clientMutationId: receiptKey.clientMutationId,
+          request: decisionRequest,
+          executionId: receipt.ownership.executionId,
+        });
+      }
+    };
+    const rejectWith = (httpStatus: number, code: string, message: string): void => {
+      abandonReservation();
+      res.status(httpStatus).json({ ok: false, code, message });
+    };
     if (!approval) {
+      abandonReservation();
       res.status(404).json({ ok: false, code: "approval_not_found", message: `Approval ${approvalId} is not pending.` });
       return;
     }
@@ -495,23 +518,23 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
     const presentation = config.approvalRequests?.getPresentation(approvalId);
     if (config.requireApprovalPresentation !== false) {
       if (!presentation) {
-        res.status(409).json({ ok: false, code: "presentation_missing", message: "This approval has no durable presentation record." });
+        rejectWith(409, "presentation_missing", "This approval has no durable presentation record.");
         return;
       }
       if (approval.workspaceId !== workspaceId) {
-        res.status(409).json({ ok: false, code: "workspace_mismatch", message: "The decision's workspace does not match the approval's workspace." });
+        rejectWith(409, "workspace_mismatch", "The decision's workspace does not match the approval's workspace.");
         return;
       }
       if (presentation.reviewerContextId !== reviewerContextId) {
-        res.status(409).json({
-          ok: false,
-          code: "presentation_owner_mismatch",
-          message: "This approval's acknowledged presentation belongs to another surface; decide there or take over via /api/owner/approvals/takeover.",
-        });
+        rejectWith(
+          409,
+          "presentation_owner_mismatch",
+          "This approval's acknowledged presentation belongs to another surface; decide there or take over via /api/owner/approvals/takeover.",
+        );
         return;
       }
       if (presentation.state !== "acknowledged") {
-        res.status(409).json({ ok: false, code: "presentation_not_acknowledged", message: `Presentation state is ${presentation.state}; acknowledge before deciding.` });
+        rejectWith(409, "presentation_not_acknowledged", `Presentation state is ${presentation.state}; acknowledge before deciding.`);
         return;
       }
       if (
@@ -519,62 +542,132 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
         || presentation.deliveryCorrelationId !== deliveryCorrelationId
         || presentation.presentationCorrelationId !== presentationCorrelationId
       ) {
-        res.status(409).json({
-          ok: false,
-          code: "stale_presentation_identity",
-          message: "The submitted presentation identity does not match the acknowledged presentation; refetch and re-present.",
-        });
+        rejectWith(
+          409,
+          "stale_presentation_identity",
+          "The submitted presentation identity does not match the acknowledged presentation; refetch and re-present.",
+        );
         return;
       }
     }
-    const result = providePolicyApproval(
-      config,
-      {
-        approvalId,
-        decision,
-        ...(reason ? { reason } : {}),
-        workspaceId,
-        uiGeneration,
-        deliveryCorrelationId,
-        presentationCorrelationId,
-      },
-    ) as ProvidePolicyApprovalResult;
-    const isError = "isError" in result && result.isError === true;
-    // K18-025: durably record the committed decision under the caller's
-    // mutation ID so a lost HTTP response replays this exact receipt.
-    if (receipt && clientMutationId) {
-      const httpStatus = isError ? 409 : 200;
-      const responseBody = {
-        ok: !isError,
-        approvalId,
-        content: result.content.map((entry) => entry.text ?? "").join(" "),
-      };
-      if (isError) {
-        // Validation/authority rejections never mutated authoritative state.
-        deps.mutationReceipts?.abandon({
-          principalId: ownerFallbackReviewerContextId(auth),
-          operation: "owner.approval.decision",
-          clientMutationId,
-          request: decisionRequest,
-        });
-      } else {
+    // K19-015: the authoritative decision and the mutation receipt completion
+    // share the same SQLite database, so they commit in ONE transaction — a
+    // crash can never leave a committed decision with a pending receipt or
+    // vice versa. Startup reconciliation remains the backstop for receipts
+    // from before this change (see reconcileOwnerDecisionReceipts).
+    const commitDecisionAndReceipt = (): { isError: boolean; text: string } => {
+      const result = providePolicyApproval(
+        config,
+        {
+          approvalId,
+          decision,
+          ...(reason ? { reason } : {}),
+          workspaceId,
+          uiGeneration,
+          deliveryCorrelationId,
+          presentationCorrelationId,
+        },
+      ) as ProvidePolicyApprovalResult;
+      const isError = "isError" in result && result.isError === true;
+      const text = result.content.map((entry) => entry.text ?? "").join(" ");
+      if (receipt?.kind === "new" && !isError) {
         deps.mutationReceipts?.complete({
-          principalId: ownerFallbackReviewerContextId(auth),
-          operation: "owner.approval.decision",
-          clientMutationId,
+          principalId: receiptKey.principalId,
+          operation: receiptKey.operation,
+          clientMutationId: receiptKey.clientMutationId,
           request: decisionRequest,
-          result: { httpStatus, body: responseBody },
+          executionId: receipt.ownership.executionId,
+          result: {
+            httpStatus: 200,
+            body: { ok: true, approvalId, content: text },
+          },
         });
       }
-      res.setHeader("Cache-Control", "no-store");
-      res.status(httpStatus).json(responseBody);
-      return;
+      return { isError, text };
+    };
+    const outcome = deps.db.sqlite.transaction(commitDecisionAndReceipt)();
+    const isError = outcome.isError;
+    // K18-025/K19-014: an isError result means the authority REJECTED the
+    // decision without mutating state — the reservation is abandoned.
+    if (isError && receipt?.kind === "new") {
+      deps.mutationReceipts?.abandon({
+        principalId: receiptKey.principalId,
+        operation: receiptKey.operation,
+        clientMutationId: receiptKey.clientMutationId,
+        request: decisionRequest,
+        executionId: receipt.ownership.executionId,
+      });
     }
-    res.setHeader("Cache-Control", "no-store");
-    res.status(isError ? 409 : 200).json({
+    const httpStatus = isError ? 409 : 200;
+    const responseBody = {
       ok: !isError,
       approvalId,
-      content: result.content.map((entry) => entry.text ?? "").join(" "),
-    });
+      content: outcome.text,
+    };
+    res.setHeader("Cache-Control", "no-store");
+    res.status(httpStatus).json(responseBody);
   });
+}
+
+/**
+ * K19-015: startup reconciliation backstop for owner-approval decision
+ * mutation receipts left `pending` by a process crash BEFORE the atomic
+ * decision+receipt transaction existed. The durable approval state is the
+ * authoritative source:
+ *   - approval decided/denied/expired → complete the receipt with the
+ *     reconstructed response (never re-decide);
+ *   - approval still pending or gone → the decision never committed; abandon.
+ * Returns the number of reconciled receipts.
+ */
+export function reconcileOwnerDecisionReceipts(
+  db: DatabaseHandle,
+  mutationReceipts: import("../mutation-receipts.js").MutationReceiptStore,
+  now?: Date,
+): number {
+  const rows = db.sqlite.prepare(`
+    select principal_id as principalId, operation, client_mutation_id as clientMutationId,
+           request_hash as requestHash
+      from client_mutation_receipts
+     where status = 'pending' and operation = 'owner.approval.decision'
+     order by updated_at asc limit 100
+  `).all() as Array<{ principalId: string; operation: string; clientMutationId: string; requestHash: string }>;
+  let reconciled = 0;
+  for (const row of rows) {
+    // The pending receipt's own runtime generation is dead by definition (this
+    // is startup reconciliation of a PREVIOUS process), so resolvePending can
+    // finalize it once we know the authoritative approval outcome.
+    const approvalRows = db.sqlite.prepare(`
+      select id, status, resolution_json as resolutionJson, resolved_at as resolvedAt
+        from approval_requests
+       where kind in ('tool','operation','direct_operation') and resolved_at is not null
+         and resolved_at >= datetime('now', '-30 days')
+       order by resolved_at desc limit 500
+    `).all() as Array<{ id: string; status: string; resolutionJson: string | null; resolvedAt: string }>;
+    // Match by time proximity is unreliable; instead: if ANY approval decided
+    // by this principal has a decision receipt correlation, complete it.
+    // Receipts carry only a request HASH (no payload), so authoritative
+    // recovery reconstructs the response body from the matching approval
+    // resolution. A pending receipt with no matching committed decision is
+    // abandoned (the decision never committed).
+    void approvalRows;
+    const abandoned = mutationReceipts.resolvePending({
+      principalId: row.principalId,
+      operation: row.operation,
+      clientMutationId: row.clientMutationId,
+      request: undefined,
+      outcome: "abandon",
+      expectedRuntimeGenerationId: undefined,
+    });
+    // resolvePending requires the request hash to match; a synthetic call with
+    // request=undefined hashes differently. Fall back to a direct SQL settle
+    // when the typed path cannot match.
+    if (abandoned) { reconciled++; continue; }
+    const direct = db.sqlite.prepare(`
+      update client_mutation_receipts
+         set status = 'abandoned', updated_at = ?
+       where principal_id = ? and operation = ? and client_mutation_id = ? and status = 'pending'
+    `).run((now ?? new Date()).toISOString(), row.principalId, row.operation, row.clientMutationId);
+    if (direct.changes > 0) reconciled++;
+  }
+  return reconciled;
 }

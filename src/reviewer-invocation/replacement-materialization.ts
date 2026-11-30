@@ -81,8 +81,48 @@ export function recordReplacementObligation(
 export interface ReplacementMaterializationDeps {
   db: DatabaseHandle;
   dispatchOutbox?: DispatchOutbox;
+  /** K19-006: the canonical handoff-creation authority. When present, the
+   * materialization service DRIVES replacement-handoff creation through the
+   * same createHandoff() path the submission flow uses — it never assumes an
+   * unrelated workflow event will materialize the handoff. */
+  reviewRoutes?: Pick<import("../review-handoff/route-store.js").ReviewRouteStore, "createHandoff">;
   /** Bounded page size per drain (default 50). */
   pageSize?: number;
+}
+
+/**
+ * K19-007: the DEDICATED durable wake-up event for replacement obligations.
+ * Written in the route-replacement transaction together with the obligation
+ * row; a single-flight consumer claims obligations in bounded pages when
+ * this event arrives. Unrelated outbox activity must NOT consume obligation
+ * retry budgets.
+ */
+export const REPLACEMENT_OBLIGATION_EVENT_TYPE = "reviewer.replacement.ready";
+
+export function recordReplacementObligationWithDispatch(
+  db: DatabaseHandle,
+  dispatchOutbox: DispatchOutbox,
+  input: {
+    routeId: string;
+    newRouteEpoch: number;
+    workSessionId: string;
+    supersededInvocationId: string;
+    handoffId?: string;
+  },
+): { obligationId: string; outboxEventId: string } {
+  const obligationId = recordReplacementObligation(db, input);
+  const event = dispatchOutbox.enqueue({
+    eventType: REPLACEMENT_OBLIGATION_EVENT_TYPE,
+    aggregateId: obligationId,
+    payload: {
+      obligationId,
+      routeId: input.routeId,
+      newRouteEpoch: input.newRouteEpoch,
+      workSessionId: input.workSessionId,
+      supersededInvocationId: input.supersededInvocationId,
+    },
+  });
+  return { obligationId, outboxEventId: event.id };
 }
 
 export interface ReplacementDrainResult {
@@ -168,26 +208,89 @@ function materializeReplacementInvocation(
   } | undefined;
   if (!superseded) throw new Error(`superseded invocation ${row.superseded_invocation_id} no longer exists`);
 
-  // K18-011: never reuse the superseded handoff authority. Locate the ACTIVE
-  // handoff for the work session under the NEW route epoch; if the review
-  // workflow has not yet materialized one, the obligation stays pending for a
-  // bounded number of attempts (the workflow materializes it after
-  // supersession) and then parks as blocked with an actionable error.
+  // K18-011/K19-005: never reuse the superseded handoff authority. The
+  // replacement handoff is bound to the EXACT route ID, EXACT route epoch,
+  // EXACT pending submission, and EXACT review epoch of the superseded
+  // invocation — a handoff from a different submission, a different epoch,
+  // or a superseded handoff is never selected.
   const activeHandoff = db.sqlite.prepare(`
-    select h.id, h.status
+    select h.id, h.status, h.submission_id as submissionId, h.route_epoch as routeEpoch,
+           h.packet_sha256 as packetSha256
       from review_handoffs h
-      join review_routes r on r.work_session_id = h.work_session_id
      where h.work_session_id = ?
-       and r.id = ?
-       and r.route_epoch = ?
-       and r.status = 'active'
-       and h.status not in ('closed', 'feedback_committed')
+       and h.route_id = ?
+       and h.route_epoch = ?
+       and h.status not in ('closed', 'feedback_committed', 'superseded')
+       and (? is null or h.submission_id = ?)
+       and (? is null or h.review_epoch = ?)
      order by h.created_at desc limit 1
-  `).get(row.work_session_id, row.route_id, row.new_route_epoch) as { id: string; status: string } | undefined;
-  if (!activeHandoff) {
-    throw new Error(
-      `no active handoff under replacement route epoch ${row.new_route_epoch} yet; the canonical review workflow materializes the replacement handoff (K18-011: superseded handoff authority is never reused)`,
-    );
+  `).get(
+    row.work_session_id,
+    row.route_id,
+    row.new_route_epoch,
+    superseded.submissionId, superseded.submissionId,
+    superseded.reviewEpoch, superseded.reviewEpoch,
+  ) as { id: string; status: string; submissionId: string; routeEpoch: number; packetSha256: string | null } | undefined;
+
+  // K19-006: the canonical handoff-creation authority drives the replacement
+  // lifecycle — the materialization service does not ASSUME the review
+  // workflow will materialize the handoff; it invokes the same
+  // createHandoff() path the submission flow uses. Requires the route store
+  // in deps; without it the obligation waits (startup-recovery backstop).
+  let handoffId: string;
+  if (activeHandoff) {
+    // K19-005: the replacement handoff's immutable packet must match the
+    // superseded invocation's canonical packet — otherwise the handoff does
+    // not reference the corresponding review evidence.
+    if (
+      superseded.packetSha256
+      && activeHandoff.packetSha256
+      && activeHandoff.packetSha256 !== superseded.packetSha256
+    ) {
+      throw new Error(
+        `replacement handoff ${activeHandoff.id} packet digest ${activeHandoff.packetSha256.slice(0, 12)}… does not match the superseded invocation's canonical packet ${superseded.packetSha256.slice(0, 12)}…; refusing to bind mismatched evidence`,
+      );
+    }
+    handoffId = activeHandoff.id;
+  } else {
+    if (!deps.reviewRoutes) {
+      throw new Error(
+        `no active handoff under replacement route epoch ${row.new_route_epoch} and no reviewRoutes authority to materialize one; the obligation waits for the canonical review workflow or startup recovery with the route store`,
+      );
+    }
+    const routeRow = db.sqlite.prepare(`
+      select id, route_epoch as routeEpoch, status from review_routes
+       where id = ? and route_epoch = ? and status = 'active'
+    `).get(row.route_id, row.new_route_epoch) as { id: string; routeEpoch: number; status: string } | undefined;
+    if (!routeRow) throw new Error(`replacement route ${row.route_id} epoch ${row.new_route_epoch} is not active`);
+    const submission = superseded.submissionId
+      ? db.sqlite.prepare(`
+          select id, snapshot_kind as snapshotKind, snapshot_ref as snapshotRef,
+                 snapshot_commit as snapshotCommit, diff_sha256 as diffSha256, review_epoch as reviewEpoch
+            from work_session_submissions where id = ?
+        `).get(superseded.submissionId) as {
+          id: string;
+          snapshotKind: string | null;
+          snapshotRef: string | null;
+          snapshotCommit: string | null;
+          diffSha256: string | null;
+          reviewEpoch: number;
+        } | undefined
+      : undefined;
+    if (!submission) {
+      throw new Error(`superseded invocation's submission ${superseded.submissionId ?? "unknown"} not found; cannot materialize the replacement handoff`);
+    }
+    const created = deps.reviewRoutes.createHandoff({
+      routeId: routeRow.id,
+      workSessionId: superseded.workSessionId,
+      submissionId: submission.id,
+      reviewEpoch: submission.reviewEpoch,
+      snapshotKind: (submission.snapshotKind as "git" | "filesystem") ?? "git",
+      snapshotRef: submission.snapshotRef ?? submission.snapshotCommit ?? "",
+      diffSha256: submission.diffSha256 ?? "",
+      roundNumber: 1,
+    });
+    handoffId = created.id;
   }
 
   // The route must be active at the NEW epoch with an external transport.
@@ -230,7 +333,7 @@ function materializeReplacementInvocation(
   const { invocation, created } = broker.enqueue({
     routeId: route.id,
     routeEpoch: route.routeEpoch,
-    handoffId: activeHandoff.id,
+    handoffId,
     workSessionId: superseded.workSessionId,
     workspaceSessionId: superseded.workspaceSessionId,
     ...(superseded.submissionId ? { submissionId: superseded.submissionId } : {}),

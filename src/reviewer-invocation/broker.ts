@@ -103,21 +103,20 @@ export function createReviewerInvocationBroker(deps: {
   resolveCredentialGeneration?: (credentialRefId: string) => number | undefined;
   clock?: () => Date;
   /**
-   * K18-007: when true, dispatch admission additionally requires the
-   * provider adapter's `providerContractVerified` evidence for execution
-   * triggering (verified external contract + configured installation).
-   * Production defaults to false only while no adapter has a verified
-   * contract; a deployment that declares a provider production-ready flips
-   * this via its own operator-controlled contract, never by inference.
-   * Controlled qualification runs bypass this gate through
-   * `qualificationMode`.
+   * K18-007/K19-003: execution-trigger admission is FAIL-CLOSED by default —
+   * an execution-trigger adapter requires `providerContractVerified` +
+   * `installationConfigured` evidence for production dispatch. This option
+   * remains only as an operator-owned escape hatch for a notification-only
+   * deployment profile; it must be set explicitly and never by inference.
    */
   requireVerifiedProviderContract?: boolean;
-  /** K18-007: explicit controlled-qualification execution (bypasses the
+  /** K18-007/K19-003: controlled-qualification execution (bypasses the
    * verified-contract admission gate WITHOUT granting any review authority).
    * Receipts produced under this mode carry executionMode
    * `qualification_attempt` and never count as operational qualification
-   * until independently verified. */
+   * until independently verified. MUST be supplied only by an authoritative
+   * qualification deployment (the qualification CLI harness), never from
+   * remote request data. */
   qualificationMode?: boolean;
 }): ReviewerInvocationBroker {
   /** K18-007: resolve the enrollment's provider adapter ID from the durable transport config. */
@@ -135,22 +134,55 @@ export function createReviewerInvocationBroker(deps: {
     return row?.providerAdapterId ?? undefined;
   };
   const executionTriggerAdmission = (invocation: ReviewerInvocation): { ok: true } | { ok: false; code: string; reason: string } => {
-    if (deps.qualificationMode === true) return { ok: true };
-    if (deps.requireVerifiedProviderContract !== true) return { ok: true };
-    // Execution-trigger transports with unverified external contracts are
-    // experimental: they stay available for controlled qualification but are
-    // not production-admissible until independently verified.
-    const adapter = providerAdapterRegistry.get(
-      invocationEnrolledProviderAdapterId(deps.db, invocation) ?? "generic_webhook",
-    );
-    if (!adapter) return { ok: true };
+    // K19-003: qualification bypass is derived from an authoritative
+    // deployment/invocation context, never a blanket remote boolean.
+    if (deps.qualificationMode === true) {
+      // Only event-push execution-trigger attempts qualify through this
+      // bypass; scheduled pickup keeps its independent admission.
+      return { ok: true };
+    }
+    // Scheduled pickup, manual delivery, and metadata-only wake transports
+    // (mcp_events, email_relay) have their own independent admission — they
+    // never trigger an external provider execution API; the reviewer claims
+    // through the authenticated MCP return path. No provider contract.
+    if (
+      invocation.transport === "scheduled_pull"
+      || invocation.transport === "manual"
+      || invocation.transport === "mcp_events"
+      || invocation.transport === "email_relay"
+    ) {
+      return { ok: true };
+    }
+    // K19-003: FAIL-CLOSED production default — verified execution-trigger
+    // admission is REQUIRED unless the deployment explicitly opts out for a
+    // notification-only profile (KONTROL-style contract, operator-owned).
+    const adapterId = invocationEnrolledProviderAdapterId(deps.db, invocation) ?? "generic_webhook";
+    const adapter = providerAdapterRegistry.get(adapterId);
+    if (!adapter) {
+      return {
+        ok: false,
+        code: "provider_adapter_unknown",
+        reason: `Provider adapter "${adapterId}" is not installed; refusing event-push execution dispatch.`,
+      };
+    }
+    const capabilities = adapter.capabilities;
     const evidence = adapter.capabilityEvidence();
-    if (evidence.providerContractVerified) return { ok: true };
-    return {
-      ok: false,
-      code: "provider_contract_unverified",
-      reason: `Provider adapter "${adapter.id}" has no independently verified external execution contract; production execution triggering is unavailable (controlled qualification mode only).`,
-    };
+    // Notification-only and scheduled-pull adapters never required a
+    // provider-native execution contract: their scope IS notification or
+    // pull, and the authenticated MCP return path carries the authority.
+    if (!capabilities.directExecutionTrigger) {
+      return { ok: true };
+    }
+    // Execution-trigger adapter: production dispatch requires a verified
+    // external contract AND an installed, configured implementation.
+    if (evidence.providerContractVerified !== true || evidence.installationConfigured !== true) {
+      return {
+        ok: false,
+        code: "provider_contract_unverified",
+        reason: `Execution-trigger provider adapter "${adapter.id}" has no independently verified external contract (providerContractVerified=${evidence.providerContractVerified}, installationConfigured=${evidence.installationConfigured}); production execution triggering is unavailable (controlled qualification mode only).`,
+      };
+    }
+    return { ok: true };
   };
   return {
     enqueue(input, now = new Date()) {
@@ -503,6 +535,11 @@ export function createReviewerInvocationBroker(deps: {
 
       // Stage 1: Reserve durable dispatch attempt BEFORE crossing the network boundary,
       // binding exact immutable authority & credential generations (K-WAKE-R7-012, R8-013, R9-011).
+      // K19-011: the providerAdapterId is persisted ON the attempt (inside the
+      // immutable authority snapshot) so historical qualification evidence
+      // represents the execution that occurred, not the configuration that
+      // happens to exist when verification runs.
+      const reservedProviderAdapterId = invocationEnrolledProviderAdapterId(deps.db, invocation);
       const reservedSnapshot = Object.freeze({
         invocationId: invocation.id,
         ...(invocation.enrollmentId ? { enrollmentId: invocation.enrollmentId } : {}),
@@ -512,6 +549,7 @@ export function createReviewerInvocationBroker(deps: {
         ...(preAuth.transportConfigRevision !== undefined ? { transportConfigRevision: preAuth.transportConfigRevision } : {}),
         ...(preAuth.credentialRefId !== undefined ? { credentialRefId: preAuth.credentialRefId } : {}),
         ...(preAuth.credentialGeneration !== undefined ? { credentialGeneration: preAuth.credentialGeneration } : {}),
+        ...(reservedProviderAdapterId !== undefined ? { providerAdapterId: reservedProviderAdapterId } : {}),
       });
 
       const isPushTransport = invocation.transport !== "scheduled_pull" && invocation.transport !== "manual";

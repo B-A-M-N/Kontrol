@@ -624,6 +624,19 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     verifiedSubscriptionId = chosen.sid;
   }
 
+  // K18-020/K19-010: verification SCENARIO selection. A receipt carrying
+  // `crossProviderReplacement` proves provider INTERCHANGEABILITY: the two
+  // rounds were claimed/settled by two DISTINCT installations under an
+  // authorized replacement transaction. Same-installation identity binding
+  // applies otherwise.
+  const crossProvider = evidence.crossProviderReplacement as Record<string, unknown> | undefined;
+  const isCrossProviderScenario = Boolean(
+    crossProvider
+    && typeof crossProvider === "object"
+    && typeof crossProvider.replacementTransactionId === "string"
+    && crossProvider.replacementTransactionId.trim().length > 0,
+  );
+
   // K18-020: EVERY INSTALLED transport's receipt binds the exact provider
   // installation — the accepted dispatch attempts' authority identity
   // (transportConfigId, transportConfigRevision, credentialRefId,
@@ -641,11 +654,13 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       providerAdapterId?: string | null;
     };
     const loadAcceptedAttemptIdentity = (inv: InvRow): AttemptIdentityRow | undefined => {
-      return sqlite.prepare(`
+      const row = sqlite.prepare(`
         select a.transport_config_id as transportConfigId,
                a.transport_config_revision as transportConfigRevision,
                a.credential_ref_id as credentialRefId,
                a.credential_generation as credentialGeneration,
+               a.authority_snapshot_json as authoritySnapshotJson,
+               a.authority_snapshot_sha256 as authoritySnapshotSha256,
                c.provider_adapter_id as providerAdapterId
           from reviewer_dispatch_attempts a
           left join reviewer_transport_configs c on c.id = a.transport_config_id
@@ -654,7 +669,23 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
            and a.state = 'accepted'
          order by a.attempt_number desc
          limit 1
-      `).get(inv.id, transport) as AttemptIdentityRow | undefined;
+      `).get(inv.id, transport) as (AttemptIdentityRow & { authoritySnapshotJson?: string | null; authoritySnapshotSha256?: string | null }) | undefined;
+      if (!row) return undefined;
+      // K19-011: the IMMUTABLE authority snapshot is the authoritative adapter
+      // identity — the live config join is only a legacy fallback. Subsequent
+      // configuration changes must not reinterpret historical receipts.
+      if (row.authoritySnapshotJson && row.authoritySnapshotSha256) {
+        const computed = createHash("sha256").update(row.authoritySnapshotJson).digest("hex");
+        if (computed === row.authoritySnapshotSha256) {
+          try {
+            const snap = JSON.parse(row.authoritySnapshotJson) as { providerAdapterId?: string };
+            if (typeof snap.providerAdapterId === "string" && snap.providerAdapterId.trim()) {
+              return { ...row, providerAdapterId: snap.providerAdapterId };
+            }
+          } catch { /* corrupt snapshot falls back to config join */ }
+        }
+      }
+      return row;
     };
     const id1 = loadAcceptedAttemptIdentity(round1.inv);
     const id2 = loadAcceptedAttemptIdentity(round2.inv);
@@ -665,29 +696,80 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
         reason: `external_reviewer_round_trip requires an accepted dispatch attempt with transport/credential authority identity for BOTH rounds (transport=${transport}).`,
       };
     }
-    const identityMatches = id1.transportConfigId === id2.transportConfigId
-      && id1.transportConfigRevision === id2.transportConfigRevision
-      && id1.credentialRefId === id2.credentialRefId
-      && id1.credentialGeneration === id2.credentialGeneration
-      && id1.providerAdapterId === id2.providerAdapterId;
-    if (!identityMatches) {
-      return {
-        ok: false,
-        code: "provider_installation_binding_mismatch",
-        reason: "Round 1 and Round 2 dispatch authority identity differs (transportConfig/credential/providerAdapter); a receipt may only qualify one exact provider installation.",
-      };
-    }
-    // For adapter-backed transports (https_webhook/email_relay) the
-    // installation MUST be attributed to a provider adapter. mcp_events
-    // installations are subscription-bound and already verified above
-    // (exact subscription, revision immutability, enrollment binding).
-    if (transport === "https_webhook" || transport === "email_relay") {
-      if (!id1.providerAdapterId) {
+    if (isCrossProviderScenario) {
+      // K19-010: cross-provider verification — the installations MUST differ
+      // (adapter or transport config), each round's dispatch authority must be
+      // internally complete, and the authorized replacement transaction must
+      // exist durably in review_route_takeovers.
+      const distinct = id1.providerAdapterId !== id2.providerAdapterId
+        || id1.transportConfigId !== id2.transportConfigId;
+      if (!distinct) {
         return {
           ok: false,
-          code: "provider_installation_binding_unverified",
-          reason: "Accepted dispatch attempt's transport configuration lacks providerAdapterId; refusing an unattributed provider installation receipt.",
+          code: "cross_provider_installations_identical",
+          reason: "crossProviderReplacement requires two DISTINCT provider installations (different adapter or transport config); both rounds resolved to the same installation.",
         };
+      }
+      const replacementTxId = String(crossProvider?.replacementTransactionId ?? "").trim();
+      const takeover = sqlite.prepare(`
+        select id, route_id as routeId, superseded_route_epoch as supersededEpoch, disposition
+          from review_route_takeovers
+         where id = ? limit 1
+      `).get(replacementTxId) as { id?: string; routeId?: string; supersededEpoch?: number; disposition?: string } | undefined;
+      if (!takeover?.id) {
+        return {
+          ok: false,
+          code: "cross_provider_replacement_unauthorized",
+          reason: `crossProviderReplacement.replacementTransactionId "${replacementTxId}" has no durable review_route_takeovers record; provider replacement was not owner-authorized.`,
+        };
+      }
+      if (!takeover.disposition || takeover.disposition.trim().length === 0) {
+        return {
+          ok: false,
+          code: "cross_provider_replacement_disposition_missing",
+          reason: `replacement transaction "${replacementTxId}" has no recorded operator disposition.`,
+        };
+      }
+      // Both installations must be attributed for adapter-backed transports.
+      // email_relay does not use provider adapters (K19-012) — its
+      // installation identity is its durable relay configuration.
+      if (transport === "https_webhook") {
+        if (!id1.providerAdapterId || !id2.providerAdapterId) {
+          return {
+            ok: false,
+            code: "provider_installation_binding_unverified",
+            reason: "Cross-provider qualification requires providerAdapterId on BOTH rounds' accepted dispatch attempts.",
+          };
+        }
+      }
+    } else {
+      const identityMatches = id1.transportConfigId === id2.transportConfigId
+        && id1.transportConfigRevision === id2.transportConfigRevision
+        && id1.credentialRefId === id2.credentialRefId
+        && id1.credentialGeneration === id2.credentialGeneration
+        && id1.providerAdapterId === id2.providerAdapterId;
+      if (!identityMatches) {
+        return {
+          ok: false,
+          code: "provider_installation_binding_mismatch",
+          reason: "Round 1 and Round 2 dispatch authority identity differs (transportConfig/credential/providerAdapter); a receipt may only qualify one exact provider installation.",
+        };
+      }
+      // For adapter-backed transports (https_webhook) the installation MUST be
+      // attributed to a provider adapter. email_relay's identity IS its durable
+      // relay configuration (delivery profile + recipient binding, verified by
+      // the transport config registry) — it does not use provider adapters, and
+      // manufacturing one for it would be a fabricated identity (K19-012).
+      // mcp_events installations are subscription-bound and already verified
+      // above (exact subscription, revision immutability, enrollment binding).
+      if (transport === "https_webhook") {
+        if (!id1.providerAdapterId) {
+          return {
+            ok: false,
+            code: "provider_installation_binding_unverified",
+            reason: "Accepted dispatch attempt's transport configuration lacks providerAdapterId; refusing an unattributed provider installation receipt.",
+          };
+        }
       }
     }
   }
