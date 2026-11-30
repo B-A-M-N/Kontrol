@@ -150,7 +150,7 @@ try {
     .run(new Date(Date.now() - 60_000).toISOString(), "pol_expired_recovery");
   const expiredOutcome = approvalRequests.claimAndRecoverPresentation({
     approvalId: "pol_expired_recovery",
-    expectedRevision: Date.parse(expiredPresentation.updatedAt),
+    expectedRevision: expiredPresentation.presentationRevision, // K18-023: integer CAS
     now: new Date().toISOString(),
     maximumAttempts: MAX_ATTEMPTS,
   });
@@ -179,15 +179,15 @@ try {
   const casPresentation = approvalRequests.getPresentation("pol_cas")!;
   const firstClaim = approvalRequests.claimAndRecoverPresentation({
     approvalId: "pol_cas",
-    expectedRevision: Date.parse(casPresentation.updatedAt),
+    expectedRevision: casPresentation.presentationRevision, // K18-023: integer CAS
     now: new Date().toISOString(),
     maximumAttempts: MAX_ATTEMPTS,
   });
   assert.equal(firstClaim.result, "redriven");
-  // The same stale revision must NOT claim again: the row's updated_at moved.
+  // The same stale revision must NOT claim again: presentation_revision advanced.
   const secondClaim = approvalRequests.claimAndRecoverPresentation({
     approvalId: "pol_cas",
-    expectedRevision: Date.parse(casPresentation.updatedAt),
+    expectedRevision: casPresentation.presentationRevision, // stale monotonic revision must NOT claim again
     now: new Date().toISOString(),
     maximumAttempts: MAX_ATTEMPTS,
   });

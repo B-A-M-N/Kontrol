@@ -689,7 +689,8 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
         update approval_presentations
         set state = 'decision_committed',
             decision_committed_at = ?,
-            updated_at = ?
+            updated_at = ?,
+            presentation_revision = presentation_revision + 1
         where approval_id = ?
       `)
       .run(now, now, approvalId);
@@ -711,7 +712,8 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
         update approval_presentations
         set state = 'expired',
             expired_at = ?,
-            updated_at = ?
+            updated_at = ?,
+            presentation_revision = presentation_revision + 1
         where approval_id = ? and state != 'decision_committed'
       `)
       .run(now, now, approvalId);
