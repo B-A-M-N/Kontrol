@@ -36,11 +36,12 @@ export interface MaintenanceDeps {
     expirePending(reason: undefined, pageSize: number): Array<{ approvalId: string; workSessionId?: string }>;
   };
   onApprovalExpired?: (approvalId: string) => void;
-  /** K-004: bounded presentation-recovery re-drive for failing surfaces. */
+  /** K-004/K17-003: bounded presentation-recovery re-drive for failing surfaces. */
   presentationRecovery?: {
-    listRecoveryDue(now: string, limit: number): Array<{ approvalId: string; state: string; recoveryAttempts?: number }>;
-    advanceRecoveryDeadline(approvalId: string, nextDeadline: string): boolean;
-    redriveDelivery(approvalId: string): unknown;
+    listRecoveryDue(now: string, limit: number): Array<{ approvalId: string; state: string; recoveryAttempts?: number; updatedAt: string }>;
+    claimAndRecoverPresentation(input: { approvalId: string; expectedRevision: number; now: string; maximumAttempts: number }): { result: string };
+    /** K17-004: notify the attention surface that a fresh attempt exists. */
+    onRedrive?(approvalId: string): void;
   };
   /** A-003: authoritative approval expiry lookup for recovery bounding. */
   approvalExpiry?: (approvalId: string) => string | undefined;
@@ -80,10 +81,6 @@ export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
   // exponential backoff, never past the approval's own expiry, and never
   // beyond this attempt ceiling.
   const PRESENTATION_RECOVERY_MAX_ATTEMPTS = 5;
-  const PRESENTATION_RECOVERY_BASE_BACKOFF_MS = 30_000;
-  const PRESENTATION_RECOVERY_MAX_BACKOFF_MS = 10 * 60_000;
-  const approvalExpiryOf = (approvalId: string): string | undefined =>
-    approvalExpiry?.(approvalId);
   const TELEMETRY_INGRESS_PRUNE_PAGE_SIZE = 500;
   const COMPACT_PAGE_SIZE = 500;
   const COMPACT_BATCH_SIZE = 250;
@@ -266,35 +263,36 @@ export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
           return;
         }
 
-        // A-003: presentation-recovery re-drive. Bounded page with an
-        // atomically-claimed backoff deadline: each due record's deadline is
-        // advanced BEFORE re-driving so the SAME record cannot stay due for
-        // the next scan (a full page always makes progress). Recovery is
-        // bounded by attempts and never runs past the approval's own expiry —
-        // a renderer failure never extends the authorization window.
+        // A-003/K17-003: presentation-recovery re-drive through ONE canonical
+        // atomic admission (claimAndRecoverPresentation). Each due record is
+        // claimed by revision CAS and either redriven, exhausted into an
+        // explicit fallback state, or skipped as already-claimed — so a full
+        // page of exhausted records can never strand the cursor: exhaustion
+        // CHANGES eligible state, the deadline claim advances, or the scan
+        // terminates. Recovery is bounded by attempts and clamped to the
+        // approval's own expiry.
         if (!presentationRecoveryDone) {
           try {
             const nowIso = new Date().toISOString();
             const due = presentationRecovery!.listRecoveryDue(nowIso, MAINTENANCE_PAGE_SIZE);
+            let stateChanged = false;
             for (const presentation of due) {
-              const expiry = approvalExpiryOf(presentation.approvalId);
-              if (expiry !== undefined && Date.parse(expiry) <= Date.now()) continue;
-              const attempts = presentation.recoveryAttempts ?? 0;
-              if (attempts >= PRESENTATION_RECOVERY_MAX_ATTEMPTS) continue;
-              // Claim: advance the deadline with bounded backoff. Losing the
-              // claim (false) means another scan already re-armed it.
-              const backoffMs = Math.min(
-                PRESENTATION_RECOVERY_BASE_BACKOFF_MS * 2 ** Math.min(attempts, 6),
-                PRESENTATION_RECOVERY_MAX_BACKOFF_MS,
-              );
-              const claimed = presentationRecovery!.advanceRecoveryDeadline(
-                presentation.approvalId,
-                new Date(Date.now() + backoffMs).toISOString(),
-              );
-              if (!claimed) continue;
-              presentationRecovery!.redriveDelivery(presentation.approvalId);
+              const outcome = presentationRecovery!.claimAndRecoverPresentation({
+                approvalId: presentation.approvalId,
+                expectedRevision: Date.parse(presentation.updatedAt),
+                now: nowIso,
+                maximumAttempts: PRESENTATION_RECOVERY_MAX_ATTEMPTS,
+              });
+              if (outcome.result === "redriven") {
+                stateChanged = true;
+                presentationRecovery!.onRedrive?.(presentation.approvalId);
+              } else if (outcome.result === "recovery_exhausted") {
+                // Exhausted records leave the eligible set: the next page can
+                // no longer return the same rows.
+                stateChanged = true;
+              }
             }
-            presentationRecoveryDone = due.length < MAINTENANCE_PAGE_SIZE;
+            presentationRecoveryDone = (due.length < MAINTENANCE_PAGE_SIZE) && !stateChanged;
           } catch (error) {
             reportMaintenanceFailure("approval_presentation_recovery", error);
             presentationRecoveryDone = true;

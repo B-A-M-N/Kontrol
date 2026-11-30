@@ -8,7 +8,8 @@ export type ApprovalPresentationState =
   | "acknowledged"
   | "decision_committed"
   | "expired"
-  | "presentation_unavailable";
+  | "presentation_unavailable"
+  | "recovery_exhausted";
 
 export type ApprovalPresentationFailureReason =
   | "missing"
@@ -135,6 +136,21 @@ export interface ApprovalPresentationStore {
    * Returns false when another scan already claimed the record.
    */
   advanceRecoveryDeadline(approvalId: string, nextDeadline: string): boolean;
+  /**
+   * K17-003: canonical atomic recovery admission. CAS on the caller-observed
+   * revision; atomically produces redriven / not_due / already_claimed /
+   * approval_expired / recovery_exhausted / no_longer_pending. Exhausted
+   * records transition to `recovery_exhausted` and leave the due scan; the
+   * next deadline is clamped to the approval's own expiry.
+   */
+  claimAndRecoverPresentation(input: PresentationRecoveryInput): PresentationRecoveryOutcome;
+  /**
+   * K17-002: explicit owner-authorized presentation takeover. Atomically
+   * fences the previous presentation, mints a fresh delivery correlation,
+   * clears obsolete acknowledgement fields, and binds the new reviewer
+   * context — without weakening context validation or extending expiry.
+   */
+  takeoverPresentation(input: PresentationTakeoverInput): PresentationTakeoverResult;
   diagnostics(): ApprovalPresentationDiagnostics;
 }
 
@@ -146,10 +162,50 @@ const PRESENTATION_STATES: ApprovalPresentationState[] = [
   "decision_committed",
   "expired",
   "presentation_unavailable",
+  "recovery_exhausted",
 ];
 
 /** K-004: bounded interval before a failing presentation is re-driven. */
 export const PRESENTATION_RECOVERY_INTERVAL_MS = 60_000;
+
+/**
+ * K17-003: canonical recovery admission. Every maintenance iteration either
+ * advances a cursor, changes eligible state, or terminates — an exhausted or
+ * expired record leaves the recovery scan instead of staying perpetually due.
+ */
+export type PresentationRecoveryResult =
+  | "redriven"
+  | "not_due"
+  | "already_claimed"
+  | "approval_expired"
+  | "recovery_exhausted"
+  | "no_longer_pending";
+
+export interface PresentationRecoveryInput {
+  approvalId: string;
+  /** Caller-observed row revision (Date.parse(updated_at)); CAS guard. */
+  expectedRevision: number;
+  now: string;
+  maximumAttempts: number;
+}
+
+export type PresentationRecoveryOutcome =
+  | { result: "redriven"; presentation: ApprovalPresentation }
+  | { result: PresentationRecoveryResult; presentation?: ApprovalPresentation };
+
+export interface PresentationTakeoverInput {
+  approvalId: string;
+  /** Delivery correlation the caller currently observes (from GET projection). */
+  expectedDeliveryCorrelationId: string;
+  /** Caller-observed row revision (Date.parse(updated_at)); CAS guard. */
+  expectedPresentationRevision: number;
+  targetReviewerContextId: string;
+  reason: string;
+}
+
+export type PresentationTakeoverResult =
+  | { ok: true; presentation: ApprovalPresentation }
+  | { ok: false; reason: string; message: string };
 
 export function createApprovalPresentationStore(database: DatabaseHandle): ApprovalPresentationStore {
   let missingAcknowledgementAttempts = 0;
@@ -323,6 +379,158 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
       `)
       .run(nextDeadline, new Date().toISOString(), approvalId, nextDeadline);
     return result.changes > 0;
+  }
+
+  function approvalExpiryOf(approvalId: string): string | undefined {
+    const row = database.sqlite
+      .prepare("select expires_at from approval_requests where id = ?")
+      .get(approvalId) as { expires_at?: string | null } | undefined;
+    return row?.expires_at ?? undefined;
+  }
+
+  /**
+   * K17-003: one canonical recovery operation. CAS admission on
+   * expectedRevision (the caller's observed updated_at) replaces the old
+   * advance-then-redrive pair, so a stale caller can never re-drive a row
+   * another scan already claimed. Exhausted attempts leave the due scan by
+   * transitioning to `recovery_exhausted` (an actionable fallback state that
+   * maintenance no longer automatically re-drives), and the next deadline is
+   * always clamped to the approval's own expiry.
+   */
+  function claimAndRecoverPresentation(input: PresentationRecoveryInput): PresentationRecoveryOutcome {
+    const approval = selectApprovalScope(input.approvalId);
+    if (!approval) return { result: "no_longer_pending" };
+    const row = selectPresentation(input.approvalId);
+    if (!row) return { result: "no_longer_pending" };
+    const pending = database.sqlite
+      .prepare("select status, expires_at from approval_requests where id = ?")
+      .get(input.approvalId) as { status: string; expires_at?: string | null } | undefined;
+    if (!pending || pending.status !== "pending") return { result: "no_longer_pending", presentation: rowToPresentation(row) };
+    if (pending.expires_at && Date.parse(pending.expires_at) <= Date.parse(input.now)) {
+      return { result: "approval_expired", presentation: rowToPresentation(row) };
+    }
+    const CAS = `
+      where approval_id = ?
+        and state in ('delivery_pending', 'presentation_unavailable')
+        and (recovery_deadline_at is not null and recovery_deadline_at <= ?)
+        and updated_at = ?`;
+    const attemptCount = row.recovery_attempts ?? 0;
+    if (attemptCount >= input.maximumAttempts) {
+      // Terminal for automatic recovery: leave the due scan permanently.
+      const exhausted = database.sqlite
+        .prepare(`
+          update approval_presentations
+          set state = 'recovery_exhausted',
+              unavailable_reason = coalesce(unavailable_reason, '') || ' | recovery attempts exhausted',
+              updated_at = ?` + CAS + `
+        `)
+        .run(new Date().toISOString(), input.approvalId, input.now, row.updated_at);
+      if (exhausted.changes > 0) return { result: "recovery_exhausted", presentation: get(input.approvalId) };
+      return { result: "already_claimed", presentation: get(input.approvalId) };
+    }
+    const backoffMs = Math.min(
+      PRESENTATION_RECOVERY_INTERVAL_MS * 2 ** Math.min(attemptCount, 6),
+      30 * 60_000,
+    );
+    let nextDeadlineMs = Date.parse(input.now) + backoffMs;
+    const expiryMs = pending.expires_at ? Date.parse(pending.expires_at) : undefined;
+    if (expiryMs !== undefined) nextDeadlineMs = Math.min(nextDeadlineMs, expiryMs);
+    const claimed = database.sqlite
+      .prepare(`
+        update approval_presentations
+        set recovery_deadline_at = ?,
+            recovery_attempts = recovery_attempts + 1,
+            updated_at = ?` + CAS + `
+      `)
+      .run(new Date(nextDeadlineMs).toISOString(), new Date().toISOString(), input.approvalId, input.now, row.updated_at);
+    if (claimed.changes === 0) return { result: "already_claimed", presentation: get(input.approvalId) };
+    // Genuine redrive: fresh delivery correlation fences stale cards.
+    const deliveryCorrelationId = `apd_${randomUUID()}`;
+    const now = new Date().toISOString();
+    const redriven = database.sqlite
+      .prepare(`
+        update approval_presentations
+        set state = 'delivery_pending',
+            delivery_correlation_id = ?,
+            delivery_requested_at = ?,
+            acknowledged_at = null,
+            updated_at = ?
+        where approval_id = ? and state in ('delivery_pending', 'presentation_unavailable')
+      `)
+      .run(deliveryCorrelationId, now, now, input.approvalId);
+    if (redriven.changes === 0) return { result: "already_claimed", presentation: get(input.approvalId) };
+    return { result: "redriven", presentation: get(input.approvalId)! };
+  }
+
+  /**
+   * K17-002: owner-authorized presentation takeover. Validates the caller's
+   * observed identity (delivery correlation + revision) in the same
+   * transaction that fences the previous presentation. The approval's
+   * operation and expiry are preserved; only the presentation context moves.
+   */
+  function takeoverPresentation(input: PresentationTakeoverInput): PresentationTakeoverResult {
+    const approval = selectApprovalScope(input.approvalId);
+    if (!approval) return { ok: false, reason: "missing", message: `Approval ${input.approvalId} does not exist.` };
+    const pending = database.sqlite
+      .prepare("select status, expires_at from approval_requests where id = ?")
+      .get(input.approvalId) as { status: string; expires_at?: string | null } | undefined;
+    if (!pending || pending.status !== "pending") {
+      return { ok: false, reason: "no_longer_pending", message: `Approval ${input.approvalId} is not pending.` };
+    }
+    if (pending.expires_at && Date.parse(pending.expires_at) <= Date.now()) {
+      return { ok: false, reason: "expired", message: `Approval ${input.approvalId} has expired.` };
+    }
+    const row = ensurePresentation(input.approvalId);
+    if (!row) return { ok: false, reason: "missing", message: `Approval ${input.approvalId} has no presentation record.` };
+    const presentation = rowToPresentation(row);
+    if (presentation.state === "decision_committed") {
+      return { ok: false, reason: "decided", message: `Approval ${input.approvalId} already has a committed decision.` };
+    }
+    if (presentation.state === "expired") {
+      return { ok: false, reason: "expired", message: `Approval ${input.approvalId} presentation expired.` };
+    }
+    if (
+      input.expectedDeliveryCorrelationId
+      && presentation.deliveryCorrelationId
+      && presentation.deliveryCorrelationId !== input.expectedDeliveryCorrelationId
+    ) {
+      return { ok: false, reason: "stale", message: `Approval ${input.approvalId} presentation moved on; refetch and retry.` };
+    }
+    if (Number.isFinite(input.expectedPresentationRevision)
+      && Math.abs(Date.parse(row.updated_at) - input.expectedPresentationRevision) > 1) {
+      return { ok: false, reason: "stale", message: `Approval ${input.approvalId} presentation moved on; refetch and retry.` };
+    }
+    const now = new Date().toISOString();
+    const deliveryCorrelationId = `apd_${randomUUID()}`;
+    const taken = database.sqlite
+      .prepare(`
+        update approval_presentations
+        set state = 'delivery_pending',
+            delivery_correlation_id = ?,
+            delivery_requested_at = ?,
+            presented_at = null,
+            presentation_correlation_id = null,
+            ui_generation = null,
+            reviewer_context_id = ?,
+            acknowledged_at = null,
+            unavailable_reason = ?,
+            updated_at = ?
+        where approval_id = ? and state not in ('decision_committed', 'expired')
+          and updated_at = ?
+      `)
+      .run(
+        deliveryCorrelationId,
+        now,
+        input.targetReviewerContextId,
+        `takeover: ${input.reason.slice(0, 200)}`,
+        now,
+        input.approvalId,
+        row.updated_at,
+      );
+    if (taken.changes === 0) {
+      return { ok: false, reason: "stale", message: `Approval ${input.approvalId} presentation moved on; refetch and retry.` };
+    }
+    return { ok: true, presentation: get(input.approvalId)! };
   }
 
   function listRecoveryDue(now: string, limit: number): ApprovalPresentation[] {
@@ -548,6 +756,8 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
     requestAlternativeSurface,
     listRecoveryDue,
     advanceRecoveryDeadline,
+    claimAndRecoverPresentation,
+    takeoverPresentation,
     reportPresented,
     acknowledge,
     recordAcknowledgementAttempt: incrementAcknowledgementAttempt,

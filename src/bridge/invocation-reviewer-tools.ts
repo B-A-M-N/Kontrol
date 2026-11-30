@@ -272,11 +272,16 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
         if (!args.endpointRef || !args.credentialRef) {
           return err("https_webhook transport configuration requires endpointRef and credentialRef.", "invalid_transport_config");
         }
-        // T-002: unknown provider adapter IDs fail configuration validation —
-        // they never silently become generic webhooks.
-        const providerCheck = providerAdapterRegistry.validateProviderAdapterId(args.providerAdapterId ?? "generic_webhook");
-        if (!providerCheck.ok) {
-          return err(providerCheck.error ?? "unknown provider adapter", "unknown_provider_adapter");
+        // K17-009/K17-010: THE authoritative compatibility check. A
+        // scheduled-pull adapter ID can no longer pass under an HTTPS
+        // webhook configuration, and unknown IDs fail closed.
+        const installCheck = providerAdapterRegistry.validateInstallation({
+          providerAdapterId: args.providerAdapterId ?? "generic_webhook",
+          transport: "https_webhook",
+          configuration: { endpointUrl: args.endpointRef },
+        });
+        if (!installCheck.ok) {
+          return err(installCheck.error ?? "incompatible provider installation", "incompatible_provider_installation");
         }
         const stored = registry.register({
           ownerPrincipalId: auth.operatorPrincipalId,

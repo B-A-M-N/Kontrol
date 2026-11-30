@@ -116,7 +116,7 @@ export const approvalStatusSchema = z.object({
 });
 
 export const approvalPresentationSchema = z.object({
-  state: z.enum(["pending", "delivery_pending", "presented", "acknowledged", "decision_committed", "expired", "presentation_unavailable"]),
+  state: z.enum(["pending", "delivery_pending", "presented", "acknowledged", "decision_committed", "expired", "presentation_unavailable", "recovery_exhausted"]),
   reviewerContextId: z.string().optional(),
   deliveryCorrelationId: z.string().optional(),
   deliveryRequestedAt: z.string().optional(),

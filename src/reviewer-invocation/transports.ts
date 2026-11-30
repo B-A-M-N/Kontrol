@@ -48,8 +48,33 @@ export type TransportDispatchOutcome =
   | { status: "no_op_pull" }
   | { status: "dispatched"; receipt: ReviewerInvocationDeliveryReceipt }
   | { status: "accepted"; receipt: ReviewerInvocationDeliveryReceipt }
-  | { status: "blocked_quota" | "blocked_auth" | "uncertain"; code: string; reason: string; receipt?: ReviewerInvocationDeliveryReceipt }
+  | { status: "blocked_quota" | "blocked_auth" | "uncertain"; code: string; reason: string; receipt?: ReviewerInvocationDeliveryReceipt; /** K17-014: provider-instructed eligible retry time (durable recovery). */ retryAt?: string }
   | { status: "failed"; retryable: boolean; reason: string };
+
+/**
+ * K17-015: controlled outbound execution capability for execution-triggering
+ * adapters. Provider implementations PREPARE requests; the shared transport
+ * implementation owns destination validation, credential resolution,
+ * authority revalidation, send-boundary commitment, transmission, and outcome
+ * classification. Adapters are trusted code components, not a sandbox: an
+ * adapter that violates its dispatch contract is quarantined, not retried.
+ */
+export interface AuthorizedDispatchIO {
+  send(prepared: {
+    url: string;
+    headers: Record<string, string>;
+    body: string;
+    beforeSend?: () => { ok: true } | { ok: false; code: string; reason: string };
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    bodyText: string;
+    responseHeaders: Headers;
+    ambiguous?: boolean;
+    code?: string;
+    reason?: string;
+  }>;
+}
 
 /**
  * T-007: normalized provider dispatch blocker. Transports and provider
@@ -90,7 +115,10 @@ export function blockerFromOutcome(
   outcome: Extract<TransportDispatchOutcome, { status: "blocked_quota" | "blocked_auth" | "uncertain" }>,
   responseHeaders?: Headers,
 ): ProviderDispatchBlocker {
-  const retryAt = retryAfterToRetryAt(responseHeaders?.get("retry-after") ?? undefined);
+  // K17-014: the outcome's durable retryAt (from Retry-After) takes
+  // precedence so the parsed deadline reaches the dispatcher, not just a
+  // human-readable reason string.
+  const retryAt = outcome.retryAt ?? retryAfterToRetryAt(responseHeaders?.get("retry-after") ?? undefined);
   if (outcome.status === "blocked_quota") {
     return {
       code: outcome.code,

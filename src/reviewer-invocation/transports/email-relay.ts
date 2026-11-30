@@ -6,6 +6,13 @@
  * - Distinguishes confirmed non-delivery (retryable/permanent failure) from
  *   ambiguous post-send timeout (`uncertain`).
  * - Email dispatch records `dispatched` only — NEVER `picked_up`.
+ *
+ * K17-013: MULTI-INSTALLATION EMAIL SUPPORT IS NOT CLAIMED. Every
+ * installation currently relies on ONE global relay credential and sender
+ * configuration (`KONTROL_EMAIL_RELAY_*` environment plus the "global"
+ * delivery profile); installation-specific email credential and destination
+ * binding is not implemented. Do not present email_relay as
+ * per-installation scoped until that binding exists.
  */
 import { buildMetadataOnlyEventPayload } from "../event-subscriptions.js";
 import { safeOutboundPost } from "../outbound-http-policy.js";
@@ -60,7 +67,11 @@ export function createHttpEmailSender(deps: {
       beforeSend: message.beforeSend,
     });
     if (!res.ok) {
-      return { ok: false, ambiguous: Boolean(res.ambiguous), retryable: !res.ambiguous, reason: res.reason };
+      // K17-013: shared ambiguous-send semantics — a post-transmission
+      // server failure may have delivered the email; never classify as
+      // confirmed non-delivery.
+      const ambiguous = Boolean(res.ambiguous) || res.reason.includes("timeout");
+      return { ok: false, ambiguous, retryable: !ambiguous, reason: res.reason };
     }
     if (res.status >= 200 && res.status < 300) {
       let deliveryId: string | undefined;
@@ -73,8 +84,10 @@ export function createHttpEmailSender(deps: {
     }
     return {
       ok: false,
-      ambiguous: false,
-      retryable: res.status >= 500 || res.status === 429,
+      // K17-013: 5xx after transmission is ambiguous (the relay may have
+      // accepted and queued the message); 429 is retryable per provider policy.
+      ambiguous: res.status >= 500,
+      retryable: res.status === 429,
       reason: `Email relay returned HTTP ${res.status}.`,
     };
   };

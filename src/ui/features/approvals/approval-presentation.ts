@@ -93,7 +93,7 @@ export async function acknowledgeApprovalPresentation(
 export function parseApprovalPresentation(value: unknown): PolicyApprovalView["presentation"] {
   if (!value || typeof value !== "object") return undefined;
   const obj = value as Record<string, unknown>;
-  const states = ["pending", "delivery_pending", "presented", "acknowledged", "decision_committed", "expired", "presentation_unavailable"];
+  const states = ["pending", "delivery_pending", "presented", "acknowledged", "decision_committed", "expired", "presentation_unavailable", "recovery_exhausted"];
   if (typeof obj.state !== "string" || !states.includes(obj.state)) return undefined;
   return {
     state: obj.state as NonNullable<PolicyApprovalView["presentation"]>["state"],

@@ -6,7 +6,7 @@
  * than direct database administration. Never accepts raw credentials in argv
  * and never prints raw bearer tokens to stdout by default.
  */
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -343,29 +343,50 @@ export async function runReviewerCli(args: string[], customDeps?: ReviewerCliDep
           });
           return { status: res.status, body: await res.json() as Record<string, unknown> };
         };
-        // 1. Present: mint the durable presentation row.
-        const present = await post("/api/owner/approvals/present", { approvalId });
+        // 1. Present: mint the durable presentation row. When another surface
+        // already owns the presentation (e.g. an inaccessible MCP App), the
+        // explicit owner takeover fences it atomically.
+        let present = await post("/api/owner/approvals/present", { approvalId });
         if (present.status !== 200 || present.body.ok !== true) {
-          err(`Error (${present.status}): ${String(present.body.message ?? present.body.code ?? "present failed")}`);
-          return 1;
+          const takeover = await post("/api/owner/approvals/takeover", {
+            approvalId,
+            reason: "owner CLI decide",
+          });
+          if (takeover.status !== 200 || takeover.body.ok !== true) {
+            err(`Error (${present.status}): ${String(present.body.message ?? present.body.code ?? "present failed")}`);
+            return 1;
+          }
+          present = takeover;
         }
         const deliveryCorrelationId = String((present.body.presentation as Record<string, unknown>).deliveryCorrelationId);
         const approval = present.body.approval as Record<string, unknown>;
         const options = Array.isArray(approval.options) ? approval.options as Array<Record<string, unknown>> : [];
-        const uiGeneration = `owner-cli:${Date.now()}`;
+        // K17-006: collision-resistant UI generation for THIS surface
+        // instance (not Date.now() alone), plus a stable clientMutationId so
+        // a lost HTTP response can be retried idempotently.
+        const cliSurfaceInstanceId = `owner-cli:${randomUUID()}`;
+        const clientMutationId = `owner-cli-decide:${approvalId}:${cliSurfaceInstanceId}`;
         // 2. Render the exact operation and collect the HUMAN acknowledgement.
+        // K17-006: label preview limitations exactly like the Workspace App —
+        // commands are truncated/redacted server-side and may be incomplete.
+        const previewIncomplete = approval.command !== undefined
+          && String(approval.command).includes("…");
         out([
           `Approval ${String(approval.approvalId)}  (${String(approval.tool ?? approval.kind ?? "")})`,
           `  ${String(approval.title ?? "")}`,
           `  ${String(approval.description ?? "")}`,
           ...(approval.command ? [`  command: ${String(approval.command)}`] : []),
+          ...(previewIncomplete ? ["  NOTE: the command preview above is TRUNCATED/REDACTED and may not show the full operation."] : []),
           ...(approval.path ? [`  path: ${String(approval.path)}`] : []),
           `  workspace: ${String(approval.workspaceId ?? "-")}  expires: ${String(approval.expiresAt ?? "-")}`,
+          ...(options.some((option) => String(option.scope ?? "") === "workspace") ? [
+            "  WARNING: an option below grants a WORKSPACE-scoped reusable authorization.",
+          ] : []),
           "",
           ...options.map((option, index) => `  [${index + 1}] ${String(option.label ?? option.id)} (${String(option.effect ?? "")}${option.scope ? `, scope: ${String(option.scope)}` : ""})`),
           "",
         ].join("\n"));
-        const reported = await post("/api/owner/approvals/presentation", { approvalId, deliveryCorrelationId, uiGeneration, workspaceId: approval.workspaceId });
+        const reported = await post("/api/owner/approvals/presentation", { approvalId, deliveryCorrelationId, uiGeneration: cliSurfaceInstanceId, workspaceId: approval.workspaceId });
         if (reported.status !== 200 || reported.body.ok !== true) {
           err(`Error (${reported.status}): ${String(reported.body.message ?? reported.body.reason ?? "presentation report failed")}`);
           return 1;
@@ -382,15 +403,24 @@ export async function runReviewerCli(args: string[], customDeps?: ReviewerCliDep
         }
         // 3. Acknowledge: the human saw and selected on THIS surface.
         const acknowledged = await post("/api/owner/approvals/acknowledge", {
-          approvalId, deliveryCorrelationId, presentationCorrelationId, uiGeneration, workspaceId: approval.workspaceId,
+          approvalId, deliveryCorrelationId, presentationCorrelationId, uiGeneration: cliSurfaceInstanceId, workspaceId: approval.workspaceId,
         });
         if (acknowledged.status !== 200 || acknowledged.body.ok !== true) {
           err(`Error (${acknowledged.status}): ${String(acknowledged.body.message ?? acknowledged.body.reason ?? "acknowledgement failed")}`);
           return 1;
         }
-        // 4. Decide through the canonical authority.
+        // 4. Decide through the canonical authority, binding the EXACT
+        // acknowledged presentation identity (K17-001) and an idempotent
+        // clientMutationId (K17-006).
         const decided = await post("/api/owner/approvals/decision", {
-          approvalId, decision: selected, ...(reason ? { reason } : {}), workspaceId: approval.workspaceId,
+          approvalId,
+          decision: selected,
+          ...(reason ? { reason } : {}),
+          workspaceId: approval.workspaceId,
+          uiGeneration: cliSurfaceInstanceId,
+          deliveryCorrelationId,
+          presentationCorrelationId,
+          clientMutationId,
         });
         if (decided.status !== 200 || decided.body.ok !== true) {
           err(`Error (${decided.status}): ${String(decided.body.content ?? decided.body.message ?? "decision rejected")}`);

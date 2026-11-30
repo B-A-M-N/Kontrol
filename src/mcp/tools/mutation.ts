@@ -14,6 +14,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import type { ServerConfig } from "../../config.js";
 import type { PolicyEngine } from "../../policy.js";
 import type { PolicyEnforcer } from "../../policy-enforcement.js";
+import type { createApprovalRequestManager } from "../../approval-requests.js";
 import {
   editFileTool,
   writeFileTool,
@@ -92,6 +93,8 @@ export interface MutationToolsDeps {
   readonly recordPublicationFailure?: (input: { jobId: string; receiptId: string; outcome: "rejected" | "conflict"; reason: string }) => void;
   /** Final-boundary participant execution revalidation (K-151-005). */
   readonly revalidateParticipantExecution?: () => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
+  /** K17-020: authoritative approval continuation projection for approval_required. */
+  readonly approvalRequests?: ReturnType<typeof createApprovalRequestManager>;
   readonly scheduledJobFor?: (workSessionId: string) => {
     id: string;
     activeDispatchAttemptId?: string;
@@ -446,7 +449,7 @@ export function registerMutationTools(
             tool: writeTool,
             workspaceId,
             path: input.path,
-          });
+          }, deps.approvalRequests ? { approvalRequests: deps.approvalRequests } : undefined);
         }
       }
 
@@ -649,7 +652,7 @@ export function registerMutationTools(
             tool: toolNames.edit,
             workspaceId,
             path: input.path,
-          });
+          }, deps.approvalRequests ? { approvalRequests: deps.approvalRequests } : undefined);
         }
       }
 
@@ -816,7 +819,7 @@ export function registerMutationTools(
               tool: "apply_patch",
               workspaceId,
               path: affectedPaths[0],
-            });
+            }, deps.approvalRequests ? { approvalRequests: deps.approvalRequests } : undefined);
           }
         }
 

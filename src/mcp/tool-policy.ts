@@ -13,6 +13,7 @@ import { authorizeWorkSessionAction } from "../work-session-action-guard.js";
 import type { WorkSessionManager } from "../work-sessions.js";
 import { mcpRequestContext } from "./request-context.js";
 import { mcpOwnerContextId } from "./owner-context.js";
+import type { PolicyToolConfig } from "../policy/types.js";
 import { shellTelemetrySync } from "../redaction.js";
 
 export function directPolicyPrincipal(workspaceId: string, fallback?: {
@@ -46,6 +47,8 @@ export function policyFailureResponse(
     path?: string;
     command?: string;
   },
+  /** K17-020: authoritative continuation projection for approval_required. */
+  projection?: Pick<PolicyToolConfig, "approvalRequests">,
 ): {
   content: Array<{ type: "text"; text: string }>;
   isError: boolean;
@@ -53,6 +56,12 @@ export function policyFailureResponse(
   structuredContent?: Record<string, unknown>;
 } {
   if (result.approvalRequired && result.approvalId) {
+    // K17-020: the caller receives an authoritative continuation projection —
+    // exact operation identity, expiry, live presentation state, and the
+    // recovery options — so neither the model nor the user has to guess
+    // whether an approved operation is still pending execution.
+    const approvalProjection = projection?.approvalRequests?.get(result.approvalId);
+    const presentationProjection = projection?.approvalRequests?.getPresentation(result.approvalId);
     const message = `Approval required. Approve ${result.approvalId} in the Kontrol review UI — call the open_approval_center tool to render the workspace approval center if this card is not visible — then retry this exact tool call with approvalResumeId set to ${result.approvalId}. The retry consumes the human decision without prompting again. If no approval surface renders, the same durable approval ${result.approvalId} is decidable through the owner-only local fallback (GET /api/owner/approvals, POST /api/owner/approvals/decision with owner authentication); the human decision there authorizes this exact operation.`;
     const card: Record<string, unknown> = {
       tool: context.tool,
@@ -66,11 +75,21 @@ export function policyFailureResponse(
       // always surfaces the approval so the model/host can drive the reviewer
       // to the exact approval center instead of a dead end.
       rendererAction: "open_approval_center",
+      // K17-020: authoritative continuation fields.
+      operationIdentity: approvalProjection?.operationHash ?? undefined,
+      ...(approvalProjection?.expiresAt ? { expiresAt: approvalProjection.expiresAt } : {}),
+      ...(presentationProjection ? { presentationState: presentationProjection.state } : {}),
+      recoveryOptions: [
+        "open_approval_center renderer (if the host mounted the approval iframe)",
+        "owner fallback: GET /api/owner/approvals + POST /api/owner/approvals/decision (owner token)",
+        "owner CLI: kontrol approvals decide <approvalId>",
+      ],
       // K-003 path 3: independent owner fallback — same durable approval,
       // same authority module, never a bypass.
       ownerFallback: {
         list: "GET /api/owner/approvals",
         decide: "POST /api/owner/approvals/decision",
+        takeover: "POST /api/owner/approvals/takeover",
         auth: "owner token",
       },
       summary: {

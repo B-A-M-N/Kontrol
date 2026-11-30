@@ -14,6 +14,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import type { ServerConfig } from "../../config.js";
 import type { PolicyEngine } from "../../policy.js";
 import type { PolicyEnforcer } from "../../policy-enforcement.js";
+import type { createApprovalRequestManager } from "../../approval-requests.js";
 import {
   editFileTool,
   writeFileTool,
@@ -97,6 +98,8 @@ export interface WorkspaceToolsDeps {
   readonly recordPublicationFailure?: (input: { jobId: string; receiptId: string; outcome: "rejected" | "conflict"; reason: string }) => void;
   /** Final-boundary participant execution revalidation (K-151-005). */
   readonly revalidateParticipantExecution?: () => Promise<{ allowed: boolean; reason?: string }> | { allowed: boolean; reason?: string };
+  /** K17-020: authoritative approval continuation projection for approval_required. */
+  readonly approvalRequests?: ReturnType<typeof createApprovalRequestManager>;
   readonly scheduledJobFor?: (workSessionId: string) => {
     id: string;
     activeDispatchAttemptId?: string;
@@ -226,6 +229,7 @@ export function registerWorkspaceTools(
     recordPublicationFailure,
     scheduledJobFor,
     revalidateParticipantExecution: deps.revalidateParticipantExecution,
+    approvalRequests: deps.approvalRequests,
   })) {
     registeredToolNames.add(name);
   }

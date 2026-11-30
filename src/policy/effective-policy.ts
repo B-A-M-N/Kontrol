@@ -19,6 +19,7 @@ import {
   listAllApprovals,
   resolvePolicyReviewerAuthority,
   reviewerOwnerContextId,
+  reviewerPresentationContextId,
 } from "./reviewer-authority.js";
 import {
   approvalCardSchema,
@@ -99,12 +100,19 @@ export function registerApprovalInspectionTools(server: McpServer, config: Polic
         .map(([id, count]) => ({ workspaceId: id, count }))
         .sort((left, right) => left.workspaceId.localeCompare(right.workspaceId));
       const resolvedWorkspaceId = workspaceId ?? (workspaces.length === 1 ? workspaces[0].workspaceId : null);
-      // A-001: an app-tools call is NOT evidence the host mounted anything.
-      // It records only that Kontrol advertised the renderer for this call
-      // (renderer_requested). app_connected evidence comes solely from an
+      // A-001/K17-005: an app-tools call is NOT evidence the host mounted
+      // anything. It records only that Kontrol advertised the renderer for
+      // this call (renderer_requested), scoped to the calling principal and
+      // reviewer context. app_connected evidence comes solely from an
       // authenticated Workspace App long-poll target; card_presented from a
       // real presentation receipt.
-      if (resolvedWorkspaceId) config.approvalSurfaceEvents?.record(resolvedWorkspaceId, "renderer_requested");
+      if (resolvedWorkspaceId) {
+        const callerReviewerContext = reviewerPresentationContextId(config, authority);
+        config.approvalSurfaceEvents?.record(resolvedWorkspaceId, "renderer_requested", {
+          authenticatedPrincipalId: config.connectionContext?.authenticatedPrincipalId ?? config.principalId,
+          ...(callerReviewerContext ? { reviewerContextId: callerReviewerContext } : {}),
+        });
+      }
       const scopeSuffix = workspaces.length > 1 ? ` across ${workspaces.length} workspaces` : "";
       // K-001: report what this invocation can actually rely on. The iframe
       // this call returns exists only if the host mounted the renderer; the

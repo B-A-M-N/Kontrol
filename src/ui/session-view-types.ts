@@ -56,7 +56,7 @@ export interface ApprovalOutcomeRecord {
 }
 
 export interface ApprovalPresentationView {
-  state: "pending" | "delivery_pending" | "presented" | "acknowledged" | "decision_committed" | "expired" | "presentation_unavailable";
+  state: "pending" | "delivery_pending" | "presented" | "acknowledged" | "decision_committed" | "expired" | "presentation_unavailable" | "recovery_exhausted";
   reviewerContextId?: string;
   deliveryCorrelationId?: string;
   deliveryRequestedAt?: string;

@@ -70,6 +70,19 @@ export interface DispatchOutbox {
   /** Preserve claimed work without retries until an explicit operator-driven resume. */
   markSuspended(claim: OutboxClaim, reason: string): boolean;
 
+  /**
+   * K17-014: suspend with a DURABLE eligible-retry time. Unlike
+   * markSuspended (operator-resumed only), a quota-suspended row carries its
+   * provider-instructed retryAt; the dispatcher's reconciliation sweep moves
+   * it back to pending when the deadline elapses, preserving attempt history
+   * and revalidating authority at the next dispatch.
+   */
+  markSuspendedUntil(claim: OutboxClaim, reason: string, eligibleAt: string): boolean;
+  /** Move quota-suspended rows whose eligibleAt has elapsed back to pending. */
+  resumeSuspendedDue(eventType: string, nowIso: string, limit?: number): number;
+  /** Earliest eligibleAt among suspended rows for a reason prefix (ms). */
+  earliestSuspendedEligibleAtMs(eventType: string, reasonPrefix: string): number | undefined;
+
   /** Resume durable events matching a payload identity and optional suspension reason prefix. */
   resumeSuspended(eventType: string, payloadKey: string, payloadValue: string, reasonPrefix?: string): number;
   /** Resume suspended events matching multiple JSON payload fields; when `provider === "chatgpt"`, also matches legacy payloads with null/omitted provider. */
@@ -341,6 +354,56 @@ export function createDispatchOutbox(
     return result.changes === 1;
   }
 
+  // K17-014: durable quota recovery. The eligible time lives in
+  // available_at; a due-row sweep restores `pending` without consuming the
+  // failure budget (a provider-instructed quota wait is not a failure).
+  function markSuspendedUntil(claim: OutboxClaim, reason: string, eligibleAt: string): boolean {
+    const result = database.db.update(dispatchOutbox).set({
+      status: "suspended", claimedBy: null, claimExpiresAt: null, claimToken: null,
+      lastError: reason, availableAt: eligibleAt,
+    }).where(fencedClaimWhere(claim)).run();
+    return result.changes === 1;
+  }
+
+  function resumeSuspendedDue(eventType: string, nowIso: string, limit = 50): number {
+    const candidates = database.sqlite.prepare(`
+      select id, last_error from dispatch_outbox
+      where event_type = ? and status = 'suspended'
+        and available_at is not null and available_at <= ?
+      order by available_at asc limit ?
+    `).all(eventType, nowIso, limit) as Array<{ id: string; last_error: string | null }>;
+    let resumed = 0;
+    for (const row of candidates) {
+      // Only rows suspended by the quota/auth blocker path carry an
+      // availableAt deadline; guard the reason so an operator suspension
+      // that happened to keep an old availableAt is never auto-resumed.
+      const reason = row.last_error ?? "";
+      if (!reason.startsWith("blocked_quota:") && !reason.startsWith("blocked_auth:")) continue;
+      const result = database.db.update(dispatchOutbox).set({
+        status: "pending", claimedBy: null, claimExpiresAt: null, claimToken: null,
+      }).where(and(
+        eq(dispatchOutbox.id, row.id),
+        eq(dispatchOutbox.status, "suspended"),
+      )).run();
+      resumed += result.changes;
+    }
+    return resumed;
+  }
+
+  function earliestSuspendedEligibleAtMs(eventType: string, reasonPrefix: string): number | undefined {
+    const rows = database.sqlite.prepare(`
+      select available_at from dispatch_outbox
+      where event_type = ? and status = 'suspended'
+        and substr(coalesce(last_error, ''), 1, ?) = ?
+        and available_at is not null
+      order by available_at asc limit 1
+    `).all(eventType, reasonPrefix.length, reasonPrefix) as Array<{ available_at: string }>;
+    const row = rows[0];
+    if (!row?.available_at) return undefined;
+    const ms = Date.parse(row.available_at);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+
   function resumeSuspended(eventType: string, payloadKey: string, payloadValue: string, reasonPrefix?: string): number {
     if (!/^[A-Za-z0-9_]+$/.test(payloadKey)) throw new Error("Outbox resume payload key is invalid.");
     if (reasonPrefix !== undefined && (reasonPrefix.length === 0 || reasonPrefix.length > 160 || /[\r\n\0]/.test(reasonPrefix))) {
@@ -544,6 +607,9 @@ export function createDispatchOutbox(
     markCompleted,
     markFailed,
     markSuspended,
+    markSuspendedUntil,
+    resumeSuspendedDue,
+    earliestSuspendedEligibleAtMs,
     resumeSuspended,
     resumeSuspendedForProfileProvider,
     resumeSuspendedByReason,

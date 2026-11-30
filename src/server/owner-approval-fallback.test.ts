@@ -88,14 +88,15 @@ try {
   assert.equal(denied.status, 401, "present requires owner authentication");
   unauthorized = false;
 
-  // Decision without any presentation is REJECTED: the owner-fallback
-  // ownership pre-check denies a card the fallback surface never presented.
+  // Decision without any presentation identity is REJECTED before any
+  // consequential operation: the caller must supply the exact acknowledged
+  // presentation identity (K17-001).
   const nakedDecision = await post("/api/owner/approvals/decision", { approvalId: "pol_owner_fb", decision: "approve" });
-  assert.equal(nakedDecision.status, 409, JSON.stringify(nakedDecision.body));
+  assert.equal(nakedDecision.status, 400, JSON.stringify(nakedDecision.body));
   assert.match(
-    String(nakedDecision.body.content ?? nakedDecision.body.message ?? ""),
-    /presentation|presented|acknowledged/,
-    "the gate must reject a decision without the fallback presentation chain",
+    String(nakedDecision.body.message ?? ""),
+    /EXACT presentation/,
+    "the decision endpoint requires the full presentation identity",
   );
 
   // Oversized body rejected by the bounded JSON parser.
@@ -124,8 +125,12 @@ try {
   assert.ok(presentationCorrelationId, "report returns the presentation correlation");
 
   // Decision after report but BEFORE acknowledgement is still rejected.
-  const unackDecision = await post("/api/owner/approvals/decision", { approvalId: "pol_owner_fb", decision: "approve" });
+  const unackDecision = await post("/api/owner/approvals/decision", {
+    approvalId: "pol_owner_fb", decision: "approve", workspaceId,
+    uiGeneration, deliveryCorrelationId, presentationCorrelationId,
+  });
   assert.equal(unackDecision.status, 409, "decision requires the acknowledgement");
+  assert.match(String(unackDecision.body.code ?? ""), /not_acknowledged/);
 
   const acknowledged = await post("/api/owner/approvals/acknowledge", {
     approvalId: "pol_owner_fb", deliveryCorrelationId, presentationCorrelationId, uiGeneration, workspaceId,
@@ -139,13 +144,29 @@ try {
   });
   assert.equal(staleAck.status, 409, "a stale correlation cannot re-acknowledge");
 
-  // The genuine decision commits through the canonical authority.
-  const decided = await post("/api/owner/approvals/decision", { approvalId: "pol_owner_fb", decision: "approve" });
+  // K17-001: a decision whose identity does NOT match the acknowledged
+  // presentation is rejected with no authorization side effects.
+  const staleDecision = await post("/api/owner/approvals/decision", {
+    approvalId: "pol_owner_fb", decision: "approve", workspaceId,
+    uiGeneration: "other-generation", deliveryCorrelationId: "apd_stale", presentationCorrelationId: "apr_stale",
+  });
+  assert.equal(staleDecision.status, 409, JSON.stringify(staleDecision.body));
+  assert.equal(String(staleDecision.body.code), "stale_presentation_identity");
+
+  // The genuine decision commits through the canonical authority, binding
+  // the exact acknowledged presentation identity.
+  const decided = await post("/api/owner/approvals/decision", {
+    approvalId: "pol_owner_fb", decision: "approve", workspaceId,
+    uiGeneration, deliveryCorrelationId, presentationCorrelationId,
+  });
   assert.equal(decided.status, 200, JSON.stringify(decided.body));
   assert.equal(decided.body.ok, true);
 
   // The approval is resolved; a second decision cannot double-commit.
-  const repeat = await post("/api/owner/approvals/decision", { approvalId: "pol_owner_fb", decision: "approve" });
+  const repeat = await post("/api/owner/approvals/decision", {
+    approvalId: "pol_owner_fb", decision: "approve", workspaceId,
+    uiGeneration, deliveryCorrelationId, presentationCorrelationId,
+  });
   assert.equal(repeat.status, 404, "a resolved approval is no longer decidable");
 
   console.log("owner-approval-fallback.test.ts: all assertions passed");

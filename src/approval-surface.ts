@@ -152,6 +152,14 @@ export function approvalSurfaceSummary(projection: ApprovalSurfaceProjection): s
     : `${projection.state}: ${projection.reason}`;
 }
 
+/** K17-005: authenticated observation scope for one surface observation. */
+export interface ApprovalSurfaceObservationScope {
+  authenticatedPrincipalId?: string;
+  reviewerContextId?: string;
+  surfaceInstanceId?: string;
+  connectionGeneration?: string;
+}
+
 export interface ApprovalSurfaceEventStore {
   /**
    * Record one bounded observation of Workspace App activity. A-001 kinds:
@@ -160,12 +168,22 @@ export interface ApprovalSurfaceEventStore {
    * - app_connected: an authenticated app instance is long-polling workspace
    *   events right now (the only current-reachability signal).
    * - attention_event_committed: delivery-attempt evidence only.
+   *
+   * K17-005: observations carry the authenticated scope so a workspace-wide
+   * positive observation can never substitute for proof that the exact
+   * conversation-bound surface instance is reachable.
    */
-  record(workspaceSessionId: string, kind: "attention_target_active" | "renderer_requested" | "app_connected" | "attention_event_committed"): void;
+  record(workspaceSessionId: string, kind: "attention_target_active" | "renderer_requested" | "app_connected" | "attention_event_committed", scope?: ApprovalSurfaceObservationScope): void;
   /** Most recent observation for a workspace, if any. */
   latest(workspaceSessionId: string): { kind: string; observedAt: string } | undefined;
   /** Most recent CURRENT-REACHABILITY observation (live target or connected app). */
   latestPositive(workspaceSessionId: string): string | undefined;
+  /**
+   * K17-005: most recent CURRENT-REACHABILITY observation whose scope
+   * matches the requested reviewer context (exact matching when the
+   * approval has a conversation-bound owner).
+   */
+  latestPositiveForReviewerContext(workspaceSessionId: string, reviewerContextId: string): string | undefined;
   /** Bounded pruning: drop observations older than the retention window. */
   prune(olderThan: string): number;
 }
@@ -177,7 +195,9 @@ export interface ApprovalSurfaceEventStore {
  */
 export function createApprovalSurfaceEventStore(database: DatabaseHandle): ApprovalSurfaceEventStore {
   const insert = database.sqlite.prepare(
-    "insert or replace into approval_surface_events (id, workspace_session_id, kind, observed_at) values (?, ?, ?, ?)",
+    `insert or replace into approval_surface_events
+      (id, workspace_session_id, kind, observed_at, authenticated_principal_id, reviewer_context_id, surface_instance_id, connection_generation)
+     values (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const latest = database.sqlite.prepare(
     "select kind, observed_at from approval_surface_events where workspace_session_id = ? order by observed_at desc limit 1",
@@ -192,12 +212,28 @@ export function createApprovalSurfaceEventStore(database: DatabaseHandle): Appro
      where workspace_session_id = ? and kind in ('attention_target_active', 'app_connected')
      order by observed_at desc limit 1`,
   );
+  /** K17-005: reachability scoped to the exact reviewer context when known. */
+  const latestPositiveScoped = database.sqlite.prepare(
+    `select observed_at from approval_surface_events
+     where workspace_session_id = ? and kind in ('attention_target_active', 'app_connected')
+       and reviewer_context_id = ?
+     order by observed_at desc limit 1`,
+  );
   const pruneStmt = database.sqlite.prepare(
     "delete from approval_surface_events where observed_at < ?",
   );
   return {
-    record(workspaceSessionId, kind) {
-      insert.run(`ase_${randomUUID()}`, workspaceSessionId, kind, new Date().toISOString());
+    record(workspaceSessionId, kind, scope) {
+      insert.run(
+        `ase_${randomUUID()}`,
+        workspaceSessionId,
+        kind,
+        new Date().toISOString(),
+        scope?.authenticatedPrincipalId ?? null,
+        scope?.reviewerContextId ?? null,
+        scope?.surfaceInstanceId ?? null,
+        scope?.connectionGeneration ?? null,
+      );
     },
     latest(workspaceSessionId) {
       const row = latest.get(workspaceSessionId) as { kind: string; observed_at: string } | undefined;
@@ -205,6 +241,10 @@ export function createApprovalSurfaceEventStore(database: DatabaseHandle): Appro
     },
     latestPositive(workspaceSessionId) {
       const row = latestPositive.get(workspaceSessionId) as { observed_at: string } | undefined;
+      return row?.observed_at;
+    },
+    latestPositiveForReviewerContext(workspaceSessionId, reviewerContextId) {
+      const row = latestPositiveScoped.get(workspaceSessionId, reviewerContextId) as { observed_at: string } | undefined;
       return row?.observed_at;
     },
     prune(olderThan) {

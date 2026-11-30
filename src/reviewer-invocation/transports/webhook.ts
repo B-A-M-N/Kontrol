@@ -7,9 +7,8 @@
  * - Parses provider-specific receipt schemas explicitly (`claude_routines`, `chatgpt_workspace_agents`,
  *   or `generic_webhook`) rather than guessing arbitrary JSON fields.
  */
-import { buildMetadataOnlyEventPayload } from "../event-subscriptions.js";
 import { safeOutboundPost } from "../outbound-http-policy.js";
-import { eventTypeForProtocol, type ReviewerInvocation } from "../types.js";
+import type { ReviewerInvocation } from "../types.js";
 import type { ReviewerTransportAdapter, TransportDispatchContext, TransportDispatchOutcome } from "../transports.js";
 import { retryAfterToRetryAt } from "../transports.js";
 import { createProviderAdapterRegistry } from "../providers/registry.js";
@@ -22,6 +21,8 @@ export interface HttpsWebhookTarget {
   providerAdapterId?: "claude_routines" | "chatgpt_workspace_agents" | "generic_webhook" | string;
   credentialRefId?: string;
   credentialGeneration?: number;
+  /** K17-011: validated installation configuration (e.g. Slack channel binding). */
+  installationConfiguration?: Record<string, unknown>;
 }
 
 function parseProviderReceipt(
@@ -62,21 +63,61 @@ export function createHttpsWebhookTransport(deps: {
 
       const timestamp = new Date().toISOString();
       let retryAt: string | undefined;
-      const eventType = eventTypeForProtocol(invocation.protocol);
-      const body = JSON.stringify(buildMetadataOnlyEventPayload(eventType, invocation));
       const idempotencyKey = context?.dispatchIdempotencyKey ?? `${invocation.id}:attempt:1`;
+      // K17-008: provider-specific request preparation is authoritative. The
+      // installed adapter constructs the exact documented provider request
+      // body and headers; the transport performs delivery under the shared
+      // egress/authorization policy. Protected transport headers
+      // (authorization, idempotency-key, correlation) are owned HERE and
+      // cannot be overridden by adapter-provided extras.
+      const adapter = providerAdapterRegistry.get(target.providerAdapterId ?? "generic_webhook");
+      if (!adapter) {
+        return {
+          status: "blocked_auth",
+          code: "unknown_provider_adapter",
+          reason: `Provider adapter "${target.providerAdapterId}" is not installed; configuration validation must fail before dispatch.`,
+        };
+      }
+      const installation = {
+        installationId: invocation.enrollmentId ?? invocation.id,
+        providerAdapterId: (target.providerAdapterId ?? "generic_webhook") as import("../providers/contracts.js").WebhookProviderAdapterId,
+        configuration: target.installationConfiguration ?? {},
+      };
+      // K17-011: the provider adapter determines the actual destination.
+      // Slack Web API posts go to chat.postMessage regardless of what the
+      // durable endpointRef holds (it is the credential-binding reference);
+      // every other provider posts to the configured endpoint.
+      const isSlackWebApi = target.providerAdapterId === "slack_notification";
+      const dispatchUrl = isSlackWebApi ? "https://slack.com/api/chat.postMessage" : target.endpointUrl;
+      const prepared = adapter.prepareDispatch(invocation, installation, idempotencyKey);
+      const body = prepared.body;
+      const protectedHeaders: Record<string, string> = {
+        "content-type": "application/json",
+        authorization: target.authHeader,
+        "idempotency-key": idempotencyKey,
+      };
+      const extraHeaders: Record<string, string> = {};
+      for (const [key, value] of Object.entries(prepared.extraHeaders ?? {})) {
+        const normalized = key.toLowerCase();
+        if (normalized === "authorization" || normalized === "content-type" || normalized === "idempotency-key") continue;
+        extraHeaders[key] = value;
+      }
 
       const res = await safeOutboundPost({
-        url: target.endpointUrl,
+        url: dispatchUrl,
         policy: {
-          allowedHosts: deps.allowedHosts,
+          // K17-011: the Slack Web API host is part of the provider contract,
+          // not installation egress config; a Slack installation is allowed
+          // to reach it without slack.com appearing in the deployment
+          // allowlist. All other providers remain restricted to the
+          // deployment allowlist.
+          allowedHosts: isSlackWebApi ? [...new Set([...deps.allowedHosts, "slack.com"])] : deps.allowedHosts,
           allowLoopbackHttp: deps.allowLoopbackHttp ?? false,
           timeoutMs: 15_000,
         },
         headers: {
-          "content-type": "application/json",
-          authorization: target.authHeader,
-          "idempotency-key": idempotencyKey,
+          ...protectedHeaders,
+          ...extraHeaders,
         },
         body,
         fetchImpl: deps.fetchImpl,
@@ -123,6 +164,9 @@ export function createHttpsWebhookTransport(deps: {
           status: "blocked_quota",
           code: "provider_quota_exhausted",
           reason: `Provider HTTPS trigger returned HTTP 429 (quota/rate limit)${retryNote}.`,
+          // K17-014: the parsed deadline is durable recovery data, not just
+          // prose — the dispatcher suspends until this eligible time.
+          ...(retryAt ? { retryAt } : {}),
           receipt: { transport: "https_webhook", attemptedAt: timestamp, httpStatus: 429 },
         };
       }
@@ -150,6 +194,38 @@ export function createHttpsWebhookTransport(deps: {
           retryable: false,
           reason: `Provider HTTPS trigger returned HTTP ${res.status}.`,
         };
+      }
+
+      // K17-011: Slack Web API returns HTTP 200 with an in-body ok:false on
+      // failure (e.g. channel_not_found, rate_limited). Only ok:true is
+      // positive acceptance; ok:false maps to the corresponding blocked
+      // outcome, and an unparseable body is uncertain rather than accepted.
+      if (isSlackWebApi) {
+        let slack: { ok?: unknown; error?: unknown } = {};
+        try {
+          slack = JSON.parse(res.bodyText) as { ok?: unknown; error?: unknown };
+        } catch { /* unparseable */ }
+        if (slack.ok === false) {
+          const error = typeof slack.error === "string" ? slack.error : "slack_api_error";
+          if (error === "rate_limited") {
+            return {
+              status: "blocked_quota",
+              code: "slack_rate_limited",
+              reason: `Slack API rejected the notification: ${error}.${retryAt ? ` Provider instructed retry at ${retryAt}.` : ""}`,
+              ...(retryAt ? { retryAt } : {}),
+              receipt: { transport: "https_webhook", attemptedAt: timestamp, httpStatus: res.status },
+            };
+          }
+          return { status: "failed", retryable: false, reason: `Slack API rejected the notification: ${error}.` };
+        }
+        if (slack.ok !== true) {
+          return {
+            status: "uncertain",
+            code: "slack_delivery_unverifiable",
+            reason: "Slack API response does not establish whether the notification posted; outcome is uncertain.",
+            receipt: { transport: "https_webhook", attemptedAt: timestamp, httpStatus: res.status },
+          };
+        }
       }
 
       const parsed = parseProviderReceipt(target.providerAdapterId, res.bodyText);

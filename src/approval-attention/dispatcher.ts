@@ -35,7 +35,7 @@ export interface ApprovalAttentionTarget {
  * established only by a report_approval_presentation receipt.
  */
 export interface ApprovalAttentionDispatcher {
-  enqueue(request: ReturnType<ApprovalRequestManager["get"]>): void;
+  enqueue(request: ReturnType<ApprovalRequestManager["get"]>, options?: { presentationAttempt?: number }): void;
   reconcile(): void;
   setTargetAvailable(workspaceSessionId: string, available: boolean): void;
   /** A-004: register an authenticated target identity for this workspace. */
@@ -73,18 +73,25 @@ export function createApprovalAttentionDispatcher(input: {
     return { eventId: event.id, claimOwner: event.claimedBy ?? "", claimToken: event.claimToken ?? "" };
   }
 
-  function enqueue(request: ReturnType<ApprovalRequestManager["get"]>): void {
+  function enqueue(request: ReturnType<ApprovalRequestManager["get"]>, options?: { presentationAttempt?: number }): void {
     if (!request || request.status !== "pending" || request.origin !== "direct_mcp" || request.workSessionId) return;
     const workspaceSessionId = request.workspaceSessionId?.trim();
     if (!request.approvalId || !workspaceSessionId) return;
+    // K17-004: the dedup identity is the approval ID plus the presentation
+    // attempt revision. A recovery redrive mints a fresh delivery
+    // correlation, so the replacement attempt gets its OWN outbox event —
+    // the original attempt's row stays suspended until resolution and is
+    // never silently reused for the redelivery.
+    const presentationAttempt = options?.presentationAttempt;
     input.outbox.enqueue({
       eventType: APPROVAL_ATTENTION_EVENT,
       aggregateId: request.approvalId,
-      aggregateRevision: 1,
+      aggregateRevision: presentationAttempt ?? 1,
       payload: {
         approvalId: request.approvalId,
         workspaceSessionId,
         origin: "direct_mcp",
+        ...(presentationAttempt !== undefined ? { presentationAttempt } : {}),
         title: request.title.slice(0, 200),
         ...(request.tool ? { tool: request.tool.slice(0, 120) } : {}),
         createdAt: request.createdAt,
@@ -108,10 +115,9 @@ export function createApprovalAttentionDispatcher(input: {
       return true;
     }
     try {
-      // K-002: determine whether an authenticated UI target is actually
-      // long-polling this workspace BEFORE recording delivery. The event
-      // append stays the durable delivery route, but the attention state now
-      // distinguishes a live target from a committed-but-unobserved event.
+      // K17-005: a committed event plus a live waiter is delivery-ATTEMPT
+      // evidence, not delivery or presentation proof. The label says exactly
+      // that until a presentation receipt exists.
       const liveTarget = availableTargets.has(workspaceSessionId);
       input.events.appendEvent({
         type: APPROVAL_ATTENTION_EVENT,
@@ -119,7 +125,7 @@ export function createApprovalAttentionDispatcher(input: {
         workspaceSessionId,
         payload: {
           ...event.payload,
-          attentionState: liveTarget ? "attention_delivered_to_live_target" : "attention_event_committed",
+          attentionState: liveTarget ? "attention_committed_with_live_target" : "attention_event_committed",
         },
       });
       if (liveTarget) input.surfaceEvents?.record(workspaceSessionId, "attention_target_active");

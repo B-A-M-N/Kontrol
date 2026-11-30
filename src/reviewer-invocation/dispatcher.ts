@@ -101,11 +101,28 @@ export function createReviewerInvocationDispatcher(deps: {
         credentialGeneration = scoped.reference.generation;
       }
       if (!credential) return undefined;
+      // K17-011: Slack installations carry their validated channel/thread
+      // binding into provider request preparation; other providers keep an
+      // empty installation configuration.
+      const installationConfiguration = stored.config.providerAdapterId === "slack_notification"
+        ? (() => {
+          const slackConfig = stored.config as unknown as Record<string, unknown>;
+          const cfg: Record<string, unknown> = {
+            slackTeamId: slackConfig.slackTeamId,
+            channelId: slackConfig.channelId,
+            credentialRef: stored.config.credentialRef,
+            triggerMode: slackConfig.triggerMode,
+          };
+          if (typeof slackConfig.threadTs === "string") cfg.threadTs = slackConfig.threadTs;
+          return cfg;
+        })()
+        : {};
       return {
         endpointUrl: stored.config.endpointRef,
         authHeader: credential.startsWith("Bearer ") ? credential : `Bearer ${credential}`,
         providerAdapterId: stored.config.providerAdapterId,
         credentialRefId: stored.config.credentialRef,
+        installationConfiguration,
         ...(credentialGeneration !== undefined ? { credentialGeneration } : {}),
       };
     },
@@ -178,9 +195,9 @@ export function createReviewerInvocationDispatcher(deps: {
       nextTimer = undefined;
     }
     // T-006: one timer at the EARLIEST authoritative deadline across a
-    // caller-provided override, the next eligible outbox retry, and the
-    // invocation watchdog. A later watchdog can never overwrite (or erase)
-    // an earlier retry — the previous code replaced the timer wholesale.
+    // caller-provided override, the next eligible outbox retry, the
+    // invocation watchdog, and the next due quota-suspension (K17-014).
+    // A later watchdog can never overwrite (or erase) an earlier retry.
     let earliestMs: number | undefined = overrideDelayMs !== undefined
       ? Date.now() + overrideDelayMs
       : undefined;
@@ -191,6 +208,11 @@ export function createReviewerInvocationDispatcher(deps: {
     const watchdogDeadlineMs = invocations.getNextWatchdogDeadlineMs();
     if (watchdogDeadlineMs !== undefined && (earliestMs === undefined || watchdogDeadlineMs < earliestMs)) {
       earliestMs = watchdogDeadlineMs;
+    }
+    // K17-014: the next quota-suspended eligible retry also arms the timer.
+    const quotaEligibleMs = deps.outbox.earliestSuspendedEligibleAtMs?.("reviewer.invocation.ready", "blocked_quota:");
+    if (quotaEligibleMs !== undefined && (earliestMs === undefined || quotaEligibleMs < earliestMs)) {
+      earliestMs = quotaEligibleMs;
     }
     if (earliestMs === undefined) return;
     const delayMs = Math.max(MIN_TIMER_MS, Math.min(earliestMs - Date.now(), MAX_IDLE_TIMER_MS));
@@ -212,6 +234,13 @@ export function createReviewerInvocationDispatcher(deps: {
 
   async function tick(): Promise<{ processed: number; expired: number }> {
     if (stopped) return { processed: 0, expired: 0 };
+    // K17-014: before claiming, move quota-suspended rows whose provider
+    // deadline elapsed back to pending so they rejoin this drain.
+    try {
+      deps.outbox.resumeSuspendedDue("reviewer.invocation.ready", new Date().toISOString());
+    } catch (error) {
+      reportError(error);
+    }
     let processed = 0;
     for (let i = 0; i < 10; i++) {
       if (stopped) break;
@@ -226,7 +255,17 @@ export function createReviewerInvocationDispatcher(deps: {
         processed++;
         if (outcome.status === "accepted" || outcome.status === "dispatched" || outcome.status === "no_op_pull") {
           deps.outbox.markCompleted(claim);
-        } else if (outcome.status === "blocked_quota" || outcome.status === "blocked_auth" || outcome.status === "uncertain") {
+        } else if (outcome.status === "blocked_quota") {
+          // K17-014: durable quota recovery — suspend until the
+          // provider-instructed deadline (bounded to 1h) instead of leaving
+          // the invocation to an operator. Authority and installation are
+          // revalidated at the next dispatch.
+          const quotaRetryAt = outcome.retryAt ?? new Date(Date.now() + 5 * 60_000).toISOString();
+          const capped = Date.parse(quotaRetryAt) <= Date.now() + 60 * 60_000
+            ? quotaRetryAt
+            : new Date(Date.now() + 60 * 60_000).toISOString();
+          deps.outbox.markSuspendedUntil(claim, `blocked_quota:${outcome.code}`, capped);
+        } else if (outcome.status === "blocked_auth" || outcome.status === "uncertain") {
           deps.outbox.markSuspended(claim, `${outcome.status}:${outcome.code}`);
         } else if (outcome.status === "failed" && outcome.retryable) {
           const delayMs = Math.min(300_000, 5_000 * Math.pow(2, Math.min(6, item.failureCount)));

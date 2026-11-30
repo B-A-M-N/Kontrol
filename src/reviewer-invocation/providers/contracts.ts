@@ -43,6 +43,21 @@ export interface ReviewerProviderCapabilities {
   idempotency: boolean;
 }
 
+/**
+ * K17-010: implementation capability is NOT provider evidence. A static
+ * boolean declaration says what the adapter code supports; only independently
+ * verified evidence says what a real provider/installation honors. Diagnostics
+ * and qualification must project BOTH, and unsupported provider APIs stay
+ * `providerContractVerified: false` rather than silently claimed.
+ */
+export interface ProviderCapabilityProjection {
+  implementationSupported: boolean;
+  providerContractVerified: boolean;
+  installationConfigured: boolean;
+  installationTested: boolean;
+  operationallyQualified: boolean;
+}
+
 export interface ProviderConfigurationResult {
   ok: boolean;
   /** Rejected configuration reason (fail-closed). */
@@ -79,6 +94,14 @@ export interface ReviewerProviderAdapter {
   readonly id: WebhookProviderAdapterId;
   readonly version: string;
   readonly capabilities: ReviewerProviderCapabilities;
+
+  /**
+   * K17-010: separate evidence projection. `providerContractVerified` is true
+   * ONLY when the provider's external trigger/execution contract has been
+   * independently verified against the real provider — not from parser
+   * fields, generic request bodies, or accepted HTTP responses.
+   */
+  capabilityEvidence(): ProviderCapabilityProjection;
 
   validateConfiguration(configuration: unknown): ProviderConfigurationResult;
 

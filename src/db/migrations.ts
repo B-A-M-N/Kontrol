@@ -177,6 +177,7 @@ const migrations: Migration[] = [
   { version: 152, name: "external-execution-observations-table", up: migrateExternalExecutionObservationsTable },
   { version: 153, name: "external-observation-claim-and-dispatch-authority", up: migrateExternalObservationClaimAndDispatchAuthority },
   { version: 154, name: "approval-presentation-recovery-and-surface-evidence", up: migrateApprovalPresentationRecoveryAndSurfaceEvidence },
+  { version: 155, name: "approval-surface-evidence-scoping", up: migrateApprovalSurfaceEvidenceScoping },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -2973,7 +2974,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections" | "external_execution_observations" | "approval_presentations",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections" | "external_execution_observations" | "approval_presentations" | "approval_surface_events",
   column: string,
   definition: string,
 ): void {
@@ -3660,4 +3661,18 @@ function migrateApprovalPresentationRecoveryAndSurfaceEvidence(sqlite: Database.
     create index if not exists approval_surface_events_workspace_idx
       on approval_surface_events(workspace_session_id, observed_at desc);
   `);
+}
+
+/**
+ * Migration 155 (K17-005 approval-surface evidence scoping):
+ * approval_surface_events rows gain the authenticated observation scope —
+ * principal, reviewer context, surface instance, and connection generation —
+ * so a workspace-wide positive observation can no longer stand in for proof
+ * that the CORRECT conversation-bound surface is reachable.
+ */
+function migrateApprovalSurfaceEvidenceScoping(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "approval_surface_events", "authenticated_principal_id", "text");
+  addColumnIfMissing(sqlite, "approval_surface_events", "reviewer_context_id", "text");
+  addColumnIfMissing(sqlite, "approval_surface_events", "surface_instance_id", "text");
+  addColumnIfMissing(sqlite, "approval_surface_events", "connection_generation", "text");
 }

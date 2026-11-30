@@ -980,8 +980,21 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     onApprovalExpired: (approvalId) => approvalAttentionDispatcher?.settle(approvalId),
     presentationRecovery: {
       listRecoveryDue: (now, limit) => approvalRequests.listRecoveryDue(now, limit),
-      advanceRecoveryDeadline: (approvalId, nextDeadline) => approvalRequests.advanceRecoveryDeadline(approvalId, nextDeadline),
-      redriveDelivery: (approvalId) => approvalRequests.redriveDelivery(approvalId),
+      claimAndRecoverPresentation: (input) => approvalRequests.claimAndRecoverPresentation(input),
+      // K17-004: a redriven attempt mints a fresh delivery correlation, so
+      // the attention outbox must emit the corresponding bounded
+      // presentation-attention event for the SAME approval (deduped by the
+      // outbox logical identity) — a database update alone never notifies a
+      // live UI that a replacement attempt is available.
+      onRedrive: (approvalId) => {
+        const request = approvalRequests.get(approvalId);
+        if (request) {
+          const presentation = approvalRequests.getPresentation(approvalId);
+          approvalAttentionDispatcher?.enqueue(request, {
+            presentationAttempt: presentation?.recoveryAttempts ?? 0,
+          });
+        }
+      },
     },
     approvalExpiry: (approvalId) => approvalRequests.get(approvalId)?.expiresAt,
     pruneSurfaceEvents: (olderThan) => approvalSurfaceEvents.prune(olderThan),
@@ -1328,7 +1341,17 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       workspaceSessionId: string,
       target: { reviewerContextId: string; surfaceInstanceId: string; connectionGeneration: string },
       available: boolean,
-    ) => approvalAttentionDispatcher?.setTargetIdentity(workspaceSessionId, target, available),
+    ) => {
+      approvalAttentionDispatcher?.setTargetIdentity(workspaceSessionId, target, available);
+      // K17-005: an authenticated target registration IS the app_connected
+      // observation, scoped to the exact principal, reviewer context, surface
+      // instance, and connection generation.
+      approvalSurfaceEvents?.record(workspaceSessionId, available ? "app_connected" : "attention_event_committed", {
+        reviewerContextId: target.reviewerContextId,
+        surfaceInstanceId: target.surfaceInstanceId,
+        connectionGeneration: target.connectionGeneration,
+      });
+    },
     onWebUiModernCatalogEvent: (event: WebUiModernCatalogEvent) => {
       webuiToolSurfaceAuthority.recordModernCatalogEvent(event);
     },

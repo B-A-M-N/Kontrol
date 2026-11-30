@@ -128,6 +128,10 @@ export interface ApprovalRequestManager {
   listRecoveryDue(now: string, limit: number): ApprovalPresentation[];
   /** A-003: atomic recovery-deadline claim for maintenance re-drive. */
   advanceRecoveryDeadline(id: string, nextDeadline: string): boolean;
+  /** K17-003: canonical atomic recovery admission (CAS; see presentation store). */
+  claimAndRecoverPresentation(input: import("./approval-presentation.js").PresentationRecoveryInput): import("./approval-presentation.js").PresentationRecoveryOutcome;
+  /** K17-002: owner-authorized presentation takeover (see presentation store). */
+  takeoverPresentation(input: import("./approval-presentation.js").PresentationTakeoverInput): import("./approval-presentation.js").PresentationTakeoverResult;
   reportPresentation(input: ApprovalPresentationAttemptInput): ApprovalPresentationResult;
   acknowledgePresentation(input: ApprovalAcknowledgementAttemptInput): ApprovalPresentationResult;
   recordPresentationAttempt(approvalId: string, reason: ApprovalPresentationFailureReason): void;
@@ -544,6 +548,8 @@ export function createApprovalRequestManager(
     requestAlternativeSurface: presentations.requestAlternativeSurface,
     listRecoveryDue: presentations.listRecoveryDue,
     advanceRecoveryDeadline: presentations.advanceRecoveryDeadline,
+    claimAndRecoverPresentation: presentations.claimAndRecoverPresentation,
+    takeoverPresentation: presentations.takeoverPresentation,
     reportPresentation: presentations.reportPresented,
     acknowledgePresentation: presentations.acknowledge,
     recordPresentationAttempt: presentations.recordAcknowledgementAttempt,

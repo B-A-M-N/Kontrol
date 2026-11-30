@@ -68,10 +68,13 @@ export function createSlackWebApiSender(deps: {
       beforeSend: message.beforeSend,
     });
     if (!res.ok) {
+      // K17-012: shared ambiguous-send semantics — a post-transmission
+      // server failure may have posted the message; never classify as
+      // confirmed non-delivery.
       return {
         ok: false,
-        ambiguous: Boolean(res.ambiguous),
-        retryable: !res.ambiguous,
+        ambiguous: Boolean(res.ambiguous) || res.reason.includes("timeout"),
+        retryable: !res.ambiguous && !res.reason.includes("timeout"),
         reason: res.reason,
       };
     }
@@ -80,23 +83,44 @@ export function createSlackWebApiSender(deps: {
       let parsed: { ok?: unknown; error?: unknown; ts?: unknown } = {};
       try {
         parsed = JSON.parse(res.bodyText) as { ok?: unknown; error?: unknown; ts?: unknown };
-      } catch { /* treat as unknown shape */ }
-      if (parsed.ok === false) {
-        const error = typeof parsed.error === "string" ? parsed.error : "slack_api_error";
-        const rateLimited = error === "rate_limited";
+      } catch { /* unparseable: NOT proof of delivery */ }
+      if (parsed.ok !== true) {
+        // K17-012: only `parsed.ok === true` plus a message timestamp is
+        // positive delivery evidence. ok:false is a confirmed rejection;
+        // anything else (invalid JSON, missing ok, missing ts) is UNCERTAIN —
+        // the message may have posted — and must never report success.
+        if (parsed.ok === false) {
+          const error = typeof parsed.error === "string" ? parsed.error : "slack_api_error";
+          const rateLimited = error === "rate_limited";
+          return {
+            ok: false,
+            ambiguous: false,
+            retryable: rateLimited,
+            reason: `Slack API rejected the message: ${error}.`,
+          };
+        }
         return {
           ok: false,
-          ambiguous: false,
-          retryable: rateLimited,
-          reason: `Slack API rejected the message: ${error}.`,
+          ambiguous: true,
+          retryable: false,
+          reason: `Slack API response does not establish delivery (HTTP ${res.status}, no ok:true acknowledgment); outcome uncertain.`,
         };
       }
-      return { ok: true, ...(typeof parsed.ts === "string" ? { messageTs: parsed.ts } : {}) };
+      if (typeof parsed.ts !== "string" || parsed.ts.length === 0) {
+        return {
+          ok: false,
+          ambiguous: true,
+          retryable: false,
+          reason: "Slack API acknowledged but returned no message timestamp; delivery cannot be established.",
+        };
+      }
+      return { ok: true, messageTs: parsed.ts };
     }
     return {
       ok: false,
-      ambiguous: false,
-      retryable: res.status >= 500 || res.status === 429,
+      // K17-012: 5xx after transmission is ambiguous, not retryable-as-failed.
+      ambiguous: res.status >= 500,
+      retryable: res.status === 429,
       reason: `Slack API returned HTTP ${res.status}.`,
       retryAfterHeader: res.responseHeaders.get("retry-after") ?? undefined,
     };
@@ -163,6 +187,8 @@ export function createSlackNotificationTransport(deps: {
               status: "blocked_quota",
               code: "slack_rate_limited",
               reason: `${raw.reason}${retryAt ? ` Provider instructed retry at ${retryAt}.` : ""}`,
+              // K17-014: durable recovery deadline, not just prose.
+              ...(retryAt ? { retryAt } : {}),
               receipt: { transport: "https_webhook", attemptedAt: timestamp },
             };
           }
@@ -173,7 +199,10 @@ export function createSlackNotificationTransport(deps: {
           receipt: {
             transport: "https_webhook",
             attemptedAt: timestamp,
-            ...(raw.messageTs ? { externalExecutionId: raw.messageTs } : {}),
+            // K17-012: a Slack message timestamp is a NOTIFICATION receipt,
+            // never an external execution identity. Storing it in
+            // externalExecutionId would fabricate agent-execution evidence.
+            ...(raw.messageTs ? { deliveryId: `slack:${raw.messageTs}` } : {}),
             detail: "Slack notification posted (notification_only: NOT evidence a hosted agent started; review not yet picked up).",
           },
         };

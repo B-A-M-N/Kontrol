@@ -10,6 +10,7 @@
  * not implemented stays visibly unavailable: it is simply not registered.
  */
 import type {
+  ProviderCapabilityProjection,
   ProviderConfigurationResult,
   ReviewerProviderAdapter,
   WebhookProviderAdapterId,
@@ -19,6 +20,7 @@ import {
   parseClaudeRoutinesReceipt,
   parseGenericReceipt,
 } from "./contracts.js";
+import { buildMetadataOnlyEventPayload } from "../event-subscriptions.js";
 import { validateSlackTriggerConfiguration } from "../transports/slack.js";
 import type { ReviewerInvocation } from "../types.js";
 import { eventTypeForProtocol } from "../types.js";
@@ -37,6 +39,17 @@ const genericWebhookAdapter: ReviewerProviderAdapter = {
     executionStatusLookup: false,
     cancellation: false,
     idempotency: true,
+  },
+  capabilityEvidence(): ProviderCapabilityProjection {
+    return {
+      // K17-010: the adapter code exists, but a generic webhook destination
+      // cannot be assumed to honor execution semantics or idempotency keys.
+      implementationSupported: true,
+      providerContractVerified: false,
+      installationConfigured: false,
+      installationTested: false,
+      operationallyQualified: false,
+    };
   },
   validateConfiguration(configuration: unknown): ProviderConfigurationResult {
     const cfg = configuration as { endpointUrl?: unknown } | null;
@@ -76,6 +89,17 @@ const claudeRoutinesAdapter: ReviewerProviderAdapter = {
     cancellation: false,
     idempotency: false,
   },
+  capabilityEvidence(): ProviderCapabilityProjection {
+    return {
+      // K17-010: no provider-specific request contract for Claude Routines
+      // has been independently verified against the real provider.
+      implementationSupported: true,
+      providerContractVerified: false,
+      installationConfigured: false,
+      installationTested: false,
+      operationallyQualified: false,
+    };
+  },
   validateConfiguration(configuration: unknown): ProviderConfigurationResult {
     const cfg = configuration as { endpointUrl?: unknown } | null;
     if (!cfg || typeof cfg !== "object" || typeof cfg.endpointUrl !== "string" || cfg.endpointUrl.length === 0) {
@@ -113,6 +137,16 @@ const chatgptWorkspaceAgentsAdapter: ReviewerProviderAdapter = {
     executionStatusLookup: false,
     cancellation: false,
     idempotency: false,
+  },
+  capabilityEvidence(): ProviderCapabilityProjection {
+    return {
+      // K17-010: parser fields are not a verified external trigger API.
+      implementationSupported: true,
+      providerContractVerified: false,
+      installationConfigured: false,
+      installationTested: false,
+      operationallyQualified: false,
+    };
   },
   validateConfiguration(configuration: unknown): ProviderConfigurationResult {
     const cfg = configuration as { endpointUrl?: unknown } | null;
@@ -153,6 +187,17 @@ const chatgptScheduledPullAdapter: ReviewerProviderAdapter = {
     cancellation: false,
     idempotency: true,
   },
+  capabilityEvidence(): ProviderCapabilityProjection {
+    return {
+      // K17-010: pull pickup tooling exists; real hosted ChatGPT scheduled
+      // pickup has not been executed against a live installation.
+      implementationSupported: true,
+      providerContractVerified: false,
+      installationConfigured: false,
+      installationTested: false,
+      operationallyQualified: false,
+    };
+  },
   validateConfiguration(): ProviderConfigurationResult {
     // Scheduled-pull pickup binds through the durable enrollment, not a
     // provider endpoint; nothing provider-specific to validate yet.
@@ -186,6 +231,17 @@ const geminiScheduledPullAdapter: ReviewerProviderAdapter = {
     cancellation: false,
     idempotency: true,
   },
+  capabilityEvidence(): ProviderCapabilityProjection {
+    return {
+      // K17-010: pull pickup tooling exists; real scheduled Gemini reviewer
+      // execution has not been demonstrated.
+      implementationSupported: true,
+      providerContractVerified: false,
+      installationConfigured: false,
+      installationTested: false,
+      operationallyQualified: false,
+    };
+  },
   validateConfiguration(): ProviderConfigurationResult {
     return { ok: true };
   },
@@ -216,15 +272,49 @@ const slackNotificationAdapter: ReviewerProviderAdapter = {
     cancellation: false,
     idempotency: true,
   },
+  capabilityEvidence(): ProviderCapabilityProjection {
+    return {
+      // K17-010: notification posting is implemented; the Slack inbound
+      // verified-agent contract is NOT established (validateConfiguration
+      // rejects verified_agent_trigger).
+      implementationSupported: true,
+      providerContractVerified: false,
+      installationConfigured: false,
+      installationTested: false,
+      operationallyQualified: false,
+    };
+  },
   validateConfiguration(configuration: unknown): ProviderConfigurationResult {
     const result = validateSlackTriggerConfiguration(configuration);
     return result.ok ? { ok: true } : { ok: false, error: result.error };
   },
-  prepareDispatch() {
-    return { body: "{}", acceptedResponseSchema: "generic_receipt" };
+  // K17-011: Slack dispatch is a Slack Web API chat.postMessage, NOT a
+  // generic metadata POST — the provider adapter owns the exact request
+  // schema so a Slack installation and a generic-webhook installation can
+  // coexist beneath the same https_webhook transport without replacing
+  // each other.
+  prepareDispatch(invocation: ReviewerInvocation, _installation, idempotencyKey) {
+    const eventType = eventTypeForProtocol(invocation.protocol);
+    const metadata = buildMetadataOnlyEventPayload(eventType, invocation);
+    return {
+      // Posted to https://slack.com/api/chat.postMessage by the shared
+      // transport; the bot token travels in the authorization header owned
+      // by the transport's credential resolution.
+      body: JSON.stringify({
+        channel: (_installation.configuration as { channelId?: string }).channelId ?? "",
+        ...(typeof (_installation.configuration as { threadTs?: string }).threadTs === "string"
+          ? { thread_ts: (_installation.configuration as { threadTs?: string }).threadTs }
+          : {}),
+        text: `Kontrol review invocation ready: ${invocation.id} (workspace ${invocation.workspaceSessionId}). Claim it through your authenticated Kontrol reviewer access.`,
+        metadata: { event_type: "kontrol_review_invocation", event_payload: { ...metadata, idempotencyKey } },
+        unfurl_links: false,
+      }),
+      extraHeaders: { "x-kontrol-provider-schema": "slack_chat.postMessage" },
+      acceptedResponseSchema: "generic_receipt",
+    };
   },
-  normalizeResponse() {
-    return {};
+  normalizeResponse({ bodyText }) {
+    return parseGenericReceipt(bodyText);
   },
 };
 
@@ -242,9 +332,31 @@ export interface ProviderAdapterRegistry {
   get(id: string): ReviewerProviderAdapter | undefined;
   /** Fail-closed validation: unknown IDs are rejected, never defaulted. */
   validateProviderAdapterId(id: string): ProviderConfigurationResult;
+  /**
+   * K17-009: THE one authoritative provider/transport compatibility check.
+   * Every admission path (MCP registration, MCP update, CLI, startup
+   * validation, enrollment admission, dispatch-time revalidation) must call
+   * this — never a local id-existence check. Rejects both unknown adapter
+   * IDs and known adapters declared under an incompatible transport.
+   */
+  validateInstallation(input: {
+    providerAdapterId: string;
+    transport: "scheduled_pull" | "mcp_events" | "https_webhook" | "email_relay";
+    configuration?: unknown;
+  }): ProviderConfigurationResult;
   /** Bounded installed-adapter listing for diagnostics. */
   list(): Array<{ id: WebhookProviderAdapterId; version: string }>;
 }
+
+/** K17-009: provider/transport compatibility matrix (fail-closed). */
+const ADAPTER_SUPPORTED_TRANSPORTS: Readonly<Record<string, readonly string[]>> = {
+  generic_webhook: ["https_webhook"],
+  claude_routines: ["https_webhook"],
+  chatgpt_workspace_agents: ["https_webhook"],
+  chatgpt_scheduled_pull: ["scheduled_pull"],
+  gemini_scheduled_pull: ["scheduled_pull"],
+  slack_notification: ["https_webhook"],
+};
 
 export function createProviderAdapterRegistry(): ProviderAdapterRegistry {
   return {
@@ -257,6 +369,23 @@ export function createProviderAdapterRegistry(): ProviderAdapterRegistry {
         ok: false,
         error: `Unknown provider adapter id "${id}". Installed providers: ${[...INSTALLED_ADAPTERS.keys()].join(", ")}.`,
       };
+    },
+    validateInstallation({ providerAdapterId, transport, configuration }) {
+      const idCheck = this.validateProviderAdapterId(providerAdapterId);
+      if (!idCheck.ok) return idCheck;
+      const supported = ADAPTER_SUPPORTED_TRANSPORTS[providerAdapterId] ?? [];
+      if (!supported.includes(transport)) {
+        return {
+          ok: false,
+          error: `Provider adapter "${providerAdapterId}" does not support transport "${transport}" (supported: ${supported.join(", ")}). Incompatible configurations are quarantined, not coerced.`,
+        };
+      }
+      if (configuration !== undefined) {
+        const adapter = INSTALLED_ADAPTERS.get(providerAdapterId);
+        const configCheck = adapter!.validateConfiguration(configuration);
+        if (!configCheck.ok) return configCheck;
+      }
+      return { ok: true };
     },
     list() {
       return [...INSTALLED_ADAPTERS.values()].map((adapter) => ({ id: adapter.id, version: adapter.version }));

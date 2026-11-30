@@ -333,6 +333,65 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
     });
   });
 
+  // K17-002: explicit owner-authorized presentation takeover. When the
+  // original surface is gone (MCP App inaccessible), the fallback fences the
+  // previous presentation atomically and binds a fresh attempt to the owner
+  // context — WITHOUT weakening context validation elsewhere.
+  app.post("/api/owner/approvals/takeover", ownerApprovalJson, async (req: Request, res: Response) => {
+    const auth = await deps.authenticateOwner(req);
+    if (!auth) {
+      res.status(401).json({ ok: false, code: "unauthorized", message: "Owner authentication required." });
+      return;
+    }
+    if (!deps.policyApprovalAuthorityRef?.current) {
+      res.status(503).json({ ok: false, code: "approval_authority_unavailable", message: "Approval authority is not wired on this server." });
+      return;
+    }
+    const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
+    const approvalId = typeof body.approvalId === "string" ? body.approvalId.trim() : "";
+    const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "owner fallback takeover";
+    if (!approvalId) {
+      res.status(400).json({ ok: false, code: "invalid_request", message: "approvalId is required." });
+      return;
+    }
+    const { config } = deps.policyApprovalAuthorityRef.current;
+    const approval = pendingApprovalProjection(config, approvalId);
+    if (!approval) {
+      res.status(404).json({ ok: false, code: "approval_not_found", message: `Approval ${approvalId} is not pending.` });
+      return;
+    }
+    const expectedDeliveryCorrelationId = typeof body.expectedDeliveryCorrelationId === "string" ? body.expectedDeliveryCorrelationId.trim() : "";
+    const expectedPresentationRevision = typeof body.expectedPresentationRevision === "number"
+      ? body.expectedPresentationRevision
+      : Number.POSITIVE_INFINITY;
+    const takeover = config.approvalRequests?.takeoverPresentation({
+      approvalId,
+      expectedDeliveryCorrelationId,
+      expectedPresentationRevision,
+      targetReviewerContextId: ownerFallbackReviewerContextId(auth),
+      reason,
+    });
+    if (!takeover || takeover.ok !== true) {
+      res.status(409).json({
+        ok: false,
+        code: takeover?.reason ?? "takeover_failed",
+        message: takeover?.message ?? "Presentation takeover failed.",
+      });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.status(200).json({
+      ok: true,
+      approval,
+      presentation: {
+        deliveryCorrelationId: takeover.presentation.deliveryCorrelationId,
+        reviewerContextId: ownerFallbackReviewerContextId(auth),
+        workspaceId: approval.workspaceId,
+        instructions: "Render the exact operation and options, report the presentation, collect the human acknowledgement, then decide with the acknowledged correlations.",
+      },
+    });
+  });
+
   app.post("/api/owner/approvals/decision", ownerApprovalJson, async (req: Request, res: Response) => {
     const auth = await deps.authenticateOwner(req);
     if (!auth) {
@@ -347,8 +406,16 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
     const approvalId = typeof body.approvalId === "string" ? body.approvalId.trim() : "";
     const decision = typeof body.decision === "string" ? body.decision.trim() : "";
     const reason = typeof body.reason === "string" ? body.reason.trim() : undefined;
-    if (!approvalId || !decision) {
-      res.status(400).json({ ok: false, code: "invalid_request", message: "approvalId and decision are required." });
+    const workspaceId = typeof body.workspaceId === "string" ? body.workspaceId.trim() : "";
+    const uiGeneration = typeof body.uiGeneration === "string" ? body.uiGeneration.trim() : "";
+    const deliveryCorrelationId = typeof body.deliveryCorrelationId === "string" ? body.deliveryCorrelationId.trim() : "";
+    const presentationCorrelationId = typeof body.presentationCorrelationId === "string" ? body.presentationCorrelationId.trim() : "";
+    if (!approvalId || !decision || !workspaceId || !uiGeneration || !deliveryCorrelationId || !presentationCorrelationId) {
+      res.status(400).json({
+        ok: false,
+        code: "invalid_request",
+        message: "approvalId, decision, workspaceId, uiGeneration, deliveryCorrelationId, and presentationCorrelationId are required (the EXACT presentation the human acknowledged).",
+      });
       return;
     }
     const { config, providePolicyApproval } = deps.policyApprovalAuthorityRef.current;
@@ -357,35 +424,59 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
       res.status(404).json({ ok: false, code: "approval_not_found", message: `Approval ${approvalId} is not pending.` });
       return;
     }
-    // A-002: the decision binds the EXACT acknowledged presentation. The
-    // owner fallback supplies the correlations from the durable row — they
-    // were minted by present/report/acknowledge above, and presentation
-    // enforcement stays ON: a decision without a genuine acknowledged
-    // presentation row is rejected by presentationGateDenial.
-    const presentation = config.approvalRequests?.getPresentation(approvalId);
+    // K17-001: the caller MUST supply the full acknowledged presentation
+    // identity. The durable row VALIDATES the caller (workspace, generation,
+    // correlations, and owning reviewer context) — it never supplies the
+    // identity. All validation happens BEFORE the consequential
+    // providePolicyApproval call.
     const reviewerContextId = ownerFallbackReviewerContextId(auth);
+    const presentation = config.approvalRequests?.getPresentation(approvalId);
+    if (config.requireApprovalPresentation !== false) {
+      if (!presentation) {
+        res.status(409).json({ ok: false, code: "presentation_missing", message: "This approval has no durable presentation record." });
+        return;
+      }
+      if (approval.workspaceId !== workspaceId) {
+        res.status(409).json({ ok: false, code: "workspace_mismatch", message: "The decision's workspace does not match the approval's workspace." });
+        return;
+      }
+      if (presentation.reviewerContextId !== reviewerContextId) {
+        res.status(409).json({
+          ok: false,
+          code: "presentation_owner_mismatch",
+          message: "This approval's acknowledged presentation belongs to another surface; decide there or take over via /api/owner/approvals/takeover.",
+        });
+        return;
+      }
+      if (presentation.state !== "acknowledged") {
+        res.status(409).json({ ok: false, code: "presentation_not_acknowledged", message: `Presentation state is ${presentation.state}; acknowledge before deciding.` });
+        return;
+      }
+      if (
+        presentation.uiGeneration !== uiGeneration
+        || presentation.deliveryCorrelationId !== deliveryCorrelationId
+        || presentation.presentationCorrelationId !== presentationCorrelationId
+      ) {
+        res.status(409).json({
+          ok: false,
+          code: "stale_presentation_identity",
+          message: "The submitted presentation identity does not match the acknowledged presentation; refetch and re-present.",
+        });
+        return;
+      }
+    }
     const result = providePolicyApproval(
       config,
       {
         approvalId,
         decision,
         ...(reason ? { reason } : {}),
-        workspaceId: approval.workspaceId,
-        uiGeneration: presentation?.uiGeneration,
-        deliveryCorrelationId: presentation?.deliveryCorrelationId,
-        presentationCorrelationId: presentation?.presentationCorrelationId,
+        workspaceId,
+        uiGeneration,
+        deliveryCorrelationId,
+        presentationCorrelationId,
       },
     ) as ProvidePolicyApprovalResult;
-    // The fallback reviewer context must own the presentation row for the
-    // gate to pass; if the card was presented elsewhere the gate denies.
-    if (presentation?.reviewerContextId !== reviewerContextId && config.requireApprovalPresentation !== false) {
-      res.status(409).json({
-        ok: false,
-        code: "presentation_owner_mismatch",
-        message: "This approval's acknowledged presentation belongs to another surface; decide there or re-present via /api/owner/approvals/present.",
-      });
-      return;
-    }
     const isError = "isError" in result && result.isError === true;
     res.setHeader("Cache-Control", "no-store");
     res.status(isError ? 409 : 200).json({

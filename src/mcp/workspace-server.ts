@@ -643,6 +643,7 @@ export function createMcpServer(
     prepareForMutation,
     processSessions,
     scheduledExecutionPolicyFor,
+    approvalRequests,
     recordPublicationIntent: (input: { jobId: string; intent: Record<string, unknown> }) => {
       if (!scheduledJobs) throw new Error("Scheduled jobs are unavailable for publication intents.");
       scheduledJobs.recordPublicationIntent(input);
