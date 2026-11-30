@@ -15,6 +15,11 @@ import type { DatabaseHandle } from "../db/client.js";
 import type { FilesystemSnapshotStore } from "../filesystem-snapshot-store.js";
 import type { ReviewCheckpointManager } from "../review-checkpoints.js";
 import { iterateDurableSnapshotRoots, type DurableSnapshotRoot } from "./snapshot-roots.js";
+import { APPROVAL_SURFACE_RECENCY_MS } from "../approval-surface.js";
+
+/** Surface-evidence retention: twice the recency window, so recent evidence
+ * cannot be pruned before it expires from the projection. */
+const APPROVAL_SURFACE_RETENTION_MS = APPROVAL_SURFACE_RECENCY_MS * 2;
 
 /** Canonical terminal work-session statuses (shared with server.ts). */
 export const terminalWorkSessionStatuses = new Set(["approved", "rejected", "cancelled", "failed", "failed_protocol"]);
@@ -31,6 +36,16 @@ export interface MaintenanceDeps {
     expirePending(reason: undefined, pageSize: number): Array<{ approvalId: string; workSessionId?: string }>;
   };
   onApprovalExpired?: (approvalId: string) => void;
+  /** K-004: bounded presentation-recovery re-drive for failing surfaces. */
+  presentationRecovery?: {
+    listRecoveryDue(now: string, limit: number): Array<{ approvalId: string; state: string; recoveryAttempts?: number }>;
+    advanceRecoveryDeadline(approvalId: string, nextDeadline: string): boolean;
+    redriveDelivery(approvalId: string): unknown;
+  };
+  /** A-003: authoritative approval expiry lookup for recovery bounding. */
+  approvalExpiry?: (approvalId: string) => string | undefined;
+  /** K-001: prune observed-surface evidence past its retention window. */
+  pruneSurfaceEvents?: (olderThan: string) => number;
   eventStore: {
     appendEvent(event: { type: string; sessionId: string; payload: Record<string, unknown> }, opts?: { publish?: boolean }): unknown;
     compactSessionEvents(sessionId: string, opts: { retentionDays: number; maxRows: number }): number;
@@ -46,7 +61,7 @@ export interface MaintenanceDeps {
 }
 
 export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
-  const { config, db, workSessions, approvalRequests, eventStore, mutationReceipts, reviewCheckpoints, managedWorktreeGc, pruneDeploymentBackups, onApprovalExpired } = deps;
+  const { config, db, workSessions, approvalRequests, eventStore, mutationReceipts, reviewCheckpoints, managedWorktreeGc, pruneDeploymentBackups, onApprovalExpired, presentationRecovery, approvalExpiry, pruneSurfaceEvents } = deps;
   const reportMaintenanceFailure = (scope: string, error: unknown, fields: Record<string, unknown> = {}) => {
     const detail = error instanceof Error ? error.message : String(error);
     logEvent(config.logging, "error", "maintenance_failure", { scope, detail, ...fields });
@@ -60,6 +75,15 @@ export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
   const MAINTENANCE_INTERVAL_MS = config.maintenanceIntervalMs;
   const MAINTENANCE_BUDGET_MS = config.maintenanceBudgetMs;
   const MAINTENANCE_PAGE_SIZE = 100;
+  // A-003: bounded presentation-recovery policy. The initial deadline is
+  // short (armed by the attention dispatcher); maintenance re-drives with
+  // exponential backoff, never past the approval's own expiry, and never
+  // beyond this attempt ceiling.
+  const PRESENTATION_RECOVERY_MAX_ATTEMPTS = 5;
+  const PRESENTATION_RECOVERY_BASE_BACKOFF_MS = 30_000;
+  const PRESENTATION_RECOVERY_MAX_BACKOFF_MS = 10 * 60_000;
+  const approvalExpiryOf = (approvalId: string): string | undefined =>
+    approvalExpiry?.(approvalId);
   const TELEMETRY_INGRESS_PRUNE_PAGE_SIZE = 500;
   const COMPACT_PAGE_SIZE = 500;
   const COMPACT_BATCH_SIZE = 250;
@@ -176,6 +200,7 @@ export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
     let pageIndex = 0;
     let runtimeReconciliationDone = false;
     let approvalExpiryDone = false;
+    let presentationRecoveryDone = !presentationRecovery;
     let mutationReceiptReconciliationDone = false;
     let telemetryIngressPruningDone = false;
     let snapshotGcDone = false;
@@ -239,6 +264,54 @@ export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
           approvalExpiryDone = expiredApprovals.length < MAINTENANCE_PAGE_SIZE;
           setImmediate(step);
           return;
+        }
+
+        // A-003: presentation-recovery re-drive. Bounded page with an
+        // atomically-claimed backoff deadline: each due record's deadline is
+        // advanced BEFORE re-driving so the SAME record cannot stay due for
+        // the next scan (a full page always makes progress). Recovery is
+        // bounded by attempts and never runs past the approval's own expiry —
+        // a renderer failure never extends the authorization window.
+        if (!presentationRecoveryDone) {
+          try {
+            const nowIso = new Date().toISOString();
+            const due = presentationRecovery!.listRecoveryDue(nowIso, MAINTENANCE_PAGE_SIZE);
+            for (const presentation of due) {
+              const expiry = approvalExpiryOf(presentation.approvalId);
+              if (expiry !== undefined && Date.parse(expiry) <= Date.now()) continue;
+              const attempts = presentation.recoveryAttempts ?? 0;
+              if (attempts >= PRESENTATION_RECOVERY_MAX_ATTEMPTS) continue;
+              // Claim: advance the deadline with bounded backoff. Losing the
+              // claim (false) means another scan already re-armed it.
+              const backoffMs = Math.min(
+                PRESENTATION_RECOVERY_BASE_BACKOFF_MS * 2 ** Math.min(attempts, 6),
+                PRESENTATION_RECOVERY_MAX_BACKOFF_MS,
+              );
+              const claimed = presentationRecovery!.advanceRecoveryDeadline(
+                presentation.approvalId,
+                new Date(Date.now() + backoffMs).toISOString(),
+              );
+              if (!claimed) continue;
+              presentationRecovery!.redriveDelivery(presentation.approvalId);
+            }
+            presentationRecoveryDone = due.length < MAINTENANCE_PAGE_SIZE;
+          } catch (error) {
+            reportMaintenanceFailure("approval_presentation_recovery", error);
+            presentationRecoveryDone = true;
+          }
+          if (!presentationRecoveryDone) {
+            setImmediate(step);
+            return;
+          }
+        }
+
+        // K-001: prune observed-surface evidence beyond its recency window.
+        if (pruneSurfaceEvents) {
+          try {
+            pruneSurfaceEvents(new Date(Date.now() - APPROVAL_SURFACE_RETENTION_MS).toISOString());
+          } catch (error) {
+            reportMaintenanceFailure("approval_surface_event_prune", error);
+          }
         }
 
         if (!mutationReceiptReconciliationDone) {

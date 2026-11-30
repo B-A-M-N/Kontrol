@@ -729,6 +729,17 @@ export async function watchWorkspaceEvents(workspaceId: string, initialSeq: numb
         } else if ((event.type === "policy.approval.provided" || event.type === "approval.resolved")
           && targetSessionId === approvalCenterId(workspaceId)) {
           host.maybeRestoreAfterApprovalResolved(workspaceId, String(event.payload?.approvalId ?? "") || undefined);
+        } else if (event.type === "policy.approval_decision_committed") {
+          // A-005 direct-operation continuation: a decision committed on ANY
+          // surface (Workspace App, owner CLI fallback) reconciles the pending
+          // card out of the pending list and surfaces the structured resume
+          // instruction (approved_pending_retry + approvalResumeId). This is
+          // delivery of the continuation signal, not simulated host wake-up.
+          const committedApprovalId = String(event.payload?.approvalId ?? "");
+          if (committedApprovalId) {
+            host.maybeRestoreAfterApprovalResolved(workspaceId, committedApprovalId);
+            queueApprovalRehydration(workspaceId);
+          }
         }
       }
       cursor = Math.max(cursor, content.nextSeq);

@@ -281,6 +281,126 @@ export async function runReviewerCli(args: string[], customDeps?: ReviewerCliDep
       }
     }
 
+    // ── `kontrol approvals <list|show|decide>` ──
+    // A-002: independent authenticated owner approval surface. Lists pending
+    // durable approvals, shows the exact operation, and interactively presents
+    // + acknowledges + decides through the canonical approval authority. The
+    // human's keypress IS the acknowledgement: automation credentials never
+    // substitute for the interactive decision prompt.
+    if (group === "approvals") {
+      if (action === "list") {
+        const res = await fetchFn(new URL("/api/owner/approvals", baseUrl), { headers: buildAuthHeaders(deps) });
+        const body = await res.json() as { ok?: boolean; approvals?: Array<Record<string, unknown>>; count?: number };
+        if (!res.ok || body.ok !== true) {
+          err(jsonOutput ? JSON.stringify(body) : `Error (${res.status}): unable to list approvals.`);
+          return 1;
+        }
+        if (jsonOutput) { out(JSON.stringify(body, null, 2)); return 0; }
+        if (!body.approvals?.length) { out("No pending approvals."); return 0; }
+        for (const approval of body.approvals) {
+          out([
+            `${String(approval.approvalId)}  ${String(approval.tool ?? approval.kind ?? "")}  ${String(approval.title ?? "")}`,
+            `  workspace=${String(approval.workspaceId ?? "-")} expires=${String(approval.expiresAt ?? "-")}`,
+          ].join("\n"));
+        }
+        return 0;
+      }
+      if (action === "show") {
+        const approvalId = rest[0] && !rest[0].startsWith("--") ? rest[0] : readFlag(rest, "--approval-id");
+        if (!approvalId) { err("Usage: kontrol approvals show <approvalId>"); return 2; }
+        const res = await fetchFn(new URL("/api/owner/approvals", baseUrl), { headers: buildAuthHeaders(deps) });
+        const body = await res.json() as { ok?: boolean; approvals?: Array<Record<string, unknown>> };
+        const approval = body.approvals?.find((entry) => entry.approvalId === approvalId);
+        if (!res.ok || body.ok !== true || !approval) {
+          err(jsonOutput ? JSON.stringify(body) : `Error: approval ${approvalId} is not pending.`);
+          return 1;
+        }
+        out(jsonOutput ? JSON.stringify(approval, null, 2) : [
+          `Approval ${String(approval.approvalId)}`,
+          `  title: ${String(approval.title ?? "-")}`,
+          `  description: ${String(approval.description ?? "-")}`,
+          `  tool: ${String(approval.tool ?? "-")}  path: ${String(approval.path ?? "-")}`,
+          `  command: ${String(approval.command ?? "-")}`,
+          `  workspace: ${String(approval.workspaceId ?? "-")}  expires: ${String(approval.expiresAt ?? "-")}`,
+          `  options: ${JSON.stringify(approval.options ?? [])}`,
+        ].join("\n"));
+        return 0;
+      }
+      if (action === "decide") {
+        const approvalId = rest[0] && !rest[0].startsWith("--") ? rest[0] : readFlag(rest, "--approval-id");
+        if (!approvalId) { err("Usage: kontrol approvals decide <approvalId> [--reason <text>]"); return 2; }
+        // Interactive-only: the decision is a human action at a terminal.
+        if (customDeps?.stdinText === undefined && process.stdin.isTTY !== true) {
+          err("Error: kontrol approvals decide requires an interactive terminal (the human acknowledgement IS the decision evidence).");
+          return 2;
+        }
+        const reason = readFlag(rest, "--reason");
+        const post = async (path: string, payload: Record<string, unknown>) => {
+          const res = await fetchFn(new URL(path, baseUrl), {
+            method: "POST",
+            headers: buildAuthHeaders(deps),
+            body: JSON.stringify(payload),
+          });
+          return { status: res.status, body: await res.json() as Record<string, unknown> };
+        };
+        // 1. Present: mint the durable presentation row.
+        const present = await post("/api/owner/approvals/present", { approvalId });
+        if (present.status !== 200 || present.body.ok !== true) {
+          err(`Error (${present.status}): ${String(present.body.message ?? present.body.code ?? "present failed")}`);
+          return 1;
+        }
+        const deliveryCorrelationId = String((present.body.presentation as Record<string, unknown>).deliveryCorrelationId);
+        const approval = present.body.approval as Record<string, unknown>;
+        const options = Array.isArray(approval.options) ? approval.options as Array<Record<string, unknown>> : [];
+        const uiGeneration = `owner-cli:${Date.now()}`;
+        // 2. Render the exact operation and collect the HUMAN acknowledgement.
+        out([
+          `Approval ${String(approval.approvalId)}  (${String(approval.tool ?? approval.kind ?? "")})`,
+          `  ${String(approval.title ?? "")}`,
+          `  ${String(approval.description ?? "")}`,
+          ...(approval.command ? [`  command: ${String(approval.command)}`] : []),
+          ...(approval.path ? [`  path: ${String(approval.path)}`] : []),
+          `  workspace: ${String(approval.workspaceId ?? "-")}  expires: ${String(approval.expiresAt ?? "-")}`,
+          "",
+          ...options.map((option, index) => `  [${index + 1}] ${String(option.label ?? option.id)} (${String(option.effect ?? "")}${option.scope ? `, scope: ${String(option.scope)}` : ""})`),
+          "",
+        ].join("\n"));
+        const reported = await post("/api/owner/approvals/presentation", { approvalId, deliveryCorrelationId, uiGeneration, workspaceId: approval.workspaceId });
+        if (reported.status !== 200 || reported.body.ok !== true) {
+          err(`Error (${reported.status}): ${String(reported.body.message ?? reported.body.reason ?? "presentation report failed")}`);
+          return 1;
+        }
+        const presentationCorrelationId = String(reported.body.presentationCorrelationId);
+        const answer = (customDeps?.stdinText ?? readStdinSync()).trim();
+        const choice = Number.parseInt(answer, 10);
+        const selected = Number.isInteger(choice) && choice >= 1 && choice <= options.length
+          ? String(options[choice - 1]!.id)
+          : answer;
+        if (!selected || !options.some((option) => String(option.id) === selected)) {
+          err(`Error: "${answer}" is not one of the authorized options for this approval. Nothing was decided.`);
+          return 2;
+        }
+        // 3. Acknowledge: the human saw and selected on THIS surface.
+        const acknowledged = await post("/api/owner/approvals/acknowledge", {
+          approvalId, deliveryCorrelationId, presentationCorrelationId, uiGeneration, workspaceId: approval.workspaceId,
+        });
+        if (acknowledged.status !== 200 || acknowledged.body.ok !== true) {
+          err(`Error (${acknowledged.status}): ${String(acknowledged.body.message ?? acknowledged.body.reason ?? "acknowledgement failed")}`);
+          return 1;
+        }
+        // 4. Decide through the canonical authority.
+        const decided = await post("/api/owner/approvals/decision", {
+          approvalId, decision: selected, ...(reason ? { reason } : {}), workspaceId: approval.workspaceId,
+        });
+        if (decided.status !== 200 || decided.body.ok !== true) {
+          err(`Error (${decided.status}): ${String(decided.body.content ?? decided.body.message ?? "decision rejected")}`);
+          return 1;
+        }
+        out(jsonOutput ? JSON.stringify(decided.body) : `Decision recorded: ${selected} for approval ${approvalId}.`);
+        return 0;
+      }
+    }
+
     out([
       "Usage: kontrol reviewer <group> <action> [options]",
       "  credential redeem --exchange-stdin [--out-file <path>] [--enrollment-id <id>] [--json]",
@@ -288,6 +408,7 @@ export async function runReviewerCli(args: string[], customDeps?: ReviewerCliDep
       "  enrollment create|list|pause|revoke ...",
       "  transport inspect|list|disable|set-secret ...",
       "  invocation list|reconcile ...",
+      "  approvals list|show|decide ...",
     ].join("\n"));
     return 0;
   } catch (error) {

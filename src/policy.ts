@@ -173,6 +173,8 @@ export interface PolicyEngine {
     scope: ApprovalScope,
     ctx: ScopeContext,
     reviewerId?: string,
+    /** K-008: bounded hours for a workspace-scope grant (1..720). */
+    grantTtlHours?: number,
   ): void;
   getPendingApprovals(workspaceId?: string): ToolApprovalRequest[];
   /** Legacy matcher: coalesces by (principal, approvalKey, ctx). Kept for
@@ -420,7 +422,7 @@ export function createPolicyEngine(
 ): PolicyEngine {
   // JSON tuple keys keep identity fields unambiguous even when values contain
   // separators used by old ad hoc cache keys.
-  const sessionApprovals = new Map<string, boolean>();
+  const sessionApprovals = new Map<string, number | boolean>();
   const pendingApprovals = new Map<string, ToolApprovalRequest>();
   // approvalId -> set of currently attached LIVE waiter ids. A durable row
   // may outlive its live waiter; this map is the source of truth for
@@ -497,12 +499,20 @@ export function createPolicyEngine(
   function isApproved(principalId: string, key: string, ctx: ScopeContext): boolean {
     const wsId = ctx.workspaceId;
     const wsKey = approvalIdentity(principalId, "workspace", wsId, key);
-    if (grantStore ? grantStore.hasEffective(principalId, "workspace", wsId, key) : sessionApprovals.get(wsKey)) return true;
+    if (grantStore ? grantStore.hasEffective(principalId, "workspace", wsId, key) : sessionApprovalEffective(sessionApprovals.get(wsKey))) return true;
     if (ctx.workSessionId) {
       const wsKey2 = approvalIdentity(principalId, "work_session", ctx.workSessionId, key);
-      if (grantStore ? grantStore.hasEffective(principalId, "work_session", ctx.workSessionId, key) : sessionApprovals.get(wsKey2)) return true;
+      if (grantStore ? grantStore.hasEffective(principalId, "work_session", ctx.workSessionId, key) : sessionApprovalEffective(sessionApprovals.get(wsKey2))) return true;
     }
     return false;
+  }
+
+  /** K-008: in-memory approval entries can carry an expiry epoch (number) or
+   * be unbounded (true). An elapsed entry is not effective. */
+  function sessionApprovalEffective(entry: number | boolean | undefined): boolean {
+    if (entry === undefined) return false;
+    if (entry === true) return true;
+    return typeof entry === "number" && entry > Date.now();
   }
 
   function toToolApprovalRequest(request: ApprovalRequest): ToolApprovalRequest {
@@ -624,6 +634,8 @@ export function createPolicyEngine(
     scope: ApprovalScope,
     ctx: ScopeContext,
     reviewerId?: string,
+    /** K-008: bounded hours for a workspace-scope grant (1..720). */
+    grantTtlHours?: number,
   ): void {
     if (scope === "once") return; // no caching, each call needs approval
     const scopeId = scopeIdFor(scope, ctx);
@@ -631,7 +643,16 @@ export function createPolicyEngine(
     // workspace ID but never readable as a work-session grant. Do not offer or
     // persist a grant with that ambiguous lifetime.
     if (!scopeId || (scope === "work_session" && !ctx.workSessionId)) return;
-    sessionApprovals.set(approvalIdentity(principalId, scope, scopeId, key), true);
+    // K-008: bounded workspace grants carry an explicit expiry so ordinary
+    // editing can proceed without per-edit approval while the authorization
+    // window stays bounded and revocable.
+    const expiresAt = scope === "workspace" && grantTtlHours !== undefined
+      ? new Date(Date.now() + grantTtlHours * 60 * 60_000).toISOString()
+      : undefined;
+    sessionApprovals.set(
+      approvalIdentity(principalId, scope, scopeId, key),
+      expiresAt ? Date.parse(expiresAt) : true,
+    );
 
     if (grantStore && !grantStore.hasEffective(principalId, scope, scopeId, key)) {
       const now = new Date().toISOString();
@@ -642,6 +663,7 @@ export function createPolicyEngine(
         scopeId,
         approvalKey: key,
         createdAt: now,
+        expiresAt,
         reviewerId,
       });
     }
@@ -772,7 +794,12 @@ export function createPolicyEngine(
     if (durable.principalId !== content.principalId) return undefined;
     if (durableWorkspaceId !== content.workspaceId) return undefined;
     if ((durable.workSessionId ?? undefined) !== (content.workSessionId ?? undefined)) return undefined;
-    if (content.workSessionId && (durable.ownerContextId ?? undefined) !== (content.ownerContextId ?? undefined)) return undefined;
+    // Owner-context binding applies to BOTH branches: work-session rows are
+    // already fenced, and direct-MCP rows carry the trusted owner context of
+    // the conversation that requested the operation. Without this check two
+    // conversations sharing one authenticated principal (and no approval
+    // correlation ID) could resume each other's pending operations.
+    if ((durable.ownerContextId ?? undefined) !== (content.ownerContextId ?? undefined)) return undefined;
     if ((durable.tool ?? "") !== content.tool) return undefined;
     if (durable.approvalKey !== content.approvalKey) return undefined;
     if ((durable.path ?? undefined) !== (content.path ?? undefined)) return undefined;

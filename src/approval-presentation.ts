@@ -29,6 +29,13 @@ export interface ApprovalPresentation {
   decisionCommittedAt?: string;
   expiredAt?: string;
   unavailableReason?: string;
+  /** K-004: recovery lifecycle. When the alternative owner surface has been
+   * requested for this approval, and until when fresh delivery correlations
+   * may re-drive presentation. */
+  alternativeSurfaceRequestedAt?: string;
+  alternativeSurfaceRequestedReason?: string;
+  recoveryDeadlineAt?: string;
+  recoveryAttempts?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -78,6 +85,10 @@ interface ApprovalPresentationRow {
   decision_committed_at: string | null;
   expired_at: string | null;
   unavailable_reason: string | null;
+  alternative_surface_requested_at: string | null;
+  alternative_surface_requested_reason: string | null;
+  recovery_deadline_at: string | null;
+  recovery_attempts: number | null;
   missing_attempts: number;
   stale_attempts: number;
   unauthorized_attempts: number;
@@ -100,6 +111,30 @@ export interface ApprovalPresentationStore {
   commitDecision(approvalId: string): ApprovalPresentation | undefined;
   expire(approvalId: string): ApprovalPresentation | undefined;
   markUnavailable(approvalId: string, reason: string): ApprovalPresentation | undefined;
+  /**
+   * K-004: request the independent owner approval surface for an approval
+   * whose presentation is failing. A failed presentation attempt never
+   * invalidates the pending approval; this records the recovery transition
+   * and arms a bounded recovery deadline. The original approval expiry is
+   * unchanged — a renderer failure never extends the authorization window.
+   */
+  requestAlternativeSurface(approvalId: string, reason: string, recoveryDeadline: string): ApprovalPresentation | undefined;
+  /**
+   * K-004: mint a FRESH delivery correlation for an approval whose previous
+   * presentation attempt failed. Old cards (previous presentation/ui
+   * generation) lose decision authority because the new correlation no
+   * longer matches their receipts. Callable from delivery_pending AND
+   * presentation_unavailable; never from a terminal decision state.
+   */
+  redriveDelivery(approvalId: string, workspaceSessionId?: string): ApprovalPresentation | undefined;
+  /** Bounded batch: presentations awaiting recovery past their deadline. */
+  listRecoveryDue(now: string, limit: number): ApprovalPresentation[];
+  /**
+   * A-003: atomically advance a due presentation-recovery deadline so a
+   * single due record cannot be re-driven by every maintenance scan.
+   * Returns false when another scan already claimed the record.
+   */
+  advanceRecoveryDeadline(approvalId: string, nextDeadline: string): boolean;
   diagnostics(): ApprovalPresentationDiagnostics;
 }
 
@@ -112,6 +147,9 @@ const PRESENTATION_STATES: ApprovalPresentationState[] = [
   "expired",
   "presentation_unavailable",
 ];
+
+/** K-004: bounded interval before a failing presentation is re-driven. */
+export const PRESENTATION_RECOVERY_INTERVAL_MS = 60_000;
 
 export function createApprovalPresentationStore(database: DatabaseHandle): ApprovalPresentationStore {
   let missingAcknowledgementAttempts = 0;
@@ -130,6 +168,10 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
       decisionCommittedAt: row.decision_committed_at ?? undefined,
       expiredAt: row.expired_at ?? undefined,
       unavailableReason: row.unavailable_reason ?? undefined,
+      alternativeSurfaceRequestedAt: row.alternative_surface_requested_at ?? undefined,
+      alternativeSurfaceRequestedReason: row.alternative_surface_requested_reason ?? undefined,
+      recoveryDeadlineAt: row.recovery_deadline_at ?? undefined,
+      recoveryAttempts: row.recovery_attempts ?? 0,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -213,6 +255,91 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
     return get(approvalId);
   }
 
+  /**
+   * K-004 recovery re-drive: mint a FRESH delivery correlation from a failed
+   * presentation attempt. Transitions delivery_failed /
+   * presentation_unavailable back to delivery_pending with a new
+   * correlation; previously reported/acknowledged receipts no longer match
+   * (stale) so old cards lose decision authority. Terminal states
+   * (decision_committed, expired) are never re-driven.
+   */
+  function redriveDelivery(approvalId: string, workspaceSessionId?: string): ApprovalPresentation | undefined {
+    const approval = selectApprovalScope(approvalId);
+    if (!approval || (workspaceSessionId && approval.workspace_session_id !== workspaceSessionId)) return undefined;
+    const row = ensurePresentation(approvalId);
+    if (!row) return undefined;
+    if (row.state === "decision_committed" || row.state === "expired") return rowToPresentation(row);
+    const now = new Date().toISOString();
+    const deliveryCorrelationId = `apd_${randomUUID()}`;
+    database.sqlite
+      .prepare(`
+        update approval_presentations
+        set state = 'delivery_pending',
+            delivery_correlation_id = ?,
+            delivery_requested_at = ?,
+            acknowledged_at = null,
+            updated_at = ?,
+            recovery_attempts = recovery_attempts + 1
+        where approval_id = ? and state in ('delivery_pending', 'presentation_unavailable')
+      `)
+      .run(deliveryCorrelationId, now, now, approvalId);
+    return get(approvalId);
+  }
+
+  function requestAlternativeSurface(approvalId: string, reason: string, recoveryDeadline: string): ApprovalPresentation | undefined {
+    const row = ensurePresentation(approvalId);
+    if (!row) return undefined;
+    if (row.state === "decision_committed" || row.state === "expired") return rowToPresentation(row);
+    const now = new Date().toISOString();
+    database.sqlite
+      .prepare(`
+        update approval_presentations
+        set alternative_surface_requested_at = ?,
+            alternative_surface_requested_reason = ?,
+            recovery_deadline_at = ?,
+            updated_at = ?
+        where approval_id = ? and state not in ('decision_committed', 'expired')
+      `)
+      .run(now, reason, recoveryDeadline, now, approvalId);
+    return get(approvalId);
+  }
+
+  /**
+   * A-003: after a recovery attempt claims a record, atomically advance its
+   * presentation deadline so the SAME due record cannot be re-driven by the
+   * next maintenance scan. The deadline moves forward by the bounded
+   * backoff interval and never past the approval's own expiry; the caller
+   * re-arms a fresh deadline when it actually re-drives delivery.
+   */
+  function advanceRecoveryDeadline(approvalId: string, nextDeadline: string): boolean {
+    const result = database.sqlite
+      .prepare(`
+        update approval_presentations
+        set recovery_deadline_at = ?,
+            updated_at = ?
+        where approval_id = ?
+          and state in ('delivery_pending', 'presentation_unavailable')
+          and (recovery_deadline_at is null or recovery_deadline_at <= ?)
+      `)
+      .run(nextDeadline, new Date().toISOString(), approvalId, nextDeadline);
+    return result.changes > 0;
+  }
+
+  function listRecoveryDue(now: string, limit: number): ApprovalPresentation[] {
+    const rows = database.sqlite
+      .prepare(`
+        select p.* from approval_presentations p
+        join approval_requests a on a.id = p.approval_id
+        where a.status = 'pending'
+          and p.state in ('delivery_pending', 'presentation_unavailable')
+          and p.recovery_deadline_at is not null and p.recovery_deadline_at <= ?
+        order by p.updated_at asc
+        limit ?
+      `)
+      .all(now, limit) as ApprovalPresentationRow[];
+    return rows.map(rowToPresentation);
+  }
+
   function reportPresented(input: ApprovalPresentationAttemptInput): ApprovalPresentationResult {
     const approval = selectApprovalScope(input.approvalId);
     if (!approval) return failure("missing", `Approval ${input.approvalId} does not exist.`);
@@ -228,9 +355,13 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
     if (!presentation.deliveryCorrelationId || presentation.deliveryCorrelationId !== input.deliveryCorrelationId) {
       return failure("stale", `Approval ${input.approvalId} has a stale delivery correlation.`, presentation);
     }
-    if (presentation.state === "decision_committed" || presentation.state === "expired" || presentation.state === "presentation_unavailable") {
+    if (presentation.state === "decision_committed" || presentation.state === "expired") {
       return { ok: true, presentation, duplicate: true };
     }
+    // K-004: a genuine presentation receipt RECOVERS from
+    // presentation_unavailable — the earlier failure was a delivery problem,
+    // not an authorization change. reportPresented's update statement below
+    // accepts the state, so fall through instead of returning a duplicate.
     if (presentation.state === "acknowledged") {
       if (presentation.uiGeneration === input.uiGeneration) return { ok: true, presentation, duplicate: true };
     }
@@ -250,7 +381,7 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
             acknowledged_at = null,
             updated_at = ?
         where approval_id = ?
-          and state in ('delivery_pending', 'presented', 'acknowledged')
+          and state in ('delivery_pending', 'presented', 'acknowledged', 'presentation_unavailable')
       `)
       .run(now, presentationCorrelationId, input.uiGeneration, input.reviewerContextId, now, input.approvalId);
     const updated = get(input.approvalId);
@@ -358,15 +489,20 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
     if (!row) return undefined;
     if (row.state === "decision_committed" || row.state === "expired") return rowToPresentation(row);
     const now = new Date().toISOString();
+    // K-004: presentation_unavailable is RECOVERABLE, not terminal. Record
+    // the failure and arm the bounded recovery deadline; maintenance re-drives
+    // delivery with a fresh correlation (redriveDelivery) until presented or
+    // the ORIGINAL approval expiry ends the window.
     database.sqlite
       .prepare(`
         update approval_presentations
         set state = 'presentation_unavailable',
             unavailable_reason = ?,
+            recovery_deadline_at = ?,
             updated_at = ?
-        where approval_id = ?
+        where approval_id = ? and state not in ('decision_committed', 'expired')
       `)
-      .run(reason, now, approvalId);
+      .run(reason, new Date(Date.now() + PRESENTATION_RECOVERY_INTERVAL_MS).toISOString(), now, approvalId);
     return get(approvalId);
   }
 
@@ -408,6 +544,10 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
   return {
     get,
     markDeliveryPending,
+    redriveDelivery,
+    requestAlternativeSurface,
+    listRecoveryDue,
+    advanceRecoveryDeadline,
     reportPresented,
     acknowledge,
     recordAcknowledgementAttempt: incrementAcknowledgementAttempt,

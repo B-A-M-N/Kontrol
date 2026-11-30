@@ -158,6 +158,12 @@ export interface BridgeConfig {
   webuiProviders?: import("../review-browser/provider-driver.js").WebUiProviderRegistry;
   /** Presence signal from the authenticated global-recovery Approval Center. */
   onApprovalAttentionTarget?: (workspaceSessionId: string, available: boolean) => void;
+  /** A-004: authenticated attention-target identity registration. */
+  onApprovalAttentionTargetIdentity?: (
+    workspaceSessionId: string,
+    target: { reviewerContextId: string; surfaceInstanceId: string; connectionGeneration: string },
+    available: boolean,
+  ) => void;
   /** Durable, content-addressed external-host qualification evidence. */
   qualificationEvidence?: McpQualificationEvidenceJournal;
   /** Immutable MCP tool-surface version observed by this server process. */

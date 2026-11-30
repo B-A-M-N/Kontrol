@@ -8,6 +8,12 @@ import { workspaceAppModelAndAppMeta } from "../bridge/shared.js";
 import { directPolicyPrincipal } from "../mcp/tool-policy.js";
 import { workspaceAppRenderToolMeta } from "../workspace-app-resource.js";
 import {
+  projectApprovalSurfaceState,
+  approvalSurfaceSummary,
+  type ApprovalSurfaceEvidence,
+  type ApprovalSurfaceProjection,
+} from "../approval-surface.js";
+import {
   authorityErrorResponse,
   isReviewer,
   listAllApprovals,
@@ -23,12 +29,35 @@ import {
 export function registerApprovalInspectionTools(server: McpServer, config: PolicyToolConfig): void {
   const approvalCenterMeta = workspaceAppRenderToolMeta();
 
+  /**
+   * K-001: truthful approval-surface projection. Consumes the calling
+   * connection's capabilities, live attention targets, durable presentation
+   * receipts, and recent Workspace App observations. Never reports
+   * "available" without positive evidence.
+   */
+  function approvalSurfaceProjection(config: PolicyToolConfig, workspaceId: string, approvalId?: string): ApprovalSurfaceProjection {
+    const evidence: ApprovalSurfaceEvidence = {
+      rendererAdvertised: true,
+      attentionTargetActive: config.approvalAttentionTargets?.hasLiveTarget(workspaceId) ?? false,
+      recentSurfaceObservationAt: config.approvalSurfaceEvents?.latestPositive(workspaceId),
+      // A-001: only the SPECIFIC negotiated UI capability counts. Arbitrary
+      // io.kontrol.* extension names (tool-catalog ack, events, etc.) say
+      // nothing about whether the host can render an approval iframe.
+      hostUiCapability: config.connectionContext?.nativeSurfaceCapability !== undefined,
+      ...(approvalId ? { presentationReceipt: (() => {
+        const receipt = config.approvalRequests?.getPresentation(approvalId);
+        return receipt ? { state: receipt.state, updatedAt: receipt.updatedAt } : undefined;
+      })() } : {}),
+    };
+    return projectApprovalSurfaceState(evidence);
+  }
+
   registerAppTool(
     server,
     "open_approval_center",
     {
       title: "Open approval center",
-      description: "Render all pending Kontrol approval requests in an actionable iframe.",
+      description: "Render all pending Kontrol approval requests in an actionable iframe. Delivery through this renderer is best-effort: if no iframe mounts, the same durable approvals remain decidable via the owner fallback (local /api/owner/approvals surface with owner authentication).",
       inputSchema: {
         workspaceId: z.string().optional().describe("Filter by workspace session ID."),
       },
@@ -70,15 +99,37 @@ export function registerApprovalInspectionTools(server: McpServer, config: Polic
         .map(([id, count]) => ({ workspaceId: id, count }))
         .sort((left, right) => left.workspaceId.localeCompare(right.workspaceId));
       const resolvedWorkspaceId = workspaceId ?? (workspaces.length === 1 ? workspaces[0].workspaceId : null);
+      // A-001: an app-tools call is NOT evidence the host mounted anything.
+      // It records only that Kontrol advertised the renderer for this call
+      // (renderer_requested). app_connected evidence comes solely from an
+      // authenticated Workspace App long-poll target; card_presented from a
+      // real presentation receipt.
+      if (resolvedWorkspaceId) config.approvalSurfaceEvents?.record(resolvedWorkspaceId, "renderer_requested");
       const scopeSuffix = workspaces.length > 1 ? ` across ${workspaces.length} workspaces` : "";
+      // K-001: report what this invocation can actually rely on. The iframe
+      // this call returns exists only if the host mounted the renderer; the
+      // surface state names the fallback when it did not.
+      const surface = resolvedWorkspaceId
+        ? approvalSurfaceProjection(config, resolvedWorkspaceId)
+        : undefined;
+      const surfaceNote = surface
+        ? ` Approval surface for ${resolvedWorkspaceId}: ${approvalSurfaceSummary(surface)}`
+        : " Approval surface: unknown (no single workspace context; approvals span multiple workspaces).";
       return {
-        content: [{ type: "text" as const, text: `${approvals.length} pending approval(s)${scopeSuffix}.` }],
+        content: [{ type: "text" as const, text: `${approvals.length} pending approval(s)${scopeSuffix}.${surfaceNote}` }],
         structuredContent: {
           tool: "open_approval_center",
           approvals,
           count: approvals.length,
           workspaceId: resolvedWorkspaceId,
           workspaces,
+          ...(surface ? {
+            approvalSurface: {
+              state: surface.state,
+              reason: surface.reason,
+              ...(surface.recovery ? { recovery: surface.recovery } : {}),
+            },
+          } : {}),
           summary: {
             status: "pending",
             count: approvals.length,
@@ -128,7 +179,9 @@ export function registerApprovalInspectionTools(server: McpServer, config: Polic
         }).nullable(),
         approvalInterface: z.object({
           available: z.boolean(),
+          state: z.enum(["available", "registered_unverified", "delivery_pending", "presentation_confirmed", "unavailable", "unknown"]),
           reason: z.string(),
+          recovery: z.string().optional(),
         }),
         notes: z.array(z.string()),
       },
@@ -168,7 +221,7 @@ export function registerApprovalInspectionTools(server: McpServer, config: Polic
         }
         return false;
       });
-      const approvalInterfaceAvailable = true;
+      const surface = approvalSurfaceProjection(config, workspaceId);
       const notes: string[] = [];
       if (decision.source === "default" && decision.mode === "ask") {
         notes.push("The secure baseline asks for approval on mutating tools when no explicit policy is configured.");
@@ -185,6 +238,9 @@ export function registerApprovalInspectionTools(server: McpServer, config: Polic
             : "approval_required";
       if (coveringGrant) {
         notes.push(`Covered by an existing ${coveringGrant.scope} grant for ${coveringGrant.approvalKey}${coveringGrant.expiresAt ? ` (expires ${coveringGrant.expiresAt})` : " (no expiry)"}.`);
+      }
+      if (effectiveDecision === "approval_required") {
+        notes.push(approvalSurfaceSummary(surface));
       }
       return {
         content: [{
@@ -209,10 +265,10 @@ export function registerApprovalInspectionTools(server: McpServer, config: Polic
             }
             : null,
           approvalInterface: {
-            available: approvalInterfaceAvailable,
-            reason: approvalInterfaceAvailable
-              ? "The approval center (open_approval_center) and the pending-approvals entry point are always reachable."
-              : "No approval interface is available; escalate to an operator instead of proceeding.",
+            available: surface.state === "available" || surface.state === "presentation_confirmed",
+            state: surface.state,
+            reason: surface.reason,
+            ...(surface.recovery ? { recovery: surface.recovery } : {}),
           },
           notes,
         },

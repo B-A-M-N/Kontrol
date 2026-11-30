@@ -51,6 +51,76 @@ export type TransportDispatchOutcome =
   | { status: "blocked_quota" | "blocked_auth" | "uncertain"; code: string; reason: string; receipt?: ReviewerInvocationDeliveryReceipt }
   | { status: "failed"; retryable: boolean; reason: string };
 
+/**
+ * T-007: normalized provider dispatch blocker. Transports and provider
+ * adapters surface quota/authentication/configuration/unavailability/ambiguity
+ * through ONE shape so the dispatcher and CLI can present uniform recovery:
+ * bounded retry honoring provider instructions (Retry-After), scoped
+ * auth recovery (only invocations on the corrected credential generation),
+ * and visible operator action when no automatic path exists.
+ */
+export interface ProviderDispatchBlocker {
+  code: string;
+  category:
+    | "authentication"
+    | "quota"
+    | "configuration"
+    | "provider_unavailable"
+    | "uncertain_execution";
+  /** Provider-instructed retry time (Retry-After seconds or HTTP date), normalized. */
+  retryAt?: string;
+  retryPermitted: boolean;
+  operatorActionRequired: boolean;
+  reason: string;
+}
+
+/** Seconds until retry from a provider `Retry-After` header (delta-seconds). */
+export function retryAfterToRetryAt(headerValue: string | undefined, now: number = Date.now()): string | undefined {
+  if (!headerValue) return undefined;
+  const value = headerValue.trim();
+  if (/^\d+$/.test(value)) {
+    return new Date(now + Math.min(Number(value), 3600) * 1_000).toISOString();
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : undefined;
+}
+
+/** Map a TransportDispatchOutcome to a normalized blocker, honoring Retry-After when present. */
+export function blockerFromOutcome(
+  outcome: Extract<TransportDispatchOutcome, { status: "blocked_quota" | "blocked_auth" | "uncertain" }>,
+  responseHeaders?: Headers,
+): ProviderDispatchBlocker {
+  const retryAt = retryAfterToRetryAt(responseHeaders?.get("retry-after") ?? undefined);
+  if (outcome.status === "blocked_quota") {
+    return {
+      code: outcome.code,
+      category: "quota",
+      ...(retryAt ? { retryAt } : {}),
+      // A quota-exhausted provider is NOT re-invoked until its own retry
+      // instruction (or a bounded default backoff) elapses.
+      retryPermitted: true,
+      operatorActionRequired: retryAt === undefined,
+      reason: outcome.reason,
+    };
+  }
+  if (outcome.status === "blocked_auth") {
+    return {
+      code: outcome.code,
+      category: "authentication",
+      retryPermitted: false,
+      operatorActionRequired: true,
+      reason: outcome.reason,
+    };
+  }
+  return {
+    code: outcome.code,
+    category: "uncertain_execution",
+    retryPermitted: false,
+    operatorActionRequired: true,
+    reason: outcome.reason,
+  };
+}
+
 export interface ReviewerTransportAdapter {
   readonly transport: ReviewerTransport;
   dispatch(invocation: ReviewerInvocation, context?: TransportDispatchContext): Promise<TransportDispatchOutcome>;

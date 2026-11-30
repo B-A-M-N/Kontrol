@@ -33,6 +33,16 @@ export interface BrowserHealthReport {
   browserLaunchDiagnostic?: string;
   bindings: { bound: number; recoveryRequired: number; other: number };
   dispatch: { queued: number; active: number; uncertain: number; blocked: number };
+  /** K-011: per-blocked-turn recovery projections for this profile. */
+  blockedTurns?: Array<{
+    turnId: string;
+    workSessionId: string;
+    blockingReason: string;
+    recoverable: boolean;
+    requiredOperatorAction: string;
+    lastObservedAt: string;
+    possibleSubmissionAccepted: boolean;
+  }>;
 }
 
 export interface RedactedBrowserHealthProjection {
@@ -144,6 +154,49 @@ export function createBrowserHealthProjector(deps: {
         "leased", "browser_ready", "dispatching", "prompt_accepted",
         "model_generating", "generation_finished", "awaiting_feedback",
       ]);
+      // K-011: per-blocked-turn recovery projections. Each blocked turn names
+      // its authoritative reason, whether operator recovery is possible, and
+      // whether an uncertain attempt may already have been accepted (so the
+      // prompt is NEVER auto-resent). Healthy turns are unaffected — one
+      // blocked conversation cannot prevent others from operating.
+      const blockedTurnRows = deps.database.sqlite.prepare(`
+        select t.id as turnId, t.review_thread_id as reviewThreadId, t.review_message_id as messageId,
+               t.state as state, t.error_code as errorCode, t.last_progress_at as lastObservedAt,
+               t.acceptance_evidence_json is not null as acceptanceObserved,
+               t.submitted_at is not null as submissionObserved
+          from review_browser_turns t
+         where t.profile_id = ? and t.state in ('blocked_auth', 'blocked_browser')
+         order by coalesce(t.last_progress_at, t.created_at) desc limit 50
+      `).all(profileId) as Array<{
+        turnId: string; reviewThreadId: string; messageId: string;
+        state: string; errorCode: string | null; lastObservedAt: string;
+        acceptanceObserved: number; submissionObserved: number;
+      }>;
+      const blockedTurns = blockedTurnRows.map((row) => {
+        const authBlocked = row.state === "blocked_auth";
+        const errorCode = row.errorCode ?? (authBlocked ? "blocked_auth" : "blocked_browser");
+        // A submitted/acceptance-observed turn MUST NOT be resent: recovery
+        // is inspection-only until feedback or an explicit operator
+        // reconciliation commits.
+        const possibleSubmissionAccepted = row.submissionObserved === 1 || row.acceptanceObserved === 1;
+        return {
+          turnId: row.turnId,
+          workSessionId: row.reviewThreadId,
+          blockingReason: errorCode,
+          recoverable: authBlocked
+            ? !possibleSubmissionAccepted
+            : true,
+          requiredOperatorAction: authBlocked
+            ? (possibleSubmissionAccepted
+              ? "Inspect the bound conversation; do not resend. Commit feedback or reconcile the uncertain attempt explicitly."
+              : "Authenticate manually, then requeue via the recovery tools.")
+            : (possibleSubmissionAccepted
+              ? "Inspect the bound conversation; do not resend. Commit feedback or reconcile the uncertain attempt explicitly."
+              : "Resolve the browser/profile condition, then requeue via the recovery tools."),
+          lastObservedAt: row.lastObservedAt,
+          possibleSubmissionAccepted,
+        };
+      });
       const attachDiagnostic = deps.supervisor.getLastAttachDiagnostic(profileId);
       const consentRequired = cdpConnection !== "connected" && attachDiagnostic?.code === "cdp_consent_required";
       return {
@@ -171,6 +224,7 @@ export function createBrowserHealthProjector(deps: {
           uncertain: turnStates.filter((turn) => turn.state === "uncertain").length,
           blocked: turnStates.filter((turn) => ["blocked_auth", "blocked_browser", "failed"].includes(turn.state)).length,
         },
+        ...(blockedTurns.length > 0 ? { blockedTurns } : {}),
       };
     },
   };

@@ -174,6 +174,16 @@ export function createMcpEventsTransport(deps: {
             errorCode: "provider_rate_limited",
             errorReason: `HTTP 429 for subscription ${sub.id}`,
           });
+          // T-005 partial fan-out: an earlier recipient's ambiguous dispatch
+          // outcome must not be erased by a later recipient's quota failure.
+          if (uncertainCount > 0) {
+            return {
+              status: "uncertain",
+              code: "event_delivery_ambiguous",
+              reason: `An earlier recipient's dispatch outcome was ambiguous; a later recipient returned HTTP 429.`,
+              receipt: { transport: "mcp_events", attemptedAt: timestamp, httpStatus: 429 },
+            };
+          }
           return {
             status: "blocked_quota",
             code: "provider_rate_limited",
@@ -192,6 +202,14 @@ export function createMcpEventsTransport(deps: {
             errorCode: "callback_auth_rejected",
             errorReason: `HTTP ${res.status} for subscription ${sub.id}`,
           });
+          if (uncertainCount > 0) {
+            return {
+              status: "uncertain",
+              code: "event_delivery_ambiguous",
+              reason: `An earlier recipient's dispatch outcome was ambiguous; a later recipient returned HTTP ${res.status}.`,
+              receipt: { transport: "mcp_events", attemptedAt: timestamp, httpStatus: res.status },
+            };
+          }
           return {
             status: "blocked_auth",
             code: "callback_auth_rejected",
@@ -208,6 +226,23 @@ export function createMcpEventsTransport(deps: {
             eventType,
             state: "accepted",
             httpStatus: res.status,
+          });
+        } else if (res.status >= 500) {
+          // T-005: generic HTTP 5xx on an execution-capable callback does NOT
+          // prove nonexecution — the provider may have started execution
+          // before the server failed. Same semantics as the webhook adapter:
+          // uncertain, never auto-retried.
+          uncertainCount++;
+          lastError = `HTTP ${res.status}`;
+          deps.subscriptions.recordRecipientDelivery({
+            invocationId: invocation.id,
+            subscriptionId: sub.id,
+            eventId,
+            eventType,
+            state: "uncertain",
+            httpStatus: res.status,
+            errorCode: `callback_server_error_${res.status}`,
+            errorReason: `Event callback returned HTTP ${res.status}; execution outcome is uncertain and requires reconciliation.`,
           });
         } else {
           failedCount++;

@@ -94,6 +94,8 @@ import { createReviewRouteStore } from "./review-handoff/route-store.js";
 import { createReviewThreadStore } from "./review-thread/thread-store.js";
 import { createReviewerJobStore } from "./review-thread/reviewer-job-store.js";
 import { mountReviewerAdminRoutes } from "./server/reviewer-admin-routes.js";
+import { providePolicyApprovalAuthority } from "./policy/approval-authority.js";
+import type { PolicyToolConfig } from "./policy/types.js";
 import { createReviewerInvocationDispatcher } from "./reviewer-invocation/dispatcher.js";
 import { createReviewerInvocationBroker } from "./reviewer-invocation/broker.js";
 import { ReviewerInvocationStore } from "./reviewer-invocation/invocation-store.js";
@@ -123,6 +125,7 @@ import { authorizeWorkSessionAction } from "./work-session-action-guard.js";
 import { verifyWorkerToken, type WorkerTokenClaims } from "./acp-worker-token.mjs";
 import { createApprovalRequestManager } from "./approval-requests.js";
 import { createApprovalAttentionDispatcher } from "./approval-attention/dispatcher.js";
+import { createApprovalSurfaceEventStore, APPROVAL_SURFACE_RECENCY_MS } from "./approval-surface.js";
 import { createMissionLedger } from "./mission-ledger.js";
 import { createAgentMessageManager } from "./agent-messages.js";
 import {
@@ -379,9 +382,19 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   // scopes. Ordinary OAuth reviewer tokens, tunnel/ACP reviewer secrets, external
   // `krv_` tokens, and unsigned principal headers are ALWAYS rejected.
   app.use("/api/reviewer", express.json({ limit: 64 * 1024 }));
+  // K-003 path 3: owner fallback approval authority. Wired once the policy
+  // engine exists (below); until then the routes report 503 instead of
+  // pretending an approval surface exists.
+  const ownerApprovalAuthorityRef: {
+    current?: {
+      config: PolicyToolConfig;
+      providePolicyApproval: typeof providePolicyApprovalAuthority;
+    };
+  } = {};
   mountReviewerAdminRoutes(app, {
     db,
     config,
+    policyApprovalAuthorityRef: ownerApprovalAuthorityRef,
     authenticateOwner: async (req) => {
       const authHeader = req.header("authorization")?.trim() ?? "";
       if (!authHeader.startsWith("Bearer ")) return undefined;
@@ -944,7 +957,17 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     directToolApprovalTtlMs: config.policyDirectApprovalTtlMs,
   });
   approvalRequestsForAttention = approvalRequests;
-  approvalAttentionDispatcher = createApprovalAttentionDispatcher({ outbox: dispatchOutbox, approvals: approvalRequests, events: eventStore });
+  // K-001/K-002/K-004: durable approval-surface evidence + presentation
+  // recovery stores, shared by the attention dispatcher, the policy tools'
+  // truthful surface projection, and the maintenance re-drive loop.
+  const approvalSurfaceEvents = createApprovalSurfaceEventStore(db);
+  approvalAttentionDispatcher = createApprovalAttentionDispatcher({
+    outbox: dispatchOutbox,
+    approvals: approvalRequests,
+    events: eventStore,
+    presentations: approvalRequests,
+    surfaceEvents: approvalSurfaceEvents,
+  });
   approvalAttentionDispatcher.reconcile();
   // P1 #23: Periodic maintenance loop (event compaction, approval expiry,
   // mutation-receipt reconciliation, snapshot GC, pin pruning) lives in
@@ -955,6 +978,13 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     workSessions,
     approvalRequests,
     onApprovalExpired: (approvalId) => approvalAttentionDispatcher?.settle(approvalId),
+    presentationRecovery: {
+      listRecoveryDue: (now, limit) => approvalRequests.listRecoveryDue(now, limit),
+      advanceRecoveryDeadline: (approvalId, nextDeadline) => approvalRequests.advanceRecoveryDeadline(approvalId, nextDeadline),
+      redriveDelivery: (approvalId) => approvalRequests.redriveDelivery(approvalId),
+    },
+    approvalExpiry: (approvalId) => approvalRequests.get(approvalId)?.expiresAt,
+    pruneSurfaceEvents: (olderThan) => approvalSurfaceEvents.prune(olderThan),
     eventStore,
     mutationReceipts,
     reviewCheckpoints,
@@ -1058,6 +1088,36 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     timeoutMs: config.policyApprovalTimeoutMs,
     directApprovalTtlMs: config.policyDirectApprovalTtlMs,
   });
+  // K-003 path 3: the owner HTTP fallback settles approvals through the SAME
+  // authority module as the MCP tools. Owner-token identity, reviewer role,
+  // no connection context; every validation and gate inside the authority
+  // module still applies.
+  ownerApprovalAuthorityRef.current = {
+    config: {
+      db,
+      eventStore,
+      policyEngine,
+      approvalRequests,
+      principalRole: "reviewer",
+      principalId: "owner",
+      ownerContextId: "v2:principal:owner",
+      // A-002: the owner fallback is a GENUINE reviewer surface. Its
+      // authority derives per request through resolvePolicyReviewerAuthority
+      // from THIS connection context: an authenticated owner principal with
+      // the explicit global-recovery capability (owner administers their own
+      // machine). It is NOT a bypass: option validation, ownership via
+      // global-recovery rules, and the presentation gate all still apply.
+      connectionContext: {
+        authenticatedPrincipalId: "owner",
+        globalRecoveryCapability: true,
+      },
+      mutationReceipts,
+      requireApprovalPresentation: config.approvalPresentationEnforcement,
+      approvalAttentionTargets: approvalAttentionDispatcher,
+      approvalSurfaceEvents,
+    },
+    providePolicyApproval: providePolicyApprovalAuthority,
+  };
 
   // P1 #7: pass the parsed trusted-proxy spec straight to Express. A hop
   // count ("1") or "loopback" scopes forwarded-header trust precisely;
@@ -1264,6 +1324,11 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     },
     onApprovalAttentionTarget: (workspaceSessionId: string, available: boolean) =>
       approvalAttentionDispatcher?.setTargetAvailable(workspaceSessionId, available),
+    onApprovalAttentionTargetIdentity: (
+      workspaceSessionId: string,
+      target: { reviewerContextId: string; surfaceInstanceId: string; connectionGeneration: string },
+      available: boolean,
+    ) => approvalAttentionDispatcher?.setTargetIdentity(workspaceSessionId, target, available),
     onWebUiModernCatalogEvent: (event: WebUiModernCatalogEvent) => {
       webuiToolSurfaceAuthority.recordModernCatalogEvent(event);
     },
@@ -1282,6 +1347,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       onToolCatalogHandshake?: Parameters<typeof createMcpServer>[26],
       onToolCatalogDiscovered?: Parameters<typeof createMcpServer>[35],
       onApprovalAttentionTarget?: Parameters<typeof createMcpServer>[36],
+      onApprovalAttentionTargetIdentity?: Parameters<typeof createMcpServer>[40],
     ) => createMcpServer(
       config,
       workspaces,
@@ -1326,6 +1392,9 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       onToolCatalogDiscovered,
       onApprovalAttentionTarget,
       runtimeQualificationAuthority,
+      approvalAttentionDispatcher,
+      approvalSurfaceEvents,
+      onApprovalAttentionTargetIdentity,
     ),
     mutationReceipts,
     workspaces,

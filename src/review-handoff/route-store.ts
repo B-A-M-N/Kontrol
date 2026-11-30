@@ -598,6 +598,26 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
           && input.expectedRevision !== undefined;
         const changesGeneration = changedMode || changedTransport || (changedBudget && !budgetOnlyInPlace)
           || changedProvenance || changedProjectBinding || changedEnabled;
+        // R-002: a transport/enrollment change must NOT silently replace a
+        // route while an external reviewer invocation for this work session is
+        // in an ambiguous execution state (uncertain). Superseding it would
+        // erase the only record that a provider may have started an execution.
+        // Accepted-and-receipted dispatches are reconciled durable outcomes,
+        // not ambiguity, and do not block replacement.
+        if (changesGeneration && (changedTransport || input.enrollmentId !== undefined)) {
+          const ambiguous = database.sqlite.prepare(`
+            select id, state from reviewer_invocations
+             where work_session_id = ?
+               and state = 'uncertain'
+               and route_epoch <= ?
+             limit 1
+          `).get(existing.workSessionId, existing.routeEpoch) as { id: string; state: string } | undefined;
+          if (ambiguous) {
+            throw new Error(
+              `Cannot replace the reviewer route while invocation ${ambiguous.id} is "${ambiguous.state}"; reconcile the ambiguous provider execution first (reviewer invocation reconcile).`,
+            );
+          }
+        }
         if (changesGeneration) {
           supersedeRouteEpoch(existing.id, existing.routeEpoch, now);
           try {

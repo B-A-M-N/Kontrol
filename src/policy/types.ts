@@ -28,6 +28,10 @@ export interface PolicyToolConfig {
   mutationReceipts?: MutationReceiptStore;
   globalRecoveryAllowed?: boolean;
   requireApprovalPresentation?: boolean;
+  /** K-001: live approval-attention targets (Workspace App long-polls). */
+  approvalAttentionTargets?: { hasLiveTarget(workspaceSessionId: string): boolean };
+  /** K-001: durable observed Workspace App surface activity. */
+  approvalSurfaceEvents?: import("../approval-surface.js").ApprovalSurfaceEventStore;
 }
 
 export function genericApprovalScope(

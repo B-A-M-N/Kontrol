@@ -556,6 +556,28 @@ export function createReviewerInvocationBroker(deps: {
           deps.invocations.completeDispatchAttempt(attempt.id, "accepted", {}, now);
           return live ?? invocation;
         }
+        if (outcome.status === "dispatched" || outcome.status === "accepted") {
+          // T-004: an execution-triggering (push) adapter MUST NOT report
+          // successful delivery without demonstrating it crossed the canonical
+          // authorized send boundary. A faulty adapter returning accepted
+          // without calling revalidateAuthority is rejected: the attempt is
+          // completed as failed (never accepted) and the invocation is not
+          // projected as dispatched.
+          if (isPushTransport && !boundaryCrossed) {
+            const reason = "Transport adapter reported successful delivery without crossing the canonical dispatch send boundary (revalidateAuthority was never accepted).";
+            deps.invocations.completeDispatchAttempt(attempt.id, "failed", {
+              errorCode: "send_boundary_not_crossed",
+              errorReason: reason,
+            }, now);
+            const liveAfter = deps.invocations.get(invocation.id);
+            if (liveAfter && ["picked_up", "inspecting", "settled"].includes(liveAfter.state)) {
+              outcome = { status: "failed", retryable: true, reason };
+              return liveAfter;
+            }
+            outcome = { status: "failed", retryable: true, reason };
+            return deps.invocations.markBlocked(invocation.id, "blocked_confirmation", "send_boundary_not_crossed", reason, undefined, now) ?? liveAfter ?? invocation;
+          }
+        }
         if (outcome.status === "dispatched") {
           deps.invocations.completeDispatchAttempt(attempt.id, "accepted", {
             httpStatus: outcome.receipt.httpStatus,

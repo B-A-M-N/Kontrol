@@ -25,6 +25,15 @@ export function providePolicyApprovalAuthority(
     uiGeneration?: string;
     deliveryCorrelationId?: string;
     presentationCorrelationId?: string;
+    /**
+     * K-008: bounded duration (hours) for a workspace-scope grant. When
+     * provided with a workspace-scope approve decision, the durable grant
+     * carries this expiry instead of living until explicit revocation.
+     * Bounded: 1..720 hours (30 days). Shell, credential, and deployment
+     * keys are excluded — a bounded EDIT grant must never implicitly cover
+     * broader capabilities.
+     */
+    grantTtlHours?: number;
   },
 ) {
   const {
@@ -35,7 +44,23 @@ export function providePolicyApprovalAuthority(
     uiGeneration,
     deliveryCorrelationId,
     presentationCorrelationId,
+    grantTtlHours,
   } = input;
+  // K-008: bounded grant duration validation. Only workspace-scope grants
+  // accept a TTL, and capability-broad keys are excluded — a bounded edit
+  // grant must never implicitly cover shell, credentials, or deployment.
+  const BOUNDED_GRANT_MAX_HOURS = 720;
+  const BROAD_GRANT_KEYS = [
+    "tool:bash", "tool:exec_command", "tool:write_stdin", "tool:shell",
+    "credentials", "deploy", "git:push",
+  ];
+  if (grantTtlHours !== undefined && !Number.isFinite(grantTtlHours) || grantTtlHours !== undefined && (grantTtlHours < 1 || grantTtlHours > BOUNDED_GRANT_MAX_HOURS)) {
+    return {
+      content: [{ type: "text" as const, text: `grantTtlHours must be between 1 and ${BOUNDED_GRANT_MAX_HOURS}.` }],
+      isError: true as const,
+    };
+  }
+  const grantTtlApplicable = grantTtlHours !== undefined;
   if (!isReviewer(config.principalRole)) {
     return {
       content: [{ type: "text" as const, text: "Forbidden: provide_policy_approval requires reviewer authority." }],
@@ -201,6 +226,24 @@ export function providePolicyApprovalAuthority(
       isError: true as const,
     };
   }
+  // K-008: a bounded TTL applies only to workspace-scope approvals, and is
+  // refused for capability-broad keys — shell, credentials, deployment keep
+  // requiring explicit reviewer action without an expiry.
+  if (grantTtlApplicable && approvalScope !== "workspace") {
+    return {
+      content: [{ type: "text" as const, text: "grantTtlHours applies only to workspace-scope approvals." }],
+      isError: true as const,
+    };
+  }
+  const boundedGrantKey = grantTtlApplicable ? match.approvalKey : undefined;
+  if (boundedGrantKey
+    && BROAD_GRANT_KEYS.some((key) => boundedGrantKey === key || boundedGrantKey.startsWith(`${key}:`))) {
+    return {
+      content: [{ type: "text" as const, text: `A bounded grant is not available for ${boundedGrantKey}: broad capabilities require explicit reviewer revocation, not an expiry.` }],
+      isError: true as const,
+    };
+  }
+
   runAtomicPersistence(config, () => {
     if (decision !== "deny" && match.approvalKey) {
       config.policyEngine.recordApproval(
@@ -209,6 +252,7 @@ export function providePolicyApprovalAuthority(
         approvalScope,
         { workspaceId: match.workspaceId, workSessionId: match.workSessionId },
         "reviewer",
+        grantTtlApplicable ? grantTtlHours : undefined,
       );
     }
     config.policyEngine.resolvePending(
@@ -229,6 +273,24 @@ export function providePolicyApprovalAuthority(
         scope: approvalScope,
         reason,
         ownerContextId: reviewerOwnerContextId(config),
+      },
+    });
+    // K-005 direct-operation continuation signal: approval committed. A
+    // cooperating MCP host may auto-resume the original operation with
+    // approvalResumeId; non-cooperating hosts surface the resume instruction
+    // from the durable card. Emission only — never simulated wake-up.
+    config.eventStore.appendEvent({
+      type: "policy.approval_decision_committed",
+      sessionId: match.workSessionId ?? match.workspaceId,
+      payload: {
+        approvalId,
+        decision: decision === "deny" ? "deny" : "approve",
+        scope: approvalScope,
+        origin: match.origin ?? "direct_mcp",
+        workspaceId: match.workspaceId,
+        ...(match.workSessionId ? { workSessionId: match.workSessionId } : {}),
+        resumeArgument: "approvalResumeId",
+        committedAt: new Date().toISOString(),
       },
     });
   });

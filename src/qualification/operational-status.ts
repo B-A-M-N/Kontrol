@@ -187,6 +187,13 @@ export function resolveRequiredQualificationKinds(options: {
     required.add("webui_round_trip");
     required.add("reviewed_task_real_agent");
   }
+  // Q-001: declaring the external-reviewer capability in the deployment
+  // capability contract makes the external_reviewer_round_trip qualification
+  // REQUIRED — the route is never "qualified because optional". Enable it via
+  // KONTROL_REQUIRED_CAPABILITIES=external-reviewer (or config.json).
+  if (capSet.has("external-reviewer") || capSet.has("external_reviewer_round_trip")) {
+    required.add("external_reviewer_round_trip");
+  }
   if (
     options.defaultConversationMode === "persistent_project_thread"
     || options.defaultConversationMode === "persistent_session_thread"

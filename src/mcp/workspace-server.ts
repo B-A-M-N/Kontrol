@@ -242,6 +242,13 @@ export function createMcpServer(
   }) => void,
   onApprovalAttentionTarget?: (workspaceSessionId: string, available: boolean) => void,
   runtimeQualificationAuthority?: import("../qualification/runtime-receipts.js").RuntimeQualificationAuthorityContext,
+  approvalAttentionTargets?: { hasLiveTarget(workspaceSessionId: string): boolean },
+  approvalSurfaceEvents?: import("../approval-surface.js").ApprovalSurfaceEventStore,
+  onApprovalAttentionTargetIdentity?: (
+    workspaceSessionId: string,
+    target: { reviewerContextId: string; surfaceInstanceId: string; connectionGeneration: string },
+    available: boolean,
+  ) => void,
 ): McpServer {
   // note: parameters remain in declared order; scheduledJobs precedes reviewRoutes.
   const serverConstructionStartedAt = performance.now();
@@ -526,6 +533,12 @@ export function createMcpServer(
       ownerContextId: mcpOwnerContextId(connectionContext ?? {}),
       mutationReceipts,
       requireApprovalPresentation: config.approvalPresentationEnforcement,
+      // K-001: truthful approval-surface evidence sources, wired from the
+      // running server. Without them the projection stays conservative
+      // (registered_unverified / unknown) instead of claiming availability.
+      ...(approvalAttentionTargets ? { approvalAttentionTargets } : {}),
+      ...(approvalSurfaceEvents ? { approvalSurfaceEvents } : {}),
+      ...(onApprovalAttentionTargetIdentity ? { onApprovalAttentionTargetIdentity } : {}),
     };
   }
   let bridgeConfig: Parameters<typeof registerBridgeToolsFront>[1] | undefined;
@@ -593,6 +606,11 @@ export function createMcpServer(
       onApprovalAttentionTarget: connectionContext?.authenticatedRole === "reviewer"
         && connectionContext.globalRecoveryCapability === true
         ? onApprovalAttentionTarget
+        : undefined,
+      // A-004: any authenticated reviewer surface gets identity-scoped
+      // attention-target registration; non-reviewer roles stay unregistered.
+      onApprovalAttentionTargetIdentity: connectionContext?.authenticatedRole === "reviewer"
+        ? onApprovalAttentionTargetIdentity
         : undefined,
       reviewThreads,
       reviewBrowserJobs,

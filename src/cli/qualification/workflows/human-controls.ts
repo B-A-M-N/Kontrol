@@ -60,7 +60,7 @@ export async function runQualifyHumanControls(args: string[]): Promise<Record<st
           `Phase ${phase} did not trigger a pending policy approval (policy must be in 'ask' mode for qualification). Got: ${JSON.stringify(requested)}`,
         );
       }
-      console.error(`[qualify:human-controls] Phase "${phase}": approval ${approvalId} is pending. Please ${expectedEffect === "approve" ? "click 'Approve Once'" : "click 'Deny'"} in the real ChatGPT Workspace App.`);
+      console.error(`[qualify:human-controls] Phase "${phase}": approval ${approvalId} is pending. Please ${expectedEffect === "approve" ? "click 'Approve Once'" : "click 'Deny'"} in the real ChatGPT Workspace App. If no card appears, the same durable approval ${approvalId} is decidable through the owner-only local fallback (GET /api/owner/approvals, POST /api/owner/approvals/decision with owner authentication) — but a decision made through the MCP-app surface is required for this qualification's presentation evidence.`);
 
       const deadline = Date.now() + timeoutMs;
       let sawDeliveryPending = false;

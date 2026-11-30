@@ -337,6 +337,8 @@ export async function handleModernMcpHttpRequest(
             ...(readinessRejectionReason ? { readinessRejectionReason } : {}),
           });
         },
+        undefined,
+        deps.onApprovalAttentionTargetIdentity,
       ),
       { legacy: "reject", bus: modernEventBus(deps) },
     );

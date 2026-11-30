@@ -211,9 +211,19 @@ try {
 
     const mcpEventsTransport = createMcpEventsTransport({ subscriptions });
     const attempt1 = await mcpEventsTransport.dispatch(evInv);
-    assert.equal(attempt1.status, "failed", "partial fanout failure reports retryable failure");
+    // T-005: an HTTP 500 from an execution-capable callback does NOT prove
+    // nonexecution — the provider may have started execution before failing.
+    // Same semantics as the webhook adapter: uncertain, never auto-retried.
+    assert.equal(attempt1.status, "uncertain", "a 5xx callback response classifies as uncertain (execution may have started)");
     assert.equal(hitsA, 1);
     assert.equal(hitsB, 1);
+    const attempt1Receipt = await (async () => {
+      const rows = db.sqlite.prepare(
+        "select state from reviewer_event_deliveries where subscription_id = ? order by rowid desc limit 1",
+      ).all(subB.subscription.id) as Array<{ state: string }>;
+      return rows[0]?.state;
+    })();
+    assert.equal(attempt1Receipt, "uncertain", "recipient B's delivery receipt records uncertain, not failed");
 
     // Now B recovers; retry MUST NOT re-deliver to A!
     failB = false;

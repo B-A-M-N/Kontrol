@@ -177,14 +177,23 @@ export function createReviewerInvocationDispatcher(deps: {
       clearTimeout(nextTimer);
       nextTimer = undefined;
     }
-    let delayMs: number | undefined = overrideDelayMs;
-    if (delayMs === undefined) {
-      const watchdogDeadlineMs = invocations.getNextWatchdogDeadlineMs();
-      if (watchdogDeadlineMs !== undefined) {
-        delayMs = Math.max(MIN_TIMER_MS, Math.min(watchdogDeadlineMs - Date.now(), MAX_IDLE_TIMER_MS));
-      }
+    // T-006: one timer at the EARLIEST authoritative deadline across a
+    // caller-provided override, the next eligible outbox retry, and the
+    // invocation watchdog. A later watchdog can never overwrite (or erase)
+    // an earlier retry — the previous code replaced the timer wholesale.
+    let earliestMs: number | undefined = overrideDelayMs !== undefined
+      ? Date.now() + overrideDelayMs
+      : undefined;
+    const retryAtMs = deps.outbox.earliestPendingAvailableAtMs(["reviewer.invocation.ready"]);
+    if (retryAtMs !== undefined && (earliestMs === undefined || retryAtMs < earliestMs)) {
+      earliestMs = retryAtMs;
     }
-    if (delayMs === undefined) return;
+    const watchdogDeadlineMs = invocations.getNextWatchdogDeadlineMs();
+    if (watchdogDeadlineMs !== undefined && (earliestMs === undefined || watchdogDeadlineMs < earliestMs)) {
+      earliestMs = watchdogDeadlineMs;
+    }
+    if (earliestMs === undefined) return;
+    const delayMs = Math.max(MIN_TIMER_MS, Math.min(earliestMs - Date.now(), MAX_IDLE_TIMER_MS));
     nextTimer = setTimeout(() => {
       nextTimer = undefined;
       triggerDrain();

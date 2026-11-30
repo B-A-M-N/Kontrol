@@ -198,7 +198,28 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
       const owner = liveOwnerContextId(config);
       const authenticatedGlobalRecovery = config.principalRole === "reviewer"
         && config.connectionContext?.globalRecoveryCapability === true;
-      if (authenticatedGlobalRecovery) config.onApprovalAttentionTarget?.(workspaceId, true);
+      // A-004: ANY authenticated reviewer surface long-polling workspace
+      // events is a live attention target — not only the global-recovery
+      // path. The identity scopes the observation (reviewer context,
+      // transport instance, connection generation) for delivery targeting
+      // and reconciliation; it never grants authorization. Conversation-
+      // scoped surfaces still receive only their owner's events below.
+      const authenticatedSurface = config.principalRole === "reviewer";
+      const attentionTarget = authenticatedSurface
+        ? {
+            reviewerContextId: config.connectionContext?.reviewerContextId
+              ?? `owner:${config.connectionContext?.trustedOwnerContextId ?? owner ?? config.principalId ?? "unknown"}`,
+            surfaceInstanceId: config.connectionContext?.transportSessionId
+              ?? config.connectionContext?.mcpSessionId
+              ?? "unknown-surface",
+            connectionGeneration: String(config.connectionContext?.reviewerContextGeneration ?? 0),
+          }
+        : undefined;
+      if (attentionTarget) {
+        config.onApprovalAttentionTargetIdentity?.(workspaceId, attentionTarget, true);
+      } else if (authenticatedGlobalRecovery) {
+        config.onApprovalAttentionTarget?.(workspaceId, true);
+      }
       // The cursor is over the inspected workspace stream, not the filtered
       // response. Advancing only past visible events makes foreign-owner
       // events refetched forever on the next poll.
@@ -206,7 +227,11 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
       try {
         rawEvents = await config.eventStore.waitForWorkspaceEventsAfter(workspaceId, afterSeq, timeoutMs, currentMcpRequestSignal());
       } finally {
-        if (authenticatedGlobalRecovery) config.onApprovalAttentionTarget?.(workspaceId, false);
+        if (attentionTarget) {
+          config.onApprovalAttentionTargetIdentity?.(workspaceId, attentionTarget, false);
+        } else if (authenticatedGlobalRecovery) {
+          config.onApprovalAttentionTarget?.(workspaceId, false);
+        }
       }
       const events = rawEvents.filter((event) => {
         // Workspace-level direct-MCP attention has no work-session owner by

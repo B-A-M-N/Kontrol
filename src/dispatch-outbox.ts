@@ -80,6 +80,13 @@ export interface DispatchOutbox {
   listByAggregate(aggregateId: string): DispatchOutboxEvent[];
 
   listPending(limit?: number, eventTypes?: string[]): DispatchOutboxEvent[];
+  /**
+   * T-006: earliest `availableAt` among pending events (optionally filtered
+   * by event type). The dispatcher schedules its single timer at the
+   * earliest authoritative deadline across outbox retries and watchdogs, so
+   * a later watchdog can never overwrite an earlier retry.
+   */
+  earliestPendingAvailableAtMs(eventTypes?: string[]): number | undefined;
   listByStatusPage(input: {
     status: OutboxStatus;
     eventTypes?: string[];
@@ -429,6 +436,19 @@ export function createDispatchOutbox(
       .map(rowToEvent);
   }
 
+  function earliestPendingAvailableAtMs(eventTypes?: string[]): number | undefined {
+    const row = database.db
+      .select({ availableAt: dispatchOutbox.availableAt })
+      .from(dispatchOutbox)
+      .where(and(eq(dispatchOutbox.status, "pending"), ...(eventTypes?.length ? [inArray(dispatchOutbox.eventType, eventTypes)] : [])))
+      .orderBy(asc(dispatchOutbox.availableAt))
+      .limit(1)
+      .get();
+    if (!row?.availableAt) return undefined;
+    const ms = Date.parse(row.availableAt);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+
   function listByStatusPage(input: {
     status: OutboxStatus;
     eventTypes?: string[];
@@ -530,6 +550,7 @@ export function createDispatchOutbox(
     get,
     listByAggregate,
     listPending,
+    earliestPendingAvailableAtMs,
     listByStatusPage,
     hasActive,
     hasLogical,

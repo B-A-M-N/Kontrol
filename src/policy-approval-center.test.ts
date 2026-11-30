@@ -490,7 +490,11 @@ function pendingPolicyApproval(id: string, workspaceId: string, options = SERVER
   assert.equal(bashDecision.structuredContent.decision, "approval_required");
   assert.equal(bashDecision.structuredContent.matchedRule.approvalKey, "tool:bash");
   assert.equal(bashDecision.structuredContent.grant, null);
-  assert.equal(bashDecision.structuredContent.approvalInterface.available, true);
+  // K-001: no evidence of a UI surface (no live attention target, no surface
+  // observation, connection lacks io.kontrol.* capability) — the projection
+  // must NOT claim availability.
+  assert.equal(bashDecision.structuredContent.approvalInterface.available, false);
+  assert.equal(bashDecision.structuredContent.approvalInterface.state, "registered_unverified");
 
   const readDecision = await describePolicy({ workspaceId: "ws-center-one", tool: "read", path: "src/a.ts" });
   // This engine's default mode is "ask", so an unconfigured read falls to the

@@ -179,7 +179,12 @@ export function renderPolicyApproval(view: WorkSessionViewState, approval: Polic
   });
   const buttons = element("div", { className: "feedback-buttons" });
   if (presentationState && ["delivery_pending", "presented", "acknowledged"].includes(presentationState)) {
+    // K-006: reporting is deferred until the card is CONNECTED to the active
+    // document — construction alone proves nothing about visibility. The
+    // DOM check runs inside the microtask, after the caller has had the
+    // chance to append `item`; a disconnected card never reports.
     queueMicrotask(() => {
+      if (!item.isConnected) return;
       const currentView = workSessionViews.get(view.workSessionId);
       const currentApproval = currentView?.policyApprovals.get(approval.approvalId);
       if (currentApproval && currentApproval.presentationUiGeneration === approval.presentationUiGeneration) {

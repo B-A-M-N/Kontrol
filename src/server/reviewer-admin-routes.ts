@@ -7,17 +7,49 @@
  * `kontrol reviewer` CLI without ever exposing raw secrets through MCP tools.
  */
 import type { Express, Request, Response } from "express";
+import express from "express";
 import type { DatabaseHandle } from "../db/client.js";
 import type { ServerConfig } from "../config.js";
 import { ExternalReviewerEnrollmentStore } from "../reviewer-invocation/enrollment-store.js";
 import { ScopedTransportCredentialStore } from "../reviewer-invocation/transport-credentials.js";
 import { ReviewerTransportConfigRegistry } from "../reviewer-invocation/transports.js";
+import { createApprovalPresentationStore } from "../approval-presentation.js";
+import { approvalPresentationProjection } from "../policy/reviewer-authority.js";
+import { providePolicyApprovalAuthority } from "../policy/approval-authority.js";
+import type { PolicyToolConfig } from "../policy/types.js";
 
 export interface ReviewerAdminRoutesDeps {
   db: DatabaseHandle;
   config: Pick<ServerConfig, "stateDir" | "tunnelReviewerSecret" | "authMode">;
   /** Authenticate owner/operator request; returns server-derived principalId or undefined. */
   authenticateOwner: (req: Request) => Promise<{ principalId: string } | undefined> | { principalId: string } | undefined;
+  /**
+   * K-003 fallback path 3: the SAME policy approval authority the MCP
+   * approval tools use. When provided, the owner HTTP surface can list
+   * pending durable approvals and settle them through
+   * providePolicyApprovalAuthority — never a bypass: the exact presentation
+   * gate, option validation, and durable decision path still apply.
+   */
+  policyApprovalAuthorityRef?: {
+    current?: {
+      config: PolicyToolConfig;
+      providePolicyApproval: typeof providePolicyApprovalAuthority;
+    };
+  };
+}
+
+type ProvidePolicyApprovalResult =
+  | { content: Array<{ type: "text"; text: string }>; isError: true }
+  | { content: Array<{ type: "text"; text: string }>; structuredContent: { status: string; approvalId: string } };
+
+/**
+ * A-002: presentation reviewer-context for the owner fallback surface. This
+ * MUST match what presentationGateDenial derives for the same authority
+ * (global-recovery:<principalId>) — the decision gate compares the durable
+ * presentation row's reviewerContextId against the resolving authority.
+ */
+function ownerFallbackReviewerContextId(auth: { principalId: string }): string {
+  return `global-recovery:${auth.principalId}`;
 }
 
 export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutesDeps): void {
@@ -93,5 +125,273 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
     });
     res.setHeader("Cache-Control", "no-store");
     res.status(200).json({ ok: true, reference });
+  });
+
+  // ── K-003 path 3: independent authenticated owner approval surface ────────
+  // The human's ability to administer their own machine must not depend on
+  // ChatGPT deciding to mount an iframe. These routes project and settle the
+  // EXACT same durable approval requests through the SAME authority module
+  // the MCP tools use (providePolicyApprovalAuthority): reviewer-role config,
+  // option validation, presentation gate, and durable decision record. Owner
+  // authentication above is the only difference — that is the point of a
+  // fallback, not a bypass.
+  //
+  // A-002: this is a GENUINE presentation adapter. `decision` requires the
+  // full presentation identity minted by `present`; the endpoint renders the
+  // exact operation, registers a presentation attempt with a fresh delivery
+  // correlation, waits for the human acknowledgement, then commits through
+  // the canonical authority with the acknowledged correlations. Presentation
+  // enforcement is never disabled here.
+
+  // Bounded JSON for the owner routes (the early middleware covers only
+  // /api/reviewer); rejecting oversized bodies fail-closed.
+  const ownerApprovalJson = express.json({ limit: 16 * 1024 });
+
+  const pendingApprovalProjection = (config: PolicyToolConfig, approvalId: string) => {
+    const pending = config.approvalRequests?.get(approvalId);
+    const presentation = config.approvalRequests?.getPresentation(approvalId);
+    if (!pending || pending.status !== "pending") return undefined;
+    return {
+      approvalId: pending.approvalId,
+      kind: pending.kind,
+      workspaceId: pending.workspaceSessionId,
+      workSessionId: pending.workSessionId,
+      origin: pending.origin,
+      tool: pending.tool,
+      command: pending.command,
+      path: pending.path,
+      title: pending.title,
+      description: pending.description,
+      risk: pending.risk,
+      createdAt: pending.createdAt,
+      expiresAt: pending.expiresAt,
+      options: pending.options,
+      ...(presentation ? { presentation } : {}),
+    };
+  };
+
+  app.get("/api/owner/approvals", async (req: Request, res: Response) => {
+    const auth = await deps.authenticateOwner(req);
+    if (!auth) {
+      res.status(401).json({ ok: false, code: "unauthorized", message: "Owner authentication required." });
+      return;
+    }
+    if (!deps.policyApprovalAuthorityRef?.current) {
+      res.status(503).json({ ok: false, code: "approval_authority_unavailable", message: "Approval authority is not wired on this server." });
+      return;
+    }
+    const { config } = deps.policyApprovalAuthorityRef.current;
+    const workspaceId = typeof req.query.workspaceId === "string" ? req.query.workspaceId : undefined;
+    const pending = workspaceId
+      ? config.approvalRequests?.listPending(workspaceId) ?? []
+      : config.approvalRequests?.listPending() ?? [];
+    const projection = pending.map((approval) => ({
+      approvalId: approval.approvalId,
+      kind: approval.kind,
+      workspaceId: approval.workspaceSessionId,
+      workSessionId: approval.workSessionId,
+      origin: approval.origin,
+      tool: approval.tool,
+      command: approval.command,
+      path: approval.path,
+      title: approval.title,
+      description: approval.description,
+      risk: approval.risk,
+      createdAt: approval.createdAt,
+      expiresAt: approval.expiresAt,
+      options: approval.options,
+      presentation: config.approvalRequests?.getPresentation(approval.approvalId),
+    }));
+    res.setHeader("Cache-Control", "no-store");
+    res.status(200).json({ ok: true, count: projection.length, approvals: projection });
+  });
+
+  // A-002: present one approval for a human decision. Mints the durable
+  // presentation row (fresh delivery correlation), and returns the exact
+  // operation, authorized options, and the presentation identity the human
+  // (or the interactive CLI) must acknowledge before deciding.
+  app.post("/api/owner/approvals/present", ownerApprovalJson, async (req: Request, res: Response) => {
+    const auth = await deps.authenticateOwner(req);
+    if (!auth) {
+      res.status(401).json({ ok: false, code: "unauthorized", message: "Owner authentication required." });
+      return;
+    }
+    if (!deps.policyApprovalAuthorityRef?.current) {
+      res.status(503).json({ ok: false, code: "approval_authority_unavailable", message: "Approval authority is not wired on this server." });
+      return;
+    }
+    const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
+    const approvalId = typeof body.approvalId === "string" ? body.approvalId.trim() : "";
+    if (!approvalId) {
+      res.status(400).json({ ok: false, code: "invalid_request", message: "approvalId is required." });
+      return;
+    }
+    const { config } = deps.policyApprovalAuthorityRef.current;
+    const approval = pendingApprovalProjection(config, approvalId);
+    if (!approval) {
+      res.status(404).json({ ok: false, code: "approval_not_found", message: `Approval ${approvalId} is not pending.` });
+      return;
+    }
+    // Owner fallback presentation identity. This is a real surface: the
+    // reviewer context is the owner fallback itself, scoped per server
+    // generation, so cross-conversation fencing still applies elsewhere.
+    const reviewerContextId = ownerFallbackReviewerContextId(auth);
+    const mark = config.approvalRequests?.markDeliveryPending(approvalId, approval.workspaceId);
+    if (!mark) {
+      res.status(409).json({ ok: false, code: "presentation_unavailable", message: "Approval is not in a presentable state." });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.status(200).json({
+      ok: true,
+      approval,
+      presentation: {
+        deliveryCorrelationId: mark.deliveryCorrelationId,
+        reviewerContextId,
+        workspaceId: approval.workspaceId,
+        // The human (CLI) chooses a UI generation for THIS surface instance;
+        // it must be echoed on report and acknowledge.
+        instructions: "Render the exact operation and options, report the presentation, collect the human acknowledgement, then decide with the acknowledged correlations.",
+      },
+    });
+  });
+
+  // A-002: report that the owner surface actually rendered the card.
+  app.post("/api/owner/approvals/presentation", ownerApprovalJson, async (req: Request, res: Response) => {
+    const auth = await deps.authenticateOwner(req);
+    if (!auth) {
+      res.status(401).json({ ok: false, code: "unauthorized", message: "Owner authentication required." });
+      return;
+    }
+    if (!deps.policyApprovalAuthorityRef?.current) {
+      res.status(503).json({ ok: false, code: "approval_authority_unavailable", message: "Approval authority is not wired on this server." });
+      return;
+    }
+    const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
+    const approvalId = typeof body.approvalId === "string" ? body.approvalId.trim() : "";
+    const deliveryCorrelationId = typeof body.deliveryCorrelationId === "string" ? body.deliveryCorrelationId.trim() : "";
+    const uiGeneration = typeof body.uiGeneration === "string" ? body.uiGeneration.trim() : "";
+    if (!approvalId || !deliveryCorrelationId || !uiGeneration) {
+      res.status(400).json({ ok: false, code: "invalid_request", message: "approvalId, deliveryCorrelationId, and uiGeneration are required." });
+      return;
+    }
+    const { config } = deps.policyApprovalAuthorityRef.current;
+    const reviewerContextId = ownerFallbackReviewerContextId(auth);
+    const reported = config.approvalRequests?.reportPresentation({
+      approvalId,
+      workspaceSessionId: typeof body.workspaceId === "string" ? body.workspaceId : "",
+      reviewerContextId,
+      uiGeneration,
+      deliveryCorrelationId,
+    });
+    const ok = reported?.ok === true;
+    res.setHeader("Cache-Control", "no-store");
+    res.status(ok ? 200 : 409).json({
+      ok,
+      ...(ok ? { presentationCorrelationId: reported?.presentation?.presentationCorrelationId } : {}),
+      ...(reported && !ok ? { reason: reported.reason, message: reported.message } : {}),
+    });
+  });
+
+  // A-002: record the HUMAN acknowledgement (the human saw and interacted
+  // with the rendered card). Decision still requires this acknowledged state.
+  app.post("/api/owner/approvals/acknowledge", ownerApprovalJson, async (req: Request, res: Response) => {
+    const auth = await deps.authenticateOwner(req);
+    if (!auth) {
+      res.status(401).json({ ok: false, code: "unauthorized", message: "Owner authentication required." });
+      return;
+    }
+    if (!deps.policyApprovalAuthorityRef?.current) {
+      res.status(503).json({ ok: false, code: "approval_authority_unavailable", message: "Approval authority is not wired on this server." });
+      return;
+    }
+    const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
+    const approvalId = typeof body.approvalId === "string" ? body.approvalId.trim() : "";
+    const deliveryCorrelationId = typeof body.deliveryCorrelationId === "string" ? body.deliveryCorrelationId.trim() : "";
+    const presentationCorrelationId = typeof body.presentationCorrelationId === "string" ? body.presentationCorrelationId.trim() : "";
+    const uiGeneration = typeof body.uiGeneration === "string" ? body.uiGeneration.trim() : "";
+    if (!approvalId || !deliveryCorrelationId || !presentationCorrelationId || !uiGeneration) {
+      res.status(400).json({ ok: false, code: "invalid_request", message: "approvalId, deliveryCorrelationId, presentationCorrelationId, and uiGeneration are required." });
+      return;
+    }
+    const { config } = deps.policyApprovalAuthorityRef.current;
+    const reviewerContextId = ownerFallbackReviewerContextId(auth);
+    const acknowledged = config.approvalRequests?.acknowledgePresentation({
+      approvalId,
+      workspaceSessionId: typeof body.workspaceId === "string" ? body.workspaceId : "",
+      reviewerContextId,
+      uiGeneration,
+      deliveryCorrelationId,
+      presentationCorrelationId,
+    });
+    const ok = acknowledged?.ok === true;
+    res.setHeader("Cache-Control", "no-store");
+    res.status(ok ? 200 : 409).json({
+      ok,
+      state: acknowledged?.presentation?.state,
+      ...(acknowledged && !ok ? { reason: acknowledged.reason, message: acknowledged.message } : {}),
+    });
+  });
+
+  app.post("/api/owner/approvals/decision", ownerApprovalJson, async (req: Request, res: Response) => {
+    const auth = await deps.authenticateOwner(req);
+    if (!auth) {
+      res.status(401).json({ ok: false, code: "unauthorized", message: "Owner authentication required." });
+      return;
+    }
+    if (!deps.policyApprovalAuthorityRef?.current) {
+      res.status(503).json({ ok: false, code: "approval_authority_unavailable", message: "Approval authority is not wired on this server." });
+      return;
+    }
+    const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
+    const approvalId = typeof body.approvalId === "string" ? body.approvalId.trim() : "";
+    const decision = typeof body.decision === "string" ? body.decision.trim() : "";
+    const reason = typeof body.reason === "string" ? body.reason.trim() : undefined;
+    if (!approvalId || !decision) {
+      res.status(400).json({ ok: false, code: "invalid_request", message: "approvalId and decision are required." });
+      return;
+    }
+    const { config, providePolicyApproval } = deps.policyApprovalAuthorityRef.current;
+    const approval = pendingApprovalProjection(config, approvalId);
+    if (!approval) {
+      res.status(404).json({ ok: false, code: "approval_not_found", message: `Approval ${approvalId} is not pending.` });
+      return;
+    }
+    // A-002: the decision binds the EXACT acknowledged presentation. The
+    // owner fallback supplies the correlations from the durable row — they
+    // were minted by present/report/acknowledge above, and presentation
+    // enforcement stays ON: a decision without a genuine acknowledged
+    // presentation row is rejected by presentationGateDenial.
+    const presentation = config.approvalRequests?.getPresentation(approvalId);
+    const reviewerContextId = ownerFallbackReviewerContextId(auth);
+    const result = providePolicyApproval(
+      config,
+      {
+        approvalId,
+        decision,
+        ...(reason ? { reason } : {}),
+        workspaceId: approval.workspaceId,
+        uiGeneration: presentation?.uiGeneration,
+        deliveryCorrelationId: presentation?.deliveryCorrelationId,
+        presentationCorrelationId: presentation?.presentationCorrelationId,
+      },
+    ) as ProvidePolicyApprovalResult;
+    // The fallback reviewer context must own the presentation row for the
+    // gate to pass; if the card was presented elsewhere the gate denies.
+    if (presentation?.reviewerContextId !== reviewerContextId && config.requireApprovalPresentation !== false) {
+      res.status(409).json({
+        ok: false,
+        code: "presentation_owner_mismatch",
+        message: "This approval's acknowledged presentation belongs to another surface; decide there or re-present via /api/owner/approvals/present.",
+      });
+      return;
+    }
+    const isError = "isError" in result && result.isError === true;
+    res.setHeader("Cache-Control", "no-store");
+    res.status(isError ? 409 : 200).json({
+      ok: !isError,
+      approvalId,
+      content: result.content.map((entry) => entry.text ?? "").join(" "),
+    });
   });
 }

@@ -90,6 +90,7 @@ export function registerPolicyTools(
         uiGeneration: z.string().min(1).max(300).optional().describe("UI generation that rendered and acknowledged the card. Required for presentation-tracked approvals."),
         deliveryCorrelationId: z.string().min(1).max(300).optional().describe("Durable delivery correlation from the approval card. Required for presentation-tracked approvals."),
         presentationCorrelationId: z.string().min(1).max(300).optional().describe("Durable presentation correlation returned by report_approval_presentation. Required for presentation-tracked approvals."),
+        grantTtlHours: z.number().min(1).max(720).optional().describe("K-008: bounded duration in hours for a WORKSPACE-scope approve decision. The durable grant expires after this window instead of living until revocation. Rejected for shell/credential/deployment keys."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: { status: z.string(), approvalId: z.string() },
@@ -97,7 +98,7 @@ export function registerPolicyTools(
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
     config,
-    async ({ approvalId, decision, scope, reason, workspaceId: presentedWorkspaceId, uiGeneration, deliveryCorrelationId, presentationCorrelationId }) =>
+    async ({ approvalId, decision, scope, reason, workspaceId: presentedWorkspaceId, uiGeneration, deliveryCorrelationId, presentationCorrelationId, grantTtlHours }) =>
       providePolicyApprovalAuthority(config, {
         approvalId,
         decision,
@@ -107,6 +108,7 @@ export function registerPolicyTools(
         uiGeneration,
         deliveryCorrelationId,
         presentationCorrelationId,
+        grantTtlHours,
       }),
   );
 

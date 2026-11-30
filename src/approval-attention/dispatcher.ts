@@ -1,21 +1,49 @@
 import type { ApprovalRequestManager } from "../approval-requests.js";
 import type { DispatchOutbox, OutboxClaim } from "../dispatch-outbox.js";
 import type { EventStore } from "../event-log.js";
+import type { ApprovalPresentation } from "../approval-presentation.js";
+import type { ApprovalSurfaceEventStore } from "../approval-surface.js";
 
 export const APPROVAL_ATTENTION_EVENT = "reviewer.approval_attention.ready";
 const WAITING_FOR_RESOLUTION = "awaiting_approval_resolution";
 const LEASE_MS = 30_000;
 
 /**
+ * A-004: authenticated attention-target identity. A live long-poll is
+ * delivery-target evidence only — never authorization. The identity scopes
+ * the observation so reconciliation can tell WHICH surface instance is
+ * reachable, and so stale connection generations never count.
+ */
+export interface ApprovalAttentionTarget {
+  workspaceId: string;
+  reviewerContextId: string;
+  surfaceInstanceId: string;
+  connectionGeneration: string;
+  lastSeenAt: string;
+}
+
+/**
  * Workspace-scoped, non-authoritative attention for direct-MCP approvals.
  * The durable workspace event is the existing Workspace App delivery route;
  * the outbox only advances after that event is committed. No decision or
  * mutation authority is included in the payload.
+ *
+ * K-002: committing the attention event is delivery ATTEMPT evidence, not
+ * presentation proof. The handler consults the live-target map, records the
+ * delivery attempt in the durable presentation store, and arms the bounded
+ * presentation-recovery deadline. Whether a human actually saw the card is
+ * established only by a report_approval_presentation receipt.
  */
 export interface ApprovalAttentionDispatcher {
   enqueue(request: ReturnType<ApprovalRequestManager["get"]>): void;
   reconcile(): void;
   setTargetAvailable(workspaceSessionId: string, available: boolean): void;
+  /** A-004: register an authenticated target identity for this workspace. */
+  setTargetIdentity(workspaceSessionId: string, target: Omit<ApprovalAttentionTarget, "workspaceId" | "lastSeenAt">, available: boolean): void;
+  /** True when an authenticated UI target is long-polling this workspace. */
+  hasLiveTarget(workspaceSessionId: string): boolean;
+  /** A-004: bounded live-target identities for diagnostics/reconciliation. */
+  liveTargets(workspaceSessionId: string): ApprovalAttentionTarget[];
   settle(approvalId: string): void;
   stop(): void;
 }
@@ -24,12 +52,22 @@ export function createApprovalAttentionDispatcher(input: {
   outbox: DispatchOutbox;
   approvals: ApprovalRequestManager;
   events: EventStore;
+  /** Narrow structural type: only what the dispatcher consumes. */
+  presentations?: {
+    markDeliveryPending(approvalId: string, workspaceSessionId?: string): ApprovalPresentation | undefined;
+    requestAlternativeSurface(approvalId: string, reason: string, recoveryDeadline: string): ApprovalPresentation | undefined;
+  };
+  /** Optional durable surface-activity evidence store (K-001). */
+  surfaceEvents?: ApprovalSurfaceEventStore;
 }): ApprovalAttentionDispatcher {
   const workerId = `approval-attention-${process.pid}`;
   let draining = false;
   let rerun = false;
   let stopped = false;
   const availableTargets = new Map<string, number>();
+  /** A-004: authenticated target identities keyed by surface instance. */
+  const targetIdentities = new Map<string, ApprovalAttentionTarget>();
+  const TARGET_IDENTITY_CAP = 64;
 
   function claimOf(event: { id: string; claimedBy?: string; claimToken?: string }): OutboxClaim {
     return { eventId: event.id, claimOwner: event.claimedBy ?? "", claimToken: event.claimToken ?? "" };
@@ -70,15 +108,46 @@ export function createApprovalAttentionDispatcher(input: {
       return true;
     }
     try {
+      // K-002: determine whether an authenticated UI target is actually
+      // long-polling this workspace BEFORE recording delivery. The event
+      // append stays the durable delivery route, but the attention state now
+      // distinguishes a live target from a committed-but-unobserved event.
+      const liveTarget = availableTargets.has(workspaceSessionId);
       input.events.appendEvent({
         type: APPROVAL_ATTENTION_EVENT,
         sessionId: workspaceSessionId,
         workspaceSessionId,
         payload: {
           ...event.payload,
-          attentionState: "attention_event_committed",
+          attentionState: liveTarget ? "attention_delivered_to_live_target" : "attention_event_committed",
         },
       });
+      if (liveTarget) input.surfaceEvents?.record(workspaceSessionId, "attention_target_active");
+      else input.surfaceEvents?.record(workspaceSessionId, "attention_event_committed");
+      // Record the delivery attempt in the durable presentation lifecycle and
+      // arm the bounded recovery deadline. markDeliveryPending no-ops unless
+      // the row is still `pending`; the deadline arms from the original
+      // approval expiry so presentation failure never extends authorization.
+      if (input.presentations) {
+        const presentation = input.presentations.markDeliveryPending(request.approvalId, workspaceSessionId);
+        if (presentation && presentation.state === "delivery_pending" && !presentation.recoveryDeadlineAt) {
+          // A-003: the presentation deadline is INDEPENDENT of the approval
+          // expiry — it bounds when failed delivery gets re-driven, not when
+          // authorization lapses. Short initial deadline, capped by the
+          // approval's own expiry so recovery never outlives authorization.
+          const initialDeadlineMs = Date.now() + 60_000;
+          const capped = request.expiresAt
+            ? Math.min(initialDeadlineMs, Date.parse(request.expiresAt))
+            : initialDeadlineMs;
+          input.presentations.requestAlternativeSurface(
+            request.approvalId,
+            liveTarget
+              ? "attention event committed to a live UI target; presentation receipt still outstanding"
+              : "attention event committed with no live UI target; awaiting presentation receipt",
+            new Date(capped).toISOString(),
+          );
+        }
+      }
       // Keep a durable record of outstanding attention without redelivering it
       // on every wake. Resolution/expiry resumes this row for terminal cleanup.
       input.outbox.markSuspended(claim, WAITING_FOR_RESOLUTION);
@@ -142,12 +211,43 @@ export function createApprovalAttentionDispatcher(input: {
     setTargetAvailable(workspaceSessionId, available) {
       if (available) {
         availableTargets.set(workspaceSessionId, (availableTargets.get(workspaceSessionId) ?? 0) + 1);
+        // K-001/K-002: a live attention target is positive surface evidence.
+        input.surfaceEvents?.record(workspaceSessionId, "attention_target_active");
         void drain();
       } else {
         const remaining = (availableTargets.get(workspaceSessionId) ?? 0) - 1;
         if (remaining > 0) availableTargets.set(workspaceSessionId, remaining);
         else availableTargets.delete(workspaceSessionId);
       }
+    },
+    setTargetIdentity(workspaceSessionId, target, available) {
+      if (available) {
+        this.setTargetAvailable(workspaceSessionId, true);
+        targetIdentities.set(target.surfaceInstanceId, {
+          ...target,
+          workspaceId: workspaceSessionId,
+          lastSeenAt: new Date().toISOString(),
+        });
+        if (targetIdentities.size > TARGET_IDENTITY_CAP) {
+          // Bounded: drop the least-recently-seen identity.
+          let oldestKey: string | undefined;
+          let oldestSeen = Number.POSITIVE_INFINITY;
+          for (const [key, value] of targetIdentities) {
+            const seen = Date.parse(value.lastSeenAt);
+            if (seen < oldestSeen) { oldestSeen = seen; oldestKey = key; }
+          }
+          if (oldestKey) targetIdentities.delete(oldestKey);
+        }
+      } else {
+        this.setTargetAvailable(workspaceSessionId, false);
+        targetIdentities.delete(target.surfaceInstanceId);
+      }
+    },
+    hasLiveTarget(workspaceSessionId) {
+      return availableTargets.has(workspaceSessionId);
+    },
+    liveTargets(workspaceSessionId) {
+      return [...targetIdentities.values()].filter((target) => target.workspaceId === workspaceSessionId);
     },
     settle(approvalId) {
       input.outbox.resumeSuspended(APPROVAL_ATTENTION_EVENT, "approvalId", approvalId, WAITING_FOR_RESOLUTION);

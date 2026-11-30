@@ -53,7 +53,7 @@ export function policyFailureResponse(
   structuredContent?: Record<string, unknown>;
 } {
   if (result.approvalRequired && result.approvalId) {
-    const message = `Approval required. Approve ${result.approvalId} in the Kontrol review UI — call the open_approval_center tool to render the workspace approval center if this card is not visible — then retry this exact tool call with approvalResumeId set to ${result.approvalId}. The retry consumes the human decision without prompting again.`;
+    const message = `Approval required. Approve ${result.approvalId} in the Kontrol review UI — call the open_approval_center tool to render the workspace approval center if this card is not visible — then retry this exact tool call with approvalResumeId set to ${result.approvalId}. The retry consumes the human decision without prompting again. If no approval surface renders, the same durable approval ${result.approvalId} is decidable through the owner-only local fallback (GET /api/owner/approvals, POST /api/owner/approvals/decision with owner authentication); the human decision there authorizes this exact operation.`;
     const card: Record<string, unknown> = {
       tool: context.tool,
       workspaceId: context.workspaceId,
@@ -66,6 +66,13 @@ export function policyFailureResponse(
       // always surfaces the approval so the model/host can drive the reviewer
       // to the exact approval center instead of a dead end.
       rendererAction: "open_approval_center",
+      // K-003 path 3: independent owner fallback — same durable approval,
+      // same authority module, never a bypass.
+      ownerFallback: {
+        list: "GET /api/owner/approvals",
+        decide: "POST /api/owner/approvals/decision",
+        auth: "owner token",
+      },
       summary: {
         status: "approval_required",
         approvalId: result.approvalId,

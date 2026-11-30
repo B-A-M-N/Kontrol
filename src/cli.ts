@@ -52,7 +52,7 @@ import { completePtyReviewMutationId, getOrCreatePtyReviewMutationId, readPtyMes
 
 import { runReviewerCli } from "./cli/reviewer-cli.js";
 
-type Command = "serve" | "up" | "init" | "doctor" | "config" | "service" | "snapshots" | "review-loop" | "review" | "reviewer" | "message" | "worker" | "agent" | "ingress" | "webui" | "qualify" | "tunnel" | "auth" | "help" | "version";
+type Command = "serve" | "up" | "init" | "doctor" | "config" | "service" | "snapshots" | "review-loop" | "review" | "reviewer" | "approvals" | "message" | "worker" | "agent" | "ingress" | "webui" | "qualify" | "tunnel" | "auth" | "help" | "version";
 const require = createRequire(import.meta.url);
 const SUPPORTED_NODE_RANGE = ">=22.19 <23 || >=24 <25 || >=26 <27";
 
@@ -81,6 +81,9 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "reviewer":
       process.exitCode = await runReviewerCli(args);
+      return;
+    case "approvals":
+      process.exitCode = await runReviewerCli(["approvals", ...args]);
       return;
     case "service":
       if (args[0] === "status" && args.includes("--unified")) {
@@ -176,6 +179,7 @@ function normalizeCommand(command: string | undefined): Command {
   if (command === "review-loop") return "review-loop";
   if (command === "review") return "review";
   if (command === "reviewer") return "reviewer";
+  if (command === "approvals") return "approvals";
   if (command === "message") return "message";
   if (command === "worker") return "worker";
   if (command === "agent") return "agent";

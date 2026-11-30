@@ -11,6 +11,10 @@ import { buildMetadataOnlyEventPayload } from "../event-subscriptions.js";
 import { safeOutboundPost } from "../outbound-http-policy.js";
 import { eventTypeForProtocol, type ReviewerInvocation } from "../types.js";
 import type { ReviewerTransportAdapter, TransportDispatchContext, TransportDispatchOutcome } from "../transports.js";
+import { retryAfterToRetryAt } from "../transports.js";
+import { createProviderAdapterRegistry } from "../providers/registry.js";
+
+const providerAdapterRegistry = createProviderAdapterRegistry();
 
 export interface HttpsWebhookTarget {
   endpointUrl: string;
@@ -24,31 +28,11 @@ function parseProviderReceipt(
   providerAdapterId: string | undefined,
   bodyText: string,
 ): { externalExecutionId?: string; externalSessionUrl?: string } {
-  let json: Record<string, unknown>;
-  try {
-    json = JSON.parse(bodyText) as Record<string, unknown>;
-  } catch {
-    return {};
-  }
-  if (!json || typeof json !== "object") return {};
-
-  if (providerAdapterId === "claude_routines") {
-    return {
-      ...(typeof json.routine_run_id === "string" ? { externalExecutionId: json.routine_run_id } : {}),
-      ...(typeof json.session_url === "string" ? { externalSessionUrl: json.session_url } : {}),
-    };
-  }
-  if (providerAdapterId === "chatgpt_workspace_agents") {
-    return {
-      ...(typeof json.task_execution_id === "string" ? { externalExecutionId: json.task_execution_id } : {}),
-      ...(typeof json.task_url === "string" ? { externalSessionUrl: json.task_url } : {}),
-    };
-  }
-  // Explicit generic contract: only `executionId` and `sessionUrl`.
-  return {
-    ...(typeof json.executionId === "string" ? { externalExecutionId: json.executionId } : {}),
-    ...(typeof json.sessionUrl === "string" ? { externalSessionUrl: json.sessionUrl } : {}),
-  };
+  // T-003: provider-specific response normalization lives in the provider
+  // adapter registry; the transport stays a delivery mechanism.
+  const adapter = providerAdapterRegistry.get(providerAdapterId ?? "generic_webhook");
+  if (!adapter) return {};
+  return adapter.normalizeResponse({ status: 200, bodyText });
 }
 
 export function createHttpsWebhookTransport(deps: {
@@ -77,6 +61,7 @@ export function createHttpsWebhookTransport(deps: {
       }
 
       const timestamp = new Date().toISOString();
+      let retryAt: string | undefined;
       const eventType = eventTypeForProtocol(invocation.protocol);
       const body = JSON.stringify(buildMetadataOnlyEventPayload(eventType, invocation));
       const idempotencyKey = context?.dispatchIdempotencyKey ?? `${invocation.id}:attempt:1`;
@@ -128,11 +113,16 @@ export function createHttpsWebhookTransport(deps: {
         return { status: "failed", retryable: false, reason: res.reason };
       }
 
+      if (res.ok) {
+        // T-007: honor the provider's Retry-After instruction on quota errors.
+        retryAt = retryAfterToRetryAt(res.responseHeaders?.get("retry-after") ?? undefined);
+      }
       if (res.status === 429) {
+        const retryNote = retryAt ? `; provider instructed retry at ${retryAt}` : "; no Retry-After instruction";
         return {
           status: "blocked_quota",
           code: "provider_quota_exhausted",
-          reason: "Provider HTTPS trigger returned HTTP 429 (quota/rate limit).",
+          reason: `Provider HTTPS trigger returned HTTP 429 (quota/rate limit)${retryNote}.`,
           receipt: { transport: "https_webhook", attemptedAt: timestamp, httpStatus: 429 },
         };
       }

@@ -176,6 +176,7 @@ const migrations: Migration[] = [
   { version: 151, name: "external-reviewer-egress-policy-sha-and-mandatory-manifest", up: migrateExternalReviewerEgressPolicyShaAndMandatoryManifest },
   { version: 152, name: "external-execution-observations-table", up: migrateExternalExecutionObservationsTable },
   { version: 153, name: "external-observation-claim-and-dispatch-authority", up: migrateExternalObservationClaimAndDispatchAuthority },
+  { version: 154, name: "approval-presentation-recovery-and-surface-evidence", up: migrateApprovalPresentationRecoveryAndSurfaceEvidence },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -2972,7 +2973,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections" | "external_execution_observations",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections" | "external_execution_observations" | "approval_presentations",
   column: string,
   definition: string,
 ): void {
@@ -3631,4 +3632,32 @@ function migrateExternalObservationClaimAndDispatchAuthority(sqlite: Database.Da
   addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "credential_generation", "integer");
   addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "authority_snapshot_json", "text");
   addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "authority_snapshot_sha256", "text");
+}
+
+/**
+ * Migration 154 (approval-surface recovery):
+ * - approval_presentations gains the recovery-lifecycle columns for
+ *   K-004: an alternative-surface request channel and a bounded
+ *   presentation-recovery deadline. `presentation_unavailable` becomes a
+ *   recoverable, retryable state instead of a dead end.
+ * - approval_surface_events records bounded attention-delivery observations
+ *   (K-001/K-002): each Workspace App resource load or attention-target pulse
+ *   is a presentation-delivery observation, consumed by the truthful
+ *   approval-surface projection in src/approval-surface.ts.
+ */
+function migrateApprovalPresentationRecoveryAndSurfaceEvidence(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "approval_presentations", "alternative_surface_requested_at", "text");
+  addColumnIfMissing(sqlite, "approval_presentations", "alternative_surface_requested_reason", "text");
+  addColumnIfMissing(sqlite, "approval_presentations", "recovery_deadline_at", "text");
+  addColumnIfMissing(sqlite, "approval_presentations", "recovery_attempts", "integer not null default 0");
+  sqlite.exec(`
+    create table if not exists approval_surface_events (
+      id text primary key,
+      workspace_session_id text not null,
+      kind text not null,
+      observed_at text not null
+    );
+    create index if not exists approval_surface_events_workspace_idx
+      on approval_surface_events(workspace_session_id, observed_at desc);
+  `);
 }

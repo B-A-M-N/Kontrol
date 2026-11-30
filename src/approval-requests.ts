@@ -123,6 +123,11 @@ export interface ApprovalRequestManager {
   consumeApprovedDirectOperation(input: { principalId: string; workspaceSessionId: string; ownerContextId: string; operationHash: string }): boolean;
   getPresentation(id: string): ApprovalPresentation | undefined;
   markDeliveryPending(id: string, workspaceSessionId?: string): ApprovalPresentation | undefined;
+  redriveDelivery(id: string, workspaceSessionId?: string): ApprovalPresentation | undefined;
+  requestAlternativeSurface(id: string, reason: string, recoveryDeadline: string): ApprovalPresentation | undefined;
+  listRecoveryDue(now: string, limit: number): ApprovalPresentation[];
+  /** A-003: atomic recovery-deadline claim for maintenance re-drive. */
+  advanceRecoveryDeadline(id: string, nextDeadline: string): boolean;
   reportPresentation(input: ApprovalPresentationAttemptInput): ApprovalPresentationResult;
   acknowledgePresentation(input: ApprovalAcknowledgementAttemptInput): ApprovalPresentationResult;
   recordPresentationAttempt(approvalId: string, reason: ApprovalPresentationFailureReason): void;
@@ -535,6 +540,10 @@ export function createApprovalRequestManager(
     consumeApprovedDirectOperation,
     getPresentation: presentations.get,
     markDeliveryPending: presentations.markDeliveryPending,
+    redriveDelivery: presentations.redriveDelivery,
+    requestAlternativeSurface: presentations.requestAlternativeSurface,
+    listRecoveryDue: presentations.listRecoveryDue,
+    advanceRecoveryDeadline: presentations.advanceRecoveryDeadline,
     reportPresentation: presentations.reportPresented,
     acknowledgePresentation: presentations.acknowledge,
     recordPresentationAttempt: presentations.recordAcknowledgementAttempt,

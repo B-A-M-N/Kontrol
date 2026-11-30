@@ -12,7 +12,46 @@ import {
 } from "../session-views.js";
 import type { PendingApprovalRecord } from "../session-view-types.js";
 import { callServerToolChecked, getStructuredContent } from "../server-tool-call.js";
+import { reconcilePolicyApproval } from "../features/approvals/approval-controller.js";
 import { getHydrationHost } from "./hydration-host.js";
+
+/**
+ * K-007: bounded terminal-outcome reconciliation for approvals that
+ * disappeared from the pending list. Each disappearance is recorded as an
+ * outcome — never silently erased — and a BOUNDED number of authoritative
+ * status lookups run per pass so restoring a large workspace cannot generate
+ * uncontrolled request fan-out. Excess approvals stay in `outcome_unknown`
+ * state; the approval card's refresh action reconciles them individually.
+ */
+const MAX_AUTHORITATIVE_STATUS_LOOKUPS_PER_PASS = 5;
+
+export async function reconcileDisappearedApprovals(
+  workspaceId: string,
+  disappeared: PendingApprovalRecord[],
+): Promise<void> {
+  const host = getHydrationHost();
+  const lookups = Math.min(disappeared.length, MAX_AUTHORITATIVE_STATUS_LOOKUPS_PER_PASS);
+  for (const [index, approval] of disappeared.entries()) {
+    if (index >= lookups) {
+      // Beyond the bounded budget: keep the approval visible in an
+      // unknown-outcome state instead of inferring execution from absence.
+      for (const view of workSessionViews.values()) {
+        const record = view.policyApprovals.get(approval.approvalId);
+        if (record) record.uiState = "outcome_unknown";
+      }
+      continue;
+    }
+    for (const view of workSessionViews.values()) {
+      if (view.policyApprovals.has(approval.approvalId)) {
+        await reconcilePolicyApproval(view, approval.approvalId);
+        break;
+      }
+    }
+  }
+  const center = workSessionViews.get(approvalCenterId(workspaceId));
+  if (center) center.pendingApprovalCount = center.policyApprovals.size;
+  host.scheduleRender();
+}
 
 export function reconcileAuthoritativeApprovals(
   pending: PendingApprovalRecord[],
@@ -21,16 +60,23 @@ export function reconcileAuthoritativeApprovals(
   options: { allowDeletions: boolean } = { allowDeletions: true },
 ): void {
   const host = getHydrationHost();
+  const disappeared: PendingApprovalRecord[] = [];
+  const collectDisappeared = (approvalId: string, record: PendingApprovalRecord | undefined): void => {
+    if (!serverApprovalIds.has(approvalId)) {
+      if (!options.allowDeletions) return;
+      if (record) disappeared.push(record);
+    }
+  };
   const center = workSessionViews.get(approvalCenterId(workspaceId));
   if (center) {
     for (const approvalId of [...center.policyApprovals.keys()]) {
-      if (!serverApprovalIds.has(approvalId)) {
-        if (!options.allowDeletions) continue;
-        center.policyApprovals.delete(approvalId);
-        // An approval the server no longer lists can never be "new" again;
-        // drop its attention-delivery record so the set cannot grow unboundedly.
-        host.approvalAttentionDelivered.delete(approvalId);
-      }
+      collectDisappeared(approvalId, center.policyApprovals.get(approvalId));
+      if (serverApprovalIds.has(approvalId)) continue;
+      if (!options.allowDeletions) continue;
+      center.policyApprovals.delete(approvalId);
+      // An approval the server no longer lists can never be "new" again;
+      // drop its attention-delivery record so the set cannot grow unboundedly.
+      host.approvalAttentionDelivered.delete(approvalId);
     }
     center.pendingApprovalCount = center.policyApprovals.size;
   }
@@ -39,16 +85,21 @@ export function reconcileAuthoritativeApprovals(
     if (view.workspaceSessionId !== workspaceId) continue;
     let changed = false;
     for (const approvalId of [...view.policyApprovals.keys()]) {
-      if (!serverApprovalIds.has(approvalId)) {
-        if (!options.allowDeletions) continue;
-        view.policyApprovals.delete(approvalId);
-        changed = true;
-      }
+      collectDisappeared(approvalId, view.policyApprovals.get(approvalId));
+      if (serverApprovalIds.has(approvalId)) continue;
+      if (!options.allowDeletions) continue;
+      view.policyApprovals.delete(approvalId);
+      changed = true;
     }
     if (changed) view.pendingApprovalCount = view.policyApprovals.size;
     view.pendingApprovalCount = Math.max(view.pendingApprovalCount, pending.filter(
       (approval) => approval.workSessionId === view.workSessionId,
     ).length);
+  }
+  if (disappeared.length > 0) {
+    // Authoritative reconciliation is async and bounded; the current pass
+    // never blocks hydration on it.
+    void reconcileDisappearedApprovals(workspaceId, disappeared);
   }
 }
 

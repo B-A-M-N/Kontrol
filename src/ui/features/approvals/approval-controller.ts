@@ -52,7 +52,7 @@ export function describeTerminalOutcome(status: {
     case "approved":
       return status.consumed
         ? { approvalId: status.approvalId, title: status.title, outcome: "authorization_consumed", detail: `Authorization consumed — the one-shot approval was used (${label}). Execution result not verified; only an execution receipt tied to the operation proves it ran.` }
-        : { approvalId: status.approvalId, title: status.title, outcome: "approved_pending_retry", detail: `Approved — retry the original tool call to run it (${label}). This is not proof the operation completed.` };
+        : { approvalId: status.approvalId, title: status.title, outcome: "approved_pending_retry", detail: `Approved — retry the original tool call with approvalResumeId set to ${status.approvalId} in the same conversation to run it (${label}). This is not proof the operation completed; query the authoritative outcome instead of repeating the mutation blindly.` };
     case "denied":
       return { approvalId: status.approvalId, title: status.title, outcome: "denied", detail: `Denied — the operation will not run (${label}).` };
     case "expired":

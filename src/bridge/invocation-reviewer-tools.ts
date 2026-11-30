@@ -14,6 +14,7 @@ import { z } from "zod/v4";
 import type { BridgeConfig } from "./context.js";
 import { livePrincipalId } from "./shared.js";
 import { authorizeReviewerInvocationOperation } from "../reviewer-invocation/authority.js";
+import { providerAdapterRegistry } from "../reviewer-invocation/providers/registry.js";
 import { REVIEWER_TOOL_ZOD_SCHEMAS } from "../reviewer-invocation/catalog-descriptor.js";
 import { createInvocationClaimService } from "../reviewer-invocation/claim-service.js";
 import {
@@ -270,6 +271,12 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       if (args.kind === "https_webhook") {
         if (!args.endpointRef || !args.credentialRef) {
           return err("https_webhook transport configuration requires endpointRef and credentialRef.", "invalid_transport_config");
+        }
+        // T-002: unknown provider adapter IDs fail configuration validation —
+        // they never silently become generic webhooks.
+        const providerCheck = providerAdapterRegistry.validateProviderAdapterId(args.providerAdapterId ?? "generic_webhook");
+        if (!providerCheck.ok) {
+          return err(providerCheck.error ?? "unknown provider adapter", "unknown_provider_adapter");
         }
         const stored = registry.register({
           ownerPrincipalId: auth.operatorPrincipalId,
@@ -656,6 +663,68 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       },
     };
   };
+
+  registerAppTool(
+    server,
+    "get_reviewer_pickup_capabilities",
+    {
+      title: "Discover reviewer pickup capabilities and work availability",
+      description: "Stable capability discovery for scheduled external reviewers: report the enrollment's transport, granted capabilities, lease bounds, and whether an actionable pending invocation currently exists (bounded probe — no claim, no full scan). Designed to survive runtime upgrades; it reports supported operations, it is not a command dispatcher.",
+      inputSchema: {
+        enrollmentId: z.string().min(1).describe("External reviewer enrollment ID to probe."),
+      },
+      outputSchema: {
+        enrollmentId: z.string(),
+        provider: z.string(),
+        transport: z.string(),
+        capabilities: z.array(z.string()),
+        pickupAvailable: z.boolean(),
+        pickupModel: z.string(),
+        supportedOperations: z.array(z.string()),
+        leaseBoundsMs: z.object({ min: z.number(), max: z.number() }).optional(),
+      },
+      _meta: {},
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    async ({ enrollmentId }) => {
+      if (!config.db) return err("Database unavailable.", "db_unavailable");
+      const auth = authorizeReviewerInvocationOperation({
+        db: config.db,
+        reviewRoutes: config.reviewRoutes,
+        workspaces: config.workspaces,
+        principalRole: config.principalRole,
+        authenticatedPrincipalId: livePrincipalId(config),
+        connectionContext: config.connectionContext,
+        requestedEnrollmentId: enrollmentId,
+        operation: "claim",
+      });
+      if (!auth.ok) return err(auth.message, auth.code);
+      const invocations = new ReviewerInvocationStore(config.db);
+      const pickupAvailable = invocations.hasPickupCandidate({ enrollment: auth.enrollment });
+      return {
+        content: [{
+          type: "text" as const,
+          text: `Enrollment ${enrollmentId}: transport ${auth.enrollment.transport}, pickup ${pickupAvailable ? "available" : "empty"}.`,
+        }],
+        structuredContent: {
+          enrollmentId,
+          provider: auth.enrollment.provider,
+          transport: auth.enrollment.transport,
+          capabilities: [...auth.enrollment.capabilities],
+          pickupAvailable,
+          // Scheduled pull is a PULL mechanism — never claimed as event-driven wake.
+          pickupModel: "scheduled_pull",
+          supportedOperations: [
+            "claim_next_review",
+            "claim_review_invocation",
+            "get_review_packet",
+            "submit_verdict",
+          ],
+          leaseBoundsMs: { min: 5_000, max: 1_800_000 },
+        },
+      };
+    },
+  );
 
   registerAppTool(
     server,

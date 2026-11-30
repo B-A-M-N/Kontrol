@@ -536,6 +536,38 @@ export class ReviewerInvocationStore {
     return res.changes > 0 ? this.get(id) : undefined;
   }
 
+  /**
+   * P-001: cheap availability probe for scheduled-pull pickup. A scheduled
+   * external agent can check whether actionable work exists WITHOUT claiming
+   * and without scanning an entire project. Same eligibility predicate as
+   * claimAtomic's scan (enrollment-assigned, active route/epoch, isolated
+   * invocation, pending or expired-lease claimable), as a bounded EXISTS.
+   */
+  hasPickupCandidate(input: {
+    enrollment: ExternalReviewerEnrollment;
+    now?: Date;
+  }): boolean {
+    const nowIso = (input.now ?? new Date()).toISOString();
+    const row = this.db.sqlite.prepare(`
+      select exists (
+        select 1
+          from reviewer_invocations i
+          inner join review_routes r on r.id = i.route_id
+         where i.enrollment_id = ?
+           and (
+             i.state in ('pending', 'dispatched', 'accepted')
+             or (i.state in ('picked_up', 'inspecting') and i.claim_lease_expires_at is not null and i.claim_lease_expires_at <= ?)
+           )
+           and r.status = 'active'
+           and r.route_epoch = i.route_epoch
+           and r.enrollment_id = ?
+           and r.context_policy = 'isolated_invocation'
+         limit 1
+      ) as available
+    `).get(input.enrollment.id, nowIso, input.enrollment.id) as { available: number } | undefined;
+    return row?.available === 1;
+  }
+
   claimAtomic(input: {
     enrollment: ExternalReviewerEnrollment;
     principalId: string;
