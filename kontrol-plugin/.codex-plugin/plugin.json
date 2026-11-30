@@ -3,7 +3,7 @@
   "author": {
     "name": "Kontrol"
   },
-  "description": "Review, delegation, and messaging skills for the devdesktop MCP connector: direct workspace review, WebUI reviewer and worker loops, supervised missions, ACP harness dispatch, PTY messaging, and review-thread binding. Skills describe authority boundaries only; they add no tools and change no connection, identity, or authentication.",
+  "description": "Review, delegation, and messaging skills for the Kontrol control plane: direct workspace review, WebUI reviewer and worker loops, supervised missions, ACP harness dispatch, PTY messaging, review-thread binding, operations, approval governance, federation, scheduled work, and WebUI settlement. Skills describe authority boundaries only; they add no tools and change no connection, identity, or authentication.",
   "homepage": "https://github.com/kontrol-dev/devspace",
   "interface": {
     "capabilities": [],
@@ -17,5 +17,5 @@
   "license": "UNLICENSED",
   "name": "dev-6a526f280aec81919bd3c5c6b9ad5a15",
   "skills": "./skills/",
-  "version": "1.0.2"
+  "version": "1.1.0"
 }

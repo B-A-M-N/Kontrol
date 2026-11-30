@@ -1,0 +1,21 @@
+{
+  "$comment": "Repository-controlled plugin release contract. Validates the packaged plugin against expected identities without hardcoding one release version or a fixed skill inventory. Field semantics live in kontrol-plugin/README.md; this file is NOT asserted to be accepted by the ChatGPT plugin manifest schema.",
+  "product": "Kontrol",
+  "pluginVersion": "1.1.0",
+  "supportedRuntime": ">=1.0.4 <2.0.0",
+  "packageIdentity": {
+    "manifestName": "dev-6a526f280aec81919bd3c5c6b9ad5a15",
+    "appId": "asdk_app_6a526f280aec81919bd3c5c6b9ad5a15",
+    "note": "Immutable App-backed identity. Preserve in updates; a hosted rename requires an explicitly authorized connection migration."
+  },
+  "requiredProtocols": [
+    "kontrol.review-browser-prompt.v1",
+    "kontrol.webui-agent-message.v1",
+    "kontrol.webui-supervisor-decision.v1",
+    "kontrol.human-approval-notice.v1"
+  ],
+  "capabilityPolicy": "discover_at_runtime",
+  "skillSource": "../.codex/skills",
+  "manifestFiles": ["plugin.json", ".codex-plugin/plugin.json", ".app.json"],
+  "excludedFromArchive": ["release-contract.json", "README.md", "REPORT.md", "artifacts", "validate.mjs", "build-plugin-package.mjs"]
+}
