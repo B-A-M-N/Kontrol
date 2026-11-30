@@ -32,6 +32,7 @@ import {
   createScheduledPullTransport,
   type ReviewerTransportAdapter,
 } from "./transports.js";
+import { providerAdapterRegistry } from "./providers/registry.js";
 import type { ReviewerTransport } from "./types.js";
 
 export interface ReviewerInvocationDispatcher {
@@ -51,6 +52,13 @@ export function createReviewerInvocationDispatcher(deps: {
   eventStore?: Pick<EventStore, "appendEvent">;
   extraTransports?: Partial<Record<ReviewerTransport, ReviewerTransportAdapter>>;
   resolveSecret?: (ref: string) => string | undefined;
+  /**
+   * K18-008: controlled network dependency for production-composition
+   * testing. Production never supplies this (real fetch); tests may inject
+   * a mock so the REAL dispatcher/broker/outbox/credential path is exercised
+   * with only the external network boundary simulated.
+   */
+  fetchImpl?: typeof fetch;
   onError?: (error: unknown) => void;
 }): ReviewerInvocationDispatcher {
   const enrollments = new ExternalReviewerEnrollmentStore(deps.db);
@@ -68,9 +76,18 @@ export function createReviewerInvocationDispatcher(deps: {
 
   // K-WAKE-R4-006: Scoped, owner-authorized, destination-bound credential resolution.
   // Unrestricted `process.env[ref]` lookup is FORBIDDEN.
+  //
+  // K18-004: credential authorization binds to the ADAPTER-DECLARED outbound
+  // destination, not the installation's endpointRef. The Slack adapter posts
+  // to https://slack.com/api/chat.postMessage, so a Slack installation MUST
+  // provision its credential for that origin; the scoped credential store
+  // rejects an origin mismatch before any transmission. The webhook
+  // transport additionally enforces the deployment egress allowlist against
+  // the declared destination (no implicit expansion).
   const httpsWebhookTransport = createHttpsWebhookTransport({
     allowedHosts,
     allowLoopbackHttp: false,
+    ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
     resolveTarget: (invocation) => {
       if (!invocation.enrollmentId) return undefined;
       const enrollment = enrollments.get(invocation.enrollmentId);
@@ -84,6 +101,13 @@ export function createReviewerInvocationDispatcher(deps: {
       ) {
         return undefined;
       }
+      const providerAdapterId = stored.config.providerAdapterId;
+      // K18-004: ask the adapter for its canonical destination BEFORE
+      // credential resolution so the authorization origin is the real
+      // transmission origin.
+      const adapter = providerAdapterRegistry.get(providerAdapterId ?? "generic_webhook");
+      const declaredDestination = adapter?.capabilityDestination?.();
+      const authorizationTargetUrl = declaredDestination ?? stored.config.endpointRef;
       let credential: string | undefined;
       let credentialGeneration: number | undefined;
       if (deps.resolveSecret) {
@@ -93,8 +117,8 @@ export function createReviewerInvocationDispatcher(deps: {
           credentialRef: stored.config.credentialRef,
           ownerPrincipalId: stored.ownerPrincipalId,
           transportConfigId: stored.id,
-          providerAdapterId: stored.config.providerAdapterId,
-          targetUrl: stored.config.endpointRef,
+          providerAdapterId,
+          targetUrl: authorizationTargetUrl,
         });
         if (!scoped.ok) return undefined;
         credential = scoped.secretValue;
@@ -104,7 +128,7 @@ export function createReviewerInvocationDispatcher(deps: {
       // K17-011: Slack installations carry their validated channel/thread
       // binding into provider request preparation; other providers keep an
       // empty installation configuration.
-      const installationConfiguration = stored.config.providerAdapterId === "slack_notification"
+      const installationConfiguration = providerAdapterId === "slack_notification"
         ? (() => {
           const slackConfig = stored.config as unknown as Record<string, unknown>;
           const cfg: Record<string, unknown> = {
@@ -120,7 +144,7 @@ export function createReviewerInvocationDispatcher(deps: {
       return {
         endpointUrl: stored.config.endpointRef,
         authHeader: credential.startsWith("Bearer ") ? credential : `Bearer ${credential}`,
-        providerAdapterId: stored.config.providerAdapterId,
+        providerAdapterId,
         credentialRefId: stored.config.credentialRef,
         installationConfiguration,
         ...(credentialGeneration !== undefined ? { credentialGeneration } : {}),
@@ -234,10 +258,33 @@ export function createReviewerInvocationDispatcher(deps: {
 
   async function tick(): Promise<{ processed: number; expired: number }> {
     if (stopped) return { processed: 0, expired: 0 };
-    // K17-014: before claiming, move quota-suspended rows whose provider
-    // deadline elapsed back to pending so they rejoin this drain.
+    // K18-001/K18-002: quota recovery is the ONLY automatic timed recovery,
+    // and it transitions the INVOCATION (canonical recoverFromBlocker CAS)
+    // together with its outbox obligation — never the outbox row alone. A
+    // blocked invocation whose outbox outlives it surfaces as a blocked
+    // dispatch outcome (K18-001 broker split), never as a completed no-op.
     try {
-      deps.outbox.resumeSuspendedDue("reviewer.invocation.ready", new Date().toISOString());
+      const nowIso = new Date().toISOString();
+      const dueInvocations = deps.outbox.dueQuotaBlockedAggregateIds?.(
+        "reviewer.invocation.ready",
+        nowIso,
+      ) ?? [];
+      for (const invocationId of dueInvocations) {
+        const recovered = invocations.recoverFromBlocker(invocationId, "blocked_quota", undefined);
+        if (recovered) {
+          // Invocation restored to pending: the outbox obligation is resumed
+          // for the same drain so the provider is actually retried.
+          deps.outbox.resumeSuspendedDue("reviewer.invocation.ready", nowIso, 1);
+        }
+        // When recovery fails (invocation expired/superseded/reconciled), the
+        // outbox row stays suspended; the broker's blocked/terminal outcome
+        // split will resolve it on the next claim without a false completion.
+      }
+      if (dueInvocations.length === 0) {
+        // Nothing canonically recoverable: still sweep rows whose aggregate
+        // is genuinely terminal so they do not linger (completed by broker).
+        deps.outbox.resumeSuspendedDue("reviewer.invocation.ready", nowIso);
+      }
     } catch (error) {
       reportError(error);
     }
@@ -251,20 +298,46 @@ export function createReviewerInvocationDispatcher(deps: {
         ? item.payload.invocationId
         : item.aggregateId;
       try {
+        // K18-002: a FRESH outbox obligation for an auth-blocked invocation
+        // is the correction-driven recovery signal (verified
+        // credential/configuration correction followed by an explicit
+        // re-drive). Recover the invocation through the canonical CAS before
+        // dispatching; the timed sweep NEVER touches blocked_auth rows.
+        const preDispatch = invocations.get(invocationId);
+        if (preDispatch?.state === "blocked_auth") {
+          invocations.recoverFromBlocker(invocationId, "blocked_auth", undefined);
+        }
         const { outcome } = await broker.dispatch(invocationId, new Date(), item.claimToken);
         processed++;
         if (outcome.status === "accepted" || outcome.status === "dispatched" || outcome.status === "no_op_pull") {
           deps.outbox.markCompleted(claim);
         } else if (outcome.status === "blocked_quota") {
-          // K17-014: durable quota recovery — suspend until the
-          // provider-instructed deadline (bounded to 1h) instead of leaving
-          // the invocation to an operator. Authority and installation are
-          // revalidated at the next dispatch.
-          const quotaRetryAt = outcome.retryAt ?? new Date(Date.now() + 5 * 60_000).toISOString();
-          const capped = Date.parse(quotaRetryAt) <= Date.now() + 60 * 60_000
-            ? quotaRetryAt
-            : new Date(Date.now() + 60 * 60_000).toISOString();
-          deps.outbox.markSuspendedUntil(claim, `blocked_quota:${outcome.code}`, capped);
+          // K18-003: honor the provider's authoritative cooldown EXACTLY —
+          // bounded only by the invocation's absolute lifetime, never
+          // shortened. A cooldown beyond the invocation's remaining lifetime
+          // expires the invocation per its existing policy instead of
+          // scheduling a retry that can never happen.
+          const invocation = invocations.get(invocationId);
+          const invocationDeadlineMs = invocation?.pickupDeadlineAt
+            ? Date.parse(invocation.pickupDeadlineAt)
+            : invocation?.maxLifetimeAt
+              ? Date.parse(invocation.maxLifetimeAt)
+              : undefined;
+          let eligibleAtMs = Date.parse(outcome.retryAt ?? new Date(Date.now() + 5 * 60_000).toISOString());
+          if (invocationDeadlineMs !== undefined && eligibleAtMs >= invocationDeadlineMs) {
+            deps.outbox.markCompleted(claim);
+            // Existing policy: expire via the canonical watchdog sweep.
+            invocations.sweepExpiredWatchdogs(new Date(invocationDeadlineMs));
+            continue;
+          }
+          // Minimum delay + bounded jitter prevents repeated immediate
+          // quota retries when a provider does not supply Retry-After.
+          eligibleAtMs = Math.max(eligibleAtMs, Date.now() + 30_000 + Math.floor(Math.random() * 30_000));
+          deps.outbox.markSuspendedUntil(
+            claim,
+            `blocked_quota:${outcome.code}`,
+            new Date(eligibleAtMs).toISOString(),
+          );
         } else if (outcome.status === "blocked_auth" || outcome.status === "uncertain") {
           deps.outbox.markSuspended(claim, `${outcome.status}:${outcome.code}`);
         } else if (outcome.status === "failed" && outcome.retryable) {

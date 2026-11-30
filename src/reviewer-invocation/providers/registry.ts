@@ -52,9 +52,18 @@ const genericWebhookAdapter: ReviewerProviderAdapter = {
     };
   },
   validateConfiguration(configuration: unknown): ProviderConfigurationResult {
-    const cfg = configuration as { endpointUrl?: unknown } | null;
-    if (!cfg || typeof cfg !== "object" || typeof cfg.endpointUrl !== "string" || cfg.endpointUrl.length === 0) {
-      return { ok: false, error: "generic_webhook requires a non-empty endpointUrl." };
+    // K18-006: validation runs on the DURABLE configuration shape
+    // (ReviewerTransportConfiguration), whose HTTPS webhook fields are
+    // endpointRef/credentialRef — not the transient endpointUrl form.
+    const cfg = configuration as { endpointRef?: unknown; credentialRef?: unknown } | null;
+    if (!cfg || typeof cfg !== "object") {
+      return { ok: false, error: "generic_webhook requires a configuration object." };
+    }
+    if (typeof cfg.endpointRef !== "string" || cfg.endpointRef.length === 0) {
+      return { ok: false, error: "generic_webhook requires a non-empty endpointRef." };
+    }
+    if (typeof cfg.credentialRef !== "string" || cfg.credentialRef.length === 0) {
+      return { ok: false, error: "generic_webhook requires a non-empty credentialRef." };
     }
     return { ok: true };
   },
@@ -101,9 +110,13 @@ const claudeRoutinesAdapter: ReviewerProviderAdapter = {
     };
   },
   validateConfiguration(configuration: unknown): ProviderConfigurationResult {
-    const cfg = configuration as { endpointUrl?: unknown } | null;
-    if (!cfg || typeof cfg !== "object" || typeof cfg.endpointUrl !== "string" || cfg.endpointUrl.length === 0) {
-      return { ok: false, error: "claude_routines requires a non-empty endpointUrl (verified routine-trigger contract)." };
+    // K18-006: durable configuration shape (endpointRef/credentialRef).
+    const cfg = configuration as { endpointRef?: unknown; credentialRef?: unknown } | null;
+    if (!cfg || typeof cfg !== "object" || typeof cfg.endpointRef !== "string" || cfg.endpointRef.length === 0) {
+      return { ok: false, error: "claude_routines requires a non-empty endpointRef (verified routine-trigger contract)." };
+    }
+    if (typeof cfg.credentialRef !== "string" || cfg.credentialRef.length === 0) {
+      return { ok: false, error: "claude_routines requires a non-empty credentialRef." };
     }
     return { ok: true };
   },
@@ -149,9 +162,13 @@ const chatgptWorkspaceAgentsAdapter: ReviewerProviderAdapter = {
     };
   },
   validateConfiguration(configuration: unknown): ProviderConfigurationResult {
-    const cfg = configuration as { endpointUrl?: unknown } | null;
-    if (!cfg || typeof cfg !== "object" || typeof cfg.endpointUrl !== "string" || cfg.endpointUrl.length === 0) {
-      return { ok: false, error: "chatgpt_workspace_agents requires a non-empty endpointUrl (verified trigger contract)." };
+    // K18-006: durable configuration shape (endpointRef/credentialRef).
+    const cfg = configuration as { endpointRef?: unknown; credentialRef?: unknown } | null;
+    if (!cfg || typeof cfg !== "object" || typeof cfg.endpointRef !== "string" || cfg.endpointRef.length === 0) {
+      return { ok: false, error: "chatgpt_workspace_agents requires a non-empty endpointRef (verified trigger contract)." };
+    }
+    if (typeof cfg.credentialRef !== "string" || cfg.credentialRef.length === 0) {
+      return { ok: false, error: "chatgpt_workspace_agents requires a non-empty credentialRef." };
     }
     return { ok: true };
   },
@@ -284,6 +301,11 @@ const slackNotificationAdapter: ReviewerProviderAdapter = {
       operationallyQualified: false,
     };
   },
+  // K18-004: canonical Slack Web API destination — credential authorization
+  // and egress allowlisting bind to this origin, never to endpointRef.
+  capabilityDestination(): string {
+    return "https://slack.com/api/chat.postMessage";
+  },
   validateConfiguration(configuration: unknown): ProviderConfigurationResult {
     const result = validateSlackTriggerConfiguration(configuration);
     return result.ok ? { ok: true } : { ok: false, error: result.error };
@@ -311,6 +333,12 @@ const slackNotificationAdapter: ReviewerProviderAdapter = {
       }),
       extraHeaders: { "x-kontrol-provider-schema": "slack_chat.postMessage" },
       acceptedResponseSchema: "generic_receipt",
+      // K18-004: the canonical Slack Web API destination is declared by the
+      // ADAPTER so credential authorization binds to the real destination.
+      // An installation that wants Slack delivery must provision its
+      // credential for https://slack.com/api/chat.postMessage — a credential
+      // authorized for another origin is REJECTED before any transmission.
+      destinationUrl: "https://slack.com/api/chat.postMessage",
     };
   },
   normalizeResponse({ bodyText }) {

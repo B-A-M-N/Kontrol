@@ -13,6 +13,7 @@ import {
   type ReviewerTransportConfigRow,
 } from "../../db/schema.js";
 import type { ReviewerTransportConfiguration } from "../types.js";
+import { providerAdapterRegistry } from "../providers/registry.js";
 
 export interface StoredTransportConfig {
   id: string;
@@ -42,6 +43,29 @@ function rowToConfig(row: ReviewerTransportConfigRow): StoredTransportConfig {
 export class ReviewerTransportConfigRegistry {
   constructor(private readonly db: DatabaseHandle) {}
 
+  /**
+   * K18-006: THE authoritative provider/transport installation check, enforced
+   * at the durable registry's mutation boundary. Every caller of
+   * register()/update() — MCP tools, CLI, startup validation, tests — goes
+   * through this; validation cannot be bypassed by alternate callers.
+   */
+  private validateInstallation(config: ReviewerTransportConfiguration): void {
+    if (config.kind === "https_webhook") {
+      const check = providerAdapterRegistry.validateInstallation({
+        providerAdapterId: config.providerAdapterId,
+        transport: "https_webhook",
+        // K18-006: configuration validation is MANDATORY. A missing
+        // configuration must not be interpreted as successfully validated —
+        // pass the full durable configuration through to the adapter's
+        // validator.
+        configuration: config as unknown,
+      });
+      if (!check.ok) {
+        throw new Error(`incompatible_provider_installation: ${check.error}`);
+      }
+    }
+  }
+
   register(input: {
     id?: string;
     ownerPrincipalId: string;
@@ -55,6 +79,7 @@ export class ReviewerTransportConfigRegistry {
         );
       }
     }
+    this.validateInstallation(input.config);
     const id = input.id?.trim() || `tcfg_${randomUUID()}`;
     const now = new Date().toISOString();
     const providerAdapterId = input.config.kind === "https_webhook" ? input.config.providerAdapterId : null;
@@ -112,6 +137,16 @@ export class ReviewerTransportConfigRegistry {
     }
     if (input.expectedUpdatedAt && existing.updatedAt !== input.expectedUpdatedAt) {
       return { ok: false, code: "revision_conflict", message: "Transport config was modified concurrently." };
+    }
+    // K18-006: the same authoritative validation guards updates.
+    try {
+      this.validateInstallation(input.config);
+    } catch (error) {
+      return {
+        ok: false,
+        code: "incompatible_provider_installation",
+        message: error instanceof Error ? error.message : String(error),
+      };
     }
     const nowIso = (input.now ?? new Date()).toISOString();
     const providerAdapterId = input.config.kind === "https_webhook" ? input.config.providerAdapterId : null;

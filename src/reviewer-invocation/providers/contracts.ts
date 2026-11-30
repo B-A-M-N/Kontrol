@@ -72,6 +72,15 @@ export interface PreparedProviderDispatch {
   extraHeaders?: Record<string, string>;
   /** Normalized accepted-response schema identifier. */
   acceptedResponseSchema: "generic_receipt" | "claude_routines_run" | "chatgpt_task_execution";
+  /**
+   * K18-004: the EXACT outbound destination for this prepared dispatch.
+   * Credential authorization, egress policy, and send-boundary revalidation
+   * all bind to THIS URL — never to an installation's endpointRef when the
+   * provider adapter redirects delivery elsewhere (e.g. Slack Web API).
+   * Adapters that post to the configured endpoint may omit this; the
+   * transport then uses the installation endpoint.
+   */
+  destinationUrl?: string;
 }
 
 export interface ProviderDispatchResult {
@@ -102,6 +111,15 @@ export interface ReviewerProviderAdapter {
    * fields, generic request bodies, or accepted HTTP responses.
    */
   capabilityEvidence(): ProviderCapabilityProjection;
+
+  /**
+   * K18-004: the adapter's canonical outbound destination, when delivery
+   * does not go to the installation's configured endpoint (e.g. Slack Web
+   * API). Credential authorization, egress allowlisting, and send-boundary
+   * revalidation bind to THIS origin — a credential provisioned for a
+   * different origin is rejected before any transmission.
+   */
+  capabilityDestination?(): string | undefined;
 
   validateConfiguration(configuration: unknown): ProviderConfigurationResult;
 

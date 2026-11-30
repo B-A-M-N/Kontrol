@@ -182,6 +182,29 @@ export function createReviewerInvocationBroker(deps: {
         };
       }
       if (invocation.state !== "pending") {
+        // K18-001: a blocked push invocation must NEVER be reported as a
+        // successful pull availability no-op — the dispatcher would complete
+        // the outbox obligation without the provider ever being retried.
+        // Blocked outcomes surface their specific state so the outbox row is
+        // kept (suspended, awaiting its own recovery path) rather than
+        // silently completed.
+        if (
+          invocation.state === "blocked_quota"
+          || invocation.state === "blocked_auth"
+          || invocation.state === "blocked_confirmation"
+        ) {
+          return {
+            invocation,
+            outcome: {
+              status: invocation.state === "blocked_quota" ? "blocked_quota" : "blocked_auth",
+              code: invocation.blockerCode ?? `blocked_${invocation.state}`,
+              reason: invocation.blockerReason ?? `Invocation ${invocation.id} is ${invocation.state}; not dispatchable.`,
+            },
+          };
+        }
+        // Genuinely terminal/no-op states (settled, superseded, expired,
+        // cancelled): the dispatch obligation is obsolete — completing the
+        // outbox row is correct.
         return { invocation, outcome: { status: "no_op_pull" } };
       }
 

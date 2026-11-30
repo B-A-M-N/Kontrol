@@ -537,6 +537,47 @@ export class ReviewerInvocationStore {
   }
 
   /**
+   * K18-001: canonical blocked-invocation recovery. Restores a blocked
+   * invocation to `pending` in ONE compare-and-swap transaction so the
+   * invocation and its outbox obligation agree on dispatch eligibility.
+   *
+   * - `blocked_quota` recovery is TIME-driven: the dispatcher's due sweep
+   *   calls this once the provider-instructed deadline elapsed (K18-003).
+   * - `blocked_auth` recovery is CORRECTION-driven: only an explicit
+   *   re-drive (a fresh outbox obligation enqueued after verified
+   *   credential/configuration correction) may call this — never the timed
+   *   sweep (K18-002).
+   * - `uncertain` is NEVER recoverable here; operator reconciliation only.
+   */
+  recoverFromBlocker(
+    id: string,
+    expectedState: "blocked_quota" | "blocked_auth",
+    expectedBlockerCode: string | undefined,
+    now = new Date(),
+  ): ReviewerInvocation | undefined {
+    const existing = this.get(id);
+    if (!existing) return undefined;
+    if (existing.state !== expectedState) return undefined;
+    if (
+      expectedBlockerCode !== undefined
+      && existing.blockerCode !== expectedBlockerCode
+    ) {
+      return undefined;
+    }
+    const nowIso = now.toISOString();
+    const res = this.db.sqlite.prepare(`
+      update reviewer_invocations
+         set state = 'pending',
+             blocker_code = null,
+             blocker_reason = null,
+             revision = revision + 1,
+             updated_at = ?
+       where id = ? and revision = ? and state = ?
+    `).run(nowIso, id, existing.revision, existing.state);
+    return res.changes > 0 ? this.get(id) : undefined;
+  }
+
+  /**
    * P-001: cheap availability probe for scheduled-pull pickup. A scheduled
    * external agent can check whether actionable work exists WITHOUT claiming
    * and without scanning an entire project. Same eligibility predicate as

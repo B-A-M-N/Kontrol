@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, gt, inArray, isNull, lt, lte, notInArray, or } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, like, lt, lte, notInArray, or } from "drizzle-orm";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
 import { dispatchOutbox, type DispatchOutboxRow } from "./db/schema.js";
 
@@ -80,6 +80,8 @@ export interface DispatchOutbox {
   markSuspendedUntil(claim: OutboxClaim, reason: string, eligibleAt: string): boolean;
   /** Move quota-suspended rows whose eligibleAt has elapsed back to pending. */
   resumeSuspendedDue(eventType: string, nowIso: string, limit?: number): number;
+  /** K18-001: aggregate (invocation) IDs of due quota-blocked suspended rows. */
+  dueQuotaBlockedAggregateIds(eventType: string, nowIso: string, limit?: number): string[];
   /** Earliest eligibleAt among suspended rows for a reason prefix (ms). */
   earliestSuspendedEligibleAtMs(eventType: string, reasonPrefix: string): number | undefined;
 
@@ -365,29 +367,49 @@ export function createDispatchOutbox(
     return result.changes === 1;
   }
 
+  // K18-001/K18-002: quota recovery is the ONLY time-driven automatic
+  // recovery, and it is selected by exact typed blocker prefix IN SQL (never
+  // a page-then-filter that unrelated suspended rows can obstruct). The
+  // dispatcher pairs this with recoverFromBlocker so the invocation and its
+  // outbox obligation transition atomically to dispatch eligibility.
   function resumeSuspendedDue(eventType: string, nowIso: string, limit = 50): number {
     const candidates = database.sqlite.prepare(`
-      select id, last_error from dispatch_outbox
+      select id, last_error, aggregate_id from dispatch_outbox
       where event_type = ? and status = 'suspended'
         and available_at is not null and available_at <= ?
+        and substr(coalesce(last_error, ''), 1, ?) = ?
       order by available_at asc limit ?
-    `).all(eventType, nowIso, limit) as Array<{ id: string; last_error: string | null }>;
+    `).all(eventType, nowIso, "blocked_quota:".length, "blocked_quota:", limit) as Array<{
+      id: string;
+      last_error: string | null;
+      aggregate_id: string;
+    }>;
     let resumed = 0;
     for (const row of candidates) {
-      // Only rows suspended by the quota/auth blocker path carry an
-      // availableAt deadline; guard the reason so an operator suspension
-      // that happened to keep an old availableAt is never auto-resumed.
-      const reason = row.last_error ?? "";
-      if (!reason.startsWith("blocked_quota:") && !reason.startsWith("blocked_auth:")) continue;
       const result = database.db.update(dispatchOutbox).set({
         status: "pending", claimedBy: null, claimExpiresAt: null, claimToken: null,
       }).where(and(
         eq(dispatchOutbox.id, row.id),
         eq(dispatchOutbox.status, "suspended"),
+        // Blocker prefix re-checked under the fence so a concurrent
+        // operator-driven suspension disposition can never be auto-resumed.
+        like(dispatchOutbox.lastError, "blocked_quota:%"),
       )).run();
       resumed += result.changes;
     }
     return resumed;
+  }
+
+  /** Aggregate IDs of due quota-blocked rows for canonical invocation recovery. */
+  function dueQuotaBlockedAggregateIds(eventType: string, nowIso: string, limit = 50): string[] {
+    const rows = database.sqlite.prepare(`
+      select aggregate_id from dispatch_outbox
+      where event_type = ? and status = 'suspended'
+        and available_at is not null and available_at <= ?
+        and substr(coalesce(last_error, ''), 1, ?) = ?
+      order by available_at asc limit ?
+    `).all(eventType, nowIso, "blocked_quota:".length, "blocked_quota:", limit) as Array<{ aggregate_id: string }>;
+    return rows.map((row) => row.aggregate_id);
   }
 
   function earliestSuspendedEligibleAtMs(eventType: string, reasonPrefix: string): number | undefined {
@@ -609,6 +631,7 @@ export function createDispatchOutbox(
     markSuspended,
     markSuspendedUntil,
     resumeSuspendedDue,
+    dueQuotaBlockedAggregateIds,
     earliestSuspendedEligibleAtMs,
     resumeSuspended,
     resumeSuspendedForProfileProvider,

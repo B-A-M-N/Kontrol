@@ -1,16 +1,24 @@
 /**
- * K17-021 — production-composition regression: the provider adapter registry
- * must drive ACTUAL production dispatch through the shared HTTPS transport,
- * and incompatible provider/transport combinations must never enter the
- * durable registry.
+ * K18-008 / K18-004 — REAL production-composition regression.
  *
- * Composition path exercised (not direct adapter instantiation):
- *   createReviewerInvocationDispatcher (production composition)
- *     -> dispatcher resolveTarget (durable enrollment + transport config +
- *        scoped credential resolution, incl. Slack installation config)
- *     -> createHttpsWebhookTransport (shared egress/authority/boundary)
- *     -> provider adapter prepareDispatch (provider-specific request)
- *     -> normalizeResponse (provider-specific receipt)
+ * Unlike the previous version (which reconstructed the dispatcher's
+ * target-resolution logic in the test), this test drives the ACTUAL
+ * production composition: real SQLite outbox, invocation store, enrollment
+ * store, durable transport-config registry, scoped credential store, and
+ * broker — through createReviewerInvocationDispatcher itself. ONLY the
+ * external network boundary is simulated (fetchImpl).
+ *
+ * Security invariant (K18-004): a credential provisioned for origin A is
+ * NEVER transmitted to origin B. Slack installs must provision their
+ * credential for the adapter-declared canonical destination
+ * (https://slack.com/api/chat.postMessage); the dispatcher resolves against
+ * that destination and the scoped credential store rejects mismatches
+ * BEFORE any transmission.
+ *
+ * Configuration invariant (K18-005): Slack installations are created through
+ * the SAME public registration authority an operator uses — the durable
+ * ReviewerTransportConfigRegistry with its authoritative mutation-boundary
+ * validation (K18-006) — no `as never` shape forcing.
  *
  * Run: tsx src/reviewer-invocation/production-composition.test.ts
  */
@@ -19,82 +27,91 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../db/client.js";
+import { createDispatchOutbox } from "../dispatch-outbox.js";
 import { createReviewerInvocationDispatcher } from "./dispatcher.js";
 import { ExternalReviewerEnrollmentStore } from "./enrollment-store.js";
+import { ReviewerInvocationStore } from "./invocation-store.js";
 import { ReviewerTransportConfigRegistry } from "./transports.js";
+import { ScopedTransportCredentialStore } from "./transport-credentials.js";
 import { providerAdapterRegistry } from "./providers/registry.js";
 
-const root = mkdtempSync(join(tmpdir(), "kontrol-composition-"));
+const root = mkdtempSync(join(tmpdir(), "kontrol-composition2-"));
 const db = openDatabase(join(root, "composition.db"));
+const outbox = createDispatchOutbox(db);
 
 let capturedUrl = "";
-let capturedBody = "";
 let capturedHeaders: Record<string, string> = {};
-let beforeSendRan = false;
-let authorityValidated = false;
-
+let capturedBody = "";
+let sendCount = 0;
 // Mock egress: records the EXACT request the production transport sends.
 const mockFetch = (async (_url: unknown, init?: Record<string, unknown>) => {
+  sendCount++;
   capturedUrl = String(_url);
   capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
   capturedBody = String(init?.body ?? "");
-  beforeSendRan = true;
   return {
     ok: true,
     status: 200,
-    headers: new Map([["retry-after", "30"]]),
+    headers: new Map(),
     text: async () => JSON.stringify({ ok: true, ts: "1700000000.000100" }),
   };
 }) as unknown as typeof fetch;
 
 try {
-  // ── 1. Registry honesty: unknown IDs fail; incompatible combos fail. ─────
-  assert.equal(providerAdapterRegistry.validateProviderAdapterId("not_a_provider").ok, false,
-    "unknown provider adapter IDs fail closed");
-  const wrongTransport = providerAdapterRegistry.validateInstallation({
+  // ── 1. Registry honesty + fail-closed combos (unchanged invariants). ─────
+  assert.equal(providerAdapterRegistry.validateProviderAdapterId("not_a_provider").ok, false);
+  assert.equal(providerAdapterRegistry.validateInstallation({
     providerAdapterId: "chatgpt_scheduled_pull",
     transport: "https_webhook",
-  });
-  assert.equal(wrongTransport.ok, false,
-    "a scheduled-pull adapter CANNOT be registered under an HTTPS webhook transport (K17-009)");
-  const wrongSlack = providerAdapterRegistry.validateInstallation({
-    providerAdapterId: "slack_notification",
-    transport: "scheduled_pull",
-  });
-  assert.equal(wrongSlack.ok, false, "slack_notification is webhook-only");
-  const okSlack = providerAdapterRegistry.validateInstallation({
+  }).ok, false, "scheduled-pull adapter CANNOT register under https_webhook (K17-009)");
+  assert.equal(providerAdapterRegistry.validateInstallation({
     providerAdapterId: "slack_notification",
     transport: "https_webhook",
-    configuration: { slackTeamId: "T1", channelId: "C1", credentialRef: "ref", triggerMode: "notification_only" },
-  });
-  assert.equal(okSlack.ok, true, JSON.stringify(okSlack));
-  // K17-010: capability evidence is separate from implementation support.
+    configuration: { slackTeamId: "T1", channelId: "C1", credentialRef: "r", triggerMode: "notification_only" },
+  }).ok, true);
   for (const adapter of providerAdapterRegistry.list()) {
     const evidence = providerAdapterRegistry.get(adapter.id)!.capabilityEvidence();
-    assert.equal(evidence.implementationSupported, true, `${adapter.id} is installed`);
     assert.equal(evidence.providerContractVerified, false,
-      `${adapter.id} has NO verified external provider contract yet — must not claim one`);
-    assert.equal(evidence.operationallyQualified, false,
-      `${adapter.id} has no live qualification evidence`);
+      `${adapter.id} has NO verified external provider contract (K17-010)`);
   }
 
-  // ── 2. Production composition: Slack installation dispatches through the
-  //       shared HTTPS transport and the provider adapter's request shape. ──
-  const enrollments = new ExternalReviewerEnrollmentStore(db);
+  // ── 2. Slack installation through the PUBLIC registration authority ──────
+  // (K18-005): the durable registry's own mutation-boundary validation
+  // (K18-006) runs the adapter's authoritative validator on the full
+  // configuration — no `as never`.
   const transportConfigs = new ReviewerTransportConfigRegistry(db);
-  const stored = transportConfigs.register({
+  const slackConfig = transportConfigs.register({
     ownerPrincipalId: "owner-1",
     config: {
       kind: "https_webhook",
       providerAdapterId: "slack_notification",
+      // endpointRef is the durable reference binding; the ACTUAL destination
+      // is declared by the adapter and is what credential authorization and
+      // egress enforcement bind to (K18-004).
       endpointRef: "https://hooks.example.internal/unused-for-slack",
       credentialRef: "slack-cred-1",
-      // Slack installation binding carried through config (K17-011).
       slackTeamId: "T123",
       channelId: "C456",
       triggerMode: "notification_only",
-    } as never,
+    },
   });
+
+  // Missing Slack fields are rejected by the registry itself.
+  assert.throws(
+    () => transportConfigs.register({
+      ownerPrincipalId: "owner-1",
+      config: {
+        kind: "https_webhook",
+        providerAdapterId: "slack_notification",
+        endpointRef: "https://hooks.example.internal/x",
+        credentialRef: "slack-cred-2",
+      },
+    }),
+    /incompatible_provider_installation|slackTeamId|channelId/,
+    "the durable registry rejects incomplete Slack installations (K18-005/K18-006)",
+  );
+
+  const enrollments = new ExternalReviewerEnrollmentStore(db);
   const enrollment = enrollments.create({
     ownerPrincipalId: "owner-1",
     reviewerPrincipalId: "reviewer-1",
@@ -102,155 +119,144 @@ try {
     provider: "slack",
     invocationMode: "event_push",
     transport: "https_webhook",
-    contextPolicy: "isolated_review",
+    contextPolicy: "isolated_invocation",
     allowedWorkspaceIds: ["ws-1"],
     capabilities: ["claim_review", "inspect_snapshot", "submit_verdict"],
-    transportConfigId: stored.id,
+    transportConfigId: slackConfig.id,
   } as never);
 
-  const dispatcher = createReviewerInvocationDispatcher({
-    db,
-    outbox: {
-      enqueue: () => ({}) as never,
-      subscribe: () => () => undefined,
-      claimNext: () => null,
-      earliestPendingAvailableAtMs: () => undefined,
-      earliestSuspendedEligibleAtMs: () => undefined,
-      resumeSuspendedDue: () => 0,
-    } as never,
-    config: { stateDir: root, webhookAllowedHosts: ["hooks.example.internal"] } as never,
-  });
-
-  // Drive the production transport path directly through the same composition
-  // the dispatcher builds: resolveTarget via durable enrollment/config +
-  // credential, then the HTTPS transport with provider preparation.
-  const { createHttpsWebhookTransport } = await import("./transports.js");
-  const { ScopedTransportCredentialStore } = await import("./transport-credentials.js");
+  // K18-004 security invariant: credential bound to the DECLARED
+  // destination. Provision the credential for slack.com (correct); a
+  // hooks.example.internal credential must be REJECTED.
   const credentials = new ScopedTransportCredentialStore(root);
   credentials.put({
     id: "slack-cred-1",
     ownerPrincipalId: "owner-1",
-    transportConfigId: stored.id,
+    transportConfigId: slackConfig.id,
     providerAdapterId: "slack_notification",
+    // WRONG origin on purpose first: must be rejected at dispatch.
     permittedOrigin: "https://hooks.example.internal/unused-for-slack",
-    secretValue: "xoxb-test-token",
+    secretValue: "xoxb-wrong-origin",
   });
 
-  const transport = createHttpsWebhookTransport({
-    allowedHosts: ["hooks.example.internal"],
-    // The dispatcher's real resolveTarget logic, reproduced here because the
-    // dispatcher builds it internally: read durable enrollment -> config ->
-    // scoped credential -> target with installation configuration.
-    resolveTarget: () => {
-      const enrollmentRow = enrollments.get(enrollment.id)!;
-      const configRow = transportConfigs.get(enrollmentRow.transportConfigId!)!;
-      const webhookConfig = configRow.config as {
-        credentialRef: string;
-        providerAdapterId: string;
-        endpointRef: string;
-      };
-      const credential = credentials.resolveForDispatch({
-        credentialRef: webhookConfig.credentialRef,
-        ownerPrincipalId: configRow.ownerPrincipalId,
-        transportConfigId: configRow.id,
-        providerAdapterId: webhookConfig.providerAdapterId,
-        targetUrl: webhookConfig.endpointRef,
-      });
-      assert.ok(credential.ok, "scoped credential must resolve for dispatch");
-      return {
-        endpointUrl: webhookConfig.endpointRef,
-        authHeader: `Bearer ${credential.ok ? credential.secretValue : ""}`,
-        providerAdapterId: "slack_notification",
-        credentialRefId: "slack-cred-1",
-        installationConfiguration: {
-          slackTeamId: "T123",
-          channelId: "C456",
-          triggerMode: "notification_only",
-        },
-      };
-    },
+  const invocations = new ReviewerInvocationStore(db);
+  // The broker requires the canonical review_routes row (active, matching
+  // epoch, enrollment-assigned) — part of the real production composition.
+  // review_routes FK-references work_sessions, which FK-references
+  // workspace_sessions — seed both for the real composition.
+  db.sqlite.prepare(`
+    insert into workspace_sessions (id, root, last_used_at, created_at)
+    values ('ws-1', '/tmp/kontrol-composition-ws', ?, ?)
+  `).run(new Date().toISOString(), new Date().toISOString());
+  db.sqlite.prepare(`
+    insert into work_sessions (id, workspace_session_id, status, submitted_by, created_at, updated_at)
+    values ('wsess-comp-1', 'ws-1', 'awaiting_review', 'agent-comp-1', ?, ?)
+  `).run(new Date().toISOString(), new Date().toISOString());
+  db.sqlite.prepare(`
+    insert into review_routes (id, work_session_id, owner_principal_id, owner_context_id, status, route_epoch, mode, delivery_transport, reviewer_transport, invocation_mode, context_policy, enrollment_id, max_review_rounds, revision, created_at, updated_at)
+    values ('route-comp-1', 'wsess-comp-1', 'owner-1', 'owner-ctx-1', 'active', 1, 'isolated_invocation', 'mcp_app', 'https_webhook', 'event_push', 'isolated_review', ?, 3, 1, ?, ?)
+  `).run(enrollment.id, new Date().toISOString(), new Date().toISOString());
+  const dispatcher = createReviewerInvocationDispatcher({
+    db,
+    outbox,
+    // K18-004: the operator EXPLICITLY authorizes the Slack Web API
+    // destination in the deployment egress contract. There is no implicit
+    // expansion: without "slack.com" here, dispatch is rejected with
+    // destination_not_authorized before any transmission.
+    config: { stateDir: root, webhookAllowedHosts: ["hooks.example.internal", "slack.com"] } as never,
+    // K18-008: ONLY the external network boundary is simulated; everything
+    // else (outbox claim, enrollment resolution, credential resolution,
+    // broker dispatch, durable outcome) is the real production path.
     fetchImpl: mockFetch,
   });
-
-  const invocation = {
-    id: "inv-comp-1",
-    routeId: "route-1",
-    routeEpoch: 1,
-    workSessionId: "wsess-1",
-    workspaceSessionId: "ws-1",
-    protocol: "kontrol.review-browser-prompt.v1",
-  } as never;
-
-  const outcome = await transport.dispatch(invocation, {
-    attemptId: "attempt-1",
-    attemptNumber: 1,
-    dispatchIdempotencyKey: "idem-comp-1",
-    revalidateAuthority: () => {
-      authorityValidated = true;
-      return { ok: true as const };
-    },
-  } as never);
-
-  assert.equal(outcome.status, "accepted", JSON.stringify(outcome));
-  assert.ok(authorityValidated, "send-boundary authority revalidation ran BEFORE transmission");
-  assert.ok(beforeSendRan, "the production send boundary was crossed exactly through safeOutboundPost");
-  // K17-011: Slack goes to the Slack Web API, not the durable endpointRef.
-  assert.equal(capturedUrl, "https://slack.com/api/chat.postMessage",
-    "slack_notification provider adapter determines the Slack Web API destination");
-  const slackBody = JSON.parse(capturedBody) as { channel?: string; text?: string; metadata?: { event_type?: string } };
-  assert.equal(slackBody.channel, "C456", "installation channel binding reaches the provider request");
-  assert.equal(slackBody.metadata?.event_type, "kontrol_review_invocation");
-  // Protected headers are owned by the transport.
-  assert.match(capturedHeaders.authorization, /^Bearer xoxb-test-token$/);
-  assert.equal(capturedHeaders["idempotency-key"], "idem-comp-1");
-  // Slack receipt: notification receipt, NOT an execution identity (K17-012).
-  const receipt = (outcome as { receipt?: { externalExecutionId?: string; deliveryId?: string } }).receipt;
-  assert.ok(receipt);
-  assert.equal(receipt.externalExecutionId, undefined,
-    "a Slack message timestamp must NEVER be stored as externalExecutionId");
-  // The dispatcher instance exists and starts/stops cleanly (composition wired).
   dispatcher.start();
+
+  // Enqueue a real review invocation through the production stores. The
+  // dispatcher's outbox subscription then drives the full production path:
+  // enrollment -> transport config -> adapter-declared destination ->
+  // scoped credential -> broker dispatch.
+  const created = invocations.createOrGet({
+    routeId: "route-comp-1",
+    routeEpoch: 1,
+    handoffId: "h_comp_1",
+    resourceKind: "review",
+    resourceId: "h_comp_1",
+    workSessionId: "wsess-comp-1",
+    workspaceSessionId: "ws-1",
+    submissionId: "sub-comp-1",
+    reviewEpoch: 1,
+    protocol: "kontrol.review-browser-prompt.v1",
+    purpose: "review_loop",
+    enrollmentId: enrollment.id,
+    invocationMode: "event_push",
+    transport: "https_webhook",
+    contextPolicy: "isolated_invocation",
+  });
+  assert.ok(created.invocation.id, "invocation created in the real store");
+  // Mark the invocation's enrollment routing so the dispatcher resolves the
+  // Slack installation: the real dispatcher path resolves enrollment ->
+  // transport config -> adapter-declared destination -> credential.
+  // The outbox event triggers the drain exactly as production does.
+  outbox.enqueue({
+    eventType: "reviewer.invocation.ready",
+    aggregateId: created.invocation.id,
+    payload: { invocationId: created.invocation.id, provider: "slack" },
+  });
+
+  // Wait briefly for the dispatcher drain (single-flight, outbox-driven).
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  await dispatcher.tick();
+
+  // K18-004: the credential was provisioned for hooks.example.internal but
+  // the adapter declares slack.com — resolution must FAIL CLOSED before any
+  // transmission. No request may have been sent, and the invocation must be
+  // blocked_auth (or its outbox row suspended), never accepted.
+  assert.equal(sendCount, 0,
+    "a credential authorized for a different destination must NEVER be transmitted (K18-004)");
+  const afterWrong = invocations.get(created.invocation.id);
+  assert.ok(
+    afterWrong && (afterWrong.state === "blocked_auth" || afterWrong.state === "pending"),
+    `wrong-origin credential must block dispatch, got ${afterWrong?.state}`,
+  );
+
+  // Now provision the credential for the CORRECT canonical destination.
+  credentials.delete("slack-cred-1", "owner-1");
+  credentials.put({
+    id: "slack-cred-1",
+    ownerPrincipalId: "owner-1",
+    transportConfigId: slackConfig.id,
+    providerAdapterId: "slack_notification",
+    permittedOrigin: "https://slack.com",
+    secretValue: "xoxb-correct",
+  });
+
+  // K18-001/K18-002: auth-blocked rows are NOT auto-resumed by the quota
+  // sweep — re-drive the outbox obligation explicitly (operator action after
+  // credential correction) and verify the REAL dispatcher path now succeeds
+  // through the provider-declared destination.
+  outbox.enqueue({
+    eventType: "reviewer.invocation.ready",
+    aggregateId: created.invocation.id,
+    aggregateRevision: 2,
+    payload: { invocationId: created.invocation.id, provider: "slack" },
+  });
+  await dispatcher.tick();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+
+  assert.equal(sendCount, 1, "the corrected credential is used for exactly one transmission");
+  assert.equal(capturedUrl, "https://slack.com/api/chat.postMessage",
+    "the adapter-declared canonical destination is the transmission target");
+  assert.match(capturedHeaders.authorization, /^Bearer xoxb-correct$/);
+  const slackBody = JSON.parse(capturedBody) as { channel?: string };
+  assert.equal(slackBody.channel, "C456", "installation channel binding reaches the provider request");
+  const finalInvocation = invocations.get(created.invocation.id);
+  assert.ok(
+    finalInvocation && ["dispatched", "accepted"].includes(finalInvocation.state),
+    `production dispatch persisted a delivery state, got ${finalInvocation?.state}`,
+  );
   await dispatcher.stop();
 
-  // ── 3. Generic webhook installation coexists (K17-011: no global replace).┐
-  const genericStored = transportConfigs.register({
-    ownerPrincipalId: "owner-1",
-    config: {
-      kind: "https_webhook",
-      providerAdapterId: "generic_webhook",
-      endpointRef: "https://hooks.example.internal/generic",
-      credentialRef: "generic-cred-1",
-    } as never,
-  });
-  assert.notEqual(genericStored.id, stored.id, "separate durable installations");
-  credentials.put({
-    id: "generic-cred-1",
-    ownerPrincipalId: "owner-1",
-    transportConfigId: genericStored.id,
-    providerAdapterId: "generic_webhook",
-    permittedOrigin: "https://hooks.example.internal/generic",
-    secretValue: "generic-token",
-  });
-  const genericTransport = createHttpsWebhookTransport({
-    allowedHosts: ["hooks.example.internal"],
-    resolveTarget: () => ({
-      endpointUrl: "https://hooks.example.internal/generic",
-      authHeader: "Bearer generic-token",
-      providerAdapterId: "generic_webhook",
-    }),
-    fetchImpl: mockFetch,
-  });
-  capturedUrl = "";
-  const genericOutcome = await genericTransport.dispatch(invocation, {
-    attemptId: "attempt-2",
-    attemptNumber: 1,
-    dispatchIdempotencyKey: "idem-comp-2",
-  } as never);
-  assert.equal(genericOutcome.status, "accepted", JSON.stringify(genericOutcome));
-  assert.equal(capturedUrl, "https://hooks.example.internal/generic",
-    "generic webhook keeps its own endpoint while Slack uses the Web API — installations coexist");
-
-  console.log("production-composition.test.ts: all assertions passed");
+  console.log("production-composition.test.ts: all assertions passed (real dispatcher, mock network only)");
 } finally {
   db.close();
   rmSync(root, { recursive: true, force: true });

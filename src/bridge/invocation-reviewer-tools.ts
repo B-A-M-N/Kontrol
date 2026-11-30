@@ -29,6 +29,7 @@ import {
 } from "../reviewer-invocation/recovery.js";
 import { createInvocationSettlementService } from "../reviewer-invocation/settlement-service.js";
 import { ReviewerTransportConfigRegistry } from "../reviewer-invocation/transports/registry.js";
+import type { ReviewerTransportConfiguration } from "../reviewer-invocation/types.js";
 import {
   ExternalExecutionObservationStore,
   QualificationEvidenceError,
@@ -248,7 +249,7 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
     "register_reviewer_transport_config",
     {
       title: "Register installation-specific external reviewer transport configuration",
-      description: "Owner/operator-only: register a per-installation HTTPS webhook or email relay transport configuration owned by the authenticated operator.",
+      description: "Owner/operator-only: register a per-installation HTTPS webhook (generic, Slack notification, Claude Routines, ChatGPT Workspace Agents), or email relay transport configuration owned by the authenticated operator. Provider-specific fields are validated by the provider adapter's authoritative installation validator.",
       inputSchema: {
         kind: z.enum(["https_webhook", "email_relay"]),
         providerAdapterId: z.string().min(1).optional(),
@@ -256,6 +257,11 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
         credentialRef: z.string().min(1).optional(),
         deliveryProfileId: z.string().min(1).optional(),
         recipientRef: z.string().min(1).optional(),
+        // K18-005: Slack installation binding (slack_notification adapter).
+        slackTeamId: z.string().min(1).optional(),
+        channelId: z.string().min(1).optional(),
+        threadTs: z.string().min(1).optional(),
+        triggerMode: z.enum(["notification_only"]).optional(),
       },
       outputSchema: {
         transportConfig: z.record(z.string(), z.unknown()),
@@ -272,28 +278,43 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
         if (!args.endpointRef || !args.credentialRef) {
           return err("https_webhook transport configuration requires endpointRef and credentialRef.", "invalid_transport_config");
         }
-        // K17-009/K17-010: THE authoritative compatibility check. A
-        // scheduled-pull adapter ID can no longer pass under an HTTPS
-        // webhook configuration, and unknown IDs fail closed.
-        const installCheck = providerAdapterRegistry.validateInstallation({
-          providerAdapterId: args.providerAdapterId ?? "generic_webhook",
-          transport: "https_webhook",
-          configuration: { endpointUrl: args.endpointRef },
-        });
-        if (!installCheck.ok) {
-          return err(installCheck.error ?? "incompatible provider installation", "incompatible_provider_installation");
-        }
-        const stored = registry.register({
-          ownerPrincipalId: auth.operatorPrincipalId,
-          config: {
-            kind: "https_webhook",
-            providerAdapterId: args.providerAdapterId ?? "generic_webhook",
-            endpointRef: args.endpointRef,
+        const providerAdapterId = args.providerAdapterId ?? "generic_webhook";
+        // K18-005: discriminated provider installation configuration. Slack
+        // requires its full team/channel/mode binding; the provider adapter's
+        // authoritative validator runs on the COMPLETE configuration.
+        const slackConfig = providerAdapterId === "slack_notification"
+          ? {
+            slackTeamId: args.slackTeamId ?? "",
+            channelId: args.channelId ?? "",
             credentialRef: args.credentialRef,
-          },
-        });
+            triggerMode: args.triggerMode ?? "notification_only",
+            ...(args.threadTs ? { threadTs: args.threadTs } : {}),
+          }
+          : undefined;
+        if (providerAdapterId === "slack_notification" && (!args.slackTeamId || !args.channelId)) {
+          return err("slack_notification requires slackTeamId and channelId.", "invalid_transport_config");
+        }
+        const durableConfig: ReviewerTransportConfiguration = {
+          kind: "https_webhook",
+          providerAdapterId,
+          endpointRef: args.endpointRef,
+          credentialRef: args.credentialRef,
+          ...(slackConfig ?? {}),
+        } as ReviewerTransportConfiguration;
+        // K18-006: the registry's OWN mutation boundary enforces the
+        // authoritative provider/transport validation — this call either
+        // succeeds fully validated or throws fail-closed.
+        let stored;
+        try {
+          stored = registry.register({
+            ownerPrincipalId: auth.operatorPrincipalId,
+            config: durableConfig,
+          });
+        } catch (error) {
+          return err(error instanceof Error ? error.message : String(error), "incompatible_provider_installation");
+        }
         return {
-          content: [{ type: "text" as const, text: `Registered https_webhook transport configuration ${stored.id}.` }],
+          content: [{ type: "text" as const, text: `Registered https_webhook transport configuration ${stored.id} (provider ${providerAdapterId}).` }],
           structuredContent: { transportConfig: stored as unknown as Record<string, unknown> },
         };
       }

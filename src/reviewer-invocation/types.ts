@@ -206,6 +206,17 @@ export type ReviewerTransportConfiguration =
       credentialRef: string;
     }
   | {
+      /** K18-005: Slack notification installation binding (slack_notification). */
+      kind: "https_webhook";
+      providerAdapterId: "slack_notification";
+      endpointRef: string;
+      credentialRef: string;
+      slackTeamId: string;
+      channelId: string;
+      threadTs?: string;
+      triggerMode: "notification_only";
+    }
+  | {
       kind: "email_relay";
       deliveryProfileId: string;
       recipientRef: string;

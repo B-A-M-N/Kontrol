@@ -83,14 +83,38 @@ export function createHttpsWebhookTransport(deps: {
         providerAdapterId: (target.providerAdapterId ?? "generic_webhook") as import("../providers/contracts.js").WebhookProviderAdapterId,
         configuration: target.installationConfiguration ?? {},
       };
-      // K17-011: the provider adapter determines the actual destination.
-      // Slack Web API posts go to chat.postMessage regardless of what the
-      // durable endpointRef holds (it is the credential-binding reference);
-      // every other provider posts to the configured endpoint.
-      const isSlackWebApi = target.providerAdapterId === "slack_notification";
-      const dispatchUrl = isSlackWebApi ? "https://slack.com/api/chat.postMessage" : target.endpointUrl;
       const prepared = adapter.prepareDispatch(invocation, installation, idempotencyKey);
-      const body = prepared.body;
+      // K18-004: the provider adapter declares the EXACT outbound destination
+      // (e.g. Slack Web API). The transport requires explicit authorization
+      // for that destination: the deployment egress allowlist must include
+      // the destination host. There is NO implicit allowlist expansion; a
+      // destination outside the allowlist is rejected BEFORE any network
+      // transmission, and credential resolution happens against the real
+      // destination origin (dispatcher-side).
+      const isSlackWebApi = target.providerAdapterId === "slack_notification";
+      const dispatchUrl = prepared.destinationUrl ?? target.endpointUrl;
+      let destinationHost: string;
+      try {
+        destinationHost = new URL(dispatchUrl).hostname;
+      } catch {
+        return {
+          status: "blocked_auth",
+          code: "invalid_provider_destination",
+          reason: `Provider adapter "${adapter.id}" declared an invalid destination URL.`,
+        };
+      }
+      const normalizedHosts = deps.allowedHosts.map((allowed) => allowed.toLowerCase());
+      const hostAllowed = normalizedHosts.some((allowed) =>
+        allowed === destinationHost.toLowerCase()
+        || (allowed.startsWith("*.") && destinationHost.toLowerCase().endsWith(allowed.slice(1))),
+      );
+      if (!hostAllowed) {
+        return {
+          status: "blocked_auth",
+          code: "destination_not_authorized",
+          reason: `Provider destination "${destinationHost}" is not in the deployment egress allowlist. Authorize this destination explicitly before dispatch.`,
+        };
+      }
       const protectedHeaders: Record<string, string> = {
         "content-type": "application/json",
         authorization: target.authHeader,
@@ -102,16 +126,14 @@ export function createHttpsWebhookTransport(deps: {
         if (normalized === "authorization" || normalized === "content-type" || normalized === "idempotency-key") continue;
         extraHeaders[key] = value;
       }
+      const body = prepared.body;
 
       const res = await safeOutboundPost({
         url: dispatchUrl,
         policy: {
-          // K17-011: the Slack Web API host is part of the provider contract,
-          // not installation egress config; a Slack installation is allowed
-          // to reach it without slack.com appearing in the deployment
-          // allowlist. All other providers remain restricted to the
-          // deployment allowlist.
-          allowedHosts: isSlackWebApi ? [...new Set([...deps.allowedHosts, "slack.com"])] : deps.allowedHosts,
+          // K18-004: the SAME explicit allowlist is enforced here as above —
+          // no implicit expansion for any provider destination.
+          allowedHosts: deps.allowedHosts,
           allowLoopbackHttp: deps.allowLoopbackHttp ?? false,
           timeoutMs: 15_000,
         },
