@@ -104,7 +104,7 @@ try {
       tarball,
     ], {
       cwd: tmp,
-      env: testHarnessEnvironment(process.env, { overrides: {
+      env: testHarnessEnvironment(process.env, { extraKeys: ["npm_execpath"], overrides: {
         npm_config_update_notifier: "false",
         npm_config_cache: join(tmp, "npm-cache"),
       } }),
