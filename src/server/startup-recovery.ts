@@ -19,6 +19,8 @@ import { isActionableReviewerContext } from "../review-routing/defaults.js";
 import { closeReviewAuthorityForTerminalSession } from "../review-routing/terminal-cleanup.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
 import { drainReplacementObligations } from "../reviewer-invocation/replacement-materialization.js";
+import { createDispatchOutbox } from "../dispatch-outbox.js";
+import { createReviewRouteStore } from "../review-handoff/route-store.js";
 import { createParticipantStore } from "../participants/store.js";
 
 type ApprovalRequestManager = ReturnType<typeof createApprovalRequestManager>;
@@ -119,7 +121,17 @@ export function reconcileReviewHandoffPage(db: DatabaseHandle, afterId?: string,
  * interrupted by a restart — it is never the primary execution path.
  */
 export function reconcileReplacementInvocationsPage(db: DatabaseHandle, _afterId?: string, limit = 100): { examined: number; rematerialized: number; nextAfterId?: string } {
-  const result = drainReplacementObligations({ db, pageSize: limit });
+  // K20-002: startup recovery uses the SAME fully composed authority as live
+  // execution — the real dispatch outbox (so claimed wake-up events complete
+  // transactionally with materialization) and the canonical handoff-creation
+  // authority (so obligations that lost their live race still materialize a
+  // correctly bound replacement handoff instead of waiting forever).
+  const result = drainReplacementObligations({
+    db,
+    pageSize: limit,
+    dispatchOutbox: createDispatchOutbox(db),
+    reviewRoutes: createReviewRouteStore(db),
+  });
   return {
     examined: result.examined,
     rematerialized: result.materialized,

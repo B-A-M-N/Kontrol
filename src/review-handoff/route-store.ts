@@ -287,12 +287,18 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
   const emit = options.onEvent;
   const providers = options.providers ?? createDefaultWebUiProviderRegistry();
   const supersedeRouteEpoch = (routeId: string, routeEpoch: number, now: string): void => {
+    // K20-001: supersede ALL epoch-scoped reviewer authority — not just
+    // thread-backed routes. Manual/scheduled external transports never create
+    // review_threads, so the previous early return left their handoffs
+    // 'ready' at the superseded epoch and their invocations claimable, and
+    // provider replacement could never rebind pending submissions.
     const threads = database.db.select({ id: reviewThreads.id }).from(reviewThreads).where(and(
       eq(reviewThreads.routeId, routeId), eq(reviewThreads.routeEpoch, routeEpoch),
     )).all();
-    if (threads.length === 0) return;
-    database.db.update(reviewThreads).set({ status: "closed", closedAt: now, revision: sql`${reviewThreads.revision} + 1` })
-      .where(and(eq(reviewThreads.routeId, routeId), eq(reviewThreads.routeEpoch, routeEpoch), sql`${reviewThreads.status} != 'closed'`)).run();
+    if (threads.length > 0) {
+      database.db.update(reviewThreads).set({ status: "closed", closedAt: now, revision: sql`${reviewThreads.revision} + 1` })
+        .where(and(eq(reviewThreads.routeId, routeId), eq(reviewThreads.routeEpoch, routeEpoch), sql`${reviewThreads.status} != 'closed'`)).run();
+    }
     database.sqlite.prepare("update review_thread_activations set revoked_at = ? where route_id = ? and route_epoch = ? and consumed_at is null and revoked_at is null")
       .run(now, routeId, routeEpoch);
     // P0.27: Revoke any review-thread-scoped ReviewerContextStore capabilities issued for this closed route epoch.

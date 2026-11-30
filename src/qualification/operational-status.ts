@@ -317,10 +317,15 @@ export function evaluateExternalReviewerCapabilityEvidence(
       return `declared capability requires transport "${req.transport}" but the qualifying receipt used "${String(evidence.transport ?? "unknown")}"`;
     }
     if (req.requireEventTriggeredPickup) {
-      const eventTriggered = evidence.eventTriggeredPickup === true
-        || (typeof evidence.invocationMode === "string" && evidence.invocationMode === "event_push");
+      // K20-004: invocation mode describes the INTENDED mechanism; it is never
+      // execution evidence. Event-triggered pickup requires the authoritative
+      // verifier to establish the causal chain (accepted event delivery ->
+      // external observation -> authenticated claim) — projected as
+      // `eventTriggeredPickup: true` by
+      // verifyExternalReviewerRoundTripEvidenceInDb.
+      const eventTriggered = evidence.eventTriggeredPickup === true;
       if (!eventTriggered) {
-        return "declared event-driven capability requires event-triggered pickup evidence (eventTriggeredPickup=true or invocationMode=event_push); a scheduled-pull receipt does not qualify";
+        return "declared event-driven capability requires causal event-triggered pickup evidence (eventTriggeredPickup=true established by the authoritative verifier from accepted delivery -> observation -> claim); invocation mode alone does not qualify";
       }
     }
     if (req.requireProviderReplacement) {

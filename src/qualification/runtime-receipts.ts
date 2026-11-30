@@ -375,6 +375,25 @@ export function validateQualificationReceiptEvidence(
           throw new Error(`external_reviewer_round_trip crossProviderReplacement requires ${field}`);
         }
       }
+      // K20-001: cross-provider qualification carries a SECOND authenticated
+      // enrollment identity for round 2; both must be supplied and distinct.
+      if (typeof evidence.secondEnrollmentId !== "string" || !evidence.secondEnrollmentId.trim()) {
+        throw new Error("external_reviewer_round_trip crossProviderReplacement requires secondEnrollmentId");
+      }
+      if (
+        evidence.secondEnrollmentId.trim() === (evidence.enrollmentId as string).trim()
+      ) {
+        throw new Error("external_reviewer_round_trip crossProviderReplacement requires a second enrollment DISTINCT from the primary");
+      }
+      if (
+        typeof evidence.secondEnrollmentGeneration !== "number"
+        || !Number.isInteger(evidence.secondEnrollmentGeneration)
+        || evidence.secondEnrollmentGeneration < 1
+      ) {
+        throw new Error("external_reviewer_round_trip crossProviderReplacement requires integer secondEnrollmentGeneration >= 1");
+      }
+    } else if (evidence.secondEnrollmentId !== undefined || evidence.secondEnrollmentGeneration !== undefined) {
+      throw new Error("external_reviewer_round_trip secondEnrollmentId/secondEnrollmentGeneration are only valid with crossProviderReplacement");
     }
     if (evidence.firstInvocationId === evidence.secondInvocationId) {
       throw new Error("external_reviewer_round_trip requires two distinct invocation IDs");

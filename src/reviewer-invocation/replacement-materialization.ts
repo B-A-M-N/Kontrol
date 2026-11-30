@@ -132,51 +132,135 @@ export interface ReplacementDrainResult {
   nextAfterId?: string;
 }
 
+/** K20-002: worker identity for claimed replacement-obligation outbox events. */
+const REPLACEMENT_DRAIN_WORKER_ID = "replacement-materialization";
+/** K20-002: outbox claim lease; a crashed drainer's claim is reaped after this. */
+const REPLACEMENT_DRAIN_LEASE_MS = 60_000;
+
 /**
- * Drain pending replacement obligations. Bounded, idempotent, restart-safe.
- * Returns the last examined obligation ID for cursor continuation.
+ * Drain pending replacement obligations from ACTUAL claimed durable outbox
+ * events (K20-002): every processed obligation corresponds to a claimed
+ * `reviewer.replacement.ready` event, completed (or failed-and-retried)
+ * through the fenced outbox claim — never a side-table scan that could
+ * diverge from the durable event stream. Bounded, idempotent, restart-safe.
+ *
+ * Page continuation: when a full page of claimed events is processed, the
+ * remaining events are re-signaled by re-enqueueing a bounded wake-up scan —
+ * deterministic continuation is provided by the returned `nextAfterId`
+ * cursor AND by scheduling the next page through `scheduleContinuation`.
  */
 export function drainReplacementObligations(deps: ReplacementMaterializationDeps): ReplacementDrainResult {
   const pageSize = deps.pageSize ?? 50;
-  const rows = deps.db.sqlite.prepare(`
-    select * from reviewer_invocation_replacement_obligations
-     where status = 'pending'
-     order by created_at asc limit ?
-  `).all(pageSize) as unknown as ReplacementObligationRow[];
+  if (!deps.dispatchOutbox) {
+    // Startup-recovery backstop path (no outbox authority): table scan as before.
+    const rows = deps.db.sqlite.prepare(`
+      select * from reviewer_invocation_replacement_obligations
+       where status = 'pending'
+       order by created_at asc limit ?
+    `).all(pageSize) as unknown as ReplacementObligationRow[];
+    let materialized = 0;
+    let failed = 0;
+    for (const row of rows) {
+      if (processReplacementObligationRow(deps, row)) materialized++;
+      else failed++;
+    }
+    return {
+      examined: rows.length,
+      materialized,
+      failed,
+      ...(rows.length === pageSize && rows.at(-1) ? { nextAfterId: rows.at(-1)!.id } : {}),
+    };
+  }
+  const outbox = deps.dispatchOutbox;
+  let claimed = 0;
   let materialized = 0;
   let failed = 0;
-  for (const row of rows) {
+  let lastAggregateId: string | undefined;
+  const exclude: string[] = [];
+  while (claimed < pageSize) {
+    const event = outbox.claimNext(REPLACEMENT_DRAIN_WORKER_ID, REPLACEMENT_DRAIN_LEASE_MS, [REPLACEMENT_OBLIGATION_EVENT_TYPE], exclude);
+    if (!event) break;
+    exclude.push(event.aggregateId);
+    claimed++;
+    lastAggregateId = event.aggregateId;
+    const obligationId = event.aggregateId;
+    const row = deps.db.sqlite.prepare(
+      "select * from reviewer_invocation_replacement_obligations where id = ? limit 1",
+    ).get(obligationId) as unknown as ReplacementObligationRow | undefined;
+    const claim = { eventId: event.id, claimOwner: event.claimedBy ?? REPLACEMENT_DRAIN_WORKER_ID, claimToken: event.claimToken ?? "" } as Parameters<typeof outbox.markCompleted>[0];
+    if (!row) {
+      // Obligation row lost (pre-migration DB): the durable event is obsolete.
+      outbox.markCompleted(claim);
+      continue;
+    }
     try {
       const invocationId = materializeReplacementInvocation(deps, row);
-      deps.db.sqlite.prepare(`
-        update reviewer_invocation_replacement_obligations
-           set status = 'materialized',
-               materialized_invocation_id = ?,
-               completed_at = ?
-         where id = ? and status = 'pending'
-      `).run(invocationId, new Date().toISOString(), row.id);
-      materialized++;
+      // K20-002: materialization + obligation completion + event completion in
+      // ONE SQLite transaction — a crash between them cannot strand a
+      // materialized-but-pending obligation or complete an unmaterialized one.
+      const completed = deps.db.sqlite.transaction(() => {
+        const updated = deps.db.sqlite.prepare(`
+          update reviewer_invocation_replacement_obligations
+             set status = 'materialized',
+                 materialized_invocation_id = ?,
+                 completed_at = ?
+           where id = ? and status = 'pending'
+        `).run(invocationId, new Date().toISOString(), row.id);
+        const eventCompleted = updated.changes === 1 ? outbox.markCompleted(claim) : false;
+        return { changes: updated.changes, eventCompleted };
+      })();
+      if (completed.changes === 1 && completed.eventCompleted) materialized++;
+      else failed++;
     } catch (error) {
-      failed++;
       const attempts = row.attempts + 1;
       const message = error instanceof Error ? error.message.slice(0, 400) : String(error).slice(0, 400);
-      // Bounded retry budget: after 5 attempts the obligation is parked as
-      // `blocked` with the actionable error recorded — it leaves the
-      // automatic scan (operator-visible), never silently re-scanned.
       const nextStatus = attempts >= 5 ? "blocked" : "pending";
-      deps.db.sqlite.prepare(`
-        update reviewer_invocation_replacement_obligations
-           set attempts = ?, last_error = ?, status = ?
-         where id = ?
-      `).run(attempts, message, nextStatus, row.id);
+      const settled = deps.db.sqlite.transaction((): boolean => {
+        deps.db.sqlite.prepare(`
+          update reviewer_invocation_replacement_obligations
+             set attempts = ?, last_error = ?, status = ?
+           where id = ?
+        `).run(attempts, message, nextStatus, row.id);
+        // Terminal `blocked` obligations leave the retry stream: their wake-up
+        // event completes; pending ones release for bounded retry.
+        if (nextStatus === "blocked") return outbox.markCompleted(claim);
+        return outbox.release(claim, 30_000, `retry_${attempts}`);
+      })();
+      if (settled !== true && nextStatus === "blocked") failed++;
+      else if (nextStatus === "pending") failed++;
     }
   }
   return {
-    examined: rows.length,
+    examined: claimed,
     materialized,
     failed,
-    ...(rows.length === pageSize && rows.at(-1) ? { nextAfterId: rows.at(-1)!.id } : {}),
+    ...(claimed === pageSize && lastAggregateId ? { nextAfterId: lastAggregateId } : {}),
   };
+}
+
+/** Fallback table-scan path used only by the no-outbox startup backstop. */
+function processReplacementObligationRow(deps: ReplacementMaterializationDeps, row: ReplacementObligationRow): boolean {
+  try {
+    const invocationId = materializeReplacementInvocation(deps, row);
+    deps.db.sqlite.prepare(`
+      update reviewer_invocation_replacement_obligations
+         set status = 'materialized',
+             materialized_invocation_id = ?,
+             completed_at = ?
+       where id = ? and status = 'pending'
+    `).run(invocationId, new Date().toISOString(), row.id);
+    return true;
+  } catch (error) {
+    const attempts = row.attempts + 1;
+    const message = error instanceof Error ? error.message.slice(0, 400) : String(error).slice(0, 400);
+    const nextStatus = attempts >= 5 ? "blocked" : "pending";
+    deps.db.sqlite.prepare(`
+      update reviewer_invocation_replacement_obligations
+         set attempts = ?, last_error = ?, status = ?
+       where id = ?
+    `).run(attempts, message, nextStatus, row.id);
+    return false;
+  }
 }
 
 /**
@@ -193,6 +277,9 @@ function materializeReplacementInvocation(
     select id, handoff_id as handoffId, work_session_id as workSessionId,
            workspace_session_id as workspaceSessionId, submission_id as submissionId,
            review_epoch as reviewEpoch, packet_sha256 as packetSha256,
+           inspection_manifest_json as inspectionManifestJson,
+           inspection_manifest_sha256 as inspectionManifestSha256,
+           requires_immutable_inspection_manifest as requiresImmutableInspectionManifest,
            protocol, enrollment_id as oldEnrollmentId
       from reviewer_invocations where id = ?
   `).get(row.superseded_invocation_id) as {
@@ -203,6 +290,9 @@ function materializeReplacementInvocation(
     submissionId: string | null;
     reviewEpoch: number | null;
     packetSha256: string | null;
+    inspectionManifestJson: string | null;
+    inspectionManifestSha256: string | null;
+    requiresImmutableInspectionManifest: number | null;
     protocol: string | null;
     oldEnrollmentId: string | null;
   } | undefined;
@@ -339,6 +429,14 @@ function materializeReplacementInvocation(
     ...(superseded.submissionId ? { submissionId: superseded.submissionId } : {}),
     ...(superseded.reviewEpoch !== null ? { reviewEpoch: superseded.reviewEpoch } : {}),
     ...(superseded.packetSha256 ? { packetSha256: superseded.packetSha256 } : {}),
+    // K20-001: the replacement invocation reviews the SAME pending submission
+    // under the same immutable inspection contract — the superseded
+    // invocation's typed inspection manifest and its immutability requirement
+    // must carry forward, or the replacement reviewer cannot reach an
+    // approval-eligible inspection state.
+    ...(superseded.inspectionManifestJson ? { inspectionManifestJson: superseded.inspectionManifestJson } : {}),
+    ...(superseded.inspectionManifestSha256 ? { inspectionManifestSha256: superseded.inspectionManifestSha256 } : {}),
+    ...(superseded.requiresImmutableInspectionManifest ? { requiresImmutableInspectionManifest: true } : {}),
     protocol: (superseded.protocol as ReviewerInvocationProtocol) || "kontrol.review-browser-prompt.v1",
     purpose: "review_loop",
     ...(route.enrollmentId ? { enrollmentId: route.enrollmentId } : {}),

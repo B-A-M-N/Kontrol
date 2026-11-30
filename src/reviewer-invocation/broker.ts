@@ -17,6 +17,7 @@ import type { DispatchOutbox } from "../dispatch-outbox.js";
 import type { EventStore } from "../event-log.js";
 import type { ReviewerInvocationStore } from "./invocation-store.js";
 import { providerAdapterRegistry } from "./providers/registry.js";
+import { resolveInstallationReadiness } from "./providers/installation-readiness.js";
 import { runRecoverableWatchdogSweep } from "./recovery.js";
 import type { ReviewerTransportAdapter, TransportDispatchOutcome } from "./transports.js";
 import {
@@ -133,6 +134,35 @@ export function createReviewerInvocationBroker(deps: {
     `).get(invocation.enrollmentId) as { providerAdapterId?: string | null } | undefined;
     return row?.providerAdapterId ?? undefined;
   };
+  /** K20-003: resolve the enrollment's durable transport config ID. */
+  const resolveEnrollmentTransportConfigId = (db: DatabaseHandle | undefined, enrollmentId: string | undefined): string | undefined => {
+    if (!db || !enrollmentId) return undefined;
+    const row = db.sqlite.prepare(
+      "select transport_config_id as transportConfigId from external_reviewer_enrollments where id = ? limit 1",
+    ).get(enrollmentId) as { transportConfigId?: string | null } | undefined;
+    return row?.transportConfigId ?? undefined;
+  };
+  /**
+   * K20-003: distinguish a generic metadata notification webhook from a
+   * webhook explicitly authorized to start external execution. Authorization
+   * is durable configuration: `executionAuthorization: "external_execution"`
+   * inside the transport config's config_json. Absent/other values mean the
+   * webhook is metadata-notification-only and never triggers execution.
+   */
+  const resolveWebhookExecutionAuthorization = (db: DatabaseHandle | undefined, enrollmentId: string | undefined): boolean => {
+    const cfgId = resolveEnrollmentTransportConfigId(db, enrollmentId);
+    if (!db || !cfgId) return false;
+    const row = db.sqlite.prepare(
+      "select config_json as configJson from reviewer_transport_configs where id = ? and status = 'active' limit 1",
+    ).get(cfgId) as { configJson?: string | null } | undefined;
+    if (!row?.configJson) return false;
+    try {
+      const parsed = JSON.parse(row.configJson) as { executionAuthorization?: unknown };
+      return parsed.executionAuthorization === "external_execution";
+    } catch {
+      return false;
+    }
+  };
   const executionTriggerAdmission = (invocation: ReviewerInvocation): { ok: true } | { ok: false; code: string; reason: string } => {
     // K19-003: qualification bypass is derived from an authoritative
     // deployment/invocation context, never a blanket remote boolean.
@@ -167,6 +197,17 @@ export function createReviewerInvocationBroker(deps: {
     }
     const capabilities = adapter.capabilities;
     const evidence = adapter.capabilityEvidence();
+    // K20-003: a generic metadata notification webhook is NOT an
+    // execution-trigger webhook. Only an adapter that explicitly declares
+    // `directExecutionTrigger` and is EXPLICITLY authorized for execution
+    // (durable `executionAuthorization` in its transport config) may start
+    // external execution; metadata-only webhooks follow the notification path.
+    if (adapterId === "generic_webhook") {
+      const execAuth = resolveWebhookExecutionAuthorization(deps.db, invocation.enrollmentId);
+      if (!execAuth) {
+        return { ok: true };
+      }
+    }
     // Notification-only and scheduled-pull adapters never required a
     // provider-native execution contract: their scope IS notification or
     // pull, and the authenticated MCP return path carries the authority.
@@ -179,8 +220,27 @@ export function createReviewerInvocationBroker(deps: {
       return {
         ok: false,
         code: "provider_contract_unverified",
-        reason: `Execution-trigger provider adapter "${adapter.id}" has no independently verified external contract (providerContractVerified=${evidence.providerContractVerified}, installationConfigured=${evidence.installationConfigured}); production execution triggering is unavailable (controlled qualification mode only).`,
+        reason: `Execution-trigger provider adapter "${adapterId}" has no independently verified external contract (providerContractVerified=${evidence.providerContractVerified}, installationConfigured=${evidence.installationConfigured}); production execution triggering is unavailable (controlled qualification mode only).`,
       };
+    }
+    // K20-003: installation-specific readiness is resolved from durable
+    // state (active config + binding qualification receipt + unexpired
+    // operator promotion) — never from static adapter booleans.
+    if (deps.db && invocation.enrollmentId) {
+      const cfgId = resolveEnrollmentTransportConfigId(deps.db, invocation.enrollmentId);
+      if (cfgId) {
+        const readiness = resolveInstallationReadiness(deps.db.sqlite, {
+          providerAdapterId: adapterId,
+          transportConfigId: cfgId,
+        });
+        if (!readiness.operationallyQualified) {
+          return {
+            ok: false,
+            code: "installation_not_promoted",
+            reason: `Installation "${adapterId}/${cfgId}" is not promoted for production execution: ${readiness.promotionBlocker ?? "no promotion evidence"}.`,
+          };
+        }
+      }
     }
     return { ok: true };
   };

@@ -989,13 +989,26 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     }
     replacementDrainInFlight = (async () => {
       try {
-        drainReplacementObligations({ db, dispatchOutbox, reviewRoutes });
+        // K20-002: deterministic page continuation — a full page means more
+        // obligations may remain; keep draining pages until a short page
+        // confirms the stream is exhausted (each page is bounded).
+        for (let page = 0; page < 100; page++) {
+          const result = drainReplacementObligations({ db, dispatchOutbox, reviewRoutes });
+          if (result.nextAfterId === undefined) break;
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
       } catch (error) {
         console.warn(`[kontrol] replacement-obligation drain error: ${error instanceof Error ? error.message : String(error).slice(0, 200)}`);
       } finally {
+        // K20-002: await a scheduler tick before clearing the in-flight slot so
+        // the wrapper never publishes an already-resolved promise while a
+        // queued continuation is still pending, and re-run exactly once when
+        // events arrived during the drain.
+        const queuedAgain = replacementDrainQueuedAgain;
+        replacementDrainQueuedAgain = false;
+        await new Promise<void>((resolve) => setImmediate(resolve));
         replacementDrainInFlight = undefined;
-        if (replacementDrainQueuedAgain) {
-          replacementDrainQueuedAgain = false;
+        if (queuedAgain) {
           setImmediate(() => drainReplacementObligationsLive());
         }
       }

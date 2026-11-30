@@ -45,6 +45,22 @@ assert.match(
   /event-triggered pickup evidence/,
 );
 
+// K20-004: invocationMode=event_push alone is NOT execution evidence — the
+// configured mechanism never substitutes for the causal delivery->claim chain.
+const mcpEventsModeOnly = JSON.stringify({ transport: "mcp_events", invocationMode: "event_push" });
+assert.match(
+  evaluateExternalReviewerCapabilityEvidence(["event_driven_review"], mcpEventsModeOnly) ?? "",
+  /causal event-triggered pickup evidence/,
+  "invocation mode alone must not qualify event-triggered execution",
+);
+// Verifier-established causality (projected eventTriggeredPickup=true) qualifies.
+const mcpEventsCausal = JSON.stringify({ transport: "mcp_events", eventTriggeredPickup: true });
+assert.equal(
+  evaluateExternalReviewerCapabilityEvidence(["event_driven_review"], mcpEventsCausal),
+  undefined,
+  "verifier-established causal pickup satisfies the event-driven capability",
+);
+
 // ── 2/3. provider-interchangeability ──
 const singleProvider = JSON.stringify({
   transport: "https_webhook",

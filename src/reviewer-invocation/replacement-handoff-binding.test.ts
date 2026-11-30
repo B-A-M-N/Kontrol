@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { openDatabase } from "../db/client.js";
 import { createDispatchOutbox } from "../dispatch-outbox.js";
 import { createReviewRouteStore } from "../review-handoff/route-store.js";
-import { drainReplacementObligations, recordReplacementObligation } from "./replacement-materialization.js";
+import { drainReplacementObligations, recordReplacementObligationWithDispatch } from "./replacement-materialization.js";
 import type { DatabaseHandle } from "../db/client.js";
 
 const dir = mkdtempSync(join(tmpdir(), "k19-replacement-"));
@@ -74,7 +74,7 @@ try {
   mkSubmission("sub_a", 1, digest("sub_a"));
   mkHandoff("h_old_superseded", "route_main", 2, "sub_a", 1, "superseded", digest("sub-a"));
   mkSupersededInvocation("inv_a", "sub_a", routeOldEpoch, digest("sub_a"));
-  recordReplacementObligation(db, {
+  recordReplacementObligationWithDispatch(db, outbox, {
     routeId: "route_main",
     newRouteEpoch: 2,
     workSessionId: "ws_k19",
@@ -110,7 +110,7 @@ try {
   mkSubmission("sub_b", 1, digest("sub_b"));
   mkHandoff("h_other_submission", "route_main", 2, "sub_other", 1, "ready", digest("sub-other"));
   mkSupersededInvocation("inv_b", "sub_b", routeOldEpoch, digest("sub_b"));
-  recordReplacementObligation(db, {
+  recordReplacementObligationWithDispatch(db, outbox, {
     routeId: "route_main",
     newRouteEpoch: 2,
     workSessionId: "ws_k19",
@@ -132,7 +132,7 @@ try {
   mkSubmission("sub_c", 1, digest("sub_c"));
   mkHandoff("h_packet_mismatch", "route_main", 2, "sub_c", 1, "ready", digest("DIFFERENT"));
   mkSupersededInvocation("inv_c", "sub_c", routeOldEpoch, digest("sub_c"));
-  recordReplacementObligation(db, {
+  recordReplacementObligationWithDispatch(db, outbox, {
     routeId: "route_main",
     newRouteEpoch: 2,
     workSessionId: "ws_k19",
@@ -145,6 +145,75 @@ try {
     "select last_error from reviewer_invocation_replacement_obligations where superseded_invocation_id = 'inv_c'",
   ).get() as { last_error: string };
   assert.match(obligation3.last_error, /does not match the superseded invocation's canonical packet/, "mismatch error recorded");
+
+  // ── K20-002: claimed-outbox drain contract. ──
+  // 4. Materialization + obligation completion + outbox event completion are
+  //    ONE transaction: a claimed event is completed only when the obligation
+  //    row reached `materialized`.
+  {
+    mkSubmission("sub_k20a", 1, digest("sub_k20a"));
+    mkHandoff("h_k20a", "route_main", 2, "sub_k20a", 1, "ready", digest("sub_k20a"));
+    mkSupersededInvocation("inv_k20a", "sub_k20a", routeOldEpoch, digest("sub_k20a"));
+    recordReplacementObligationWithDispatch(db, outbox, {
+      routeId: "route_main",
+      newRouteEpoch: 2,
+      workSessionId: "ws_k19",
+      supersededInvocationId: "inv_k20a",
+    });
+    const rK20a = drainReplacementObligations({ db, dispatchOutbox: outbox, reviewRoutes, pageSize: 10 });
+    assert.equal(rK20a.materialized, 1, "K20-002: claimed obligation materializes");
+    const rowK20a = db.sqlite.prepare(
+      "select status, materialized_invocation_id as m from reviewer_invocation_replacement_obligations where superseded_invocation_id = 'inv_k20a'",
+    ).get() as { status: string; m: string | null };
+    assert.equal(rowK20a.status, "materialized");
+    assert.ok(rowK20a.m);
+    const thisEvent = db.sqlite.prepare(`
+      select status from dispatch_outbox
+       where event_type = 'reviewer.replacement.ready'
+         and aggregate_id = (select id from reviewer_invocation_replacement_obligations where superseded_invocation_id = 'inv_k20a')
+    `).get() as { status: string };
+    assert.equal(thisEvent.status, "completed", "K20-002: materialized obligation's wake-up event completed transactionally");
+  }
+
+  // 5. Fenced claim lifecycle: a failed materialization releases (not
+  //    completes) its event for bounded retry; a blocked obligation completes
+  //    its event out of the retry stream.
+  {
+    mkSubmission("sub_k20b", 1, digest("sub_k20b"));
+    mkHandoff("h_k20b", "route_main", 2, "sub_k20b", 1, "ready", digest("DIFFERENT-k20b"));
+    mkSupersededInvocation("inv_k20b", "sub_k20b", routeOldEpoch, digest("sub_k20b"));
+    recordReplacementObligationWithDispatch(db, outbox, {
+      routeId: "route_main",
+      newRouteEpoch: 2,
+      workSessionId: "ws_k19",
+      supersededInvocationId: "inv_k20b",
+    });
+    const rK20b = drainReplacementObligations({ db, dispatchOutbox: outbox, reviewRoutes, pageSize: 10 });
+    assert.equal(rK20b.failed, 1, "K20-002: mismatch recorded as failure");
+    // Pending retry: the event was released back to `pending` for re-drive.
+    const retryEvent = db.sqlite.prepare(`
+      select status from dispatch_outbox
+       where event_type = 'reviewer.replacement.ready'
+         and aggregate_id = (select id from reviewer_invocation_replacement_obligations where superseded_invocation_id = 'inv_k20b')
+    `).get() as { status: string };
+    assert.equal(retryEvent.status, "pending", "K20-002: failed obligation's event released for retry");
+    // Exhaust the retry budget -> blocked -> event completed out of the stream.
+    for (let i = 0; i < 6; i++) {
+      drainReplacementObligations({ db, dispatchOutbox: outbox, reviewRoutes, pageSize: 10 });
+      // release() requeues with a 30s delay; force availability forward.
+      db.sqlite.prepare("update dispatch_outbox set available_at = datetime('now') where status = 'pending'").run();
+    }
+    const blockedRow = db.sqlite.prepare(
+      "select status from reviewer_invocation_replacement_obligations where superseded_invocation_id = 'inv_k20b'",
+    ).get() as { status: string };
+    assert.equal(blockedRow.status, "blocked", "K20-002: retry budget exhaustion blocks the obligation");
+    const blockedEvent = db.sqlite.prepare(`
+      select status from dispatch_outbox
+       where event_type = 'reviewer.replacement.ready'
+         and aggregate_id = (select id from reviewer_invocation_replacement_obligations where superseded_invocation_id = 'inv_k20b')
+    `).get() as { status: string };
+    assert.equal(blockedEvent.status, "completed", "K20-002: blocked obligation's event completed out of the retry stream");
+  }
 
   console.log("K19-005/K19-006 replacement handoff binding: all assertions passed");
 } finally {

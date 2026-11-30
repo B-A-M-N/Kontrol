@@ -38,6 +38,7 @@ import { createWorkSessionManager } from "../work-sessions.js";
 import { SqliteWorkspaceStore } from "../workspace-store.js";
 import { WorkspaceRegistry } from "../workspaces.js";
 import { createReviewerInvocationBroker } from "./broker.js";
+import { drainReplacementObligations } from "./replacement-materialization.js";
 import { createInvocationClaimService } from "./claim-service.js";
 import { ExternalReviewerEnrollmentStore } from "./enrollment-store.js";
 import {
@@ -150,7 +151,7 @@ try {
   const continuations = createContinuationManager(db);
   const agents = createAgentRegistryManager(db);
   const outbox = createDispatchOutbox(db);
-  const reviewRoutes = createReviewRouteStore(db);
+  const reviewRoutes = createReviewRouteStore(db, { dispatchOutbox: outbox });
   const enrollments = new ExternalReviewerEnrollmentStore(db);
   const invocations = new ReviewerInvocationStore(db);
   const obsStore = new ExternalExecutionObservationStore(db);
@@ -912,6 +913,354 @@ try {
       (e: unknown) => e instanceof QualificationEvidenceError && e.code === "webhook_dispatch_authority_stale",
       "R12-007: rotated webhook credential generation MUST reject old gen-1 dispatch evidence",
     );
+  }
+
+  // =========================================================================
+  // 5. K20-001: Cross-provider qualification — each round is claimed,
+  //    inspected, and settled through its OWN authenticated enrollment, and
+  //    the replacement transaction binds the EXACT route, invocation, and
+  //    superseded epoch. Single-provider bindings stay strict.
+  // =========================================================================
+  {
+    const enrA = enrollments.create({
+      ownerPrincipalId: "owner-r12",
+      reviewerPrincipalId: "rev-k20-a",
+      connectorIdentity: "chatgpt-k20-a",
+      provider: "chatgpt",
+      allowedWorkspaceIds: [ws.id],
+      transport: "scheduled_pull",
+      capabilities: ["claim_review", "inspect_snapshot", "submit_verdict"],
+    });
+    const enrB = enrollments.create({
+      ownerPrincipalId: "owner-r12",
+      reviewerPrincipalId: "rev-k20-b",
+      connectorIdentity: "gemini-k20-b",
+      provider: "gemini",
+      allowedWorkspaceIds: [ws.id],
+      transport: "scheduled_pull",
+      capabilities: ["claim_review", "inspect_snapshot", "submit_verdict"],
+    });
+
+    // Extend the two-round flow with per-round enrollment control: round 1
+    // claims under enrA, round 2 under enrB, with a real route replacement
+    // between them (epoch advance + owner-authorized takeover record).
+    const session = workSessions.create({
+      workspaceSessionId: ws.id,
+      submittedBy: "owner-r12",
+      title: "R12 K20 cross-provider",
+    });
+    const route = reviewRoutes.configure({
+      workSessionId: session.id,
+      ownerPrincipalId: "owner-r12",
+      ownerContextId: "owner-ctx-r12",
+      enabled: true,
+      mode: "isolated_invocation",
+      deliveryTransport: "manual",
+      reviewerTransport: "scheduled_pull",
+      invocationMode: "scheduled_pull",
+      contextPolicy: "isolated_invocation",
+      enrollmentId: enrA.id,
+      maxReviewRounds: 4,
+    });
+    const runId = `run_k20_${randomUUID()}`;
+    const execCanon = canonicalizeExecutionIdentity({ agentId: workerAgent.id, model: "codex-k20" })!;
+    const t0 = new Date().toISOString();
+    db.sqlite.prepare(`
+      insert into acp_runs (run_id, agent_name, agent_id, workspace_session_id, work_session_id, status, created_at)
+      values (?, ?, ?, ?, ?, 'running', ?)
+    `).run(runId, workerAgent.name, workerAgent.id, ws.id, session.id, t0);
+    db.sqlite.prepare(`
+      insert into acp_run_dispatch_attempts
+        (dispatch_idempotency_key, run_id, agent_id, attempt_number, status, execution_identity_json, execution_identity_sha256, execution_identity_source, created_at, updated_at)
+      values (?, ?, ?, 1, 'accepted', ?, ?, 'peer_acceptance', ?, ?)
+    `).run(`idem_${runId}_1`, runId, workerAgent.id, execCanon.identityJson, execCanon.identitySha256, t0, t0);
+
+    const reviewerConnFor = (enr: { id: string; reviewerPrincipalId: string; connectorIdentity: string }) => ({
+      authenticatedRole: "reviewer" as const,
+      authenticatedPrincipalId: enr.reviewerPrincipalId,
+      connectorIdentity: enr.connectorIdentity,
+      externalEnrollmentId: enr.id,
+      invocationReviewerCatalog: true,
+    });
+
+    mkdirSync(join(repoDir, "src"), { recursive: true });
+    const k20FilePath = `src/k20-${randomUUID().slice(0, 6)}.ts`;
+    writeFileSync(join(repoDir, k20FilePath), "export const k20 = 1;\n", "utf8");
+    const snap1 = await checkpoints.reviewChanges({ workspaceId: ws.id, root: ws.root, since: "workspace_open" });
+    const sub1 = await reviewWorkflow.submitForReview({
+      workSessionId: session.id,
+      diff: snap1.patch,
+      diffSha256: createHash("sha256").update(snap1.patch).digest("hex"),
+      snapshotKind: snap1.snapshotKind,
+      snapshotRef: snap1.snapshotRef,
+      changedFiles: snap1.files,
+      message: "K20 round 1",
+      producer: { runId, attemptNumber: 1, agentId: workerAgent.id, executionIdentitySha256: execCanon.identitySha256 },
+    });
+    const inv1K = invocations.listByWorkSession(session.id)[0]!;
+
+    const connA = reviewerConnFor(enrA);
+    const claim1K = claims.claim({
+      principalRole: "reviewer",
+      authenticatedPrincipalId: enrA.reviewerPrincipalId,
+      connectionContext: connA,
+      invocationId: inv1K.id,
+    });
+    assert.equal(claim1K.ok, true);
+    if (!claim1K.ok || !claim1K.invocation || !claim1K.fencingToken) throw new Error("k20 claim1");
+    const pkt1K = inspections.getPacket({
+      principalRole: "reviewer",
+      authenticatedPrincipalId: enrA.reviewerPrincipalId,
+      connectionContext: connA,
+      invocationId: claim1K.invocation.id,
+      fencingToken: claim1K.fencingToken,
+    });
+    assert.equal(pkt1K.ok, true);
+    if (!pkt1K.ok) throw new Error("k20 pkt1");
+    const s1K = await settlements.submitReviewVerdict({
+      principalRole: "reviewer",
+      authenticatedPrincipalId: enrA.reviewerPrincipalId,
+      connectionContext: connA,
+      invocationId: claim1K.invocation.id,
+      fencingToken: claim1K.fencingToken,
+      packetSha256: pkt1K.canonicalPacketSha256,
+      verdict: "changes_requested",
+      comments: "K20 update",
+      requiredActions: ["Update k20 to 2"],
+    });
+    assert.equal(s1K.ok, true);
+
+    // Continuation: delivered to the SAME worker run that produces submission 2.
+    const contK = continuations.claim("worker-k20", { sessionId: session.id });
+    assert.ok(contK);
+    assert.equal(
+      continuations.markDelivered({ id: contK.id, expectedStatus: "claimed", claimOwner: "worker-k20", targetRunId: runId }),
+      true,
+    );
+    continuations.markCompleted(contK.id);
+
+    writeFileSync(join(repoDir, k20FilePath), "export const k20 = 2;\n", "utf8");
+    const snap2 = await checkpoints.reviewChanges({ workspaceId: ws.id, root: ws.root, since: "workspace_open" });
+    const sub2 = await reviewWorkflow.submitForReview({
+      workSessionId: session.id,
+      diff: snap2.patch,
+      diffSha256: createHash("sha256").update(snap2.patch).digest("hex"),
+      snapshotKind: snap2.snapshotKind,
+      snapshotRef: snap2.snapshotRef,
+      changedFiles: snap2.files,
+      message: "K20 round 2",
+      producer: { runId, attemptNumber: 1, agentId: workerAgent.id, executionIdentitySha256: execCanon.identitySha256 },
+    });
+    const inv2Epoch1 = invocations.listByWorkSession(session.id).find((i) => i.submissionId === sub2.submissionId)!;
+
+    // Round 2 pickup under provider A, left IN-FLIGHT (picked_up) so the
+    // provider replacement must disposition it via the operator takeover.
+    const claim2A = claims.claim({
+      principalRole: "reviewer",
+      authenticatedPrincipalId: enrA.reviewerPrincipalId,
+      connectionContext: connA,
+      invocationId: inv2Epoch1.id,
+    });
+    assert.equal(claim2A.ok, true, `K20: in-flight round-2 claim under provider A: ${JSON.stringify(claim2A).slice(0, 200)}`);
+    if (!claim2A.ok || !claim2A.invocation) throw new Error("k20 claim2A");
+
+    // Authorized route replacement WHILE round 2 is in flight under provider A:
+    // supersede the epoch-1 route with a NEW epoch bound to enrollment B,
+    // recording the operator takeover for the displaced execution.
+    const replaced = reviewRoutes.configure({
+      workSessionId: session.id,
+      ownerPrincipalId: "owner-r12",
+      ownerContextId: "owner-ctx-r12",
+      enabled: true,
+      mode: "isolated_invocation",
+      deliveryTransport: "manual",
+      reviewerTransport: "scheduled_pull",
+      invocationMode: "scheduled_pull",
+      contextPolicy: "isolated_invocation",
+      enrollmentId: enrB.id,
+      maxReviewRounds: 4,
+      operatorTakeover: {
+        disposition: "Round-2 execution in flight under provider A; replacing route to provider B for the cross-provider round.",
+        authorizedByPrincipalId: "owner-r12",
+      },
+    });
+    assert.equal(replaced.routeEpoch > route.routeEpoch, true, "K20: replacement must advance the route epoch");
+
+    // K19-007/K18-009: the replacement obligation written inside the route
+    // replacement transaction materializes submission 2 under the NEW epoch
+    // and enrollment B through the canonical drain service.
+    const drainK = drainReplacementObligations({ db, dispatchOutbox: outbox, reviewRoutes, pageSize: 10 });
+    assert.equal(drainK.materialized >= 1, true, `K20: replacement obligation must materialize (drained ${drainK.examined})`);
+
+    const inv2K = invocations.listByWorkSession(session.id).find((i) => i.submissionId === sub2.submissionId && i.state !== "superseded")!;
+    assert.equal(inv2K.routeEpoch, replaced.routeEpoch, "K20: round-2 invocation must run at the replacement epoch");
+    assert.equal(inv2K.enrollmentId, enrB.id, "K20: round-2 invocation must be bound to the second enrollment");
+    const connB = reviewerConnFor(enrB);
+    const claim2K = claims.claim({
+      principalRole: "reviewer",
+      authenticatedPrincipalId: enrB.reviewerPrincipalId,
+      connectionContext: connB,
+      invocationId: inv2K.id,
+    });
+    assert.equal(claim2K.ok, true, `K20: claim2 must succeed: ${claim2K.ok ? "ok" : JSON.stringify(claim2K).slice(0, 300)}`);
+    if (!claim2K.ok || !claim2K.invocation || !claim2K.fencingToken || !claim2K.snapshotRef) throw new Error("k20 claim2");
+    const pkt2K = inspections.getPacket({
+      principalRole: "reviewer",
+      authenticatedPrincipalId: enrB.reviewerPrincipalId,
+      connectionContext: connB,
+      invocationId: claim2K.invocation.id,
+      fencingToken: claim2K.fencingToken,
+    });
+    assert.equal(pkt2K.ok, true);
+    if (!pkt2K.ok) throw new Error("k20 pkt2");
+    // Approve verdicts require every required snapshot file to have been
+    // read under the current claim (same rule as the round-2 flow above).
+    const k20RequiredPaths = JSON.parse(inv2K.inspectionManifestJson ?? "{\"requirements\":[]}").requirements
+      .filter((r: { kind: string }) => r.kind === "snapshot_file")
+      .map((r: { relativePath: string }) => r.relativePath);
+    for (const rel of k20RequiredPaths) {
+      const fr = await inspections.readSnapshotFile({
+        principalRole: "reviewer",
+        authenticatedPrincipalId: enrB.reviewerPrincipalId,
+        connectionContext: connB,
+        invocationId: claim2K.invocation.id,
+        fencingToken: claim2K.fencingToken,
+        snapshotRef: claim2K.snapshotRef,
+        relativePath: rel,
+      });
+      assert.equal(fr.ok, true, `K20: snapshot read for ${rel} must succeed`);
+    }
+    const s2K = await settlements.submitReviewVerdict({
+      principalRole: "reviewer",
+      authenticatedPrincipalId: enrB.reviewerPrincipalId,
+      connectionContext: connB,
+      invocationId: claim2K.invocation.id,
+      fencingToken: claim2K.fencingToken,
+      packetSha256: pkt2K.canonicalPacketSha256,
+      verdict: "approve",
+      comments: "K20 approved",
+    });
+    assert.equal(s2K.ok, true, `K20: settlement2 must succeed: ${s2K.ok ? "ok" : JSON.stringify(s2K).slice(0, 300)}`);
+
+    const inv1KLive = invocations.get(claim1K.invocation.id)!;
+    const inv2KLive = invocations.get(claim2K.invocation.id)!;
+    const obs1K = obsStore.recordOperatorControlledObservation({
+      qualificationWindowId: depA,
+      invocationId: inv1KLive.id,
+      authenticatedObserverId: "owner-r12",
+      observedExecutionStartedAt: inv1KLive.pickedUpAt!,
+      stateDir,
+      expectedBuildId: buildId,
+      expectedCandidateContentSha256: digestA,
+    });
+    const obs2K = obsStore.recordOperatorControlledObservation({
+      qualificationWindowId: depA,
+      invocationId: inv2KLive.id,
+      authenticatedObserverId: "owner-r12",
+      observedExecutionStartedAt: inv2KLive.pickedUpAt!,
+      stateDir,
+      expectedBuildId: buildId,
+      expectedCandidateContentSha256: digestA,
+    });
+
+    const enrAGen = enrollments.get(enrA.id)!.generation;
+    const enrBGen = enrollments.get(enrB.id)!.generation;
+    const k20Evidence: Record<string, unknown> = {
+      enrollmentId: enrA.id,
+      enrollmentGeneration: enrAGen,
+      secondEnrollmentId: enrB.id,
+      secondEnrollmentGeneration: enrBGen,
+      transport: "scheduled_pull",
+      firstInvocationId: inv1KLive.id,
+      firstSubmissionId: sub1.submissionId,
+      firstSettlementReceiptId: inv1KLive.id,
+      secondInvocationId: inv2KLive.id,
+      secondSubmissionId: sub2.submissionId,
+      secondSettlementReceiptId: inv2KLive.id,
+      workerExecutionIdentities: [
+        {
+          submissionId: sub1.submissionId,
+          runId,
+          attemptNumber: 1,
+          agentId: workerAgent.id,
+          executionIdentitySha256: execCanon.identitySha256,
+          identitySource: "peer_acceptance",
+        },
+        {
+          submissionId: sub2.submissionId,
+          runId,
+          attemptNumber: 1,
+          agentId: workerAgent.id,
+          executionIdentitySha256: execCanon.identitySha256,
+          identitySource: "peer_acceptance",
+        },
+      ],
+      browserAutomationUsed: false,
+      executionOriginEvidence: { observationReceiptIds: [obs1K.id, obs2K.id] },
+    };
+
+    // Locate the durable takeover record written by the route replacement for
+    // the in-flight invocation displaced by the provider switch.
+    const takeoverRow = db.sqlite.prepare(
+      "select id from review_route_takeovers where route_id = ? and superseded_route_epoch = ? and invocation_id = ? limit 1",
+    ).get(route.id, route.routeEpoch, inv2Epoch1.id) as { id?: string } | undefined;
+    assert.ok(takeoverRow?.id, "K20: route replacement must durably record the takeover for the affected invocation");
+
+    k20Evidence.crossProviderReplacement = {
+      replacementTransactionId: takeoverRow.id,
+      round1Provider: `scheduled_pull:${enrA.id}`,
+      round2Provider: `scheduled_pull:${enrB.id}`,
+    } as Record<string, unknown>;
+
+    // POSITIVE: cross-provider evidence with two distinct enrollments and the
+    // exact route/epoch/invocation-bound replacement transaction verifies.
+    const k20Ok = verifyExternalReviewerRoundTripEvidenceInDb(db.sqlite, k20Evidence, {
+      expectedBuildId: buildId,
+      expectedCandidateContentSha256: digestA,
+      stateDir,
+      executionMode: "deployment_qualification",
+    });
+    assert.equal(k20Ok.ok, true, `K20-001 positive: cross-provider evidence MUST verify: ${k20Ok.ok ? "" : `${k20Ok.code}: ${k20Ok.reason}`}`);
+
+    // NEGATIVE 1: same enrollment for both rounds -> distinct-enrollments check.
+    const sameEnr = { ...k20Evidence, secondEnrollmentId: enrA.id, secondEnrollmentGeneration: enrAGen };
+    const sameEnrRes = verifyExternalReviewerRoundTripEvidenceInDb(db.sqlite, sameEnr, {
+      expectedBuildId: buildId, expectedCandidateContentSha256: digestA, stateDir, executionMode: "deployment_qualification",
+    });
+    assert.equal(sameEnrRes.ok, false);
+    if (!sameEnrRes.ok) assert.equal(sameEnrRes.code, "cross_provider_enrollments_identical", "K20: identical enrollments must be rejected");
+
+    // NEGATIVE 2: replacement transaction from a different route -> route binding.
+    const wrongRouteEv = {
+      ...k20Evidence,
+      crossProviderReplacement: {
+        ...(k20Evidence.crossProviderReplacement as Record<string, unknown>),
+        replacementTransactionId: "rrt_nonexistent_k20",
+      },
+    };
+    const wrongRouteRes = verifyExternalReviewerRoundTripEvidenceInDb(db.sqlite, wrongRouteEv, {
+      expectedBuildId: buildId, expectedCandidateContentSha256: digestA, stateDir, executionMode: "deployment_qualification",
+    });
+    assert.equal(wrongRouteRes.ok, false, `K20: unauthorized replacement must be rejected: ${JSON.stringify(wrongRouteRes).slice(0, 300)}`);
+    if (!wrongRouteRes.ok) assert.equal(wrongRouteRes.code, "cross_provider_replacement_unauthorized", "K20: unauthorized replacement transaction must be rejected");
+
+    // NEGATIVE 3: secondEnrollmentId WITHOUT a cross-provider block is invalid
+    // for ordinary qualification (strict same-enrollment preserved).
+    const noBlockEv = { ...k20Evidence };
+    delete noBlockEv.crossProviderReplacement;
+    const noBlockRes = verifyExternalReviewerRoundTripEvidenceInDb(db.sqlite, noBlockEv, {
+      expectedBuildId: buildId, expectedCandidateContentSha256: digestA, stateDir, executionMode: "deployment_qualification",
+    });
+    assert.equal(noBlockRes.ok, false);
+    if (!noBlockRes.ok) assert.equal(noBlockRes.code, "second_enrollment_requires_cross_provider", "K20: second enrollment without cross-provider block must be rejected");
+
+    // NEGATIVE 4: wrong second enrollment generation — durable enrollment
+    // resolution fails closed.
+    const swappedRes = verifyExternalReviewerRoundTripEvidenceInDb(db.sqlite, { ...k20Evidence, secondEnrollmentId: enrB.id, secondEnrollmentGeneration: enrBGen + 100 }, {
+      expectedBuildId: buildId, expectedCandidateContentSha256: digestA, stateDir, executionMode: "deployment_qualification",
+    });
+    assert.equal(swappedRes.ok, false);
+    if (!swappedRes.ok) assert.equal(swappedRes.code, "second_enrollment_not_active_or_generation_mismatch", "K20: wrong second enrollment generation must be rejected");
   }
 
   db.close();

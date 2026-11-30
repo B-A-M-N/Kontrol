@@ -1459,6 +1459,22 @@ export async function executeExternalReviewerQualification(
   if (!enrollmentId) {
     throw new Error("kontrol qualify external-reviewer requires --enrollment-id <id>");
   }
+  // K20-001: cross-provider qualification scenario. The second round is
+  // claimed and settled through a SECOND, genuinely distinct authenticated
+  // reviewer enrollment (its own provider installation) under an authorized
+  // route replacement. Omitted = ordinary single-provider qualification.
+  const secondEnrollmentId = flagValue(args, "--second-enrollment-id")?.trim();
+  const secondEnrollmentGeneration = flagValue(args, "--second-enrollment-generation")
+    ? Number(flagValue(args, "--second-enrollment-generation"))
+    : undefined;
+  const replacementTransactionId = flagValue(args, "--replacement-transaction-id")?.trim();
+  const round1Provider = flagValue(args, "--round1-provider")?.trim();
+  const round2Provider = flagValue(args, "--round2-provider")?.trim();
+  if (Boolean(secondEnrollmentId) !== Boolean(replacementTransactionId)) {
+    throw new Error(
+      "cross-provider qualification requires BOTH --second-enrollment-id and --replacement-transaction-id (the authorized route replacement), or neither for single-provider qualification",
+    );
+  }
   const resumeId = flagValue(args, "--resume")?.trim();
   const reconcileMissingJournal = args.includes("--reconcile-missing-journal");
   const agentName = flagValue(args, "--agent")?.trim() ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT ?? "hermes-agent";
@@ -1950,6 +1966,18 @@ export async function executeExternalReviewerQualification(
         };
       }
 
+      // K20-001: resolve the second enrollment's authoritative generation
+      // from durable state when not supplied explicitly.
+      const readEnrollmentGeneration = (sqlite: SqliteQueryLike, id: string): number => {
+        const row = sqlite.prepare(
+          "select generation from external_reviewer_enrollments where id = ? limit 1",
+        ).get(id) as { generation?: number } | undefined;
+        if (!row || typeof row.generation !== "number" || row.generation < 1) {
+          throw new Error(`Second enrollment "${id}" not found or has no valid generation`);
+        }
+        return row.generation;
+      };
+
       const loadSubProvenance = (subId: string) => {
         const row = db.sqlite.prepare(`
           select s.id as submissionId,
@@ -1983,6 +2011,22 @@ export async function executeExternalReviewerQualification(
           loadSubProvenance(inv2.submissionId!),
         ],
         browserAutomationUsed: false,
+        // K20-001: per-round enrollment identity for the cross-provider
+        // scenario — the second round's claim/settlement is bound to its OWN
+        // authenticated enrollment resolved from durable state, never
+        // inherited from the primary.
+        ...(secondEnrollmentId ? {
+          secondEnrollmentId,
+          secondEnrollmentGeneration: secondEnrollmentGeneration
+            ?? readEnrollmentGeneration(db.sqlite, secondEnrollmentId),
+        } : {}),
+        ...(replacementTransactionId ? {
+          crossProviderReplacement: {
+            replacementTransactionId,
+            round1Provider: round1Provider ?? `${preflight.transport}:${enrollmentId}`,
+            round2Provider: round2Provider ?? `${preflight.transport}:${secondEnrollmentId}`,
+          },
+        } : {}),
         executionOriginEvidence: {
           observationReceiptIds: observations.observationIds,
         },

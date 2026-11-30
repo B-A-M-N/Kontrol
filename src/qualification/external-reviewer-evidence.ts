@@ -84,16 +84,54 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
   const enrollmentId = String(evidence.enrollmentId ?? "").trim();
   const enrollmentGeneration = Number(evidence.enrollmentGeneration ?? 0);
   const transport = String(evidence.transport ?? "").trim();
-  const enr = sqlite.prepare(
-    "select id, generation, transport, status, reviewer_principal_id as reviewerPrincipalId, connector_identity as connectorIdentity from external_reviewer_enrollments where id = ? limit 1",
-  ).get(enrollmentId) as {
+
+  // K20-001: cross-provider qualification resolves EACH round against its OWN
+  // authenticated enrollment + generation. `secondEnrollmentId` is only
+  // honored for the cross-provider scenario (a `crossProviderReplacement`
+  // block must be present) and must be distinct from the primary enrollment;
+  // single-provider qualification keeps the strict same-enrollment binding.
+  const crossProviderPrecheck = evidence.crossProviderReplacement as Record<string, unknown> | undefined;
+  const hasCrossProviderBlock = Boolean(
+    crossProviderPrecheck
+    && typeof crossProviderPrecheck === "object"
+    && typeof crossProviderPrecheck.replacementTransactionId === "string"
+    && crossProviderPrecheck.replacementTransactionId.trim().length > 0,
+  );
+  const rawSecondEnrollmentId = String(evidence.secondEnrollmentId ?? "").trim();
+  const rawSecondEnrollmentGeneration = Number(evidence.secondEnrollmentGeneration ?? 0);
+  if (rawSecondEnrollmentId && !hasCrossProviderBlock) {
+    return {
+      ok: false,
+      code: "second_enrollment_requires_cross_provider",
+      reason: "secondEnrollmentId/secondEnrollmentGeneration are only valid for crossProviderReplacement evidence; single-provider qualification binds both rounds to the primary enrollment.",
+    };
+  }
+  const secondEnrollmentId = hasCrossProviderBlock && rawSecondEnrollmentId ? rawSecondEnrollmentId : enrollmentId;
+  const secondEnrollmentGeneration = hasCrossProviderBlock && rawSecondEnrollmentId
+    ? rawSecondEnrollmentGeneration
+    : enrollmentGeneration;
+  if (hasCrossProviderBlock && rawSecondEnrollmentId && secondEnrollmentId === enrollmentId) {
+    return {
+      ok: false,
+      code: "cross_provider_enrollments_identical",
+      reason: "crossProviderReplacement requires two DISTINCT authenticated reviewer enrollments; secondEnrollmentId equals the primary enrollmentId.",
+    };
+  }
+
+  type EnrRow = {
     id?: string;
     generation?: number;
     transport?: string;
     status?: string;
     reviewerPrincipalId?: string | null;
     connectorIdentity?: string | null;
-  } | undefined;
+  };
+  const loadEnrollment = (id: string, generation: number): EnrRow | undefined => {
+    return sqlite.prepare(
+      "select id, generation, transport, status, reviewer_principal_id as reviewerPrincipalId, connector_identity as connectorIdentity from external_reviewer_enrollments where id = ? limit 1",
+    ).get(id) as EnrRow | undefined;
+  };
+  const enr = loadEnrollment(enrollmentId, enrollmentGeneration);
   if (!enr?.id || enr.status !== "active" || enr.generation !== enrollmentGeneration) {
     return {
       ok: false,
@@ -106,6 +144,23 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       ok: false,
       code: "enrollment_transport_mismatch",
       reason: `Enrollment transport "${enr.transport}" does not match evidence transport "${transport}".`,
+    };
+  }
+  const enr2 = secondEnrollmentId === enrollmentId
+    ? enr
+    : loadEnrollment(secondEnrollmentId, secondEnrollmentGeneration);
+  if (secondEnrollmentId !== enrollmentId && (!enr2?.id || enr2.status !== "active" || enr2.generation !== secondEnrollmentGeneration)) {
+    return {
+      ok: false,
+      code: "second_enrollment_not_active_or_generation_mismatch",
+      reason: `Authoritative second enrollment "${secondEnrollmentId}" (gen=${secondEnrollmentGeneration}) not found or not active.`,
+    };
+  }
+  if (enr2!.transport !== transport) {
+    return {
+      ok: false,
+      code: "second_enrollment_transport_mismatch",
+      reason: `Second enrollment transport "${enr2!.transport}" does not match evidence transport "${transport}"; provider interchangeability requires the same transport contract.`,
     };
   }
 
@@ -180,7 +235,12 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     createdAt?: string;
   };
 
-  const loadRound = (invId: string, subId: string, expectedVerdict: "changes_requested" | "approve") => {
+  // K20-001: each round is resolved and verified against its OWN enrollment
+  // and generation — claim identity, inspection receipt, canonical settlement,
+  // and observation principal binding are all per-round. Round 1 uses the
+  // primary enrollment; round 2 uses `secondEnrollment*` (equal to the
+  // primary for ordinary same-provider qualification).
+  const loadRound = (invId: string, subId: string, roundEnrollmentId: string, roundEnrollmentGeneration: number, roundEnr: EnrRow, expectedVerdict: "changes_requested" | "approve") => {
     const inv = sqlite.prepare(`
       select id,
              work_session_id as workSessionId,
@@ -204,15 +264,15 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       !inv?.id
       || inv.state !== "settled"
       || inv.submissionId !== subId
-      || inv.claimedByEnrollmentId !== enrollmentId
-      || inv.claimedEnrollmentGeneration !== enrollmentGeneration
+      || inv.claimedByEnrollmentId !== roundEnrollmentId
+      || inv.claimedEnrollmentGeneration !== roundEnrollmentGeneration
       || !inv.claimGeneration
       || inv.claimGeneration < 1
     ) {
       return {
         ok: false as const,
         code: "invocation_mismatch",
-        reason: `Persisted settled invocation "${invId}" does not match submission "${subId}" and enrollment "${enrollmentId}" (gen=${enrollmentGeneration}).`,
+        reason: `Persisted settled invocation "${invId}" does not match submission "${subId}" and enrollment "${roundEnrollmentId}" (gen=${roundEnrollmentGeneration}).`,
       };
     }
 
@@ -236,14 +296,14 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       };
     }
     if (
-      rec.enrollmentId !== enrollmentId
-      || rec.enrollmentGeneration !== enrollmentGeneration
+      rec.enrollmentId !== roundEnrollmentId
+      || rec.enrollmentGeneration !== roundEnrollmentGeneration
       || rec.submissionId !== subId
     ) {
       return {
         ok: false as const,
         code: "canonical_settlement_mismatch",
-        reason: `Persisted settlement for "${invId}" does not match enrollment "${enrollmentId}" (gen=${enrollmentGeneration}) and submission "${subId}".`,
+        reason: `Persisted settlement for "${invId}" does not match enrollment "${roundEnrollmentId}" (gen=${roundEnrollmentGeneration}) and submission "${subId}".`,
       };
     }
     if (rec.verdict !== expectedVerdict) {
@@ -311,21 +371,21 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
          and omitted = 0
          and incomplete = 0
        limit 1
-    `).get(inv.id, inv.claimGeneration, enrollmentId, enrollmentGeneration) as { id?: string } | undefined;
+    `).get(inv.id, inv.claimGeneration, roundEnrollmentId, roundEnrollmentGeneration) as { id?: string } | undefined;
     if (!insp?.id) {
       return {
         ok: false as const,
         code: "inspection_receipt_missing",
-        reason: `No valid server-observed packet inspection receipt found for invocation "${inv.id}" (claimGen=${inv.claimGeneration}).`,
+        reason: `No valid server-observed packet inspection receipt found for invocation "${inv.id}" (claimGen=${inv.claimGeneration}, enrollment="${roundEnrollmentId}").`,
       };
     }
 
     return { ok: true as const, inv, rec, sub };
   };
 
-  const round1 = loadRound(firstInvId, firstSubId, "changes_requested");
+  const round1 = loadRound(firstInvId, firstSubId, enrollmentId, enrollmentGeneration, enr, "changes_requested");
   if (!round1.ok) return round1;
-  const round2 = loadRound(secondInvId, secondSubId, "approve");
+  const round2 = loadRound(secondInvId, secondSubId, secondEnrollmentId, secondEnrollmentGeneration, enr2!, "approve");
   if (!round2.ok) return round2;
 
   const workSessionId = round1.inv.workSessionId!;
@@ -556,6 +616,8 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
   }
   const verifiedProtocol = protocol1;
   let verifiedSubscriptionId: string | undefined;
+  // K20-004: causal event-triggered pickup projection (mcp_events only).
+  let eventTriggeredPickup = false;
   if (transport === "mcp_events") {
     const dlvRows1 = (sqlite.prepare(`
       select subscription_id as subscriptionId, created_at as createdAt
@@ -622,6 +684,31 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       };
     }
     verifiedSubscriptionId = chosen.sid;
+
+    // K20-004: establish the CAUSAL chain for event-triggered pickup — an
+    // accepted event delivery to each invocation must PRECEDE the invocation's
+    // authenticated claim (picked_up_at), and both rounds must carry accepted
+    // deliveries on the verified subscription. Configured invocation mode
+    // alone never proves an event actually triggered the pickup.
+    {
+      const deliveryMs1 = Date.parse(chosen.dlv1At);
+      const deliveryMs2 = Date.parse(chosen.dlv2At);
+      const claimMs1 = Date.parse(round1.inv.pickedUpAt ?? "");
+      const claimMs2 = Date.parse(round2.inv.pickedUpAt ?? "");
+      const causal =
+        Number.isFinite(deliveryMs1) && Number.isFinite(deliveryMs2)
+        && Number.isFinite(claimMs1) && Number.isFinite(claimMs2)
+        && deliveryMs1 <= claimMs1
+        && deliveryMs2 <= claimMs2;
+      if (!causal) {
+        return {
+          ok: false,
+          code: "event_triggered_pickup_unverified",
+          reason: `MCP Events qualification requires accepted event deliveries on subscription "${chosen.sid}" to PRECEDE each round's authenticated claim (delivery1<=claim1, delivery2<=claim2); the persisted timestamps do not establish that an event actually triggered the pickup.`,
+        };
+      }
+      eventTriggeredPickup = true;
+    }
   }
 
   // K18-020/K19-010: verification SCENARIO selection. A receipt carrying
@@ -636,6 +723,58 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     && typeof crossProvider.replacementTransactionId === "string"
     && crossProvider.replacementTransactionId.trim().length > 0,
   );
+
+  // K20-001: the authorized replacement transaction binding applies to EVERY
+  // transport — for scheduled_pull the enrollment identity IS the
+  // installation, but the provider replacement itself must still be
+  // durably owner-authorized and bound to the exact route/epoch.
+  if (isCrossProviderScenario) {
+    const replacementTxIdPre = String(crossProvider?.replacementTransactionId ?? "").trim();
+    const takeoverPre = sqlite.prepare(`
+      select id, route_id as routeId, superseded_route_epoch as supersededEpoch, invocation_id as invocationId, disposition
+        from review_route_takeovers
+       where id = ? limit 1
+    `).get(replacementTxIdPre) as { id?: string; routeId?: string; supersededEpoch?: number; invocationId?: string; disposition?: string } | undefined;
+    if (!takeoverPre?.id) {
+      return {
+        ok: false,
+        code: "cross_provider_replacement_unauthorized",
+        reason: `crossProviderReplacement.replacementTransactionId "${replacementTxIdPre}" has no durable review_route_takeovers record; provider replacement was not owner-authorized.`,
+      };
+    }
+    if (!takeoverPre.disposition || takeoverPre.disposition.trim().length === 0) {
+      return {
+        ok: false,
+        code: "cross_provider_replacement_disposition_missing",
+        reason: `replacement transaction "${replacementTxIdPre}" has no recorded operator disposition.`,
+      };
+    }
+    if (takeoverPre.routeId !== routeId) {
+      return {
+        ok: false,
+        code: "cross_provider_replacement_route_mismatch",
+        reason: `replacement transaction "${replacementTxIdPre}" authorizes route "${takeoverPre.routeId}", not the qualified route "${routeId}".`,
+      };
+    }
+    if (typeof takeoverPre.supersededEpoch === "number" && typeof round1.inv.routeEpoch === "number"
+      && takeoverPre.supersededEpoch !== round1.inv.routeEpoch) {
+      return {
+        ok: false,
+        code: "cross_provider_replacement_epoch_mismatch",
+        reason: `replacement transaction "${replacementTxIdPre}" superseded route epoch ${takeoverPre.supersededEpoch}, but the first-round invocation ran at epoch ${round1.inv.routeEpoch}.`,
+      };
+    }
+    const takeoverInvocationPre = sqlite.prepare(
+      "select id from reviewer_invocations where id = ? and route_id = ? and route_epoch = ? limit 1",
+    ).get(takeoverPre.invocationId, takeoverPre.routeId, takeoverPre.supersededEpoch) as { id?: string } | undefined;
+    if (!takeoverInvocationPre?.id) {
+      return {
+        ok: false,
+        code: "cross_provider_replacement_invocation_mismatch",
+        reason: `replacement transaction "${replacementTxIdPre}" dispositioned invocation "${takeoverPre.invocationId}", which does not exist on route "${takeoverPre.routeId}" at epoch ${takeoverPre.supersededEpoch}.`,
+      };
+    }
+  }
 
   // K18-020: EVERY INSTALLED transport's receipt binds the exact provider
   // installation — the accepted dispatch attempts' authority identity
@@ -712,10 +851,10 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       }
       const replacementTxId = String(crossProvider?.replacementTransactionId ?? "").trim();
       const takeover = sqlite.prepare(`
-        select id, route_id as routeId, superseded_route_epoch as supersededEpoch, disposition
+        select id, route_id as routeId, superseded_route_epoch as supersededEpoch, invocation_id as invocationId, disposition
           from review_route_takeovers
          where id = ? limit 1
-      `).get(replacementTxId) as { id?: string; routeId?: string; supersededEpoch?: number; disposition?: string } | undefined;
+      `).get(replacementTxId) as { id?: string; routeId?: string; supersededEpoch?: number; invocationId?: string; disposition?: string } | undefined;
       if (!takeover?.id) {
         return {
           ok: false,
@@ -728,6 +867,37 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
           ok: false,
           code: "cross_provider_replacement_disposition_missing",
           reason: `replacement transaction "${replacementTxId}" has no recorded operator disposition.`,
+        };
+      }
+      // K20-001: the replacement transaction must bind the EXACT affected
+      // route and the superseded epoch — a takeover record from a different
+      // route never authorizes this invocation's replacement. The takeover's
+      // dispositioned invocation must have actually run on that route at that
+      // epoch (it may be a later in-flight round invocation, not necessarily
+      // the settled first round).
+      if (takeover.routeId !== routeId) {
+        return {
+          ok: false,
+          code: "cross_provider_replacement_route_mismatch",
+          reason: `replacement transaction "${replacementTxId}" authorizes route "${takeover.routeId}", not the qualified route "${routeId}".`,
+        };
+      }
+      if (typeof takeover.supersededEpoch === "number" && typeof round1.inv.routeEpoch === "number"
+        && takeover.supersededEpoch !== round1.inv.routeEpoch) {
+        return {
+          ok: false,
+          code: "cross_provider_replacement_epoch_mismatch",
+          reason: `replacement transaction "${replacementTxId}" superseded route epoch ${takeover.supersededEpoch}, but the first-round invocation ran at epoch ${round1.inv.routeEpoch}.`,
+        };
+      }
+      const takeoverInvocation = sqlite.prepare(
+        "select id from reviewer_invocations where id = ? and route_id = ? and route_epoch = ? limit 1",
+      ).get(takeover.invocationId, takeover.routeId, takeover.supersededEpoch) as { id?: string } | undefined;
+      if (!takeoverInvocation?.id) {
+        return {
+          ok: false,
+          code: "cross_provider_replacement_invocation_mismatch",
+          reason: `replacement transaction "${replacementTxId}" dispositioned invocation "${takeover.invocationId}", which does not exist on route "${takeover.routeId}" at epoch ${takeover.supersededEpoch}.`,
         };
       }
       // Both installations must be attributed for adapter-backed transports.
@@ -795,7 +965,15 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       authoritySnapshotJson?: string | null;
       authoritySnapshotSha256?: string | null;
     };
-    const loadAcceptedWebhookAttempt = (inv: InvRow): WebhookAttemptRow | undefined => {
+    // K20-001: each round's authority snapshot must bind ITS OWN enrollment
+    // and generation. The snapshot equality requirements (invocationId,
+    // enrollmentId, enrollmentGeneration, routeEpoch, transportConfigId,
+    // transportConfigRevision, credentialRefId, credentialGeneration) are
+    // verified against the per-round enrollment; the two rounds must each be
+    // internally complete and consistent. Cross-provider qualification may
+    // resolve to different transport configs; single-provider keeps the
+    // strict same-installation equality below.
+    const loadAcceptedWebhookAttempt = (inv: InvRow, roundEnrollmentId: string, roundEnrollmentGeneration: number): WebhookAttemptRow | undefined => {
       const row = sqlite.prepare(`
         select id,
                enrollment_generation as enrollmentGeneration,
@@ -826,7 +1004,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       }
       const computedSha = createHash("sha256").update(row.authoritySnapshotJson).digest("hex");
       if (computedSha !== row.authoritySnapshotSha256) return undefined;
-      if (row.enrollmentGeneration !== enrollmentGeneration) return undefined;
+      if (row.enrollmentGeneration !== roundEnrollmentGeneration) return undefined;
       if (row.routeEpoch !== inv.routeEpoch) return undefined;
       let snap: Record<string, unknown>;
       try {
@@ -838,8 +1016,8 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       }
       if (
         snap.invocationId !== inv.id
-        || snap.enrollmentId !== enrollmentId
-        || snap.enrollmentGeneration !== enrollmentGeneration
+        || snap.enrollmentId !== roundEnrollmentId
+        || snap.enrollmentGeneration !== roundEnrollmentGeneration
         || snap.routeEpoch !== inv.routeEpoch
         || snap.transportConfigId !== row.transportConfigId
         || snap.transportConfigRevision !== row.transportConfigRevision
@@ -850,20 +1028,26 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       }
       return row;
     };
-    const wh1 = loadAcceptedWebhookAttempt(round1.inv);
-    const wh2 = loadAcceptedWebhookAttempt(round2.inv);
-    if (
-      !wh1
-      || !wh2
-      || wh1.transportConfigId !== wh2.transportConfigId
-      || wh1.transportConfigRevision !== wh2.transportConfigRevision
-      || wh1.credentialRefId !== wh2.credentialRefId
-      || wh1.credentialGeneration !== wh2.credentialGeneration
-    ) {
+    const wh1 = loadAcceptedWebhookAttempt(round1.inv, enrollmentId, enrollmentGeneration);
+    const wh2 = loadAcceptedWebhookAttempt(round2.inv, secondEnrollmentId, secondEnrollmentGeneration);
+    if (!wh1 || !wh2) {
       return {
         ok: false,
         code: "webhook_dispatch_authority_unverified",
-        reason: "HTTPS webhook qualification requires verified accepted dispatch authority snapshots with matching transportConfigId, transportConfigRevision, credentialRefId, and credentialGeneration across both rounds.",
+        reason: "HTTPS webhook qualification requires a complete, hash-verified accepted dispatch authority snapshot for BOTH rounds, each bound to its own enrollment and generation.",
+      };
+    }
+    const sameInstallation = wh1.transportConfigId === wh2.transportConfigId
+      && wh1.transportConfigRevision === wh2.transportConfigRevision
+      && wh1.credentialRefId === wh2.credentialRefId
+      && wh1.credentialGeneration === wh2.credentialGeneration;
+    // Cross-provider rounds may resolve to distinct installations; single-
+    // provider qualification keeps the strict same-installation binding.
+    if (!isCrossProviderScenario && !sameInstallation) {
+      return {
+        ok: false,
+        code: "webhook_dispatch_authority_unverified",
+        reason: "HTTPS webhook qualification requires matching transportConfigId, transportConfigRevision, credentialRefId, and credentialGeneration across both rounds.",
       };
     }
     verifiedTransportConfigId = wh1.transportConfigId!;
@@ -893,6 +1077,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       transport,
       protocol: verifiedProtocol,
       ...(verifiedSubscriptionId ? { subscriptionId: verifiedSubscriptionId } : {}),
+      ...(eventTriggeredPickup ? { eventTriggeredPickup: true } : {}),
       executionOriginStatus: "unverified",
       evidenceStage: hasProviderId ? "external_execution_identified" : "canonical_settlement_observed",
       observationReceiptIds: [],
@@ -917,7 +1102,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     observationKind?: string;
     evidenceStage?: string;
   };
-  const loadObs = (obsId: string, expectedInv: InvRow, expectedSettlement: SettlementRow): ObsRow | undefined => {
+  const loadObs = (obsId: string, expectedInv: InvRow, expectedSettlement: SettlementRow, roundEnrollmentId: string, roundEnrollmentGeneration: number, roundEnr: EnrRow): ObsRow | undefined => {
     const row = sqlite.prepare(`
       select id,
              qualification_window_id as qualificationWindowId,
@@ -942,8 +1127,8 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     if (
       !row?.id
       || row.invocationId !== expectedInv.id
-      || row.enrollmentId !== enrollmentId
-      || row.enrollmentGeneration !== enrollmentGeneration
+      || row.enrollmentId !== roundEnrollmentId
+      || row.enrollmentGeneration !== roundEnrollmentGeneration
       // K-WAKE-R10-003: Exact claimGeneration MUST match the settled claim!
       || row.claimGeneration !== expectedInv.claimGeneration
       || !row.authenticatedObserverId
@@ -955,12 +1140,13 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     if (options?.expectedBuildId && row.buildId !== options.expectedBuildId) {
       return undefined;
     }
-    // K-WAKE-R11-004: Verify persisted principal & connector identity!
-    const expectedPrincipal = expectedInv.claimedByPrincipalId ?? enr.reviewerPrincipalId ?? undefined;
+    // K-WAKE-R11-004: Verify persisted principal & connector identity against
+    // the round's OWN enrollment (K20-001 per-round authority).
+    const expectedPrincipal = expectedInv.claimedByPrincipalId ?? roundEnr.reviewerPrincipalId ?? undefined;
     if (expectedPrincipal && row.authenticatedPrincipalId !== expectedPrincipal) {
       return undefined;
     }
-    if (enr.connectorIdentity && row.connectorIdentity !== enr.connectorIdentity) {
+    if (roundEnr.connectorIdentity && row.connectorIdentity !== roundEnr.connectorIdentity) {
       return undefined;
     }
     if (row.observationKind !== "provider_attested" && row.observationKind !== "operator_controlled") {
@@ -987,8 +1173,8 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     return row;
   };
 
-  const obs1 = loadObs(obsIds[0]!, round1.inv, round1.rec);
-  const obs2 = loadObs(obsIds[1]!, round2.inv, round2.rec);
+  const obs1 = loadObs(obsIds[0]!, round1.inv, round1.rec, enrollmentId, enrollmentGeneration, enr);
+  const obs2 = loadObs(obsIds[1]!, round2.inv, round2.rec, secondEnrollmentId, secondEnrollmentGeneration, enr2!);
   if (
     !obs1
     || !obs2
@@ -1079,6 +1265,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     transport,
     protocol: verifiedProtocol,
     ...(verifiedSubscriptionId ? { subscriptionId: verifiedSubscriptionId } : {}),
+    ...(eventTriggeredPickup ? { eventTriggeredPickup: true } : {}),
     executionOriginStatus: bothProviderAttested ? "provider_attested" : "operator_controlled",
     evidenceStage: bothProviderAttested ? "external_execution_verified" : "external_execution_observed",
     observationReceiptIds: [obs1.id!, obs2.id!],
