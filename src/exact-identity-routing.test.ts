@@ -684,6 +684,10 @@ try {
 } finally {
   if (prevBuildId === undefined) delete process.env.KONTROL_BUILD_ID;
   else process.env.KONTROL_BUILD_ID = prevBuildId;
+  // Stop the server (which stopAndDrains the reviewer turn dispatcher) BEFORE
+  // closing the shared stores: an in-flight dispatch exception handler must
+  // never observe a closed database.
+  await running.close();
   agentBServer.closeAllConnections();
   await new Promise<void>((resolve) => agentBServer.close(() => resolve()));
   agentRegistry.close();
@@ -691,7 +695,6 @@ try {
   db.close();
   httpServer.closeAllConnections();
   await new Promise<void>((resolve) => httpServer.close(() => resolve()));
-  await running.close();
   rmSync(root, { recursive: true, force: true });
 }
 

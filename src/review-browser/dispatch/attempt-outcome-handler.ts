@@ -381,7 +381,15 @@ export function handleDispatchException(params: {
   console.error(
     `[kontrol] review-browser turn dispatch error (attempt=${turnClaim?.attemptId ?? "none"}, draftPrepared=${draftPrepared}, crossedDispatchBoundary=${crossedDispatchBoundary}): ${errMsg}`,
   );
-  const latest = input.outbox.get(event.id);
+  let latest: ReturnType<typeof input.outbox.get>;
+  try {
+    latest = input.outbox.get(event.id);
+  } catch {
+    // The outbox store is already closed — the bounded shutdown phase timed
+    // out while this turn was in flight. The durable attempt stays fenced for
+    // startup reconciliation; no outbox mutation is possible or safe here.
+    return { targetDisposition };
+  }
   if (turnClaim) {
     const latestProfile = input.browser.profiles.get(profileId);
     const readiness = error instanceof BrowserReadinessError ? error.readiness : undefined;
