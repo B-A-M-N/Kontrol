@@ -13,6 +13,10 @@ const env = {
   KONTROL_OAUTH_OWNER_TOKEN: "owner-token-test",
   KONTROL_EXPECTED_BUILD_ID: "build-test",
   KONTROL_EXPECTED_TOOL_SURFACE_VERSION: "surface-v1",
+  // K17: WebUI/handoff kinds are capability-dependent now; this fixture
+  // explicitly DECLARES them in the deployment contract so the stale-receipt
+  // and QUALIFIED assertions cover every seeded kind.
+  KONTROL_REQUIRED_CAPABILITIES: "webui_round_trip,workspace_app_human_control,native_surface_round_trip,worker_handoff",
   TMPDIR: "/tmp",
 };
 const reportPath = join(root, "report.json");

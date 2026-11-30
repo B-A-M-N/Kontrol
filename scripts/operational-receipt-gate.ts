@@ -47,6 +47,9 @@ try {
     toolSurfaceVersion,
     deploymentProfile: process.env.KONTROL_DEPLOYMENT_PROFILE || undefined,
     requiredKinds: explicitRequired,
+    requiredCapabilities: process.env.KONTROL_REQUIRED_CAPABILITIES
+      ? process.env.KONTROL_REQUIRED_CAPABILITIES.split(",").map((k) => k.trim()).filter(Boolean)
+      : undefined,
     requireAgentMessageReceipt: process.env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
     configuredProfileId: config.webuiBrowserProfileId,
     workspaceSessionId: process.env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID || undefined,
