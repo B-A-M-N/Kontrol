@@ -163,6 +163,9 @@ try {
     KONTROL_PUBLIC_BASE_URL: "https://r11.example.test",
     KONTROL_TUNNEL_REVIEWER_SECRET: ownerSecret,
     KONTROL_OAUTH_OWNER_TOKEN: "r11-oauth-owner-token",
+    // K-WAKE-MI-004: scope-ceiling verification requires the server's
+    // admissible scopes to include what this fixture mints.
+    KONTROL_OAUTH_SCOPES: "kontrol,kontrol:admin",
     KONTROL_ACP_AGENT_SECRET: "r11-acp-agent-secret-0123456789abcdef",
     KONTROL_ACP_REVIEWER_SECRET: "r11-acp-reviewer-secret-0123456789abcdef",
     KONTROL_ACP_ADAPTER_SECRET: "r11-acp-adapter-secret-0123456789abcdef",
@@ -542,6 +545,9 @@ try {
         const oauthClient = oauthClients.registerClient({
           redirect_uris: ["http://127.0.0.1/callback"],
           client_name: "r11-operator-client",
+          // K-WAKE-MI-004: token scopes must be within the client's durable
+          // scope ceiling; this fixture mints operator tokens directly.
+          scope: "kontrol kontrol:admin",
         });
         oauthStore.saveTokenPair({
           accessTokenHash: createHash("sha256").update(ownerOAuthToken).digest("base64url"),
