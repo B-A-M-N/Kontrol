@@ -96,7 +96,7 @@ assert.throws(
       deny: { operationConsequenceVerified: true, sawPresented: false, sawAcknowledged: false },
     },
   }),
-  /Workspace App presentation lifecycle/,
+  /decisionCommittedAt/,
 );
 
 // 2. Legacy import is persisted historically but NEVER returned by current().

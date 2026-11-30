@@ -18,7 +18,7 @@
 //      verified.
 // No production service, deployment, or migration is touched.
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "./server.js";
@@ -218,6 +218,47 @@ try {
   const retriedText = JSON.stringify(retried);
   assert.match(retriedText, /approval-e2e-ran/, `the operation actually ran: ${retriedText}`);
   evidence.retriedExecution = retriedText.slice(0, 400);
+
+  // ── 6b. K18-026: the DIRECT-OPERATION chain for a policy-gated edit —
+  //      approval_required → human decision → exact resume → the edit
+  //      executes once → authoritative outcome. This is the practical
+  //      surface the visibility defect originally broke.
+  writeFileSync(join(root, "k18-resume-target.txt"), "before\n");
+  const editArgs = {
+    workspaceId,
+    path: "k18-resume-target.txt",
+    edits: [{ oldText: "before", newText: "after-approved-edit" }],
+  };
+  const editBlocked = await callTool(reviewerSession, true, "approval-e2e-main", "edit", editArgs);
+  const editCard = (editBlocked?.structuredContent ?? {}) as Record<string, unknown>;
+  const editApprovalId = typeof editCard.approvalId === "string" ? editCard.approvalId : "";
+  assert.equal(editBlocked?.structuredContent?.status, "approval_required",
+    `a policy-gated edit returns approval_required: ${JSON.stringify(editCard)}`);
+  assert.ok(editApprovalId, "the edit approval carries a durable ID");
+  evidence.editApproval = { approvalId: editApprovalId, rendererAction: editCard.rendererAction };
+
+  const editCenter = await callTool(reviewerSession, true, "approval-e2e-main", "open_approval_center", { workspaceId });
+  const editListed = (editCenter?.structuredContent?.approvals ?? []).find((entry: unknown) =>
+    typeof entry === "object" && entry !== null && (entry as Record<string, unknown>).approvalId === editApprovalId,
+  );
+  assert.ok(editListed, `the edit approval is discoverable: ${JSON.stringify(editCenter?.structuredContent)}`);
+  const editOptions = ((editListed as Record<string, unknown> | undefined)?.options ?? []) as Array<Record<string, unknown>>;
+  const editOptionId = editOptions.find((option) => option.id !== "deny")?.id;
+  assert.ok(typeof editOptionId === "string", `an approve option is server-authorized: ${JSON.stringify(editOptions)}`);
+  const editDecided = await callTool(reviewerSession, true, "approval-e2e-main", "provide_policy_approval", {
+    approvalId: editApprovalId, decision: editOptionId, clientMutationId: "approval-e2e-edit-decision-1",
+  });
+  assert.notEqual(editDecided?.isError, true, `the edit decision commits: ${JSON.stringify(editDecided)}`);
+  const editResumed = await callTool(reviewerSession, true, "approval-e2e-main", "edit", {
+    ...editArgs,
+    approvalResumeId: editApprovalId,
+  });
+  assert.notEqual(editResumed?.isError, true, `the edit resume executes: ${JSON.stringify(editResumed)}`);
+  // K18-026: authoritative outcome — read the file from disk (a follow-up
+  // MCP read would itself be policy-gated and produce its own approval).
+  const editOutcome = readFileSync(join(root, "k18-resume-target.txt"), "utf8");
+  assert.match(editOutcome, /after-approved-edit/, `the approved edit actually landed: ${JSON.stringify(editOutcome)}`);
+  evidence.editResumeOutcome = editOutcome.trim();
 
   // ── 7. the durable workspace grant is visible and revocable ──
   const grants = await callTool(reviewerSession, true, "approval-e2e-main", "list_policy_grants", { workspaceId });

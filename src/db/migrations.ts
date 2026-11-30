@@ -179,6 +179,8 @@ const migrations: Migration[] = [
   { version: 154, name: "approval-presentation-recovery-and-surface-evidence", up: migrateApprovalPresentationRecoveryAndSurfaceEvidence },
   { version: 155, name: "approval-surface-evidence-scoping", up: migrateApprovalSurfaceEvidenceScoping },
   { version: 156, name: "review-route-takeover-audit", up: migrateReviewRouteTakeoverAudit },
+  { version: 157, name: "reviewer-invocation-replacement-obligations", up: migrateReviewerInvocationReplacementObligations },
+  { version: 158, name: "approval-presentation-revision", up: migrateApprovalPresentationRevision },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -3699,5 +3701,46 @@ function migrateReviewRouteTakeoverAudit(sqlite: Database.Database): void {
     );
     create index if not exists review_route_takeovers_route_idx
       on review_route_takeovers(route_id, superseded_route_epoch);
+  `);
+}
+
+/**
+ * Migration 157 (K18-009/K18-010): durable replacement obligations written in
+ * the SAME transaction that supersedes a route epoch. Guarantees the
+ * replacement invocation is materialized live (dispatcher/consumer drains
+ * pending obligations; startup recovery recovers interrupted ones) — there is
+ * never a state where the old invocation is superseded, the replacement route
+ * exists, and no reviewer can claim the pending submission.
+ */
+function migrateReviewerInvocationReplacementObligations(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists reviewer_invocation_replacement_obligations (
+      id text primary key,
+      route_id text not null,
+      new_route_epoch integer not null,
+      work_session_id text not null,
+      superseded_invocation_id text not null,
+      handoff_id text,
+      status text not null default 'pending',
+      materialized_invocation_id text,
+      attempts integer not null default 0,
+      last_error text,
+      created_at text not null,
+      completed_at text
+    );
+    create index if not exists reviewer_invocation_replacement_obligations_status_idx
+      on reviewer_invocation_replacement_obligations(status, created_at);
+  `);
+}
+
+// K18-022: monotonic durable integer presentation revision. Replaces the
+// floating-point timestamp-tolerance CAS mechanism: every mutation of an
+// approval_presentation row increments presentation_revision, so CAS
+// predicates are exact integers rather than timestamp comparisons.
+function migrateApprovalPresentationRevision(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "approval_presentations", "presentation_revision", "integer not null default 0");
+  sqlite.exec(`
+    create index if not exists approval_presentations_state_revision_idx
+      on approval_presentations(state, presentation_revision);
   `);
 }

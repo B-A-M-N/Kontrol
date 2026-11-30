@@ -58,9 +58,11 @@ try {
       database.sqlite
         .prepare("update approval_presentations set recovery_deadline_at = ? where approval_id = ?")
         .run(new Date(Date.now() - 60_000).toISOString(), `pol_exhausted_${i}`);
+      // K18-023: the CAS predicate is the caller-observed monotonic integer
+      // presentation revision, no longer a parsed timestamp.
       store.claimAndRecoverPresentation({
         approvalId: `pol_exhausted_${i}`,
-        expectedRevision: Date.parse(presentation.updatedAt),
+        expectedRevision: presentation.presentationRevision,
         now: new Date().toISOString(),
         maximumAttempts: MAX_ATTEMPTS,
       });
@@ -115,7 +117,8 @@ try {
   for (const presentation of duePage) {
     const outcome = approvalRequests.claimAndRecoverPresentation({
       approvalId: presentation.approvalId,
-      expectedRevision: Date.parse(presentation.updatedAt),
+      // K18-023: monotonic integer revision CAS.
+      expectedRevision: presentation.presentationRevision,
       now: new Date().toISOString(),
       maximumAttempts: MAX_ATTEMPTS,
     });
@@ -207,19 +210,22 @@ try {
     expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
   } as never);
   approvalRequests.markDeliveryPending("pol_takeover", "ws-pages");
-  const takeoverDelivery = approvalRequests.getPresentation("pol_takeover")!.deliveryCorrelationId!;
+  const takeoverPreDelivery = approvalRequests.getPresentation("pol_takeover")!.deliveryCorrelationId!;
   const presented = approvalRequests.reportPresentation({
     approvalId: "pol_takeover",
     workspaceSessionId: "ws-pages",
     reviewerContextId: "global-recovery:mcp-app",
     uiGeneration: "mcp-app-gen-1",
-    deliveryCorrelationId: takeoverDelivery,
+    deliveryCorrelationId: takeoverPreDelivery,
   });
   assert.equal(presented.ok, true, "MCP App presents first");
+  const takeoverPresentation = approvalRequests.getPresentation("pol_takeover")!;
+  const takeoverDelivery = takeoverPresentation.deliveryCorrelationId!;
   const takeover = approvalRequests.takeoverPresentation({
     approvalId: "pol_takeover",
     expectedDeliveryCorrelationId: takeoverDelivery,
-    expectedPresentationRevision: Number.POSITIVE_INFINITY,
+    // K18-022: exact caller-observed monotonic revision — required, no default.
+    expectedPresentationRevision: takeoverPresentation.presentationRevision,
     targetReviewerContextId: "global-recovery:owner-cli",
     reason: "MCP App became inaccessible",
   });

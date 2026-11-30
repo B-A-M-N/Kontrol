@@ -654,3 +654,57 @@ export class ReviewerEventSubscriptionStore {
     return { ok: true };
   }
 }
+
+/**
+ * K18-014: the immutable event-to-provider wake contract. Every provider
+ * bridge consumes EXACTLY this shape — metadata only, never repository
+ * contents, never review diffs, never credentials. It identifies and
+ * authorizes retrieval of the work through Kontrol's authenticated MCP
+ * return path; it confers NO settlement authority by itself.
+ *
+ * Kontrol owns this event protocol; provider adapters translate it into
+ * whatever external activation mechanism is available (direct MCP event
+ * subscriptions where the host supports them; HTTPS, Slack, email, or
+ * scheduled-pull bridges where required). MCP Events is not a universal
+ * native capability of every external host — the bridge distinction matters.
+ */
+export interface ReviewerWakeEvent {
+  /** Unique event identity (deduplication across redelivery). */
+  eventId: string;
+  invocationId: string;
+  protocol: ReviewerInvocationProtocol;
+  routeId: string;
+  routeEpoch: number;
+  /** Enrollment/installation identity the wake targets. */
+  installationId: string;
+  issuedAt: string;
+  /** Absolute authorization window for this wake (never extended). */
+  expiresAt?: string;
+}
+
+/**
+ * K18-014: build the canonical wake event for an invocation. Metadata-only:
+ * identifies the work; the authenticated reviewer retrieves all evidence
+ * (packet, inspection manifest) from Kontrol through its own authority.
+ */
+export function buildReviewerWakeEvent(input: {
+  invocationId: string;
+  protocol: ReviewerInvocationProtocol;
+  routeId: string;
+  routeEpoch: number;
+  installationId: string;
+  issuedAt?: Date;
+  expiresAt?: string;
+}): ReviewerWakeEvent {
+  const issuedAt = (input.issuedAt ?? new Date()).toISOString();
+  return {
+    eventId: `wake_${input.invocationId}_e${input.routeEpoch}`,
+    invocationId: input.invocationId,
+    protocol: input.protocol,
+    routeId: input.routeId,
+    routeEpoch: input.routeEpoch,
+    installationId: input.installationId,
+    issuedAt,
+    ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
+  };
+}

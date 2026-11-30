@@ -9,6 +9,7 @@ import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-r
 import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
 import { isActionableReviewerContext } from "../review-routing/defaults.js";
 import { closeReviewAuthorityForTerminalSession } from "../review-routing/terminal-cleanup.js";
+import { recordReplacementObligation } from "../reviewer-invocation/replacement-materialization.js";
 import {
   deriveContextPolicyFromRouteMode,
   deriveInvocationMode,
@@ -632,21 +633,44 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
               `Cannot replace the reviewer route while invocation ${ambiguous.id} is "${ambiguous.state}"; reconcile the ambiguous provider execution first (reviewer invocation reconcile).`,
             );
           }
-          const inFlight = database.sqlite.prepare(`
+          // K18-012: admission inspects the AUTHORITATIVE dispatch-attempt
+          // state, not just the invocation projection. An invocation can be
+          // `pending` while its dispatch attempt has already crossed the send
+          // boundary — replacement during that window would supersede an
+          // in-flight transmission.
+          const boundaryCrossed = database.sqlite.prepare(`
+            select a.id, a.state, a.invocation_id as invocationId
+              from reviewer_dispatch_attempts a
+              join reviewer_invocations i on i.id = a.invocation_id
+             where i.work_session_id = ?
+               and i.route_epoch <= ?
+               and a.state in ('dispatch_boundary_crossed', 'uncertain')
+             order by a.rowid desc
+             limit 1
+          `).get(existing.workSessionId, existing.routeEpoch) as { id: string; state: string; invocationId: string } | undefined;
+          if (boundaryCrossed) {
+            throw new Error(
+              `Cannot replace the reviewer route: dispatch attempt ${boundaryCrossed.id} for invocation ${boundaryCrossed.invocationId} is "${boundaryCrossed.state}" (send boundary crossed; provider response outstanding). Reconcile the attempt first.`,
+            );
+          }
+          // K18-013: EVERY unresolved in-flight invocation requires its own
+          // disposition — one takeover record never authorizes superseding
+          // unrelated active executions.
+          const inFlightAll = database.sqlite.prepare(`
             select id, state from reviewer_invocations
              where work_session_id = ?
                and state in ('dispatched', 'accepted', 'picked_up', 'inspecting')
                and route_epoch <= ?
-             order by updated_at desc
-             limit 1
-          `).get(existing.workSessionId, existing.routeEpoch) as { id: string; state: string } | undefined;
-          if (inFlight && !input.operatorTakeover) {
+             order by updated_at asc
+          `).all(existing.workSessionId, existing.routeEpoch) as Array<{ id: string; state: string }>;
+          const takeover = input.operatorTakeover;
+          if (inFlightAll.length > 0 && !takeover) {
+            const first = inFlightAll[0]!;
             throw new Error(
-              `Cannot replace the reviewer route while invocation ${inFlight.id} is "${inFlight.state}"; the previous provider execution must be explicitly accounted for. Retry with an operator-authorized takeover recording its disposition, or reconcile the invocation first.`,
+              `Cannot replace the reviewer route while invocation ${first.id} is "${first.state}"${inFlightAll.length > 1 ? ` (and ${inFlightAll.length - 1} more in-flight invocation(s))` : ""}; each previous provider execution requires an explicit operator-authorized takeover recording its disposition, or reconcile them first.`,
             );
           }
-          if (inFlight && input.operatorTakeover) {
-            const takeover = input.operatorTakeover;
+          if (inFlightAll.length > 0 && takeover) {
             if (!takeover.disposition || takeover.disposition.trim().length === 0) {
               throw new Error("Operator takeover requires a nonempty disposition of the previous reviewer execution.");
             }
@@ -656,26 +680,28 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
             if (input.ownerPrincipalId !== takeover.authorizedByPrincipalId) {
               throw new Error("Operator takeover must be authorized by the route's owner principal.");
             }
-            const stateAtTakeover = inFlight.state;
             try {
-              database.sqlite.prepare(`
-                insert into review_route_takeovers (
-                  id, route_id, superseded_route_epoch, invocation_id, invocation_state,
-                  disposition, authorized_by_principal_id, created_at
-                ) values (?, ?, ?, ?, ?, ?, ?, ?)
-              `).run(
-                `rrt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
-                existing.id,
-                existing.routeEpoch,
-                inFlight.id,
-                stateAtTakeover,
-                takeover.disposition.trim().slice(0, 500),
-                takeover.authorizedByPrincipalId,
-                now,
-              );
+              for (const inFlight of inFlightAll) {
+                // K18-013: one audit record PER affected obligation.
+                database.sqlite.prepare(`
+                  insert into review_route_takeovers (
+                    id, route_id, superseded_route_epoch, invocation_id, invocation_state,
+                    disposition, authorized_by_principal_id, created_at
+                  ) values (?, ?, ?, ?, ?, ?, ?, ?)
+                `).run(
+                  `rrt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}_${inFlight.id.slice(-8)}`,
+                  existing.id,
+                  existing.routeEpoch,
+                  inFlight.id,
+                  inFlight.state,
+                  takeover.disposition.trim().slice(0, 500),
+                  takeover.authorizedByPrincipalId,
+                  now,
+                );
+              }
             } catch {
               // Pre-migration table: fail closed rather than silently
-              // superseding an in-flight execution without its record.
+              // superseding in-flight executions without their records.
               throw new Error(
                 "Operator takeover requires the review_route_takeovers record (schema migration); refusing in-flight replacement without an audit record.",
               );
@@ -683,6 +709,26 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
           }
         }
         if (changesGeneration) {
+          // K18-009: the pending-submission replacement obligation is written
+          // INSIDE this same transaction (before supersession touches the
+          // invocations), so a live route replacement can never leave the
+          // pending submission without an actionable replacement — startup
+          // recovery is only the interrupted-obligation backstop.
+          const supersedingInvocations = database.sqlite.prepare(`
+            select id from reviewer_invocations
+             where route_id = ? and route_epoch <= ?
+               and state not in ('settled', 'superseded', 'cancelled', 'expired')
+             limit 1
+          `).all(existing.id, existing.routeEpoch) as Array<{ id: string }>;
+          const nextEpoch = existing.routeEpoch + 1;
+          for (const invocationRow of supersedingInvocations) {
+            recordReplacementObligation(database, {
+              routeId: existing.id,
+              newRouteEpoch: nextEpoch,
+              workSessionId: existing.workSessionId,
+              supersededInvocationId: invocationRow.id,
+            });
+          }
           supersedeRouteEpoch(existing.id, existing.routeEpoch, now);
           try {
             database.sqlite.prepare(`

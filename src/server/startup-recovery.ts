@@ -18,9 +18,7 @@ import { createPolicyEngine } from "../policy.js";
 import { isActionableReviewerContext } from "../review-routing/defaults.js";
 import { closeReviewAuthorityForTerminalSession } from "../review-routing/terminal-cleanup.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
-import { createReviewerInvocationBroker } from "../reviewer-invocation/broker.js";
-import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
-import { deriveInvocationMode, deriveContextPolicyFromRouteMode } from "../reviewer-invocation/types.js";
+import { drainReplacementObligations } from "../reviewer-invocation/replacement-materialization.js";
 import { createParticipantStore } from "../participants/store.js";
 
 type ApprovalRequestManager = ReturnType<typeof createApprovalRequestManager>;
@@ -113,106 +111,19 @@ export function reconcileReviewHandoffPage(db: DatabaseHandle, afterId?: string,
 }
 
 /**
- * K17-017: replacement-invocation rematerialization. After an authorized
- * route replacement supersedes the old route epoch, the same pending
- * submission must become actionable through the NEW route — there must be
- * no state where the old invocation is superseded, the replacement route
- * exists, and NO reviewer can claim the pending submission.
- *
- * Bounded, restart-safe, idempotent (createOrGet dedupes on
- * handoff+routeEpoch). For each superseded review-loop invocation whose
- * handoff is still open and whose route is now active at a NEWER epoch with
- * an external transport, materialize the replacement invocation under the
- * new epoch with the SAME canonical packet and submission identity.
+ * K18-009/K18-010/K18-011: replacement-invocation rematerialization backstop.
+ * The PRIMARY materialization path is the live obligation drain
+ * (reviewer-invocation/replacement-materialization.ts) driven by the durable
+ * obligation written inside the route-replacement transaction. Startup
+ * reconciliation runs the SAME canonical service to recover obligations
+ * interrupted by a restart — it is never the primary execution path.
  */
-export function reconcileReplacementInvocationsPage(db: DatabaseHandle, afterId?: string, limit = 100): { examined: number; rematerialized: number; nextAfterId?: string } {
-  const rows = db.sqlite.prepare(`
-    select old.id as oldInvocationId, old.handoff_id as handoffId, old.work_session_id as workSessionId,
-           old.workspace_session_id as workspaceSessionId, old.submission_id as submissionId,
-           old.review_epoch as reviewEpoch, old.packet_sha256 as packetSha256,
-           old.protocol as protocol, old.enrollment_id as oldEnrollmentId
-      from reviewer_invocations old
-     where old.state = 'superseded'
-       and old.protocol = 'kontrol.review-browser-prompt.v1'
-       and old.handoff_id is not null
-       and (? is null or old.id > ?)
-     order by old.id limit ?
-  `).all(afterId ?? null, afterId ?? null, limit) as Array<{
-    oldInvocationId: string;
-    handoffId: string;
-    workSessionId: string;
-    workspaceSessionId: string;
-    submissionId: string | null;
-    reviewEpoch: number | null;
-    packetSha256: string | null;
-    protocol: string;
-    oldEnrollmentId: string | null;
-  }>;
-  let rematerialized = 0;
-  for (const row of rows) {
-    // The handoff must still be actionable (not closed/feedback_committed).
-    const handoff = db.sqlite.prepare(`
-      select id, status from review_handoffs where id = ?
-    `).get(row.handoffId) as { id: string; status: string } | undefined;
-    if (!handoff || handoff.status === "closed" || handoff.status === "feedback_committed") continue;
-    // The route must be active at a NEWER epoch with an external transport.
-    const route = db.sqlite.prepare(`
-      select r.id, r.route_epoch as routeEpoch, r.reviewer_transport as reviewerTransport,
-             r.delivery_transport as deliveryTransport, r.invocation_mode as invocationMode,
-             r.context_policy as contextPolicy, r.enrollment_id as enrollmentId, r.mode
-        from review_routes r
-       where r.id = (select route_id from reviewer_invocations where id = ?)
-         and r.status = 'active'
-         and r.route_epoch > (select route_epoch from reviewer_invocations where id = ?)
-    `).get(row.oldInvocationId, row.oldInvocationId) as {
-      id: string;
-      routeEpoch: number;
-      reviewerTransport?: string;
-      deliveryTransport?: string;
-      invocationMode?: string;
-      contextPolicy?: string;
-      enrollmentId?: string | null;
-      mode?: string;
-    } | undefined;
-    if (!route) continue;
-    const transport = (route.reviewerTransport ?? route.deliveryTransport) as import("../reviewer-invocation/types.js").ReviewerTransport | undefined;
-    if (!transport || transport === "manual") continue;
-    // The submission must still be pending review (no committed feedback).
-    if (row.submissionId) {
-      const feedback = db.sqlite.prepare(`
-        select id from work_session_feedback where submission_id = ? limit 1
-      `).get(row.submissionId);
-      if (feedback) continue;
-    }
-    const broker = createReviewerInvocationBroker({
-      db,
-      invocations: new ReviewerInvocationStore(db),
-    });
-    const { created } = broker.enqueue({
-      routeId: route.id,
-      routeEpoch: route.routeEpoch,
-      handoffId: row.handoffId,
-      workSessionId: row.workSessionId,
-      workspaceSessionId: row.workspaceSessionId,
-      ...(row.submissionId ? { submissionId: row.submissionId } : {}),
-      ...(row.reviewEpoch !== null ? { reviewEpoch: row.reviewEpoch } : {}),
-      ...(row.packetSha256 ? { packetSha256: row.packetSha256 } : {}),
-      protocol: "kontrol.review-browser-prompt.v1",
-      purpose: "review_loop",
-      ...(route.enrollmentId ? { enrollmentId: route.enrollmentId } : {}),
-      invocationMode: (route.invocationMode as import("../reviewer-invocation/types.js").ReviewerInvocationMode | null)
-        ?? deriveInvocationMode(transport),
-      transport,
-      contextPolicy: (route.contextPolicy as import("../reviewer-invocation/types.js").ReviewerContextPolicy | null)
-        ?? deriveContextPolicyFromRouteMode((route.mode ?? "workspace") as never),
-    });
-    if (created) rematerialized++;
-  }
-  const last = rows.at(-1);
+export function reconcileReplacementInvocationsPage(db: DatabaseHandle, _afterId?: string, limit = 100): { examined: number; rematerialized: number; nextAfterId?: string } {
+  const result = drainReplacementObligations({ db, pageSize: limit });
   return {
-    examined: rows.length,
-    rematerialized,
-    ...(rows.length === limit && last ? { nextAfterId: last.oldInvocationId } : {}),
+    examined: result.examined,
+    rematerialized: result.materialized,
+    ...(result.nextAfterId ? { nextAfterId: result.nextAfterId } : {}),
   };
 }
 

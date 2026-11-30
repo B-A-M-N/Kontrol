@@ -624,6 +624,74 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     verifiedSubscriptionId = chosen.sid;
   }
 
+  // K18-020: EVERY INSTALLED transport's receipt binds the exact provider
+  // installation — the accepted dispatch attempts' authority identity
+  // (transportConfigId, transportConfigRevision, credentialRefId,
+  // credentialGeneration, and the config's providerAdapterId) must match
+  // across both rounds. A generic external reviewer receipt must never
+  // qualify a different provider adapter or configuration. scheduled_pull
+  // has no dispatch attempts: its installation identity IS the enrollment
+  // (verified above), so this binding applies only to installed transports.
+  if (transport !== "scheduled_pull") {
+    type AttemptIdentityRow = {
+      transportConfigId?: string | null;
+      transportConfigRevision?: string | null;
+      credentialRefId?: string | null;
+      credentialGeneration?: number | null;
+      providerAdapterId?: string | null;
+    };
+    const loadAcceptedAttemptIdentity = (inv: InvRow): AttemptIdentityRow | undefined => {
+      return sqlite.prepare(`
+        select a.transport_config_id as transportConfigId,
+               a.transport_config_revision as transportConfigRevision,
+               a.credential_ref_id as credentialRefId,
+               a.credential_generation as credentialGeneration,
+               c.provider_adapter_id as providerAdapterId
+          from reviewer_dispatch_attempts a
+          left join reviewer_transport_configs c on c.id = a.transport_config_id
+         where a.invocation_id = ?
+           and a.transport = ?
+           and a.state = 'accepted'
+         order by a.attempt_number desc
+         limit 1
+      `).get(inv.id, transport) as AttemptIdentityRow | undefined;
+    };
+    const id1 = loadAcceptedAttemptIdentity(round1.inv);
+    const id2 = loadAcceptedAttemptIdentity(round2.inv);
+    if (!id1 || !id2) {
+      return {
+        ok: false,
+        code: "provider_installation_binding_unverified",
+        reason: `external_reviewer_round_trip requires an accepted dispatch attempt with transport/credential authority identity for BOTH rounds (transport=${transport}).`,
+      };
+    }
+    const identityMatches = id1.transportConfigId === id2.transportConfigId
+      && id1.transportConfigRevision === id2.transportConfigRevision
+      && id1.credentialRefId === id2.credentialRefId
+      && id1.credentialGeneration === id2.credentialGeneration
+      && id1.providerAdapterId === id2.providerAdapterId;
+    if (!identityMatches) {
+      return {
+        ok: false,
+        code: "provider_installation_binding_mismatch",
+        reason: "Round 1 and Round 2 dispatch authority identity differs (transportConfig/credential/providerAdapter); a receipt may only qualify one exact provider installation.",
+      };
+    }
+    // For adapter-backed transports (https_webhook/email_relay) the
+    // installation MUST be attributed to a provider adapter. mcp_events
+    // installations are subscription-bound and already verified above
+    // (exact subscription, revision immutability, enrollment binding).
+    if (transport === "https_webhook" || transport === "email_relay") {
+      if (!id1.providerAdapterId) {
+        return {
+          ok: false,
+          code: "provider_installation_binding_unverified",
+          reason: "Accepted dispatch attempt's transport configuration lacks providerAdapterId; refusing an unattributed provider installation receipt.",
+        };
+      }
+    }
+  }
+
   // K-WAKE-R12-007 & K-WAKE-R13-005: For HTTPS webhook qualification, consume and
   // verify the COMPLETE persisted durable `reviewer_dispatch_attempts` authority
   // snapshot (including `transportConfigRevision`, invocationId, enrollmentId,

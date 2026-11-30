@@ -111,6 +111,15 @@ export function validateQualificationReceiptEvidence(
         "workspace_app_human_control receipt cannot use webuiAutomation or webui_reviewer_token; real human reviewer authority is required",
       );
     }
+    // K18-019: the receipt may qualify EITHER the generic human
+    // authorization lifecycle (presentationSurface: any supported
+    // path — workspace_app, owner CLI fallback, native provider
+    // approval interface) OR the Workspace App surface specifically.
+    // The strict Workspace App lifecycle proof applies only when the
+    // evidence claims that surface.
+    const presentationSurface = typeof evidence.presentationSurface === "string"
+      ? evidence.presentationSurface.trim().toLowerCase()
+      : "workspace_app";
     for (const phase of ["approveOnce", "deny"]) {
       const entry = evidence[phase] as Record<string, unknown> | undefined;
       if (entry && (entry.webuiAutomation === true || entry.authSource === "webui_reviewer_token")) {
@@ -122,11 +131,18 @@ export function validateQualificationReceiptEvidence(
         if (!entry || entry.operationConsequenceVerified !== true) {
           throw new Error(`workspace_app_human_control ${phase} phase must verify operationConsequenceVerified=true`);
         }
-        if (entry.sawPresented !== true || entry.sawAcknowledged !== true
-          || typeof entry.decisionCommittedAt !== "string" || entry.decisionCommittedAt.trim().length === 0) {
+        if (typeof entry.decisionCommittedAt !== "string" || entry.decisionCommittedAt.trim().length === 0) {
+          throw new Error(`workspace_app_human_control ${phase} phase must record decisionCommittedAt`);
+        }
+        if (presentationSurface === "workspace_app"
+          && (entry.sawPresented !== true || entry.sawAcknowledged !== true)) {
           throw new Error(
-            `workspace_app_human_control ${phase} phase must prove Workspace App presentation lifecycle (sawPresented=true, sawAcknowledged=true, decisionCommittedAt)`,
+            `workspace_app_human_control ${phase} phase must prove Workspace App presentation lifecycle (sawPresented=true, sawAcknowledged=true)`,
           );
+        }
+        if (presentationSurface !== "workspace_app"
+          && (typeof entry.presentationSurface !== "string" || entry.presentationSurface.trim().length === 0)) {
+          throw new Error(`workspace_app_human_control ${phase} phase must name its presentationSurface when not workspace_app`);
         }
       }
     }
@@ -340,6 +356,25 @@ export function validateQualificationReceiptEvidence(
     }
     if (!["scheduled_pull", "mcp_events", "https_webhook", "email_relay"].includes(String(evidence.transport))) {
       throw new Error("external_reviewer_round_trip requires a valid external transport");
+    }
+    // K18-020: the receipt binds the EXACT provider installation identity —
+    // a generic external reviewer receipt must never qualify a different
+    // provider adapter or configuration. Cross-provider (replacement) runs
+    // record BOTH installations and the authorized replacement transaction.
+    // The AUTHORITATIVE binding check runs in the DB verifier
+    // (external-reviewer-evidence.ts) against the accepted dispatch
+    // attempts; here we only validate shape of supplied fields.
+    if (evidence.reviewerProvider !== undefined
+      && (typeof evidence.reviewerProvider !== "string" || !evidence.reviewerProvider.trim())) {
+      throw new Error("external_reviewer_round_trip reviewerProvider must be a nonempty string when supplied");
+    }
+    if (evidence.crossProviderReplacement !== undefined) {
+      const replacement = evidence.crossProviderReplacement as Record<string, unknown>;
+      for (const field of ["round1Provider", "round2Provider", "replacementTransactionId"]) {
+        if (typeof replacement[field] !== "string" || !(replacement[field] as string).trim()) {
+          throw new Error(`external_reviewer_round_trip crossProviderReplacement requires ${field}`);
+        }
+      }
     }
     if (evidence.firstInvocationId === evidence.secondInvocationId) {
       throw new Error("external_reviewer_round_trip requires two distinct invocation IDs");

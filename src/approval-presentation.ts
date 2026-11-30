@@ -37,6 +37,8 @@ export interface ApprovalPresentation {
   alternativeSurfaceRequestedReason?: string;
   recoveryDeadlineAt?: string;
   recoveryAttempts?: number;
+  /** K18-022: monotonic durable integer revision — the exact CAS predicate. */
+  presentationRevision: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -94,6 +96,7 @@ interface ApprovalPresentationRow {
   stale_attempts: number;
   unauthorized_attempts: number;
   unpresented_attempts: number;
+  presentation_revision: number;
   created_at: string;
   updated_at: string;
 }
@@ -197,7 +200,7 @@ export interface PresentationTakeoverInput {
   approvalId: string;
   /** Delivery correlation the caller currently observes (from GET projection). */
   expectedDeliveryCorrelationId: string;
-  /** Caller-observed row revision (Date.parse(updated_at)); CAS guard. */
+  /** Caller-observed exact presentation revision (monotonic integer); CAS guard. */
   expectedPresentationRevision: number;
   targetReviewerContextId: string;
   reason: string;
@@ -228,6 +231,7 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
       alternativeSurfaceRequestedReason: row.alternative_surface_requested_reason ?? undefined,
       recoveryDeadlineAt: row.recovery_deadline_at ?? undefined,
       recoveryAttempts: row.recovery_attempts ?? 0,
+      presentationRevision: row.presentation_revision ?? 0,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -304,7 +308,8 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
         set state = 'delivery_pending',
             delivery_correlation_id = ?,
             delivery_requested_at = ?,
-            updated_at = ?
+            updated_at = ?,
+            presentation_revision = presentation_revision + 1
         where approval_id = ? and state = 'pending'
       `)
       .run(deliveryCorrelationId, now, now, approvalId);
@@ -409,11 +414,19 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
     if (pending.expires_at && Date.parse(pending.expires_at) <= Date.parse(input.now)) {
       return { result: "approval_expired", presentation: rowToPresentation(row) };
     }
+    // K18-022/K18-023: the CAS predicate is the caller-observed monotonic
+    // integer revision — EXACTLY the revision the caller saw when it decided
+    // to recover. A stale recovery caller (older observation) can never
+    // operate against a newer record than it observed.
+    if (!Number.isInteger(input.expectedRevision) || input.expectedRevision < 0) {
+      return { result: "already_claimed", presentation: rowToPresentation(row) };
+    }
     const CAS = `
       where approval_id = ?
         and state in ('delivery_pending', 'presentation_unavailable')
         and (recovery_deadline_at is not null and recovery_deadline_at <= ?)
-        and updated_at = ?`;
+        and presentation_revision = ?`;
+    const nowIso = new Date().toISOString();
     const attemptCount = row.recovery_attempts ?? 0;
     if (attemptCount >= input.maximumAttempts) {
       // Terminal for automatic recovery: leave the due scan permanently.
@@ -422,9 +435,10 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
           update approval_presentations
           set state = 'recovery_exhausted',
               unavailable_reason = coalesce(unavailable_reason, '') || ' | recovery attempts exhausted',
-              updated_at = ?` + CAS + `
+              updated_at = ?,
+              presentation_revision = presentation_revision + 1` + CAS + `
         `)
-        .run(new Date().toISOString(), input.approvalId, input.now, row.updated_at);
+        .run(nowIso, input.approvalId, input.now, input.expectedRevision);
       if (exhausted.changes > 0) return { result: "recovery_exhausted", presentation: get(input.approvalId) };
       return { result: "already_claimed", presentation: get(input.approvalId) };
     }
@@ -435,16 +449,10 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
     let nextDeadlineMs = Date.parse(input.now) + backoffMs;
     const expiryMs = pending.expires_at ? Date.parse(pending.expires_at) : undefined;
     if (expiryMs !== undefined) nextDeadlineMs = Math.min(nextDeadlineMs, expiryMs);
-    const claimed = database.sqlite
-      .prepare(`
-        update approval_presentations
-        set recovery_deadline_at = ?,
-            recovery_attempts = recovery_attempts + 1,
-            updated_at = ?` + CAS + `
-      `)
-      .run(new Date(nextDeadlineMs).toISOString(), new Date().toISOString(), input.approvalId, input.now, row.updated_at);
-    if (claimed.changes === 0) return { result: "already_claimed", presentation: get(input.approvalId) };
-    // Genuine redrive: fresh delivery correlation fences stale cards.
+    // K18-023: the COMPLETE transition is one atomic update — deadline
+    // advancement, attempt accounting, and delivery-identity rotation in a
+    // single statement. A crash can never leave a consumed recovery attempt
+    // without the renewed presentation.
     const deliveryCorrelationId = `apd_${randomUUID()}`;
     const now = new Date().toISOString();
     const redriven = database.sqlite
@@ -454,10 +462,12 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
             delivery_correlation_id = ?,
             delivery_requested_at = ?,
             acknowledged_at = null,
-            updated_at = ?
-        where approval_id = ? and state in ('delivery_pending', 'presentation_unavailable')
+            recovery_deadline_at = ?,
+            recovery_attempts = recovery_attempts + 1,
+            updated_at = ?,
+            presentation_revision = presentation_revision + 1` + CAS + `
       `)
-      .run(deliveryCorrelationId, now, now, input.approvalId);
+      .run(deliveryCorrelationId, now, new Date(nextDeadlineMs).toISOString(), now, input.approvalId, input.now, input.expectedRevision);
     if (redriven.changes === 0) return { result: "already_claimed", presentation: get(input.approvalId) };
     return { result: "redriven", presentation: get(input.approvalId)! };
   }
@@ -489,15 +499,23 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
     if (presentation.state === "expired") {
       return { ok: false, reason: "expired", message: `Approval ${input.approvalId} presentation expired.` };
     }
-    if (
-      input.expectedDeliveryCorrelationId
-      && presentation.deliveryCorrelationId
-      && presentation.deliveryCorrelationId !== input.expectedDeliveryCorrelationId
-    ) {
+    // K18-022: the caller-observed identity is REQUIRED — an exact
+    // presentation revision (monotonic integer) and the exact delivery
+    // correlation must be supplied. A takeover that cannot observe the
+    // current presentation must not fence it; callers without an existing
+    // observation use the distinct initial-presentation operation instead.
+    if (!input.expectedDeliveryCorrelationId || input.expectedDeliveryCorrelationId.trim().length === 0) {
+      return { ok: false, reason: "stale", message: `Presentation takeover requires expectedDeliveryCorrelationId (caller-observed delivery correlation).` };
+    }
+    if (input.expectedPresentationRevision === undefined
+      || !Number.isInteger(input.expectedPresentationRevision)
+      || input.expectedPresentationRevision < 0) {
+      return { ok: false, reason: "stale", message: `Presentation takeover requires an exact integer expectedPresentationRevision (caller-observed revision).` };
+    }
+    if (presentation.deliveryCorrelationId !== input.expectedDeliveryCorrelationId) {
       return { ok: false, reason: "stale", message: `Approval ${input.approvalId} presentation moved on; refetch and retry.` };
     }
-    if (Number.isFinite(input.expectedPresentationRevision)
-      && Math.abs(Date.parse(row.updated_at) - input.expectedPresentationRevision) > 1) {
+    if (presentation.presentationRevision !== input.expectedPresentationRevision) {
       return { ok: false, reason: "stale", message: `Approval ${input.approvalId} presentation moved on; refetch and retry.` };
     }
     const now = new Date().toISOString();
@@ -514,9 +532,10 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
             reviewer_context_id = ?,
             acknowledged_at = null,
             unavailable_reason = ?,
-            updated_at = ?
+            updated_at = ?,
+            presentation_revision = presentation_revision + 1
         where approval_id = ? and state not in ('decision_committed', 'expired')
-          and updated_at = ?
+          and presentation_revision = ?
       `)
       .run(
         deliveryCorrelationId,
@@ -525,7 +544,7 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
         `takeover: ${input.reason.slice(0, 200)}`,
         now,
         input.approvalId,
-        row.updated_at,
+        input.expectedPresentationRevision,
       );
     if (taken.changes === 0) {
       return { ok: false, reason: "stale", message: `Approval ${input.approvalId} presentation moved on; refetch and retry.` };
@@ -587,7 +606,8 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
             ui_generation = ?,
             reviewer_context_id = ?,
             acknowledged_at = null,
-            updated_at = ?
+            updated_at = ?,
+            presentation_revision = presentation_revision + 1
         where approval_id = ?
           and state in ('delivery_pending', 'presented', 'acknowledged', 'presentation_unavailable')
       `)
@@ -646,7 +666,8 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
         update approval_presentations
         set state = 'acknowledged',
             acknowledged_at = ?,
-            updated_at = ?
+            updated_at = ?,
+            presentation_revision = presentation_revision + 1
         where approval_id = ? and state = 'presented'
       `)
       .run(now, now, input.approvalId);
@@ -678,7 +699,12 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
   function expire(approvalId: string): ApprovalPresentation | undefined {
     const row = ensurePresentation(approvalId);
     if (!row) return undefined;
-    if (row.state === "decision_committed" || row.state === "presentation_unavailable") return rowToPresentation(row);
+    // K18-024: only a committed decision survives approval expiry. EVERY
+    // other presentation state (including presentation_unavailable and
+    // recovery-eligible rows) MUST leave the due/recovery set when the
+    // approval itself expires — otherwise expired pending presentations
+    // keep obstructing recovery pagination.
+    if (row.state === "decision_committed") return rowToPresentation(row);
     const now = new Date().toISOString();
     database.sqlite
       .prepare(`
@@ -686,7 +712,7 @@ export function createApprovalPresentationStore(database: DatabaseHandle): Appro
         set state = 'expired',
             expired_at = ?,
             updated_at = ?
-        where approval_id = ?
+        where approval_id = ? and state != 'decision_committed'
       `)
       .run(now, now, approvalId);
     return get(approvalId);

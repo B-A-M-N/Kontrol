@@ -36,6 +36,10 @@ export interface ReviewerAdminRoutesDeps {
       providePolicyApproval: typeof providePolicyApprovalAuthority;
     };
   };
+  /** K18-025: canonical mutation receipts — owner decision idempotency. When
+   * present, a caller-stable clientMutationId replays the committed decision
+   * after a lost HTTP response instead of re-deciding or reporting not-found. */
+  mutationReceipts?: import("../mutation-receipts.js").MutationReceiptStore;
 }
 
 type ProvidePolicyApprovalResult =
@@ -361,9 +365,21 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
       return;
     }
     const expectedDeliveryCorrelationId = typeof body.expectedDeliveryCorrelationId === "string" ? body.expectedDeliveryCorrelationId.trim() : "";
+    // K18-022: exact caller-observed integer revision is REQUIRED — no
+    // infinite-revision default. The embedded presentation projection
+    // carries the monotonic revision.
+    const approvalPresentation = (approval as { presentation?: { presentationRevision?: number } }).presentation;
     const expectedPresentationRevision = typeof body.expectedPresentationRevision === "number"
       ? body.expectedPresentationRevision
-      : Number.POSITIVE_INFINITY;
+      : (typeof approvalPresentation?.presentationRevision === "number" ? approvalPresentation.presentationRevision : Number.NaN);
+    if (!Number.isInteger(expectedPresentationRevision) || expectedPresentationRevision < 0) {
+      res.status(409).json({
+        ok: false,
+        code: "stale",
+        message: "expectedPresentationRevision (exact integer) is required for takeover; fetch the current presentation projection first.",
+      });
+      return;
+    }
     const takeover = config.approvalRequests?.takeoverPresentation({
       approvalId,
       expectedDeliveryCorrelationId,
@@ -410,6 +426,52 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
     const uiGeneration = typeof body.uiGeneration === "string" ? body.uiGeneration.trim() : "";
     const deliveryCorrelationId = typeof body.deliveryCorrelationId === "string" ? body.deliveryCorrelationId.trim() : "";
     const presentationCorrelationId = typeof body.presentationCorrelationId === "string" ? body.presentationCorrelationId.trim() : "";
+    // K18-025: caller-stable mutation identity. A retry with the SAME
+    // clientMutationId replays the committed decision receipt after a lost
+    // HTTP response; a DIFFERENT request body under the same ID conflicts.
+    const clientMutationId = typeof body.clientMutationId === "string" ? body.clientMutationId.trim() : "";
+    const decisionRequest = {
+      approvalId,
+      decision,
+      ...(reason ? { reason } : {}),
+      workspaceId,
+      uiGeneration,
+      deliveryCorrelationId,
+      presentationCorrelationId,
+    };
+    const receipt = deps.mutationReceipts && clientMutationId
+      ? deps.mutationReceipts.begin({
+          principalId: ownerFallbackReviewerContextId(auth),
+          operation: "owner.approval.decision",
+          clientMutationId,
+          request: decisionRequest,
+        })
+      : undefined;
+    if (receipt?.kind === "replay") {
+      // The decision already committed durably; return its recorded receipt.
+      const prior = receipt.result as { httpStatus?: number; body?: unknown } | undefined;
+      res.setHeader("Cache-Control", "no-store");
+      res.status(typeof prior?.httpStatus === "number" ? prior.httpStatus : 200).json(
+        prior?.body ?? { ok: true, approvalId, replayed: true },
+      );
+      return;
+    }
+    if (receipt?.kind === "conflict") {
+      res.status(409).json({
+        ok: false,
+        code: "mutation_conflict",
+        message: "clientMutationId was already used with a different decision request; use a new mutation ID.",
+      });
+      return;
+    }
+    if (receipt?.kind === "pending") {
+      res.status(409).json({
+        ok: false,
+        code: "mutation_pending",
+        message: "An earlier request with this clientMutationId is still in flight; retry after it settles.",
+      });
+      return;
+    }
     if (!approvalId || !decision || !workspaceId || !uiGeneration || !deliveryCorrelationId || !presentationCorrelationId) {
       res.status(400).json({
         ok: false,
@@ -478,6 +540,36 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
       },
     ) as ProvidePolicyApprovalResult;
     const isError = "isError" in result && result.isError === true;
+    // K18-025: durably record the committed decision under the caller's
+    // mutation ID so a lost HTTP response replays this exact receipt.
+    if (receipt && clientMutationId) {
+      const httpStatus = isError ? 409 : 200;
+      const responseBody = {
+        ok: !isError,
+        approvalId,
+        content: result.content.map((entry) => entry.text ?? "").join(" "),
+      };
+      if (isError) {
+        // Validation/authority rejections never mutated authoritative state.
+        deps.mutationReceipts?.abandon({
+          principalId: ownerFallbackReviewerContextId(auth),
+          operation: "owner.approval.decision",
+          clientMutationId,
+          request: decisionRequest,
+        });
+      } else {
+        deps.mutationReceipts?.complete({
+          principalId: ownerFallbackReviewerContextId(auth),
+          operation: "owner.approval.decision",
+          clientMutationId,
+          request: decisionRequest,
+          result: { httpStatus, body: responseBody },
+        });
+      }
+      res.setHeader("Cache-Control", "no-store");
+      res.status(httpStatus).json(responseBody);
+      return;
+    }
     res.setHeader("Cache-Control", "no-store");
     res.status(isError ? 409 : 200).json({
       ok: !isError,

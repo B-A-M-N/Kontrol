@@ -54,10 +54,18 @@ const CAPABILITY_TO_KIND: ReadonlyArray<readonly [readonly string[], Qualificati
   [["participant-federation", "multi_participant_federation"], "multi_participant_federation"],
   [["agent-message-round-trip", "agent_message_round_trip"], "agent_message_round_trip"],
   [["worker-handoff", "worker_handoff"], "worker_handoff"],
-  [["human-control", "workspace_app_human_control"], "workspace_app_human_control"],
+  // K18-019: the human authorization LIFECYCLE is a core capability — the
+  // Workspace App is one presentation path, the owner CLI fallback and
+  // native approval interfaces are others. Declaring the specific surface
+  // requires that surface's own qualification; `human-control` alone
+  // requires the generic authorization lifecycle evidence.
+  [["human-control", "workspace_app_human_control", "workspace-app"], "workspace_app_human_control"],
   [["webui-supervised-execution", "webui_round_trip"], "webui_round_trip"],
   [["native-surface", "native_surface_round_trip"], "native_surface_round_trip"],
+  // K18-018: event-driven and interchangeability capabilities.
   [["external-reviewer", "external_reviewer_round_trip"], "external_reviewer_round_trip"],
+  [["mcp-events", "event-driven-review", "event_driven_review"], "external_reviewer_round_trip"],
+  [["provider-interchangeability", "cross-provider-continuation", "cross_provider_continuation"], "external_reviewer_round_trip"],
 ];
 
 /** Qualification kinds that always stay required (capability-independent). */

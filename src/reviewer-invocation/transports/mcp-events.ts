@@ -14,7 +14,7 @@ import {
 } from "../event-subscriptions.js";
 import { safeOutboundPost } from "../outbound-http-policy.js";
 import { eventTypeForProtocol } from "../types.js";
-import type { ReviewerTransportAdapter, TransportDispatchOutcome } from "../transports.js";
+import { retryAfterToRetryAt, type ReviewerTransportAdapter, type TransportDispatchOutcome } from "../transports.js";
 
 export function createMcpEventsTransport(deps: {
   subscriptions: ReviewerEventSubscriptionStore;
@@ -164,6 +164,9 @@ export function createMcpEventsTransport(deps: {
 
         lastStatus = res.status;
         if (res.status === 429) {
+          // K18-015: propagate the provider's Retry-After as the durable
+          // quota recovery deadline (K18-003 semantics — never shortened).
+          const retryAt = retryAfterToRetryAt(res.responseHeaders?.get("retry-after") ?? undefined);
           deps.subscriptions.recordRecipientDelivery({
             invocationId: invocation.id,
             subscriptionId: sub.id,
@@ -172,7 +175,7 @@ export function createMcpEventsTransport(deps: {
             state: "failed",
             httpStatus: 429,
             errorCode: "provider_rate_limited",
-            errorReason: `HTTP 429 for subscription ${sub.id}`,
+            errorReason: `HTTP 429 for subscription ${sub.id}${retryAt ? `; provider instructed retry at ${retryAt}` : ""}`,
           });
           // T-005 partial fan-out: an earlier recipient's ambiguous dispatch
           // outcome must not be erased by a later recipient's quota failure.
@@ -187,7 +190,8 @@ export function createMcpEventsTransport(deps: {
           return {
             status: "blocked_quota",
             code: "provider_rate_limited",
-            reason: `Event callback returned HTTP 429 for subscription ${sub.id}.`,
+            reason: `Event callback returned HTTP 429 for subscription ${sub.id}.${retryAt ? ` Provider instructed retry at ${retryAt}.` : ""}`,
+            ...(retryAt ? { retryAt } : {}),
             receipt: { transport: "mcp_events", attemptedAt: timestamp, httpStatus: 429 },
           };
         }

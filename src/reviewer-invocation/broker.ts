@@ -16,6 +16,7 @@ import type { DatabaseHandle } from "../db/client.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import type { EventStore } from "../event-log.js";
 import type { ReviewerInvocationStore } from "./invocation-store.js";
+import { providerAdapterRegistry } from "./providers/registry.js";
 import { runRecoverableWatchdogSweep } from "./recovery.js";
 import type { ReviewerTransportAdapter, TransportDispatchOutcome } from "./transports.js";
 import {
@@ -101,7 +102,56 @@ export function createReviewerInvocationBroker(deps: {
   transports?: Partial<Record<ReviewerTransport, ReviewerTransportAdapter>>;
   resolveCredentialGeneration?: (credentialRefId: string) => number | undefined;
   clock?: () => Date;
+  /**
+   * K18-007: when true, dispatch admission additionally requires the
+   * provider adapter's `providerContractVerified` evidence for execution
+   * triggering (verified external contract + configured installation).
+   * Production defaults to false only while no adapter has a verified
+   * contract; a deployment that declares a provider production-ready flips
+   * this via its own operator-controlled contract, never by inference.
+   * Controlled qualification runs bypass this gate through
+   * `qualificationMode`.
+   */
+  requireVerifiedProviderContract?: boolean;
+  /** K18-007: explicit controlled-qualification execution (bypasses the
+   * verified-contract admission gate WITHOUT granting any review authority).
+   * Receipts produced under this mode carry executionMode
+   * `qualification_attempt` and never count as operational qualification
+   * until independently verified. */
+  qualificationMode?: boolean;
 }): ReviewerInvocationBroker {
+  /** K18-007: resolve the enrollment's provider adapter ID from the durable transport config. */
+  const invocationEnrolledProviderAdapterId = (
+    db: DatabaseHandle | undefined,
+    invocation: ReviewerInvocation,
+  ): string | undefined => {
+    if (!db || !invocation.enrollmentId) return undefined;
+    const row = db.sqlite.prepare(`
+      select t.provider_adapter_id as providerAdapterId
+        from external_reviewer_enrollments e
+        join reviewer_transport_configs t on t.id = e.transport_config_id
+       where e.id = ? limit 1
+    `).get(invocation.enrollmentId) as { providerAdapterId?: string | null } | undefined;
+    return row?.providerAdapterId ?? undefined;
+  };
+  const executionTriggerAdmission = (invocation: ReviewerInvocation): { ok: true } | { ok: false; code: string; reason: string } => {
+    if (deps.qualificationMode === true) return { ok: true };
+    if (deps.requireVerifiedProviderContract !== true) return { ok: true };
+    // Execution-trigger transports with unverified external contracts are
+    // experimental: they stay available for controlled qualification but are
+    // not production-admissible until independently verified.
+    const adapter = providerAdapterRegistry.get(
+      invocationEnrolledProviderAdapterId(deps.db, invocation) ?? "generic_webhook",
+    );
+    if (!adapter) return { ok: true };
+    const evidence = adapter.capabilityEvidence();
+    if (evidence.providerContractVerified) return { ok: true };
+    return {
+      ok: false,
+      code: "provider_contract_unverified",
+      reason: `Provider adapter "${adapter.id}" has no independently verified external execution contract; production execution triggering is unavailable (controlled qualification mode only).`,
+    };
+  };
   return {
     enqueue(input, now = new Date()) {
       const invocationMode = input.invocationMode ?? deriveInvocationMode(input.transport);
@@ -206,6 +256,25 @@ export function createReviewerInvocationBroker(deps: {
         // cancelled): the dispatch obligation is obsolete — completing the
         // outbox row is correct.
         return { invocation, outcome: { status: "no_op_pull" } };
+      }
+      // K18-007: execution-trigger admission. An adapter without an
+      // independently verified external contract stays experimental —
+      // available for controlled qualification mode, not for production
+      // dispatch.
+      const admission = executionTriggerAdmission(invocation);
+      if (!admission.ok) {
+        const fenced = deps.invocations.markBlocked(
+          invocation.id,
+          "blocked_auth",
+          admission.code,
+          admission.reason,
+          undefined,
+          now,
+        ) ?? invocation;
+        return {
+          invocation: fenced,
+          outcome: { status: "blocked_auth", code: admission.code, reason: admission.reason },
+        };
       }
 
       // K-WAKE-R2-009 & K-WAKE-R3-019: Never blindly retry if a prior dispatch attempt

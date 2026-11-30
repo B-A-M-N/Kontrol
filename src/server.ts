@@ -97,6 +97,7 @@ import { mountReviewerAdminRoutes } from "./server/reviewer-admin-routes.js";
 import { providePolicyApprovalAuthority } from "./policy/approval-authority.js";
 import type { PolicyToolConfig } from "./policy/types.js";
 import { createReviewerInvocationDispatcher } from "./reviewer-invocation/dispatcher.js";
+import { drainReplacementObligations } from "./reviewer-invocation/replacement-materialization.js";
 import { createReviewerInvocationBroker } from "./reviewer-invocation/broker.js";
 import { ReviewerInvocationStore } from "./reviewer-invocation/invocation-store.js";
 import { createInvocationProtocolPacketReader } from "./reviewer-invocation/protocol-packet-reader.js";
@@ -391,10 +392,17 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       providePolicyApproval: typeof providePolicyApprovalAuthority;
     };
   } = {};
+  // K18-025: lazily-resolved holder for the mutation receipt store created
+  // later in startup; owner-approval decision idempotency reads through it.
+  const mutationReceiptsRef: { current: ReturnType<typeof createMutationReceiptStore> | undefined } = { current: undefined };
   mountReviewerAdminRoutes(app, {
     db,
     config,
     policyApprovalAuthorityRef: ownerApprovalAuthorityRef,
+    // Created later in startup; resolved lazily at request time.
+    get mutationReceipts() {
+      return mutationReceiptsRef.current;
+    },
     authenticateOwner: async (req) => {
       const authHeader = req.header("authorization")?.trim() ?? "";
       if (!authHeader.startsWith("Bearer ")) return undefined;
@@ -439,6 +447,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       ? { isGenerationAlive: createRuntimeLockGenerationLiveness(config.stateDir, config.launchGenerationId) }
       : {}),
   });
+  mutationReceiptsRef.current = mutationReceipts;
   const workspaceStore = createWorkspaceStore(db);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
   const reviewCheckpoints = createReviewCheckpointManager({
@@ -951,6 +960,23 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     config,
   });
   reviewerInvocationDispatcher.start();
+  // K18-009/K18-010: drain durable replacement obligations LIVE (written in
+  // the route-replacement transaction). Startup recovery only backstops
+  // interrupted obligations — provider switching must not require a restart.
+  const drainReplacementObligationsLive = (): void => {
+    try {
+      drainReplacementObligations({ db, dispatchOutbox });
+    } catch (error) {
+      console.warn(`[kontrol] replacement-obligation drain error: ${error instanceof Error ? error.message : String(error).slice(0, 200)}`);
+    }
+  };
+  drainReplacementObligationsLive();
+  dispatchOutbox.subscribe(() => {
+    // Any outbox activity re-checks pending obligations; the drain itself is
+    // bounded and idempotent. The review workflow's handoff materialization
+    // (which the obligation waits for) also lands here.
+    drainReplacementObligationsLive();
+  });
   const supervisorRuns = createSupervisorRuns(db);
   const approvalRequests = createApprovalRequestManager(db, {
     directReattachGraceMs: config.policyDirectApprovalReattachGraceMs,

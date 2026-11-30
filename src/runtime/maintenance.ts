@@ -38,7 +38,7 @@ export interface MaintenanceDeps {
   onApprovalExpired?: (approvalId: string) => void;
   /** K-004/K17-003: bounded presentation-recovery re-drive for failing surfaces. */
   presentationRecovery?: {
-    listRecoveryDue(now: string, limit: number): Array<{ approvalId: string; state: string; recoveryAttempts?: number; updatedAt: string }>;
+    listRecoveryDue(now: string, limit: number): Array<{ approvalId: string; state: string; recoveryAttempts?: number; updatedAt: string; presentationRevision: number }>;
     claimAndRecoverPresentation(input: { approvalId: string; expectedRevision: number; now: string; maximumAttempts: number }): { result: string };
     /** K17-004: notify the attention surface that a fresh attempt exists. */
     onRedrive?(approvalId: string): void;
@@ -279,7 +279,10 @@ export function createMaintenanceCoordinator(deps: MaintenanceDeps) {
             for (const presentation of due) {
               const outcome = presentationRecovery!.claimAndRecoverPresentation({
                 approvalId: presentation.approvalId,
-                expectedRevision: Date.parse(presentation.updatedAt),
+                // K18-023: the CAS predicate is the caller-observed monotonic
+                // integer revision (not a timestamp), so a stale observation
+                // can never drive a newer record.
+                expectedRevision: presentation.presentationRevision,
                 now: nowIso,
                 maximumAttempts: PRESENTATION_RECOVERY_MAX_ATTEMPTS,
               });

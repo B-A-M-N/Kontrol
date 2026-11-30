@@ -505,6 +505,10 @@ try {
   } finally {
     await rev2Conn.close();
   }
+  // K18-012/013: the route-replacement admission guard treats a picked_up
+  // invocation as an unresolved provider execution. The verdict was refused,
+  // so release the claim — the fixture leaves no in-flight execution behind.
+  invocations.releaseClaim(approvalInv.id, approvalClaim.fencingToken);
 
   // ── 12. Restart before dispatch & 13. Restart after ambiguous delivery & 15. Provider quota exhaustion ──
   const whTcfg = new ReviewerTransportConfigRegistry(db).register({

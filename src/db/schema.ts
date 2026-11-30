@@ -745,6 +745,9 @@ export const approvalPresentations = sqliteTable("approval_presentations", {
   staleAttempts: integer("stale_attempts").notNull().default(0),
   unauthorizedAttempts: integer("unauthorized_attempts").notNull().default(0),
   unpresentedAttempts: integer("unpresented_attempts").notNull().default(0),
+  // K18-022: monotonic durable integer revision — the exact CAS predicate
+  // for takeover and recovery; replaces timestamp-tolerance comparisons.
+  presentationRevision: integer("presentation_revision").notNull().default(0),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 }, (table) => [
