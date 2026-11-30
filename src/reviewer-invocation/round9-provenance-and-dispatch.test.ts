@@ -836,6 +836,13 @@ try {
     });
 
     const whBroker = createReviewerInvocationBroker({
+      // K19-003: these fixtures test pre-send transport aborts (credential
+      // rotation R9-011/R9-013, cancellation R9-012) inside the transport
+      // adapter — production admission is covered by
+      // execution-trigger-admission.test.ts. generic_webhook has no verified
+      // provider contract, so use the documented controlled-qualification
+      // mode to reach the transport boundary.
+      qualificationMode: true,
       db,
       invocations,
       dispatchOutbox: outbox,
@@ -899,6 +906,7 @@ try {
       }) as typeof fetch,
     });
     const whBroker2 = createReviewerInvocationBroker({
+      qualificationMode: true, // K19-003: same controlled-qualification opt-in as whBroker.
       db,
       invocations,
       dispatchOutbox: outbox,
