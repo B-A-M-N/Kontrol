@@ -197,6 +197,13 @@ try {
       contextPolicy: "isolated_invocation",
       enrollmentId: pullEnr.id,
       maxReviewRounds: 3,
+      // K17-016: the session already holds an ACCEPTED invocation from the
+      // conforming-adapter scenario above; in-flight replacement now requires
+      // an explicit operator-authorized takeover recording its disposition.
+      operatorTakeover: {
+        disposition: "test scenario: prior accepted invocation superseded by the scheduled-pull control",
+        authorizedByPrincipalId: "owner-t004",
+      },
     });
     const broker = createReviewerInvocationBroker({
       db,
