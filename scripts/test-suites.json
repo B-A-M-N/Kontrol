@@ -772,6 +772,17 @@
       "timeoutMs": 600000,
       "resourceProfile": "isolated-subprocess",
       "retryPolicy": "none"
+    },
+    {
+      "id": "k17-approval-recovery-pages",
+      "suite": "integration",
+      "command": [
+        "tsx",
+        "src/approval-recovery-pages.test.ts"
+      ],
+      "timeoutMs": 600000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
     }
   ]
 }
