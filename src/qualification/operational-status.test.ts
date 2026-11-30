@@ -24,7 +24,10 @@ const validHashA = "a".repeat(64);
 const validHashB = "b".repeat(64);
 
 try {
-  // 1. Fresh DB: zero receipts -> incomplete, 5 default kinds MISSING, agent_message_round_trip NOT REQUIRED (unavailable).
+  // 1. Fresh DB: zero receipts -> incomplete. K17: only capability-independent
+  //    kinds are required by default (reviewed_task_real_agent, worker_cancellation);
+  //    WebUI / human-control / native-surface / handoff are OPTIONAL unless the
+  //    deployment contract declares them. Optional kinds report "unavailable".
   const initial = evaluateOperationalQualification({
     db,
     buildIdentity: "build-op-1",
@@ -35,22 +38,38 @@ try {
   const byKind = Object.fromEntries(initial.items.map((i) => [i.kind, i]));
   assert.equal(byKind.external_reviewer_round_trip?.required, false);
   assert.equal(byKind.multi_participant_federation?.required, false);
-  assert.equal(byKind.native_surface_round_trip?.required, true);
-  assert.equal(byKind.native_surface_round_trip?.state, "missing");
-  assert.equal(byKind.native_surface_round_trip?.availableToExecute, false);
-  assert.equal(byKind.webui_round_trip?.required, true);
-  assert.equal(byKind.webui_round_trip?.state, "missing");
-  assert.equal(byKind.workspace_app_human_control?.required, true);
-  assert.equal(byKind.workspace_app_human_control?.state, "missing");
+  // K17: optional legacy-compatible transports are capability-dependent now.
+  assert.equal(byKind.native_surface_round_trip?.required, false);
+  assert.equal(byKind.native_surface_round_trip?.state, "unavailable");
+  assert.equal(byKind.webui_round_trip?.required, false);
+  assert.equal(byKind.webui_round_trip?.state, "unavailable");
+  assert.equal(byKind.workspace_app_human_control?.required, false);
+  assert.equal(byKind.workspace_app_human_control?.state, "unavailable");
   assert.equal(byKind.reviewed_task_real_agent?.required, true);
   assert.equal(byKind.reviewed_task_real_agent?.state, "missing");
   assert.equal(byKind.reviewed_task_real_agent?.availableToExecute, false);
   assert.equal(byKind.worker_cancellation?.required, true);
   assert.equal(byKind.worker_cancellation?.state, "missing");
-  assert.equal(byKind.worker_handoff?.required, true);
-  assert.equal(byKind.worker_handoff?.state, "missing");
+  // worker_handoff is required when handoff is supported (declared capability);
+  // undeclared, it stays optional.
+  assert.equal(byKind.worker_handoff?.required, false);
+  assert.equal(byKind.worker_handoff?.state, "unavailable");
   assert.equal(byKind.agent_message_round_trip?.required, false);
   assert.equal(byKind.agent_message_round_trip?.state, "unavailable");
+
+  // 1b. Declaring the browser capabilities in the deployment contract makes
+  //     them REQUIRED again (operator-controlled contract, never runtime health).
+  const withBrowserCaps = evaluateOperationalQualification({
+    db,
+    buildIdentity: "build-op-1",
+    toolSurfaceVersion: "surface-op-1",
+    requiredCapabilities: ["webui_round_trip", "workspace_app_human_control", "native_surface_round_trip", "worker_handoff"],
+  });
+  const capsByKind = Object.fromEntries(withBrowserCaps.items.map((i) => [i.kind, i]));
+  assert.equal(capsByKind.webui_round_trip?.required, true, "declared webui capability must require webui_round_trip");
+  assert.equal(capsByKind.workspace_app_human_control?.required, true);
+  assert.equal(capsByKind.native_surface_round_trip?.required, true);
+  assert.equal(capsByKind.worker_handoff?.required, true);
 
   // 2. P0 regression: an OFFLINE agent configured/registered with native-reply-resume
   //    MUST STILL require agent_message_round_trip — killing an agent must never weaken requirements!
@@ -207,7 +226,7 @@ try {
     buildIdentity: "build-op-1",
     toolSurfaceVersion: "surface-op-1",
   });
-  assert.equal(qualifiedStatus.qualified, true, "all 6 required kinds qualified must report qualified=true");
+  assert.equal(qualifiedStatus.qualified, true, "all capability-independent required kinds qualified must report qualified=true");
   for (const item of qualifiedStatus.items.filter((i) => i.required)) {
     assert.equal(item.state, "qualified");
     assert.ok(item.receiptId);

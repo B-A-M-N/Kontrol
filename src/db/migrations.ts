@@ -178,6 +178,7 @@ const migrations: Migration[] = [
   { version: 153, name: "external-observation-claim-and-dispatch-authority", up: migrateExternalObservationClaimAndDispatchAuthority },
   { version: 154, name: "approval-presentation-recovery-and-surface-evidence", up: migrateApprovalPresentationRecoveryAndSurfaceEvidence },
   { version: 155, name: "approval-surface-evidence-scoping", up: migrateApprovalSurfaceEvidenceScoping },
+  { version: 156, name: "review-route-takeover-audit", up: migrateReviewRouteTakeoverAudit },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -3675,4 +3676,28 @@ function migrateApprovalSurfaceEvidenceScoping(sqlite: Database.Database): void 
   addColumnIfMissing(sqlite, "approval_surface_events", "reviewer_context_id", "text");
   addColumnIfMissing(sqlite, "approval_surface_events", "surface_instance_id", "text");
   addColumnIfMissing(sqlite, "approval_surface_events", "connection_generation", "text");
+}
+
+/**
+ * Migration 156 (K17-016 route replacement takeover audit): an explicit,
+ * owner-authorized record of every in-flight reviewer-execution takeover
+ * during route replacement — which invocation, in which state, with what
+ * operator-recorded disposition. Route replacement never silently erases an
+ * in-flight provider execution.
+ */
+function migrateReviewRouteTakeoverAudit(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists review_route_takeovers (
+      id text primary key,
+      route_id text not null,
+      superseded_route_epoch integer not null,
+      invocation_id text not null,
+      invocation_state text not null,
+      disposition text not null,
+      authorized_by_principal_id text not null,
+      created_at text not null
+    );
+    create index if not exists review_route_takeovers_route_idx
+      on review_route_takeovers(route_id, superseded_route_epoch);
+  `);
 }

@@ -120,6 +120,20 @@ export interface ConfigureReviewLoopInput {
   skillConfigSha256?: string;
   /** Item #12: Explicitly marks skill provenance as reviewer-asserted (not catalog-verified). */
   skillProvenanceAssurance?: "reviewer_asserted_unverified";
+  /**
+   * K17-016: explicit operator-authorized takeover for in-flight route
+   * replacement. Required when a replacement would supersede an invocation
+   * whose provider execution is accepted, dispatched, picked up, or
+   * inspecting. The takeover records the disposition of the previous
+   * reviewer execution; unresolved execution uncertainty still blocks
+   * replacement outright.
+   */
+  operatorTakeover?: {
+    /** What happened to the previous reviewer's in-flight execution. */
+    disposition: string;
+    /** The operator/owner principal authorizing the takeover. */
+    authorizedByPrincipalId: string;
+  };
 }
 
 export interface ReviewRouteStore {
@@ -598,12 +612,13 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
           && input.expectedRevision !== undefined;
         const changesGeneration = changedMode || changedTransport || (changedBudget && !budgetOnlyInPlace)
           || changedProvenance || changedProjectBinding || changedEnabled;
-        // R-002: a transport/enrollment change must NOT silently replace a
-        // route while an external reviewer invocation for this work session is
-        // in an ambiguous execution state (uncertain). Superseding it would
-        // erase the only record that a provider may have started an execution.
-        // Accepted-and-receipted dispatches are reconciled durable outcomes,
-        // not ambiguity, and do not block replacement.
+        // R-002/K17-016: route replacement admission evaluates the CURRENT
+        // invocation lifecycle, not only explicit uncertainty:
+        //   uncertain                                -> reconcile first (never superseded)
+        //   dispatched/accepted/picked_up/inspecting -> explicit operator
+        //                                               takeover required
+        //   pending / blocked_* (not dispatched)     -> replacement permitted
+        //   settled/expired/superseded/cancelled     -> normal next-round routing
         if (changesGeneration && (changedTransport || input.enrollmentId !== undefined)) {
           const ambiguous = database.sqlite.prepare(`
             select id, state from reviewer_invocations
@@ -616,6 +631,55 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
             throw new Error(
               `Cannot replace the reviewer route while invocation ${ambiguous.id} is "${ambiguous.state}"; reconcile the ambiguous provider execution first (reviewer invocation reconcile).`,
             );
+          }
+          const inFlight = database.sqlite.prepare(`
+            select id, state from reviewer_invocations
+             where work_session_id = ?
+               and state in ('dispatched', 'accepted', 'picked_up', 'inspecting')
+               and route_epoch <= ?
+             order by updated_at desc
+             limit 1
+          `).get(existing.workSessionId, existing.routeEpoch) as { id: string; state: string } | undefined;
+          if (inFlight && !input.operatorTakeover) {
+            throw new Error(
+              `Cannot replace the reviewer route while invocation ${inFlight.id} is "${inFlight.state}"; the previous provider execution must be explicitly accounted for. Retry with an operator-authorized takeover recording its disposition, or reconcile the invocation first.`,
+            );
+          }
+          if (inFlight && input.operatorTakeover) {
+            const takeover = input.operatorTakeover;
+            if (!takeover.disposition || takeover.disposition.trim().length === 0) {
+              throw new Error("Operator takeover requires a nonempty disposition of the previous reviewer execution.");
+            }
+            if (!takeover.authorizedByPrincipalId || takeover.authorizedByPrincipalId.trim().length === 0) {
+              throw new Error("Operator takeover requires the authorizing principal.");
+            }
+            if (input.ownerPrincipalId !== takeover.authorizedByPrincipalId) {
+              throw new Error("Operator takeover must be authorized by the route's owner principal.");
+            }
+            const stateAtTakeover = inFlight.state;
+            try {
+              database.sqlite.prepare(`
+                insert into review_route_takeovers (
+                  id, route_id, superseded_route_epoch, invocation_id, invocation_state,
+                  disposition, authorized_by_principal_id, created_at
+                ) values (?, ?, ?, ?, ?, ?, ?, ?)
+              `).run(
+                `rrt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
+                existing.id,
+                existing.routeEpoch,
+                inFlight.id,
+                stateAtTakeover,
+                takeover.disposition.trim().slice(0, 500),
+                takeover.authorizedByPrincipalId,
+                now,
+              );
+            } catch {
+              // Pre-migration table: fail closed rather than silently
+              // superseding an in-flight execution without its record.
+              throw new Error(
+                "Operator takeover requires the review_route_takeovers record (schema migration); refusing in-flight replacement without an audit record.",
+              );
+            }
           }
         }
         if (changesGeneration) {

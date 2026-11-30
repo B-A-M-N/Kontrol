@@ -24,14 +24,54 @@ import {
   type QualificationFieldMismatch,
 } from "./receipt-matcher.js";
 
+/**
+ * K17/transport-independent correction: the default required set contains
+ * ONLY capability-independent qualifications. WebUI round trip, WebUI
+ * human control, and native surface round trip are OPTIONAL legacy-compatible
+ * transports — required only when the deployment contract explicitly declares
+ * those capabilities. This is the architectural point of K-WAKE: durable
+ * external reviewer invocation removes the mandatory WebUI/browser dependency,
+ * so a browser-free deployment must be able to become operationally qualified
+ * without WebUI round-trip evidence.
+ *
+ * Mandatory in every profile: reviewed_task_real_agent, worker_cancellation
+ * (controlled workers), worker_handoff when handoff is supported. Optional
+ * (capability-dependent): webui_round_trip, workspace_app_human_control,
+ * native_surface_round_trip, persistent_review_loop,
+ * multi_participant_federation, agent_message_round_trip,
+ * external_reviewer_round_trip (required for external-orchestration
+ * deployments via the capability contract — never "qualified because
+ * optional").
+ */
 export const DEFAULT_REQUIRED_QUALIFICATION_KINDS: readonly QualificationKind[] = [
-  "webui_round_trip",
-  "workspace_app_human_control",
   "reviewed_task_real_agent",
   "worker_cancellation",
-  "worker_handoff",
-  "native_surface_round_trip",
 ] as const;
+
+/** Capability tokens that make a transport-qualification kind REQUIRED. */
+const CAPABILITY_TO_KIND: ReadonlyArray<readonly [readonly string[], QualificationKind]> = [
+  [["persistent-review", "persistent_review_loop"], "persistent_review_loop"],
+  [["participant-federation", "multi_participant_federation"], "multi_participant_federation"],
+  [["agent-message-round-trip", "agent_message_round_trip"], "agent_message_round_trip"],
+  [["worker-handoff", "worker_handoff"], "worker_handoff"],
+  [["human-control", "workspace_app_human_control"], "workspace_app_human_control"],
+  [["webui-supervised-execution", "webui_round_trip"], "webui_round_trip"],
+  [["native-surface", "native_surface_round_trip"], "native_surface_round_trip"],
+  [["external-reviewer", "external_reviewer_round_trip"], "external_reviewer_round_trip"],
+];
+
+/** Qualification kinds that always stay required (capability-independent). */
+const ALWAYS_REQUIRED_KINDS: readonly QualificationKind[] = ["reviewed_task_real_agent", "worker_cancellation"];
+
+/**
+ * K17: an enabled browser transport that FAILS qualification must never be
+ * silently dropped from the required set (disabling a required feature must
+ * not turn a failed qualification green). Changing the deployment contract is
+ * an explicit operator operation — the capability tokens above come only from
+ * operator-controlled configuration (KONTROL_REQUIRED_CAPABILITIES /
+ * config.json / deployment profile), never from runtime health.
+ */
+export { CAPABILITY_TO_KIND, ALWAYS_REQUIRED_KINDS };
 
 export interface ConfiguredAgentContract {
   id?: string;
@@ -164,41 +204,29 @@ export function resolveRequiredQualificationKinds(options: {
   }
 
   const required = new Set<QualificationKind>(DEFAULT_REQUIRED_QUALIFICATION_KINDS);
-  // Section 12: Map explicit deployment capability declarations directly to
-  // required qualification gates so missing/unavailable capabilities NEVER
-  // silently downgrade to optional.
+  // Section 12 / K17: map explicit deployment capability declarations to
+  // required qualification gates through ONE matrix. Missing/unavailable
+  // capabilities NEVER silently downgrade to optional, and an OPTIONAL
+  // transport (WebUI, native surface) is required only when the operator
+  // explicitly declares it in the deployment contract.
   const capSet = new Set((options.requiredCapabilities ?? []).map((c) => c.trim().toLowerCase()));
-  if (capSet.has("persistent-review") || capSet.has("persistent_review_loop")) {
-    required.add("persistent_review_loop");
+  for (const [tokens, kind] of CAPABILITY_TO_KIND) {
+    if (tokens.some((token) => capSet.has(token))) required.add(kind);
   }
-  if (capSet.has("participant-federation") || capSet.has("multi_participant_federation")) {
-    required.add("multi_participant_federation");
-  }
-  if (capSet.has("agent-message-round-trip") || capSet.has("agent_message_round_trip")) {
-    required.add("agent_message_round_trip");
-  }
-  if (capSet.has("worker-handoff") || capSet.has("worker_handoff")) {
-    required.add("worker_handoff");
-  }
-  if (capSet.has("human-control") || capSet.has("workspace_app_human_control")) {
-    required.add("workspace_app_human_control");
-  }
-  if (capSet.has("webui-supervised-execution") || capSet.has("webui_round_trip")) {
-    required.add("webui_round_trip");
-    required.add("reviewed_task_real_agent");
+  // K17/Q-001: a deployment that declares durable external orchestration
+  // (explicit env/config flag or an actual external-invocation target) MUST
+  // qualify the external reviewer round trip — never "qualified because
+  // optional".
+  if ((options as { requireExternalReviewerRoundTrip?: boolean }).requireExternalReviewerRoundTrip === true) {
+    required.add("external_reviewer_round_trip");
   }
   // Q-001: declaring the external-reviewer capability in the deployment
   // capability contract makes the external_reviewer_round_trip qualification
   // REQUIRED — the route is never "qualified because optional". Enable it via
   // KONTROL_REQUIRED_CAPABILITIES=external-reviewer (or config.json).
-  if (capSet.has("external-reviewer") || capSet.has("external_reviewer_round_trip")) {
-    required.add("external_reviewer_round_trip");
-  }
-  if (
-    options.defaultConversationMode === "persistent_project_thread"
+  if (options.defaultConversationMode === "persistent_project_thread"
     || options.defaultConversationMode === "persistent_session_thread"
-    || options.requirePersistentReviewLoop === true
-  ) {
+    || options.requirePersistentReviewLoop === true) {
     required.add("persistent_review_loop");
   }
   const configuredDeclaresReplyResume = (options.configuredAgents ?? []).some(
@@ -207,7 +235,14 @@ export function resolveRequiredQualificationKinds(options: {
   const contractDeclaresReplyResume = (options.requiredCapabilities ?? []).includes("native-reply-resume");
   const persistedDeclaresReplyResume = persistedAgentsDeclaringCapability(options.db, "native-reply-resume");
   const webuiSupervised = options.deploymentProfile === "webui_supervised";
-
+  // K17: a WebUI-supervised deployment profile EXPLICITLY declares the browser
+  // capabilities, so its transport qualifications are required — the profile
+  // is an operator-controlled deployment contract, not runtime health.
+  if (webuiSupervised) {
+    required.add("webui_round_trip");
+    required.add("workspace_app_human_control");
+    required.add("native_surface_round_trip");
+  }
   if (
     webuiSupervised
     || options.requireAgentMessageReceipt === true
@@ -216,9 +251,6 @@ export function resolveRequiredQualificationKinds(options: {
     || persistedDeclaresReplyResume
   ) {
     required.add("agent_message_round_trip");
-  }
-  if ((options as { requireExternalReviewerRoundTrip?: boolean }).requireExternalReviewerRoundTrip === true) {
-    required.add("external_reviewer_round_trip");
   }
   return required;
 }

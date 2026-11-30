@@ -684,6 +684,94 @@
       "timeoutMs": 600000,
       "resourceProfile": "isolated-subprocess",
       "retryPolicy": "none"
+    },
+    {
+      "id": "k17-owner-approval-fallback",
+      "suite": "integration",
+      "command": [
+        "tsx",
+        "src/server/owner-approval-fallback.test.ts"
+      ],
+      "timeoutMs": 600000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
+      "id": "k17-approval-surface-recovery",
+      "suite": "integration",
+      "command": [
+        "tsx",
+        "src/approval-surface-recovery.test.ts"
+      ],
+      "timeoutMs": 600000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
+      "id": "k17-provider-registry",
+      "suite": "integration",
+      "command": [
+        "tsx",
+        "src/reviewer-invocation/provider-registry.test.ts"
+      ],
+      "timeoutMs": 600000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
+      "id": "k17-provider-blockers",
+      "suite": "integration",
+      "command": [
+        "tsx",
+        "src/reviewer-invocation/provider-blockers.test.ts"
+      ],
+      "timeoutMs": 600000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
+      "id": "k17-dispatcher-retry-scheduling",
+      "suite": "integration",
+      "command": [
+        "tsx",
+        "src/reviewer-invocation/dispatcher-retry-scheduling.test.ts"
+      ],
+      "timeoutMs": 600000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
+      "id": "k17-send-boundary-contract",
+      "suite": "integration",
+      "command": [
+        "tsx",
+        "src/reviewer-invocation/send-boundary-contract.test.ts"
+      ],
+      "timeoutMs": 600000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
+      "id": "k17-route-replacement",
+      "suite": "integration",
+      "command": [
+        "tsx",
+        "src/reviewer-invocation/route-replacement.test.ts"
+      ],
+      "timeoutMs": 600000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
+    },
+    {
+      "id": "k17-production-composition",
+      "suite": "integration",
+      "command": [
+        "tsx",
+        "src/reviewer-invocation/production-composition.test.ts"
+      ],
+      "timeoutMs": 600000,
+      "resourceProfile": "isolated-subprocess",
+      "retryPolicy": "none"
     }
   ]
 }

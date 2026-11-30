@@ -234,6 +234,36 @@ export interface ExternalReviewerEnrollment {
   updatedAt: string;
 }
 
+/**
+ * K17-018: the three independently configurable reviewer dimensions. A Slack
+ * notification may wake a ChatGPT agent that returns through the OpenAI
+ * tunnel: Slack is the TRIGGER, ChatGPT is the REVIEWER PROVIDER, the tunnel
+ * is the RETURN PATH. Never collapse these into one provider enum — every
+ * combination must not become a new hardcoded integration.
+ *
+ * This contract binds the projection used by diagnostics, qualification
+ * evidence, and route configuration. The trigger mechanism is the
+ * transport's delivery role; the reviewer execution provider is the
+ * enrollment's provider; the authenticated return path is the connector
+ * identity (existing MCP ingress, OpenAI tunnel, scoped OAuth, or another
+ * authorized connection).
+ */
+export interface ReviewerDimensionProjection {
+  triggerMechanism: ReviewerTransport;
+  reviewerExecutionProvider: string;
+  authenticatedReturnPath: string;
+}
+
+export function projectReviewerDimensions(
+  enrollment: Pick<ExternalReviewerEnrollment, "transport" | "provider" | "connectorIdentity">,
+): ReviewerDimensionProjection {
+  return {
+    triggerMechanism: enrollment.transport,
+    reviewerExecutionProvider: enrollment.provider,
+    authenticatedReturnPath: enrollment.connectorIdentity,
+  };
+}
+
 export interface ReviewerInvocationDeliveryReceipt {
   transport: ReviewerTransport;
   attemptedAt: string;
