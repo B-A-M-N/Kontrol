@@ -520,6 +520,12 @@ try {
     contextPolicy: "isolated_invocation",
   }).invocation;
   const raceBroker = createReviewerInvocationBroker({
+    // K19-003: this fixture tests the claim/uncertain transport race
+    // (K-WAKE-R3-020), not production admission — that is covered by
+    // execution-trigger-admission.test.ts. The generic_webhook adapter has
+    // no verified provider contract, so the fixture runs in the documented
+    // controlled-qualification mode to reach the transport boundary.
+    qualificationMode: true,
     db,
     invocations,
     dispatchOutbox,
