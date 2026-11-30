@@ -94,7 +94,7 @@
     "test:integration": "node scripts/run-integration-tests.mjs",
     "test:lifecycle": "npm run test:integration",
     "test:runtime": "node scripts/run-runtime-tests.mjs",
-    "test:package": "node src/package-files-manifest.test.mjs && node src/release-bundle.test.mjs && node src/release-publish.test.mjs && node src/package-release.test.mjs",
+    "test:package": "node src/package-files-manifest.test.mjs && node src/release-bundle.test.mjs && node src/release-publish.test.mjs && node src/package-release.test.mjs && node scripts/plugin-tool-contract.test.mjs",
     "test:package-release": "node src/package-release.test.mjs",
     "test:workspace-app": "node scripts/probe-workspace-app.mjs",
     "test:mcp-inspection-output": "node --import tsx src/mcp-inspection-output.test.ts",
