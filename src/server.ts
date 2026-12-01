@@ -93,7 +93,7 @@ import { createScheduledJobStore } from "./scheduling/scheduled-job-store.js";
 import { createReviewRouteStore } from "./review-handoff/route-store.js";
 import { createReviewThreadStore } from "./review-thread/thread-store.js";
 import { createReviewerJobStore } from "./review-thread/reviewer-job-store.js";
-import { mountReviewerAdminRoutes, reconcileOwnerDecisionReceipts } from "./server/reviewer-admin-routes.js";
+import { mountReviewerAdminRoutes, mountProviderInstallationAdminRoutes, reconcileOwnerDecisionReceipts } from "./server/reviewer-admin-routes.js";
 import { providePolicyApprovalAuthority } from "./policy/approval-authority.js";
 import type { PolicyToolConfig } from "./policy/types.js";
 import { createReviewerInvocationDispatcher } from "./reviewer-invocation/dispatcher.js";
@@ -395,9 +395,13 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   // K18-025: lazily-resolved holder for the mutation receipt store created
   // later in startup; owner-approval decision idempotency reads through it.
   const mutationReceiptsRef: { current: ReturnType<typeof createMutationReceiptStore> | undefined } = { current: undefined };
+  // K20-R2: the CURRENT candidate build identity, resolved before the owner
+  // route mounts so promotion/admission binding is available at mount time.
+  const mountedBuildId = buildMeta.buildId ?? deploymentContext.expectedBuildId ?? config.expectedBuildId;
   mountReviewerAdminRoutes(app, {
     db,
     config,
+    currentBuildId: mountedBuildId,
     policyApprovalAuthorityRef: ownerApprovalAuthorityRef,
     // Created later in startup; resolved lazily at request time.
     get mutationReceipts() {
@@ -433,6 +437,27 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
           }
         } catch {
           return undefined;
+        }
+      }
+      return undefined;
+    },
+  });
+  // K20-R2: owner administration for provider installation promotion/revocation.
+  mountProviderInstallationAdminRoutes(app, {
+    db,
+    config,
+    currentBuildId: mountedBuildId,
+    authenticateOwner: async (req) => {
+      const authHeader = req.header("authorization")?.trim() ?? "";
+      if (!authHeader.startsWith("Bearer ")) return undefined;
+      const token = authHeader.slice("Bearer ".length).trim();
+      if (!token || token.startsWith("krv_")) return undefined;
+      const expectedOwnerToken = config.oauth.ownerToken?.trim() ?? "";
+      if (expectedOwnerToken && token.length === expectedOwnerToken.length) {
+        const a = Buffer.from(token, "utf8");
+        const b = Buffer.from(expectedOwnerToken, "utf8");
+        if (timingSafeEqual(a, b)) {
+          return { principalId: "owner" };
         }
       }
       return undefined;
@@ -533,7 +558,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   // K-WAKE-R11-001: Resolve complete server-owned runtime qualification authority
   // BEFORE constructing `RuntimeQualificationReceiptStore` so buildId, dynamic
   // toolSurfaceVersion, candidateContentSha256, and stateDir are ALWAYS enforced.
-  const effectiveBuildId = buildMeta.buildId ?? deploymentContext.expectedBuildId ?? config.expectedBuildId;
+  const effectiveBuildId = mountedBuildId;
   const currentToolSurfaceVersion = () => readMcpToolSurface().version;
   const runtimeQualificationAuthority = resolveRuntimeQualificationAuthority({
     stateDir: config.stateDir,

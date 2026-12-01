@@ -156,11 +156,28 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       reason: `Authoritative second enrollment "${secondEnrollmentId}" (gen=${secondEnrollmentGeneration}) not found or not active.`,
     };
   }
-  if (enr2!.transport !== transport) {
+  // K20-R1: ordinary (same-installation) qualification binds both rounds to
+  // the SAME transport. Cross-provider qualification may resolve to a
+  // different transport ONLY when the evidence explicitly declares the two
+  // trigger mechanisms interchangeable (`crossProviderReplacement.
+  // round2Transport`), and each round's dispatch authority is then verified
+  // against its OWN round transport.
+  const rawRound2Transport = hasCrossProviderBlock
+    ? String(crossProviderPrecheck?.round2Transport ?? "").trim()
+    : "";
+  const round2Transport = rawRound2Transport || transport;
+  if (round2Transport !== transport && !["scheduled_pull", "mcp_events", "https_webhook", "email_relay"].includes(round2Transport)) {
+    return {
+      ok: false,
+      code: "second_enrollment_transport_invalid",
+      reason: `crossProviderReplacement.round2Transport "${round2Transport}" is not a valid external transport.`,
+    };
+  }
+  if (enr2!.transport !== round2Transport) {
     return {
       ok: false,
       code: "second_enrollment_transport_mismatch",
-      reason: `Second enrollment transport "${enr2!.transport}" does not match evidence transport "${transport}"; provider interchangeability requires the same transport contract.`,
+      reason: `Second enrollment transport "${enr2!.transport}" does not match the expected round-2 transport "${round2Transport}".`,
     };
   }
 
@@ -202,6 +219,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     routeEpoch?: number;
     submissionId?: string;
     protocol?: string;
+    transport?: string;
     state?: string;
     claimGeneration?: number;
     claimedByPrincipalId?: string | null;
@@ -248,6 +266,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
              route_epoch as routeEpoch,
              submission_id as submissionId,
              protocol,
+             transport,
              state,
              claim_generation as claimGeneration,
              claimed_by_principal_id as claimedByPrincipalId,
@@ -616,83 +635,142 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
   }
   const verifiedProtocol = protocol1;
   let verifiedSubscriptionId: string | undefined;
+  // K20-R1: the cross-provider round-2 subscription (when distinct).
+  let verifiedSecondSubscriptionId: string | undefined;
+  // K20-R3: per-round verified subscriptions for causal correlation.
+  let roundSubscriptions: { sub1: { sid: string; dlvAt: string }; sub2: { sid: string; dlvAt: string } } | undefined;
   // K20-004: causal event-triggered pickup projection (mcp_events only).
   let eventTriggeredPickup = false;
   if (transport === "mcp_events") {
-    const dlvRows1 = (sqlite.prepare(`
-      select subscription_id as subscriptionId, created_at as createdAt
-        from reviewer_event_deliveries
-       where invocation_id = ? and state = 'accepted'
-    `).all?.(firstInvId) ?? []) as Array<{ subscriptionId?: string; createdAt?: string }>;
-    const dlvRows2 = (sqlite.prepare(`
-      select subscription_id as subscriptionId, created_at as createdAt
-        from reviewer_event_deliveries
-       where invocation_id = ? and state = 'accepted'
-    `).all?.(secondInvId) ?? []) as Array<{ subscriptionId?: string; createdAt?: string }>;
-    const subs1 = new Map<string, string>();
-    for (const r of dlvRows1) {
-      const sid = r.subscriptionId?.trim();
-      if (sid && !subs1.has(sid)) subs1.set(sid, r.createdAt ?? "");
-    }
-    const sharedEntries: Array<{ sid: string; dlv1At: string; dlv2At: string }> = [];
-    const seenShared = new Set<string>();
-    for (const r of dlvRows2) {
-      const sid = r.subscriptionId?.trim();
-      if (sid && subs1.has(sid) && !seenShared.has(sid)) {
-        seenShared.add(sid);
-        sharedEntries.push({ sid, dlv1At: subs1.get(sid)!, dlv2At: r.createdAt ?? "" });
+    // K20-R1: subscription identity is resolved PER ROUND. Same-installation
+    // qualification keeps the strict shared-subscription requirement (both
+    // rounds must carry accepted deliveries on ONE subscription bound to the
+    // primary enrollment). Cross-provider qualification resolves each round's
+    // subscription against its OWN enrollment — two independently enrolled
+    // MCP Events providers have distinct subscriptions, and the replacement
+    // transaction (verified below) is what binds the two rounds together.
+    const loadRoundSubscription = (invId: string, roundEnrollmentId: string): { sid: string; dlvAt: string } => {
+      const dlvRows = (sqlite.prepare(`
+        select subscription_id as subscriptionId, created_at as createdAt
+          from reviewer_event_deliveries
+         where invocation_id = ? and state = 'accepted'
+      `).all?.(invId) ?? []) as Array<{ subscriptionId?: string; createdAt?: string }>;
+      const subs = new Map<string, string>();
+      for (const r of dlvRows) {
+        const sid = r.subscriptionId?.trim();
+        if (sid && !subs.has(sid)) subs.set(sid, r.createdAt ?? "");
       }
+      if (subs.size !== 1) {
+        return { sid: "", dlvAt: "" };
+      }
+      const [sid, dlvAt] = [...subs.entries()][0]!;
+      // The subscription must belong to THIS round's enrollment.
+      const subRow = sqlite.prepare(
+        "select id from reviewer_event_subscriptions where id = ? and enrollment_id = ? limit 1",
+      ).get(sid, roundEnrollmentId) as { id?: string } | undefined;
+      if (!subRow?.id) return { sid: "", dlvAt: "" };
+      return { sid, dlvAt };
+    };
+    const verifySubscriptionRevision = (sid: string, dlvAt: string, roundEnrollmentId: string): boolean => {
+      // K-WAKE-R12-006: active, verified prior to the accepted delivery, and
+      // unmodified since verification (updated_at === verified_at).
+      const subRow = sqlite.prepare(`
+        select id, status, verified_at as verifiedAt, updated_at as updatedAt
+          from reviewer_event_subscriptions
+         where id = ? and enrollment_id = ?
+         limit 1
+      `).get(sid, roundEnrollmentId) as {
+        id?: string;
+        status?: string;
+        verifiedAt?: string | null;
+        updatedAt?: string | null;
+      } | undefined;
+      const subVerMs = Date.parse(subRow?.verifiedAt ?? "");
+      const dlvMs = Date.parse(dlvAt);
+      return Boolean(
+        subRow?.id
+        && subRow.status === "active"
+        && subRow.verifiedAt
+        && Number.isFinite(subVerMs)
+        && subRow.updatedAt === subRow.verifiedAt
+        && (!Number.isFinite(dlvMs) || subVerMs <= dlvMs),
+      );
+    };
+    let sub1: { sid: string; dlvAt: string };
+    let sub2: { sid: string; dlvAt: string };
+    if (hasCrossProviderBlock && secondEnrollmentId !== enrollmentId) {
+      sub1 = loadRoundSubscription(firstInvId, enrollmentId);
+      sub2 = loadRoundSubscription(secondInvId, secondEnrollmentId);
+      if (!sub1.sid || !sub2.sid) {
+        return {
+          ok: false,
+          code: "mcp_events_subscription_unverified",
+          reason: "Cross-provider MCP Events qualification requires exactly one accepted delivery subscription per round, each bound to that round's own enrollment.",
+        };
+      }
+      if (!verifySubscriptionRevision(sub1.sid, sub1.dlvAt, enrollmentId)
+        || !verifySubscriptionRevision(sub2.sid, sub2.dlvAt, secondEnrollmentId)) {
+        return {
+          ok: false,
+          code: "mcp_events_subscription_revision_mismatch",
+          reason: `Cross-provider MCP Events subscriptions ("${sub1.sid}", "${sub2.sid}") must be active, verified before their deliveries, and unmodified since verification.`,
+        };
+      }
+      verifiedSubscriptionId = sub1.sid;
+      verifiedSecondSubscriptionId = sub2.sid;
+    } else {
+      const dlvRows1 = (sqlite.prepare(`
+        select subscription_id as subscriptionId, created_at as createdAt
+          from reviewer_event_deliveries
+         where invocation_id = ? and state = 'accepted'
+      `).all?.(firstInvId) ?? []) as Array<{ subscriptionId?: string; createdAt?: string }>;
+      const dlvRows2 = (sqlite.prepare(`
+        select subscription_id as subscriptionId, created_at as createdAt
+          from reviewer_event_deliveries
+         where invocation_id = ? and state = 'accepted'
+      `).all?.(secondInvId) ?? []) as Array<{ subscriptionId?: string; createdAt?: string }>;
+      const subs1 = new Map<string, string>();
+      for (const r of dlvRows1) {
+        const sid = r.subscriptionId?.trim();
+        if (sid && !subs1.has(sid)) subs1.set(sid, r.createdAt ?? "");
+      }
+      const sharedEntries: Array<{ sid: string; dlv1At: string; dlv2At: string }> = [];
+      const seenShared = new Set<string>();
+      for (const r of dlvRows2) {
+        const sid = r.subscriptionId?.trim();
+        if (sid && subs1.has(sid) && !seenShared.has(sid)) {
+          seenShared.add(sid);
+          sharedEntries.push({ sid, dlv1At: subs1.get(sid)!, dlv2At: r.createdAt ?? "" });
+        }
+      }
+      if (sharedEntries.length !== 1) {
+        return {
+          ok: false,
+          code: "mcp_events_subscription_unverified",
+          reason: `MCP Events qualification requires one exact accepted subscription across both rounds (found ${sharedEntries.length}).`,
+        };
+      }
+      const chosen = sharedEntries[0]!;
+      if (!verifySubscriptionRevision(chosen.sid, chosen.dlv1At, enrollmentId)) {
+        return {
+          ok: false,
+          code: "mcp_events_subscription_revision_mismatch",
+          reason: `MCP Events subscription "${chosen.sid}" revision changed or was not verified prior to both accepted deliveries.`,
+        };
+      }
+      sub1 = { sid: chosen.sid, dlvAt: chosen.dlv1At };
+      sub2 = { sid: chosen.sid, dlvAt: chosen.dlv2At };
+      verifiedSubscriptionId = chosen.sid;
     }
-    if (sharedEntries.length !== 1) {
-      return {
-        ok: false,
-        code: "mcp_events_subscription_unverified",
-        reason: `MCP Events qualification requires one exact accepted subscription across both rounds (found ${sharedEntries.length}).`,
-      };
-    }
-    const chosen = sharedEntries[0]!;
-    // K-WAKE-R12-006: Verify subscription revision immutability — the subscription
-    // must be active, verified prior to BOTH accepted deliveries, and unmodified
-    // since verification (updated_at === verified_at)!
-    const subRow = sqlite.prepare(`
-      select id, status, verified_at as verifiedAt, updated_at as updatedAt
-        from reviewer_event_subscriptions
-       where id = ? and enrollment_id = ?
-       limit 1
-    `).get(chosen.sid, enrollmentId) as {
-      id?: string;
-      status?: string;
-      verifiedAt?: string | null;
-      updatedAt?: string | null;
-    } | undefined;
-    const subVerMs = Date.parse(subRow?.verifiedAt ?? "");
-    const dlv1Ms = Date.parse(chosen.dlv1At);
-    const dlv2Ms = Date.parse(chosen.dlv2At);
-    if (
-      !subRow?.id
-      || subRow.status !== "active"
-      || !subRow.verifiedAt
-      || !Number.isFinite(subVerMs)
-      || subRow.updatedAt !== subRow.verifiedAt
-      || (Number.isFinite(dlv1Ms) && subVerMs > dlv1Ms)
-      || (Number.isFinite(dlv2Ms) && subVerMs > dlv2Ms)
-    ) {
-      return {
-        ok: false,
-        code: "mcp_events_subscription_revision_mismatch",
-        reason: `MCP Events subscription "${chosen.sid}" revision changed or was not verified prior to both accepted deliveries.`,
-      };
-    }
-    verifiedSubscriptionId = chosen.sid;
 
-    // K20-004: establish the CAUSAL chain for event-triggered pickup — an
-    // accepted event delivery to each invocation must PRECEDE the invocation's
-    // authenticated claim (picked_up_at), and both rounds must carry accepted
-    // deliveries on the verified subscription. Configured invocation mode
-    // alone never proves an event actually triggered the pickup.
+    // K20-004/K20-R3: establish the CAUSAL chain for event-triggered pickup —
+    // an accepted event delivery on each round's OWN verified subscription
+    // must PRECEDE the invocation's authenticated claim (picked_up_at).
+    // Configured invocation mode alone never proves an event actually
+    // triggered the pickup.
     {
-      const deliveryMs1 = Date.parse(chosen.dlv1At);
-      const deliveryMs2 = Date.parse(chosen.dlv2At);
+      const deliveryMs1 = Date.parse(sub1.dlvAt);
+      const deliveryMs2 = Date.parse(sub2.dlvAt);
       const claimMs1 = Date.parse(round1.inv.pickedUpAt ?? "");
       const claimMs2 = Date.parse(round2.inv.pickedUpAt ?? "");
       const causal =
@@ -704,11 +782,12 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
         return {
           ok: false,
           code: "event_triggered_pickup_unverified",
-          reason: `MCP Events qualification requires accepted event deliveries on subscription "${chosen.sid}" to PRECEDE each round's authenticated claim (delivery1<=claim1, delivery2<=claim2); the persisted timestamps do not establish that an event actually triggered the pickup.`,
+          reason: `MCP Events qualification requires accepted event deliveries on the verified subscriptions ("${sub1.sid}", "${sub2.sid}") to PRECEDE each round's authenticated claim (delivery1<=claim1, delivery2<=claim2); the persisted timestamps do not establish that an event actually triggered the pickup.`,
         };
       }
       eventTriggeredPickup = true;
     }
+    roundSubscriptions = { sub1, sub2 };
   }
 
   // K18-020/K19-010: verification SCENARIO selection. A receipt carrying
@@ -808,7 +887,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
            and a.state = 'accepted'
          order by a.attempt_number desc
          limit 1
-      `).get(inv.id, transport) as (AttemptIdentityRow & { authoritySnapshotJson?: string | null; authoritySnapshotSha256?: string | null }) | undefined;
+      `).get(inv.id, inv.id === firstInvId ? transport : round2Transport) as (AttemptIdentityRow & { authoritySnapshotJson?: string | null; authoritySnapshotSha256?: string | null }) | undefined;
       if (!row) return undefined;
       // K19-011: the IMMUTABLE authority snapshot is the authoritative adapter
       // identity — the live config join is only a legacy fallback. Subsequent
@@ -953,7 +1032,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
   let verifiedTransportConfigRevision: string | undefined;
   let verifiedCredentialRefId: string | undefined;
   let verifiedCredentialGeneration: number | undefined;
-  if (transport === "https_webhook") {
+  if (transport === "https_webhook" || round2Transport === "https_webhook") {
     type WebhookAttemptRow = {
       id?: string;
       enrollmentGeneration?: number | null;
@@ -974,6 +1053,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     // resolve to different transport configs; single-provider keeps the
     // strict same-installation equality below.
     const loadAcceptedWebhookAttempt = (inv: InvRow, roundEnrollmentId: string, roundEnrollmentGeneration: number): WebhookAttemptRow | undefined => {
+      const roundTransport = inv.id === firstInvId ? transport : round2Transport;
       const row = sqlite.prepare(`
         select id,
                enrollment_generation as enrollmentGeneration,
@@ -986,11 +1066,11 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
                authority_snapshot_sha256 as authoritySnapshotSha256
           from reviewer_dispatch_attempts
          where invocation_id = ?
-           and transport = 'https_webhook'
+           and transport = ?
            and state = 'accepted'
          order by attempt_number desc
          limit 1
-      `).get(inv.id) as WebhookAttemptRow | undefined;
+      `).get(inv.id, roundTransport) as WebhookAttemptRow | undefined;
       if (
         !row?.id
         || !row.authoritySnapshotJson
@@ -1172,6 +1252,35 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     }
     return row;
   };
+
+  // K20-R3: causal event-correlation — for MCP Events, the accepted event
+  // delivery on the round's OWN verified subscription must PRECEDE the
+  // external execution observation of that round (delivery <= observed
+  // start). Temporal ordering between delivery and claim alone (checked
+  // below) does not prove the event initiated the execution; the delivery
+  // must also precede the independently recorded observation of the
+  // execution starting. Existing observation infrastructure only — no new
+  // evidence subsystem.
+  if (transport === "mcp_events" && roundSubscriptions) {
+    const { sub1, sub2 } = roundSubscriptions;
+    const correlate = (roundSub: { sid: string; dlvAt: string }, inv: InvRow, obsId: string | undefined): boolean => {
+      if (!obsId || !roundSub.dlvAt) return false;
+      const deliveryMs = Date.parse(roundSub.dlvAt);
+      if (!Number.isFinite(deliveryMs)) return false;
+      const obsRow = sqlite.prepare(
+        "select observed_execution_started_at as observedExecutionStartedAt from external_execution_observations where id = ? and invocation_id = ? limit 1",
+      ).get(obsId, inv.id) as { observedExecutionStartedAt?: string | null } | undefined;
+      const observedStartMs = Date.parse(obsRow?.observedExecutionStartedAt ?? "");
+      return Number.isFinite(observedStartMs) && deliveryMs <= observedStartMs;
+    };
+    if (!correlate(sub1!, round1.inv, obsIds[0]) || !correlate(sub2!, round2.inv, obsIds[1])) {
+      return {
+        ok: false,
+        code: "event_observation_correlation_unverified",
+        reason: `MCP Events qualification requires each round's accepted event delivery (subscriptions "${sub1?.sid}", "${sub2?.sid}") to PRECEDE the independent external execution observation of that round (delivery <= observedExecutionStartedAt); temporal delivery-to-claim ordering alone is not causal proof.`,
+      };
+    }
+  }
 
   const obs1 = loadObs(obsIds[0]!, round1.inv, round1.rec, enrollmentId, enrollmentGeneration, enr);
   const obs2 = loadObs(obsIds[1]!, round2.inv, round2.rec, secondEnrollmentId, secondEnrollmentGeneration, enr2!);

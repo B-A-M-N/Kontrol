@@ -97,7 +97,11 @@ try {
   assert.equal(enq.created, true, "enqueue persists the invocation; admission gates DISPATCH");
   const dispatched = await prodBroker.dispatch(enq.invocation.id);
   assert.equal(dispatched.outcome.status, "blocked_auth", `unverified execution-trigger dispatch must be refused: ${JSON.stringify(dispatched.outcome)}`);
-  assert.equal((dispatched.outcome as { code?: string }).code, "provider_contract_unverified");
+  // K20-R2: admission consumes the ONE unified installation-readiness
+  // projection; the unmet-condition detail (static contract, receipt binding,
+  // promotion) is carried in the projection's blocker, surfaced through the
+  // single installation_not_promoted code.
+  assert.equal((dispatched.outcome as { code?: string }).code, "installation_not_promoted");
   assert.equal(dispatched.invocation?.state, "blocked_auth");
 
   // ── 2. Notification-only adapter admitted (no execution contract required). ──

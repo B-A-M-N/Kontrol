@@ -14,6 +14,12 @@ import { ExternalReviewerEnrollmentStore } from "../reviewer-invocation/enrollme
 import { ScopedTransportCredentialStore } from "../reviewer-invocation/transport-credentials.js";
 import { ReviewerTransportConfigRegistry } from "../reviewer-invocation/transports.js";
 import { createApprovalPresentationStore } from "../approval-presentation.js";
+import {
+  recordProviderInstallationPromotion,
+  resolveInstallationConfigIdentity,
+  resolveInstallationReadiness,
+  revokeProviderInstallationPromotion,
+} from "../reviewer-invocation/providers/installation-readiness.js";
 import { approvalPresentationProjection } from "../policy/reviewer-authority.js";
 import { providePolicyApprovalAuthority } from "../policy/approval-authority.js";
 import type { PolicyToolConfig } from "../policy/types.js";
@@ -21,6 +27,16 @@ import type { PolicyToolConfig } from "../policy/types.js";
 export interface ReviewerAdminRoutesDeps {
   db: DatabaseHandle;
   config: Pick<ServerConfig, "stateDir" | "tunnelReviewerSecret" | "authMode">;
+  /**
+   * K20-R2: the CURRENT candidate build identity. Promotion binds to it and
+   * admission invalidates on drift; undefined leaves the build check relaxed.
+   */
+  currentBuildId?: string;
+  /**
+   * K20-R2: resolve the CURRENT credential generation for a transport config.
+   * Promotion binds to it and admission invalidates on rotation.
+   */
+  resolveCredentialGeneration?: (credentialRefId: string) => number | null | undefined;
   /** Authenticate owner/operator request; returns server-derived principalId or undefined. */
   authenticateOwner: (req: Request) => Promise<{ principalId: string } | undefined> | { principalId: string } | undefined;
   /**
@@ -670,4 +686,107 @@ export function reconcileOwnerDecisionReceipts(
     if (direct.changes > 0) reconciled++;
   }
   return reconciled;
+}
+
+/**
+ * K20-R2: authenticated owner administration for provider installation
+ * promotion and revocation. Promotion binds to the CURRENT config revision,
+ * credential generation, and candidate build; revocation removes the
+ * promotion so admission immediately fails closed again.
+ */
+export function mountProviderInstallationAdminRoutes(app: Express, deps: ReviewerAdminRoutesDeps): void {
+  const adminJson = express.json({ limit: 16 * 1024 });
+  const owner = async (req: Request, res: Response): Promise<{ principalId: string } | undefined> => {
+    const auth = await deps.authenticateOwner(req);
+    if (!auth) res.status(401).json({ ok: false, code: "unauthorized", message: "Owner authentication required." });
+    return auth;
+  };
+
+  app.get("/api/owner/provider-installations/:providerAdapterId/:transportConfigId/readiness", async (req: Request, res: Response) => {
+    const auth = await owner(req, res);
+    if (!auth) return;
+    try {
+      const readiness = resolveInstallationReadiness(deps.db.sqlite, {
+        providerAdapterId: String(req.params.providerAdapterId),
+        transportConfigId: String(req.params.transportConfigId),
+        ...(deps.currentBuildId ? { currentBuildId: deps.currentBuildId } : {}),
+      });
+      res.setHeader("Cache-Control", "no-store").status(200).json({ ok: true, readiness });
+    } catch (error) {
+      res.status(500).json({ ok: false, code: "readiness_unavailable", message: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post("/api/owner/provider-installations/:providerAdapterId/:transportConfigId/promote", adminJson, async (req: Request, res: Response) => {
+    const auth = await owner(req, res);
+    if (!auth) return;
+    try {
+      const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
+      const providerAdapterId = String(req.params.providerAdapterId);
+      const transportConfigId = String(req.params.transportConfigId);
+      const qualificationReceiptId = typeof body.qualificationReceiptId === "string" ? body.qualificationReceiptId.trim() : "";
+      const clientMutationId = typeof body.clientMutationId === "string" ? body.clientMutationId.trim() : "";
+      if (!qualificationReceiptId || !clientMutationId) {
+        res.status(400).json({ ok: false, code: "invalid_request", message: "qualificationReceiptId and clientMutationId are required." });
+        return;
+      }
+      // K20-R2: promotion binds the CURRENT installation subject.
+      const identity = resolveInstallationConfigIdentity(deps.db.sqlite, transportConfigId);
+      if (!identity) {
+        res.status(409).json({ ok: false, code: "transport_config_missing", message: `Transport config "${transportConfigId}" is missing or inactive.` });
+        return;
+      }
+      const receipt = deps.db.sqlite.prepare(
+        "select expires_at as expiresAt, build_id as buildId from runtime_qualification_receipts where id = ? limit 1",
+      ).get(qualificationReceiptId) as { expiresAt?: string | null; buildId?: string } | undefined;
+      let credentialGeneration: number | null = null;
+      if (identity.credentialRefId && deps.resolveCredentialGeneration) {
+        credentialGeneration = deps.resolveCredentialGeneration(identity.credentialRefId) ?? null;
+      }
+      const id = recordProviderInstallationPromotion(deps.db.sqlite, {
+        providerAdapterId,
+        transportConfigId,
+        transportConfigRevision: identity.revision,
+        credentialRefId: identity.credentialRefId,
+        credentialGeneration,
+        buildId: deps.currentBuildId ?? receipt?.buildId ?? "",
+        qualificationReceiptId,
+        ...(receipt?.expiresAt ? { receiptExpiresAt: receipt.expiresAt } : {}),
+        authorizedByPrincipalId: auth.principalId,
+        promotedAt: new Date().toISOString(),
+      });
+      // K20-R2: durable clientMutationId receipt for the promotion mutation.
+      deps.db.sqlite.prepare(`
+        create table if not exists owner_mutation_receipts (
+          client_mutation_id text primary key,
+          operation text not null,
+          outcome text not null,
+          created_at text not null
+        )
+      `).run();
+      deps.db.sqlite.prepare(
+        "insert or replace into owner_mutation_receipts (client_mutation_id, operation, outcome, created_at) values (?, ?, ?, ?)",
+      ).run(clientMutationId, "provider_installation.promote", `ok:${id}`, new Date().toISOString());
+      res.setHeader("Cache-Control", "no-store").status(200).json({ ok: true, promotionId: id, clientMutationId });
+    } catch (error) {
+      res.status(409).json({ ok: false, code: "promotion_refused", message: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post("/api/owner/provider-installations/:providerAdapterId/:transportConfigId/revoke", adminJson, async (req: Request, res: Response) => {
+    const auth = await owner(req, res);
+    if (!auth) return;
+    try {
+      const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
+      const promotionId = typeof body.promotionId === "string" ? body.promotionId.trim() : undefined;
+      const removed = revokeProviderInstallationPromotion(deps.db.sqlite, {
+        providerAdapterId: String(req.params.providerAdapterId),
+        transportConfigId: String(req.params.transportConfigId),
+        ...(promotionId ? { promotionId } : {}),
+      });
+      res.setHeader("Cache-Control", "no-store").status(200).json({ ok: true, revoked: removed });
+    } catch (error) {
+      res.status(500).json({ ok: false, code: "revocation_failed", message: error instanceof Error ? error.message : String(error) });
+    }
+  });
 }

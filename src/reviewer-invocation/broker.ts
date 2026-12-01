@@ -214,18 +214,12 @@ export function createReviewerInvocationBroker(deps: {
     if (!capabilities.directExecutionTrigger) {
       return { ok: true };
     }
-    // Execution-trigger adapter: production dispatch requires a verified
-    // external contract AND an installed, configured implementation.
-    if (evidence.providerContractVerified !== true || evidence.installationConfigured !== true) {
-      return {
-        ok: false,
-        code: "provider_contract_unverified",
-        reason: `Execution-trigger provider adapter "${adapterId}" has no independently verified external contract (providerContractVerified=${evidence.providerContractVerified}, installationConfigured=${evidence.installationConfigured}); production execution triggering is unavailable (controlled qualification mode only).`,
-      };
-    }
-    // K20-003: installation-specific readiness is resolved from durable
-    // state (active config + binding qualification receipt + unexpired
-    // operator promotion) — never from static adapter booleans.
+    // K20-R2: production execution admission consumes the ONE authoritative
+    // installation-readiness projection — adapter installed, config active,
+    // implementation-level contract verified, a binding passing receipt, and
+    // an unexpired operator promotion bound to the CURRENT config revision /
+    // credential generation / candidate build. Static adapter booleans are
+    // consumed INSIDE the projection, never as a separate admission gate.
     if (deps.db && invocation.enrollmentId) {
       const cfgId = resolveEnrollmentTransportConfigId(deps.db, invocation.enrollmentId);
       if (cfgId) {
@@ -240,9 +234,17 @@ export function createReviewerInvocationBroker(deps: {
             reason: `Installation "${adapterId}/${cfgId}" is not promoted for production execution: ${readiness.promotionBlocker ?? "no promotion evidence"}.`,
           };
         }
+        return { ok: true };
       }
     }
-    return { ok: true };
+    // No durable enrollment/config binding: fail closed for execution-trigger
+    // adapters (an execution trigger without a durable installation subject
+    // has no promotion authority).
+    return {
+      ok: false,
+      code: "installation_not_promoted",
+      reason: `Execution-trigger adapter "${adapterId}" has no durable enrollment transport-config binding; production execution triggering is unavailable (controlled qualification mode only).`,
+    };
   };
   return {
     enqueue(input, now = new Date()) {

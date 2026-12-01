@@ -11,6 +11,7 @@ import type { PolicyInvocation } from "../policy-enforcement.js";
 import { isPathInsideRoot } from "../roots.js";
 import { authorizeWorkSessionAction } from "../work-session-action-guard.js";
 import type { WorkSessionManager } from "../work-sessions.js";
+import { resolvePolicyReviewerAuthority, reviewerPresentationContextId } from "../policy/reviewer-authority.js";
 import { mcpRequestContext } from "./request-context.js";
 import { mcpOwnerContextId } from "./owner-context.js";
 import type { PolicyToolConfig } from "../policy/types.js";
@@ -62,6 +63,16 @@ export function policyFailureResponse(
     // whether an approved operation is still pending execution.
     const approvalProjection = projection?.approvalRequests?.get(result.approvalId);
     const presentationProjection = projection?.approvalRequests?.getPresentation(result.approvalId);
+    // K20-OBS-1: the card must carry the reviewer context identity THIS
+    // connection's report/acknowledge calls must present — otherwise the
+    // surface cannot discover the server-derived context and every
+    // report_approval_presentation fails with `unauthorized`. The projection
+    // type here is a narrow Pick; cast to the full config shape the authority
+    // helpers read (they only touch connectionContext/ownerContextId/
+    // globalRecoveryAllowed and approvalRequests).
+    const derivedReviewerContextId = projection
+      ? reviewerPresentationContextId(projection as unknown as PolicyToolConfig, resolvePolicyReviewerAuthority(projection as unknown as PolicyToolConfig))
+      : undefined;
     const message = `Approval required. Approve ${result.approvalId} in the Kontrol review UI — call the open_approval_center tool to render the workspace approval center if this card is not visible — then retry this exact tool call with approvalResumeId set to ${result.approvalId}. The retry consumes the human decision without prompting again. If no approval surface renders, the same durable approval ${result.approvalId} is decidable through the owner-only local fallback (GET /api/owner/approvals, POST /api/owner/approvals/decision with owner authentication); the human decision there authorizes this exact operation.`;
     const card: Record<string, unknown> = {
       tool: context.tool,
@@ -79,6 +90,7 @@ export function policyFailureResponse(
       operationIdentity: approvalProjection?.operationHash ?? undefined,
       ...(approvalProjection?.expiresAt ? { expiresAt: approvalProjection.expiresAt } : {}),
       ...(presentationProjection ? { presentationState: presentationProjection.state } : {}),
+      ...(derivedReviewerContextId ? { reviewerContextId: derivedReviewerContextId } : {}),
       recoveryOptions: [
         "open_approval_center renderer (if the host mounted the approval iframe)",
         "owner fallback: GET /api/owner/approvals + POST /api/owner/approvals/decision (owner token)",
