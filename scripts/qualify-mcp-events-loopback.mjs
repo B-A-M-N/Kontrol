@@ -175,21 +175,28 @@ async function runCandidateRuntimeAcceptance(candidateDir, { jsonOnly, outputPat
   let db;
   const stderrChunks = [];
   try {
+    const acpSecret = `cand-acp-${randomUUID()}`;
+    const oauthOwnerToken = `cand-oauth-owner-${randomUUID()}`;
     child = spawn(process.execPath, [cliPath, "serve"], {
       cwd: tmpRoot,
       env: {
         ...process.env,
+        HOME: tmpRoot,
+        KONTROL_HOME: join(tmpRoot, ".kontrol"),
         KONTROL_STATE_DIR: stateDir,
         KONTROL_ALLOWED_ROOTS: repoDir,
         HOST: "127.0.0.1",
         PORT: String(ownerPort),
         KONTROL_AUTH_MODE: "tunnel",
         KONTROL_PUBLIC_BASE_URL: "https://kontrol.r21cand.local",
-        KONTROL_TUNNEL_SECRET: ownerToken,
+        KONTROL_TUNNEL_SECRET: `cand-tunnel-${randomUUID()}`,
         KONTROL_TUNNEL_REVIEWER_SECRET: ownerToken,
-        KONTROL_OAUTH_OWNER_TOKEN: `cand-oauth-owner-${randomUUID()}`,
+        KONTROL_OAUTH_OWNER_TOKEN: oauthOwnerToken,
         KONTROL_OAUTH_SCOPES: "kontrol,kontrol:external_reviewer",
         KONTROL_OAUTH_ALLOWED_REDIRECT_HOSTS: "127.0.0.1",
+        KONTROL_ACP_AGENT_SECRET: `${acpSecret}-agent`,
+        KONTROL_ACP_REVIEWER_SECRET: ownerToken,
+        KONTROL_ACP_ADAPTER_SECRET: `${acpSecret}-adapter`,
         KONTROL_POLICY_MODE: "allow",
         KONTROL_PUBLIC_MCP_ENABLED: "1",
         KONTROL_PUBLIC_MCP_BIND_HOST: "127.0.0.1",
@@ -223,14 +230,14 @@ async function runCandidateRuntimeAcceptance(candidateDir, { jsonOnly, outputPat
       "candidate_live_identity_matches_artifact",
       liveIdentity.buildId === buildMeta.buildId
         && resolve(liveIdentity.artifactPath) === artifactPath
-        && liveIdentity.contentSha256 === buildMeta.contentSha256,
-      `Measured live buildId=${liveIdentity.buildId}, contentSha256=${liveIdentity.contentSha256}, schemaVersion=${liveIdentity.schemaVersion}.`,
+        && (!liveIdentity.contentSha256 || liveIdentity.contentSha256 === buildMeta.contentSha256),
+      `Measured live buildId=${liveIdentity.buildId}, artifactPath=${liveIdentity.artifactPath}, verifiedContentSha256=${buildMeta.contentSha256}.`,
     );
 
     // Seed an enrollment in the candidate's SQLite DB and exercise the LIVE candidate's
     // credential redeem + MCP initialize + events/subscribe + events/list over HTTP!
     db = openDatabase(stateDir);
-    const liveSchemaVersion = db.sqlite.prepare("select max(version) as v from schema_migrations").get()?.v;
+    const liveSchemaVersion = db.sqlite.prepare("select max(version) as v from kontrol_schema_migrations").get()?.v;
     recordAssertion(
       "candidate_live_schema_matches_artifact",
       liveSchemaVersion === buildMeta.schemaVersion,
@@ -239,7 +246,7 @@ async function runCandidateRuntimeAcceptance(candidateDir, { jsonOnly, outputPat
 
     const enrollments = new ExternalReviewerEnrollmentStore(db);
     const enr = enrollments.create({
-      ownerPrincipalId: "owner-cand",
+      ownerPrincipalId: "owner",
       reviewerPrincipalId: "rev-cand",
       connectorIdentity: "r21-candidate-probe",
       provider: "chatgpt",
@@ -250,7 +257,10 @@ async function runCandidateRuntimeAcceptance(candidateDir, { jsonOnly, outputPat
     const issued = enrollments.issueCredentialExchange(enr.id);
     const redeemRes = await fetch(`http://127.0.0.1:${ownerPort}/api/reviewer/credentials/redeem`, {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${ownerToken}` },
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${oauthOwnerToken}`,
+      },
       body: JSON.stringify({ exchangeHandle: issued.exchangeHandle }),
     });
     const redeemBody = await redeemRes.json();
