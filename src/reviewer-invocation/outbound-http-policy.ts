@@ -66,6 +66,34 @@ function isLoopbackHost(hostname: string): boolean {
   return lower === "127.0.0.1" || lower === "localhost" || lower === "::1" || lower === "::ffff:127.0.0.1";
 }
 
+/**
+ * Section 8 (K20): Loopback HTTP callback eligibility MUST require:
+ * 1. Explicit toggle (`KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP=1`),
+ * 2. An explicitly declared isolated qualification profile
+ *    (`KONTROL_QUALIFICATION_PROFILE`, non-empty and never "production"/"prod"),
+ * 3. At least one explicitly allowlisted loopback destination in `allowedHosts`
+ *    (wildcard `*` alone never enables loopback HTTP).
+ * This prevents loopback relaxation from leaking into production configurations.
+ */
+export function isIsolatedQualificationLoopbackAllowed(
+  allowedHosts: readonly string[],
+  env: Record<string, string | undefined> = process.env,
+): boolean {
+  if (env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP !== "1") return false;
+  const profile = env.KONTROL_QUALIFICATION_PROFILE?.trim().toLowerCase() ?? "";
+  if (!profile || profile === "production" || profile === "prod" || profile === "default") {
+    return false;
+  }
+  return allowedHosts.some((entry) => {
+    const trimmed = entry.trim().toLowerCase();
+    if (!trimmed || trimmed === "*") return false;
+    const hostOnly = trimmed.startsWith("[")
+      ? trimmed.slice(0, trimmed.indexOf("]") + 1)
+      : trimmed.split(":")[0]!;
+    return isLoopbackHost(hostOnly);
+  });
+}
+
 export function validateOutboundUrl(
   rawUrl: string,
   policy: OutboundHttpPolicy,

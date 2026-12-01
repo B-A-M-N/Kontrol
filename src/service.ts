@@ -45,6 +45,7 @@ import type {
   DeploymentTransactionInspection,
   ExternalDeploymentWorkerLaunch,
   InstalledServiceState,
+  ManagedDeploymentIdentity,
   MemberEnablementRestore,
   ServiceBuild,
   ServiceCommandDependencies,
@@ -94,6 +95,7 @@ export type {
   DeploymentTransactionInspection,
   ExternalDeploymentWorkerLaunch,
   InstalledServiceState,
+  ManagedDeploymentIdentity,
   MemberEnablementRestore,
   ServiceBuild,
   ServiceCommandDependencies,
@@ -122,9 +124,80 @@ function defaultStateDir(env: NodeJS.ProcessEnv): string {
  * stateDir (shared generation.json) lives under the same data root by default,
  * which is why artifact ownership must be explicit in the record.
  */
+function sanitizeInstanceId(raw: string): string {
+  const cleaned = raw.trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{0,38}$/.test(cleaned)) {
+    throw new Error(`Invalid Kontrol instanceId: ${JSON.stringify(raw)}. Use lowercase letters, digits, and dashes (max 39 chars).`);
+  }
+  return cleaned;
+}
+
+export function resolveAggregateTargetName(paths: Pick<ServicePaths, "aggregateTargetName" | "instanceId">): string {
+  if (paths.aggregateTargetName?.trim()) return paths.aggregateTargetName.trim();
+  const id = paths.instanceId?.trim();
+  if (id && id !== "default" && id !== "core") return `kontrol-${id}.target`;
+  return "kontrol.target";
+}
+
+function resolveInstanceId(paths: Pick<ServicePaths, "instanceId" | "serviceName">): string {
+  if (paths.instanceId?.trim()) return paths.instanceId.trim();
+  if (paths.serviceName === "kontrol-core.service") return "default";
+  const derived = paths.serviceName.replace(/^kontrol-/, "").replace(/\.service$/, "");
+  return derived || "default";
+}
+
+function buildDeploymentIdentity(
+  paths: ServicePaths,
+  components: readonly KontrolServiceComponent[],
+): ManagedDeploymentIdentity {
+  const ownedMemberUnits = components
+    .map((c) => componentServiceName(c.name))
+    .filter((unit) => unit !== paths.serviceName)
+    .sort();
+  return {
+    instanceId: resolveInstanceId(paths),
+    stateDir: paths.stateDir,
+    coreServiceName: paths.serviceName,
+    aggregateTargetName: resolveAggregateTargetName(paths),
+    ownedMemberUnits,
+  };
+}
+
+function ownedMemberUnitsFromState(
+  installed: InstalledServiceState | undefined,
+  serviceName: string,
+): string[] {
+  if (!installed) return [];
+  if (installed.deploymentIdentity?.ownedMemberUnits) {
+    return [...new Set(installed.deploymentIdentity.ownedMemberUnits)]
+      .filter((unit) => unit && unit !== serviceName)
+      .sort();
+  }
+  if (installed.serviceComponents?.length) {
+    return [...new Set(installed.serviceComponents.map((c) => componentServiceName(c.name)))]
+      .filter((unit) => unit !== serviceName)
+      .sort();
+  }
+  return [];
+}
+
 export function servicePaths(env: NodeJS.ProcessEnv = process.env): ServicePaths {
   const configHome = resolve(env.XDG_CONFIG_HOME ?? join(homeDirForEnv(env), ".config"));
-  const serviceName = env.KONTROL_USER_SERVICE_NAME?.trim() || "kontrol-core.service";
+  const explicitInstanceId = env.KONTROL_INSTANCE_ID?.trim()
+    ? sanitizeInstanceId(env.KONTROL_INSTANCE_ID)
+    : undefined;
+  const serviceName = env.KONTROL_USER_SERVICE_NAME?.trim()
+    || (explicitInstanceId && explicitInstanceId !== "default" && explicitInstanceId !== "core"
+      ? `kontrol-${explicitInstanceId}.service`
+      : "kontrol-core.service");
+  const aggregateTargetName = env.KONTROL_AGGREGATE_TARGET_NAME?.trim()
+    || (explicitInstanceId && explicitInstanceId !== "default" && explicitInstanceId !== "core"
+      ? `kontrol-${explicitInstanceId}.target`
+      : "kontrol.target");
+  const instanceId = explicitInstanceId
+    ?? (serviceName === "kontrol-core.service"
+      ? "default"
+      : serviceName.replace(/^kontrol-/, "").replace(/\.service$/, "") || "default");
   const dataRoot = resolve(env.KONTROL_SERVICE_DATA_DIR ?? defaultDataRoot(env));
   const configRoot = join(configHome, "systemd", "user");
   return {
@@ -135,6 +208,8 @@ export function servicePaths(env: NodeJS.ProcessEnv = process.env): ServicePaths
     unitPath: join(configRoot, serviceName),
     environmentFile: resolve(env.KONTROL_USER_ENV_FILE ?? join(configHome, "kontrol", "environment")),
     serviceName,
+    instanceId,
+    aggregateTargetName,
   };
 }
 
@@ -264,18 +339,26 @@ function restoreFileSnapshot(path: string, snapshot: string | null, mode = 0o600
   else writeFileAtomic(path, snapshot, mode);
 }
 
-/** Byte snapshot of every installed unit file plus the installed state. */
+/**
+ * Byte snapshot of THIS instance's explicitly owned unit files plus its
+ * installed state manifest (K20 Phase C).
+ *
+ * Ownership derives strictly from `service.json` (`deploymentIdentity` /
+ * `serviceComponents`) plus this instance's core service and aggregate target.
+ * NEVER scans `configRoot` for `/^kontrol-.+\.service$/`, so co-located
+ * Kontrol instances are never captured, modified, stopped, or removed.
+ */
 function snapshotUnitFiles(paths: ServicePaths): Map<string, string | null> {
-  const names = new Set<string>([paths.unitPath, paths.statePath]);
-  try {
-    const configRoot = dirname(paths.unitPath);
-    for (const entry of readdirSync(configRoot)) {
-      if (entry === "kontrol.target" || /^kontrol-.+\.service$/.test(entry)) {
-        names.add(join(configRoot, entry));
-      }
-    }
-  } catch {
-    // Config root may not exist yet on a fresh install.
+  const configRoot = dirname(paths.unitPath);
+  const targetName = resolveAggregateTargetName(paths);
+  const installed = readInstalledState(paths);
+  const names = new Set<string>([
+    paths.unitPath,
+    paths.statePath,
+    join(configRoot, targetName),
+  ]);
+  for (const member of ownedMemberUnitsFromState(installed, paths.serviceName)) {
+    names.add(join(configRoot, member));
   }
   const snapshot = new Map<string, string | null>();
   for (const name of names) {
@@ -288,7 +371,7 @@ function snapshotUnitFiles(paths: ServicePaths): Map<string, string | null> {
   return snapshot;
 }
 
-/** Restore a byte snapshot; files absent at snapshot time are removed. */
+/** Restore a file snapshot; files absent at snapshot time are removed. */
 function restoreUnitFiles(snapshot: Map<string, string | null>, statePath?: string): void {
   for (const [path, content] of snapshot) {
     if (content === null) rmSync(path, { force: true });
@@ -296,31 +379,41 @@ function restoreUnitFiles(snapshot: Map<string, string | null>, statePath?: stri
   }
 }
 
-/** Delete managed units the failed candidate added: anything matching the
- * managed-unit pattern that the pre-mutation snapshot does not contain.
- * Snapshotted units are restored by restoreUnitFiles; this only removes
- * files the candidate introduced, so rollback cannot leak added units. */
-function removeUnitsAddedSince(snapshot: Map<string, string | null>, configRoot: string): void {
-  let entries: string[];
-  try {
-    entries = readdirSync(configRoot);
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    if (entry !== "kontrol.target" && !/^kontrol-.+\.service$/.test(entry)) continue;
-    const full = join(configRoot, entry);
-    if (!snapshot.has(full)) rmSync(full, { force: true });
+/**
+ * Delete ONLY managed units that THIS failed transaction added: units in
+ * `candidateUnits` that were absent from (or null in) the pre-mutation snapshot.
+ * Never scans `configRoot` for unrelated `kontrol-*.service` units belonging
+ * to other instances.
+ */
+function removeUnitsAddedSince(
+  snapshot: Map<string, string | null>,
+  configRoot: string,
+  candidateUnits: readonly string[] = [],
+): void {
+  for (const unit of candidateUnits) {
+    const full = join(configRoot, unit);
+    if (!snapshot.has(full) || snapshot.get(full) === null) {
+      rmSync(full, { force: true });
+    }
   }
 }
 
-/** Member units present before a mutation: managed unit files excluding the
- * core service and the aggregate target (both are reconciled separately). */
-function previousMemberUnits(snapshot: Map<string, string | null>, serviceName: string): string[] {
+/**
+ * Member units owned by THIS instance before a mutation: derived strictly
+ * from the pre-mutation unit snapshot (which only contains this instance's
+ * manifest-owned units), excluding the core service, state file, and aggregate
+ * target.
+ */
+function previousMemberUnits(
+  snapshot: Map<string, string | null>,
+  serviceName: string,
+  aggregateTargetName = "kontrol.target",
+): string[] {
   const members: string[] = [];
-  for (const path of snapshot.keys()) {
+  for (const [path, content] of snapshot.entries()) {
+    if (content === null) continue;
     const base = path.split("/").at(-1) ?? "";
-    if (!/^kontrol-.+\.service$/.test(base) || base === serviceName) continue;
+    if (!base.endsWith(".service") || base === serviceName || base === aggregateTargetName) continue;
     members.push(base);
   }
   return members.sort();
@@ -572,13 +665,24 @@ import {
   requireTunnelReviewerWiring,
 } from "./service-tunnel-reviewer.js";
 
-function writeUnit(paths: ServicePaths, state: InstalledServiceState, components: KontrolServiceComponent[] = []): void {
-  writeJsonAtomic(paths.statePath, state);
-  const unit = renderUserServiceUnit({
+function writeUnit(
+  paths: ServicePaths,
+  state: InstalledServiceState,
+  components: KontrolServiceComponent[] = [],
+  previousOwnedMembers: readonly string[] = [],
+): void {
+  const targetName = resolveAggregateTargetName(paths);
+  const stateWithIdentity: InstalledServiceState = {
     ...state,
+    deploymentIdentity: state.deploymentIdentity ?? buildDeploymentIdentity(paths, components),
+  };
+  writeJsonAtomic(paths.statePath, stateWithIdentity);
+  const unit = renderUserServiceUnit({
+    ...stateWithIdentity,
     stateDir: paths.stateDir,
     environmentFile: paths.environmentFile,
     workingDirectory: paths.dataRoot,
+    aggregateTargetName: targetName,
   });
   mkdirSync(dirname(paths.unitPath), { recursive: true, mode: 0o700 });
   const temporary = `${paths.unitPath}.tmp-${process.pid}-${randomUUID()}`;
@@ -588,14 +692,16 @@ function writeUnit(paths: ServicePaths, state: InstalledServiceState, components
   } finally {
     rmSync(temporary, { force: true });
   }
-  // P1.9: auxiliary component units + the grouping target. Units removed from
-  // the configuration are deleted so the installed unit set matches exactly.
+  // P1.9 & K20 Phase C: auxiliary component units + the instance-scoped
+  // grouping target. Only units explicitly owned by THIS instance's prior
+  // manifest that were removed from configuration are deleted — never scan
+  // configRoot for unrelated `kontrol-*.service` files!
   const configRoot = dirname(paths.unitPath);
   for (const component of components) {
     if (component.kind !== "adapter") continue;
     for (const part of component.command) {
       if (!part.includes("@ARTIFACT")) continue;
-      const resolvedPart = resolve(part.replaceAll("@ARTIFACT", state.artifactPath));
+      const resolvedPart = resolve(part.replaceAll("@ARTIFACT", stateWithIdentity.artifactPath));
       if (!existsSync(resolvedPart)) {
         throw new Error(`Refusing service installation: adapter "${component.name}" entrypoint is missing at ${resolvedPart}.`);
       }
@@ -607,10 +713,12 @@ function writeUnit(paths: ServicePaths, state: InstalledServiceState, components
     const name = componentServiceName(component.name);
     activeNames.add(name);
     const unitText = renderServiceComponentUnit(component, {
-      artifactPath: state.artifactPath,
-      buildId: state.buildId,
+      artifactPath: stateWithIdentity.artifactPath,
+      buildId: stateWithIdentity.buildId,
       environmentFile: paths.environmentFile,
       workingDirectory: paths.dataRoot,
+      coreServiceName: paths.serviceName,
+      aggregateTargetName: targetName,
     });
     const componentTemp = `${join(configRoot, name)}.tmp-${process.pid}-${randomUUID()}`;
     try {
@@ -624,17 +732,16 @@ function writeUnit(paths: ServicePaths, state: InstalledServiceState, components
   // backends enumerate, so deployed units can never drift from the source.
   const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, components });
   const targetText = renderKontrolTargetUnit(manifest.filter((c) => c.name !== "core").map((c) => c.systemdUnit), paths.serviceName);
-  const targetTemp = `${join(configRoot, "kontrol.target")}.tmp-${process.pid}-${randomUUID()}`;
+  const targetTemp = `${join(configRoot, targetName)}.tmp-${process.pid}-${randomUUID()}`;
   try {
     writeFileSync(targetTemp, targetText, { mode: 0o644 });
-    renameSync(targetTemp, join(configRoot, "kontrol.target"));
+    renameSync(targetTemp, join(configRoot, targetName));
   } finally {
     rmSync(targetTemp, { force: true });
   }
-  for (const entry of readdirSync(configRoot)) {
-    if (!/^kontrol-.+\.service$/.test(entry)) continue;
-    if (activeNames.has(entry)) continue;
-    rmSync(join(configRoot, entry), { force: true });
+  for (const unitName of previousOwnedMembers) {
+    if (activeNames.has(unitName)) continue;
+    rmSync(join(configRoot, unitName), { force: true });
   }
 }
 
@@ -994,23 +1101,30 @@ async function install(paths: ServicePaths, dependencies: ServiceCommandDependen
     // touched, and its prior state is snapshotted so any later failure
     // restores it byte-for-byte.
     preflightCandidateAgainstLiveDatabase(paths, build);
+    const targetName = resolveAggregateTargetName(paths);
     const environmentSnapshot = snapshotFile(paths.environmentFile);
     const unitSnapshot = snapshotUnitFiles(paths);
-    const previousMembers = previousMemberUnits(unitSnapshot, paths.serviceName);
+    const previousMembers = previousMemberUnits(unitSnapshot, paths.serviceName, targetName);
     const previousEnablement = snapshotMemberEnablement(previousMembers, dependencies);
     const nextMembers = components.map((component) => componentServiceName(component.name));
     const removedMembers = previousMembers.filter((unit) => !nextMembers.includes(unit));
+    const candidateUnits = [paths.serviceName, targetName, ...nextMembers];
     try {
       materializeTunnelReviewerSecret(components, env, paths.environmentFile);
       requireServiceEnvironmentFile(paths);
-      const state = { ...copyRelease(paths, build), deploymentId, serviceComponents: components };
+      const state = {
+        ...copyRelease(paths, build),
+        deploymentId,
+        serviceComponents: components,
+        deploymentIdentity: buildDeploymentIdentity(paths, components),
+      };
       const record = makeRecord(deploymentId, "install", undefined, state);
       writeDeploymentRecord(paths, record);
       try {
         // Stop obsolete members while systemd still knows them; their files
         // are deleted by writeUnit below.
         stopRemovedMembers(paths, removedMembers, dependencies);
-        writeUnit(paths, state, components);
+        writeUnit(paths, state, components, previousMembers);
         systemctl(paths, ["daemon-reload"], dependencies);
         disableRemovedMembers(paths, removedMembers, dependencies);
         try { installProductionCliLauncher(paths); } catch { /* best-effort */ }
@@ -1031,7 +1145,7 @@ async function install(paths: ServicePaths, dependencies: ServiceCommandDependen
           // Leave the orphaned copy rather than masking the original error.
         }
         restoreUnitFiles(unitSnapshot);
-        removeUnitsAddedSince(unitSnapshot, dirname(paths.unitPath));
+        removeUnitsAddedSince(unitSnapshot, dirname(paths.unitPath), candidateUnits);
         try {
           const memberRestore = restoreMemberEnablement(paths, previousMembers, previousEnablement, nextMembers, dependencies);
           if (memberRestore.unresolved.length > 0) {
@@ -1058,13 +1172,14 @@ async function activate(paths: ServicePaths, operation: "start" | "stop" | "rest
   await withDeploymentLock(paths, operation, async (_lock, deploymentId) => {
     const record = makeRecord(deploymentId, operation, installed, installed);
     writeDeploymentRecord(paths, record);
-    // All three operations address the aggregate target so the complete
-    // configured stack — core plus every configured auxiliary unit —
-    // starts and stops together, never just the core.
+    const targetName = resolveAggregateTargetName(paths);
+    // All three operations address the instance-scoped aggregate target so the
+    // complete configured stack — core plus every configured auxiliary unit —
+    // starts and stops together, never touching other Kontrol instances.
     if (operation === "stop") {
-      systemctl(paths, ["stop", "kontrol.target"], dependencies);
+      systemctl(paths, ["stop", targetName], dependencies);
       const components = readServiceComponents(env);
-      await verifyStackStopped(buildLifecycleManifest({ coreServiceName: paths.serviceName, components }), dependencies);
+      await verifyStackStopped(buildLifecycleManifest({ coreServiceName: paths.serviceName, components }), dependencies, 15_000, targetName);
     } else {
       // Refuse to (re)start a build that cannot read the live database
       // instead of launching another doomed start loop.
@@ -1076,8 +1191,8 @@ async function activate(paths: ServicePaths, operation: "start" | "stop" | "rest
       // then start the target; members are pulled up through Wants.
       const members = manifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
       if (members.length > 0) systemctl(paths, ["enable", ...members], dependencies);
-      if (operation === "start") systemctl(paths, ["enable", "--now", "kontrol.target"], dependencies);
-      else systemctl(paths, ["restart", "kontrol.target"], dependencies);
+      if (operation === "start") systemctl(paths, ["enable", "--now", targetName], dependencies);
+      else systemctl(paths, ["restart", targetName], dependencies);
       await (dependencies.waitForReady?.(paths, installed) ?? waitForReady(paths, installed));
       verifyAuxiliariesActive(manifest, dependencies);
     }
@@ -1096,8 +1211,8 @@ function probeUnitActive(unit: string, dependencies: ServiceCommandDependencies)
 }
 
 /** Units that must be quiet after a stack stop: every member plus the target. */
-function stackStopScope(manifest: { systemdUnit: string }[]): string[] {
-  return [...manifest.map((c) => c.systemdUnit), "kontrol.target"];
+function stackStopScope(manifest: { systemdUnit: string }[], aggregateTargetName = "kontrol.target"): string[] {
+  return [...manifest.map((c) => c.systemdUnit), aggregateTargetName];
 }
 
 /** Throw when any owned unit survived a stack stop; success means gone. */
@@ -1107,19 +1222,24 @@ function stackStopScope(manifest: { systemdUnit: string }[]): string[] {
  * session attached), so poll briefly instead of failing on the first probe
  * while a unit is still deactivating. A unit that never drains still fails.
  */
-async function verifyStackStopped(manifest: { systemdUnit: string }[], dependencies: ServiceCommandDependencies, timeoutMs = 15_000): Promise<void> {
+async function verifyStackStopped(
+  manifest: { systemdUnit: string }[],
+  dependencies: ServiceCommandDependencies,
+  timeoutMs = 15_000,
+  aggregateTargetName = "kontrol.target",
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let explicitFallbackIssued = false;
   for (;;) {
-    const survivors = stackStopScope(manifest).filter((unit) => probeUnitActive(unit, dependencies));
+    const survivors = stackStopScope(manifest, aggregateTargetName).filter((unit) => probeUnitActive(unit, dependencies));
     if (survivors.length === 0) return;
     // On systemd 249, rewriting ExecStart and running daemon-reload before
-    // `systemctl stop kontrol.target` can leave an already-running member unit
+    // `systemctl stop <target>` can leave an already-running member unit
     // active with "Current command vanished from the unit file". Explicitly
     // stop any surviving member units on real systemd hosts and re-probe.
     if (!explicitFallbackIssued && !dependencies.systemctl && Date.now() >= deadline - Math.floor(timeoutMs * 0.8)) {
       explicitFallbackIssued = true;
-      const memberSurvivors = survivors.filter((u) => u !== "kontrol.target");
+      const memberSurvivors = survivors.filter((u) => u !== aggregateTargetName);
       if (memberSurvivors.length > 0) {
         try {
           spawnSync("systemctl", ["--user", "stop", ...memberSurvivors], { stdio: "ignore" });
@@ -1355,15 +1475,16 @@ async function probeCoreReady(paths: ServicePaths, installed: InstalledServiceSt
  * even when the candidate added or removed component units.
  */
 function manifestFromUnitSnapshot(paths: ServicePaths, unitSnapshot: Map<string, string | null>): { name: string; systemdUnit: string; required: boolean }[] {
+  const targetName = resolveAggregateTargetName(paths);
   const specs: { name: string; systemdUnit: string; required: boolean }[] = [{
     name: "core",
     systemdUnit: paths.serviceName,
     required: true,
   }];
   for (const path of unitSnapshot.keys()) {
-    if (path === paths.unitPath || unitSnapshot.get(path) === null) continue;
-    const base = path.endsWith("/kontrol.target") || path === "kontrol.target" ? "kontrol.target" : path.split("/").at(-1) ?? "";
-    if (base === "kontrol.target" || !/^kontrol-.+\.service$/.test(base)) continue;
+    if (path === paths.unitPath || path === paths.statePath || unitSnapshot.get(path) === null) continue;
+    const base = path.split("/").at(-1) ?? "";
+    if (base === targetName || base === paths.serviceName || !base.endsWith(".service")) continue;
     specs.push({ name: base.replace(/^kontrol-/, "").replace(/\.service$/, ""), systemdUnit: base, required: true });
   }
   return specs;
@@ -1432,8 +1553,9 @@ function verifyCandidateForForwardRecovery(input: {
       );
     }
     const configRoot = dirname(input.paths.unitPath);
-    if (!existsSync(join(configRoot, "kontrol.target"))) {
-      throw new Error(`Aggregate target unit is missing at ${join(configRoot, "kontrol.target")}; refusing forward recovery.`);
+    const targetName = resolveAggregateTargetName(input.paths);
+    if (!existsSync(join(configRoot, targetName))) {
+      throw new Error(`Aggregate target unit is missing at ${join(configRoot, targetName)}; refusing forward recovery.`);
     }
     for (const component of input.upgradeComponents) {
       const unitPath = join(configRoot, componentServiceName(component.name));
@@ -1469,11 +1591,12 @@ async function executeRollbackFromCapsule(input: {
     error: input.causeReason,
     ...(input.recoveryMeta ? { recovery: input.recoveryMeta } : {}),
   });
+  const targetName = resolveAggregateTargetName(paths);
   try {
     // Do not touch the live database until systemd confirms that the
     // candidate stack is stopped and no longer owns the runtime lock.
-    systemctl(paths, ["stop", "kontrol.target"], dependencies);
-    await verifyStackStopped(input.stopManifest, dependencies);
+    systemctl(paths, ["stop", targetName], dependencies);
+    await verifyStackStopped(input.stopManifest, dependencies, 15_000, targetName);
     const databaseRestore = restoreDeploymentDatabaseBackup({
       stateDir: paths.stateDir,
       deploymentId: record.deploymentId,
@@ -1483,7 +1606,7 @@ async function executeRollbackFromCapsule(input: {
     });
     record = updateDeploymentRecord(paths, record, { databaseRestore });
     restoreUnitFiles(capsule.unitSnapshot, paths.statePath);
-    removeUnitsAddedSince(capsule.unitSnapshot, dirname(paths.unitPath));
+    removeUnitsAddedSince(capsule.unitSnapshot, dirname(paths.unitPath), [paths.serviceName, targetName, ...input.nextMembers]);
     restoreFileSnapshot(paths.environmentFile, capsule.environmentSnapshot, 0o600);
     // Restore prior membership and enablement: candidate-added members
     // are disabled, restored members regain their exact prior state.
@@ -1497,7 +1620,7 @@ async function executeRollbackFromCapsule(input: {
     );
     record = updateDeploymentRecord(paths, record, { memberRestore });
     systemctl(paths, ["daemon-reload"], dependencies);
-    systemctl(paths, ["enable", "--now", "kontrol.target"], dependencies);
+    systemctl(paths, ["enable", "--now", targetName], dependencies);
     await (dependencies.waitForReady?.(paths, capsule.previous) ?? waitForReady(paths, capsule.previous));
     verifyAuxiliariesActive(manifestFromUnitSnapshot(paths, capsule.unitSnapshot), dependencies);
     try { installProductionCliLauncher(paths); } catch { /* best-effort */ }
@@ -1558,8 +1681,9 @@ async function executeLegacyRollbackWithoutCapsule(input: {
     if (verifiedPrev.buildId !== previous.buildId || verifiedPrev.contentSha256 !== previous.contentSha256) {
       throw new Error(`Previous release artifact integrity mismatch at ${previous.artifactPath}.`);
     }
-    systemctl(paths, ["stop", "kontrol.target"], dependencies);
-    await verifyStackStopped(input.stopManifest, dependencies);
+    const targetName = resolveAggregateTargetName(paths);
+    systemctl(paths, ["stop", targetName], dependencies);
+    await verifyStackStopped(input.stopManifest, dependencies, 15_000, targetName);
     const databaseRestore = restoreDeploymentDatabaseBackup({
       stateDir: paths.stateDir,
       deploymentId: record.deploymentId,
@@ -1573,11 +1697,11 @@ async function executeLegacyRollbackWithoutCapsule(input: {
     const previousMembers = previousManifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
     const candidateMembers = input.stopManifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
     const addedByCandidate = candidateMembers.filter((unit) => !previousMembers.includes(unit));
-    writeUnit(paths, previous, previousComponents);
+    writeUnit(paths, previous, previousComponents, candidateMembers);
     systemctl(paths, ["daemon-reload"], dependencies);
     for (const unit of addedByCandidate) disableManagedUnit(paths, unit, dependencies);
     if (previousMembers.length > 0) systemctl(paths, ["enable", ...previousMembers], dependencies);
-    systemctl(paths, ["enable", "--now", "kontrol.target"], dependencies);
+    systemctl(paths, ["enable", "--now", targetName], dependencies);
     await (dependencies.waitForReady?.(paths, previous) ?? waitForReady(paths, previous));
     verifyAuxiliariesActive(previousManifest, dependencies);
     try { installProductionCliLauncher(paths); } catch { /* best-effort */ }
@@ -1639,9 +1763,10 @@ async function upgrade(
     // deployment-scoped, integrity-checked rollback capsule before any byte
     // changes so an independent recovery worker can execute the exact same
     // rollback if this worker crashes.
+    const targetName = resolveAggregateTargetName(paths);
     const unitSnapshot = snapshotUnitFiles(paths);
     const environmentSnapshot = snapshotFile(paths.environmentFile);
-    const previousMembers = previousMemberUnits(unitSnapshot, paths.serviceName);
+    const previousMembers = previousMemberUnits(unitSnapshot, paths.serviceName, targetName);
     const previousEnablement = snapshotMemberEnablement(previousMembers, dependencies);
     const rollbackCapsuleRef = writeRollbackCapsule({
       paths,
@@ -1658,7 +1783,12 @@ async function upgrade(
     try {
       materializeTunnelReviewerSecret(upgradeComponents, env, paths.environmentFile);
       requireServiceEnvironmentFile(paths);
-      candidate = { ...copyRelease(paths, build), deploymentId, serviceComponents: upgradeComponents };
+      candidate = {
+        ...copyRelease(paths, build),
+        deploymentId,
+        serviceComponents: upgradeComponents,
+        deploymentIdentity: buildDeploymentIdentity(paths, upgradeComponents),
+      };
     } catch (error) {
       restoreFileSnapshot(paths.environmentFile, environmentSnapshot, 0o600);
       throw error;
@@ -1680,18 +1810,18 @@ async function upgrade(
       // removed ones lose their files and enablement, and everything new
       // is enabled persistently before activation.
       stopRemovedMembers(paths, removedMembers, dependencies);
-      writeUnit(paths, candidate, upgradeComponents);
+      writeUnit(paths, candidate, upgradeComponents, previousMembers);
       systemctl(paths, ["daemon-reload"], dependencies);
       disableRemovedMembers(paths, removedMembers, dependencies);
       if (members.length > 0) systemctl(paths, ["enable", ...members], dependencies);
       record = updateDeploymentRecord(paths, record, { stage: "stop" });
-      systemctl(paths, ["stop", "kontrol.target"], dependencies);
-      await verifyStackStopped(manifest, dependencies);
+      systemctl(paths, ["stop", targetName], dependencies);
+      await verifyStackStopped(manifest, dependencies, 15_000, targetName);
       // No obsolete managed member may survive: removal ends stopped.
       verifyNoObsoleteSurvivors(removedMembers, dependencies);
       dependencies.onUpgradeCheckpoint?.("after_stop", { deploymentId });
       record = updateDeploymentRecord(paths, record, { stage: "activate" });
-      systemctl(paths, ["enable", "--now", "kontrol.target"], dependencies);
+      systemctl(paths, ["enable", "--now", targetName], dependencies);
       dependencies.onUpgradeCheckpoint?.("after_activate_before_ready", { deploymentId });
       await (dependencies.waitForReady?.(paths, candidate) ?? waitForReady(paths, candidate));
       verifyAuxiliariesActive(manifest, dependencies);
@@ -1873,29 +2003,30 @@ export async function recoverDeployment(
       requireMutatedManifests,
     });
 
+    const targetName = resolveAggregateTargetName(paths);
     try {
       if (resumedFromStage === "prepare" || resumedFromStage === "prepared") {
         const installed = readInstalledState(paths);
         const alreadyMutatedToCandidate = installed?.buildId === candidate.buildId
           && installed.artifactPath === candidate.artifactPath
           && installed.contentSha256 === candidate.contentSha256;
-        const previousMembers = capsule?.previousMembers ?? previousMemberUnits(snapshotUnitFiles(paths), paths.serviceName);
+        const previousMembers = capsule?.previousMembers ?? previousMemberUnits(snapshotUnitFiles(paths), paths.serviceName, targetName);
         const removedMembers = previousMembers.filter((unit) => !members.includes(unit));
         if (!alreadyMutatedToCandidate) {
           stopRemovedMembers(paths, removedMembers, dependencies);
-          writeUnit(paths, candidate, upgradeComponents);
+          writeUnit(paths, candidate, upgradeComponents, previousMembers);
           systemctl(paths, ["daemon-reload"], dependencies);
           disableRemovedMembers(paths, removedMembers, dependencies);
           if (members.length > 0) systemctl(paths, ["enable", ...members], dependencies);
         }
         record = updateDeploymentRecord(paths, record, { stage: "stop" });
-        systemctl(paths, ["stop", "kontrol.target"], dependencies);
-        await verifyStackStopped(manifest, dependencies);
+        systemctl(paths, ["stop", targetName], dependencies);
+        await verifyStackStopped(manifest, dependencies, 15_000, targetName);
         verifyNoObsoleteSurvivors(removedMembers, dependencies);
       } else if (resumedFromStage === "stop") {
         // Re-assert stopped stack cleanly (idempotent if already dead).
-        systemctl(paths, ["stop", "kontrol.target"], dependencies);
-        await verifyStackStopped(manifest, dependencies);
+        systemctl(paths, ["stop", targetName], dependencies);
+        await verifyStackStopped(manifest, dependencies, 15_000, targetName);
         if (capsule) {
           const removedMembers = capsule.previousMembers.filter((unit) => !members.includes(unit));
           verifyNoObsoleteSurvivors(removedMembers, dependencies);
@@ -1914,7 +2045,7 @@ export async function recoverDeployment(
           : await probeCoreReady(paths, candidate));
       if (!alreadyActiveAndReady) {
         if (members.length > 0) systemctl(paths, ["enable", ...members], dependencies);
-        systemctl(paths, ["enable", "--now", "kontrol.target"], dependencies);
+        systemctl(paths, ["enable", "--now", targetName], dependencies);
         await (dependencies.waitForReady?.(paths, candidate) ?? waitForReady(paths, candidate));
       }
       verifyAuxiliariesActive(manifest, dependencies);
@@ -1994,22 +2125,26 @@ export async function recoverDeployment(
 async function uninstall(paths: ServicePaths, dependencies: ServiceCommandDependencies): Promise<void> {
   requireSystemd(dependencies);
   await withDeploymentLock(paths, "uninstall", async (_lock, deploymentId) => {
-    const record = makeRecord(deploymentId, "uninstall", readInstalledState(paths));
+    const installed = readInstalledState(paths);
+    const targetName = resolveAggregateTargetName(paths);
+    const ownedMembers = ownedMemberUnitsFromState(installed, paths.serviceName);
+    const record = makeRecord(deploymentId, "uninstall", installed);
     writeDeploymentRecord(paths, record);
     try { systemctl(paths, ["disable", "--now", paths.serviceName], dependencies); } catch { /* already stopped/disabled */ }
     rmSync(paths.unitPath, { force: true });
-    // P1.9: drop the component units and the grouping target as well.
+    // P1.9 & K20 Phase C: drop ONLY THIS instance's owned member units and
+    // its instance-scoped grouping target — never scan configRoot for other
+    // Kontrol instances' units!
     try {
-      systemctl(paths, ["stop", "kontrol.target"], dependencies);
+      systemctl(paths, ["stop", targetName], dependencies);
     } catch { /* target may not exist */ }
+    stopRemovedMembers(paths, ownedMembers, dependencies);
     const configRoot = dirname(paths.unitPath);
-    try {
-      for (const entry of readdirSync(configRoot)) {
-        if (entry === "kontrol.target" || /^kontrol-.+\.service$/.test(entry)) {
-          rmSync(join(configRoot, entry), { force: true });
-        }
-      }
-    } catch { /* config root may not exist */ }
+    rmSync(join(configRoot, targetName), { force: true });
+    for (const member of ownedMembers) {
+      rmSync(join(configRoot, member), { force: true });
+    }
+    disableRemovedMembers(paths, ownedMembers, dependencies);
     rmSync(paths.statePath, { force: true });
     systemctl(paths, ["daemon-reload"], dependencies);
     updateDeploymentRecord(paths, record, { stage: "commit" });
@@ -2546,7 +2681,7 @@ export async function runServiceCommand(args: string[], env: NodeJS.ProcessEnv =
       // P1.9: configured auxiliary units are part of the production surface.
       const components = readServiceComponents(env);
       if (components.length > 0) {
-        systemctl(paths, ["--no-pager", "status", "kontrol.target", ...components.map((c) => componentServiceName(c.name))], dependencies);
+        systemctl(paths, ["--no-pager", "status", resolveAggregateTargetName(paths), ...components.map((c) => componentServiceName(c.name))], dependencies);
       }
     } catch (error) {
       console.error(`note: systemd detail unavailable: ${error instanceof Error ? error.message : String(error)}`);

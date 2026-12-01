@@ -21,6 +21,7 @@ import {
   ReviewerEventSubscriptionStore,
   SubscriptionSecretStore,
 } from "./event-subscriptions.js";
+import { isIsolatedQualificationLoopbackAllowed } from "./outbound-http-policy.js";
 import { ReviewerInvocationStore } from "./invocation-store.js";
 import { ScopedTransportCredentialStore } from "./transport-credentials.js";
 import {
@@ -73,11 +74,10 @@ export function createReviewerInvocationDispatcher(deps: {
 
   const subscriptions = new ReviewerEventSubscriptionStore(deps.db, enrollments, secrets, {
     allowedCallbackHosts: allowedHosts,
-    // Production strictly requires HTTPS. The ISOLATED QUALIFICATION instance
-    // may explicitly opt in via KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP=1 so
-    // real event delivery reaches a loopback webhook endpoint during
-    // operational qualification (K20; explicit, env-gated, defaults off).
-    allowLoopbackHttp: process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP === "1",
+    // Production strictly requires HTTPS. Isolated qualification must declare
+    // KONTROL_QUALIFICATION_PROFILE + KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP=1
+    // AND explicitly allowlist the loopback destination in webhookAllowedHosts.
+    allowLoopbackHttp: isIsolatedQualificationLoopbackAllowed(allowedHosts),
   });
 
   const transportCredentials = new ScopedTransportCredentialStore(deps.config.stateDir);
@@ -247,6 +247,11 @@ export function createReviewerInvocationDispatcher(deps: {
     if (quotaEligibleMs !== undefined && (earliestMs === undefined || quotaEligibleMs < earliestMs)) {
       earliestMs = quotaEligibleMs;
     }
+    // K20-OBS-2.4: earliest subscription/recipient cooldown or backoff also arms the timer.
+    const subRetryMs = subscriptions.getEarliestRetryEligibleAtMs();
+    if (subRetryMs !== undefined && (earliestMs === undefined || subRetryMs < earliestMs)) {
+      earliestMs = subRetryMs;
+    }
     if (earliestMs === undefined) return;
     const delayMs = Math.max(MIN_TIMER_MS, Math.min(earliestMs - Date.now(), MAX_IDLE_TIMER_MS));
     nextTimer = setTimeout(() => {
@@ -354,10 +359,18 @@ export function createReviewerInvocationDispatcher(deps: {
             `blocked_quota:${outcome.code}`,
             new Date(eligibleAtMs).toISOString(),
           );
+        } else if (outcome.status === "delivery_uncertain") {
+          // K20-OBS-2.1: Wake delivery uncertainty suspends outbox retries
+          // without blocking authorized pickup on the invocation itself.
+          deps.outbox.markSuspended(claim, `delivery_uncertain:${outcome.code}`);
         } else if (outcome.status === "blocked_auth" || outcome.status === "uncertain") {
           deps.outbox.markSuspended(claim, `${outcome.status}:${outcome.code}`);
         } else if (outcome.status === "failed" && outcome.retryable) {
-          const delayMs = Math.min(300_000, 5_000 * Math.pow(2, Math.min(6, item.failureCount)));
+          const defaultDelayMs = Math.min(300_000, 5_000 * Math.pow(2, Math.min(6, item.failureCount)));
+          const parsedRetryAtMs = outcome.retryAt ? Date.parse(outcome.retryAt) : NaN;
+          const delayMs = Number.isFinite(parsedRetryAtMs)
+            ? Math.max(MIN_TIMER_MS, Math.min(300_000, parsedRetryAtMs - Date.now()))
+            : defaultDelayMs;
           deps.outbox.markFailed(claim, outcome.reason, delayMs);
           scheduleNextDeadline(delayMs);
         } else {

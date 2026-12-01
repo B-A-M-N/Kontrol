@@ -33,7 +33,7 @@ export interface McpSessionState {
   sessionId: string;
   sessionLabel: string;
   logicalClientId: string;
-  identitySource: "instance_header" | "conversation" | "oauth" | "client_info_fallback" | "peer";
+  identitySource: "instance_header" | "conversation" | "oauth" | "client_info_fallback" | "peer" | "enrollment";
   authenticatedRole: "worker" | "reviewer" | "client" | "peer";
   /** Stable authenticated principal used to namespace durable owner identity. */
   authenticatedPrincipalId?: string;
@@ -42,6 +42,12 @@ export interface McpSessionState {
   webuiProvider?: string;
   /** Canonical authenticated connector identity derived from existing connection auth metadata. */
   connectorIdentity?: string;
+  /** Bound external reviewer enrollment identity & generations (K20 Phase D). */
+  externalEnrollmentId?: string;
+  externalEnrollmentGeneration?: number;
+  externalCredentialGeneration?: number;
+  /** Negotiated MCP clientInfo captured during initialize (K20 Phase D). */
+  negotiatedClientInfo?: { name?: string; version?: string };
   /**
    * Listener that created this session; sessions never migrate between
    * listeners. REQUIRED (P2-1): the fence in mcp-http.ts compares
@@ -335,7 +341,13 @@ export function normalizeClientInstanceHeader(req: Request): string | undefined 
   return `sha256:${createHash("sha256").update(cleaned, "utf8").digest("hex")}`;
 }
 
-export function logicalClientIdentity(req: Request): { id: string; source: McpSessionState["identitySource"] } {
+export function logicalClientIdentity(
+  req: Request,
+  connectionContext?: Pick<
+    import("../mcp/connection-context.js").ConnectionContext,
+    "authSource" | "externalEnrollmentId" | "externalEnrollmentGeneration" | "connectorIdentity" | "authenticatedPrincipalId"
+  >,
+): { id: string; source: McpSessionState["identitySource"] } {
   // Client-supplied conversation headers (`x-kontrol-conversation-id`,
   // `x-openai-conversation-id`) are attribution metadata only and NEVER
   // participate in logical ownership or authorization identity.
@@ -349,6 +361,20 @@ export function logicalClientIdentity(req: Request): { id: string; source: McpSe
   if (supplied) {
     return { id: `instance:${supplied}`, source: "instance_header" };
   }
+  // K20 Phase D: For enrollment-authenticated sessions, derive logical identity
+  // from the authenticated enrollment principal, generation, and connector
+  // identity — NEVER from request-body clientInfo fallback!
+  if (
+    connectionContext?.authSource === "external_reviewer_token"
+    && connectionContext.externalEnrollmentId
+  ) {
+    const gen = connectionContext.externalEnrollmentGeneration ?? 1;
+    const connector = connectionContext.connectorIdentity?.trim() || "unknown";
+    return {
+      id: `enrollment:${connectionContext.externalEnrollmentId}:g${gen}:${connector}`,
+      source: "enrollment",
+    };
+  }
   const clientInfo = (req.body as { params?: { clientInfo?: { name?: unknown; version?: unknown } } } | undefined)
     ?.params?.clientInfo;
   const name = typeof clientInfo?.name === "string" ? clientInfo.name : "unknown";
@@ -356,8 +382,14 @@ export function logicalClientIdentity(req: Request): { id: string; source: McpSe
   return { id: `mcp:${name.slice(0, 100)}@${version.slice(0, 100)}`, source: "client_info_fallback" };
 }
 
-export function logicalClientId(req: Request): string {
-  return logicalClientIdentity(req).id;
+export function logicalClientId(
+  req: Request,
+  connectionContext?: Pick<
+    import("../mcp/connection-context.js").ConnectionContext,
+    "authSource" | "externalEnrollmentId" | "externalEnrollmentGeneration" | "connectorIdentity" | "authenticatedPrincipalId"
+  >,
+): string {
+  return logicalClientIdentity(req, connectionContext).id;
 }
 
 // MCP does not standardize a conversation identifier. If a trusted

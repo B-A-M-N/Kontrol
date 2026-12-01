@@ -97,6 +97,8 @@ export function renderServiceComponentUnit(component: KontrolServiceComponent, o
   buildId: string;
   environmentFile: string;
   workingDirectory: string;
+  coreServiceName?: string;
+  aggregateTargetName?: string;
 }): string {
   const isWebUiTunnel = component.kind === "tunnel" && component.authority === "webui";
   const command = component.kind === "tunnel"
@@ -116,6 +118,8 @@ export function renderServiceComponentUnit(component: KontrolServiceComponent, o
     buildId: options.buildId,
     environmentFile: options.environmentFile,
     workingDirectory: options.workingDirectory,
+    ...(options.coreServiceName ? { coreServiceName: options.coreServiceName } : {}),
+    ...(options.aggregateTargetName ? { aggregateTargetName: options.aggregateTargetName } : {}),
     ...(component.env ? { env: component.env } : {}),
   });
 }
@@ -130,8 +134,12 @@ export function renderComponentServiceUnit(options: {
   buildId: string;
   environmentFile: string;
   workingDirectory: string;
+  coreServiceName?: string;
+  aggregateTargetName?: string;
   env?: Record<string, string>;
 }): string {
+  const targetName = options.aggregateTargetName?.trim() || "kontrol.target";
+  const coreUnit = options.coreServiceName?.trim() || "kontrol-core.service";
   const execArgs = options.command.map((part) => {
     const substituted = part.replaceAll("@ARTIFACT", options.artifactPath);
     return /[\s"]/.test(substituted) ? systemdQuote(substituted) : substituted;
@@ -143,8 +151,8 @@ export function renderComponentServiceUnit(options: {
   return [
     "[Unit]",
     `Description=${options.description}`,
-    "PartOf=kontrol.target",
-    "After=kontrol-core.service",
+    `PartOf=${targetName}`,
+    `After=${coreUnit}`,
     "StartLimitIntervalSec=60",
     "StartLimitBurst=5",
     "",
@@ -169,7 +177,7 @@ export function renderComponentServiceUnit(options: {
     "KillMode=control-group",
     "",
     "[Install]",
-    "WantedBy=kontrol.target",
+    `WantedBy=${targetName}`,
     "",
   ].join("\n");
 }
@@ -198,12 +206,14 @@ export function renderUserServiceUnit(options: {
   stateDir: string;
   environmentFile: string;
   workingDirectory: string;
+  aggregateTargetName?: string;
 }): string {
+  const targetName = options.aggregateTargetName?.trim() || "kontrol.target";
   const artifactCli = join(options.artifactPath, "cli.js");
   return [
     "[Unit]",
     "Description=Kontrol local MCP core",
-    "PartOf=kontrol.target",
+    `PartOf=${targetName}`,
     "StartLimitIntervalSec=60",
     "StartLimitBurst=5",
     "",

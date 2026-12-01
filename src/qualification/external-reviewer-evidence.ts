@@ -637,39 +637,77 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
   let verifiedSubscriptionId: string | undefined;
   // K20-R1: the cross-provider round-2 subscription (when distinct).
   let verifiedSecondSubscriptionId: string | undefined;
-  // K20-R3: per-round verified subscriptions for causal correlation.
-  let roundSubscriptions: { sub1: { sid: string; dlvAt: string }; sub2: { sid: string; dlvAt: string } } | undefined;
+  // K20-R3 & K20 Phase E: per-round verified subscriptions with explicit
+  // delivery lifecycle timing (sendBoundaryAt, acceptedAt, receiverObservedAt)
+  // rather than relying solely on recipient-row createdAt.
+  type RoundSubTiming = {
+    sid: string;
+    eventId?: string;
+    dlvAt: string;
+    sendBoundaryAt?: string;
+    acceptedAt?: string;
+    receiverObservedAt?: string;
+  };
+  let roundSubscriptions: { sub1: RoundSubTiming; sub2: RoundSubTiming } | undefined;
   // K20-004: causal event-triggered pickup projection (mcp_events only).
   let eventTriggeredPickup = false;
   if (transport === "mcp_events") {
-    // K20-R1: subscription identity is resolved PER ROUND. Same-installation
-    // qualification keeps the strict shared-subscription requirement (both
-    // rounds must carry accepted deliveries on ONE subscription bound to the
-    // primary enrollment). Cross-provider qualification resolves each round's
-    // subscription against its OWN enrollment — two independently enrolled
-    // MCP Events providers have distinct subscriptions, and the replacement
-    // transaction (verified below) is what binds the two rounds together.
-    const loadRoundSubscription = (invId: string, roundEnrollmentId: string): { sid: string; dlvAt: string } => {
-      const dlvRows = (sqlite.prepare(`
-        select subscription_id as subscriptionId, created_at as createdAt
+    type DlvTimingRow = {
+      subscriptionId?: string;
+      eventId?: string | null;
+      sendBoundaryAt?: string | null;
+      acceptedAt?: string | null;
+      receiverObservedAt?: string | null;
+      createdAt?: string;
+    };
+    const toRoundSubTiming = (sid: string, r: DlvTimingRow): RoundSubTiming => {
+      // Explicit delivery lifecycle timestamps take precedence over createdAt.
+      // For causal trigger ordering against asynchronous execution start, prefer
+      // receiverObservedAt -> sendBoundaryAt -> acceptedAt -> legacy createdAt.
+      const effectiveDlvAt =
+        r.receiverObservedAt?.trim()
+        || r.sendBoundaryAt?.trim()
+        || r.acceptedAt?.trim()
+        || r.createdAt
+        || "";
+      return {
+        sid,
+        ...(r.eventId?.trim() ? { eventId: r.eventId.trim() } : {}),
+        dlvAt: effectiveDlvAt,
+        ...(r.sendBoundaryAt?.trim() ? { sendBoundaryAt: r.sendBoundaryAt.trim() } : {}),
+        ...(r.acceptedAt?.trim() ? { acceptedAt: r.acceptedAt.trim() } : {}),
+        ...(r.receiverObservedAt?.trim() ? { receiverObservedAt: r.receiverObservedAt.trim() } : {}),
+      };
+    };
+    const queryAcceptedDeliveries = (invId: string): DlvTimingRow[] => {
+      return (sqlite.prepare(`
+        select subscription_id as subscriptionId,
+               event_id as eventId,
+               send_boundary_at as sendBoundaryAt,
+               accepted_at as acceptedAt,
+               receiver_observed_at as receiverObservedAt,
+               created_at as createdAt
           from reviewer_event_deliveries
          where invocation_id = ? and state = 'accepted'
-      `).all?.(invId) ?? []) as Array<{ subscriptionId?: string; createdAt?: string }>;
-      const subs = new Map<string, string>();
+      `).all?.(invId) ?? []) as DlvTimingRow[];
+    };
+    const loadRoundSubscription = (invId: string, roundEnrollmentId: string): RoundSubTiming => {
+      const dlvRows = queryAcceptedDeliveries(invId);
+      const subs = new Map<string, DlvTimingRow>();
       for (const r of dlvRows) {
         const sid = r.subscriptionId?.trim();
-        if (sid && !subs.has(sid)) subs.set(sid, r.createdAt ?? "");
+        if (sid && !subs.has(sid)) subs.set(sid, r);
       }
       if (subs.size !== 1) {
         return { sid: "", dlvAt: "" };
       }
-      const [sid, dlvAt] = [...subs.entries()][0]!;
+      const [sid, row] = [...subs.entries()][0]!;
       // The subscription must belong to THIS round's enrollment.
       const subRow = sqlite.prepare(
         "select id from reviewer_event_subscriptions where id = ? and enrollment_id = ? limit 1",
       ).get(sid, roundEnrollmentId) as { id?: string } | undefined;
       if (!subRow?.id) return { sid: "", dlvAt: "" };
-      return { sid, dlvAt };
+      return toRoundSubTiming(sid, row);
     };
     const verifySubscriptionRevision = (sid: string, dlvAt: string, roundEnrollmentId: string): boolean => {
       // K-WAKE-R12-006: active, verified prior to the accepted delivery, and
@@ -696,8 +734,8 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
         && (!Number.isFinite(dlvMs) || subVerMs <= dlvMs),
       );
     };
-    let sub1: { sid: string; dlvAt: string };
-    let sub2: { sid: string; dlvAt: string };
+    let sub1: RoundSubTiming;
+    let sub2: RoundSubTiming;
     if (hasCrossProviderBlock && secondEnrollmentId !== enrollmentId) {
       sub1 = loadRoundSubscription(firstInvId, enrollmentId);
       sub2 = loadRoundSubscription(secondInvId, secondEnrollmentId);
@@ -719,28 +757,24 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       verifiedSubscriptionId = sub1.sid;
       verifiedSecondSubscriptionId = sub2.sid;
     } else {
-      const dlvRows1 = (sqlite.prepare(`
-        select subscription_id as subscriptionId, created_at as createdAt
-          from reviewer_event_deliveries
-         where invocation_id = ? and state = 'accepted'
-      `).all?.(firstInvId) ?? []) as Array<{ subscriptionId?: string; createdAt?: string }>;
-      const dlvRows2 = (sqlite.prepare(`
-        select subscription_id as subscriptionId, created_at as createdAt
-          from reviewer_event_deliveries
-         where invocation_id = ? and state = 'accepted'
-      `).all?.(secondInvId) ?? []) as Array<{ subscriptionId?: string; createdAt?: string }>;
-      const subs1 = new Map<string, string>();
+      const dlvRows1 = queryAcceptedDeliveries(firstInvId);
+      const dlvRows2 = queryAcceptedDeliveries(secondInvId);
+      const subs1 = new Map<string, DlvTimingRow>();
       for (const r of dlvRows1) {
         const sid = r.subscriptionId?.trim();
-        if (sid && !subs1.has(sid)) subs1.set(sid, r.createdAt ?? "");
+        if (sid && !subs1.has(sid)) subs1.set(sid, r);
       }
-      const sharedEntries: Array<{ sid: string; dlv1At: string; dlv2At: string }> = [];
+      const sharedEntries: Array<{ sid: string; timing1: RoundSubTiming; timing2: RoundSubTiming }> = [];
       const seenShared = new Set<string>();
       for (const r of dlvRows2) {
         const sid = r.subscriptionId?.trim();
         if (sid && subs1.has(sid) && !seenShared.has(sid)) {
           seenShared.add(sid);
-          sharedEntries.push({ sid, dlv1At: subs1.get(sid)!, dlv2At: r.createdAt ?? "" });
+          sharedEntries.push({
+            sid,
+            timing1: toRoundSubTiming(sid, subs1.get(sid)!),
+            timing2: toRoundSubTiming(sid, r),
+          });
         }
       }
       if (sharedEntries.length !== 1) {
@@ -751,15 +785,15 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
         };
       }
       const chosen = sharedEntries[0]!;
-      if (!verifySubscriptionRevision(chosen.sid, chosen.dlv1At, enrollmentId)) {
+      if (!verifySubscriptionRevision(chosen.sid, chosen.timing1.dlvAt, enrollmentId)) {
         return {
           ok: false,
           code: "mcp_events_subscription_revision_mismatch",
           reason: `MCP Events subscription "${chosen.sid}" revision changed or was not verified prior to both accepted deliveries.`,
         };
       }
-      sub1 = { sid: chosen.sid, dlvAt: chosen.dlv1At };
-      sub2 = { sid: chosen.sid, dlvAt: chosen.dlv2At };
+      sub1 = chosen.timing1;
+      sub2 = chosen.timing2;
       verifiedSubscriptionId = chosen.sid;
     }
 
@@ -1263,15 +1297,42 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
   // evidence subsystem.
   if (transport === "mcp_events" && roundSubscriptions) {
     const { sub1, sub2 } = roundSubscriptions;
-    const correlate = (roundSub: { sid: string; dlvAt: string }, inv: InvRow, obsId: string | undefined): boolean => {
+    const correlate = (roundSub: typeof sub1, inv: InvRow, obsId: string | undefined): boolean => {
       if (!obsId || !roundSub.dlvAt) return false;
-      const deliveryMs = Date.parse(roundSub.dlvAt);
-      if (!Number.isFinite(deliveryMs)) return false;
-      const obsRow = sqlite.prepare(
-        "select observed_execution_started_at as observedExecutionStartedAt from external_execution_observations where id = ? and invocation_id = ? limit 1",
-      ).get(obsId, inv.id) as { observedExecutionStartedAt?: string | null } | undefined;
-      const observedStartMs = Date.parse(obsRow?.observedExecutionStartedAt ?? "");
-      return Number.isFinite(observedStartMs) && deliveryMs <= observedStartMs;
+      const obsRow = sqlite.prepare(`
+        select observed_execution_started_at as observedExecutionStartedAt,
+               event_id as eventId,
+               subscription_id as subscriptionId,
+               receiver_observed_at as receiverObservedAt
+          from external_execution_observations
+         where id = ? and invocation_id = ?
+         limit 1
+      `).get(obsId, inv.id) as {
+        observedExecutionStartedAt?: string | null;
+        eventId?: string | null;
+        subscriptionId?: string | null;
+        receiverObservedAt?: string | null;
+      } | undefined;
+      if (!obsRow) return false;
+      // K20 Phase E: If observation binds exact eventId or subscriptionId, enforce exact match!
+      if (obsRow.subscriptionId?.trim() && obsRow.subscriptionId.trim() !== roundSub.sid) {
+        return false;
+      }
+      if (obsRow.eventId?.trim() && roundSub.eventId && obsRow.eventId.trim() !== roundSub.eventId) {
+        return false;
+      }
+      // Prefer receiver-side event observation timestamp when recorded (handles
+      // asynchronous reviewers that start execution before returning HTTP 200),
+      // otherwise use sendBoundaryAt -> acceptedAt -> legacy createdAt.
+      const triggerAt =
+        obsRow.receiverObservedAt?.trim()
+        || roundSub.receiverObservedAt
+        || roundSub.sendBoundaryAt
+        || roundSub.acceptedAt
+        || roundSub.dlvAt;
+      const triggerMs = Date.parse(triggerAt);
+      const observedStartMs = Date.parse(obsRow.observedExecutionStartedAt ?? "");
+      return Number.isFinite(triggerMs) && Number.isFinite(observedStartMs) && triggerMs <= observedStartMs;
     };
     if (!correlate(sub1!, round1.inv, obsIds[0]) || !correlate(sub2!, round2.inv, obsIds[1])) {
       return {

@@ -840,16 +840,49 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           sendJsonRpcError(res, 403, -32001, "MCP session authorization has been superseded; initialize a fresh session");
           return;
         }
+        // K20 Phase D: Enrollment authorization continuity — an external
+        // reviewer session must only be resumed by the exact enrollment,
+        // generation, credential generation, principal, and connector used at
+        // initialization. Revocation or credential rotation fences the session.
+        const requestAuthContext = authenticatedConnection(req, deps, requestId).context;
+        if (sessionState?.authSource === "external_reviewer_token") {
+          const enrollmentMatches =
+            requestAuthContext.authSource === "external_reviewer_token"
+            && sessionState.externalEnrollmentId === requestAuthContext.externalEnrollmentId
+            && sessionState.externalEnrollmentGeneration === requestAuthContext.externalEnrollmentGeneration
+            && sessionState.externalCredentialGeneration === requestAuthContext.externalCredentialGeneration
+            && sessionState.authenticatedPrincipalId === requestAuthContext.authenticatedPrincipalId
+            && sessionState.connectorIdentity === requestAuthContext.connectorIdentity;
+          if (!enrollmentMatches) {
+            logEvent(config.logging, "warn", "mcp_session_enrollment_authorization_stale", {
+              requestId,
+              sessionIdPrefix: sessionIdPrefix(sessionId),
+              expectedEnrollmentId: sessionState.externalEnrollmentId,
+              actualEnrollmentId: requestAuthContext.externalEnrollmentId,
+              expectedCredentialGen: sessionState.externalCredentialGeneration,
+              actualCredentialGen: requestAuthContext.externalCredentialGeneration,
+            });
+            finalizeMcpSession(sessionId, "client_closed", { evictionReason: "enrollment_authorization_superseded" });
+            sendJsonRpcError(res, 403, -32001, "MCP session enrollment authorization has been superseded; initialize a fresh session");
+            return;
+          }
+        }
+        // Preserve negotiated clientInfo metadata across subsequent requests
+        // that omit initialize-only clientInfo.
+        if (sessionState?.negotiatedClientInfo?.name && !requestAuthContext.clientPlatformHint) {
+          requestAuthContext.clientPlatformHint = sessionState.negotiatedClientInfo.name;
+        }
+        const requestLogicalClientId = logicalClientId(req, requestAuthContext);
         if (
           sessionState
-          && (config.authMode === "oauth" || sessionState.authSource === "peer_token")
-          && sessionState.logicalClientId !== logicalClientId(req)
+          && (config.authMode === "oauth" || sessionState.authSource === "peer_token" || sessionState.authSource === "external_reviewer_token")
+          && sessionState.logicalClientId !== requestLogicalClientId
         ) {
           logEvent(config.logging, "warn", "mcp_session_client_mismatch", {
             requestId,
             sessionIdPrefix: sessionIdPrefix(sessionId),
             expectedClientId: sessionState.logicalClientId,
-            actualClientId: logicalClientId(req),
+            actualClientId: requestLogicalClientId,
           });
           sendJsonRpcError(res, 403, -32001, "MCP session belongs to another client");
           return;
@@ -940,7 +973,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           deps,
           req,
           res,
-          connectionContext: authenticatedConnection(req, deps, requestId).context,
+          connectionContext: requestAuthContext,
         })) {
           return;
         }
@@ -979,9 +1012,27 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           return;
         }
       } else if (initializeRequest) {
+        const { context: connectionContext } = authenticatedConnection(req, deps, requestId);
+        if (connectionContext.participantAuthError === "conflicting_auth_headers") {
+          sendJsonRpcError(
+            res,
+            403,
+            -32003,
+            "Forbidden: conflicting authentication headers (participant credentials cannot be combined with other auth headers).",
+            (req.body as { id?: unknown } | undefined)?.id ?? null,
+          );
+          return;
+        }
         // P1 #31: Admission pressure control — enforce caps at session creation
-        const clientIdentity = logicalClientIdentity(req);
+        const clientIdentity = logicalClientIdentity(req, connectionContext);
         const clientId = clientIdentity.id;
+        const initClientInfoRaw = (req.body as { params?: { clientInfo?: { name?: unknown; version?: unknown } } } | undefined)?.params?.clientInfo;
+        const negotiatedClientInfo = initClientInfoRaw && typeof initClientInfoRaw === "object"
+          ? {
+              ...(typeof initClientInfoRaw.name === "string" ? { name: initClientInfoRaw.name.slice(0, 100) } : {}),
+              ...(typeof initClientInfoRaw.version === "string" ? { version: initClientInfoRaw.version.slice(0, 100) } : {}),
+            }
+          : undefined;
         const requestConversationId = conversationId(req);
         if (
           requestConversationId
@@ -1086,6 +1137,10 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 workSessionId: connectionContext.workSessionId,
                 ...(connectionContext.webuiProvider ? { webuiProvider: connectionContext.webuiProvider } : {}),
                 ...(connectionContext.connectorIdentity ? { connectorIdentity: connectionContext.connectorIdentity } : {}),
+                ...(connectionContext.externalEnrollmentId ? { externalEnrollmentId: connectionContext.externalEnrollmentId } : {}),
+                ...(connectionContext.externalEnrollmentGeneration !== undefined ? { externalEnrollmentGeneration: connectionContext.externalEnrollmentGeneration } : {}),
+                ...(connectionContext.externalCredentialGeneration !== undefined ? { externalCredentialGeneration: connectionContext.externalCredentialGeneration } : {}),
+                ...(negotiatedClientInfo && (negotiatedClientInfo.name || negotiatedClientInfo.version) ? { negotiatedClientInfo } : {}),
                 createdAt: Date.now(),
                 lastTransportActivityAt: Date.now(),
                 lastApplicationActivityAt: Date.now(),
@@ -1183,20 +1238,8 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
         // role. A caller that omits/forges the token is treated as a
         // reviewer/client and cannot acquire worker rights (P0 #3: role is no
         // longer client-controlled).
-        // Authorization is resolved identically for modern and stateful legacy
-        // requests. Client identity hints remain dispatch preferences only.
-        const { context: connectionContext } = authenticatedConnection(req, deps, requestId);
-        if (connectionContext.participantAuthError === "conflicting_auth_headers") {
-          sendJsonRpcError(
-            res,
-            403,
-            -32003,
-            "Forbidden: conflicting authentication headers (participant credentials cannot be combined with other auth headers).",
-            (req.body as { id?: unknown } | undefined)?.id ?? null,
-          );
-          return;
-        }
-
+        // Authorization was resolved at the start of initializeRequest above
+        // (same authenticatedConnection path for modern and stateful requests).
         const serverCreateStarted = performance.now();
         const server = createMcpServer(
           config,

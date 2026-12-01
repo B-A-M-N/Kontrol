@@ -371,10 +371,44 @@ export function createReviewerInvocationBroker(deps: {
         };
       }
 
-      // K-WAKE-R2-009 & K-WAKE-R3-019: Never blindly retry if a prior dispatch attempt
-      // crossed the boundary, is uncertain, or was already accepted!
+      // K-WAKE-R2-009, K-WAKE-R3-019 & K20-OBS-2.7: Never blindly retry if a
+      // prior dispatch attempt crossed the boundary, is uncertain, or was
+      // already accepted — unless an authorized reconciliation durably resolved
+      // that exact attempt (`reconciledAt` set).
       const priorAttempt = deps.invocations.getLatestDispatchAttempt(invocation.id);
-      if (priorAttempt && (priorAttempt.state === "dispatch_boundary_crossed" || priorAttempt.state === "uncertain")) {
+      if (
+        priorAttempt
+        && (priorAttempt.state === "dispatch_boundary_crossed" || priorAttempt.state === "uncertain")
+        && !priorAttempt.reconciledAt
+      ) {
+        if (invocation.transport === "mcp_events") {
+          // K20-OBS-2.1: Preserve wake delivery uncertainty without blocking
+          // authorized pickup on the invocation itself.
+          const current = invocation.state === "pending"
+            ? (deps.invocations.markDispatched(invocation.id, {
+                transport: invocation.transport,
+                attemptedAt: priorAttempt.updatedAt,
+                detail: "Previous MCP event delivery attempt is uncertain; awaiting authorized pickup or recipient reconciliation.",
+              }, now) ?? invocation)
+            : invocation;
+          return {
+            invocation: current,
+            outcome: {
+              status: "delivery_uncertain",
+              code: "prior_event_delivery_uncertain",
+              reason: "Previous MCP event delivery attempt is uncertain; awaiting authorized pickup or recipient reconciliation.",
+              deliverySummary: {
+                eventId: `evt_${invocation.id}_e${invocation.routeEpoch}`,
+                matchedRecipients: 0,
+                acceptedRecipients: 0,
+                failedRecipients: 0,
+                uncertainRecipients: 1,
+                pendingRecipients: 0,
+                deliveryHealth: "uncertain",
+              },
+            },
+          };
+        }
         const fenced = deps.invocations.markBlocked(
           invocation.id,
           "uncertain",
@@ -785,6 +819,32 @@ export function createReviewerInvocationBroker(deps: {
             externalSessionUrl: outcome.receipt.externalSessionUrl,
           }, now);
           return deps.invocations.markAccepted(invocation.id, outcome.receipt, now) ?? deps.invocations.get(invocation.id) ?? invocation;
+        }
+        if (outcome.status === "delivery_uncertain") {
+          // K20-OBS-2.1: Metadata-only wake delivery uncertainty stays durable
+          // on the dispatch attempt & per-recipient rows without marking the
+          // invocation `uncertain`, so authorized pickup remains available while
+          // blind resends remain fenced.
+          deps.invocations.completeDispatchAttempt(
+            attempt.id,
+            "uncertain",
+            {
+              httpStatus: outcome.receipt?.httpStatus,
+              errorCode: outcome.code,
+              errorReason: outcome.reason,
+            },
+            now,
+          );
+          if (alreadyPickedUpOrSettled && live) return live;
+          return deps.invocations.markDispatched(
+            invocation.id,
+            outcome.receipt ?? {
+              transport: invocation.transport,
+              attemptedAt: now.toISOString(),
+              detail: outcome.reason,
+            },
+            now,
+          ) ?? live ?? invocation;
         }
         if (outcome.status === "blocked_quota" || outcome.status === "blocked_auth" || outcome.status === "uncertain") {
           deps.invocations.completeDispatchAttempt(

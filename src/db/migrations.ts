@@ -181,6 +181,7 @@ const migrations: Migration[] = [
   { version: 156, name: "review-route-takeover-audit", up: migrateReviewRouteTakeoverAudit },
   { version: 157, name: "reviewer-invocation-replacement-obligations", up: migrateReviewerInvocationReplacementObligations },
   { version: 158, name: "approval-presentation-revision", up: migrateApprovalPresentationRevision },
+  { version: 159, name: "mcp-events-subscription-health-and-delivery-authority", up: migrateMcpEventsSubscriptionHealthAndDeliveryAuthority },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -2977,7 +2978,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections" | "external_execution_observations" | "approval_presentations" | "approval_surface_events",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_event_deliveries" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections" | "external_execution_observations" | "approval_presentations" | "approval_surface_events",
   column: string,
   definition: string,
 ): void {
@@ -3743,4 +3744,64 @@ function migrateApprovalPresentationRevision(sqlite: Database.Database): void {
     create index if not exists approval_presentations_state_revision_idx
       on approval_presentations(state, presentation_revision);
   `);
+}
+
+// K20-OBS-2: Subscription lifecycle health, reconnect-safe logical keys,
+// CAS-protected recipient deliveries with append-only attempt history,
+// explicit delivery timing, and durable dispatch-attempt reconciliation.
+function migrateMcpEventsSubscriptionHealthAndDeliveryAuthority(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "reviewer_event_subscriptions", "logical_key", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_subscriptions", "canonical_filter_sha256", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_subscriptions", "health", "text not null default 'healthy'");
+  addColumnIfMissing(sqlite, "reviewer_event_subscriptions", "consecutive_failures", "integer not null default 0");
+  addColumnIfMissing(sqlite, "reviewer_event_subscriptions", "last_successful_delivery_at", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_subscriptions", "last_failure_at", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_subscriptions", "retry_eligible_at", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_subscriptions", "quarantine_reason", "text");
+  sqlite.exec(`
+    create index if not exists reviewer_event_subs_logical_key_idx
+      on reviewer_event_subscriptions(enrollment_id, principal_id, connector_identity, event_type, logical_key, status);
+  `);
+
+  addColumnIfMissing(sqlite, "reviewer_event_deliveries", "revision", "integer not null default 0");
+  addColumnIfMissing(sqlite, "reviewer_event_deliveries", "next_eligible_at", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_deliveries", "send_boundary_at", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_deliveries", "accepted_at", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_deliveries", "receiver_observed_at", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_deliveries", "reconciled_by", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_deliveries", "reconciled_at", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_deliveries", "reconciliation_action", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_deliveries", "reconciliation_note", "text");
+
+  sqlite.exec(`
+    create table if not exists reviewer_event_delivery_attempts (
+      id text primary key,
+      delivery_id text not null,
+      invocation_id text not null,
+      subscription_id text not null,
+      event_id text not null,
+      attempt_number integer not null,
+      state text not null,
+      http_status integer,
+      error_code text,
+      error_reason text,
+      send_boundary_at text,
+      accepted_at text,
+      next_eligible_at text,
+      created_at text not null
+    );
+    create index if not exists reviewer_event_delivery_attempts_dlv_idx
+      on reviewer_event_delivery_attempts(delivery_id, attempt_number);
+    create index if not exists reviewer_event_delivery_attempts_inv_idx
+      on reviewer_event_delivery_attempts(invocation_id, subscription_id, event_id);
+  `);
+
+  addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "reconciled_at", "text");
+  addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "reconciled_by", "text");
+  addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "reconciliation_action", "text");
+  addColumnIfMissing(sqlite, "reviewer_dispatch_attempts", "reconciliation_note", "text");
+
+  addColumnIfMissing(sqlite, "external_execution_observations", "event_id", "text");
+  addColumnIfMissing(sqlite, "external_execution_observations", "subscription_id", "text");
+  addColumnIfMissing(sqlite, "external_execution_observations", "receiver_observed_at", "text");
 }

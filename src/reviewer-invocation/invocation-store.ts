@@ -146,6 +146,10 @@ function rowToAttempt(row: ReviewerDispatchAttemptRow): ReviewerDispatchAttempt 
       : {}),
     ...(row.authoritySnapshotJson ? { authoritySnapshotJson: row.authoritySnapshotJson } : {}),
     ...(row.authoritySnapshotSha256 ? { authoritySnapshotSha256: row.authoritySnapshotSha256 } : {}),
+    ...(row.reconciledAt ? { reconciledAt: row.reconciledAt } : {}),
+    ...(row.reconciledBy ? { reconciledBy: row.reconciledBy } : {}),
+    ...(row.reconciliationAction ? { reconciliationAction: row.reconciliationAction } : {}),
+    ...(row.reconciliationNote ? { reconciliationNote: row.reconciliationNote } : {}),
     ...(row.externalExecutionId ? { externalExecutionId: row.externalExecutionId } : {}),
     ...(row.externalSessionUrl ? { externalSessionUrl: row.externalSessionUrl } : {}),
     ...(row.httpStatus !== null && row.httpStatus !== undefined ? { httpStatus: row.httpStatus } : {}),
@@ -702,7 +706,12 @@ export class ReviewerInvocationStore {
           | "invalid_continuation_token"
           | "not_found"
           | "already_claimed"
+          | "delivery_unavailable"
+          | "execution_uncertain"
+          | "invocation_blocked"
           | "scope_forbidden"
+          | "route_superseded"
+          | "enrollment_revoked"
           | "terminal"
           | "lifetime_exceeded";
         continuationAvailable?: boolean;
@@ -712,6 +721,10 @@ export class ReviewerInvocationStore {
     const nowIso = now.toISOString();
 
     return this.db.sqlite.transaction(() => {
+      if (input.enrollment.status !== "active") {
+        return { claimed: false as const, reason: "enrollment_revoked" as const };
+      }
+
       let target: ReviewerInvocation | undefined;
       if (input.invocationId) {
         target = this.get(input.invocationId);
@@ -726,15 +739,43 @@ export class ReviewerInvocationStore {
         if (target.enrollmentId && target.enrollmentId !== input.enrollment.id) {
           return { claimed: false as const, reason: "scope_forbidden" as const };
         }
+        if (target.state === "superseded") {
+          return { claimed: false as const, reason: "route_superseded" as const };
+        }
         if (TERMINAL_STATES.includes(target.state)) {
           return { claimed: false as const, reason: "terminal" as const };
+        }
+        // K20-OBS-2.6: Check live route supersession before classifying claim eligibility.
+        const routeRow = this.db.sqlite.prepare(
+          "select status, route_epoch as routeEpoch from review_routes where id = ? limit 1",
+        ).get(target.routeId) as { status?: string; routeEpoch?: number } | undefined;
+        if (routeRow && (routeRow.status !== "active" || routeRow.routeEpoch !== target.routeEpoch)) {
+          return { claimed: false as const, reason: "route_superseded" as const };
         }
         const isClaimable = CLAIMABLE_STATES.includes(target.state)
           || (ACTIVE_CLAIMED_STATES.includes(target.state)
             && Boolean(target.claimLeaseExpiresAt)
             && Date.parse(target.claimLeaseExpiresAt!) <= now.getTime());
         if (!isClaimable) {
-          return { claimed: false as const, reason: "already_claimed" as const };
+          if (ACTIVE_CLAIMED_STATES.includes(target.state)) {
+            return { claimed: false as const, reason: "already_claimed" as const };
+          }
+          if (target.state === "uncertain") {
+            return { claimed: false as const, reason: "execution_uncertain" as const };
+          }
+          if (target.state === "blocked_auth") {
+            if (target.blockerCode?.includes("enrollment")) {
+              return { claimed: false as const, reason: "enrollment_revoked" as const };
+            }
+            if (target.blockerCode?.includes("route")) {
+              return { claimed: false as const, reason: "route_superseded" as const };
+            }
+            return { claimed: false as const, reason: "invocation_blocked" as const };
+          }
+          if (target.blockerCode === "delivery_unavailable") {
+            return { claimed: false as const, reason: "delivery_unavailable" as const };
+          }
+          return { claimed: false as const, reason: "invocation_blocked" as const };
         }
       } else {
         // K-WAKE-R3-005 & K-WAKE-R4-009: Bounded cursor-scanned query strictly for

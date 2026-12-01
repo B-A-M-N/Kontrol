@@ -48,6 +48,9 @@ export interface ExternalExecutionObservation {
   observationKind: ExternalExecutionObservationKind;
   evidenceStage: ExternalExecutionEvidenceStage;
   externalExecutionId?: string;
+  eventId?: string;
+  subscriptionId?: string;
+  receiverObservedAt?: string;
   supportingEvidenceRef?: string;
   notes?: string;
   createdAt: string;
@@ -298,6 +301,9 @@ export interface RecordOperatorObservationInput {
   expectedCandidateContentSha256?: string;
   executionMode?: QualificationExecutionMode;
   externalExecutionId?: string;
+  eventId?: string;
+  subscriptionId?: string;
+  receiverObservedAt?: string;
   supportingEvidenceRef?: string;
   notes?: string;
   now?: Date;
@@ -488,6 +494,15 @@ export class ExternalExecutionObservationStore {
     const createdAt = now.toISOString();
     const observationKind: ExternalExecutionObservationKind = "operator_controlled";
     const evidenceStage: ExternalExecutionEvidenceStage = "external_execution_observed";
+    const eventId = input.eventId?.trim() || undefined;
+    const subscriptionId = input.subscriptionId?.trim() || undefined;
+    const receiverObservedAt = input.receiverObservedAt?.trim() || undefined;
+    if (receiverObservedAt && !Number.isFinite(Date.parse(receiverObservedAt))) {
+      throw new QualificationEvidenceError(
+        "observation_invalid_receiver_timestamp",
+        "receiverObservedAt must be a valid ISO timestamp.",
+      );
+    }
 
     this.db.db.insert(externalExecutionObservations).values({
       id,
@@ -507,10 +522,24 @@ export class ExternalExecutionObservationStore {
       observationKind,
       evidenceStage,
       externalExecutionId: input.externalExecutionId?.trim() || null,
+      eventId: eventId ?? null,
+      subscriptionId: subscriptionId ?? null,
+      receiverObservedAt: receiverObservedAt ?? null,
       supportingEvidenceRef: input.supportingEvidenceRef?.trim() || null,
       notes: input.notes?.trim() || null,
       createdAt,
     }).run();
+
+    // K20 Phase E: If receiverObservedAt is recorded with an exact eventId/subscriptionId,
+    // also stamp receiver_observed_at onto the matching delivery row when unset.
+    if (receiverObservedAt && subscriptionId) {
+      this.db.sqlite.prepare(`
+        update reviewer_event_deliveries
+           set receiver_observed_at = coalesce(receiver_observed_at, ?)
+         where invocation_id = ? and subscription_id = ?
+           and (? is null or event_id = ?)
+      `).run(receiverObservedAt, inv.id, subscriptionId, eventId ?? null, eventId ?? null);
+    }
 
     return {
       id,
@@ -532,6 +561,9 @@ export class ExternalExecutionObservationStore {
       observationKind,
       evidenceStage,
       ...(input.externalExecutionId?.trim() ? { externalExecutionId: input.externalExecutionId.trim() } : {}),
+      ...(eventId ? { eventId } : {}),
+      ...(subscriptionId ? { subscriptionId } : {}),
+      ...(receiverObservedAt ? { receiverObservedAt } : {}),
       ...(input.supportingEvidenceRef?.trim() ? { supportingEvidenceRef: input.supportingEvidenceRef.trim() } : {}),
       ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
       createdAt,
@@ -569,6 +601,9 @@ export class ExternalExecutionObservationStore {
              observation_kind as observationKind,
              evidence_stage as evidenceStage,
              external_execution_id as externalExecutionId,
+             event_id as eventId,
+             subscription_id as subscriptionId,
+             receiver_observed_at as receiverObservedAt,
              supporting_evidence_ref as supportingEvidenceRef,
              notes,
              created_at as createdAt
@@ -595,6 +630,9 @@ export class ExternalExecutionObservationStore {
       observationKind: String(row.observationKind) as ExternalExecutionObservationKind,
       evidenceStage: String(row.evidenceStage) as ExternalExecutionEvidenceStage,
       ...(typeof row.externalExecutionId === "string" ? { externalExecutionId: row.externalExecutionId } : {}),
+      ...(typeof row.eventId === "string" ? { eventId: row.eventId } : {}),
+      ...(typeof row.subscriptionId === "string" ? { subscriptionId: row.subscriptionId } : {}),
+      ...(typeof row.receiverObservedAt === "string" ? { receiverObservedAt: row.receiverObservedAt } : {}),
       ...(typeof row.supportingEvidenceRef === "string" ? { supportingEvidenceRef: row.supportingEvidenceRef } : {}),
       ...(typeof row.notes === "string" ? { notes: row.notes } : {}),
       createdAt: String(row.createdAt),

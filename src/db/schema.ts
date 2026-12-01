@@ -1887,6 +1887,8 @@ export const reviewerEventSubscriptions = sqliteTable("reviewer_event_subscripti
   connectorIdentity: text("connector_identity").notNull(),
   enrollmentId: text("enrollment_id").notNull(),
   enrollmentGeneration: integer("enrollment_generation").notNull().default(1),
+  logicalKey: text("logical_key"),
+  canonicalFilterSha256: text("canonical_filter_sha256"),
   eventType: text("event_type").notNull(),
   filterJson: text("filter_json").notNull().default("{}"),
   callbackUrl: text("callback_url").notNull(),
@@ -1894,6 +1896,12 @@ export const reviewerEventSubscriptions = sqliteTable("reviewer_event_subscripti
   verifiedAt: text("verified_at"),
   expiresAt: text("expires_at").notNull(),
   status: text("status", { enum: ["pending_verification", "active", "expired", "revoked"] }).notNull().default("pending_verification"),
+  health: text("health", { enum: ["healthy", "degraded", "cooldown", "quarantined"] }).notNull().default("healthy"),
+  consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+  lastSuccessfulDeliveryAt: text("last_successful_delivery_at"),
+  lastFailureAt: text("last_failure_at"),
+  retryEligibleAt: text("retry_eligible_at"),
+  quarantineReason: text("quarantine_reason"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 }, (table) => [
@@ -1981,6 +1989,9 @@ export const externalExecutionObservations = sqliteTable("external_execution_obs
   observationKind: text("observation_kind", { enum: ["provider_attested", "operator_controlled"] }).notNull(),
   evidenceStage: text("evidence_stage").notNull(),
   externalExecutionId: text("external_execution_id"),
+  eventId: text("event_id"),
+  subscriptionId: text("subscription_id"),
+  receiverObservedAt: text("receiver_observed_at"),
   supportingEvidenceRef: text("supporting_evidence_ref"),
   notes: text("notes"),
   createdAt: text("created_at").notNull(),
@@ -2011,6 +2022,10 @@ export const reviewerDispatchAttempts = sqliteTable("reviewer_dispatch_attempts"
   credentialGeneration: integer("credential_generation"),
   authoritySnapshotJson: text("authority_snapshot_json"),
   authoritySnapshotSha256: text("authority_snapshot_sha256"),
+  reconciledAt: text("reconciled_at"),
+  reconciledBy: text("reconciled_by"),
+  reconciliationAction: text("reconciliation_action"),
+  reconciliationNote: text("reconciliation_note"),
   startedAt: text("started_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 }, (table) => [
@@ -2018,7 +2033,7 @@ export const reviewerDispatchAttempts = sqliteTable("reviewer_dispatch_attempts"
   index("reviewer_dispatch_attempts_inv_state_idx").on(table.invocationId, table.state),
 ]);
 
-/** Per-recipient MCP Events delivery receipts (K-WAKE-R2-010 F). */
+/** Per-recipient MCP Events delivery receipts (K-WAKE-R2-010 F, K20-OBS-2). */
 export const reviewerEventDeliveries = sqliteTable("reviewer_event_deliveries", {
   id: text("id").primaryKey(),
   invocationId: text("invocation_id").notNull(),
@@ -2026,14 +2041,44 @@ export const reviewerEventDeliveries = sqliteTable("reviewer_event_deliveries", 
   eventId: text("event_id").notNull(),
   eventType: text("event_type").notNull(),
   state: text("state", { enum: ["reserved", "dispatch_boundary_crossed", "accepted", "failed", "uncertain"] }).notNull(),
+  revision: integer("revision").notNull().default(0),
   httpStatus: integer("http_status"),
   errorCode: text("error_code"),
   errorReason: text("error_reason"),
   attempts: integer("attempts").notNull().default(1),
+  nextEligibleAt: text("next_eligible_at"),
+  sendBoundaryAt: text("send_boundary_at"),
+  acceptedAt: text("accepted_at"),
+  receiverObservedAt: text("receiver_observed_at"),
+  reconciledBy: text("reconciled_by"),
+  reconciledAt: text("reconciled_at"),
+  reconciliationAction: text("reconciliation_action"),
+  reconciliationNote: text("reconciliation_note"),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 }, (table) => [
   uniqueIndex("reviewer_event_deliveries_unique").on(table.invocationId, table.subscriptionId, table.eventId),
+]);
+
+/** Append-only historical log of per-recipient event delivery attempts (OBS-2.2). */
+export const reviewerEventDeliveryAttempts = sqliteTable("reviewer_event_delivery_attempts", {
+  id: text("id").primaryKey(),
+  deliveryId: text("delivery_id").notNull(),
+  invocationId: text("invocation_id").notNull(),
+  subscriptionId: text("subscription_id").notNull(),
+  eventId: text("event_id").notNull(),
+  attemptNumber: integer("attempt_number").notNull(),
+  state: text("state").notNull(),
+  httpStatus: integer("http_status"),
+  errorCode: text("error_code"),
+  errorReason: text("error_reason"),
+  sendBoundaryAt: text("send_boundary_at"),
+  acceptedAt: text("accepted_at"),
+  nextEligibleAt: text("next_eligible_at"),
+  createdAt: text("created_at").notNull(),
+}, (table) => [
+  index("reviewer_event_delivery_attempts_dlv_idx").on(table.deliveryId, table.attemptNumber),
+  index("reviewer_event_delivery_attempts_inv_idx").on(table.invocationId, table.subscriptionId, table.eventId),
 ]);
 
 /** Installation-specific transport configuration registry (K-WAKE-R2-012). */

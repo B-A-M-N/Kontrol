@@ -44,12 +44,49 @@ export interface TransportDispatchContext {
   revalidateAuthority?: DispatchAuthorityValidator;
 }
 
+/**
+ * K20-OBS-2.1: Structured notification delivery summary for fanout transports
+ * (e.g. MCP Events). Separates notification delivery health from direct
+ * external execution-trigger ambiguity and authoritative invocation claim state.
+ */
+export interface EventDeliverySummary {
+  eventId: string;
+  matchedRecipients: number;
+  acceptedRecipients: number;
+  failedRecipients: number;
+  uncertainRecipients: number;
+  pendingRecipients: number;
+  deliveryHealth: "healthy" | "degraded" | "unavailable" | "uncertain";
+}
+
 export type TransportDispatchOutcome =
   | { status: "no_op_pull" }
-  | { status: "dispatched"; receipt: ReviewerInvocationDeliveryReceipt }
-  | { status: "accepted"; receipt: ReviewerInvocationDeliveryReceipt }
-  | { status: "blocked_quota" | "blocked_auth" | "uncertain"; code: string; reason: string; receipt?: ReviewerInvocationDeliveryReceipt; /** K17-014: provider-instructed eligible retry time (durable recovery). */ retryAt?: string }
-  | { status: "failed"; retryable: boolean; reason: string };
+  | { status: "dispatched"; receipt: ReviewerInvocationDeliveryReceipt; deliverySummary?: EventDeliverySummary }
+  | { status: "accepted"; receipt: ReviewerInvocationDeliveryReceipt; deliverySummary?: EventDeliverySummary }
+  | {
+      status: "delivery_uncertain";
+      code: string;
+      reason: string;
+      receipt?: ReviewerInvocationDeliveryReceipt;
+      deliverySummary: EventDeliverySummary;
+    }
+  | {
+      status: "blocked_quota" | "blocked_auth" | "uncertain";
+      code: string;
+      reason: string;
+      receipt?: ReviewerInvocationDeliveryReceipt;
+      deliverySummary?: EventDeliverySummary;
+      /** K17-014: provider-instructed eligible retry time (durable recovery). */
+      retryAt?: string;
+    }
+  | {
+      status: "failed";
+      retryable: boolean;
+      reason: string;
+      code?: string;
+      retryAt?: string;
+      deliverySummary?: EventDeliverySummary;
+    };
 
 /**
  * K17-015: controlled outbound execution capability for execution-triggering

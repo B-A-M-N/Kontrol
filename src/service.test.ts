@@ -255,7 +255,7 @@ try {
     const normalizedHermesUnitPaths = hermesUnit.replaceAll("\\\\", "/");
     assert.match(hermesUnit, /Description=Kontrol ACP adapter \(hermes\)/);
     assert.match(hermesUnit, /PartOf=kontrol\.target/);
-    assert.match(hermesUnit, /After=kontrol-core\.service/);
+    assert.match(hermesUnit, /After=kontrol-fixture\.service/);
     assert.match(hermesUnit, /Restart=on-failure/);
     assert.match(hermesUnit, /WantedBy=kontrol\.target/);
     assert.match(normalizedHermesUnitPaths, /ExecStart=\/usr\/bin\/env node .*releases.*build-test-1.*scripts\/acp-hermes-native-adapter\.mjs/);

@@ -31,6 +31,19 @@ export interface ServiceBuild {
   maxReadableSchemaVersion: number;
 }
 
+/**
+ * Explicit instance-scoped deployment identity (K20 Phase C).
+ * Authoritative source for which systemd units belong to a managed Kontrol
+ * instance; replaces broad `/^kontrol-.+\.service$/` filename scanning.
+ */
+export interface ManagedDeploymentIdentity {
+  instanceId: string;
+  stateDir: string;
+  coreServiceName: string;
+  aggregateTargetName: string;
+  ownedMemberUnits: string[];
+}
+
 export interface InstalledServiceState extends ServiceBuild {
   serviceName: string;
   deploymentId: string;
@@ -38,6 +51,8 @@ export interface InstalledServiceState extends ServiceBuild {
   /** Installed component graph (adapters/tunnel), persisted so deployment
    * reconciliation can verify systemd component evidence. */
   serviceComponents?: KontrolServiceComponent[];
+  /** Explicit instance ownership manifest (K20 Phase C). */
+  deploymentIdentity?: ManagedDeploymentIdentity;
 }
 
 export interface ServicePaths {
@@ -48,6 +63,8 @@ export interface ServicePaths {
   unitPath: string;
   environmentFile: string;
   serviceName: string;
+  instanceId?: string;
+  aggregateTargetName?: string;
 }
 
 export type UpgradeCrashCheckpoint =

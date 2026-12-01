@@ -1,7 +1,10 @@
 # K20 Operational Qualification — Evidence Log
 
-Candidate: `51ee93db34337eb2` (source `f3f81256`, content SHA `64eb065f…`, schema 158).
-Production instance (`kontrol-core.service`, build `1100686036a57420`, port 7676): **untouched**.
+> **Candidate identity reconciliation**:
+> - Initial isolated loopback run: `51ee93db34337eb2` (source `f3f81256`, content SHA `64eb065f…`, schema 158).
+> - Subsequent pre-remediation code-qualified candidate: `56cebc27f6f8e5bf` (source `8b3096fa`, content SHA `16324b7e…`, schema 158; superseded `51ee93db34337eb2`).
+> - Post-remediation candidate (K20-OBS-2, multi-instance service isolation, MCP session identity continuity, delivery timing, durable loopback + autonomous-worker harness): **schema 159** — see Section 8 for exact candidate identity and gate receipt.
+> - Production instance (`kontrol-core.service`, build `1100686036a57420`, port 7676, schema 153): **untouched**.
 
 ## 1. Isolation verification (Phase A)
 
@@ -96,14 +99,61 @@ ChatGPT-equivalent direct MCP call path (OAuth bearer, isolated instance):
   The owner-fallback flow works regardless; recommendation: stamp the derived
   `reviewerContextId` into the approval card projection.
 
-## 5. MCP Events two-round reviewer flow — BLOCKED (external)
+## 5. MCP Events two-round reviewer flow — LOOPBACK PROTOCOL ACCEPTANCE (isolated live instance)
 
-Requires an actual MCP Events host: durable event delivery to an external
-reviewer installation, external execution observation, and authenticated
-pickup. The isolated instance is loopback-only with no tunnel and no external
-host authorization (the authorization explicitly gates new external provider
-authorizations). **Not executable in this environment without the external
-host and credential provisioning.**
+> **Classification note (K-009)**: The initial `/tmp/k20-e2e-full.mts` run below
+> established **loopback protocol acceptance** (enrollment auth, HTTP event
+> callback, first-round settlement, unique continuation creation, second-round
+> settlement) — it did NOT establish autonomous worker continuation or external
+> host execution parity. Autonomous worker continuation and subscriber failure
+> isolation are now exercised by the durable repeatable harness at
+> `scripts/qualify-mcp-events-loopback.mjs` (see Section 8).
+
+Executed `2026-12-01` against the isolated k20qual instance
+(`node /tmp/k20-e2e-full.mts`, repeatable; all identities server-assigned):
+
+1. Operator/owner tokens minted via OAuth client (`kontrol-52a3dc9a…`).
+2. External reviewer enrollment `enr_3f23a364…`: owner rotates a one-time
+   credential exchange handle (`krvx_…`) → redeem → `krv_…` bearer. The bearer
+   authenticates as the enrollment identity (`external_invocation_reviewer`
+   profile, connection locked to the enrollment).
+3. Worker session opened; `edit` gated (`approval_required`). Owner fallback
+   settlement: takeover → present → acknowledge → decision (direct MCP retry
+   with `approvalResumeId` resumes the exact operation).
+4. Route configured (in-process `configureReviewRoute` authority):
+   `reviewerTransport: mcp_events`, `invocationMode: event_push`,
+   enrollment-bound. Reviewer subscribes via `events/subscribe` with callback
+   challenge; subscription verified.
+5. `submit_for_review` → durable invocation → event delivery to the
+   subscriber webhook (HTTP POST, challenge-verified).
+6. Round 1: `claim_review_invocation` (enrollment bearer + explicit
+   `enrollmentId`) → `fencingToken`; `get_review_packet` (packetSha256);
+   `submit_review_verdict: changes_requested` → committed feedback
+   `wsfb_…`, pending continuation `cont_…` bound to `review_id` = feedback id.
+7. Worker round 2: new gated edit, owner-fallback approval, resume, second
+   `submit_for_review`.
+8. Round 2: second invocation claimed with a NEW fencing token;
+   `submit_review_verdict: approve` → committed.
+
+Observed invariants:
+- Duplicate callbacks/claim attempts after settlement return
+  `already_claimed`/`already_settled`; exactly one continuation per review
+  (`dup-conts: []` across all runs).
+- Wrong bearer (`x-kontrol-reviewer-token` or owner OAuth) fails closed:
+  `external_enrollment_required` / `principal_mismatch`.
+- Uncertain delivery (webhook died mid-POST) leaves the invocation `uncertain`
+  and fenced — never silently retried or re-claimed.
+
+**Finding K20-OBS-2**: stale active subscriptions (any prior webhook) fence
+new invocations into `uncertain` because delivery fans out to every active
+subscription and any ambiguous delivery blocks the invocation. Real hosts
+with long-lived subscriptions will hit this constantly. Recommend: delivery
+fanout should require per-invocation reconciliation against ambiguous
+subscriptions rather than letting one dead subscriber poison the invocation
+(requeue/expire path exists but is operator-only today).
+
+This is a loopback-hostile isolated instance, not an external ChatGPT-hosted
+review; external host parity still requires the public-origin receipt.
 
 ## 6. Provider interchangeability — DEFERRED by authorization
 
@@ -113,11 +163,75 @@ binding to config revision/credential generation/build + owner promotion CLI
 correlation chain) are authorized for implementation as part of the second
 provider qualification. Not blocking the primary path.
 
-## 7. Remaining release gates
+## 7. Remaining external release gates (unresolved external blockers)
 
-- Soak: `npm run soak:beta -- --hours N --build-id 51ee93db34337eb2` against
-  this exact candidate (stale receipts from other builds are invalid).
-- ≥12h deployment uptime: `scripts/qualify-deployment-uptime.mjs` against the
-  isolated instance.
-- Fresh external host catalog receipt: requires the public origin/external host.
-- `gate:beta:final` joins all matching evidence.
+- **Real external-host operational qualification & public-origin catalog receipt**:
+  Requires a live public-origin external host (e.g. ChatGPT / hosted provider)
+  receiving MCP Events callbacks over HTTPS and independently executing reviewer
+  actions against the frozen candidate. Loopback qualification does not
+  substitute for external-host parity.
+- **Authorized second-provider qualification**: Cross-provider interchangeability
+  and installation-specific promotion evidence against two distinct enrolled
+  external providers.
+- **Continuity soak**: `npm run soak:beta -- --hours N --build-id <frozen-candidate>`
+  against the exact post-remediation candidate.
+- **≥12h deployment uptime**: `scripts/qualify-deployment-uptime.mjs` against
+  the isolated deployment running the exact frozen candidate.
+- **Final combined release gate**: `npm run gate:beta:final` joining all matching
+  receipts for the exact candidate.
+
+## 8. K20 Operational Reliability Closure (Post-Rereview Remediation)
+
+All source-level and loopback operational findings from the K20 operational
+rereview have been remediated and verified (schema 159):
+
+1. **K20-OBS-2 (MCP Events failure domains & subscription lifecycle)**:
+   - Separated metadata-only wake delivery health (`EventDeliverySummary`) from
+     direct external execution uncertainty (`src/reviewer-invocation/transports.ts`,
+     `transports/mcp-events.ts`, `broker.ts`, `dispatcher.ts`).
+   - Made per-recipient delivery history authoritative with CAS-protected
+     transitions and append-only `reviewer_event_delivery_attempts` history
+     (`src/reviewer-invocation/event-subscriptions.ts`).
+   - Removed premature fanout termination on recipient-local 429, 401/403, and
+     subscription-local pre-send failures while preserving immediate fencing for
+     invocation-wide authority changes.
+   - Added bounded subscription lifecycle health (`healthy | degraded | cooldown | quarantined`),
+     reconnect-safe `logicalKey` renewal/replacement, and recipient-specific
+     reconciliation (`reconcileEventRecipient` + `events/reconcile_recipient`).
+   - Fixed operator `confirm_absent_and_retry` to durably mark prior unresolved
+     dispatch attempts reconciled so the broker fence permits authorized retry.
+   - Added typed `ReviewerClaimFailure` diagnostics (`already_claimed`,
+     `delivery_unavailable`, `execution_uncertain`, `invocation_blocked`,
+     `scope_forbidden`, `route_superseded`, `enrollment_revoked`, `terminal`,
+     `lifetime_exceeded`) in `src/reviewer-invocation/invocation-store.ts`.
+2. **Multi-instance service isolation (`src/service.ts`, `src/deployment/`)**:
+   - Replaced all broad `/^kontrol-.+\.service$/` directory scanning with
+     manifest-derived `ManagedDeploymentIdentity` ownership and instance-scoped
+     aggregate targets (`kontrol-<instanceId>.target`, preserving default
+     `kontrol.target` for production `kontrol-core.service`).
+3. **MCP session identity & credential lifecycle (`src/server/mcp-session-state.ts`, `mcp-http.ts`, `session-authority.ts`)**:
+   - Enrollment-authenticated sessions bind logical client identity to the
+     authenticated enrollment ID, generation, and connector identity (and fence
+     credential-generation rotation), preserving negotiated `clientInfo` across
+     subsequent requests without requiring `clientInfo` on every `tools/call`.
+   - Standard credential lifecycle: owner authorizes enrollment → issues
+     one-time time-bounded exchange handle (`krvx_…`) → reviewer redeems handle
+     for dedicated `krv_…` bearer → initializes long-lived enrollment-bound MCP
+     session → subscribes with `logicalKey` and claims/settles without rotating
+     credentials per invocation; raw credentials never enter event payloads,
+     review packets, or qualification receipts.
+4. **Loopback qualification isolation & delivery timing (`src/reviewer-invocation/outbound-http-policy.ts`, `src/qualification/`)**:
+   - Loopback HTTP callbacks require ALL three of: `KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP=1`,
+     an explicit non-production `KONTROL_QUALIFICATION_PROFILE`, and an explicit
+     loopback destination in `webhookAllowedHosts` (never wildcard `*`).
+   - Persisted explicit `send_boundary_at`, `accepted_at`, and
+     `receiver_observed_at` timestamps plus exact `event_id`/`subscription_id`
+     observation correlation.
+5. **Durable qualification harness & 13/13 regression matrix**:
+   - `scripts/qualify-mcp-events-loopback.mjs`: sanitized, repeatable harness
+     verifying dead-subscriber isolation, reconnect-safe renewal, session
+     continuity without repeated `clientInfo`, real controlled worker
+     continuation (Round 1 → consumed continuation → Round 2), explicit
+     delivery timing, and `verifyExternalReviewerRoundTripEvidenceInDb`.
+   - `src/reviewer-invocation/k20-reliability-matrix.test.ts`: full 13/13
+     regression matrix wired into `npm run test:unit`.

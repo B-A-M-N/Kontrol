@@ -181,6 +181,10 @@ export interface ReviewerDispatchAttempt {
   credentialGeneration?: number;
   authoritySnapshotJson?: string;
   authoritySnapshotSha256?: string;
+  reconciledAt?: string;
+  reconciledBy?: string;
+  reconciliationAction?: string;
+  reconciliationNote?: string;
   externalExecutionId?: string;
   externalSessionUrl?: string;
   httpStatus?: number;
@@ -345,12 +349,25 @@ export const SUPPORTED_REVIEWER_EVENT_TYPES: readonly ReviewerEventType[] = [
   "approval.attention_required",
 ] as const;
 
+export type SubscriptionHealthState = "healthy" | "degraded" | "cooldown" | "quarantined";
+
+export interface SubscriptionHealth {
+  consecutiveFailures: number;
+  lastSuccessfulDeliveryAt?: string;
+  lastFailureAt?: string;
+  retryEligibleAt?: string;
+  quarantineReason?: string;
+  health: SubscriptionHealthState;
+}
+
 export interface ReviewerEventSubscription {
   id: string;
   principalId: string;
   connectorIdentity: string;
   enrollmentId: string;
   enrollmentGeneration: number;
+  logicalKey?: string;
+  canonicalFilterSha256?: string;
   eventType: ReviewerEventType;
   filter: {
     workspaceIds?: string[];
@@ -362,6 +379,7 @@ export interface ReviewerEventSubscription {
   verifiedAt?: string;
   expiresAt: string;
   status: "pending_verification" | "active" | "expired" | "revoked";
+  health: SubscriptionHealth;
   createdAt: string;
   updatedAt: string;
 }

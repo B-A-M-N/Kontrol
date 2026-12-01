@@ -606,6 +606,8 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
       // mismatched enrollment header.
       return {
         externalEnrollmentId: verifiedExternalEnrollment.id,
+        externalEnrollmentGeneration: verifiedExternalEnrollment.generation,
+        externalCredentialGeneration: verifiedExternalEnrollment.credentialGeneration,
         invocationReviewerCatalog: true,
         effectiveMcpProfile: "external_invocation_reviewer" as const,
         ...(requestedEnrollmentMismatch ? { reviewerContextDenialReason: "review_scope_forbidden" as const } : {}),

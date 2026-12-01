@@ -33,6 +33,10 @@ export interface ConnectionContext {
   invocationReviewerCatalog?: boolean;
   /** Server-verified ExternalReviewerEnrollment ID bound to this connection (K-WAKE-001). */
   externalEnrollmentId?: string;
+  /** Server-verified ExternalReviewerEnrollment generation bound to this connection (K20 Phase D). */
+  externalEnrollmentGeneration?: number;
+  /** Server-verified ExternalReviewerEnrollment credential generation bound to this connection (K20 Phase D). */
+  externalCredentialGeneration?: number;
   /** Provider/host scope bound to an authenticated WebUI connection (e.g. "chatgpt", "gemini"). */
   webuiProvider?: string;
   /** Canonical authenticated connector identity derived from existing connection auth metadata. */

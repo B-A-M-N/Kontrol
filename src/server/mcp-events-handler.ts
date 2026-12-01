@@ -17,6 +17,8 @@ import {
   ReviewerEventSubscriptionStore,
   SubscriptionSecretStore,
 } from "../reviewer-invocation/event-subscriptions.js";
+import { isIsolatedQualificationLoopbackAllowed } from "../reviewer-invocation/outbound-http-policy.js";
+import { reconcileEventRecipient, type RecipientRecoveryAction } from "../reviewer-invocation/recovery.js";
 import type { ReviewerEventType } from "../reviewer-invocation/types.js";
 import type { McpHttpDeps } from "./request-context.js";
 
@@ -24,9 +26,12 @@ export const MCP_EVENTS_METHODS = new Set([
   "events/list",
   "events/subscribe",
   "events/unsubscribe",
+  "events/reconcile_recipient",
 ]);
 
-export function isMcpEventsMethod(method: unknown): method is "events/list" | "events/subscribe" | "events/unsubscribe" {
+export function isMcpEventsMethod(
+  method: unknown,
+): method is "events/list" | "events/subscribe" | "events/unsubscribe" | "events/reconcile_recipient" {
   return typeof method === "string" && MCP_EVENTS_METHODS.has(method);
 }
 
@@ -104,13 +109,10 @@ export async function maybeHandleMcpEventsRpc(input: {
   const allowedHosts = deps.config.webhookAllowedHosts ?? [];
   const store = new ReviewerEventSubscriptionStore(db, enrollments, secrets, {
     allowedCallbackHosts: allowedHosts,
-    // Production strictly requires HTTPS; loopback HTTP is never enabled on
-    // live HTTP ingress by default. The ISOLATED QUALIFICATION instance may
-    // explicitly opt in via KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP=1 so the
-    // MCP Events two-round flow can drive real event delivery against a
-    // loopback webhook endpoint (K20 operational qualification; the override
-    // is explicit, env-gated, and defaults off).
-    allowLoopbackHttp: process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP === "1",
+    // Production strictly requires HTTPS. Isolated qualification must declare
+    // KONTROL_QUALIFICATION_PROFILE + KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP=1
+    // AND explicitly allowlist the loopback destination in webhookAllowedHosts.
+    allowLoopbackHttp: isIsolatedQualificationLoopbackAllowed(allowedHosts),
   });
 
   if (method === "events/list") {
@@ -119,11 +121,13 @@ export async function maybeHandleMcpEventsRpc(input: {
       .map((sub) => ({
         id: sub.id,
         enrollmentId: sub.enrollmentId,
+        ...(sub.logicalKey ? { logicalKey: sub.logicalKey } : {}),
         eventType: sub.eventType,
         filter: sub.filter,
         callbackUrl: sub.callbackUrl,
         verifiedAt: sub.verifiedAt,
         status: sub.status,
+        health: sub.health,
         expiresAt: sub.expiresAt,
         createdAt: sub.createdAt,
       }));
@@ -163,6 +167,8 @@ export async function maybeHandleMcpEventsRpc(input: {
     const enrollmentId = serverEnrollmentId;
     const eventType = typeof params.eventType === "string" ? params.eventType.trim() : "";
     const callbackUrl = typeof params.callbackUrl === "string" ? params.callbackUrl.trim() : "";
+    const logicalKey = typeof params.logicalKey === "string" ? params.logicalKey.trim() : undefined;
+    const replaceSubscriptionId = typeof params.replaceSubscriptionId === "string" ? params.replaceSubscriptionId.trim() : undefined;
     const ttlSeconds = typeof params.ttlSeconds === "number" ? params.ttlSeconds : undefined;
     const filter = params.filter && typeof params.filter === "object"
       ? params.filter as { workspaceIds?: string[]; routeIds?: string[] }
@@ -184,6 +190,8 @@ export async function maybeHandleMcpEventsRpc(input: {
       eventType: eventType as ReviewerEventType,
       callbackUrl,
       filter,
+      logicalKey,
+      replaceSubscriptionId,
       ttlSeconds,
     });
     if (!subscribed.ok) {
@@ -199,9 +207,12 @@ export async function maybeHandleMcpEventsRpc(input: {
       id,
       result: {
         subscriptionId: subscribed.subscription.id,
+        ...(subscribed.subscription.logicalKey ? { logicalKey: subscribed.subscription.logicalKey } : {}),
+        ...(subscribed.renewed ? { renewed: true } : {}),
         eventType: subscribed.subscription.eventType,
         enrollmentId: subscribed.subscription.enrollmentId,
         status: subscribed.subscription.status,
+        health: subscribed.subscription.health,
         verifiedAt: subscribed.subscription.verifiedAt,
         expiresAt: subscribed.subscription.expiresAt,
         // One-time negotiated signing secret for the receiving host to verify HMAC-SHA256 signatures.
@@ -209,6 +220,56 @@ export async function maybeHandleMcpEventsRpc(input: {
         signatureAlgorithm: "hmac-sha256",
         signatureInputFormat: "{timestamp}.{eventId}.{rawBody}",
       },
+    });
+    return true;
+  }
+
+  if (method === "events/reconcile_recipient") {
+    const subscriptionId = typeof params.subscriptionId === "string" ? params.subscriptionId.trim() : "";
+    const invocationId = typeof params.invocationId === "string" ? params.invocationId.trim() : undefined;
+    const eventId = typeof params.eventId === "string" ? params.eventId.trim() : undefined;
+    const action = typeof params.action === "string" ? params.action.trim() as RecipientRecoveryAction : undefined;
+    const receiverObservedAt = typeof params.receiverObservedAt === "string" ? params.receiverObservedAt.trim() : undefined;
+    const note = typeof params.note === "string" ? params.note.trim() : undefined;
+    if (!subscriptionId || !action || !["confirm_delivery", "confirm_not_delivered", "retire_subscription"].includes(action)) {
+      res.status(400).json({
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32602,
+          message: "events/reconcile_recipient requires subscriptionId and action ('confirm_delivery' | 'confirm_not_delivered' | 'retire_subscription').",
+        },
+      });
+      return true;
+    }
+    const reconciled = reconcileEventRecipient({
+      db,
+      stateDir: deps.config.stateDir,
+      outbox: deps.dispatchOutbox,
+      eventStore: deps.eventStore,
+      invocationId,
+      subscriptionId,
+      eventId,
+      actorPrincipalId: principalId,
+      actorKind: "reviewer_installation",
+      connectorIdentity,
+      enrollmentId: serverEnrollmentId,
+      action,
+      receiverObservedAt,
+      note,
+    });
+    if (!reconciled.ok) {
+      res.status(403).json({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32003, message: reconciled.message },
+      });
+      return true;
+    }
+    res.status(200).json({
+      jsonrpc: "2.0",
+      id,
+      result: reconciled,
     });
     return true;
   }

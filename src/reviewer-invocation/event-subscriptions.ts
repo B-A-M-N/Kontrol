@@ -13,13 +13,14 @@
  * - `SubscriptionSecretStore` validates file permissions on reads and fails
  *   closed on corrupted secret storage instead of silently returning `{}`.
  */
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import {
   reviewerEventDeliveries,
+  reviewerEventDeliveryAttempts,
   reviewerEventSubscriptions,
   type ReviewerEventSubscriptionRow,
 } from "../db/schema.js";
@@ -31,7 +32,65 @@ import {
   type ReviewerEventType,
   type ReviewerInvocation,
   type ReviewerInvocationProtocol,
+  type SubscriptionHealth,
+  type SubscriptionHealthState,
 } from "./types.js";
+
+export type RecipientDeliveryState =
+  | "reserved"
+  | "dispatch_boundary_crossed"
+  | "accepted"
+  | "failed"
+  | "uncertain";
+
+export interface RecipientDeliveryTiming {
+  sendBoundaryAt?: string;
+  acceptedAt?: string;
+  receiverObservedAt?: string;
+}
+
+export interface RecipientDispatchState {
+  subscriptionId: string;
+  deliveryId: string;
+  state: RecipientDeliveryState;
+  revision: number;
+  attemptCount: number;
+  nextEligibleAt?: string;
+  sendBoundaryAt?: string;
+  acceptedAt?: string;
+  receiverObservedAt?: string;
+  lastErrorCode?: string;
+  lastErrorReason?: string;
+  reconciledAt?: string;
+  reconciledBy?: string;
+  reconciliationAction?: string;
+}
+
+export interface RecipientDeliveryAttemptRecord {
+  id: string;
+  deliveryId: string;
+  invocationId: string;
+  subscriptionId: string;
+  eventId: string;
+  attemptNumber: number;
+  state: string;
+  httpStatus?: number;
+  errorCode?: string;
+  errorReason?: string;
+  sendBoundaryAt?: string;
+  acceptedAt?: string;
+  nextEligibleAt?: string;
+  createdAt: string;
+}
+
+export function computeCanonicalFilterSha256(filter?: ReviewerEventSubscription["filter"]): string {
+  const canonical = {
+    workspaceIds: [...(filter?.workspaceIds ?? [])].sort(),
+    routeIds: [...(filter?.routeIds ?? [])].sort(),
+    protocols: [...(filter?.protocols ?? [])].sort(),
+  };
+  return createHash("sha256").update(JSON.stringify(canonical), "utf8").digest("hex");
+}
 
 const VALID_EVENT_TYPES = new Set<string>(SUPPORTED_REVIEWER_EVENT_TYPES);
 
@@ -79,12 +138,26 @@ function parseFilter(raw: string): ReviewerEventSubscription["filter"] {
 }
 
 function rowToSubscription(row: ReviewerEventSubscriptionRow): ReviewerEventSubscription {
+  const healthState: SubscriptionHealthState =
+    row.health === "degraded" || row.health === "cooldown" || row.health === "quarantined"
+      ? row.health
+      : "healthy";
+  const health: SubscriptionHealth = {
+    consecutiveFailures: row.consecutiveFailures ?? 0,
+    ...(row.lastSuccessfulDeliveryAt ? { lastSuccessfulDeliveryAt: row.lastSuccessfulDeliveryAt } : {}),
+    ...(row.lastFailureAt ? { lastFailureAt: row.lastFailureAt } : {}),
+    ...(row.retryEligibleAt ? { retryEligibleAt: row.retryEligibleAt } : {}),
+    ...(row.quarantineReason ? { quarantineReason: row.quarantineReason } : {}),
+    health: healthState,
+  };
   return {
     id: row.id,
     principalId: row.principalId,
     connectorIdentity: row.connectorIdentity,
     enrollmentId: row.enrollmentId,
     enrollmentGeneration: row.enrollmentGeneration ?? 1,
+    ...(row.logicalKey ? { logicalKey: row.logicalKey } : {}),
+    ...(row.canonicalFilterSha256 ? { canonicalFilterSha256: row.canonicalFilterSha256 } : {}),
     eventType: row.eventType as ReviewerEventType,
     filter: parseFilter(row.filterJson),
     callbackUrl: row.callbackUrl,
@@ -92,6 +165,7 @@ function rowToSubscription(row: ReviewerEventSubscriptionRow): ReviewerEventSubs
     ...(row.verifiedAt ? { verifiedAt: row.verifiedAt } : {}),
     expiresAt: row.expiresAt,
     status: row.status,
+    health,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -292,9 +366,11 @@ export class ReviewerEventSubscriptionStore {
     eventType: ReviewerEventType;
     callbackUrl: string;
     filter?: ReviewerEventSubscription["filter"];
+    logicalKey?: string;
+    replaceSubscriptionId?: string;
     ttlSeconds?: number;
     now?: Date;
-  }): Promise<{ ok: true; subscription: ReviewerEventSubscription; signingSecret: string } | { ok: false; error: string }> {
+  }): Promise<{ ok: true; subscription: ReviewerEventSubscription; signingSecret: string; renewed?: boolean } | { ok: false; error: string }> {
     if (!VALID_EVENT_TYPES.has(input.eventType)) {
       return { ok: false, error: `Unsupported eventType: ${String(input.eventType)}` };
     }
@@ -321,6 +397,7 @@ export class ReviewerEventSubscriptionStore {
     }
 
     // K-WAKE-R2-010 A: Mandatory positive callback ownership verification.
+    // Even on renewal or callbackUrl replacement, fresh verification is mandatory.
     const challenge = `kontrol_verify_${randomBytes(16).toString("hex")}`;
     let verified = false;
     try {
@@ -334,6 +411,7 @@ export class ReviewerEventSubscriptionStore {
 
     // Revalidate enrollment authority AFTER the async challenge completes!
     const now = input.now ?? new Date();
+    const nowIso = now.toISOString();
     const authzAfter = this.enrollments.authorize({
       enrollmentId: input.enrollmentId,
       authenticatedPrincipalId: input.principalId,
@@ -348,25 +426,108 @@ export class ReviewerEventSubscriptionStore {
 
     const ttlMs = Math.max(60_000, Math.min((input.ttlSeconds ?? 86_400) * 1000, 30 * 86_400_000));
     const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
+    const trimmedPrincipal = input.principalId.trim();
+    const trimmedConnector = input.connectorIdentity.trim();
+    const logicalKey = input.logicalKey?.trim() || undefined;
+    const canonicalFilterSha256 = computeCanonicalFilterSha256(input.filter);
+
+    // K20-OBS-2.5: Reconnect-safe renewal/replacement when logicalKey is supplied.
+    // Binds enrollmentId + enrollmentGeneration + principalId + connectorIdentity +
+    // logicalKey + eventType + canonicalFilterSha256 so a reconnecting consumer
+    // renews or replaces its own subscription without accumulating obsolete callbacks,
+    // while independent consumers without the same logicalKey can still coexist.
+    if (logicalKey) {
+      const existing = this.db.db.select().from(reviewerEventSubscriptions)
+        .where(and(
+          eq(reviewerEventSubscriptions.enrollmentId, authzAfter.enrollment.id),
+          eq(reviewerEventSubscriptions.enrollmentGeneration, authzAfter.enrollment.generation),
+          eq(reviewerEventSubscriptions.principalId, trimmedPrincipal),
+          eq(reviewerEventSubscriptions.connectorIdentity, trimmedConnector),
+          eq(reviewerEventSubscriptions.logicalKey, logicalKey),
+          eq(reviewerEventSubscriptions.eventType, input.eventType),
+          eq(reviewerEventSubscriptions.canonicalFilterSha256, canonicalFilterSha256),
+          eq(reviewerEventSubscriptions.status, "active"),
+        ))
+        .get();
+
+      if (existing) {
+        const callbackChanged = existing.callbackUrl !== urlCheck.url.href;
+        let signingSecret = callbackChanged ? undefined : this.secrets.get(existing.signingSecretRef);
+        let signingSecretRef = existing.signingSecretRef;
+        if (!signingSecret) {
+          if (callbackChanged) {
+            this.secrets.delete(existing.signingSecretRef);
+            signingSecretRef = `evsec_${existing.id}_${randomBytes(4).toString("hex")}`;
+          }
+          signingSecret = this.secrets.issue(signingSecretRef);
+        }
+        this.db.db.update(reviewerEventSubscriptions)
+          .set({
+            callbackUrl: urlCheck.url.href,
+            signingSecretRef,
+            verifiedAt: nowIso,
+            expiresAt,
+            health: "healthy",
+            consecutiveFailures: 0,
+            retryEligibleAt: null,
+            quarantineReason: null,
+            updatedAt: nowIso,
+          })
+          .where(eq(reviewerEventSubscriptions.id, existing.id))
+          .run();
+        const updatedRow = this.db.db.select().from(reviewerEventSubscriptions)
+          .where(eq(reviewerEventSubscriptions.id, existing.id))
+          .get()!;
+        return { ok: true, subscription: rowToSubscription(updatedRow), signingSecret, renewed: true };
+      }
+    }
+
+    // Explicit replacement of a specific prior subscription owned by this same caller.
+    if (input.replaceSubscriptionId?.trim()) {
+      const prior = this.db.db.select().from(reviewerEventSubscriptions)
+        .where(eq(reviewerEventSubscriptions.id, input.replaceSubscriptionId.trim()))
+        .get();
+      if (prior) {
+        if (
+          prior.principalId !== trimmedPrincipal
+          || prior.connectorIdentity !== trimmedConnector
+          || prior.enrollmentId !== authzAfter.enrollment.id
+        ) {
+          return { ok: false, error: "Forbidden: replaceSubscriptionId belongs to a different principal, connector, or enrollment." };
+        }
+        if (prior.status === "active") {
+          this.db.db.update(reviewerEventSubscriptions)
+            .set({ status: "revoked", updatedAt: nowIso })
+            .where(eq(reviewerEventSubscriptions.id, prior.id))
+            .run();
+          this.secrets.delete(prior.signingSecretRef);
+        }
+      }
+    }
+
     const id = `evsub_${randomUUID()}`;
     const signingSecretRef = `evsec_${id}`;
     const signingSecret = this.secrets.issue(signingSecretRef);
 
     this.db.db.insert(reviewerEventSubscriptions).values({
       id,
-      principalId: input.principalId.trim(),
-      connectorIdentity: input.connectorIdentity.trim(),
+      principalId: trimmedPrincipal,
+      connectorIdentity: trimmedConnector,
       enrollmentId: authzAfter.enrollment.id,
       enrollmentGeneration: authzAfter.enrollment.generation,
+      logicalKey: logicalKey ?? null,
+      canonicalFilterSha256,
       eventType: input.eventType,
       filterJson: JSON.stringify(input.filter ?? {}),
       callbackUrl: urlCheck.url.href,
       signingSecretRef,
-      verifiedAt: now.toISOString(),
+      verifiedAt: nowIso,
       expiresAt,
       status: "active",
-      createdAt: now.toISOString(),
-      updatedAt: now.toISOString(),
+      health: "healthy",
+      consecutiveFailures: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     }).run();
 
     const row = this.db.db.select().from(reviewerEventSubscriptions)
@@ -459,7 +620,117 @@ export class ReviewerEventSubscriptionStore {
     return matched;
   }
 
-  // ---- K-WAKE-R2-010 F: Per-recipient delivery receipts ----
+  // ---- K-WAKE-R2-010 F & K20-OBS-2.2/2.4: Per-recipient delivery receipts & subscription health ----
+
+  getSubscription(subscriptionId: string): ReviewerEventSubscription | undefined {
+    const row = this.db.db.select().from(reviewerEventSubscriptions)
+      .where(eq(reviewerEventSubscriptions.id, subscriptionId))
+      .get();
+    return row ? rowToSubscription(row) : undefined;
+  }
+
+  /**
+   * K20-OBS-2.4: Record a successful callback delivery on a subscription,
+   * restoring it to healthy and clearing any failure/cooldown counters.
+   */
+  recordSubscriptionDeliverySuccess(subscriptionId: string, now = new Date()): void {
+    const nowIso = now.toISOString();
+    this.db.sqlite.prepare(`
+      update reviewer_event_subscriptions
+         set health = 'healthy',
+             consecutive_failures = 0,
+             last_successful_delivery_at = ?,
+             retry_eligible_at = null,
+             quarantine_reason = null
+       where id = ? and status = 'active'
+    `).run(nowIso, subscriptionId);
+  }
+
+  /**
+   * K20-OBS-2.4: Update bounded subscription health on delivery failure.
+   * Note: NEVER alters or erases existing reviewer_event_deliveries uncertainty rows,
+   * and NEVER touches updated_at/verified_at so in-flight revision checks remain intact.
+   */
+  recordSubscriptionDeliveryFailure(
+    subscriptionId: string,
+    kind: "rate_limited" | "auth_rejected" | "invalid_destination" | "connectivity" | "ambiguous" | "server_error",
+    options?: { retryAt?: string; reason?: string; quarantineThreshold?: number; now?: Date },
+  ): SubscriptionHealth | undefined {
+    const row = this.db.db.select().from(reviewerEventSubscriptions)
+      .where(eq(reviewerEventSubscriptions.id, subscriptionId))
+      .get();
+    if (!row) return undefined;
+
+    const now = options?.now ?? new Date();
+    const nowIso = now.toISOString();
+    const nextFailures = (row.consecutiveFailures ?? 0) + 1;
+    const threshold = Math.max(2, options?.quarantineThreshold ?? 5);
+
+    let nextHealth: SubscriptionHealthState = "degraded";
+    let retryEligibleAt: string | null = null;
+    let quarantineReason: string | null = row.quarantineReason ?? null;
+
+    if (kind === "rate_limited") {
+      nextHealth = "cooldown";
+      retryEligibleAt = options?.retryAt ?? new Date(now.getTime() + 60_000).toISOString();
+    } else if (kind === "auth_rejected") {
+      nextHealth = "quarantined";
+      quarantineReason = options?.reason ?? "callback_auth_rejected";
+    } else if (kind === "invalid_destination") {
+      nextHealth = "quarantined";
+      quarantineReason = options?.reason ?? "invalid_callback_destination";
+    } else {
+      // connectivity, server_error, ambiguous
+      if (nextFailures >= threshold) {
+        nextHealth = "quarantined";
+        quarantineReason = options?.reason ?? `repeated_callback_failures_${nextFailures}`;
+      } else {
+        nextHealth = "degraded";
+        const backoffMs = Math.min(300_000, 5_000 * Math.pow(2, Math.min(6, nextFailures - 1)));
+        retryEligibleAt = options?.retryAt ?? new Date(now.getTime() + backoffMs).toISOString();
+      }
+    }
+
+    this.db.sqlite.prepare(`
+      update reviewer_event_subscriptions
+         set health = ?,
+             consecutive_failures = ?,
+             last_failure_at = ?,
+             retry_eligible_at = ?,
+             quarantine_reason = ?
+       where id = ?
+    `).run(nextHealth, nextFailures, nowIso, retryEligibleAt, quarantineReason, subscriptionId);
+
+    return {
+      consecutiveFailures: nextFailures,
+      ...(row.lastSuccessfulDeliveryAt ? { lastSuccessfulDeliveryAt: row.lastSuccessfulDeliveryAt } : {}),
+      lastFailureAt: nowIso,
+      ...(retryEligibleAt ? { retryEligibleAt } : {}),
+      ...(quarantineReason ? { quarantineReason } : {}),
+      health: nextHealth,
+    };
+  }
+
+  /** Earliest retry_eligible_at across active cooldown/degraded subscriptions or failed deliveries. */
+  getEarliestRetryEligibleAtMs(): number | undefined {
+    const subRow = this.db.sqlite.prepare(`
+      select min(retry_eligible_at) as earliest
+        from reviewer_event_subscriptions
+       where status = 'active'
+         and health in ('cooldown', 'degraded')
+         and retry_eligible_at is not null
+    `).get() as { earliest?: string | null } | undefined;
+    const dlvRow = this.db.sqlite.prepare(`
+      select min(next_eligible_at) as earliest
+        from reviewer_event_deliveries
+       where state = 'failed'
+         and next_eligible_at is not null
+    `).get() as { earliest?: string | null } | undefined;
+    const times = [subRow?.earliest, dlvRow?.earliest]
+      .filter((v): v is string => typeof v === "string" && Number.isFinite(Date.parse(v)))
+      .map((v) => Date.parse(v));
+    return times.length > 0 ? Math.min(...times) : undefined;
+  }
 
   getAcceptedSubscriptionIds(invocationId: string, eventId: string): Set<string> {
     const rows = this.db.sqlite.prepare(`
@@ -470,60 +741,321 @@ export class ReviewerEventSubscriptionStore {
     return new Set(rows.map((r) => r.subscriptionId));
   }
 
+  /** K20-OBS-2.2: Authoritative per-recipient dispatch states for an invocation/event. */
+  getRecipientDispatchStates(invocationId: string, eventId: string): Map<string, RecipientDispatchState> {
+    const rows = this.db.sqlite.prepare(`
+      select id as deliveryId,
+             subscription_id as subscriptionId,
+             state,
+             revision,
+             attempts as attemptCount,
+             next_eligible_at as nextEligibleAt,
+             send_boundary_at as sendBoundaryAt,
+             accepted_at as acceptedAt,
+             receiver_observed_at as receiverObservedAt,
+             error_code as lastErrorCode,
+             error_reason as lastErrorReason,
+             reconciled_at as reconciledAt,
+             reconciled_by as reconciledBy,
+             reconciliation_action as reconciliationAction
+        from reviewer_event_deliveries
+       where invocation_id = ? and event_id = ?
+    `).all(invocationId, eventId) as Array<{
+      deliveryId: string;
+      subscriptionId: string;
+      state: RecipientDeliveryState;
+      revision: number;
+      attemptCount: number;
+      nextEligibleAt: string | null;
+      sendBoundaryAt: string | null;
+      acceptedAt: string | null;
+      receiverObservedAt: string | null;
+      lastErrorCode: string | null;
+      lastErrorReason: string | null;
+      reconciledAt: string | null;
+      reconciledBy: string | null;
+      reconciliationAction: string | null;
+    }>;
+
+    const result = new Map<string, RecipientDispatchState>();
+    for (const r of rows) {
+      result.set(r.subscriptionId, {
+        subscriptionId: r.subscriptionId,
+        deliveryId: r.deliveryId,
+        state: r.state,
+        revision: r.revision ?? 0,
+        attemptCount: r.attemptCount ?? 1,
+        ...(r.nextEligibleAt ? { nextEligibleAt: r.nextEligibleAt } : {}),
+        ...(r.sendBoundaryAt ? { sendBoundaryAt: r.sendBoundaryAt } : {}),
+        ...(r.acceptedAt ? { acceptedAt: r.acceptedAt } : {}),
+        ...(r.receiverObservedAt ? { receiverObservedAt: r.receiverObservedAt } : {}),
+        ...(r.lastErrorCode ? { lastErrorCode: r.lastErrorCode } : {}),
+        ...(r.lastErrorReason ? { lastErrorReason: r.lastErrorReason } : {}),
+        ...(r.reconciledAt ? { reconciledAt: r.reconciledAt } : {}),
+        ...(r.reconciledBy ? { reconciledBy: r.reconciledBy } : {}),
+        ...(r.reconciliationAction ? { reconciliationAction: r.reconciliationAction } : {}),
+      });
+    }
+    return result;
+  }
+
+  getRecipientDispatchState(invocationId: string, subscriptionId: string, eventId: string): RecipientDispatchState | undefined {
+    return this.getRecipientDispatchStates(invocationId, eventId).get(subscriptionId);
+  }
+
+  listRecipientDeliveryAttempts(invocationId: string, subscriptionId: string, eventId: string): RecipientDeliveryAttemptRecord[] {
+    const rows = this.db.sqlite.prepare(`
+      select id,
+             delivery_id as deliveryId,
+             invocation_id as invocationId,
+             subscription_id as subscriptionId,
+             event_id as eventId,
+             attempt_number as attemptNumber,
+             state,
+             http_status as httpStatus,
+             error_code as errorCode,
+             error_reason as errorReason,
+             send_boundary_at as sendBoundaryAt,
+             accepted_at as acceptedAt,
+             next_eligible_at as nextEligibleAt,
+             created_at as createdAt
+        from reviewer_event_delivery_attempts
+       where invocation_id = ? and subscription_id = ? and event_id = ?
+       order by attempt_number asc, created_at asc
+    `).all(invocationId, subscriptionId, eventId) as Array<{
+      id: string;
+      deliveryId: string;
+      invocationId: string;
+      subscriptionId: string;
+      eventId: string;
+      attemptNumber: number;
+      state: string;
+      httpStatus: number | null;
+      errorCode: string | null;
+      errorReason: string | null;
+      sendBoundaryAt: string | null;
+      acceptedAt: string | null;
+      nextEligibleAt: string | null;
+      createdAt: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      deliveryId: r.deliveryId,
+      invocationId: r.invocationId,
+      subscriptionId: r.subscriptionId,
+      eventId: r.eventId,
+      attemptNumber: r.attemptNumber,
+      state: r.state,
+      ...(r.httpStatus !== null ? { httpStatus: r.httpStatus } : {}),
+      ...(r.errorCode ? { errorCode: r.errorCode } : {}),
+      ...(r.errorReason ? { errorReason: r.errorReason } : {}),
+      ...(r.sendBoundaryAt ? { sendBoundaryAt: r.sendBoundaryAt } : {}),
+      ...(r.acceptedAt ? { acceptedAt: r.acceptedAt } : {}),
+      ...(r.nextEligibleAt ? { nextEligibleAt: r.nextEligibleAt } : {}),
+      createdAt: r.createdAt,
+    }));
+  }
+
+  /**
+   * K20-OBS-2.2: CAS-protected recipient delivery state transition with
+   * append-only attempt history and explicit lifecycle timestamps.
+   *
+   * Transition safety:
+   * - Once `accepted`, a delayed callback failure/uncertainty cannot overwrite
+   *   the accepted receipt.
+   * - If `expectedRevision` is supplied, the update is strictly CAS-fenced on
+   *   `revision = expectedRevision`.
+   * - Every delivery transition is appended to `reviewer_event_delivery_attempts`
+   *   so historical outcomes are never erased.
+   */
   recordRecipientDelivery(input: {
     invocationId: string;
     subscriptionId: string;
     eventId: string;
     eventType: ReviewerEventType;
-    state: "reserved" | "dispatch_boundary_crossed" | "accepted" | "failed" | "uncertain";
+    state: RecipientDeliveryState;
+    expectedRevision?: number;
     httpStatus?: number;
     errorCode?: string;
     errorReason?: string;
+    nextEligibleAt?: string | null;
+    sendBoundaryAt?: string;
+    acceptedAt?: string;
+    receiverObservedAt?: string;
+    reconciledBy?: string;
+    reconciledAt?: string;
+    reconciliationAction?: string;
+    reconciliationNote?: string;
+    allowOverwriteAccepted?: boolean;
     now?: Date;
-  }): void {
+  }): { updated: boolean; deliveryId: string; revision: number; state: RecipientDeliveryState } {
     const nowIso = (input.now ?? new Date()).toISOString();
-    const existing = this.db.sqlite.prepare(`
-      select id, attempts from reviewer_event_deliveries
-       where invocation_id = ? and subscription_id = ? and event_id = ?
-       limit 1
-    `).get(input.invocationId, input.subscriptionId, input.eventId) as { id?: string; attempts?: number } | undefined;
+    const sendBoundaryAt = input.sendBoundaryAt ?? (input.state === "dispatch_boundary_crossed" ? nowIso : undefined);
+    const acceptedAt = input.acceptedAt ?? (input.state === "accepted" ? nowIso : undefined);
 
-    if (existing?.id) {
-      this.db.sqlite.prepare(`
-        update reviewer_event_deliveries
-           set state = ?,
-               http_status = coalesce(?, http_status),
-               error_code = ?,
-               error_reason = ?,
-               attempts = attempts + case when ? = 'dispatch_boundary_crossed' then 1 else 0 end,
-               updated_at = ?
-         where id = ?
-      `).run(
-        input.state,
-        input.httpStatus ?? null,
-        input.errorCode ?? null,
-        input.errorReason ?? null,
-        input.state,
-        nowIso,
-        existing.id,
-      );
-      return;
-    }
+    return this.db.sqlite.transaction(() => {
+      const existing = this.db.sqlite.prepare(`
+        select id, state, revision, attempts, send_boundary_at as sendBoundaryAt, accepted_at as acceptedAt
+          from reviewer_event_deliveries
+         where invocation_id = ? and subscription_id = ? and event_id = ?
+         limit 1
+      `).get(input.invocationId, input.subscriptionId, input.eventId) as {
+        id: string;
+        state: RecipientDeliveryState;
+        revision: number;
+        attempts: number;
+        sendBoundaryAt: string | null;
+        acceptedAt: string | null;
+      } | undefined;
 
-    this.db.db.insert(reviewerEventDeliveries).values({
-      id: `evdlv_${randomUUID()}`,
-      invocationId: input.invocationId,
-      subscriptionId: input.subscriptionId,
-      eventId: input.eventId,
-      eventType: input.eventType,
-      state: input.state,
-      httpStatus: input.httpStatus ?? null,
-      errorCode: input.errorCode ?? null,
-      errorReason: input.errorReason ?? null,
-      attempts: 1,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    }).run();
+      if (existing) {
+        // Strict CAS: never let a delayed callback overwrite an accepted receipt
+        // unless explicitly authorized (e.g. recording receiverObservedAt on accepted).
+        if (existing.state === "accepted" && input.state !== "accepted" && !input.allowOverwriteAccepted) {
+          return {
+            updated: false,
+            deliveryId: existing.id,
+            revision: existing.revision,
+            state: existing.state,
+          };
+        }
+        if (input.expectedRevision !== undefined && existing.revision !== input.expectedRevision) {
+          return {
+            updated: false,
+            deliveryId: existing.id,
+            revision: existing.revision,
+            state: existing.state,
+          };
+        }
+
+        const nextAttempts = existing.attempts + (input.state === "dispatch_boundary_crossed" ? 1 : 0);
+        const nextRevision = existing.revision + 1;
+        const nextEligibleValue = input.nextEligibleAt === undefined
+          ? (input.state === "accepted" || input.state === "dispatch_boundary_crossed" ? null : undefined)
+          : input.nextEligibleAt;
+
+        const res = this.db.sqlite.prepare(`
+          update reviewer_event_deliveries
+             set state = ?,
+                 revision = ?,
+                 http_status = coalesce(?, http_status),
+                 error_code = ?,
+                 error_reason = ?,
+                 attempts = ?,
+                 next_eligible_at = case when ? = 1 then ? else next_eligible_at end,
+                 send_boundary_at = coalesce(?, send_boundary_at),
+                 accepted_at = coalesce(?, accepted_at),
+                 receiver_observed_at = coalesce(?, receiver_observed_at),
+                 reconciled_by = coalesce(?, reconciled_by),
+                 reconciled_at = coalesce(?, reconciled_at),
+                 reconciliation_action = coalesce(?, reconciliation_action),
+                 reconciliation_note = coalesce(?, reconciliation_note),
+                 updated_at = ?
+           where id = ? and revision = ?
+        `).run(
+          input.state,
+          nextRevision,
+          input.httpStatus ?? null,
+          input.errorCode ?? null,
+          input.errorReason ?? null,
+          nextAttempts,
+          nextEligibleValue !== undefined ? 1 : 0,
+          nextEligibleValue ?? null,
+          sendBoundaryAt ?? null,
+          acceptedAt ?? null,
+          input.receiverObservedAt ?? null,
+          input.reconciledBy ?? null,
+          input.reconciledAt ?? null,
+          input.reconciliationAction ?? null,
+          input.reconciliationNote ?? null,
+          nowIso,
+          existing.id,
+          existing.revision,
+        );
+
+        if (res.changes === 0) {
+          return {
+            updated: false,
+            deliveryId: existing.id,
+            revision: existing.revision,
+            state: existing.state,
+          };
+        }
+
+        this.db.db.insert(reviewerEventDeliveryAttempts).values({
+          id: `evatt_${randomUUID()}`,
+          deliveryId: existing.id,
+          invocationId: input.invocationId,
+          subscriptionId: input.subscriptionId,
+          eventId: input.eventId,
+          attemptNumber: nextAttempts,
+          state: input.state,
+          httpStatus: input.httpStatus ?? null,
+          errorCode: input.errorCode ?? null,
+          errorReason: input.errorReason ?? null,
+          sendBoundaryAt: sendBoundaryAt ?? existing.sendBoundaryAt ?? null,
+          acceptedAt: acceptedAt ?? existing.acceptedAt ?? null,
+          nextEligibleAt: nextEligibleValue ?? null,
+          createdAt: nowIso,
+        }).run();
+
+        return {
+          updated: true,
+          deliveryId: existing.id,
+          revision: nextRevision,
+          state: input.state,
+        };
+      }
+
+      const deliveryId = `evdlv_${randomUUID()}`;
+      this.db.db.insert(reviewerEventDeliveries).values({
+        id: deliveryId,
+        invocationId: input.invocationId,
+        subscriptionId: input.subscriptionId,
+        eventId: input.eventId,
+        eventType: input.eventType,
+        state: input.state,
+        revision: 1,
+        httpStatus: input.httpStatus ?? null,
+        errorCode: input.errorCode ?? null,
+        errorReason: input.errorReason ?? null,
+        attempts: 1,
+        nextEligibleAt: input.nextEligibleAt ?? null,
+        sendBoundaryAt: sendBoundaryAt ?? null,
+        acceptedAt: acceptedAt ?? null,
+        receiverObservedAt: input.receiverObservedAt ?? null,
+        reconciledBy: input.reconciledBy ?? null,
+        reconciledAt: input.reconciledAt ?? null,
+        reconciliationAction: input.reconciliationAction ?? null,
+        reconciliationNote: input.reconciliationNote ?? null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }).run();
+
+      this.db.db.insert(reviewerEventDeliveryAttempts).values({
+        id: `evatt_${randomUUID()}`,
+        deliveryId,
+        invocationId: input.invocationId,
+        subscriptionId: input.subscriptionId,
+        eventId: input.eventId,
+        attemptNumber: 1,
+        state: input.state,
+        httpStatus: input.httpStatus ?? null,
+        errorCode: input.errorCode ?? null,
+        errorReason: input.errorReason ?? null,
+        sendBoundaryAt: sendBoundaryAt ?? null,
+        acceptedAt: acceptedAt ?? null,
+        nextEligibleAt: input.nextEligibleAt ?? null,
+        createdAt: nowIso,
+      }).run();
+
+      return {
+        updated: true,
+        deliveryId,
+        revision: 1,
+        state: input.state,
+      };
+    })();
   }
 
   getSigningSecret(ref: string): string | undefined {

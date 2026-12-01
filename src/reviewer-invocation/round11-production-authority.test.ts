@@ -919,11 +919,14 @@ try {
           enrollmentId: evEnr.id,
           maxReviewRounds: 4,
         });
-        let fetchCount = 0;
+        let fetchCountSubA = 0;
+        let fetchCountSubB = 0;
         const evTransport = createMcpEventsTransport({
           subscriptions: evSubs,
-          fetchImpl: async () => {
-            fetchCount++;
+          fetchImpl: async (input) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+            if (url === subA.subscription.callbackUrl) fetchCountSubA++;
+            if (url === subB.subscription.callbackUrl) fetchCountSubB++;
             return new Response("ok", { status: 200 });
           },
         });
@@ -953,11 +956,15 @@ try {
         };
         const revMutRes = await evBroker.dispatch(evInv.id);
         evSubs.getSigningSecret = origSecret;
-        assert.equal(fetchCount, 0, "R11-011: subscription revision change mid-preparation MUST abort before fetch");
-        assert.equal(revMutRes.outcome.status, "blocked_auth");
-        if (revMutRes.outcome.status === "blocked_auth") {
-          assert.equal(revMutRes.outcome.code, "subscription_revision_changed_before_dispatch");
-        }
+        assert.equal(fetchCountSubA, 0, "R11-011: mutated subscription A MUST abort before fetch");
+        assert.equal(fetchCountSubB, 1, "K20-OBS-2.3: healthy sibling subscription B MUST still receive wake event");
+        assert.equal(revMutRes.outcome.status, "accepted");
+        assert.equal(revMutRes.outcome.deliverySummary?.deliveryHealth, "degraded");
+        const subADlv = db.sqlite.prepare(
+          "select state, error_code as errorCode from reviewer_event_deliveries where invocation_id = ? and subscription_id = ? limit 1",
+        ).get(evInv.id, subA.subscription.id) as { state?: string; errorCode?: string } | undefined;
+        assert.equal(subADlv?.state, "failed");
+        assert.equal(subADlv?.errorCode, "subscription_revision_changed_before_dispatch");
       }
 
       // =========================================================================

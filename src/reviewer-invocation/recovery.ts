@@ -16,8 +16,15 @@ import type { DatabaseHandle } from "../db/client.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import type { EventStore } from "../event-log.js";
 import { authorizeInvocationGovernance } from "./authority.js";
+import {
+  ReviewerEventSubscriptionStore,
+  SubscriptionSecretStore,
+  type RecipientDispatchState,
+} from "./event-subscriptions.js";
+import { ExternalReviewerEnrollmentStore } from "./enrollment-store.js";
 import { ReviewerInvocationStore } from "./invocation-store.js";
 import {
+  eventTypeForProtocol,
   WATCHDOG_DEFAULTS,
   type ReviewerInvocation,
 } from "./types.js";
@@ -394,6 +401,29 @@ export function reconcileInvocationForOperator(deps: {
        where id = ? and revision = ?
     `).run(nextPickupDeadline, nowIso, inv.id, inv.revision);
 
+    // K20-OBS-2.7: Durably resolve the exact prior unresolved dispatch attempt
+    // when confirming absence so the broker's prior-attempt fence does not
+    // immediately bounce the reconciled invocation back to `uncertain`.
+    if (deps.action === "confirm_absent_and_retry") {
+      deps.db.sqlite.prepare(`
+        update reviewer_dispatch_attempts
+           set reconciled_at = ?,
+               reconciled_by = ?,
+               reconciliation_action = 'confirm_absent_and_retry',
+               reconciliation_note = ?,
+               updated_at = ?
+         where invocation_id = ?
+           and state in ('uncertain', 'dispatch_boundary_crossed')
+           and reconciled_at is null
+      `).run(
+        nowIso,
+        deps.operatorPrincipalId,
+        deps.note ?? "Operator confirmed absence of prior external execution.",
+        nowIso,
+        inv.id,
+      );
+    }
+
     if (inv.handoffId && inv.claimedByEnrollmentId) {
       deps.db.sqlite.prepare(`
         update review_handoffs
@@ -439,6 +469,354 @@ export function reconcileInvocationForOperator(deps: {
   });
 
   return { ok: true, invocation: updated };
+}
+
+export type RecipientRecoveryAction =
+  | "confirm_delivery"
+  | "confirm_not_delivered"
+  | "retry_verified_absent"
+  | "retire_subscription";
+
+/**
+ * K20-OBS-2.7: Narrow, recipient-specific reconciliation for MCP Events.
+ *
+ * Authorization:
+ * - An authenticated reviewer installation that owns `subscriptionId`
+ *   (exact principalId + connectorIdentity + enrollmentId) may perform
+ *   `confirm_delivery`, `confirm_not_delivered`, and `retire_subscription`
+ *   for its own subscription ONLY. It never gains authority over unrelated
+ *   executions or other subscribers.
+ * - An authorized operator (`authorizeInvocationGovernance`) may perform any
+ *   action, including `retry_verified_absent`, which durably resolves the
+ *   exact recipient and dispatch-attempt ambiguity before re-enqueuing.
+ * - Retiring a subscription preserves all historical delivery uncertainty rows.
+ */
+export function reconcileEventRecipient(deps: {
+  db: DatabaseHandle;
+  stateDir?: string;
+  outbox?: Pick<DispatchOutbox, "enqueue">;
+  eventStore?: Pick<EventStore, "appendEvent">;
+  invocationId?: string;
+  subscriptionId: string;
+  eventId?: string;
+  actorPrincipalId: string;
+  actorKind: "operator" | "reviewer_installation";
+  connectorIdentity?: string;
+  enrollmentId?: string;
+  globalRecoveryCapability?: boolean;
+  action: RecipientRecoveryAction;
+  receiverObservedAt?: string;
+  note?: string;
+  now?: Date;
+}):
+  | {
+      ok: true;
+      action: RecipientRecoveryAction;
+      subscriptionId: string;
+      delivery?: RecipientDispatchState;
+      subscriptionRetired?: boolean;
+      requeued?: boolean;
+    }
+  | { ok: false; code: string; message: string } {
+  const now = deps.now ?? new Date();
+  const nowIso = now.toISOString();
+  const enrollments = new ExternalReviewerEnrollmentStore(deps.db);
+  const secrets = new SubscriptionSecretStore(deps.stateDir);
+  const subscriptions = new ReviewerEventSubscriptionStore(deps.db, enrollments, secrets);
+  const invocations = new ReviewerInvocationStore(deps.db);
+
+  const sub = subscriptions.getSubscription(deps.subscriptionId);
+  if (!sub) {
+    return { ok: false, code: "subscription_not_found", message: `Unknown subscription: ${deps.subscriptionId}` };
+  }
+
+  const inv = deps.invocationId ? invocations.get(deps.invocationId) : undefined;
+  if (deps.action !== "retire_subscription") {
+    if (!deps.invocationId || !inv) {
+      return { ok: false, code: "invocation_not_found", message: `Unknown invocation: ${deps.invocationId ?? "(missing)"}` };
+    }
+  }
+
+  if (deps.actorKind === "reviewer_installation") {
+    if (
+      sub.principalId !== deps.actorPrincipalId.trim()
+      || !deps.connectorIdentity?.trim()
+      || sub.connectorIdentity !== deps.connectorIdentity.trim()
+      || !deps.enrollmentId?.trim()
+      || sub.enrollmentId !== deps.enrollmentId.trim()
+    ) {
+      return {
+        ok: false,
+        code: "forbidden_subscription_owner",
+        message: "Forbidden: reviewer installation may only reconcile its own subscription.",
+      };
+    }
+    if (deps.action === "retry_verified_absent") {
+      return {
+        ok: false,
+        code: "operator_authority_required",
+        message: "Action 'retry_verified_absent' requires operator governance authority.",
+      };
+    }
+    if (inv && inv.enrollmentId && inv.enrollmentId !== sub.enrollmentId) {
+      return {
+        ok: false,
+        code: "forbidden_invocation_scope",
+        message: "Forbidden: invocation does not belong to this subscription's enrollment.",
+      };
+    }
+  } else {
+    if (inv) {
+      const gov = authorizeInvocationGovernance({
+        db: deps.db,
+        operatorPrincipalId: deps.actorPrincipalId,
+        globalRecoveryCapability: deps.globalRecoveryCapability,
+        invocation: inv,
+      });
+      if (!gov.allowed) {
+        return { ok: false, code: gov.code, message: gov.message };
+      }
+    } else {
+      const enr = enrollments.get(sub.enrollmentId);
+      if (!enr || (enr.ownerPrincipalId !== deps.actorPrincipalId && !deps.globalRecoveryCapability)) {
+        return {
+          ok: false,
+          code: "forbidden_operator_governance",
+          message: "Forbidden: operator does not own the enrollment for this subscription.",
+        };
+      }
+    }
+  }
+
+  if (deps.action === "retire_subscription") {
+    // Retiring a subscription NEVER erases historical uncertainty in reviewer_event_deliveries!
+    const unsub = subscriptions.unsubscribe({
+      subscriptionId: sub.id,
+      principalId: sub.principalId,
+      connectorIdentity: sub.connectorIdentity,
+      enrollmentId: sub.enrollmentId,
+      now,
+    });
+    if (!unsub.ok) {
+      return { ok: false, code: "retire_subscription_failed", message: unsub.error };
+    }
+    deps.eventStore?.appendEvent({
+      type: "reviewer.event_recipient.reconciled",
+      sessionId: inv?.workSessionId ?? "system",
+      payload: {
+        subscriptionId: sub.id,
+        invocationId: inv?.id,
+        actorPrincipalId: deps.actorPrincipalId,
+        actorKind: deps.actorKind,
+        action: deps.action,
+        note: deps.note,
+      },
+    });
+    return {
+      ok: true,
+      action: deps.action,
+      subscriptionId: sub.id,
+      subscriptionRetired: true,
+    };
+  }
+
+  const targetInv = inv!;
+  const eventType = eventTypeForProtocol(targetInv.protocol);
+  const eventId = deps.eventId?.trim() || `evt_${targetInv.id}_e${targetInv.routeEpoch}`;
+  const currentDelivery = subscriptions.getRecipientDispatchState(targetInv.id, sub.id, eventId);
+
+  if (deps.action === "confirm_delivery") {
+    const observedAt = deps.receiverObservedAt ?? nowIso;
+    subscriptions.recordRecipientDelivery({
+      invocationId: targetInv.id,
+      subscriptionId: sub.id,
+      eventId,
+      eventType,
+      state: "accepted",
+      expectedRevision: currentDelivery?.revision,
+      acceptedAt: currentDelivery?.acceptedAt ?? nowIso,
+      receiverObservedAt: observedAt,
+      reconciledBy: deps.actorPrincipalId,
+      reconciledAt: nowIso,
+      reconciliationAction: "confirm_delivery",
+      reconciliationNote: deps.note ?? "Delivery confirmed via recipient reconciliation.",
+      now,
+    });
+    subscriptions.recordSubscriptionDeliverySuccess(sub.id, now);
+    const updated = subscriptions.getRecipientDispatchState(targetInv.id, sub.id, eventId);
+    deps.eventStore?.appendEvent({
+      type: "reviewer.event_recipient.reconciled",
+      sessionId: targetInv.workSessionId,
+      payload: {
+        subscriptionId: sub.id,
+        invocationId: targetInv.id,
+        eventId,
+        actorPrincipalId: deps.actorPrincipalId,
+        actorKind: deps.actorKind,
+        action: deps.action,
+        note: deps.note,
+      },
+    });
+    return {
+      ok: true,
+      action: deps.action,
+      subscriptionId: sub.id,
+      delivery: updated,
+    };
+  }
+
+  if (deps.action === "confirm_not_delivered") {
+    const rec = subscriptions.recordRecipientDelivery({
+      invocationId: targetInv.id,
+      subscriptionId: sub.id,
+      eventId,
+      eventType,
+      state: "failed",
+      expectedRevision: currentDelivery?.revision,
+      errorCode: "reconciled_not_delivered",
+      errorReason: deps.note ?? "Recipient confirmed event was not delivered.",
+      nextEligibleAt: null,
+      reconciledBy: deps.actorPrincipalId,
+      reconciledAt: nowIso,
+      reconciliationAction: "confirm_not_delivered",
+      reconciliationNote: deps.note,
+      now,
+    });
+    if (!rec.updated) {
+      return {
+        ok: false,
+        code: "delivery_state_conflict",
+        message: `Recipient delivery is already "${rec.state}" (rev=${rec.revision}) and cannot be overwritten as not delivered.`,
+      };
+    }
+    // Clear any transient backoff on this subscription so an authorized retry is not blocked.
+    deps.db.sqlite.prepare(`
+      update reviewer_event_subscriptions
+         set retry_eligible_at = null
+       where id = ? and health != 'quarantined'
+    `).run(sub.id);
+    const updated = subscriptions.getRecipientDispatchState(targetInv.id, sub.id, eventId);
+    deps.eventStore?.appendEvent({
+      type: "reviewer.event_recipient.reconciled",
+      sessionId: targetInv.workSessionId,
+      payload: {
+        subscriptionId: sub.id,
+        invocationId: targetInv.id,
+        eventId,
+        actorPrincipalId: deps.actorPrincipalId,
+        actorKind: deps.actorKind,
+        action: deps.action,
+        note: deps.note,
+      },
+    });
+    return {
+      ok: true,
+      action: deps.action,
+      subscriptionId: sub.id,
+      delivery: updated,
+    };
+  }
+
+  // retry_verified_absent (operator-only)
+  const result = deps.db.sqlite.transaction(() => {
+    const rec = subscriptions.recordRecipientDelivery({
+      invocationId: targetInv.id,
+      subscriptionId: sub.id,
+      eventId,
+      eventType,
+      state: "failed",
+      expectedRevision: currentDelivery?.revision,
+      errorCode: "reconciled_absent_for_retry",
+      errorReason: deps.note ?? "Operator confirmed recipient absence and authorized targeted retry.",
+      nextEligibleAt: null,
+      reconciledBy: deps.actorPrincipalId,
+      reconciledAt: nowIso,
+      reconciliationAction: "retry_verified_absent",
+      reconciliationNote: deps.note,
+      now,
+    });
+    if (!rec.updated) {
+      return { ok: false as const, code: "delivery_state_conflict", message: `Recipient delivery is already "${rec.state}" and cannot be reset for retry.` };
+    }
+
+    // Clear any transient backoff on this subscription so the operator-authorized retry runs immediately.
+    deps.db.sqlite.prepare(`
+      update reviewer_event_subscriptions
+         set retry_eligible_at = null
+       where id = ? and health != 'quarantined'
+    `).run(sub.id);
+
+    // Durably resolve any unresolved dispatch-attempt ambiguity for this
+    // invocation so the broker permits the targeted retry of this recipient
+    // (already-accepted or other-uncertain recipients remain skipped by
+    // per-recipient state in mcp-events.ts!).
+    deps.db.sqlite.prepare(`
+      update reviewer_dispatch_attempts
+         set reconciled_at = ?,
+             reconciled_by = ?,
+             reconciliation_action = 'retry_verified_absent',
+             reconciliation_note = ?,
+             updated_at = ?
+       where invocation_id = ?
+         and state in ('uncertain', 'dispatch_boundary_crossed')
+         and reconciled_at is null
+    `).run(
+      nowIso,
+      deps.actorPrincipalId,
+      deps.note ?? `Recipient ${sub.id} verified absent for targeted retry.`,
+      nowIso,
+      targetInv.id,
+    );
+
+    if (deps.outbox && !["settled", "cancelled", "superseded", "expired"].includes(targetInv.state)) {
+      deps.outbox.enqueue({
+        eventType: "reviewer.invocation.ready",
+        aggregateId: targetInv.id,
+        aggregateRevision: targetInv.revision + 1,
+        payload: {
+          invocationId: targetInv.id,
+          transport: targetInv.transport,
+          protocol: targetInv.protocol,
+          routeId: targetInv.routeId,
+          routeEpoch: targetInv.routeEpoch,
+          workspaceSessionId: targetInv.workspaceSessionId,
+          reconciledSubscriptionId: sub.id,
+        },
+      });
+    }
+    return {
+      ok: true as const,
+      delivery: subscriptions.getRecipientDispatchState(targetInv.id, sub.id, eventId),
+      requeued: Boolean(deps.outbox),
+    };
+  })();
+
+  if (!result.ok) {
+    return result;
+  }
+
+  deps.eventStore?.appendEvent({
+    type: "reviewer.event_recipient.reconciled",
+    sessionId: targetInv.workSessionId,
+    payload: {
+      subscriptionId: sub.id,
+      invocationId: targetInv.id,
+      eventId,
+      actorPrincipalId: deps.actorPrincipalId,
+      actorKind: deps.actorKind,
+      action: deps.action,
+      note: deps.note,
+      requeued: result.requeued,
+    },
+  });
+
+  return {
+    ok: true,
+    action: deps.action,
+    subscriptionId: sub.id,
+    delivery: result.delivery,
+    requeued: result.requeued,
+  };
 }
 
 export function buildInvocationOperatorProjections(

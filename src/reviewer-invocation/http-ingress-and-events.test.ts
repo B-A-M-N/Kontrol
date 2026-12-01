@@ -30,6 +30,7 @@ import {
   SubscriptionSecretStoreError,
 } from "./event-subscriptions.js";
 import { ReviewerInvocationStore } from "./invocation-store.js";
+import { reconcileEventRecipient } from "./recovery.js";
 import { createMcpEventsTransport } from "./transports.js";
 import { safeOutboundPost } from "./outbound-http-policy.js";
 
@@ -211,10 +212,14 @@ try {
 
     const mcpEventsTransport = createMcpEventsTransport({ subscriptions });
     const attempt1 = await mcpEventsTransport.dispatch(evInv);
-    // T-005: an HTTP 500 from an execution-capable callback does NOT prove
-    // nonexecution — the provider may have started execution before failing.
-    // Same semantics as the webhook adapter: uncertain, never auto-retried.
-    assert.equal(attempt1.status, "uncertain", "a 5xx callback response classifies as uncertain (execution may have started)");
+    // K20-OBS-2.1: Subscriber A accepted, subscriber B returned 500 (uncertain).
+    // Wake delivery remains available for authenticated pickup (`accepted` with
+    // degraded delivery health), while recipient B's uncertainty is preserved
+    // durably without blindly resending.
+    assert.equal(attempt1.status, "accepted", "healthy recipient A accepted; wake delivery stays available");
+    assert.equal(attempt1.deliverySummary?.deliveryHealth, "degraded");
+    assert.equal(attempt1.deliverySummary?.acceptedRecipients, 1);
+    assert.equal(attempt1.deliverySummary?.uncertainRecipients, 1);
     assert.equal(hitsA, 1);
     assert.equal(hitsB, 1);
     const attempt1Receipt = await (async () => {
@@ -225,12 +230,33 @@ try {
     })();
     assert.equal(attempt1Receipt, "uncertain", "recipient B's delivery receipt records uncertain, not failed");
 
-    // Now B recovers; retry MUST NOT re-deliver to A!
+    // K20-OBS-2.2: A blind retry without reconciliation MUST NOT resend to A (accepted)
+    // AND MUST NOT blindly resend to B (uncertain)!
     failB = false;
-    const attempt2 = await mcpEventsTransport.dispatch(evInv);
-    assert.equal(attempt2.status, "accepted", "retry completes remaining subscriber");
+    const blindRetry = await mcpEventsTransport.dispatch(evInv);
+    assert.equal(blindRetry.status, "accepted");
     assert.equal(hitsA, 1, "subscriber A MUST NOT receive duplicate delivery on retry");
-    assert.equal(hitsB, 2, "subscriber B receives the retry");
+    assert.equal(hitsB, 1, "uncertain subscriber B MUST NOT be blindly resent before reconciliation");
+
+    // K20-OBS-2.7: After recipient B is reconciled as not delivered, retry delivers ONLY to B!
+    const reconB = reconcileEventRecipient({
+      db,
+      stateDir,
+      invocationId: evInv.id,
+      subscriptionId: subB.subscription.id,
+      actorPrincipalId: "rev-ev-1",
+      actorKind: "reviewer_installation",
+      connectorIdentity: "chatgpt-events-1",
+      enrollmentId: enrEv.id,
+      action: "confirm_not_delivered",
+      note: "Verified 500 occurred before processing.",
+    });
+    assert.equal(reconB.ok, true);
+    const attempt2 = await mcpEventsTransport.dispatch(evInv);
+    assert.equal(attempt2.status, "accepted", "retry completes remaining reconciled subscriber");
+    assert.equal(attempt2.deliverySummary?.deliveryHealth, "healthy");
+    assert.equal(hitsA, 1, "subscriber A MUST NOT receive duplicate delivery on retry");
+    assert.equal(hitsB, 2, "subscriber B receives the retry after reconciliation");
   } finally {
     await new Promise<void>((resolve) => callbackServer.close(() => resolve()));
   }
