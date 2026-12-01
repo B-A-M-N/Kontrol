@@ -513,6 +513,7 @@ export function reconcileEventRecipient(deps: {
   eventId?: string;
   deliveryId?: string;
   expectedRevision?: number;
+  expectedSubscriptionRevision?: number;
   actorPrincipalId: string;
   actorKind: "operator" | "reviewer_installation";
   connectorIdentity?: string;
@@ -531,7 +532,12 @@ export function reconcileEventRecipient(deps: {
       subscriptionRetired?: boolean;
       requeued?: boolean;
     }
-  | { ok: false; code: string; message: string } {
+  | {
+      ok: false;
+      code: string;
+      message: string;
+      currentProjection?: Record<string, unknown>;
+    } {
   if (!VALID_RECIPIENT_RECOVERY_ACTIONS.has(deps.action)) {
     return {
       ok: false,
@@ -614,6 +620,35 @@ export function reconcileEventRecipient(deps: {
   }
 
   if (deps.action === "retire_subscription") {
+    // R22-007: Require exact caller-observed subscription revision for retirement!
+    if (typeof deps.expectedSubscriptionRevision !== "number" || !Number.isInteger(deps.expectedSubscriptionRevision)) {
+      return {
+        ok: false,
+        code: "subscription_revision_required",
+        message: "Action 'retire_subscription' requires exact caller-observed expectedSubscriptionRevision.",
+        currentProjection: {
+          subscriptionId: sub.id,
+          status: sub.status,
+          revision: sub.revision,
+          callbackGeneration: sub.callbackGeneration,
+          health: sub.health.health,
+        },
+      };
+    }
+    if (sub.revision !== deps.expectedSubscriptionRevision) {
+      return {
+        ok: false,
+        code: "subscription_state_conflict",
+        message: `Expected subscription revision ${deps.expectedSubscriptionRevision}, but current revision is ${sub.revision}.`,
+        currentProjection: {
+          subscriptionId: sub.id,
+          status: sub.status,
+          revision: sub.revision,
+          callbackGeneration: sub.callbackGeneration,
+          health: sub.health.health,
+        },
+      };
+    }
     // Retiring a subscription NEVER erases historical uncertainty in reviewer_event_deliveries!
     const unsub = subscriptions.unsubscribe({
       subscriptionId: sub.id,
@@ -631,6 +666,7 @@ export function reconcileEventRecipient(deps: {
       payload: {
         subscriptionId: sub.id,
         invocationId: inv?.id,
+        expectedSubscriptionRevision: deps.expectedSubscriptionRevision,
         actorPrincipalId: deps.actorPrincipalId,
         actorKind: deps.actorKind,
         action: deps.action,
@@ -711,8 +747,9 @@ export function reconcileEventRecipient(deps: {
     };
   }
 
-  // R21-005: Require an EXISTING delivery record; reconciliation may never create
-  // delivery evidence for an unobserved event.
+  // R21-005 & R22-007: Require an EXISTING delivery record AND mandatory exact
+  // caller-observed `deliveryId` and `expectedRevision` so stale callers cannot
+  // silently operate on a newer record they did not inspect!
   const currentDelivery = subscriptions.getRecipientDispatchState(targetInv.id, sub.id, eventId);
   if (!currentDelivery) {
     return {
@@ -721,18 +758,48 @@ export function reconcileEventRecipient(deps: {
       message: `No recorded recipient delivery exists for invocation ${targetInv.id}, subscription ${sub.id}, event ${eventId}.`,
     };
   }
-  if (deps.deliveryId?.trim() && currentDelivery.deliveryId !== deps.deliveryId.trim()) {
+  const safeDeliveryProjection = {
+    deliveryId: currentDelivery.deliveryId,
+    invocationId: targetInv.id,
+    subscriptionId: sub.id,
+    eventId,
+    state: currentDelivery.state,
+    revision: currentDelivery.revision,
+    callbackGeneration: currentDelivery.callbackGeneration,
+    attemptCount: currentDelivery.attemptCount,
+    ...(currentDelivery.lastErrorCode ? { lastErrorCode: currentDelivery.lastErrorCode } : {}),
+    ...(currentDelivery.reconciledAt ? { reconciledAt: currentDelivery.reconciledAt } : {}),
+  };
+  if (!deps.deliveryId?.trim()) {
+    return {
+      ok: false,
+      code: "delivery_identity_required",
+      message: `Action '${deps.action}' requires exact caller-observed deliveryId.`,
+      currentProjection: safeDeliveryProjection,
+    };
+  }
+  if (currentDelivery.deliveryId !== deps.deliveryId.trim()) {
     return {
       ok: false,
       code: "delivery_id_mismatch",
       message: `Provided deliveryId "${deps.deliveryId}" does not match recorded delivery "${currentDelivery.deliveryId}".`,
+      currentProjection: safeDeliveryProjection,
     };
   }
-  if (deps.expectedRevision !== undefined && currentDelivery.revision !== deps.expectedRevision) {
+  if (typeof deps.expectedRevision !== "number" || !Number.isInteger(deps.expectedRevision)) {
+    return {
+      ok: false,
+      code: "expected_revision_required",
+      message: `Action '${deps.action}' requires exact caller-observed expectedRevision.`,
+      currentProjection: safeDeliveryProjection,
+    };
+  }
+  if (currentDelivery.revision !== deps.expectedRevision) {
     return {
       ok: false,
       code: "delivery_state_conflict",
       message: `Expected delivery revision ${deps.expectedRevision}, but current revision is ${currentDelivery.revision}.`,
+      currentProjection: safeDeliveryProjection,
     };
   }
 
@@ -766,9 +833,13 @@ export function reconcileEventRecipient(deps: {
         ok: false,
         code: "delivery_state_conflict",
         message: `Recipient delivery state changed concurrently (state="${rec.state}", rev=${rec.revision}); confirmation rejected.`,
+        currentProjection: safeDeliveryProjection,
       };
     }
-    subscriptions.recordSubscriptionDeliverySuccess(sub.id, now);
+    subscriptions.recordSubscriptionDeliverySuccess(sub.id, {
+      now,
+      expectedCallbackGeneration: currentDelivery.callbackGeneration,
+    });
     const updated = subscriptions.getRecipientDispatchState(targetInv.id, sub.id, eventId);
     deps.eventStore?.appendEvent({
       type: "reviewer.event_recipient.reconciled",
@@ -895,10 +966,12 @@ export function reconcileEventRecipient(deps: {
         aggregateId: `${targetInv.id}:${sub.id}`,
         aggregateRevision: rec.revision,
         payload: {
+          deliveryId: currentDelivery.deliveryId,
           invocationId: targetInv.id,
           eventId,
           subscriptionId: sub.id,
           expectedDeliveryRevision: rec.revision,
+          expectedCallbackGeneration: currentDelivery.callbackGeneration,
           reconciliationId,
         },
       });

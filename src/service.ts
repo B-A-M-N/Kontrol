@@ -144,6 +144,55 @@ function resolveInstanceId(paths: Pick<ServicePaths, "instanceId" | "serviceName
   return "default";
 }
 
+function canonicalPath(rawPath: string): string {
+  const abs = resolve(rawPath);
+  if (existsSync(abs)) {
+    try {
+      return realpathSync(abs);
+    } catch {
+      return abs;
+    }
+  }
+  // Walk up to the deepest existing ancestor so symlinks in parent directories
+  // are still canonicalized before the target file/dir is created.
+  const trailing: string[] = [];
+  let cursor = abs;
+  while (true) {
+    const parent = dirname(cursor);
+    if (parent === cursor) return abs;
+    trailing.unshift(cursor.slice(parent.length + (parent.endsWith("/") ? 0 : 1)));
+    cursor = parent;
+    if (existsSync(cursor)) {
+      try {
+        return join(realpathSync(cursor), ...trailing);
+      } catch {
+        return abs;
+      }
+    }
+  }
+}
+
+function parseListeningPortsFromEnvFile(envFilePath: string): number[] {
+  if (!existsSync(envFilePath)) return [];
+  let raw = "";
+  try {
+    raw = readFileSync(envFilePath, "utf8");
+  } catch {
+    return [];
+  }
+  const ports = new Set<number>();
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const match = trimmed.match(/^(?:export\s+)?(PORT|KONTROL_PORT|KONTROL_PUBLIC_MCP_PORT)\s*=\s*["']?(\d{1,5})["']?/);
+    if (match) {
+      const p = Number(match[2]);
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) ports.add(p);
+    }
+  }
+  return [...ports].sort((a, b) => a - b);
+}
+
 function buildDeploymentIdentity(
   paths: ServicePaths,
   components: readonly KontrolServiceComponent[],
@@ -153,13 +202,66 @@ function buildDeploymentIdentity(
     .map((c) => componentServiceName(c.name, instanceId))
     .filter((unit) => unit !== paths.serviceName)
     .sort();
+  const listeningPorts = parseListeningPortsFromEnvFile(paths.environmentFile);
   return {
     instanceId,
-    stateDir: paths.stateDir,
+    stateDir: canonicalPath(paths.stateDir),
     coreServiceName: paths.serviceName,
     aggregateTargetName: resolveAggregateTargetName(paths),
     ownedMemberUnits,
+    dataRoot: canonicalPath(paths.dataRoot),
+    stateManifestPath: canonicalPath(paths.statePath),
+    environmentFile: canonicalPath(paths.environmentFile),
+    ...(listeningPorts.length > 0 ? { listeningPorts } : {}),
   };
+}
+
+/**
+ * R22-010: Validate that caller-derived `paths` do not conflict with the
+ * authoritative installed ownership manifest before executing any mutating
+ * lifecycle operation (`start`, `stop`, `restart`, `uninstall`,
+ * `recover-deployment`, `recover-tunnel`).
+ */
+export function assertInstalledOwnershipMatchesPaths(
+  paths: ServicePaths,
+  installed: InstalledServiceState,
+  operation: string,
+): void {
+  const identity = installed.deploymentIdentity;
+  if (!identity) {
+    if (installed.serviceName && installed.serviceName !== paths.serviceName) {
+      throw new Error(
+        `Refusing ${operation}: installed manifest owns core service ${installed.serviceName}, not ${paths.serviceName}.`,
+      );
+    }
+    return;
+  }
+  if (identity.coreServiceName !== paths.serviceName) {
+    throw new Error(
+      `Refusing ${operation}: installed instance "${identity.instanceId}" owns core service ${identity.coreServiceName}, not ${paths.serviceName}.`,
+    );
+  }
+  const requestedTarget = resolveAggregateTargetName(paths);
+  if (identity.aggregateTargetName && identity.aggregateTargetName !== requestedTarget) {
+    throw new Error(
+      `Refusing ${operation}: installed instance "${identity.instanceId}" owns target ${identity.aggregateTargetName}, not ${requestedTarget}.`,
+    );
+  }
+  if (identity.stateDir && canonicalPath(identity.stateDir) !== canonicalPath(paths.stateDir)) {
+    throw new Error(
+      `Refusing ${operation}: installed instance "${identity.instanceId}" owns stateDir ${identity.stateDir}, not ${paths.stateDir}.`,
+    );
+  }
+  if (identity.dataRoot && canonicalPath(identity.dataRoot) !== canonicalPath(paths.dataRoot)) {
+    throw new Error(
+      `Refusing ${operation}: installed instance "${identity.instanceId}" owns dataRoot ${identity.dataRoot}, not ${paths.dataRoot}.`,
+    );
+  }
+  if (identity.environmentFile && canonicalPath(identity.environmentFile) !== canonicalPath(paths.environmentFile)) {
+    throw new Error(
+      `Refusing ${operation}: installed instance "${identity.instanceId}" owns environmentFile ${identity.environmentFile}, not ${paths.environmentFile}.`,
+    );
+  }
 }
 
 function ownedMemberUnitsFromState(
@@ -200,12 +302,14 @@ function extractSystemdEnvVar(unitText: string, envKey: string): string | undefi
 }
 
 /**
- * R21-011: Fail-closed multi-instance ownership collision preflight.
+ * R21-011 / R22-009: Fail-closed multi-instance ownership collision preflight.
  *
  * Refuses install/upgrade BEFORE any byte is mutated when any target unit file
  * or sibling `service.json` manifest belongs to a different Kontrol instance
- * (colliding stateDir, coreServiceName, aggregateTargetName, ownedMemberUnits,
- * WorkingDirectory, or EnvironmentFile).
+ * (colliding canonical stateDir, dataRoot, environmentFile, listening ports,
+ * coreServiceName, aggregateTargetName, or ownedMemberUnits) OR when an
+ * existing unit file or sibling manifest affecting candidate resources is
+ * unreadable or unparseable.
  */
 export function assertNoInstanceOwnershipCollision(
   paths: ServicePaths,
@@ -219,36 +323,40 @@ export function assertNoInstanceOwnershipCollision(
     .filter((unit) => unit !== paths.serviceName);
   const candidateUnits = [paths.serviceName, targetName, ...nextMembers];
   const configRoot = dirname(paths.unitPath);
-  const myDataRoot = resolve(paths.dataRoot);
-  const myStateDir = resolve(paths.stateDir);
-  const myEnvFile = resolve(paths.environmentFile);
-  const myStatePath = resolve(paths.statePath);
+  const myDataRoot = canonicalPath(paths.dataRoot);
+  const myStateDir = canonicalPath(paths.stateDir);
+  const myEnvFile = canonicalPath(paths.environmentFile);
+  const myStatePath = canonicalPath(paths.statePath);
+  const myPorts = parseListeningPortsFromEnvFile(paths.environmentFile);
 
   // 1. Inspect existing systemd unit files for foreign instance ownership.
+  //    R22-009: Unreadable existing candidate unit files FAIL CLOSED.
   for (const unit of candidateUnits) {
     const unitFile = join(configRoot, unit);
     if (!existsSync(unitFile)) continue;
     let text = "";
     try {
       text = readFileSync(unitFile, "utf8");
-    } catch {
-      continue;
+    } catch (error) {
+      throw new Error(
+        `Refusing deployment: existing unit file ${unitFile} cannot be read to verify ownership (${error instanceof Error ? error.message : String(error)}).`,
+      );
     }
     const existingWorkingDir = extractSystemdDirective(text, "WorkingDirectory");
-    if (existingWorkingDir && resolve(existingWorkingDir) !== myDataRoot) {
+    if (existingWorkingDir && canonicalPath(existingWorkingDir) !== myDataRoot) {
       throw new Error(
         `Refusing deployment: unit ${unit} is already owned by a different Kontrol instance (WorkingDirectory=${existingWorkingDir}, expected ${myDataRoot}).`,
       );
     }
     const existingStateDir = extractSystemdEnvVar(text, "KONTROL_STATE_DIR");
-    if (existingStateDir && resolve(existingStateDir) !== myStateDir) {
+    if (existingStateDir && canonicalPath(existingStateDir) !== myStateDir) {
       throw new Error(
         `Refusing deployment: unit ${unit} is already owned by a different Kontrol instance (KONTROL_STATE_DIR=${existingStateDir}, expected ${myStateDir}).`,
       );
     }
     const existingEnvFile = extractSystemdDirective(text, "EnvironmentFile");
     if (existingEnvFile) {
-      const normalizedEnvFile = resolve(existingEnvFile.replace(/^-/, ""));
+      const normalizedEnvFile = canonicalPath(existingEnvFile.replace(/^-/, ""));
       if (normalizedEnvFile !== myEnvFile) {
         throw new Error(
           `Refusing deployment: unit ${unit} uses a different EnvironmentFile (${normalizedEnvFile}, expected ${myEnvFile}).`,
@@ -267,45 +375,87 @@ export function assertNoInstanceOwnershipCollision(
 
   // 2. Inspect sibling instance manifests (default root + instances/* + sibling dirs).
   const candidateManifestPaths = new Set<string>();
-  const baseDataRoot = resolve(defaultDataRoot(env));
-  const defaultSystemdDir = join(resolve(join(homeDirForEnv(env), ".config")), "systemd", "user");
-  const isDefaultSystemdDir = resolve(configRoot) === resolve(defaultSystemdDir);
+  const baseDataRoot = canonicalPath(defaultDataRoot(env));
+  const defaultSystemdDir = canonicalPath(join(resolve(join(homeDirForEnv(env), ".config")), "systemd", "user"));
+  const isDefaultSystemdDir = canonicalPath(configRoot) === defaultSystemdDir;
   const baseManifestPath = join(baseDataRoot, "service.json");
   candidateManifestPaths.add(baseManifestPath);
   for (const scanRoot of new Set([join(baseDataRoot, "instances"), dirname(myDataRoot)])) {
+    if (!existsSync(scanRoot)) continue;
+    let entries;
     try {
-      if (!existsSync(scanRoot)) continue;
-      for (const entry of readdirSync(scanRoot, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        candidateManifestPaths.add(join(scanRoot, entry.name, "service.json"));
-      }
+      entries = readdirSync(scanRoot, { withFileTypes: true });
     } catch {
-      // ignore unreadable parent directory
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      candidateManifestPaths.add(join(scanRoot, entry.name, "service.json"));
     }
   }
 
   const candidateUnitSet = new Set(candidateUnits);
   for (const manifestPath of candidateManifestPaths) {
-    if (resolve(manifestPath) === myStatePath) continue;
+    if (canonicalPath(manifestPath) === myStatePath) continue;
     if (!existsSync(manifestPath)) continue;
-    const other = readJson<InstalledServiceState>(manifestPath);
-    if (!other) continue;
+    const isForeignDefaultRoot =
+      !isDefaultSystemdDir
+      && (canonicalPath(manifestPath) === canonicalPath(baseManifestPath)
+        || canonicalPath(manifestPath).startsWith(`${join(baseDataRoot, "instances")}/`))
+      && !canonicalPath(manifestPath).startsWith(`${dirname(myDataRoot)}/`);
+
+    // R22-009: An unreadable or unparseable sibling manifest affecting this
+    // deployment's scope MUST fail closed rather than be silently skipped.
+    let other: InstalledServiceState | undefined;
+    try {
+      const raw = readFileSync(manifestPath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("manifest root is not a JSON object");
+      }
+      other = parsed as InstalledServiceState;
+    } catch (error) {
+      if (!isForeignDefaultRoot) {
+        throw new Error(
+          `Refusing deployment: sibling instance manifest ${manifestPath} is unreadable or corrupted (${error instanceof Error ? error.message : String(error)}).`,
+        );
+      }
+      continue;
+    }
+
     const otherId = other.deploymentIdentity?.instanceId ?? other.serviceName ?? manifestPath;
     const otherStateDir = other.deploymentIdentity?.stateDir;
-    if (otherStateDir && resolve(otherStateDir) === myStateDir) {
+    if (otherStateDir && canonicalPath(otherStateDir) === myStateDir) {
       throw new Error(
         `Refusing deployment: stateDir ${myStateDir} collides with existing Kontrol instance "${otherId}" (${manifestPath}).`,
       );
     }
-    // Only compare systemd unit-name collisions against manifests sharing the
-    // same systemd user unit directory (sibling manifests under the same data
-    // parent, or default dataRoot when targeting the real user systemd dir).
-    const isForeignDefaultRoot =
-      !isDefaultSystemdDir
-      && (resolve(manifestPath) === resolve(baseManifestPath)
-        || resolve(manifestPath).startsWith(`${join(baseDataRoot, "instances")}/`))
-      && !resolve(manifestPath).startsWith(`${dirname(myDataRoot)}/`);
+    const otherEnvFile = other.deploymentIdentity?.environmentFile;
+    if (otherEnvFile && canonicalPath(otherEnvFile) === myEnvFile) {
+      throw new Error(
+        `Refusing deployment: environmentFile ${myEnvFile} collides with existing Kontrol instance "${otherId}" (${manifestPath}).`,
+      );
+    }
+    const otherDataRoot = other.deploymentIdentity?.dataRoot;
+    if (otherDataRoot && canonicalPath(otherDataRoot) === myDataRoot) {
+      throw new Error(
+        `Refusing deployment: dataRoot ${myDataRoot} collides with existing Kontrol instance "${otherId}" (${manifestPath}).`,
+      );
+    }
     if (isForeignDefaultRoot) continue;
+
+    // R22-009: Check configured listening endpoint collisions across co-located instances.
+    const otherPorts = other.deploymentIdentity?.listeningPorts
+      ?? (otherEnvFile ? parseListeningPortsFromEnvFile(otherEnvFile) : []);
+    if (myPorts.length > 0 && otherPorts.length > 0) {
+      const overlap = myPorts.filter((p) => otherPorts.includes(p));
+      if (overlap.length > 0) {
+        throw new Error(
+          `Refusing deployment: listening port(s) ${overlap.join(", ")} collide with existing Kontrol instance "${otherId}" (${manifestPath}).`,
+        );
+      }
+    }
+
     const otherCore = other.deploymentIdentity?.coreServiceName ?? other.serviceName;
     if (otherCore && otherCore === paths.serviceName) {
       throw new Error(
@@ -1338,6 +1488,7 @@ async function activate(paths: ServicePaths, operation: "start" | "stop" | "rest
   requireSystemd(dependencies);
   const installed = readInstalledState(paths);
   if (!installed) throw new Error(`No installed Kontrol service at ${paths.statePath}; run \`kontrol service install\` first.`);
+  assertInstalledOwnershipMatchesPaths(paths, installed, operation);
   await withDeploymentLock(paths, operation, async (_lock, deploymentId) => {
     const record = makeRecord(deploymentId, operation, installed, installed);
     writeDeploymentRecord(paths, record);
@@ -2088,6 +2239,10 @@ export async function recoverDeployment(
     throw new Error(`Deployment transaction journal not found: ${recordPath}`);
   }
   return withDeploymentLock(paths, "recover-deployment", async () => {
+    const installedForOwnership = readInstalledState(paths);
+    if (installedForOwnership) {
+      assertInstalledOwnershipMatchesPaths(paths, installedForOwnership, "recover-deployment");
+    }
     const initial = readJson<DeploymentRecord>(recordPath);
     if (!initial || initial.deploymentId !== safeId) {
       throw new Error(`Deployment journal ${recordPath} is unreadable or does not match deployment ID ${safeId}.`);
@@ -2296,6 +2451,9 @@ async function uninstall(paths: ServicePaths, dependencies: ServiceCommandDepend
   requireSystemd(dependencies);
   await withDeploymentLock(paths, "uninstall", async (_lock, deploymentId) => {
     const installed = readInstalledState(paths);
+    if (installed) {
+      assertInstalledOwnershipMatchesPaths(paths, installed, "uninstall");
+    }
     const targetName = resolveAggregateTargetName(paths);
     const ownedMembers = ownedMemberUnitsFromState(installed, paths.serviceName, resolveInstanceId(paths));
     const record = makeRecord(deploymentId, "uninstall", installed);
@@ -2380,6 +2538,7 @@ export async function recoverTunnel(
   return withDeploymentLock(paths, "recover-tunnel", async (_lock, deploymentId) => {
     const installed = readInstalledState(paths);
     if (!installed) throw new Error("No installed Kontrol service; run `kontrol service install` first.");
+    assertInstalledOwnershipMatchesPaths(paths, installed, "recover-tunnel");
     const record = makeRecord(deploymentId, "recover-tunnel", installed);
     writeDeploymentRecord(paths, record);
     try {

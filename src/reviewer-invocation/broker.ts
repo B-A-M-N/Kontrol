@@ -901,3 +901,178 @@ export function createReviewerInvocationBroker(deps: {
     },
   };
 }
+
+/**
+ * R22-002 & R22-003: Narrow notification-specific dispatch authority for
+ * targeted MCP Events recipient retries. Supports already-`dispatched` and
+ * `accepted` invocations without mutating `reviewer_dispatch_attempts` or
+ * resetting invocation state, while enforcing the full canonical pre-send
+ * authority fence immediately before outbound transmission:
+ *   - Live invocation state (`pending | dispatched | accepted`), route epoch, lifetime
+ *   - Active `review_routes` row matching `routeEpoch` and `enrollmentId`
+ *   - Active enrollment matching `generation` and `credentialGeneration`
+ *   - Live `dispatch_outbox` claim ownership (id, owner, token, non-expired lease)
+ *   - Live subscription (`active`, non-quarantined, unexpired, exact `revision` & `callbackGeneration`)
+ *   - Live recipient delivery (`revision`, `callbackGeneration`)
+ *   - Live recipient & subscription cooldowns (returns `recipient_cooldown_active` + `retryAt`)
+ */
+export function createNotificationDispatchAuthority(input: {
+  db: DatabaseHandle;
+  invocations: ReviewerInvocationStore;
+  invocationId: string;
+  eventId: string;
+  subscriptionId: string;
+  expectedRouteEpoch: number;
+  expectedEnrollmentGeneration?: number;
+  expectedCredentialGeneration?: number;
+  expectedSubscriptionRevision: number;
+  expectedCallbackGeneration: number;
+  expectedDeliveryRevision: number;
+  outboxClaim: { eventId: string; claimOwner: string; claimToken: string };
+  nowProvider?: () => Date;
+}): () => { ok: true } | { ok: false; code: string; reason: string; retryAt?: string } {
+  return () => {
+    const now = input.nowProvider ? input.nowProvider() : new Date();
+    const nowMs = now.getTime();
+
+    // 1. Live invocation state, route epoch, lifetime, and absence of cancellation/supersession
+    const inv = input.invocations.get(input.invocationId);
+    if (!inv) {
+      return { ok: false, code: "invocation_not_found", reason: `Invocation ${input.invocationId} no longer exists.` };
+    }
+    if (inv.transport !== "mcp_events") {
+      return { ok: false, code: "invocation_transport_changed", reason: `Invocation ${inv.id} transport is "${inv.transport}", not "mcp_events".` };
+    }
+    if (!["pending", "dispatched", "accepted"].includes(inv.state)) {
+      return { ok: false, code: "invocation_state_ineligible", reason: `Invocation ${inv.id} is in state "${inv.state}".` };
+    }
+    if (inv.routeEpoch !== input.expectedRouteEpoch) {
+      return { ok: false, code: "route_superseded", reason: `Invocation route epoch changed (${input.expectedRouteEpoch} -> ${inv.routeEpoch}).` };
+    }
+    if (inv.pickupDeadlineAt && nowMs >= Date.parse(inv.pickupDeadlineAt)) {
+      return { ok: false, code: "invocation_expired", reason: "Invocation pickup deadline elapsed." };
+    }
+    if (inv.maxLifetimeAt && nowMs >= Date.parse(inv.maxLifetimeAt)) {
+      return { ok: false, code: "invocation_expired", reason: "Invocation max lifetime elapsed." };
+    }
+
+    // 2. Active route & matching route epoch
+    const routeRow = input.db.sqlite.prepare(
+      "select status, route_epoch as routeEpoch, enrollment_id as enrollmentId from review_routes where id = ? limit 1",
+    ).get(inv.routeId) as { status?: string; routeEpoch?: number; enrollmentId?: string | null } | undefined;
+    if (
+      !routeRow
+      || routeRow.status !== "active"
+      || routeRow.routeEpoch !== inv.routeEpoch
+      || (inv.enrollmentId && routeRow.enrollmentId !== inv.enrollmentId)
+    ) {
+      return { ok: false, code: "route_superseded", reason: `Route ${inv.routeId} is no longer active at epoch ${inv.routeEpoch}.` };
+    }
+
+    // 3. Active enrollment & matching generation / credential generation
+    if (inv.enrollmentId) {
+      const enrRow = input.db.sqlite.prepare(
+        "select status, generation, credential_generation as credentialGeneration, expires_at as expiresAt from external_reviewer_enrollments where id = ? limit 1",
+      ).get(inv.enrollmentId) as {
+        status?: string;
+        generation?: number;
+        credentialGeneration?: number;
+        expiresAt?: string | null;
+      } | undefined;
+      if (
+        !enrRow
+        || enrRow.status !== "active"
+        || (enrRow.expiresAt && nowMs >= Date.parse(enrRow.expiresAt))
+        || (input.expectedEnrollmentGeneration !== undefined && enrRow.generation !== input.expectedEnrollmentGeneration)
+        || (input.expectedCredentialGeneration !== undefined && enrRow.credentialGeneration !== input.expectedCredentialGeneration)
+      ) {
+        return { ok: false, code: "enrollment_authority_changed", reason: `Enrollment ${inv.enrollmentId} is inactive or rotated.` };
+      }
+    }
+
+    // 4. Live outbox claim ownership
+    const outboxRow = input.db.sqlite.prepare(
+      "select status, claimed_by as claimOwner, claim_token as claimToken, claim_expires_at as leaseExpiresAt from dispatch_outbox where id = ? limit 1",
+    ).get(input.outboxClaim.eventId) as {
+      status?: string;
+      claimOwner?: string | null;
+      claimToken?: string | null;
+      leaseExpiresAt?: string | null;
+    } | undefined;
+    if (
+      !outboxRow
+      || outboxRow.status !== "claimed"
+      || outboxRow.claimOwner !== input.outboxClaim.claimOwner
+      || outboxRow.claimToken !== input.outboxClaim.claimToken
+      || (outboxRow.leaseExpiresAt && nowMs >= Date.parse(outboxRow.leaseExpiresAt))
+    ) {
+      return { ok: false, code: "outbox_claim_lost", reason: `Outbox claim ${input.outboxClaim.eventId} is no longer held by this worker.` };
+    }
+
+    // 5. Live subscription revision, callback generation, health, and cooldown
+    const subRow = input.db.sqlite.prepare(`
+      select status, health, revision, callback_generation as callbackGeneration,
+             expires_at as expiresAt, retry_eligible_at as retryEligibleAt
+        from reviewer_event_subscriptions
+       where id = ? limit 1
+    `).get(input.subscriptionId) as {
+      status?: string;
+      health?: string;
+      revision?: number;
+      callbackGeneration?: number;
+      expiresAt?: string;
+      retryEligibleAt?: string | null;
+    } | undefined;
+    if (
+      !subRow
+      || subRow.status !== "active"
+      || subRow.health === "quarantined"
+      || (subRow.expiresAt && nowMs >= Date.parse(subRow.expiresAt))
+    ) {
+      return { ok: false, code: "subscription_ineligible", reason: `Subscription ${input.subscriptionId} is inactive, expired, or quarantined.` };
+    }
+    if (subRow.revision !== input.expectedSubscriptionRevision) {
+      return { ok: false, code: "subscription_revision_changed", reason: `Subscription ${input.subscriptionId} revision changed (${input.expectedSubscriptionRevision} -> ${subRow.revision}).` };
+    }
+    if (subRow.callbackGeneration !== input.expectedCallbackGeneration) {
+      return { ok: false, code: "callback_generation_superseded", reason: `Subscription ${input.subscriptionId} callbackGeneration changed (${input.expectedCallbackGeneration} -> ${subRow.callbackGeneration}).` };
+    }
+
+    // 6. Live recipient delivery revision & callback generation
+    const dlvRow = input.db.sqlite.prepare(`
+      select state, revision, callback_generation as callbackGeneration, next_eligible_at as nextEligibleAt
+        from reviewer_event_deliveries
+       where invocation_id = ? and subscription_id = ? and event_id = ?
+       limit 1
+    `).get(input.invocationId, input.subscriptionId, input.eventId) as {
+      state?: string;
+      revision?: number;
+      callbackGeneration?: number;
+      nextEligibleAt?: string | null;
+    } | undefined;
+    if (!dlvRow || dlvRow.state !== "failed" || dlvRow.revision !== input.expectedDeliveryRevision) {
+      return { ok: false, code: "recipient_dispatch_fence_changed", reason: `Recipient delivery state/revision changed before transmission.` };
+    }
+    if (dlvRow.callbackGeneration !== input.expectedCallbackGeneration) {
+      return { ok: false, code: "callback_generation_superseded", reason: `Recipient delivery callbackGeneration does not match obligation.` };
+    }
+
+    // 7. R22-003: Revalidate BOTH recipient and subscription cooldowns immediately before send
+    const subRetryMs = subRow.retryEligibleAt ? Date.parse(subRow.retryEligibleAt) : NaN;
+    const dlvRetryMs = dlvRow.nextEligibleAt ? Date.parse(dlvRow.nextEligibleAt) : NaN;
+    const latestCooldownMs = Math.max(
+      Number.isFinite(subRetryMs) ? subRetryMs : -Infinity,
+      Number.isFinite(dlvRetryMs) ? dlvRetryMs : -Infinity,
+    );
+    if (Number.isFinite(latestCooldownMs) && latestCooldownMs > nowMs) {
+      return {
+        ok: false,
+        code: "recipient_cooldown_active",
+        reason: `Cooldown active until ${new Date(latestCooldownMs).toISOString()}.`,
+        retryAt: new Date(latestCooldownMs).toISOString(),
+      };
+    }
+
+    return { ok: true };
+  };
+}

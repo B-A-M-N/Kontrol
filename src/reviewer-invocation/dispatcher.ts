@@ -15,7 +15,10 @@ import type { ServerConfig } from "../config.js";
 import type { DatabaseHandle } from "../db/client.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import type { EventStore } from "../event-log.js";
-import { createReviewerInvocationBroker } from "./broker.js";
+import {
+  createNotificationDispatchAuthority,
+  createReviewerInvocationBroker,
+} from "./broker.js";
 import { ExternalReviewerEnrollmentStore } from "./enrollment-store.js";
 import {
   ReviewerEventSubscriptionStore,
@@ -305,24 +308,28 @@ export function createReviewerInvocationDispatcher(deps: {
           reportError(recoveryError);
         }
       }
-      // R21-002 & R21-004: Atomically consume due actionable recipient retry
-      // deadlines (and clear stale non-actionable deadlines on terminal
-      // invocations or retired/quarantined subs) into narrow per-recipient
-      // retry obligations on the existing outbox.
-      const dueRecipientRetries = subscriptions.consumeDueRecipientRetries(now);
-      for (const obligation of dueRecipientRetries) {
-        deps.outbox.enqueue({
-          eventType: "reviewer.event_recipient.retry",
-          aggregateId: `${obligation.invocationId}:${obligation.subscriptionId}`,
-          aggregateRevision: obligation.expectedDeliveryRevision,
-          payload: {
-            invocationId: obligation.invocationId,
-            eventId: obligation.eventId,
-            subscriptionId: obligation.subscriptionId,
-            expectedDeliveryRevision: obligation.expectedDeliveryRevision,
-          },
-        });
-      }
+      // R22-001: Atomically consume due actionable recipient retry deadlines AND
+      // enqueue their durable `reviewer.event_recipient.retry` outbox obligations
+      // in the SAME SQLite transaction (if enqueue fails, deadline consumption
+      // rolls back so no retry work can be lost).
+      subscriptions.consumeDueRecipientRetries({
+        now,
+        enqueueRecipientRetry: (obligation) => {
+          deps.outbox.enqueue({
+            eventType: "reviewer.event_recipient.retry",
+            aggregateId: `${obligation.invocationId}:${obligation.subscriptionId}`,
+            aggregateRevision: obligation.expectedDeliveryRevision,
+            payload: {
+              deliveryId: obligation.deliveryId,
+              invocationId: obligation.invocationId,
+              eventId: obligation.eventId,
+              subscriptionId: obligation.subscriptionId,
+              expectedDeliveryRevision: obligation.expectedDeliveryRevision,
+              expectedCallbackGeneration: obligation.expectedCallbackGeneration,
+            },
+          });
+        },
+      });
     } catch (error) {
       reportError(error);
     }
@@ -333,16 +340,18 @@ export function createReviewerInvocationDispatcher(deps: {
       if (!item || !item.claimToken) break;
       const claim = { eventId: item.id, claimOwner: workerId, claimToken: item.claimToken };
 
-      // R21-003 & R21-004: Narrow targeted recipient retry obligation.
-      // Works when invocation is already `dispatched` or `accepted` without
-      // resetting the invocation to `pending` and without touching siblings!
+      // R21-003/004 & R22-002/003/004/006: Narrow targeted recipient retry obligation.
+      // Uses canonical notification dispatch authority, enforces callback generation
+      // and live cooldowns, and never resets the invocation to `pending`.
       if (item.eventType === "reviewer.event_recipient.retry") {
         try {
           const payload = (item.payload ?? {}) as {
+            deliveryId?: string;
             invocationId?: string;
             eventId?: string;
             subscriptionId?: string;
             expectedDeliveryRevision?: number;
+            expectedCallbackGeneration?: number;
           };
           const invId = typeof payload.invocationId === "string" ? payload.invocationId.trim() : "";
           const subId = typeof payload.subscriptionId === "string" ? payload.subscriptionId.trim() : "";
@@ -374,16 +383,91 @@ export function createReviewerInvocationDispatcher(deps: {
             continue;
           }
 
-          // Validate live route epoch and enrollment authority before sending!
-          const routeRow = deps.db.sqlite.prepare(
-            "select status, route_epoch as routeEpoch, enrollment_id as enrollmentId from review_routes where id = ? limit 1",
-          ).get(inv.routeId) as { status?: string; routeEpoch?: number; enrollmentId?: string | null } | undefined;
-          if (
-            !routeRow
-            || routeRow.status !== "active"
-            || routeRow.routeEpoch !== inv.routeEpoch
-            || (inv.enrollmentId && routeRow.enrollmentId !== inv.enrollmentId)
-          ) {
+          const currentDelivery = subscriptions.getRecipientDispatchState(inv.id, sub.id, eventId);
+          const expectedCallbackGen = typeof payload.expectedCallbackGeneration === "number"
+            ? payload.expectedCallbackGeneration
+            : (currentDelivery?.callbackGeneration ?? sub.callbackGeneration);
+
+          // R22-006: Never silently migrate an old retry obligation across callback generations.
+          if (sub.callbackGeneration !== expectedCallbackGen || (currentDelivery && currentDelivery.callbackGeneration !== expectedCallbackGen)) {
+            deps.outbox.markCompleted(claim);
+            processed++;
+            continue;
+          }
+
+          // Compute effective remaining lifetime ceiling for cooldown bounding.
+          const lifetimeCeilings = [
+            inv.pickupDeadlineAt ? Date.parse(inv.pickupDeadlineAt) : Infinity,
+            inv.maxLifetimeAt ? Date.parse(inv.maxLifetimeAt) : Infinity,
+          ].filter((t) => Number.isFinite(t));
+          const effectiveLifetimeMs = lifetimeCeilings.length > 0 ? Math.min(...lifetimeCeilings) : Infinity;
+
+          // R22-003: Check BOTH subscription and recipient cooldowns BEFORE sending.
+          // If a new cooldown was imposed after this obligation was queued, reschedule
+          // the exact durable retry deadline (bounded by invocation lifetime) instead
+          // of bypassing cooldown or dropping the obligation.
+          const subCooldownMs = sub.health.retryEligibleAt ? Date.parse(sub.health.retryEligibleAt) : NaN;
+          const dlvCooldownMs = currentDelivery?.nextEligibleAt ? Date.parse(currentDelivery.nextEligibleAt) : NaN;
+          const activeCooldownMs = Math.max(
+            Number.isFinite(subCooldownMs) ? subCooldownMs : -Infinity,
+            Number.isFinite(dlvCooldownMs) ? dlvCooldownMs : -Infinity,
+          );
+          if (Number.isFinite(activeCooldownMs) && activeCooldownMs > now.getTime()) {
+            if (activeCooldownMs < effectiveLifetimeMs) {
+              subscriptions.rescheduleRecipientRetry({
+                invocationId: inv.id,
+                subscriptionId: sub.id,
+                eventId,
+                expectedRevision: expectedRev,
+                expectedCallbackGeneration: expectedCallbackGen,
+                retryAt: new Date(activeCooldownMs).toISOString(),
+                reason: "Deferred due to active subscription/recipient cooldown.",
+                now,
+              });
+              scheduleNextDeadline(Math.max(100, activeCooldownMs - now.getTime()), now);
+            }
+            deps.outbox.markCompleted(claim);
+            processed++;
+            continue;
+          }
+
+          // Load live enrollment generation + credential generation for canonical authority fencing.
+          const enr = inv.enrollmentId ? enrollments.get(inv.enrollmentId) : undefined;
+          const revalidateAuthority = createNotificationDispatchAuthority({
+            db: deps.db,
+            invocations,
+            invocationId: inv.id,
+            eventId,
+            subscriptionId: sub.id,
+            expectedRouteEpoch: inv.routeEpoch,
+            expectedEnrollmentGeneration: enr?.generation,
+            expectedCredentialGeneration: enr?.credentialGeneration,
+            expectedSubscriptionRevision: sub.revision,
+            expectedCallbackGeneration: expectedCallbackGen,
+            expectedDeliveryRevision: expectedRev,
+            outboxClaim: claim,
+            nowProvider: () => now,
+          });
+
+          // Initial authority check before constructing network request
+          const preAuth = revalidateAuthority();
+          if (!preAuth.ok) {
+            if (preAuth.code === "recipient_cooldown_active" && preAuth.retryAt) {
+              const retryMs = Date.parse(preAuth.retryAt);
+              if (Number.isFinite(retryMs) && retryMs < effectiveLifetimeMs) {
+                subscriptions.rescheduleRecipientRetry({
+                  invocationId: inv.id,
+                  subscriptionId: sub.id,
+                  eventId,
+                  expectedRevision: expectedRev,
+                  expectedCallbackGeneration: expectedCallbackGen,
+                  retryAt: preAuth.retryAt,
+                  reason: preAuth.reason,
+                  now,
+                });
+                scheduleNextDeadline(Math.max(100, retryMs - now.getTime()), now);
+              }
+            }
             deps.outbox.markCompleted(claim);
             processed++;
             continue;
@@ -399,6 +483,14 @@ export function createReviewerInvocationDispatcher(deps: {
             body,
             timestamp: now.toISOString(),
             expectation: { kind: "existing", revision: expectedRev, expectedState: "failed" },
+            expectedCallbackGeneration: expectedCallbackGen,
+            requireAuthorityContext: true,
+            context: {
+              attemptId: `rcpt_${item.id}`,
+              attemptNumber: (currentDelivery?.attemptCount ?? 0) + 1,
+              dispatchIdempotencyKey: `rcpt_${inv.id}_${sub.id}_${expectedRev}`,
+              revalidateAuthority,
+            },
             fetchImpl: deps.fetchImpl,
           });
           processed++;
@@ -410,10 +502,51 @@ export function createReviewerInvocationDispatcher(deps: {
               detail: `Targeted recipient recovery succeeded for subscription ${sub.id}.`,
             }, now);
           }
-          // Always complete the consumed outbox obligation: if it failed retryably
-          // again, deliverSingleMcpEventRecipient persisted a fresh `nextEligibleAt`
-          // which `scheduleNextDeadline` will pick up at the right time.
-          deps.outbox.markCompleted(claim);
+
+          // R22-003: If a cooldown was imposed between initial check and beforeSend,
+          // reschedule the exact durable obligation before completing this outbox item.
+          if (result.kind === "cooldown_deferred" && result.retryAt) {
+            const retryMs = Date.parse(result.retryAt);
+            if (Number.isFinite(retryMs) && retryMs < effectiveLifetimeMs) {
+              subscriptions.rescheduleRecipientRetry({
+                invocationId: inv.id,
+                subscriptionId: sub.id,
+                eventId,
+                expectedRevision: expectedRev,
+                expectedCallbackGeneration: expectedCallbackGen,
+                retryAt: result.retryAt,
+                reason: result.reason,
+                now,
+              });
+              scheduleNextDeadline(Math.max(100, retryMs - now.getTime()), now);
+            }
+            deps.outbox.markCompleted(claim);
+            continue;
+          }
+
+          // R22-004: Before completing the consumed outbox obligation, verify it
+          // reached a terminal state, explicit configuration blocker, obsolete/fenced
+          // authority, OR a retryable failure WITH a persisted future retryAt!
+          const hasValidDisposition =
+            result.kind === "accepted"
+            || result.kind === "failed_quarantined"
+            || result.kind === "failed_terminal"
+            || result.kind === "blocked_configuration"
+            || result.kind === "uncertain"
+            || result.kind === "fence_changed"
+            || result.kind === "invocation_authority_error"
+            || result.kind === "sub_pre_send_error"
+            || (result.kind === "failed_retryable" && Boolean(result.retryAt));
+          if (hasValidDisposition) {
+            deps.outbox.markCompleted(claim);
+          } else {
+            deps.outbox.markFailed(
+              claim,
+              `Recipient retry returned retryable disposition without durable retryAt (kind=${result.kind}, code=${result.code ?? "none"}).`,
+              15_000,
+            );
+            scheduleNextDeadline(15_000, now);
+          }
         } catch (error) {
           reportError(error);
           deps.outbox.markFailed(claim, error instanceof Error ? error.message : String(error), 15_000);

@@ -414,6 +414,7 @@ async function main() {
       `).run(unrelatedAttemptId, inv.id, t1.toISOString(), t1.toISOString());
 
       failA = false;
+      const curStateA = subs.getRecipientDispatchState(inv.id, subA.subscription.id, eventId)!;
       const reconA = reconcileEventRecipient({
         db,
         stateDir,
@@ -421,6 +422,9 @@ async function main() {
         eventStore,
         invocationId: inv.id,
         subscriptionId: subA.subscription.id,
+        eventId,
+        deliveryId: curStateA.deliveryId,
+        expectedRevision: curStateA.revision,
         actorPrincipalId: "owner-r21",
         actorKind: "operator",
         action: "retry_verified_absent",

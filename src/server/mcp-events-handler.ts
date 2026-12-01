@@ -232,6 +232,9 @@ export async function maybeHandleMcpEventsRpc(input: {
     const eventId = typeof params.eventId === "string" ? params.eventId.trim() : undefined;
     const deliveryId = typeof params.deliveryId === "string" ? params.deliveryId.trim() : undefined;
     const expectedRevision = typeof params.expectedRevision === "number" ? params.expectedRevision : undefined;
+    const expectedSubscriptionRevision = typeof params.expectedSubscriptionRevision === "number"
+      ? params.expectedSubscriptionRevision
+      : undefined;
     const action = typeof params.action === "string" ? params.action.trim() as RecipientRecoveryAction : undefined;
     const receiverObservedAt = typeof params.receiverObservedAt === "string" ? params.receiverObservedAt.trim() : undefined;
     const note = typeof params.note === "string" ? params.note.trim() : undefined;
@@ -256,6 +259,7 @@ export async function maybeHandleMcpEventsRpc(input: {
       eventId,
       deliveryId,
       expectedRevision,
+      expectedSubscriptionRevision,
       actorPrincipalId: principalId,
       actorKind: "reviewer_installation",
       connectorIdentity,
@@ -265,10 +269,25 @@ export async function maybeHandleMcpEventsRpc(input: {
       note,
     });
     if (!reconciled.ok) {
-      res.status(403).json({
+      const isConflict =
+        reconciled.code === "delivery_state_conflict"
+        || reconciled.code === "subscription_state_conflict"
+        || reconciled.code === "delivery_id_mismatch";
+      const isBadRequest =
+        reconciled.code === "delivery_identity_required"
+        || reconciled.code === "expected_revision_required"
+        || reconciled.code === "subscription_revision_required";
+      res.status(isConflict ? 409 : isBadRequest ? 400 : 403).json({
         jsonrpc: "2.0",
         id,
-        error: { code: -32003, message: reconciled.message },
+        error: {
+          code: isBadRequest ? -32602 : -32003,
+          message: reconciled.message,
+          data: {
+            code: reconciled.code,
+            ...(reconciled.currentProjection ? { currentProjection: reconciled.currentProjection } : {}),
+          },
+        },
       });
       return true;
     }

@@ -255,11 +255,15 @@ try {
     assert.equal(hitsB, 1, "uncertain subscriber B MUST NOT be blindly resent before reconciliation");
 
     // K20-OBS-2.7: After recipient B is reconciled as not delivered, retry delivers ONLY to B!
+    const curStateB = subscriptions.getRecipientDispatchState(evInv.id, subB.subscription.id, `evt_${evInv.id}_e${evInv.routeEpoch}`)!;
     const reconB = reconcileEventRecipient({
       db,
       stateDir,
       invocationId: evInv.id,
       subscriptionId: subB.subscription.id,
+      eventId: `evt_${evInv.id}_e${evInv.routeEpoch}`,
+      deliveryId: curStateB.deliveryId,
+      expectedRevision: curStateB.revision,
       actorPrincipalId: "rev-ev-1",
       actorKind: "reviewer_installation",
       connectorIdentity: "chatgpt-events-1",

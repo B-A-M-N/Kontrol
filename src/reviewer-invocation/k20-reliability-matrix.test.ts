@@ -585,10 +585,12 @@ try {
     assert.equal(dNew.status, "failed");
 
     // Retiring the subscription via reconcileEventRecipient ALSO preserves historical uncertainty!
+    const currentStaleSub = subscriptions.getSubscription(subStale.subscription.id)!;
     const retired = reconcileEventRecipient({
       db,
       stateDir,
       subscriptionId: subStale.subscription.id,
+      expectedSubscriptionRevision: currentStaleSub.revision,
       actorPrincipalId: "rev-k20",
       actorKind: "reviewer_installation",
       connectorIdentity: "conn-k20",

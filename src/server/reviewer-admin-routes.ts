@@ -23,10 +23,17 @@ import {
 import { approvalPresentationProjection } from "../policy/reviewer-authority.js";
 import { providePolicyApprovalAuthority } from "../policy/approval-authority.js";
 import type { PolicyToolConfig } from "../policy/types.js";
+import type { DispatchOutbox } from "../dispatch-outbox.js";
+import type { EventStore } from "../event-log.js";
+import { reconcileEventRecipient, type RecipientRecoveryAction } from "../reviewer-invocation/recovery.js";
 
 export interface ReviewerAdminRoutesDeps {
   db: DatabaseHandle;
   config: Pick<ServerConfig, "stateDir" | "tunnelReviewerSecret" | "authMode">;
+  outbox?: Pick<DispatchOutbox, "enqueue">;
+  outboxRef?: { current?: Pick<DispatchOutbox, "enqueue"> };
+  eventStore?: Pick<EventStore, "appendEvent">;
+  eventStoreRef?: { current?: Pick<EventStore, "appendEvent"> };
   /**
    * K20-R2: the CURRENT candidate build identity. Promotion binds to it and
    * admission invalidates on drift; undefined leaves the build check relaxed.
@@ -793,5 +800,131 @@ export function mountProviderInstallationAdminRoutes(app: Express, deps: Reviewe
     } catch (error) {
       res.status(500).json({ ok: false, code: "revocation_failed", message: error instanceof Error ? error.message : String(error) });
     }
+  });
+
+  // R22-008: Authenticated owner administration interface for inspecting
+  // degraded/uncertain MCP Events recipient deliveries and authorizing
+  // operator-only `retry_verified_absent` / recipient reconciliation.
+  app.get("/api/owner/reviewer-events/deliveries", async (req: Request, res: Response) => {
+    const auth = await owner(req, res);
+    if (!auth) return;
+    try {
+      const invocationId = typeof req.query.invocationId === "string" ? req.query.invocationId.trim() : "";
+      const subscriptionId = typeof req.query.subscriptionId === "string" ? req.query.subscriptionId.trim() : "";
+      const state = typeof req.query.state === "string" ? req.query.state.trim() : "";
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (invocationId) {
+        clauses.push("d.invocation_id = ?");
+        params.push(invocationId);
+      }
+      if (subscriptionId) {
+        clauses.push("d.subscription_id = ?");
+        params.push(subscriptionId);
+      }
+      if (state) {
+        clauses.push("d.state = ?");
+        params.push(state);
+      }
+      const whereSql = clauses.length > 0 ? `where ${clauses.join(" and ")}` : "";
+      const deliveries = deps.db.sqlite.prepare(`
+        select d.id as deliveryId,
+               d.invocation_id as invocationId,
+               d.subscription_id as subscriptionId,
+               d.event_id as eventId,
+               d.event_type as eventType,
+               d.state as state,
+               d.revision as revision,
+               d.callback_generation as callbackGeneration,
+               d.delivery_evidence_class as deliveryEvidenceClass,
+               d.attempts as attemptCount,
+               d.http_status as httpStatus,
+               d.error_code as errorCode,
+               d.error_reason as errorReason,
+               d.next_eligible_at as nextEligibleAt,
+               d.send_boundary_at as sendBoundaryAt,
+               d.accepted_at as acceptedAt,
+               d.receiver_observed_at as receiverObservedAt,
+               d.reconciled_at as reconciledAt,
+               d.reconciled_by as reconciledBy,
+               d.reconciliation_action as reconciliationAction,
+               s.revision as subscriptionRevision,
+               s.callback_generation as subscriptionCallbackGeneration,
+               s.health as subscriptionHealth,
+               s.status as subscriptionStatus
+          from reviewer_event_deliveries d
+          left join reviewer_event_subscriptions s on s.id = d.subscription_id
+         ${whereSql}
+         order by d.updated_at desc
+         limit 100
+      `).all(...params);
+      res.setHeader("Cache-Control", "no-store").status(200).json({ ok: true, deliveries });
+    } catch (error) {
+      res.status(500).json({ ok: false, code: "delivery_inspection_failed", message: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.post("/api/owner/reviewer-events/reconcile", adminJson, async (req: Request, res: Response) => {
+    const auth = await owner(req, res);
+    if (!auth) return;
+    const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, unknown>;
+    const subscriptionId = typeof body.subscriptionId === "string" ? body.subscriptionId.trim() : "";
+    const invocationId = typeof body.invocationId === "string" ? body.invocationId.trim() : undefined;
+    const eventId = typeof body.eventId === "string" ? body.eventId.trim() : undefined;
+    const deliveryId = typeof body.deliveryId === "string" ? body.deliveryId.trim() : undefined;
+    const expectedRevision = typeof body.expectedRevision === "number" ? body.expectedRevision : undefined;
+    const expectedSubscriptionRevision = typeof body.expectedSubscriptionRevision === "number"
+      ? body.expectedSubscriptionRevision
+      : undefined;
+    const action = typeof body.action === "string" ? body.action.trim() as RecipientRecoveryAction : ("" as RecipientRecoveryAction);
+    const receiverObservedAt = typeof body.receiverObservedAt === "string" ? body.receiverObservedAt.trim() : undefined;
+    const note = typeof body.note === "string" ? body.note.trim() : undefined;
+
+    if (!subscriptionId || !action) {
+      res.status(400).json({
+        ok: false,
+        code: "invalid_request",
+        message: "subscriptionId and action are required.",
+      });
+      return;
+    }
+
+    const result = reconcileEventRecipient({
+      db: deps.db,
+      stateDir: deps.config.stateDir,
+      outbox: deps.outbox ?? deps.outboxRef?.current,
+      eventStore: deps.eventStore ?? deps.eventStoreRef?.current,
+      invocationId,
+      subscriptionId,
+      eventId,
+      deliveryId,
+      expectedRevision,
+      expectedSubscriptionRevision,
+      actorPrincipalId: auth.principalId,
+      actorKind: "operator",
+      globalRecoveryCapability: true,
+      action,
+      receiverObservedAt,
+      note,
+    });
+    if (!result.ok) {
+      const isConflict =
+        result.code === "delivery_state_conflict"
+        || result.code === "subscription_state_conflict"
+        || result.code === "delivery_id_mismatch";
+      const isBadRequest =
+        result.code === "invalid_reconciliation_action"
+        || result.code === "delivery_identity_required"
+        || result.code === "expected_revision_required"
+        || result.code === "subscription_revision_required";
+      const isNotFound =
+        result.code === "subscription_not_found"
+        || result.code === "invocation_not_found"
+        || result.code === "recipient_delivery_not_found";
+      const status = isConflict ? 409 : isBadRequest ? 400 : isNotFound ? 404 : 403;
+      res.setHeader("Cache-Control", "no-store").status(status).json(result);
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store").status(200).json(result);
   });
 }

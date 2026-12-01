@@ -442,11 +442,16 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       return undefined;
     },
   });
-  // K20-R2: owner administration for provider installation promotion/revocation.
+  const ownerOutboxRef: { current?: Pick<ReturnType<typeof createDispatchOutbox>, "enqueue"> } = {};
+  const ownerEventStoreRef: { current?: Pick<ReturnType<typeof createEventStore>, "appendEvent"> } = {};
+  // K20-R2 & R22-008: owner administration for provider installation promotion/revocation
+  // and MCP Events recipient delivery inspection / operator targeted retry recovery.
   mountProviderInstallationAdminRoutes(app, {
     db,
     config,
     currentBuildId: mountedBuildId,
+    outboxRef: ownerOutboxRef,
+    eventStoreRef: ownerEventStoreRef,
     authenticateOwner: async (req) => {
       const authHeader = req.header("authorization")?.trim() ?? "";
       if (!authHeader.startsWith("Bearer ")) return undefined;
@@ -700,6 +705,8 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   const eventStore = createEventStore(db, recordPhaseTiming);
   const continuationManager = createContinuationManager(db);
   const dispatchOutbox = createDispatchOutbox(db);
+  ownerEventStoreRef.current = eventStore;
+  ownerOutboxRef.current = dispatchOutbox;
   const scheduledJobs = createScheduledJobStore(db, dispatchOutbox);
   // Single authoritative runtime WebUI provider registry shared across browser
   // control, route validation, Project service, bootstrap, readiness, and bridge.

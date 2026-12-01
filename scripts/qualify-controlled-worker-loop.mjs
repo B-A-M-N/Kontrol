@@ -29,20 +29,22 @@
  * public-origin external-host qualification.)
  *
  * Usage:
- *   node --import tsx scripts/qualify-controlled-worker-loop.mjs [--json] [--output <path>]
+ *   node --import tsx scripts/qualify-controlled-worker-loop.mjs [--candidate <artifactDir>] [--json] [--output <path>]
  */
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createNetServer } from "node:net";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { createAgentRegistryManager } from "../src/acp-registry.js";
 import { loadConfig } from "../src/config.js";
 import { openDatabase } from "../src/db/client.js";
 import { createServer } from "../src/server.js";
+import { assertArtifactContent } from "../src/release-integrity.js";
 import { ExternalReviewerEnrollmentStore } from "../src/reviewer-invocation/enrollment-store.js";
 import { createReviewerInvocationDispatcher } from "../src/reviewer-invocation/dispatcher.js";
 import { ReviewerInvocationStore } from "../src/reviewer-invocation/invocation-store.js";
@@ -244,13 +246,36 @@ server.listen(0, "127.0.0.1", () => {
 });
 `;
 
+async function allocateFreePort() {
+  return await new Promise((resolvePort, rejectPort) => {
+    const s = createNetServer();
+    s.once("error", rejectPort);
+    s.listen(0, "127.0.0.1", () => {
+      const addr = s.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      s.close(() => resolvePort(port));
+    });
+  });
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const jsonOnly = args.includes("--json");
   const outIdx = args.indexOf("--output");
   const outputPath = outIdx >= 0 ? args[outIdx + 1] : undefined;
+  const candIdx = args.indexOf("--candidate");
+  const candidateDir = candIdx >= 0 ? args[candIdx + 1] : undefined;
+  const artifactPath = candidateDir ? resolve(candidateDir) : undefined;
+  let buildMeta;
+  if (artifactPath) {
+    assert.ok(existsSync(join(artifactPath, "cli.js")), `Candidate missing cli.js: ${artifactPath}`);
+    assert.ok(existsSync(join(artifactPath, "build-meta.json")), `Candidate missing build-meta.json: ${artifactPath}`);
+    assertArtifactContent(artifactPath);
+    buildMeta = JSON.parse(readFileSync(join(artifactPath, "build-meta.json"), "utf8"));
+  }
 
-  const runId = `r21wrk_${randomUUID().slice(0, 12)}`;
+  const runId = `r22wrk_${randomUUID().slice(0, 12)}`;
+  const deploymentId = `dep_${runId}`;
   const tmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
   const stateDir = join(tmpRoot, "state");
   const repoDir = join(tmpRoot, "workspace");
@@ -330,50 +355,125 @@ async function main() {
   let runtime;
   let ownerHttp;
   let publicHttp;
+  let candidateChild;
   let dispatcher;
   let workerChild;
   let db;
+  let measuredBuildId = "source";
+  let measuredCandidateContentSha256 = "source";
+  let measuredSchemaVersion = 0;
   try {
-    const ownerToken = `r21-owner-${randomUUID()}`;
-    const agentSecret = `r21-agent-${randomUUID()}`;
-    const config = loadConfig({
-      KONTROL_ALLOWED_ROOTS: repoDir,
-      KONTROL_STATE_DIR: stateDir,
-      KONTROL_AUTH_MODE: "tunnel",
-      KONTROL_PUBLIC_BASE_URL: "https://kontrol.r21.local",
-      HOST: "127.0.0.1",
-      PORT: "17998",
-      KONTROL_PUBLIC_MCP_ENABLED: "1",
-      KONTROL_PUBLIC_MCP_BIND_HOST: "127.0.0.1",
-      KONTROL_PUBLIC_MCP_PORT: "17999",
-      KONTROL_ALLOWED_HOSTS: "127.0.0.1,localhost",
-      KONTROL_TUNNEL_SECRET: `r21-tunnel-client-${randomUUID()}`,
-      KONTROL_TUNNEL_REVIEWER_SECRET: ownerToken,
-      KONTROL_OAUTH_OWNER_TOKEN: `r21-oauth-owner-${randomUUID()}`,
-      KONTROL_OAUTH_SCOPES: "kontrol,kontrol:external_reviewer",
-      KONTROL_OAUTH_ALLOWED_REDIRECT_HOSTS: "127.0.0.1",
-      KONTROL_POLICY_MODE: "allow",
-      KONTROL_ACP_AGENT_SECRET: agentSecret,
-      KONTROL_ACP_REVIEWER_SECRET: ownerToken,
-      KONTROL_ACP_ADAPTER_SECRET: `r21-adapter-${randomUUID()}`,
-      KONTROL_TOOL_MODE: "full",
-      KONTROL_WEBHOOK_ALLOWED_HOSTS: `127.0.0.1:${cbPort}`,
-      KONTROL_LOGGING_LEVEL: "error",
-    });
-    runtime = await createServer(config);
-    ownerHttp = await new Promise((resolve) => {
-      const s = runtime.app.listen(0, "127.0.0.1", () => resolve(s));
-    });
-    publicHttp = await new Promise((resolve) => {
-      const s = runtime.publicApp.listen(0, "127.0.0.1", () => resolve(s));
-    });
-    const ownerPort = ownerHttp.address().port;
-    const publicPort = publicHttp.address().port;
+    const ownerToken = `r22-owner-${randomUUID()}`;
+    const agentSecret = `r22-agent-${randomUUID()}`;
+    const oauthOwnerToken = `r22-oauth-owner-${randomUUID()}`;
+    let ownerPort;
+    let publicPort;
+
+    if (artifactPath && buildMeta) {
+      ownerPort = await allocateFreePort();
+      publicPort = await allocateFreePort();
+      candidateChild = spawn(process.execPath, [join(artifactPath, "cli.js"), "serve"], {
+        cwd: tmpRoot,
+        env: {
+          ...process.env,
+          HOME: tmpRoot,
+          KONTROL_HOME: join(tmpRoot, ".kontrol"),
+          KONTROL_ALLOWED_ROOTS: repoDir,
+          KONTROL_STATE_DIR: stateDir,
+          KONTROL_AUTH_MODE: "tunnel",
+          KONTROL_PUBLIC_BASE_URL: "https://kontrol.r22cand.local",
+          HOST: "127.0.0.1",
+          PORT: String(ownerPort),
+          KONTROL_PUBLIC_MCP_ENABLED: "1",
+          KONTROL_PUBLIC_MCP_BIND_HOST: "127.0.0.1",
+          KONTROL_PUBLIC_MCP_PORT: String(publicPort),
+          KONTROL_ALLOWED_HOSTS: "127.0.0.1,localhost",
+          KONTROL_TUNNEL_SECRET: `r22-tunnel-client-${randomUUID()}`,
+          KONTROL_TUNNEL_REVIEWER_SECRET: ownerToken,
+          KONTROL_OAUTH_OWNER_TOKEN: oauthOwnerToken,
+          KONTROL_OAUTH_SCOPES: "kontrol,kontrol:external_reviewer",
+          KONTROL_OAUTH_ALLOWED_REDIRECT_HOSTS: "127.0.0.1",
+          KONTROL_POLICY_MODE: "allow",
+          KONTROL_ACP_AGENT_SECRET: agentSecret,
+          KONTROL_ACP_REVIEWER_SECRET: ownerToken,
+          KONTROL_ACP_ADAPTER_SECRET: `r22-adapter-${randomUUID()}`,
+          KONTROL_TOOL_MODE: "full",
+          KONTROL_WEBHOOK_ALLOWED_HOSTS: `127.0.0.1:${cbPort}`,
+          KONTROL_QUALIFICATION_PROFILE: "isolated_qualification",
+          KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP: "1",
+          KONTROL_ARTIFACT_PATH: artifactPath,
+          KONTROL_EXPECTED_BUILD_ID: buildMeta.buildId,
+          KONTROL_LOGGING_LEVEL: "error",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const readyRes = await waitFor(async () => {
+        try {
+          const r = await fetch(`http://127.0.0.1:${ownerPort}/core-readyz`);
+          if (r.status === 200) return await r.json();
+        } catch { /* booting */ }
+        return undefined;
+      }, 20_000, 100);
+      recordAssertion("candidate_core_readyz_200", Boolean(readyRes?.ready), `Candidate /core-readyz ready=${String(readyRes?.ready)}.`);
+      const liveIdentity = JSON.parse(readFileSync(join(stateDir, "server.identity.json"), "utf8"));
+      measuredBuildId = liveIdentity.buildId;
+      measuredCandidateContentSha256 = buildMeta.contentSha256;
+      recordAssertion(
+        "candidate_live_identity_matches_artifact",
+        liveIdentity.buildId === buildMeta.buildId && resolve(liveIdentity.artifactPath) === artifactPath,
+        `Measured live buildId=${liveIdentity.buildId}, contentSha256=${buildMeta.contentSha256}.`,
+      );
+    } else {
+      const config = loadConfig({
+        KONTROL_ALLOWED_ROOTS: repoDir,
+        KONTROL_STATE_DIR: stateDir,
+        KONTROL_AUTH_MODE: "tunnel",
+        KONTROL_PUBLIC_BASE_URL: "https://kontrol.r21.local",
+        HOST: "127.0.0.1",
+        PORT: "17998",
+        KONTROL_PUBLIC_MCP_ENABLED: "1",
+        KONTROL_PUBLIC_MCP_BIND_HOST: "127.0.0.1",
+        KONTROL_PUBLIC_MCP_PORT: "17999",
+        KONTROL_ALLOWED_HOSTS: "127.0.0.1,localhost",
+        KONTROL_TUNNEL_SECRET: `r21-tunnel-client-${randomUUID()}`,
+        KONTROL_TUNNEL_REVIEWER_SECRET: ownerToken,
+        KONTROL_OAUTH_OWNER_TOKEN: oauthOwnerToken,
+        KONTROL_OAUTH_SCOPES: "kontrol,kontrol:external_reviewer",
+        KONTROL_OAUTH_ALLOWED_REDIRECT_HOSTS: "127.0.0.1",
+        KONTROL_POLICY_MODE: "allow",
+        KONTROL_ACP_AGENT_SECRET: agentSecret,
+        KONTROL_ACP_REVIEWER_SECRET: ownerToken,
+        KONTROL_ACP_ADAPTER_SECRET: `r21-adapter-${randomUUID()}`,
+        KONTROL_TOOL_MODE: "full",
+        KONTROL_WEBHOOK_ALLOWED_HOSTS: `127.0.0.1:${cbPort}`,
+        KONTROL_LOGGING_LEVEL: "error",
+      });
+      runtime = await createServer(config);
+      ownerHttp = await new Promise((resolveListen) => {
+        const s = runtime.app.listen(0, "127.0.0.1", () => resolveListen(s));
+      });
+      publicHttp = await new Promise((resolveListen) => {
+        const s = runtime.publicApp.listen(0, "127.0.0.1", () => resolveListen(s));
+      });
+      ownerPort = ownerHttp.address().port;
+      publicPort = publicHttp.address().port;
+    }
+
     const ownerMcpUrl = `http://127.0.0.1:${ownerPort}/mcp`;
     const publicBaseUrl = `http://127.0.0.1:${publicPort}`;
     const publicMcpUrl = `${publicBaseUrl}/mcp`;
 
     db = openDatabase(stateDir);
+    measuredSchemaVersion = Number(
+      db.sqlite.prepare("select max(version) as v from kontrol_schema_migrations").get()?.v ?? 0,
+    );
+    if (buildMeta) {
+      recordAssertion(
+        "candidate_live_schema_matches_artifact",
+        measuredSchemaVersion === buildMeta.schemaVersion,
+        `Measured live schema=${measuredSchemaVersion}, expected=${buildMeta.schemaVersion}.`,
+      );
+    }
     const enrollments = new ExternalReviewerEnrollmentStore(db);
 
     // Spawn real separate fixture worker child process
@@ -640,28 +740,49 @@ async function main() {
       `Reviewer approved Round 2 submission (${JSON.stringify(settle2.body?.result?.isError ? settle2.body?.result?.content : "ok")}).`,
     );
 
-    // Verify genuine runtime-created DB records (acp_runs, continuations, submissions)
+    // Verify genuine runtime-created DB records (acp_runs, dispatch attempts, continuations, submissions, feedback, work session)
     const runRows = db.sqlite.prepare("select run_id as id, status from acp_runs where work_session_id = ?").all(workSessionId);
+    const attemptRows = runRows.length > 0
+      ? db.sqlite.prepare("select dispatch_idempotency_key as id from acp_run_dispatch_attempts where run_id = ? order by created_at asc").all(runRows[0].id)
+      : [];
     const contRows = db.sqlite.prepare("select id, status, delivered_at as deliveredAt, consumed_at as consumedAt from continuations where session_id = ?").all(workSessionId);
     const subRows = db.sqlite.prepare("select id, submission_number as submissionNumber from work_session_submissions where work_session_id = ? order by submission_number asc").all(workSessionId);
+    const fbRows = db.sqlite.prepare("select id, verdict from work_session_feedback where work_session_id = ? order by created_at asc").all(workSessionId);
+    const wsRow = db.sqlite.prepare("select status from work_sessions where id = ? limit 1").get(workSessionId);
     recordAssertion(
       "runtime_persisted_acp_run_and_continuation",
       runRows.length >= 1
         && contRows.length === 1
         && (contRows[0].status === "completed" || contRows[0].status === "consumed")
         && Boolean(contRows[0].deliveredAt || contRows[0].consumedAt)
-        && subRows.length === 2,
-      `acp_runs=${runRows.length}, continuations=${contRows.length} (status=${contRows[0]?.status}, deliveredAt=${contRows[0]?.deliveredAt ?? "null"}, consumedAt=${contRows[0]?.consumedAt ?? "null"}), submissions=${subRows.length}.`,
+        && subRows.length === 2
+        && fbRows.length === 2
+        && wsRow?.status === "approved",
+      `acp_runs=${runRows.length}, continuations=${contRows.length} (status=${contRows[0]?.status}), submissions=${subRows.length}, feedback=${fbRows.length}, terminalState=${wsRow?.status}.`,
     );
 
     const receipt = {
-      schema: "kontrol.r21-controlled-worker-acceptance.v1",
-      classification: "deterministic_fixture_worker_acceptance",
+      schema: "kontrol.r22-controlled-worker-acceptance.v1",
+      classification: artifactPath
+        ? "candidate_bound_deterministic_fixture_worker_acceptance"
+        : "deterministic_fixture_worker_acceptance",
       workerExecutionType: "deterministic_fixture_worker",
       liveInferenceModelClaimed: false,
       externalHostParityClaimed: false,
       runId,
+      measuredBuildId,
+      measuredCandidateContentSha256,
+      measuredSchemaVersion,
+      deploymentId,
       workSessionId,
+      workerRunId: runRows[0]?.id,
+      workerDispatchAttemptId: attemptRows[0]?.id ?? runRows[0]?.id,
+      firstSubmissionId: subRows[0]?.id,
+      firstReviewId: fbRows[0]?.id,
+      continuationId: contRows[0]?.id,
+      secondSubmissionId: subRows[1]?.id,
+      secondReviewId: fbRows[1]?.id,
+      terminalWorkSessionState: wsRow?.status,
       invocations: [inv1Id, inv2Id],
       subscriptionId: healthySubId,
       deadSubscriberHits: deadHits,
@@ -675,7 +796,7 @@ async function main() {
     if (jsonOnly) {
       console.log(JSON.stringify(receipt, null, 2));
     } else {
-      console.log(`qualify-controlled-worker-loop: PASS (${assertions.length}/${assertions.length} assertions, runId=${runId}, classification=${receipt.classification})`);
+      console.log(`qualify-controlled-worker-loop: PASS (${assertions.length}/${assertions.length} assertions, runId=${runId}, buildId=${measuredBuildId}, classification=${receipt.classification})`);
     }
   } finally {
     if (workerChild && !workerChild.killed) {
@@ -683,6 +804,13 @@ async function main() {
       await new Promise((r) => {
         const t = setTimeout(() => { try { workerChild.kill("SIGKILL"); } catch { /* ignore */ } r(); }, 2000);
         workerChild.once("exit", () => { clearTimeout(t); r(); });
+      });
+    }
+    if (candidateChild && !candidateChild.killed) {
+      candidateChild.kill("SIGTERM");
+      await new Promise((r) => {
+        const t = setTimeout(() => { try { candidateChild.kill("SIGKILL"); } catch { /* ignore */ } r(); }, 3000);
+        candidateChild.once("exit", () => { clearTimeout(t); r(); });
       });
     }
     if (dispatcher) await dispatcher.stop().catch(() => undefined);

@@ -751,36 +751,75 @@ export class ReviewerEventSubscriptionStore {
   }
 
   /**
-   * K20-OBS-2.4: Record a successful callback delivery on a subscription,
+   * K20-OBS-2.4 / R22-005: Record a successful callback delivery on a subscription,
    * restoring it to healthy and clearing any failure/cooldown counters.
+   * When `expectedCallbackGeneration` or `expectedSigningSecretRef` is supplied,
+   * only mutates health if the subscription still matches that exact generation
+   * (late old-generation responses NEVER alter a replacement callback's health).
    */
-  recordSubscriptionDeliverySuccess(subscriptionId: string, now = new Date()): void {
-    const nowIso = now.toISOString();
-    this.db.sqlite.prepare(`
+  recordSubscriptionDeliverySuccess(
+    subscriptionId: string,
+    nowOrOptions?: Date | { now?: Date; expectedCallbackGeneration?: number; expectedSigningSecretRef?: string },
+  ): boolean {
+    const opts = nowOrOptions instanceof Date ? { now: nowOrOptions } : (nowOrOptions ?? {});
+    const nowIso = (opts.now ?? new Date()).toISOString();
+    const clauses = ["id = ?", "status = 'active'"];
+    const params: unknown[] = [nowIso, subscriptionId];
+    if (opts.expectedCallbackGeneration !== undefined) {
+      clauses.push("callback_generation = ?");
+      params.push(opts.expectedCallbackGeneration);
+    }
+    if (opts.expectedSigningSecretRef !== undefined) {
+      clauses.push("signing_secret_ref = ?");
+      params.push(opts.expectedSigningSecretRef);
+    }
+    const res = this.db.sqlite.prepare(`
       update reviewer_event_subscriptions
          set health = 'healthy',
              consecutive_failures = 0,
              last_successful_delivery_at = ?,
              retry_eligible_at = null,
              quarantine_reason = null
-       where id = ? and status = 'active'
-    `).run(nowIso, subscriptionId);
+       where ${clauses.join(" and ")}
+    `).run(...params);
+    return res.changes > 0;
   }
 
   /**
-   * K20-OBS-2.4: Update bounded subscription health on delivery failure.
+   * K20-OBS-2.4 / R22-005: Update bounded subscription health on delivery failure.
    * Note: NEVER alters or erases existing reviewer_event_deliveries uncertainty rows,
-   * and NEVER touches updated_at/verified_at so in-flight revision checks remain intact.
+   * NEVER touches updated_at/verified_at so in-flight revision checks remain intact,
+   * and when `expectedCallbackGeneration` / `expectedSigningSecretRef` is supplied,
+   * ignores late responses from superseded callback generations.
    */
   recordSubscriptionDeliveryFailure(
     subscriptionId: string,
     kind: "rate_limited" | "auth_rejected" | "invalid_destination" | "connectivity" | "ambiguous" | "server_error",
-    options?: { retryAt?: string; reason?: string; quarantineThreshold?: number; now?: Date },
+    options?: {
+      retryAt?: string;
+      reason?: string;
+      quarantineThreshold?: number;
+      expectedCallbackGeneration?: number;
+      expectedSigningSecretRef?: string;
+      now?: Date;
+    },
   ): SubscriptionHealth | undefined {
     const row = this.db.db.select().from(reviewerEventSubscriptions)
       .where(eq(reviewerEventSubscriptions.id, subscriptionId))
       .get();
     if (!row) return undefined;
+    if (
+      options?.expectedCallbackGeneration !== undefined
+      && (row.callbackGeneration ?? 1) !== options.expectedCallbackGeneration
+    ) {
+      return undefined;
+    }
+    if (
+      options?.expectedSigningSecretRef !== undefined
+      && row.signingSecretRef !== options.expectedSigningSecretRef
+    ) {
+      return undefined;
+    }
 
     const now = options?.now ?? new Date();
     const nowIso = now.toISOString();
@@ -812,15 +851,26 @@ export class ReviewerEventSubscriptionStore {
       }
     }
 
-    this.db.sqlite.prepare(`
+    const clauses = ["id = ?"];
+    const params: unknown[] = [nextHealth, nextFailures, nowIso, retryEligibleAt, quarantineReason, subscriptionId];
+    if (options?.expectedCallbackGeneration !== undefined) {
+      clauses.push("callback_generation = ?");
+      params.push(options.expectedCallbackGeneration);
+    }
+    if (options?.expectedSigningSecretRef !== undefined) {
+      clauses.push("signing_secret_ref = ?");
+      params.push(options.expectedSigningSecretRef);
+    }
+    const res = this.db.sqlite.prepare(`
       update reviewer_event_subscriptions
          set health = ?,
              consecutive_failures = ?,
              last_failure_at = ?,
              retry_eligible_at = ?,
              quarantine_reason = ?
-       where id = ?
-    `).run(nextHealth, nextFailures, nowIso, retryEligibleAt, quarantineReason, subscriptionId);
+       where ${clauses.join(" and ")}
+    `).run(...params);
+    if (res.changes === 0) return undefined;
 
     return {
       consecutiveFailures: nextFailures,
@@ -833,11 +883,11 @@ export class ReviewerEventSubscriptionStore {
   }
 
   /**
-   * R21-002: Earliest actionable recipient retry deadline backed by a live
-   * claimable invocation and an active non-quarantined subscription.
-   * Never schedules expired historical cooldowns or terminal invocations.
+   * R21-002 / R22-001 / R22-006: Earliest actionable recipient retry deadline
+   * backed by a live claimable invocation, an active non-quarantined
+   * subscription, matching callback generation, and remaining retry budget.
    */
-  getEarliestRetryEligibleAtMs(now = new Date()): number | undefined {
+  getEarliestRetryEligibleAtMs(now = new Date(), maxAttempts = 8): number | undefined {
     const nowIso = now.toISOString();
     const row = this.db.sqlite.prepare(`
       select min(
@@ -852,46 +902,84 @@ export class ReviewerEventSubscriptionStore {
         inner join reviewer_event_subscriptions s on s.id = d.subscription_id
        where d.state = 'failed'
          and d.next_eligible_at is not null
+         and d.attempts < ?
+         and d.callback_generation = s.callback_generation
          and i.state in ('pending', 'dispatched', 'accepted')
          and (i.pickup_deadline_at is null or i.pickup_deadline_at > ?)
          and (i.max_lifetime_at is null or i.max_lifetime_at > ?)
          and s.status = 'active'
          and s.health != 'quarantined'
          and s.expires_at > ?
-    `).get(nowIso, nowIso, nowIso) as { earliest?: string | null } | undefined;
+    `).get(maxAttempts, nowIso, nowIso, nowIso) as { earliest?: string | null } | undefined;
     if (!row?.earliest) return undefined;
     const ms = Date.parse(row.earliest);
     return Number.isFinite(ms) ? ms : undefined;
   }
 
   /**
-   * R21-002 & R21-004: Atomically consume due recipient retry deadlines and
-   * clear non-actionable deadlines on terminal invocations or retired/expired/
-   * quarantined subscriptions so expired cooldowns can NEVER spin the dispatcher.
-   * Returns exact recipient retry obligations to enqueue on the outbox.
+   * R22-001 / R22-003 / R22-006: Atomically consume due actionable recipient
+   * retry deadlines AND enqueue their durable outbox obligations in the SAME
+   * SQLite transaction. If `enqueueRecipientRetry` throws, SQLite rolls back
+   * the deadline consumption so no retry work is ever lost.
+   *
+   * Also clears stale deadlines on terminal/expired invocations, inactive or
+   * quarantined subscriptions, exhausted retry budgets, and superseded
+   * callback generations (never silently migrating an old retry to a new
+   * callback generation).
    */
   consumeDueRecipientRetries(
-    now = new Date(),
-    limit = 20,
+    optionsOrNow?:
+      | Date
+      | {
+          now?: Date;
+          limit?: number;
+          maxAttempts?: number;
+          enqueueRecipientRetry?: (obligation: {
+            deliveryId: string;
+            invocationId: string;
+            eventId: string;
+            subscriptionId: string;
+            expectedDeliveryRevision: number;
+            expectedCallbackGeneration: number;
+            routeEpoch: number;
+            workspaceSessionId: string;
+          }) => void;
+        },
+    legacyLimit = 20,
   ): Array<{
+    deliveryId: string;
     invocationId: string;
     eventId: string;
     subscriptionId: string;
     expectedDeliveryRevision: number;
+    expectedCallbackGeneration: number;
     routeEpoch: number;
     workspaceSessionId: string;
   }> {
+    const opts = optionsOrNow instanceof Date
+      ? { now: optionsOrNow, limit: legacyLimit }
+      : (optionsOrNow ?? {});
+    const now = opts.now ?? new Date();
+    const limit = opts.limit ?? 20;
+    const maxAttempts = opts.maxAttempts ?? 8;
     const nowIso = now.toISOString();
+
     return this.db.sqlite.transaction(() => {
-      // 1. Clear stale retry deadlines on terminal/expired invocations or inactive/quarantined subs.
+      // 1. Clear stale retry deadlines on terminal/expired invocations, inactive/quarantined subs,
+      //    exhausted retry budgets, or superseded callback generations.
       this.db.sqlite.prepare(`
         update reviewer_event_deliveries
            set next_eligible_at = null,
+               error_code = case
+                 when attempts >= ? and error_code is null then 'recipient_retry_budget_exhausted'
+                 else error_code
+               end,
                updated_at = ?
          where state = 'failed'
            and next_eligible_at is not null
            and (
-             invocation_id not in (
+             attempts >= ?
+             or invocation_id not in (
                select id from reviewer_invocations
                 where state in ('pending', 'dispatched', 'accepted')
                   and (pickup_deadline_at is null or pickup_deadline_at > ?)
@@ -903,17 +991,22 @@ export class ReviewerEventSubscriptionStore {
                   and health != 'quarantined'
                   and expires_at > ?
              )
+             or exists (
+               select 1 from reviewer_event_subscriptions s2
+                where s2.id = reviewer_event_deliveries.subscription_id
+                  and s2.callback_generation != reviewer_event_deliveries.callback_generation
+             )
            )
-      `).run(nowIso, nowIso, nowIso, nowIso);
+      `).run(maxAttempts, nowIso, maxAttempts, nowIso, nowIso, nowIso);
 
-      // 2. Consume due actionable recipient retries atomically (clear next_eligible_at
-      //    and bump revision so the same deadline is never consumed twice).
+      // 2. Select due actionable recipient retries with matching callback generation and budget.
       const dueRows = this.db.sqlite.prepare(`
         select d.id as deliveryId,
                d.invocation_id as invocationId,
                d.event_id as eventId,
                d.subscription_id as subscriptionId,
                d.revision as revision,
+               d.callback_generation as callbackGeneration,
                i.route_epoch as routeEpoch,
                i.workspace_session_id as workspaceSessionId
           from reviewer_event_deliveries d
@@ -922,6 +1015,8 @@ export class ReviewerEventSubscriptionStore {
          where d.state = 'failed'
            and d.next_eligible_at is not null
            and d.next_eligible_at <= ?
+           and d.attempts < ?
+           and d.callback_generation = s.callback_generation
            and (s.retry_eligible_at is null or s.retry_eligible_at <= ?)
            and i.state in ('pending', 'dispatched', 'accepted')
            and (i.pickup_deadline_at is null or i.pickup_deadline_at > ?)
@@ -931,21 +1026,24 @@ export class ReviewerEventSubscriptionStore {
            and s.expires_at > ?
          order by d.next_eligible_at asc
          limit ?
-      `).all(nowIso, nowIso, nowIso, nowIso, nowIso, limit) as Array<{
+      `).all(nowIso, maxAttempts, nowIso, nowIso, nowIso, nowIso, limit) as Array<{
         deliveryId: string;
         invocationId: string;
         eventId: string;
         subscriptionId: string;
         revision: number;
+        callbackGeneration: number;
         routeEpoch: number;
         workspaceSessionId: string;
       }>;
 
       const consumed: Array<{
+        deliveryId: string;
         invocationId: string;
         eventId: string;
         subscriptionId: string;
         expectedDeliveryRevision: number;
+        expectedCallbackGeneration: number;
         routeEpoch: number;
         workspaceSessionId: string;
       }> = [];
@@ -957,8 +1055,8 @@ export class ReviewerEventSubscriptionStore {
              set next_eligible_at = null,
                  revision = ?,
                  updated_at = ?
-           where id = ? and state = 'failed' and revision = ?
-        `).run(nextRev, nowIso, row.deliveryId, row.revision);
+           where id = ? and state = 'failed' and revision = ? and callback_generation = ?
+        `).run(nextRev, nowIso, row.deliveryId, row.revision, row.callbackGeneration);
         if (res.changes > 0) {
           // Consume subscription cooldown if it has now elapsed.
           this.db.sqlite.prepare(`
@@ -966,21 +1064,69 @@ export class ReviewerEventSubscriptionStore {
                set retry_eligible_at = null,
                    health = case when health = 'cooldown' then 'degraded' else health end
              where id = ?
+               and callback_generation = ?
                and retry_eligible_at is not null
                and retry_eligible_at <= ?
-          `).run(row.subscriptionId, nowIso);
-          consumed.push({
+          `).run(row.subscriptionId, row.callbackGeneration, nowIso);
+          const obligation = {
+            deliveryId: row.deliveryId,
             invocationId: row.invocationId,
             eventId: row.eventId,
             subscriptionId: row.subscriptionId,
             expectedDeliveryRevision: nextRev,
+            expectedCallbackGeneration: row.callbackGeneration,
             routeEpoch: row.routeEpoch,
             workspaceSessionId: row.workspaceSessionId,
-          });
+          };
+          // R22-001: Enqueue inside the SAME SQLite transaction; any throw rolls back!
+          opts.enqueueRecipientRetry?.(obligation);
+          consumed.push(obligation);
         }
       }
       return consumed;
     })();
+  }
+
+  /**
+   * R22-003: Re-persist a future `nextEligibleAt` deadline on a failed recipient
+   * delivery when a newly imposed subscription cooldown defers a queued retry.
+   */
+  rescheduleRecipientRetry(input: {
+    invocationId: string;
+    subscriptionId: string;
+    eventId: string;
+    expectedRevision: number;
+    expectedCallbackGeneration: number;
+    retryAt: string;
+    reason?: string;
+    now?: Date;
+  }): { updated: boolean; revision: number } {
+    const nowIso = (input.now ?? new Date()).toISOString();
+    const nextRev = input.expectedRevision + 1;
+    const res = this.db.sqlite.prepare(`
+      update reviewer_event_deliveries
+         set next_eligible_at = ?,
+             revision = ?,
+             error_reason = coalesce(?, error_reason),
+             updated_at = ?
+       where invocation_id = ?
+         and subscription_id = ?
+         and event_id = ?
+         and state = 'failed'
+         and revision = ?
+         and callback_generation = ?
+    `).run(
+      input.retryAt,
+      nextRev,
+      input.reason ?? null,
+      nowIso,
+      input.invocationId,
+      input.subscriptionId,
+      input.eventId,
+      input.expectedRevision,
+      input.expectedCallbackGeneration,
+    );
+    return { updated: res.changes > 0, revision: res.changes > 0 ? nextRev : input.expectedRevision };
   }
 
   getAcceptedSubscriptionIds(invocationId: string, eventId: string): Set<string> {

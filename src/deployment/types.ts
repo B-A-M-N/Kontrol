@@ -42,6 +42,10 @@ export interface ManagedDeploymentIdentity {
   coreServiceName: string;
   aggregateTargetName: string;
   ownedMemberUnits: string[];
+  dataRoot?: string;
+  stateManifestPath?: string;
+  environmentFile?: string;
+  listeningPorts?: number[];
 }
 
 export interface InstalledServiceState extends ServiceBuild {

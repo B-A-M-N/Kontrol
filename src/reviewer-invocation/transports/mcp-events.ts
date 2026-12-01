@@ -45,6 +45,7 @@ function isInvocationWideAuthorityError(code: string): boolean {
   if (code.startsWith("enrollment_")) return true;
   if (code.startsWith("route_")) return true;
   if (code.startsWith("transport_config_")) return true;
+  if (code.startsWith("outbox_")) return true;
   return false;
 }
 
@@ -93,20 +94,25 @@ export interface SingleRecipientDispatchResult {
     | "accepted"
     | "failed_retryable"
     | "failed_quarantined"
+    | "blocked_configuration"
+    | "failed_terminal"
+    | "cooldown_deferred"
     | "uncertain"
     | "fence_changed"
     | "sub_pre_send_error"
     | "invocation_authority_error";
   httpStatus?: number;
   retryAt?: string;
+  deliveryRevision?: number;
   code?: string;
   reason?: string;
   authoritativeState?: string;
 }
 
 /**
- * R21-001/003/004: Canonical single-recipient outbound delivery with strict
- * pre-send CAS fencing and post-response CAS verification. Shared by both
+ * R21-001/003/004 & R22-002/004/005/006: Canonical single-recipient outbound
+ * delivery with strict pre-send authority revalidation, CAS fencing, callback
+ * generation binding, and post-response CAS verification. Shared by both
  * initial fanout (`createMcpEventsTransport`) and targeted recipient recovery
  * (`reviewer.event_recipient.retry` obligations in `dispatcher.ts`).
  */
@@ -119,15 +125,52 @@ export async function deliverSingleMcpEventRecipient(input: {
   timestamp: string;
   expectation: RecipientDispatchExpectation;
   context?: TransportDispatchContext;
+  requireAuthorityContext?: boolean;
+  expectedCallbackGeneration?: number;
   fetchImpl?: typeof fetch;
 }): Promise<SingleRecipientDispatchResult> {
-  const { subscriptions, invocation, sub, eventId, body, timestamp, expectation, context, fetchImpl } = input;
+  const {
+    subscriptions,
+    invocation,
+    sub,
+    eventId,
+    body,
+    timestamp,
+    expectation,
+    context,
+    requireAuthorityContext = false,
+    expectedCallbackGeneration,
+    fetchImpl,
+  } = input;
   const eventType = eventTypeForProtocol(invocation.protocol);
   const policy = subscriptions.getOutboundPolicy();
+  const healthGenGuard = {
+    expectedCallbackGeneration: sub.callbackGeneration,
+    expectedSigningSecretRef: sub.signingSecretRef,
+  };
+
+  // R22-002: When canonical authority context is mandatory (targeted production
+  // retries), refuse outbound transmission if no authority revalidator was supplied.
+  if (requireAuthorityContext && !context?.revalidateAuthority) {
+    return {
+      kind: "invocation_authority_error",
+      code: "missing_dispatch_authority_context",
+      reason: "Targeted notification dispatch requires a canonical TransportDispatchContext.revalidateAuthority.",
+    };
+  }
+
+  // R22-006: Never silently migrate a retry obligation across callback generations.
+  if (expectedCallbackGeneration !== undefined && sub.callbackGeneration !== expectedCallbackGeneration) {
+    return {
+      kind: "fence_changed",
+      code: "callback_generation_superseded",
+      reason: `Subscription ${sub.id} callbackGeneration is ${sub.callbackGeneration}, expected ${expectedCallbackGeneration}.`,
+    };
+  }
 
   const secret = subscriptions.getSigningSecret(sub.signingSecretRef);
   if (!secret) {
-    subscriptions.recordRecipientDelivery({
+    const rec = subscriptions.recordRecipientDelivery({
       invocationId: invocation.id,
       subscriptionId: sub.id,
       eventId,
@@ -137,17 +180,22 @@ export async function deliverSingleMcpEventRecipient(input: {
       callbackGeneration: sub.callbackGeneration,
       errorCode: "signing_secret_missing",
       errorReason: "Signing secret unavailable for subscription.",
+      nextEligibleAt: null,
     });
+    // R22-004: Missing signing credentials are a configuration blocker, not a
+    // silently lost or indefinitely auto-retried obligation.
     return {
-      kind: "failed_retryable",
+      kind: "blocked_configuration",
       code: "signing_secret_missing",
       reason: "Signing secret unavailable for subscription.",
+      deliveryRevision: rec.revision,
     };
   }
 
   const signature = signEventWebhookPayload(secret, timestamp, body, eventId);
   let recipientBoundaryCrossed = false;
   let boundaryRevision: number | undefined;
+  let deferredRetryAt: string | undefined;
 
   const res = await safeOutboundPost({
     url: sub.callbackUrl,
@@ -162,10 +210,9 @@ export async function deliverSingleMcpEventRecipient(input: {
     },
     body,
     fetchImpl,
-    // K-WAKE-R10-010, R10-011 & R21-001: Revalidate BOTH live subscription state
-    // AND broker authority immediately before wire transmission, and REQUIRE a
-    // successful durable recipient CAS (`updated === true`) before permitting
-    // outbound network I/O!
+    // K-WAKE-R10-010, R10-011, R21-001 & R22-002: Revalidate BOTH live subscription state
+    // AND canonical dispatch authority immediately before wire transmission, and REQUIRE a
+    // successful durable recipient CAS (`updated === true`) before permitting outbound I/O!
     beforeSend: () => {
       const subCheck = subscriptions.revalidatePreparedRecipient({
         subscriptionId: sub.id,
@@ -182,7 +229,12 @@ export async function deliverSingleMcpEventRecipient(input: {
       if (!subCheck.ok) return subCheck;
       if (context?.revalidateAuthority) {
         const authCheck = context.revalidateAuthority();
-        if (!authCheck.ok) return authCheck;
+        if (!authCheck.ok) {
+          if (authCheck.code === "recipient_cooldown_active" && "retryAt" in authCheck && typeof (authCheck as { retryAt?: unknown }).retryAt === "string") {
+            deferredRetryAt = (authCheck as { retryAt: string }).retryAt;
+          }
+          return authCheck;
+        }
       }
       const sendBoundaryAt = new Date().toISOString();
       const boundaryRec = subscriptions.recordRecipientDelivery({
@@ -215,6 +267,15 @@ export async function deliverSingleMcpEventRecipient(input: {
       : expectation;
 
   if (!res.ok) {
+    if (res.code === "recipient_cooldown_active") {
+      return {
+        kind: "cooldown_deferred",
+        code: res.code,
+        reason: res.reason,
+        retryAt: deferredRetryAt,
+      };
+    }
+
     if (res.code === "recipient_dispatch_fence_changed") {
       const fresh = subscriptions.getRecipientDispatchState(invocation.id, sub.id, eventId);
       return {
@@ -278,8 +339,8 @@ export async function deliverSingleMcpEventRecipient(input: {
       if (!rec.updated) {
         return { kind: "fence_changed", authoritativeState: rec.state, reason: res.reason };
       }
-      subscriptions.recordSubscriptionDeliveryFailure(sub.id, "ambiguous", { reason: res.reason });
-      return { kind: "uncertain", code: res.code, reason: res.reason };
+      subscriptions.recordSubscriptionDeliveryFailure(sub.id, "ambiguous", { reason: res.reason, ...healthGenGuard });
+      return { kind: "uncertain", code: res.code, reason: res.reason, deliveryRevision: rec.revision };
     }
 
     const isInvalidDest =
@@ -305,13 +366,14 @@ export async function deliverSingleMcpEventRecipient(input: {
     const health = subscriptions.recordSubscriptionDeliveryFailure(
       sub.id,
       isInvalidDest ? "invalid_destination" : "connectivity",
-      { reason: res.reason },
+      { reason: res.reason, ...healthGenGuard },
     );
     return {
       kind: isInvalidDest || health?.health === "quarantined" ? "failed_quarantined" : "failed_retryable",
       code: res.code,
       reason: res.reason,
       retryAt: health?.retryEligibleAt ?? backoffPreview ?? undefined,
+      deliveryRevision: rec.revision,
     };
   }
 
@@ -335,11 +397,12 @@ export async function deliverSingleMcpEventRecipient(input: {
     if (!rec.updated) {
       return { kind: "fence_changed", httpStatus: 429, authoritativeState: rec.state, reason };
     }
-    subscriptions.recordSubscriptionDeliveryFailure(sub.id, "rate_limited", { retryAt, reason });
+    subscriptions.recordSubscriptionDeliveryFailure(sub.id, "rate_limited", { retryAt, reason, ...healthGenGuard });
     return {
       kind: "failed_retryable",
       httpStatus: 429,
       retryAt,
+      deliveryRevision: rec.revision,
       code: "provider_rate_limited",
       reason,
     };
@@ -363,10 +426,11 @@ export async function deliverSingleMcpEventRecipient(input: {
     if (!rec.updated) {
       return { kind: "fence_changed", httpStatus: res.status, authoritativeState: rec.state, reason };
     }
-    subscriptions.recordSubscriptionDeliveryFailure(sub.id, "auth_rejected", { reason });
+    subscriptions.recordSubscriptionDeliveryFailure(sub.id, "auth_rejected", { reason, ...healthGenGuard });
     return {
       kind: "failed_quarantined",
       httpStatus: res.status,
+      deliveryRevision: rec.revision,
       code: "callback_auth_rejected",
       reason,
     };
@@ -395,8 +459,8 @@ export async function deliverSingleMcpEventRecipient(input: {
         reason: `Delayed HTTP ${res.status} response discarded because recipient state changed concurrently (state=${rec.state}).`,
       };
     }
-    subscriptions.recordSubscriptionDeliverySuccess(sub.id);
-    return { kind: "accepted", httpStatus: res.status };
+    subscriptions.recordSubscriptionDeliverySuccess(sub.id, healthGenGuard);
+    return { kind: "accepted", httpStatus: res.status, deliveryRevision: rec.revision };
   }
 
   if (res.status >= 500) {
@@ -416,8 +480,8 @@ export async function deliverSingleMcpEventRecipient(input: {
     if (!rec.updated) {
       return { kind: "fence_changed", httpStatus: res.status, authoritativeState: rec.state, reason };
     }
-    subscriptions.recordSubscriptionDeliveryFailure(sub.id, "server_error", { reason: `HTTP ${res.status}` });
-    return { kind: "uncertain", httpStatus: res.status, code: `callback_server_error_${res.status}`, reason };
+    subscriptions.recordSubscriptionDeliveryFailure(sub.id, "server_error", { reason: `HTTP ${res.status}`, ...healthGenGuard });
+    return { kind: "uncertain", httpStatus: res.status, deliveryRevision: rec.revision, code: `callback_server_error_${res.status}`, reason };
   }
 
   const reason = `Event callback returned HTTP ${res.status}`;
@@ -438,11 +502,12 @@ export async function deliverSingleMcpEventRecipient(input: {
   if (!rec.updated) {
     return { kind: "fence_changed", httpStatus: res.status, authoritativeState: rec.state, reason };
   }
-  const health = subscriptions.recordSubscriptionDeliveryFailure(sub.id, "connectivity", { reason });
+  const health = subscriptions.recordSubscriptionDeliveryFailure(sub.id, "connectivity", { reason, ...healthGenGuard });
   return {
     kind: health?.health === "quarantined" ? "failed_quarantined" : "failed_retryable",
     httpStatus: res.status,
     retryAt: health?.retryEligibleAt ?? backoffPreview,
+    deliveryRevision: rec.revision,
     code: `http_${res.status}`,
     reason,
   };

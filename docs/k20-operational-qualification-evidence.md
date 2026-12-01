@@ -319,3 +319,80 @@ regressions in `src/reviewer-invocation/r21-correctness-closure.test.ts`:
   - Cross-provider (second-provider) operational qualification.
   - Continuity soak and >=12h uptime qualification.
   - Final combined release gate (`npm run gate:beta:final`).
+
+---
+
+## 10. R22 Bounded Correctness Closure & Candidate-Bound Controlled-Worker Evidence
+
+All 12 concrete defects (`R22-001` through `R22-012`) and the candidate-bound
+controlled-worker requirement (`O22-001`) identified in the R21 independent
+closure review are resolved in source and covered by the 16-case regression
+suite (`src/reviewer-invocation/r22-bounded-closure.test.ts`):
+
+1. **Atomic retry scheduling & consistent failure dispositions (`R22-001`, `R22-004`)**:
+   - `ReviewerEventSubscriptionStore.consumeDueRecipientRetries` executes due
+     deadline selection/clearing and `enqueueRecipientRetry` inside one SQLite
+     transaction, rolling back deadline consumption if outbox enqueue throws,
+     while clearing stale deadlines for exhausted budgets or superseded callback
+     generations.
+   - Missing signing secrets in `deliverSingleMcpEventRecipient` return
+     `blocked_configuration` (`signing_secret_missing`) with `nextEligibleAt: null`
+     rather than a retryable failure without a deadline; the dispatcher refuses
+     to mark a retryable failure completed without a persisted `retryAt`.
+2. **Canonical targeted dispatch authority & live cooldown enforcement (`R22-002`, `R22-003`)**:
+   - `createNotificationDispatchAuthority` in `src/reviewer-invocation/broker.ts`
+     enforces live invocation eligibility, active route/epoch, active enrollment
+     and credential generation, live `dispatch_outbox` claim ownership, live
+     subscription revision/callback generation, live delivery revision, and live
+     recipient/subscription cooldowns immediately before outbound transmission.
+   - `deliverSingleMcpEventRecipient` requires `revalidateAuthority` when
+     `requireAuthorityContext: true` and blocks `outbox_*` claim loss before
+     outbound fetch; newly imposed cooldowns defer and reschedule via
+     `rescheduleRecipientRetry` bounded by invocation lifetime.
+3. **Callback-generation health fencing, mandatory reconciliation revisions, and owner HTTP recovery (`R22-005`, `R22-006`, `R22-007`, `R22-008`)**:
+   - Subscription health transitions (`recordSubscriptionDeliverySuccess` /
+     `recordSubscriptionDeliveryFailure`) require matching
+     `expectedCallbackGeneration` and `expectedSigningSecretRef`, preventing
+     late old-generation responses from quarantining or falsely healing a
+     replacement callback generation.
+   - Retry obligations targeting a superseded callback generation fail closed
+     (`callback_generation_superseded`) without migrating to a new destination.
+   - `reconcileEventRecipient` mandates `deliveryId` and `expectedRevision` for
+     delivery actions (`confirm_delivery`, `confirm_not_delivered`,
+     `retry_verified_absent`) and `expectedSubscriptionRevision` for
+     `retire_subscription`, returning typed conflict codes and safe
+     `currentProjection` payloads.
+   - Owner-only local HTTP routes `GET /api/owner/reviewer-events/deliveries`
+     and `POST /api/owner/reviewer-events/reconcile` expose authenticated
+     inspection and targeted recovery on the trusted owner Express app only.
+4. **Hardened multi-instance deployment ownership (`R22-009`, `R22-010`)**:
+   - `assertNoInstanceOwnershipCollision` canonicalizes paths via `realpathSync`
+     (including symlinked ancestors), checks `environmentFile`, `dataRoot`,
+     `stateDir`, and configured listening ports, and fails closed on unreadable
+     unit files or corrupted sibling `service.json` manifests.
+   - `assertInstalledOwnershipMatchesPaths` enforces installed manifest
+     ownership before lifecycle actions (`start`, `stop`, `restart`,
+     `uninstall`, `recover-deployment`, `recover-tunnel`).
+5. **Fanout-compatible & strict positive-allowlist external evidence (`R22-011`, `R22-012`)**:
+   - `verifyExternalReviewerRoundTripEvidenceInDb` uses `eventId` +
+     `subscriptionId` from `external_execution_observations` to select the exact
+     causal subscriber even when multiple healthy subscribers accepted the same
+     event.
+   - Strict `deployment_qualification` mode enforces a positive allowlist
+     (`transport_accepted` requiring `send_boundary_at` + `accepted_at`, or
+     `receiver_acknowledged` requiring `send_boundary_at` +
+     `receiver_observed_at`), rejecting `operator_reconciled`, null/unknown
+     classes, and send-boundary-only rows.
+6. **Candidate-bound controlled-worker harness (`O22-001`)**:
+   - `scripts/qualify-controlled-worker-loop.mjs --candidate <artifactDir>`
+     boots an exact frozen immutable candidate artifact (`node <artifactDir>/cli.js serve`),
+     verifies live `/core-readyz`, `server.identity.json`, and
+     `kontrol_schema_migrations`, and executes the complete two-round spawned
+     deterministic fixture-worker review loop (`classification: "candidate_bound_deterministic_fixture_worker_acceptance"`,
+     `workerExecutionType: "deterministic_fixture_worker"`,
+     `liveInferenceModelClaimed: false`, `externalHostParityClaimed: false`).
+
+### Evidence Boundary Summary (R22)
+
+- **Established**: source correctness (`R22-001`..`R22-012`), 16/16 R22 + 14/14 R21 + 13/13 K20 regressions, clean immutable release code gate (`npm run gate:beta:code`), and candidate-bound deterministic fixture-worker operational acceptance (`O22-001`).
+- **Not claimed / still outstanding**: live inference-backed autonomous worker execution, public-origin HTTPS external reviewer host parity, second-provider interoperability, continuity soak / >=12h uptime, and final release gate (`npm run gate:beta:final`).
