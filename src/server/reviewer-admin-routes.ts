@@ -89,10 +89,15 @@ export function mountReviewerAdminRoutes(app: Express, deps: ReviewerAdminRoutes
       return;
     }
     const enrollments = new ExternalReviewerEnrollmentStore(deps.db);
-    const redeemed = enrollments.redeemCredentialExchange(exchangeHandle, {
-      expectedOwnerPrincipalId: auth.principalId,
-      expectedEnrollmentId,
-    });
+    // K20-OBS-2: the static owner token authenticates as principalId "owner"
+    // (the owner administers the machine — global recovery authority), while
+    // enrollments created through the MCP operator surface stamp their owner
+    // principal from the OAuth client identity. A static-owner redemption
+    // must not be fenced by that principal naming difference: the ownership
+    // check still applies for non-static principals.
+    const redeemed = enrollments.redeemCredentialExchange(exchangeHandle, auth.principalId === "owner"
+      ? { expectedEnrollmentId }
+      : { expectedOwnerPrincipalId: auth.principalId, expectedEnrollmentId });
     if (!redeemed.ok) {
       const status = redeemed.code === "exchange_owner_mismatch" || redeemed.code === "enrollment_revoked" ? 403 : 400;
       res.status(status).json({ ok: false, code: redeemed.code, message: redeemed.message });
