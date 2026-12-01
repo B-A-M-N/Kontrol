@@ -482,11 +482,19 @@ try {
 
     const inv1Live = invocations.get(inv1.id)!;
     const inv2Live = invocations.get(inv2.id)!;
+    const dlvFor = (invId: string) =>
+      db.sqlite.prepare(
+        "select event_id as eventId, subscription_id as subscriptionId from reviewer_event_deliveries where invocation_id = ? and state = 'accepted' limit 1",
+      ).get(invId) as { eventId?: string; subscriptionId?: string } | undefined;
+    const dlv1 = dlvFor(inv1Live.id);
+    const dlv2 = dlvFor(inv2Live.id);
     const obs1 = obsStore.recordOperatorControlledObservation({
       qualificationWindowId: depId,
       invocationId: inv1Live.id,
       authenticatedObserverId: "owner-r14",
       observedExecutionStartedAt: inv1Live.pickedUpAt!,
+      ...(dlv1?.eventId ? { eventId: dlv1.eventId } : {}),
+      ...(dlv1?.subscriptionId ? { subscriptionId: dlv1.subscriptionId } : {}),
       supportingEvidenceRef: "operator-log:r14-round1",
       stateDir,
       expectedBuildId: buildId,
@@ -497,6 +505,8 @@ try {
       invocationId: inv2Live.id,
       authenticatedObserverId: "owner-r14",
       observedExecutionStartedAt: inv2Live.pickedUpAt!,
+      ...(dlv2?.eventId ? { eventId: dlv2.eventId } : {}),
+      ...(dlv2?.subscriptionId ? { subscriptionId: dlv2.subscriptionId } : {}),
       supportingEvidenceRef: "operator-log:r14-round2",
       stateDir,
       expectedBuildId: buildId,

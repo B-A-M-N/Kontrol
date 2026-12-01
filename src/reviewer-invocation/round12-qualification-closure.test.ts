@@ -422,11 +422,21 @@ try {
 
     const inv1Live = invocations.get(claim1.invocation.id)!;
     const inv2Live = invocations.get(claim2.invocation.id)!;
+    const dlvFor = (invId: string) =>
+      opts.transport === "mcp_events"
+        ? (db.sqlite.prepare(
+            "select event_id as eventId, subscription_id as subscriptionId from reviewer_event_deliveries where invocation_id = ? and state = 'accepted' limit 1",
+          ).get(invId) as { eventId?: string; subscriptionId?: string } | undefined)
+        : undefined;
+    const dlv1 = dlvFor(inv1Live.id);
+    const dlv2 = dlvFor(inv2Live.id);
     const obs1 = obsStore.recordOperatorControlledObservation({
       qualificationWindowId: opts.deploymentId,
       invocationId: inv1Live.id,
       authenticatedObserverId: "owner-r12",
       observedExecutionStartedAt: inv1Live.pickedUpAt!,
+      ...(dlv1?.eventId ? { eventId: dlv1.eventId } : {}),
+      ...(dlv1?.subscriptionId ? { subscriptionId: dlv1.subscriptionId } : {}),
       stateDir,
       expectedBuildId: buildId,
       expectedCandidateContentSha256: digestA,
@@ -436,6 +446,8 @@ try {
       invocationId: inv2Live.id,
       authenticatedObserverId: "owner-r12",
       observedExecutionStartedAt: inv2Live.pickedUpAt!,
+      ...(dlv2?.eventId ? { eventId: dlv2.eventId } : {}),
+      ...(dlv2?.subscriptionId ? { subscriptionId: dlv2.subscriptionId } : {}),
       stateDir,
       expectedBuildId: buildId,
       expectedCandidateContentSha256: digestA,
