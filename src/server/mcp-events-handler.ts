@@ -104,8 +104,13 @@ export async function maybeHandleMcpEventsRpc(input: {
   const allowedHosts = deps.config.webhookAllowedHosts ?? [];
   const store = new ReviewerEventSubscriptionStore(db, enrollments, secrets, {
     allowedCallbackHosts: allowedHosts,
-    // Production strictly requires HTTPS; loopback HTTP is never enabled on live HTTP ingress.
-    allowLoopbackHttp: false,
+    // Production strictly requires HTTPS; loopback HTTP is never enabled on
+    // live HTTP ingress by default. The ISOLATED QUALIFICATION instance may
+    // explicitly opt in via KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP=1 so the
+    // MCP Events two-round flow can drive real event delivery against a
+    // loopback webhook endpoint (K20 operational qualification; the override
+    // is explicit, env-gated, and defaults off).
+    allowLoopbackHttp: process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP === "1",
   });
 
   if (method === "events/list") {
