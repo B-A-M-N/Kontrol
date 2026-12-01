@@ -199,6 +199,7 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 156, name: "review-route-takeover-audit" },
       { version: 157, name: "reviewer-invocation-replacement-obligations" },
       { version: 158, name: "approval-presentation-revision" },
+      { version: 159, name: "mcp-events-subscription-health-and-delivery-authority" },
     ]);
   } finally {
     database.close();
