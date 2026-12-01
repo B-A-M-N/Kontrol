@@ -936,7 +936,11 @@ async function main() {
       notes: "Round 2 loopback receiver observation.",
     });
 
-    // Verify explicit delivery timing columns were persisted (Phase E)
+    // R23-006: Verify explicit transport delivery timing (`send_boundary_at`,
+    // `accepted_at`) is durably persisted on `reviewer_event_deliveries`,
+    // operator observations did NOT directly mutate `receiver_observed_at` on
+    // the transport delivery row, and `obs1.receiverObservedAt` is preserved on
+    // its own durable `external_execution_observations` record.
     const dlv1Timing = db.sqlite.prepare(`
       select send_boundary_at as sendBoundaryAt, accepted_at as acceptedAt, receiver_observed_at as receiverObservedAt
         from reviewer_event_deliveries
@@ -945,8 +949,13 @@ async function main() {
     `).get(inv1.id, healthySubId);
     recordAssertion(
       "explicit_delivery_lifecycle_timestamps",
-      Boolean(dlv1Timing?.sendBoundaryAt && dlv1Timing?.acceptedAt && dlv1Timing?.receiverObservedAt),
-      "send_boundary_at, accepted_at, and receiver_observed_at are all durably persisted.",
+      Boolean(
+        dlv1Timing?.sendBoundaryAt
+        && dlv1Timing?.acceptedAt
+        && dlv1Timing?.receiverObservedAt === null
+        && obs1.receiverObservedAt,
+      ),
+      "Transport send_boundary_at & accepted_at are persisted on reviewer_event_deliveries (unmutated by operator observation), and receiverObservedAt is persisted on external_execution_observations.",
     );
 
     const verified = verifyExternalReviewerRoundTripEvidenceInDb(

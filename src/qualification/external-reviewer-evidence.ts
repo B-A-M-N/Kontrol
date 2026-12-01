@@ -643,7 +643,9 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
   // rather than relying solely on recipient-row createdAt.
   type RoundSubTiming = {
     sid: string;
+    deliveryId?: string;
     eventId?: string;
+    callbackGeneration?: number;
     dlvAt: string;
     sendBoundaryAt?: string;
     acceptedAt?: string;
@@ -656,6 +658,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
   let eventTriggeredPickup = false;
   if (transport === "mcp_events") {
     type DlvTimingRow = {
+      deliveryId?: string;
       subscriptionId?: string;
       eventId?: string | null;
       callbackGeneration?: number | null;
@@ -694,7 +697,9 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
         || (executionMode === "deployment_qualification" ? "" : (r.createdAt || ""));
       return {
         sid,
+        ...(r.deliveryId?.trim() ? { deliveryId: r.deliveryId.trim() } : {}),
         ...(r.eventId?.trim() ? { eventId: r.eventId.trim() } : {}),
+        ...(typeof r.callbackGeneration === "number" ? { callbackGeneration: r.callbackGeneration } : {}),
         dlvAt: effectiveDlvAt,
         ...(r.sendBoundaryAt?.trim() ? { sendBoundaryAt: r.sendBoundaryAt.trim() } : {}),
         ...(r.acceptedAt?.trim() ? { acceptedAt: r.acceptedAt.trim() } : {}),
@@ -705,7 +710,8 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     };
     const queryAcceptedDeliveries = (invId: string): DlvTimingRow[] => {
       const rows = (sqlite.prepare(`
-        select subscription_id as subscriptionId,
+        select id as deliveryId,
+               subscription_id as subscriptionId,
                event_id as eventId,
                callback_generation as callbackGeneration,
                send_boundary_at as sendBoundaryAt,
@@ -722,21 +728,41 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       return rows;
     };
 
-    // R22-011: When independent execution observations are present, use their
-    // recorded (subscriptionId, eventId) to select the exact causal delivery
-    // even when multiple healthy sibling subscribers also accepted the event.
+    // R22-011 & R23-005: When independent execution observations are present, use
+    // their recorded (subscriptionId, eventId, callbackGeneration, deliveryId)
+    // to select the exact causal delivery even when multiple healthy sibling
+    // subscribers also accepted the event.
     const earlyOriginEv = evidence.executionOriginEvidence as Record<string, unknown> | undefined;
     const earlyObsIds = Array.isArray(earlyOriginEv?.observationReceiptIds)
       ? (earlyOriginEv.observationReceiptIds as unknown[]).map((x) => (typeof x === "string" ? x.trim() : "")).filter(Boolean)
       : [];
-    const lookupObservedSelector = (obsId: string | undefined, invId: string): { sid?: string; eventId?: string } => {
+    const lookupObservedSelector = (
+      obsId: string | undefined,
+      invId: string,
+    ): { sid?: string; eventId?: string; callbackGeneration?: number; deliveryId?: string; deliveryAttemptId?: string } => {
       if (!obsId) return {};
-      const row = sqlite.prepare(
-        "select subscription_id as sid, event_id as eventId from external_execution_observations where id = ? and invocation_id = ? limit 1",
-      ).get(obsId, invId) as { sid?: string | null; eventId?: string | null } | undefined;
+      const row = sqlite.prepare(`
+        select subscription_id as sid,
+               event_id as eventId,
+               callback_generation as callbackGeneration,
+               delivery_id as deliveryId,
+               delivery_attempt_id as deliveryAttemptId
+          from external_execution_observations
+         where id = ? and invocation_id = ?
+         limit 1
+      `).get(obsId, invId) as {
+        sid?: string | null;
+        eventId?: string | null;
+        callbackGeneration?: number | null;
+        deliveryId?: string | null;
+        deliveryAttemptId?: string | null;
+      } | undefined;
       return {
         ...(row?.sid?.trim() ? { sid: row.sid.trim() } : {}),
         ...(row?.eventId?.trim() ? { eventId: row.eventId.trim() } : {}),
+        ...(typeof row?.callbackGeneration === "number" ? { callbackGeneration: row.callbackGeneration } : {}),
+        ...(row?.deliveryId?.trim() ? { deliveryId: row.deliveryId.trim() } : {}),
+        ...(row?.deliveryAttemptId?.trim() ? { deliveryAttemptId: row.deliveryAttemptId.trim() } : {}),
       };
     };
     const obsSel1 = lookupObservedSelector(earlyObsIds[0], firstInvId);
@@ -745,7 +771,7 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     const loadRoundSubscription = (
       invId: string,
       roundEnrollmentId: string,
-      selector?: { sid?: string; eventId?: string },
+      selector?: { sid?: string; eventId?: string; callbackGeneration?: number; deliveryId?: string },
     ): RoundSubTiming => {
       const dlvRows = queryAcceptedDeliveries(invId);
       const subs = new Map<string, DlvTimingRow>();
@@ -753,6 +779,8 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
         const sid = r.subscriptionId?.trim();
         if (!sid) continue;
         if (selector?.eventId && r.eventId?.trim() && r.eventId.trim() !== selector.eventId) continue;
+        if (selector?.deliveryId && r.deliveryId?.trim() && r.deliveryId.trim() !== selector.deliveryId) continue;
+        if (selector?.callbackGeneration !== undefined && typeof r.callbackGeneration === "number" && r.callbackGeneration !== selector.callbackGeneration) continue;
         if (!subs.has(sid)) subs.set(sid, r);
       }
       let chosenSid = "";
@@ -1368,12 +1396,18 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
   // evidence subsystem.
   if (transport === "mcp_events" && roundSubscriptions) {
     const { sub1, sub2 } = roundSubscriptions;
+    // R23-006: Bounded clock-skew tolerance (5s) for independently observed
+    // receiver timestamps vs Kontrol's local send boundary.
+    const MAX_RECEIVER_CLOCK_SKEW_MS = 5_000;
     const correlate = (roundSub: typeof sub1, inv: InvRow, obsId: string | undefined): boolean => {
       if (!obsId || !roundSub.dlvAt) return false;
       const obsRow = sqlite.prepare(`
         select observed_execution_started_at as observedExecutionStartedAt,
                event_id as eventId,
                subscription_id as subscriptionId,
+               callback_generation as callbackGeneration,
+               delivery_id as deliveryId,
+               delivery_attempt_id as deliveryAttemptId,
                receiver_observed_at as receiverObservedAt
           from external_execution_observations
          where id = ? and invocation_id = ?
@@ -1382,6 +1416,9 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
         observedExecutionStartedAt?: string | null;
         eventId?: string | null;
         subscriptionId?: string | null;
+        callbackGeneration?: number | null;
+        deliveryId?: string | null;
+        deliveryAttemptId?: string | null;
         receiverObservedAt?: string | null;
       } | undefined;
       if (!obsRow) return false;
@@ -1407,6 +1444,87 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
           return false;
         }
       }
+
+      // R23-005: Bind observation to immutable historical delivery & attempt
+      // provenance (callback_generation, delivery_id, delivery_attempt_id).
+      // Historical events delivered to callback generation A must NEVER become
+      // evidence that callback generation B executed the reviewer.
+      if (
+        typeof obsRow.callbackGeneration === "number"
+        && typeof roundSub.callbackGeneration === "number"
+        && obsRow.callbackGeneration !== roundSub.callbackGeneration
+      ) {
+        return false;
+      }
+      if (obsRow.deliveryId?.trim() && roundSub.deliveryId && obsRow.deliveryId.trim() !== roundSub.deliveryId) {
+        return false;
+      }
+      if (obsRow.deliveryAttemptId?.trim()) {
+        const attRow = sqlite.prepare(`
+          select id,
+                 delivery_id as deliveryId,
+                 invocation_id as invocationId,
+                 subscription_id as subscriptionId,
+                 event_id as eventId,
+                 state,
+                 callback_generation as callbackGeneration
+            from reviewer_event_delivery_attempts
+           where id = ?
+           limit 1
+        `).get(obsRow.deliveryAttemptId.trim()) as {
+          id?: string;
+          deliveryId?: string;
+          invocationId?: string;
+          subscriptionId?: string;
+          eventId?: string;
+          state?: string;
+          callbackGeneration?: number | null;
+        } | undefined;
+        if (
+          !attRow?.id
+          || attRow.state !== "accepted"
+          || attRow.invocationId !== inv.id
+          || attRow.subscriptionId !== roundSub.sid
+          || (roundSub.eventId && attRow.eventId !== roundSub.eventId)
+          || (roundSub.deliveryId && attRow.deliveryId !== roundSub.deliveryId)
+          || (typeof roundSub.callbackGeneration === "number" && attRow.callbackGeneration !== roundSub.callbackGeneration)
+          || (typeof obsRow.callbackGeneration === "number" && attRow.callbackGeneration !== obsRow.callbackGeneration)
+        ) {
+          return false;
+        }
+      } else if (roundSub.deliveryId && typeof roundSub.callbackGeneration === "number") {
+        // When immutable attempt history exists for this delivery, confirm at least
+        // one accepted attempt matches the exact callback_generation (do not rely
+        // solely on mutable current subscription configuration).
+        const histAttempts = (sqlite.prepare(`
+          select callback_generation as callbackGeneration, state
+            from reviewer_event_delivery_attempts
+           where delivery_id = ?
+        `).all?.(roundSub.deliveryId) ?? []) as Array<{ callbackGeneration?: number | null; state?: string }>;
+        if (histAttempts.length > 0) {
+          const matchingAccepted = histAttempts.some(
+            (a) => a.state === "accepted" && a.callbackGeneration === roundSub.callbackGeneration,
+          );
+          if (!matchingAccepted) return false;
+        }
+      }
+
+      // R23-006: Explicit timestamp ordering validation across distinct evidence
+      // classes (send boundary vs receiver acknowledgement / operator observation).
+      // Independently observed event reception cannot precede Kontrol's send
+      // boundary beyond the bounded clock-skew policy.
+      const sendBoundaryMs = roundSub.sendBoundaryAt ? Date.parse(roundSub.sendBoundaryAt) : NaN;
+      const obsReceiverMs = obsRow.receiverObservedAt?.trim() ? Date.parse(obsRow.receiverObservedAt.trim()) : NaN;
+      const dlvReceiverMs = roundSub.receiverObservedAt ? Date.parse(roundSub.receiverObservedAt) : NaN;
+      if (Number.isFinite(sendBoundaryMs)) {
+        if (Number.isFinite(obsReceiverMs) && obsReceiverMs + MAX_RECEIVER_CLOCK_SKEW_MS < sendBoundaryMs) {
+          return false;
+        }
+        if (Number.isFinite(dlvReceiverMs) && dlvReceiverMs + MAX_RECEIVER_CLOCK_SKEW_MS < sendBoundaryMs) {
+          return false;
+        }
+      }
+
       // Prefer receiver-side event observation timestamp when recorded (handles
       // asynchronous reviewers that start execution before returning HTTP 200),
       // otherwise use sendBoundaryAt -> acceptedAt (-> legacy createdAt in dev mode only).
@@ -1418,7 +1536,12 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
         || (executionMode === "deployment_qualification" ? "" : roundSub.dlvAt);
       const triggerMs = Date.parse(triggerAt);
       const observedStartMs = Date.parse(obsRow.observedExecutionStartedAt ?? "");
-      return Number.isFinite(triggerMs) && Number.isFinite(observedStartMs) && triggerMs <= observedStartMs;
+      if (!Number.isFinite(triggerMs) || !Number.isFinite(observedStartMs)) return false;
+      if (triggerMs > observedStartMs) return false;
+      if (Number.isFinite(sendBoundaryMs) && observedStartMs + MAX_RECEIVER_CLOCK_SKEW_MS < sendBoundaryMs) {
+        return false;
+      }
+      return true;
     };
     if (!correlate(sub1!, round1.inv, obsIds[0]) || !correlate(sub2!, round2.inv, obsIds[1])) {
       return {

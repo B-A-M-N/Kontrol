@@ -30,6 +30,15 @@ export type ExternalExecutionObservationKind =
   | "provider_attested"
   | "operator_controlled";
 
+export interface EventExecutionCorrelation {
+  invocationId: string;
+  eventId: string;
+  subscriptionId: string;
+  callbackGeneration: number;
+  deliveryId: string;
+  deliveryAttemptId: string;
+}
+
 export interface ExternalExecutionObservation {
   id: string;
   qualificationWindowId: string;
@@ -50,6 +59,9 @@ export interface ExternalExecutionObservation {
   externalExecutionId?: string;
   eventId?: string;
   subscriptionId?: string;
+  callbackGeneration?: number;
+  deliveryId?: string;
+  deliveryAttemptId?: string;
   receiverObservedAt?: string;
   supportingEvidenceRef?: string;
   notes?: string;
@@ -303,6 +315,9 @@ export interface RecordOperatorObservationInput {
   externalExecutionId?: string;
   eventId?: string;
   subscriptionId?: string;
+  callbackGeneration?: number;
+  deliveryId?: string;
+  deliveryAttemptId?: string;
   receiverObservedAt?: string;
   supportingEvidenceRef?: string;
   notes?: string;
@@ -496,7 +511,16 @@ export class ExternalExecutionObservationStore {
     const evidenceStage: ExternalExecutionEvidenceStage = "external_execution_observed";
     const eventId = input.eventId?.trim() || undefined;
     const subscriptionId = input.subscriptionId?.trim() || undefined;
+    let callbackGeneration = input.callbackGeneration;
+    let deliveryId = input.deliveryId?.trim() || undefined;
+    let deliveryAttemptId = input.deliveryAttemptId?.trim() || undefined;
     const receiverObservedAt = input.receiverObservedAt?.trim() || undefined;
+    if (callbackGeneration !== undefined && (!Number.isInteger(callbackGeneration) || callbackGeneration < 1)) {
+      throw new QualificationEvidenceError(
+        "observation_invalid_callback_generation",
+        "callbackGeneration must be a positive integer.",
+      );
+    }
     if (receiverObservedAt && !Number.isFinite(Date.parse(receiverObservedAt))) {
       throw new QualificationEvidenceError(
         "observation_invalid_receiver_timestamp",
@@ -504,6 +528,64 @@ export class ExternalExecutionObservationStore {
       );
     }
 
+    // R23-005: Bind observation correlation to immutable historical delivery/attempt
+    // identity when subscriptionId + eventId are provided (never mutating transport
+    // delivery rows, and never overriding caller-specified values silently).
+    if (subscriptionId && eventId && (callbackGeneration === undefined || !deliveryId || !deliveryAttemptId)) {
+      const attemptRow = this.db.sqlite.prepare(`
+        select id as attemptId,
+               delivery_id as deliveryId,
+               callback_generation as callbackGeneration
+          from reviewer_event_delivery_attempts
+         where invocation_id = ?
+           and subscription_id = ?
+           and event_id = ?
+           and state = 'accepted'
+         order by attempt_number desc, created_at desc
+         limit 1
+      `).get(inv.id, subscriptionId, eventId) as {
+        attemptId?: string;
+        deliveryId?: string;
+        callbackGeneration?: number | null;
+      } | undefined;
+      if (attemptRow) {
+        if (deliveryAttemptId === undefined && attemptRow.attemptId) {
+          deliveryAttemptId = attemptRow.attemptId;
+        }
+        if (deliveryId === undefined && attemptRow.deliveryId) {
+          deliveryId = attemptRow.deliveryId;
+        }
+        if (callbackGeneration === undefined && typeof attemptRow.callbackGeneration === "number") {
+          callbackGeneration = attemptRow.callbackGeneration;
+        }
+      } else {
+        const dlvRow = this.db.sqlite.prepare(`
+          select id as deliveryId,
+                 callback_generation as callbackGeneration
+            from reviewer_event_deliveries
+           where invocation_id = ?
+             and subscription_id = ?
+             and event_id = ?
+           limit 1
+        `).get(inv.id, subscriptionId, eventId) as {
+          deliveryId?: string;
+          callbackGeneration?: number | null;
+        } | undefined;
+        if (dlvRow) {
+          if (deliveryId === undefined && dlvRow.deliveryId) {
+            deliveryId = dlvRow.deliveryId;
+          }
+          if (callbackGeneration === undefined && typeof dlvRow.callbackGeneration === "number") {
+            callbackGeneration = dlvRow.callbackGeneration;
+          }
+        }
+      }
+    }
+
+    // R23-006: Keep operator-controlled observations strictly in their own durable
+    // evidence table. NEVER directly mutate `reviewer_event_deliveries.receiver_observed_at`
+    // from an operator observation — authenticated receiver acknowledgements must go
+    // through the canonical revision-protected recipient authority.
     this.db.db.insert(externalExecutionObservations).values({
       id,
       qualificationWindowId: win.qualificationWindowId,
@@ -524,22 +606,14 @@ export class ExternalExecutionObservationStore {
       externalExecutionId: input.externalExecutionId?.trim() || null,
       eventId: eventId ?? null,
       subscriptionId: subscriptionId ?? null,
+      callbackGeneration: callbackGeneration ?? null,
+      deliveryId: deliveryId ?? null,
+      deliveryAttemptId: deliveryAttemptId ?? null,
       receiverObservedAt: receiverObservedAt ?? null,
       supportingEvidenceRef: input.supportingEvidenceRef?.trim() || null,
       notes: input.notes?.trim() || null,
       createdAt,
     }).run();
-
-    // K20 Phase E: If receiverObservedAt is recorded with an exact eventId/subscriptionId,
-    // also stamp receiver_observed_at onto the matching delivery row when unset.
-    if (receiverObservedAt && subscriptionId) {
-      this.db.sqlite.prepare(`
-        update reviewer_event_deliveries
-           set receiver_observed_at = coalesce(receiver_observed_at, ?)
-         where invocation_id = ? and subscription_id = ?
-           and (? is null or event_id = ?)
-      `).run(receiverObservedAt, inv.id, subscriptionId, eventId ?? null, eventId ?? null);
-    }
 
     return {
       id,
@@ -563,6 +637,9 @@ export class ExternalExecutionObservationStore {
       ...(input.externalExecutionId?.trim() ? { externalExecutionId: input.externalExecutionId.trim() } : {}),
       ...(eventId ? { eventId } : {}),
       ...(subscriptionId ? { subscriptionId } : {}),
+      ...(callbackGeneration !== undefined ? { callbackGeneration } : {}),
+      ...(deliveryId ? { deliveryId } : {}),
+      ...(deliveryAttemptId ? { deliveryAttemptId } : {}),
       ...(receiverObservedAt ? { receiverObservedAt } : {}),
       ...(input.supportingEvidenceRef?.trim() ? { supportingEvidenceRef: input.supportingEvidenceRef.trim() } : {}),
       ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
@@ -603,6 +680,9 @@ export class ExternalExecutionObservationStore {
              external_execution_id as externalExecutionId,
              event_id as eventId,
              subscription_id as subscriptionId,
+             callback_generation as callbackGeneration,
+             delivery_id as deliveryId,
+             delivery_attempt_id as deliveryAttemptId,
              receiver_observed_at as receiverObservedAt,
              supporting_evidence_ref as supportingEvidenceRef,
              notes,
@@ -632,6 +712,9 @@ export class ExternalExecutionObservationStore {
       ...(typeof row.externalExecutionId === "string" ? { externalExecutionId: row.externalExecutionId } : {}),
       ...(typeof row.eventId === "string" ? { eventId: row.eventId } : {}),
       ...(typeof row.subscriptionId === "string" ? { subscriptionId: row.subscriptionId } : {}),
+      ...(typeof row.callbackGeneration === "number" ? { callbackGeneration: row.callbackGeneration } : {}),
+      ...(typeof row.deliveryId === "string" ? { deliveryId: row.deliveryId } : {}),
+      ...(typeof row.deliveryAttemptId === "string" ? { deliveryAttemptId: row.deliveryAttemptId } : {}),
       ...(typeof row.receiverObservedAt === "string" ? { receiverObservedAt: row.receiverObservedAt } : {}),
       ...(typeof row.supportingEvidenceRef === "string" ? { supportingEvidenceRef: row.supportingEvidenceRef } : {}),
       ...(typeof row.notes === "string" ? { notes: row.notes } : {}),

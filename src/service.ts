@@ -311,6 +311,64 @@ function extractSystemdEnvVar(unitText: string, envKey: string): string | undefi
  * existing unit file or sibling manifest affecting candidate resources is
  * unreadable or unparseable.
  */
+export function resolveSystemdOwnershipLockDir(paths: Pick<ServicePaths, "unitPath">): string {
+  return join(canonicalPath(dirname(paths.unitPath)), ".kontrol-ownership-lock");
+}
+
+/**
+ * R23-004: Structurally validate a sibling or installed `service.json`
+ * ownership manifest so incomplete or unattributable JSON objects fail closed
+ * rather than silently skipping collision checks.
+ */
+export function validateOwnershipManifest(parsed: unknown, manifestPath: string): InstalledServiceState {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`manifest ${manifestPath} root is not a JSON object`);
+  }
+  const obj = parsed as Record<string, unknown>;
+  const reqString = (field: string): string => {
+    const val = obj[field];
+    if (typeof val !== "string" || !val.trim()) {
+      throw new Error(`manifest ${manifestPath} is missing required string field "${field}"`);
+    }
+    return val.trim();
+  };
+  reqString("serviceName");
+
+  if (obj.deploymentIdentity !== undefined) {
+    if (!obj.deploymentIdentity || typeof obj.deploymentIdentity !== "object" || Array.isArray(obj.deploymentIdentity)) {
+      throw new Error(`manifest ${manifestPath} has invalid "deploymentIdentity" object`);
+    }
+    const id = obj.deploymentIdentity as Record<string, unknown>;
+    for (const field of ["instanceId", "stateDir", "coreServiceName", "aggregateTargetName"] as const) {
+      if (typeof id[field] !== "string" || !(id[field] as string).trim()) {
+        throw new Error(`manifest ${manifestPath} deploymentIdentity is missing required string field "${field}"`);
+      }
+    }
+    if (!Array.isArray(id.ownedMemberUnits) || !id.ownedMemberUnits.every((u) => typeof u === "string" && u.trim().length > 0)) {
+      throw new Error(`manifest ${manifestPath} deploymentIdentity.ownedMemberUnits must be a string array`);
+    }
+    if (
+      id.listeningPorts !== undefined
+      && (!Array.isArray(id.listeningPorts) || !id.listeningPorts.every((p) => typeof p === "number" && Number.isInteger(p) && p > 0 && p <= 65535))
+    ) {
+      throw new Error(`manifest ${manifestPath} deploymentIdentity.listeningPorts must be an array of valid port integers`);
+    }
+    for (const optPath of ["dataRoot", "stateManifestPath", "environmentFile"] as const) {
+      if (id[optPath] !== undefined && (typeof id[optPath] !== "string" || !(id[optPath] as string).trim())) {
+        throw new Error(`manifest ${manifestPath} deploymentIdentity.${optPath} must be a non-empty string when present`);
+      }
+    }
+  } else {
+    // Legacy manifest without explicit deploymentIdentity must still provide
+    // complete installed-service attribution fields; empty/partial JSON fails closed.
+    reqString("deploymentId");
+    reqString("artifactPath");
+    reqString("buildId");
+    reqString("installedAt");
+  }
+  return parsed as InstalledServiceState;
+}
+
 export function assertNoInstanceOwnershipCollision(
   paths: ServicePaths,
   components: readonly KontrolServiceComponent[],
@@ -385,8 +443,18 @@ export function assertNoInstanceOwnershipCollision(
     let entries;
     try {
       entries = readdirSync(scanRoot, { withFileTypes: true });
-    } catch {
-      continue;
+    } catch (error) {
+      const errno = error as NodeJS.ErrnoException;
+      if (errno?.code === "ENOENT") continue;
+      const isForeignDefaultScanRoot =
+        !isDefaultSystemdDir
+        && canonicalPath(scanRoot) === canonicalPath(join(baseDataRoot, "instances"))
+        && canonicalPath(scanRoot) !== canonicalPath(dirname(myDataRoot));
+      if (isForeignDefaultScanRoot) continue;
+      // R23-004: Fail closed when ownership directory enumeration is incomplete.
+      throw new Error(
+        `Refusing deployment: unable to enumerate sibling instance directory ${scanRoot} to verify ownership (${error instanceof Error ? error.message : String(error)}).`,
+      );
     }
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
@@ -404,16 +472,13 @@ export function assertNoInstanceOwnershipCollision(
         || canonicalPath(manifestPath).startsWith(`${join(baseDataRoot, "instances")}/`))
       && !canonicalPath(manifestPath).startsWith(`${dirname(myDataRoot)}/`);
 
-    // R22-009: An unreadable or unparseable sibling manifest affecting this
-    // deployment's scope MUST fail closed rather than be silently skipped.
+    // R22-009 & R23-004: An unreadable, unparseable, or structurally incomplete
+    // sibling manifest affecting this deployment's scope MUST fail closed.
     let other: InstalledServiceState | undefined;
     try {
       const raw = readFileSync(manifestPath, "utf8");
       const parsed = JSON.parse(raw) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("manifest root is not a JSON object");
-      }
-      other = parsed as InstalledServiceState;
+      other = validateOwnershipManifest(parsed, manifestPath);
     } catch (error) {
       if (!isForeignDefaultRoot) {
         throw new Error(
@@ -1120,9 +1185,30 @@ async function withDeploymentLock<T>(
   const deploymentId = explicitDeploymentId && /^[A-Za-z0-9._-]{8,128}$/.test(explicitDeploymentId)
     ? explicitDeploymentId
     : `systemd-${operation}-${Date.now()}-${process.pid}-${randomUUID()}`;
-  const lock = await acquireDeploymentLock(paths.stateDir, { operation: `systemd-${operation}`, deploymentId, pid: process.pid });
+  // R23-004: Deterministic lock ordering across instances sharing a systemd
+  // user-service namespace:
+  //   1. Acquire shared deployment-ownership lock for the systemd namespace.
+  //   2. Acquire instance-specific deployment lock in `paths.stateDir`.
+  //   3. Execute ownership validation & mutation.
+  //   4. Release in reverse order (instance lock, then shared ownership lock).
+  const sharedOwnershipLockDir = resolveSystemdOwnershipLockDir(paths);
+  const needsSharedLock = canonicalPath(sharedOwnershipLockDir) !== canonicalPath(paths.stateDir);
+  const sharedLock = needsSharedLock
+    ? await acquireDeploymentLock(sharedOwnershipLockDir, {
+        operation: `systemd-ownership-${operation}`,
+        deploymentId,
+        pid: process.pid,
+      })
+    : undefined;
+
+  let lock: DeploymentLockHandle | undefined;
   let simulatedCrash: DeploymentCrashInjectionError | undefined;
   try {
+    lock = await acquireDeploymentLock(paths.stateDir, {
+      operation: `systemd-${operation}`,
+      deploymentId,
+      pid: process.pid,
+    });
     return await action(lock, deploymentId);
   } catch (error) {
     if (error instanceof DeploymentCrashInjectionError) {
@@ -1130,17 +1216,22 @@ async function withDeploymentLock<T>(
     }
     throw error;
   } finally {
-    if (simulatedCrash) {
-      // Simulate a dead worker leaving behind a stale lock file on disk.
-      if (simulatedCrash.staleLockPid !== undefined) {
-        writeFileAtomic(
-          lock.path,
-          `${JSON.stringify({ ...lock.record, pid: simulatedCrash.staleLockPid, processStartToken: "started:simulated-crash" }, null, 2)}\n`,
-          0o600,
-        );
+    if (lock) {
+      if (simulatedCrash) {
+        // Simulate a dead worker leaving behind a stale lock file on disk.
+        if (simulatedCrash.staleLockPid !== undefined) {
+          writeFileAtomic(
+            lock.path,
+            `${JSON.stringify({ ...lock.record, pid: simulatedCrash.staleLockPid, processStartToken: "started:simulated-crash" }, null, 2)}\n`,
+            0o600,
+          );
+        }
+      } else {
+        await releaseDeploymentLock(paths.stateDir, lock.record.token);
       }
-    } else {
-      await releaseDeploymentLock(paths.stateDir, lock.record.token);
+    }
+    if (sharedLock) {
+      await releaseDeploymentLock(sharedOwnershipLockDir, sharedLock.record.token);
     }
   }
 }

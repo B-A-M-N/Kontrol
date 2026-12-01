@@ -183,6 +183,7 @@ const migrations: Migration[] = [
   { version: 158, name: "approval-presentation-revision", up: migrateApprovalPresentationRevision },
   { version: 159, name: "mcp-events-subscription-health-and-delivery-authority", up: migrateMcpEventsSubscriptionHealthAndDeliveryAuthority },
   { version: 160, name: "r21-recipient-authority-and-subscription-uniqueness", up: migrateR21RecipientAuthorityAndSubscriptionUniqueness },
+  { version: 161, name: "r23-observation-delivery-correlation", up: migrateR23ObservationDeliveryCorrelation },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -3851,4 +3852,13 @@ function migrateR21RecipientAuthorityAndSubscriptionUniqueness(sqlite: Database.
       )
       where status = 'active' and logical_key is not null;
   `);
+}
+
+// R23-005: Bind external execution observations to exact delivery attempt and
+// callback generation so historical deliveries to callback generation A can
+// never be reinterpreted as evidence for callback generation B.
+function migrateR23ObservationDeliveryCorrelation(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "external_execution_observations", "callback_generation", "integer");
+  addColumnIfMissing(sqlite, "external_execution_observations", "delivery_id", "text");
+  addColumnIfMissing(sqlite, "external_execution_observations", "delivery_attempt_id", "text");
 }

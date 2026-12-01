@@ -31,6 +31,7 @@ import express from "express";
 
 import { loadConfig } from "../config.js";
 import { openDatabase } from "../db/client.js";
+import { LATEST_SCHEMA_VERSION } from "../db/migrations.js";
 import { createDispatchOutbox } from "../dispatch-outbox.js";
 import { createEventStore } from "../event-log.js";
 import { ExternalReviewerEnrollmentStore } from "./enrollment-store.js";
@@ -1580,22 +1581,21 @@ async function main() {
               buildId: meta.buildId ?? e.name,
             };
           })
-          .filter((c) => c.schemaVersion >= 160)
+          .filter((c) => c.schemaVersion === LATEST_SCHEMA_VERSION)
           .sort((a, b) => (b.schemaVersion - a.schemaVersion) || (b.mtimeMs - a.mtimeMs));
         candidateDir = candidates[0]?.dir;
       }
 
+      const receiptPath = join(tmpRoot, "r22-worker-receipt.json");
       const args = candidateDir
-        ? ["--import", "tsx", "scripts/qualify-controlled-worker-loop.mjs", "--candidate", candidateDir, "--json"]
-        : ["--import", "tsx", "scripts/qualify-controlled-worker-loop.mjs", "--json"];
+        ? ["--import", "tsx", "scripts/qualify-controlled-worker-loop.mjs", "--candidate", candidateDir, "--json", "--output", receiptPath]
+        : ["--import", "tsx", "scripts/qualify-controlled-worker-loop.mjs", "--json", "--output", receiptPath];
       const out = execFileSync(process.execPath, args, {
         cwd: process.cwd(),
         encoding: "utf8",
         timeout: 60_000,
       });
-      const jsonStart = out.indexOf("{");
-      assert.ok(jsonStart >= 0, "harness must emit JSON receipt");
-      const receipt = JSON.parse(out.slice(jsonStart)) as Record<string, unknown>;
+      const receipt = JSON.parse(readFileSync(receiptPath, "utf8")) as Record<string, unknown>;
       assert.equal(receipt.ok, true, `controlled-worker harness failed: ${out}`);
       assert.equal(receipt.workerExecutionType, "deterministic_fixture_worker");
       assert.equal(receipt.liveInferenceModelClaimed, false);
@@ -1610,13 +1610,15 @@ async function main() {
       assert.ok(typeof receipt.secondReviewId === "string" && receipt.secondReviewId.length > 0);
       assert.equal(receipt.terminalWorkSessionState, "approved");
       if (candidateDir) {
+        const runtimeId = receipt.measuredRuntimeIdentity as Record<string, unknown> | undefined;
+        const artifactMeta = receipt.verifiedArtifactMetadata as Record<string, unknown> | undefined;
         assert.equal(receipt.classification, "candidate_bound_deterministic_fixture_worker_acceptance");
-        assert.ok(typeof receipt.measuredBuildId === "string" && receipt.measuredBuildId !== "source");
-        assert.ok(typeof receipt.measuredCandidateContentSha256 === "string" && receipt.measuredCandidateContentSha256.length >= 16);
-        assert.ok(typeof receipt.measuredSchemaVersion === "number" && receipt.measuredSchemaVersion > 0);
+        assert.ok(typeof runtimeId?.buildId === "string" && runtimeId.buildId !== "source");
+        assert.ok(typeof artifactMeta?.contentSha256 === "string" && artifactMeta.contentSha256.length >= 16);
+        assert.ok(typeof runtimeId?.schemaVersion === "number" && runtimeId.schemaVersion > 0);
       }
       console.log(
-        `  [16/16] PASS: Controlled-worker workflow receipt verified (${candidateDir ? `candidate=${receipt.measuredBuildId}` : "source mode"}) (O22-001)`,
+        `  [16/16] PASS: Controlled-worker workflow receipt verified (${candidateDir ? `candidate=${(receipt.measuredRuntimeIdentity as Record<string, unknown>)?.buildId}` : "source mode"}) (O22-001)`,
       );
     }
 

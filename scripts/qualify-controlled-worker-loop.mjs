@@ -52,6 +52,7 @@ import {
   ExternalExecutionObservationStore,
   verifyExternalReviewerRoundTripEvidenceInDb,
 } from "../src/qualification/external-reviewer-evidence.js";
+import { verifyControlledWorkerCausalChain } from "../src/qualification/worker-loop-assertions.js";
 
 function sha256Hex(value) {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -105,10 +106,12 @@ const FIXTURE_WORKER_SOURCE = `
 import { createServer } from "node:http";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const mcpUrl = process.env.KONTROL_OWNER_MCP_URL;
-const workerToken = process.env.KONTROL_WORKER_TOKEN;
+const agentSecret = process.env.KONTROL_ACP_AGENT_SECRET;
 const workspaceDir = process.env.KONTROL_WORKSPACE_DIR;
+const { signWorkerToken } = await import(pathToFileURL(process.env.KONTROL_WORKER_TOKEN_MODULE).href);
 
 function parseSseOrJson(text) {
   const t = text.trim();
@@ -118,11 +121,11 @@ function parseSseOrJson(text) {
   return lines.length ? JSON.parse(lines[lines.length - 1]) : undefined;
 }
 
-async function mcpCall(sessionId, id, method, params) {
+async function mcpCall(workerToken, sessionId, id, method, params) {
   const headers = {
     "content-type": "application/json",
     accept: "application/json, text/event-stream",
-    authorization: "Bearer " + workerToken,
+    "x-kontrol-worker-token": workerToken,
     ...(sessionId ? { "mcp-session-id": sessionId } : {}),
   };
   const res = await fetch(mcpUrl, {
@@ -134,12 +137,25 @@ async function mcpCall(sessionId, id, method, params) {
   return { status: res.status, sessionId: res.headers.get("mcp-session-id") ?? sessionId, body: parseSseOrJson(text), raw: text };
 }
 
-async function executeWorkerRun(workSessionId, remoteRunId) {
+async function executeWorkerRun(body, remoteRunId) {
   try {
-    const init = await mcpCall(undefined, 1, "initialize", {
+    const workSessionId = body.session_id;
+    const workerToken = signWorkerToken({
+      tokenVersion: 2,
+      role: "worker",
+      workSessionId,
+      workspaceSessionId: body.workspace_session_id,
+      ...(typeof body.parent_run_id === "string" ? { runId: body.parent_run_id } : {}),
+      ...(typeof body.attempt_number === "number" ? { attemptNumber: body.attempt_number } : {}),
+      ...(typeof body.agent_id === "string" ? { agentId: body.agent_id } : {}),
+      ...(typeof body.dispatch_idempotency_key === "string" ? { dispatchIdempotencyKey: body.dispatch_idempotency_key } : {}),
+      ...(typeof body.workspace_lease_nonce === "string" ? { workspaceLeaseNonce: body.workspace_lease_nonce } : {}),
+      exp: Date.now() + 10 * 60_000,
+    }, agentSecret);
+    const init = await mcpCall(workerToken, undefined, 1, "initialize", {
       protocolVersion: "2025-03-26",
       capabilities: {},
-      clientInfo: { name: "r21-fixture-worker", version: "1.0.0" },
+      clientInfo: { name: "r23-fixture-worker", version: "1.0.0" },
     });
     if (init.status !== 200 || !init.sessionId) {
       throw new Error("worker initialize failed: " + init.status + " " + init.raw);
@@ -148,7 +164,7 @@ async function executeWorkerRun(workSessionId, remoteRunId) {
 
     // Round 1: worker independently edits workspace and calls submit_for_review
     writeFileSync(join(workspaceDir, "feature.ts"), "export const version = 1;\\n", "utf8");
-    const sub1 = await mcpCall(sid, 2, "tools/call", {
+    const sub1 = await mcpCall(workerToken, sid, 2, "tools/call", {
       name: "submit_for_review",
       arguments: {
         sessionId: workSessionId,
@@ -160,7 +176,7 @@ async function executeWorkerRun(workSessionId, remoteRunId) {
     }
 
     // Worker blocks on Kontrol's real await_review_feedback to receive continuation
-    const fb = await mcpCall(sid, 3, "tools/call", {
+    const fb = await mcpCall(workerToken, sid, 3, "tools/call", {
       name: "await_review_feedback",
       arguments: {
         sessionId: workSessionId,
@@ -176,7 +192,7 @@ async function executeWorkerRun(workSessionId, remoteRunId) {
 
     // Round 2: worker independently applies requested change and resubmits
     writeFileSync(join(workspaceDir, "feature.ts"), "export const version = " + nextVersion + ";\\n", "utf8");
-    const sub2 = await mcpCall(sid, 4, "tools/call", {
+    const sub2 = await mcpCall(workerToken, sid, 4, "tools/call", {
       name: "submit_for_review",
       arguments: {
         sessionId: workSessionId,
@@ -232,7 +248,7 @@ const server = createServer(async (req, res) => {
     res.writeHead(202, { "content-type": "application/json" });
     res.end(JSON.stringify(responseBody));
     if (workSessionId) {
-      void executeWorkerRun(workSessionId, remoteRunId);
+      void executeWorkerRun({ ...body, session_id: workSessionId }, remoteRunId);
     }
     return;
   }
@@ -274,8 +290,8 @@ async function main() {
     buildMeta = JSON.parse(readFileSync(join(artifactPath, "build-meta.json"), "utf8"));
   }
 
-  const runId = `r22wrk_${randomUUID().slice(0, 12)}`;
-  const deploymentId = `dep_${runId}`;
+  const runId = `r23wrk_${randomUUID().slice(0, 12)}`;
+  const harnessRunId = `harness_${runId}`;
   const tmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
   const stateDir = join(tmpRoot, "state");
   const repoDir = join(tmpRoot, "workspace");
@@ -360,7 +376,10 @@ async function main() {
   let workerChild;
   let db;
   let measuredBuildId = "source";
-  let measuredCandidateContentSha256 = "source";
+  let measuredRuntimeArtifactPath = "source";
+  let measuredDeploymentId = null;
+  let verifiedArtifactBuildId = buildMeta?.buildId ?? null;
+  let verifiedArtifactContentSha256 = buildMeta?.contentSha256 ?? null;
   let measuredSchemaVersion = 0;
   try {
     const ownerToken = `r22-owner-${randomUUID()}`;
@@ -417,11 +436,14 @@ async function main() {
       recordAssertion("candidate_core_readyz_200", Boolean(readyRes?.ready), `Candidate /core-readyz ready=${String(readyRes?.ready)}.`);
       const liveIdentity = JSON.parse(readFileSync(join(stateDir, "server.identity.json"), "utf8"));
       measuredBuildId = liveIdentity.buildId;
-      measuredCandidateContentSha256 = buildMeta.contentSha256;
+      measuredRuntimeArtifactPath = resolve(liveIdentity.artifactPath);
+      measuredDeploymentId = typeof liveIdentity.deploymentId === "string" && liveIdentity.deploymentId.trim()
+        ? liveIdentity.deploymentId.trim()
+        : null;
       recordAssertion(
         "candidate_live_identity_matches_artifact",
-        liveIdentity.buildId === buildMeta.buildId && resolve(liveIdentity.artifactPath) === artifactPath,
-        `Measured live buildId=${liveIdentity.buildId}, contentSha256=${buildMeta.contentSha256}.`,
+        liveIdentity.buildId === buildMeta.buildId && measuredRuntimeArtifactPath === artifactPath,
+        `Measured live buildId=${liveIdentity.buildId}, artifactPath=${measuredRuntimeArtifactPath}; verified artifact contentSha256=${buildMeta.contentSha256}.`,
       );
     } else {
       const config = loadConfig({
@@ -486,7 +508,8 @@ async function main() {
       env: {
         ...process.env,
         KONTROL_OWNER_MCP_URL: ownerMcpUrl,
-        KONTROL_WORKER_TOKEN: agentSecret,
+        KONTROL_ACP_AGENT_SECRET: agentSecret,
+        KONTROL_WORKER_TOKEN_MODULE: resolve("src/acp-worker-token.mjs"),
         KONTROL_WORKSPACE_DIR: repoDir,
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -740,29 +763,21 @@ async function main() {
       `Reviewer approved Round 2 submission (${JSON.stringify(settle2.body?.result?.isError ? settle2.body?.result?.content : "ok")}).`,
     );
 
-    // Verify genuine runtime-created DB records (acp_runs, dispatch attempts, continuations, submissions, feedback, work session)
-    const runRows = db.sqlite.prepare("select run_id as id, status from acp_runs where work_session_id = ?").all(workSessionId);
-    const attemptRows = runRows.length > 0
-      ? db.sqlite.prepare("select dispatch_idempotency_key as id from acp_run_dispatch_attempts where run_id = ? order by created_at asc").all(runRows[0].id)
-      : [];
-    const contRows = db.sqlite.prepare("select id, status, delivered_at as deliveredAt, consumed_at as consumedAt from continuations where session_id = ?").all(workSessionId);
-    const subRows = db.sqlite.prepare("select id, submission_number as submissionNumber from work_session_submissions where work_session_id = ? order by submission_number asc").all(workSessionId);
-    const fbRows = db.sqlite.prepare("select id, verdict from work_session_feedback where work_session_id = ? order by created_at asc").all(workSessionId);
-    const wsRow = db.sqlite.prepare("select status from work_sessions where id = ? limit 1").get(workSessionId);
+    // R23-007: Verify genuine runtime-created DB records AND exact causal
+    // linkage across acp_runs, accepted acp_run_dispatch_attempts (NO fallback
+    // to workerRunId), submission producer identities, continuation -> first
+    // review & original worker -> second submission -> final approval.
+    const causal = verifyControlledWorkerCausalChain(db.sqlite, workSessionId);
     recordAssertion(
       "runtime_persisted_acp_run_and_continuation",
-      runRows.length >= 1
-        && contRows.length === 1
-        && (contRows[0].status === "completed" || contRows[0].status === "consumed")
-        && Boolean(contRows[0].deliveredAt || contRows[0].consumedAt)
-        && subRows.length === 2
-        && fbRows.length === 2
-        && wsRow?.status === "approved",
-      `acp_runs=${runRows.length}, continuations=${contRows.length} (status=${contRows[0]?.status}), submissions=${subRows.length}, feedback=${fbRows.length}, terminalState=${wsRow?.status}.`,
+      causal.ok,
+      causal.ok
+        ? `runId=${causal.workerRunId}, dispatchAttemptId=${causal.workerDispatchAttemptId} (${causal.workerDispatchAttemptStatus}), sub1=${causal.firstSubmissionId}, fb1=${causal.firstReviewId}, cont=${causal.continuationId}, sub2=${causal.secondSubmissionId}, fb2=${causal.secondReviewId}, terminalState=${causal.terminalWorkSessionState}.`
+        : `${causal.code}: ${causal.reason}`,
     );
 
     const receipt = {
-      schema: "kontrol.r22-controlled-worker-acceptance.v1",
+      schema: "kontrol.r23-controlled-worker-acceptance.v1",
       classification: artifactPath
         ? "candidate_bound_deterministic_fixture_worker_acceptance"
         : "deterministic_fixture_worker_acceptance",
@@ -770,19 +785,30 @@ async function main() {
       liveInferenceModelClaimed: false,
       externalHostParityClaimed: false,
       runId,
-      measuredBuildId,
-      measuredCandidateContentSha256,
-      measuredSchemaVersion,
-      deploymentId,
+      harnessRunId,
+      measuredRuntimeIdentity: {
+        buildId: measuredBuildId,
+        artifactPath: measuredRuntimeArtifactPath,
+        schemaVersion: measuredSchemaVersion,
+        deploymentId: measuredDeploymentId,
+      },
+      verifiedArtifactMetadata: artifactPath && buildMeta
+        ? {
+            buildId: verifiedArtifactBuildId,
+            contentSha256: verifiedArtifactContentSha256,
+            artifactPath,
+          }
+        : null,
       workSessionId,
-      workerRunId: runRows[0]?.id,
-      workerDispatchAttemptId: attemptRows[0]?.id ?? runRows[0]?.id,
-      firstSubmissionId: subRows[0]?.id,
-      firstReviewId: fbRows[0]?.id,
-      continuationId: contRows[0]?.id,
-      secondSubmissionId: subRows[1]?.id,
-      secondReviewId: fbRows[1]?.id,
-      terminalWorkSessionState: wsRow?.status,
+      workerRunId: causal.workerRunId,
+      workerDispatchAttemptId: causal.workerDispatchAttemptId,
+      workerDispatchAttemptStatus: causal.workerDispatchAttemptStatus,
+      firstSubmissionId: causal.firstSubmissionId,
+      firstReviewId: causal.firstReviewId,
+      continuationId: causal.continuationId,
+      secondSubmissionId: causal.secondSubmissionId,
+      secondReviewId: causal.secondReviewId,
+      terminalWorkSessionState: causal.terminalWorkSessionState,
       invocations: [inv1Id, inv2Id],
       subscriptionId: healthySubId,
       deadSubscriberHits: deadHits,

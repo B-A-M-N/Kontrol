@@ -928,24 +928,21 @@ export class ReviewerEventSubscriptionStore {
    * callback generation).
    */
   consumeDueRecipientRetries(
-    optionsOrNow?:
-      | Date
-      | {
-          now?: Date;
-          limit?: number;
-          maxAttempts?: number;
-          enqueueRecipientRetry?: (obligation: {
-            deliveryId: string;
-            invocationId: string;
-            eventId: string;
-            subscriptionId: string;
-            expectedDeliveryRevision: number;
-            expectedCallbackGeneration: number;
-            routeEpoch: number;
-            workspaceSessionId: string;
-          }) => void;
-        },
-    legacyLimit = 20,
+    options: {
+      now?: Date;
+      limit?: number;
+      maxAttempts?: number;
+      enqueueRecipientRetry: (obligation: {
+        deliveryId: string;
+        invocationId: string;
+        eventId: string;
+        subscriptionId: string;
+        expectedDeliveryRevision: number;
+        expectedCallbackGeneration: number;
+        routeEpoch: number;
+        workspaceSessionId: string;
+      }) => void;
+    },
   ): Array<{
     deliveryId: string;
     invocationId: string;
@@ -956,9 +953,12 @@ export class ReviewerEventSubscriptionStore {
     routeEpoch: number;
     workspaceSessionId: string;
   }> {
-    const opts = optionsOrNow instanceof Date
-      ? { now: optionsOrNow, limit: legacyLimit }
-      : (optionsOrNow ?? {});
+    if (!options || typeof options.enqueueRecipientRetry !== "function") {
+      throw new Error(
+        "consumeDueRecipientRetries requires an enqueueRecipientRetry callback so deadline consumption and outbox enqueue remain atomic.",
+      );
+    }
+    const opts = options;
     const now = opts.now ?? new Date();
     const limit = opts.limit ?? 20;
     const maxAttempts = opts.maxAttempts ?? 8;
@@ -1078,8 +1078,8 @@ export class ReviewerEventSubscriptionStore {
             routeEpoch: row.routeEpoch,
             workspaceSessionId: row.workspaceSessionId,
           };
-          // R22-001: Enqueue inside the SAME SQLite transaction; any throw rolls back!
-          opts.enqueueRecipientRetry?.(obligation);
+          // R22-001 / R23-003: Mandatory enqueue inside the SAME SQLite transaction; any throw rolls back!
+          opts.enqueueRecipientRetry(obligation);
           consumed.push(obligation);
         }
       }
@@ -1293,6 +1293,8 @@ export class ReviewerEventSubscriptionStore {
     reconciliationAction?: string;
     reconciliationNote?: string;
     allowOverwriteAccepted?: boolean;
+    /** R23-002: When false, persists a durable deferral without counting an outbound transmission attempt. */
+    countAsAttempt?: boolean;
     now?: Date;
   }): { updated: boolean; deliveryId: string; revision: number; state: RecipientDeliveryState } {
     const nowIso = (input.now ?? new Date()).toISOString();
@@ -1485,6 +1487,7 @@ export class ReviewerEventSubscriptionStore {
       }
 
       const deliveryId = `evdlv_${randomUUID()}`;
+      const initialAttempts = input.countAsAttempt === false ? 0 : 1;
       this.db.db.insert(reviewerEventDeliveries).values({
         id: deliveryId,
         invocationId: input.invocationId,
@@ -1498,7 +1501,7 @@ export class ReviewerEventSubscriptionStore {
         httpStatus: input.httpStatus ?? null,
         errorCode: input.errorCode ?? null,
         errorReason: input.errorReason ?? null,
-        attempts: 1,
+        attempts: initialAttempts,
         nextEligibleAt: input.nextEligibleAt ?? null,
         sendBoundaryAt: sendBoundaryAt ?? null,
         acceptedAt: acceptedAt ?? null,
@@ -1511,24 +1514,26 @@ export class ReviewerEventSubscriptionStore {
         updatedAt: nowIso,
       }).run();
 
-      this.db.db.insert(reviewerEventDeliveryAttempts).values({
-        id: `evatt_${randomUUID()}`,
-        deliveryId,
-        invocationId: input.invocationId,
-        subscriptionId: input.subscriptionId,
-        eventId: input.eventId,
-        attemptNumber: 1,
-        state: input.state,
-        callbackGeneration: effectiveCallbackGen,
-        deliveryEvidenceClass: input.deliveryEvidenceClass ?? null,
-        httpStatus: input.httpStatus ?? null,
-        errorCode: input.errorCode ?? null,
-        errorReason: input.errorReason ?? null,
-        sendBoundaryAt: sendBoundaryAt ?? null,
-        acceptedAt: acceptedAt ?? null,
-        nextEligibleAt: input.nextEligibleAt ?? null,
-        createdAt: nowIso,
-      }).run();
+      if (input.countAsAttempt !== false) {
+        this.db.db.insert(reviewerEventDeliveryAttempts).values({
+          id: `evatt_${randomUUID()}`,
+          deliveryId,
+          invocationId: input.invocationId,
+          subscriptionId: input.subscriptionId,
+          eventId: input.eventId,
+          attemptNumber: 1,
+          state: input.state,
+          callbackGeneration: effectiveCallbackGen,
+          deliveryEvidenceClass: input.deliveryEvidenceClass ?? null,
+          httpStatus: input.httpStatus ?? null,
+          errorCode: input.errorCode ?? null,
+          errorReason: input.errorReason ?? null,
+          sendBoundaryAt: sendBoundaryAt ?? null,
+          acceptedAt: acceptedAt ?? null,
+          nextEligibleAt: input.nextEligibleAt ?? null,
+          createdAt: nowIso,
+        }).run();
+      }
 
       return {
         updated: true,
@@ -1537,6 +1542,38 @@ export class ReviewerEventSubscriptionStore {
         state: input.state,
       };
     })();
+  }
+
+  /**
+   * R23-002: Persist a durable recipient deferral when a new eligible event
+   * arrives while the subscription is already cooling down. Does NOT count as
+   * an outbound transmission attempt (`attempts = 0`), and participates in
+   * `consumeDueRecipientRetries()` and invocation lifetime expiry.
+   */
+  deferRecipientDelivery(input: {
+    invocationId: string;
+    eventId: string;
+    eventType: ReviewerEventType;
+    subscriptionId: string;
+    callbackGeneration: number;
+    nextEligibleAt: string;
+    reason?: "subscription_cooldown" | string;
+    now?: Date;
+  }): { updated: boolean; deliveryId: string; revision: number; state: RecipientDeliveryState } {
+    return this.recordRecipientDelivery({
+      invocationId: input.invocationId,
+      subscriptionId: input.subscriptionId,
+      eventId: input.eventId,
+      eventType: input.eventType,
+      state: "failed",
+      expectation: { kind: "absent" },
+      callbackGeneration: input.callbackGeneration,
+      errorCode: "subscription_cooldown",
+      errorReason: input.reason ?? "subscription_cooldown",
+      nextEligibleAt: input.nextEligibleAt,
+      countAsAttempt: false,
+      now: input.now,
+    });
   }
 
   getSigningSecret(ref: string): string | undefined {

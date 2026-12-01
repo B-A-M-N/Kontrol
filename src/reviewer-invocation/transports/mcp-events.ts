@@ -127,6 +127,7 @@ export async function deliverSingleMcpEventRecipient(input: {
   context?: TransportDispatchContext;
   requireAuthorityContext?: boolean;
   expectedCallbackGeneration?: number;
+  nowProvider?: () => Date;
   fetchImpl?: typeof fetch;
 }): Promise<SingleRecipientDispatchResult> {
   const {
@@ -140,6 +141,7 @@ export async function deliverSingleMcpEventRecipient(input: {
     context,
     requireAuthorityContext = false,
     expectedCallbackGeneration,
+    nowProvider,
     fetchImpl,
   } = input;
   const eventType = eventTypeForProtocol(invocation.protocol);
@@ -236,7 +238,8 @@ export async function deliverSingleMcpEventRecipient(input: {
           return authCheck;
         }
       }
-      const sendBoundaryAt = new Date().toISOString();
+      const liveNow = nowProvider ? nowProvider() : new Date();
+      const sendBoundaryAt = liveNow.toISOString();
       const boundaryRec = subscriptions.recordRecipientDelivery({
         invocationId: invocation.id,
         subscriptionId: sub.id,
@@ -246,6 +249,7 @@ export async function deliverSingleMcpEventRecipient(input: {
         expectation,
         callbackGeneration: sub.callbackGeneration,
         sendBoundaryAt,
+        now: liveNow,
       });
       // R21-001: NEVER transmit if the durable send-boundary CAS was rejected!
       if (!boundaryRec.updated || boundaryRec.state !== "dispatch_boundary_crossed") {
@@ -604,6 +608,45 @@ export function createMcpEventsTransport(deps: {
         ) {
           const eligibleMs = Date.parse(sub.health.retryEligibleAt);
           if (Number.isFinite(eligibleMs) && eligibleMs > nowMs) {
+            // R23-002: Persist a durable recipient deferral when a new eligible
+            // event arrives while the subscription is already cooling down so
+            // consumeDueRecipientRetries() recovers this recipient even if a
+            // sibling accepts or becomes uncertain. Respect invocation lifetime
+            // and never count a deferral as an attempted outbound transmission.
+            const lifetimeCeilings = [
+              invocation.pickupDeadlineAt ? Date.parse(invocation.pickupDeadlineAt) : Infinity,
+              invocation.maxLifetimeAt ? Date.parse(invocation.maxLifetimeAt) : Infinity,
+            ].filter((t) => Number.isFinite(t));
+            const effectiveLifetimeMs = lifetimeCeilings.length > 0 ? Math.min(...lifetimeCeilings) : Infinity;
+            if (eligibleMs < effectiveLifetimeMs) {
+              if (!prior) {
+                deps.subscriptions.deferRecipientDelivery({
+                  invocationId: invocation.id,
+                  eventId,
+                  eventType,
+                  subscriptionId: sub.id,
+                  callbackGeneration: sub.callbackGeneration,
+                  nextEligibleAt: sub.health.retryEligibleAt,
+                  reason: "subscription_cooldown",
+                  now,
+                });
+              } else if (
+                prior.state === "failed"
+                && prior.callbackGeneration === sub.callbackGeneration
+                && (!prior.nextEligibleAt || Date.parse(prior.nextEligibleAt) < eligibleMs)
+              ) {
+                deps.subscriptions.rescheduleRecipientRetry({
+                  invocationId: invocation.id,
+                  subscriptionId: sub.id,
+                  eventId,
+                  expectedRevision: prior.revision,
+                  expectedCallbackGeneration: sub.callbackGeneration,
+                  retryAt: sub.health.retryEligibleAt,
+                  reason: "subscription_cooldown",
+                  now,
+                });
+              }
+            }
             pendingCount++;
             noteRetryAt(sub.health.retryEligibleAt);
             continue;
