@@ -73,7 +73,11 @@ export function createReviewerInvocationDispatcher(deps: {
 
   const subscriptions = new ReviewerEventSubscriptionStore(deps.db, enrollments, secrets, {
     allowedCallbackHosts: allowedHosts,
-    allowLoopbackHttp: false,
+    // Production strictly requires HTTPS. The ISOLATED QUALIFICATION instance
+    // may explicitly opt in via KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP=1 so
+    // real event delivery reaches a loopback webhook endpoint during
+    // operational qualification (K20; explicit, env-gated, defaults off).
+    allowLoopbackHttp: process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP === "1",
   });
 
   const transportCredentials = new ScopedTransportCredentialStore(deps.config.stateDir);
