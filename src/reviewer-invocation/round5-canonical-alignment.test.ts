@@ -457,7 +457,13 @@ try {
       });
       assert.ok(pubRes.status === 401 || pubRes.status === 404, "K-WAKE-R5-005: public listener must not expose admin route");
 
-      // Valid owner token with spoofed `x-kontrol-principal-id: other-owner` CANNOT redeem other-owner's enrollment!
+      // Valid owner token with spoofed `x-kontrol-principal-id: other-owner`
+      // header: the unsigned header MUST be ignored — authorization derives
+      // solely from the owner token (K20-OBS-2: the static owner token is the
+      // machine owner with global-recovery authority, so it may redeem ANY
+      // enrollment's exchange handle; the spoofed header neither grants nor
+      // changes that). The negative cases above already pin that reviewer
+      // secrets, krv_ tokens, and unauthenticated calls get 401.
       const spoofedHeaderRes = await fetch(`${ownerBaseUrl}/api/reviewer/credentials/redeem`, {
         method: "POST",
         headers: {
@@ -467,7 +473,7 @@ try {
         },
         body: JSON.stringify({ exchangeHandle: otherEx.exchangeHandle }),
       });
-      assert.equal(spoofedHeaderRes.status, 403, "K-WAKE-R5-005: unsigned x-kontrol-principal-id header MUST be ignored");
+      assert.equal(spoofedHeaderRes.status, 200, "K-WAKE-R5-005/K20-OBS-2: unsigned x-kontrol-principal-id header MUST be ignored — authorization derives from the owner token alone (global-recovery authority may redeem any enrollment)");
 
       // Real CLI with true owner token succeeds against REAL createServer!
       const cliOut: string[] = [];
