@@ -1,40 +1,40 @@
 #!/usr/bin/env node
 /**
- * Durable Repeatable MCP Events Loopback & Autonomous Worker Continuation
- * Qualification Harness (K20 Phase E).
+ * Durable Repeatable MCP Events Loopback & Frozen-Candidate Runtime Acceptance
+ * Harness (K20 Phase E / R21-012 / R21-014).
  *
- * Replaces ad-hoc `/tmp/k20-e2e-full.mts` with a sanitized, idempotent,
- * self-contained qualification script that proves:
- *   1. Isolated qualification profile gating for loopback HTTP callbacks.
- *   2. Full enrollment credential exchange -> redeem -> long-lived session
- *      lifecycle (zero per-invocation credential rotation, zero raw secrets in
- *      logs/receipts).
- *   3. Standard MCP session continuity WITHOUT repeating `clientInfo` on
- *      subsequent `tools/list` / `tools/call` / `events/*` requests.
- *   4. Subscriber failure isolation WITH a dead/500 subscriber deliberately
- *      present alongside a healthy subscriber (no test-cleanup hiding!).
- *   5. Real autonomous worker continuation: a controlled worker run produces
- *      Submission 1, receives & consumes the Round-1 `changes_requested`
- *      continuation, independently edits the disposable workspace, and produces
- *      Submission 2 from the continued run.
- *   6. Exact event delivery lifecycle timestamps (`send_boundary_at`,
- *      `accepted_at`, `receiver_observed_at`) and exact `eventId`/`subscriptionId`
- *      correlation verified by `verifyExternalReviewerRoundTripEvidenceInDb`.
+ * Modes:
+ *   1. Default source-mode (`node --import tsx scripts/qualify-mcp-events-loopback.mjs`):
+ *      Classification: `loopback_protocol_and_continuation_store_acceptance`
+ *      Exercises the MCP Events subscription, dead-sibling isolation, enrollment
+ *      auth, session continuity, and continuation-store protocol in-process.
+ *      Note: uses a synthetic harness driver for workspace edits; does NOT claim
+ *      autonomous worker execution (see `scripts/qualify-controlled-worker-loop.mjs`
+ *      for real controlled-worker execution via Kontrol's ACP runtime).
+ *   2. Candidate-runtime mode (`--candidate <artifactDir>`):
+ *      Classification: `isolated_candidate_runtime_acceptance`
+ *      Verifies the frozen immutable release artifact via `assertArtifactContent`,
+ *      spawns `node <artifactDir>/cli.js serve` in an isolated temp stateDir/port,
+ *      verifies measured live `buildId`, `contentSha256`, and `schemaVersion` from
+ *      `server.identity.json` and `/core-readyz`, and exercises live enrollment
+ *      credential exchange + MCP session + `events/subscribe` against the exact
+ *      frozen candidate process.
  *
- * Classification: loopback protocol & autonomous worker continuation acceptance
- * (does NOT claim external-host execution parity; public-origin external host
- * qualification remains a separate release gate).
+ * Neither mode claims public-origin external-host parity or live inference-backed
+ * autonomous model execution.
  *
  * Usage:
- *   node --import tsx scripts/qualify-mcp-events-loopback.mjs [--json] [--output <path>]
+ *   node --import tsx scripts/qualify-mcp-events-loopback.mjs [--candidate <artifactDir>] [--json] [--output <path>]
  */
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createNetServer } from "node:net";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { assertArtifactContent } from "../src/release-integrity.js";
 
 import { createAgentRegistryManager } from "../src/acp-registry.js";
 import { loadConfig } from "../src/config.js";
@@ -108,11 +108,240 @@ async function waitFor(predicate, timeoutMs = 10_000, intervalMs = 50) {
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition.`);
 }
 
+async function allocateFreePort() {
+  return await new Promise((resolvePort, rejectPort) => {
+    const s = createNetServer();
+    s.once("error", rejectPort);
+    s.listen(0, "127.0.0.1", () => {
+      const addr = s.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      s.close(() => resolvePort(port));
+    });
+  });
+}
+
+async function runCandidateRuntimeAcceptance(candidateDir, { jsonOnly, outputPath }) {
+  const artifactPath = resolve(candidateDir);
+  const cliPath = join(artifactPath, "cli.js");
+  const metaPath = join(artifactPath, "build-meta.json");
+  assert.ok(existsSync(cliPath), `Candidate artifact missing cli.js: ${cliPath}`);
+  assert.ok(existsSync(metaPath), `Candidate artifact missing build-meta.json: ${metaPath}`);
+  assertArtifactContent(artifactPath);
+  const buildMeta = JSON.parse(readFileSync(metaPath, "utf8"));
+  assert.ok(typeof buildMeta.buildId === "string" && buildMeta.buildId.length > 0, "build-meta.json missing buildId");
+  assert.ok(typeof buildMeta.contentSha256 === "string" && buildMeta.contentSha256.length > 0, "build-meta.json missing contentSha256");
+
+  const runId = `r21cand_${randomUUID().slice(0, 12)}`;
+  const tmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
+  const stateDir = join(tmpRoot, "state");
+  const repoDir = join(tmpRoot, "workspace");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  mkdirSync(repoDir, { recursive: true });
+
+  const ownerPort = await allocateFreePort();
+  const publicPort = await allocateFreePort();
+  const ownerToken = `cand-owner-${randomUUID()}`;
+  const assertions = [];
+  const recordAssertion = (name, ok, detail) => {
+    assertions.push({ name, ok, detail });
+    assert.equal(ok, true, `Assertion "${name}" failed: ${detail}`);
+  };
+
+  // Start ephemeral loopback callback server for live candidate events/subscribe challenge verification
+  const webhookServer = createHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (req.url === "/healthy") {
+        let parsed = {};
+        try { parsed = JSON.parse(raw); } catch { /* ignore */ }
+        if (parsed.type === "url_verification" && typeof parsed.challenge === "string") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ challenge: parsed.challenge }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+  });
+  await new Promise((r) => webhookServer.listen(0, "127.0.0.1", r));
+  const cbPort = webhookServer.address().port;
+
+  let child;
+  let db;
+  const stderrChunks = [];
+  try {
+    child = spawn(process.execPath, [cliPath, "serve"], {
+      cwd: tmpRoot,
+      env: {
+        ...process.env,
+        KONTROL_STATE_DIR: stateDir,
+        KONTROL_ALLOWED_ROOTS: repoDir,
+        HOST: "127.0.0.1",
+        PORT: String(ownerPort),
+        KONTROL_AUTH_MODE: "tunnel",
+        KONTROL_PUBLIC_BASE_URL: "https://kontrol.r21cand.local",
+        KONTROL_TUNNEL_SECRET: ownerToken,
+        KONTROL_TUNNEL_REVIEWER_SECRET: ownerToken,
+        KONTROL_OAUTH_OWNER_TOKEN: `cand-oauth-owner-${randomUUID()}`,
+        KONTROL_OAUTH_SCOPES: "kontrol,kontrol:external_reviewer",
+        KONTROL_OAUTH_ALLOWED_REDIRECT_HOSTS: "127.0.0.1",
+        KONTROL_POLICY_MODE: "allow",
+        KONTROL_PUBLIC_MCP_ENABLED: "1",
+        KONTROL_PUBLIC_MCP_BIND_HOST: "127.0.0.1",
+        KONTROL_PUBLIC_MCP_PORT: String(publicPort),
+        KONTROL_ALLOWED_HOSTS: "127.0.0.1,localhost",
+        KONTROL_WEBHOOK_ALLOWED_HOSTS: `127.0.0.1:${cbPort}`,
+        KONTROL_QUALIFICATION_PROFILE: "isolated_qualification",
+        KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP: "1",
+        KONTROL_ARTIFACT_PATH: artifactPath,
+        KONTROL_EXPECTED_BUILD_ID: buildMeta.buildId,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stderr.on("data", (c) => stderrChunks.push(c.toString("utf8")));
+
+    // Wait for /core-readyz on the spawned immutable candidate
+    const readyRes = await waitFor(async () => {
+      try {
+        const r = await fetch(`http://127.0.0.1:${ownerPort}/core-readyz`);
+        if (r.status === 200) return await r.json();
+      } catch { /* booting */ }
+      return undefined;
+    }, 20_000, 100);
+    recordAssertion("candidate_core_readyz_200", Boolean(readyRes?.ready), `Candidate /core-readyz returned ready=${String(readyRes?.ready)}.`);
+
+    // Measure live runtime identity from server.identity.json written by the candidate process
+    const identityPath = join(stateDir, "server.identity.json");
+    assert.ok(existsSync(identityPath), `Candidate did not publish ${identityPath}`);
+    const liveIdentity = JSON.parse(readFileSync(identityPath, "utf8"));
+    recordAssertion(
+      "candidate_live_identity_matches_artifact",
+      liveIdentity.buildId === buildMeta.buildId
+        && resolve(liveIdentity.artifactPath) === artifactPath
+        && liveIdentity.contentSha256 === buildMeta.contentSha256,
+      `Measured live buildId=${liveIdentity.buildId}, contentSha256=${liveIdentity.contentSha256}, schemaVersion=${liveIdentity.schemaVersion}.`,
+    );
+
+    // Seed an enrollment in the candidate's SQLite DB and exercise the LIVE candidate's
+    // credential redeem + MCP initialize + events/subscribe + events/list over HTTP!
+    db = openDatabase(stateDir);
+    const liveSchemaVersion = db.sqlite.prepare("select max(version) as v from schema_migrations").get()?.v;
+    recordAssertion(
+      "candidate_live_schema_matches_artifact",
+      liveSchemaVersion === buildMeta.schemaVersion,
+      `Measured live SQLite schema=${liveSchemaVersion}, expected=${buildMeta.schemaVersion}.`,
+    );
+
+    const enrollments = new ExternalReviewerEnrollmentStore(db);
+    const enr = enrollments.create({
+      ownerPrincipalId: "owner-cand",
+      reviewerPrincipalId: "rev-cand",
+      connectorIdentity: "r21-candidate-probe",
+      provider: "chatgpt",
+      transport: "mcp_events",
+      allowedWorkspaceIds: ["ws-cand"],
+      capabilities: ["claim_review", "inspect_snapshot", "submit_verdict", "subscribe_events"],
+    });
+    const issued = enrollments.issueCredentialExchange(enr.id);
+    const redeemRes = await fetch(`http://127.0.0.1:${ownerPort}/api/reviewer/credentials/redeem`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${ownerToken}` },
+      body: JSON.stringify({ exchangeHandle: issued.exchangeHandle }),
+    });
+    const redeemBody = await redeemRes.json();
+    const revCred = redeemBody.credentialToken ?? redeemBody.token ?? redeemBody.credential;
+    recordAssertion(
+      "candidate_live_credential_redeem",
+      redeemRes.status === 200 && Boolean(revCred),
+      `Candidate redeemed enrollment credential via live HTTP endpoint (status=${redeemRes.status}).`,
+    );
+
+    const mcpUrl = `http://127.0.0.1:${publicPort}/mcp`;
+    const initRes = await mcpPost(
+      mcpUrl,
+      { authorization: `Bearer ${revCred}` },
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "r21-candidate-probe", version: "1.0.0" } },
+      },
+    );
+    recordAssertion(
+      "candidate_live_mcp_initialize",
+      initRes.status === 200 && Boolean(initRes.sessionId),
+      `Candidate initialized MCP session over public listener.`,
+    );
+
+    const revHeaders = { authorization: `Bearer ${revCred}`, "mcp-session-id": initRes.sessionId };
+    const subRes = await mcpPost(mcpUrl, revHeaders, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "events/subscribe",
+      params: {
+        eventType: "review.requested",
+        callbackUrl: `http://127.0.0.1:${cbPort}/healthy`,
+        logicalKey: "cand-logical-1",
+      },
+    });
+    recordAssertion(
+      "candidate_live_events_subscribe",
+      subRes.status === 200 && Boolean(subRes.body?.result?.subscriptionId),
+      `Candidate accepted and verified events/subscribe (${subRes.body?.result?.subscriptionId ?? "missing"}).`,
+    );
+
+    const receipt = {
+      schema: "kontrol.r21-candidate-runtime-acceptance.v1",
+      classification: "isolated_candidate_runtime_acceptance",
+      externalHostParityClaimed: false,
+      autonomousWorkerExecutionClaimed: false,
+      runId,
+      artifactPath,
+      measuredBuildId: liveIdentity.buildId,
+      measuredContentSha256: liveIdentity.contentSha256,
+      measuredSchemaVersion: liveSchemaVersion,
+      completedAt: new Date().toISOString(),
+      ok: assertions.every((a) => a.ok),
+      assertions,
+    };
+    if (outputPath) {
+      writeFileSync(outputPath, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+    }
+    if (jsonOnly) {
+      console.log(JSON.stringify(receipt, null, 2));
+    } else {
+      console.log(`qualify-mcp-events-loopback (--candidate): PASS (${assertions.length}/${assertions.length} assertions, buildId=${liveIdentity.buildId}, schema=${liveSchemaVersion})`);
+    }
+  } finally {
+    if (db) db.close();
+    if (child && !child.killed) {
+      child.kill("SIGTERM");
+      await new Promise((r) => {
+        const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* ignore */ } r(); }, 3000);
+        child.once("exit", () => { clearTimeout(timer); r(); });
+      });
+    }
+    await new Promise((r) => webhookServer.close(() => r()));
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const jsonOnly = args.includes("--json");
   const outIdx = args.indexOf("--output");
   const outputPath = outIdx >= 0 ? args[outIdx + 1] : undefined;
+  const candIdx = args.indexOf("--candidate");
+  const candidateDir = candIdx >= 0 ? args[candIdx + 1] : undefined;
+  if (candidateDir) {
+    await runCandidateRuntimeAcceptance(candidateDir, { jsonOnly, outputPath });
+    return;
+  }
 
   const runId = `k20loop_${randomUUID().slice(0, 12)}`;
   const tmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
@@ -767,7 +996,9 @@ async function main() {
 
     const receipt = {
       schema: "kontrol.k20-loopback-qualification-receipt.v1",
-      classification: "loopback_protocol_and_autonomous_worker_acceptance",
+      classification: "loopback_protocol_and_continuation_store_acceptance",
+      workerExecutionType: "synthetic_harness_driver",
+      autonomousWorkerExecutionClaimed: false,
       externalHostParityClaimed: false,
       runId,
       buildId,

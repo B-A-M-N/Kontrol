@@ -20,9 +20,16 @@ export function systemdQuote(value: string): string {
   return `"${value.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("\t", "\\t")}"`;
 }
 
-export function componentServiceName(name: string): string {
+export function componentServiceName(name: string, instanceId?: string): string {
   if (!/^[a-z0-9][a-z0-9-]{0,38}$/.test(name)) {
     throw new Error(`Invalid service component name: ${JSON.stringify(name)}. Use lowercase letters, digits, and dashes (max 39 chars).`);
+  }
+  const normalizedInstance = instanceId?.trim().toLowerCase();
+  if (normalizedInstance && normalizedInstance !== "default" && normalizedInstance !== "core") {
+    if (!/^[a-z0-9][a-z0-9-]{0,38}$/.test(normalizedInstance)) {
+      throw new Error(`Invalid Kontrol instanceId: ${JSON.stringify(instanceId)}. Use lowercase letters, digits, and dashes (max 39 chars).`);
+    }
+    return `kontrol-${normalizedInstance}-${name}.service`;
   }
   return `kontrol-${name}.service`;
 }
@@ -99,13 +106,14 @@ export function renderServiceComponentUnit(component: KontrolServiceComponent, o
   workingDirectory: string;
   coreServiceName?: string;
   aggregateTargetName?: string;
+  instanceId?: string;
 }): string {
   const isWebUiTunnel = component.kind === "tunnel" && component.authority === "webui";
   const command = component.kind === "tunnel"
     ? (isWebUiTunnel ? withWebUiTunnelAuth(component.command) : withTunnelReviewerAuth(component.command))
     : component.command;
   return renderComponentServiceUnit({
-    serviceName: componentServiceName(component.name),
+    serviceName: componentServiceName(component.name, options.instanceId),
     kind: component.kind,
     authority: component.authority,
     description: component.kind === "tunnel"

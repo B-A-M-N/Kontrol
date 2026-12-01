@@ -33,14 +33,16 @@ import {
   createScheduledPullTransport,
   type ReviewerTransportAdapter,
 } from "./transports.js";
+import { deliverSingleMcpEventRecipient } from "./transports/mcp-events.js";
+import { buildMetadataOnlyEventPayload } from "./event-subscriptions.js";
 import { providerAdapterRegistry } from "./providers/registry.js";
-import type { ReviewerTransport } from "./types.js";
+import { eventTypeForProtocol, type ReviewerTransport } from "./types.js";
 
 export interface ReviewerInvocationDispatcher {
   start(): void;
   stop(): Promise<void>;
   wake(): void;
-  tick(): Promise<{ processed: number; expired: number }>;
+  tick(now?: Date): Promise<{ processed: number; expired: number }>;
 }
 
 const MAX_IDLE_TIMER_MS = 10 * 60_000;
@@ -205,7 +207,7 @@ export function createReviewerInvocationDispatcher(deps: {
     qualificationMode: deps.qualificationMode === true ? true : undefined,
     transports: {
       scheduled_pull: createScheduledPullTransport(),
-      mcp_events: createMcpEventsTransport({ subscriptions }),
+      mcp_events: createMcpEventsTransport({ subscriptions, ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}) }),
       https_webhook: httpsWebhookTransport,
       email_relay: emailRelayTransport,
       ...deps.extraTransports,
@@ -221,20 +223,22 @@ export function createReviewerInvocationDispatcher(deps: {
   const workerId = `reviewer-invocation-dispatcher:${process.pid}`;
   const leaseMs = 60_000;
 
-  function scheduleNextDeadline(overrideDelayMs?: number): void {
+  const DISPATCHER_OUTBOX_EVENT_TYPES = ["reviewer.invocation.ready", "reviewer.event_recipient.retry"];
+
+  function scheduleNextDeadline(overrideDelayMs?: number, now = new Date()): void {
     if (stopped) return;
     if (nextTimer) {
       clearTimeout(nextTimer);
       nextTimer = undefined;
     }
-    // T-006: one timer at the EARLIEST authoritative deadline across a
+    // T-006 & R21-002: one timer at the EARLIEST actionable deadline across a
     // caller-provided override, the next eligible outbox retry, the
-    // invocation watchdog, and the next due quota-suspension (K17-014).
-    // A later watchdog can never overwrite (or erase) an earlier retry.
+    // invocation watchdog, the next due quota-suspension (K17-014), and the
+    // next actionable recipient retry deadline (never expired historical rows).
     let earliestMs: number | undefined = overrideDelayMs !== undefined
-      ? Date.now() + overrideDelayMs
+      ? now.getTime() + overrideDelayMs
       : undefined;
-    const retryAtMs = deps.outbox.earliestPendingAvailableAtMs(["reviewer.invocation.ready"]);
+    const retryAtMs = deps.outbox.earliestPendingAvailableAtMs(DISPATCHER_OUTBOX_EVENT_TYPES);
     if (retryAtMs !== undefined && (earliestMs === undefined || retryAtMs < earliestMs)) {
       earliestMs = retryAtMs;
     }
@@ -247,13 +251,13 @@ export function createReviewerInvocationDispatcher(deps: {
     if (quotaEligibleMs !== undefined && (earliestMs === undefined || quotaEligibleMs < earliestMs)) {
       earliestMs = quotaEligibleMs;
     }
-    // K20-OBS-2.4: earliest subscription/recipient cooldown or backoff also arms the timer.
-    const subRetryMs = subscriptions.getEarliestRetryEligibleAtMs();
+    // R21-002: earliest actionable recipient retry deadline backed by a live invocation & active subscription.
+    const subRetryMs = subscriptions.getEarliestRetryEligibleAtMs(now);
     if (subRetryMs !== undefined && (earliestMs === undefined || subRetryMs < earliestMs)) {
       earliestMs = subRetryMs;
     }
     if (earliestMs === undefined) return;
-    const delayMs = Math.max(MIN_TIMER_MS, Math.min(earliestMs - Date.now(), MAX_IDLE_TIMER_MS));
+    const delayMs = Math.max(MIN_TIMER_MS, Math.min(earliestMs - now.getTime(), MAX_IDLE_TIMER_MS));
     nextTimer = setTimeout(() => {
       nextTimer = undefined;
       triggerDrain();
@@ -270,7 +274,7 @@ export function createReviewerInvocationDispatcher(deps: {
     console.warn(`[kontrol] reviewer-invocation-dispatcher error: ${msg.slice(0, 300)}`);
   }
 
-  async function tick(): Promise<{ processed: number; expired: number }> {
+  async function tick(now = new Date()): Promise<{ processed: number; expired: number }> {
     if (stopped) return { processed: 0, expired: 0 };
     // K18-001/K18-002: quota recovery is the ONLY automatic timed recovery,
     // and it transitions the INVOCATION (canonical recoverFromBlocker CAS)
@@ -278,7 +282,7 @@ export function createReviewerInvocationDispatcher(deps: {
     // blocked invocation whose outbox outlives it surfaces as a blocked
     // dispatch outcome (K18-001 broker split), never as a completed no-op.
     try {
-      const nowIso = new Date().toISOString();
+      const nowIso = now.toISOString();
       // K19-001: reconcile terminal aggregates OUT of the due set first so
       // they cannot obstruct recovery of live work.
       deps.outbox.reconcileTerminalQuotaRows?.("reviewer.invocation.ready", nowIso);
@@ -295,11 +299,29 @@ export function createReviewerInvocationDispatcher(deps: {
           invocations.recoverDueQuotaDispatch({
             invocationId: row.aggregateId,
             outboxId: row.id,
-            now: new Date(nowIso),
+            now,
           });
         } catch (recoveryError) {
           reportError(recoveryError);
         }
+      }
+      // R21-002 & R21-004: Atomically consume due actionable recipient retry
+      // deadlines (and clear stale non-actionable deadlines on terminal
+      // invocations or retired/quarantined subs) into narrow per-recipient
+      // retry obligations on the existing outbox.
+      const dueRecipientRetries = subscriptions.consumeDueRecipientRetries(now);
+      for (const obligation of dueRecipientRetries) {
+        deps.outbox.enqueue({
+          eventType: "reviewer.event_recipient.retry",
+          aggregateId: `${obligation.invocationId}:${obligation.subscriptionId}`,
+          aggregateRevision: obligation.expectedDeliveryRevision,
+          payload: {
+            invocationId: obligation.invocationId,
+            eventId: obligation.eventId,
+            subscriptionId: obligation.subscriptionId,
+            expectedDeliveryRevision: obligation.expectedDeliveryRevision,
+          },
+        });
       }
     } catch (error) {
       reportError(error);
@@ -307,9 +329,99 @@ export function createReviewerInvocationDispatcher(deps: {
     let processed = 0;
     for (let i = 0; i < 10; i++) {
       if (stopped) break;
-      const item = deps.outbox.claimNext(workerId, leaseMs, ["reviewer.invocation.ready"]);
+      const item = deps.outbox.claimNext(workerId, leaseMs, DISPATCHER_OUTBOX_EVENT_TYPES);
       if (!item || !item.claimToken) break;
       const claim = { eventId: item.id, claimOwner: workerId, claimToken: item.claimToken };
+
+      // R21-003 & R21-004: Narrow targeted recipient retry obligation.
+      // Works when invocation is already `dispatched` or `accepted` without
+      // resetting the invocation to `pending` and without touching siblings!
+      if (item.eventType === "reviewer.event_recipient.retry") {
+        try {
+          const payload = (item.payload ?? {}) as {
+            invocationId?: string;
+            eventId?: string;
+            subscriptionId?: string;
+            expectedDeliveryRevision?: number;
+          };
+          const invId = typeof payload.invocationId === "string" ? payload.invocationId.trim() : "";
+          const subId = typeof payload.subscriptionId === "string" ? payload.subscriptionId.trim() : "";
+          const expectedRev = typeof payload.expectedDeliveryRevision === "number" ? payload.expectedDeliveryRevision : undefined;
+          const inv = invId ? invocations.get(invId) : undefined;
+          const sub = subId ? subscriptions.getSubscription(subId) : undefined;
+          const expectedEventId = inv ? `evt_${inv.id}_e${inv.routeEpoch}` : "";
+          const eventId = typeof payload.eventId === "string" && payload.eventId.trim() ? payload.eventId.trim() : expectedEventId;
+
+          const invocationEligible = Boolean(
+            inv
+            && inv.transport === "mcp_events"
+            && ["pending", "dispatched", "accepted"].includes(inv.state)
+            && eventId === expectedEventId
+            && (!inv.pickupDeadlineAt || now.getTime() < Date.parse(inv.pickupDeadlineAt))
+            && (!inv.maxLifetimeAt || now.getTime() < Date.parse(inv.maxLifetimeAt)),
+          );
+          const subEligible = Boolean(
+            sub
+            && sub.status === "active"
+            && sub.health.health !== "quarantined"
+            && Date.parse(sub.expiresAt) > now.getTime()
+            && (!inv?.enrollmentId || sub.enrollmentId === inv.enrollmentId),
+          );
+
+          if (!invocationEligible || !subEligible || expectedRev === undefined || !inv || !sub) {
+            deps.outbox.markCompleted(claim);
+            processed++;
+            continue;
+          }
+
+          // Validate live route epoch and enrollment authority before sending!
+          const routeRow = deps.db.sqlite.prepare(
+            "select status, route_epoch as routeEpoch, enrollment_id as enrollmentId from review_routes where id = ? limit 1",
+          ).get(inv.routeId) as { status?: string; routeEpoch?: number; enrollmentId?: string | null } | undefined;
+          if (
+            !routeRow
+            || routeRow.status !== "active"
+            || routeRow.routeEpoch !== inv.routeEpoch
+            || (inv.enrollmentId && routeRow.enrollmentId !== inv.enrollmentId)
+          ) {
+            deps.outbox.markCompleted(claim);
+            processed++;
+            continue;
+          }
+
+          const eventType = eventTypeForProtocol(inv.protocol);
+          const body = JSON.stringify(buildMetadataOnlyEventPayload(eventType, inv, eventId));
+          const result = await deliverSingleMcpEventRecipient({
+            subscriptions,
+            invocation: inv,
+            sub,
+            eventId,
+            body,
+            timestamp: now.toISOString(),
+            expectation: { kind: "existing", revision: expectedRev, expectedState: "failed" },
+            fetchImpl: deps.fetchImpl,
+          });
+          processed++;
+          if (result.kind === "accepted" && (inv.state === "pending" || inv.state === "dispatched")) {
+            invocations.markAccepted(inv.id, {
+              transport: "mcp_events",
+              attemptedAt: now.toISOString(),
+              httpStatus: result.httpStatus ?? 200,
+              detail: `Targeted recipient recovery succeeded for subscription ${sub.id}.`,
+            }, now);
+          }
+          // Always complete the consumed outbox obligation: if it failed retryably
+          // again, deliverSingleMcpEventRecipient persisted a fresh `nextEligibleAt`
+          // which `scheduleNextDeadline` will pick up at the right time.
+          deps.outbox.markCompleted(claim);
+        } catch (error) {
+          reportError(error);
+          deps.outbox.markFailed(claim, error instanceof Error ? error.message : String(error), 15_000);
+          scheduleNextDeadline(15_000, now);
+        }
+        continue;
+      }
+
       const invocationId = typeof item.payload?.invocationId === "string"
         ? item.payload.invocationId
         : item.aggregateId;
@@ -323,7 +435,7 @@ export function createReviewerInvocationDispatcher(deps: {
         if (preDispatch?.state === "blocked_auth") {
           invocations.recoverFromBlocker(invocationId, "blocked_auth", undefined);
         }
-        const { outcome } = await broker.dispatch(invocationId, new Date(), item.claimToken);
+        const { outcome } = await broker.dispatch(invocationId, now, item.claimToken);
         processed++;
         if (outcome.status === "accepted" || outcome.status === "dispatched" || outcome.status === "no_op_pull") {
           deps.outbox.markCompleted(claim);
@@ -383,8 +495,8 @@ export function createReviewerInvocationDispatcher(deps: {
         scheduleNextDeadline(15_000);
       }
     }
-    const { expiredIds } = broker.sweepWatchdogs();
-    scheduleNextDeadline();
+    const { expiredIds } = broker.sweepWatchdogs(now);
+    scheduleNextDeadline(undefined, now);
     return { processed, expired: expiredIds.length };
   }
 
@@ -418,7 +530,7 @@ export function createReviewerInvocationDispatcher(deps: {
       if (typeof deps.outbox.subscribe === "function") {
         unsubscribeOutbox = deps.outbox.subscribe(() => {
           triggerDrain();
-        }, ["reviewer.invocation.ready"]);
+        }, DISPATCHER_OUTBOX_EVENT_TYPES);
       }
       // 3. Initial drain + next-deadline scheduling.
       triggerDrain();

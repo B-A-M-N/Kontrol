@@ -182,6 +182,7 @@ const migrations: Migration[] = [
   { version: 157, name: "reviewer-invocation-replacement-obligations", up: migrateReviewerInvocationReplacementObligations },
   { version: 158, name: "approval-presentation-revision", up: migrateApprovalPresentationRevision },
   { version: 159, name: "mcp-events-subscription-health-and-delivery-authority", up: migrateMcpEventsSubscriptionHealthAndDeliveryAuthority },
+  { version: 160, name: "r21-recipient-authority-and-subscription-uniqueness", up: migrateR21RecipientAuthorityAndSubscriptionUniqueness },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -2978,7 +2979,7 @@ function migrateExternalCatalogObservationsAndAssociations(sqlite: Database.Data
 
 function addColumnIfMissing(
   sqlite: Database.Database,
-  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_event_deliveries" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections" | "external_execution_observations" | "approval_presentations" | "approval_surface_events",
+  table: "workspace_sessions" | "work_sessions" | "work_session_submissions" | "work_session_feedback" | "agent_registry" | "continuations" | "acp_runs" | "acp_run_dispatch_attempts" | "agent_webhook_queue" | "dispatch_outbox" | "approval_requests" | "mission_evidence" | "event_log" | "supervisor_runs" | "supervisor_model_decisions" | "mission_acceptance_criteria" | "mission_review_findings" | "mission_contracts" | "mission_completion_reports" | "scheduled_jobs" | "scheduled_job_attempts" | "review_routes" | "review_handoffs" | "review_threads" | "review_browser_turns" | "review_browser_turn_resolutions" | "review_browser_profiles" | "webui_project_bindings" | "mission_outcome_observations" | "agent_message_replies" | "runtime_qualification_receipts" | "client_mutation_receipts" | "delivery_settlement_commits" | "participants" | "participant_task_claims" | "qualification_runs" | "work_session_cancellation_intents" | "external_reviewer_enrollments" | "reviewer_invocations" | "reviewer_event_subscriptions" | "reviewer_event_deliveries" | "reviewer_event_delivery_attempts" | "reviewer_dispatch_attempts" | "reviewer_invocation_inspections" | "external_execution_observations" | "approval_presentations" | "approval_surface_events",
   column: string,
   definition: string,
 ): void {
@@ -3804,4 +3805,50 @@ function migrateMcpEventsSubscriptionHealthAndDeliveryAuthority(sqlite: Database
   addColumnIfMissing(sqlite, "external_execution_observations", "event_id", "text");
   addColumnIfMissing(sqlite, "external_execution_observations", "subscription_id", "text");
   addColumnIfMissing(sqlite, "external_execution_observations", "receiver_observed_at", "text");
+}
+
+// R21-005, R21-008, R21-009: Enforce durable uniqueness for active logical
+// subscriptions, add subscription revision + callback_generation, and record
+// delivery_evidence_class + callback_generation on recipient delivery records.
+function migrateR21RecipientAuthorityAndSubscriptionUniqueness(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "reviewer_event_subscriptions", "callback_generation", "integer not null default 1");
+  addColumnIfMissing(sqlite, "reviewer_event_subscriptions", "revision", "integer not null default 0");
+  addColumnIfMissing(sqlite, "reviewer_event_deliveries", "callback_generation", "integer not null default 1");
+  addColumnIfMissing(sqlite, "reviewer_event_deliveries", "delivery_evidence_class", "text");
+  addColumnIfMissing(sqlite, "reviewer_event_delivery_attempts", "callback_generation", "integer not null default 1");
+  addColumnIfMissing(sqlite, "reviewer_event_delivery_attempts", "delivery_evidence_class", "text");
+
+  // Conservatively deduplicate any legacy duplicate active logical subscriptions
+  // (keeping the most recently updated row active and marking older duplicates
+  // revoked — never deleting rows or erasing historical delivery evidence).
+  sqlite.exec(`
+    update reviewer_event_subscriptions
+       set status = 'revoked'
+     where status = 'active'
+       and logical_key is not null
+       and id not in (
+         select keep_id from (
+           select id as keep_id,
+                  row_number() over (
+                    partition by enrollment_id, enrollment_generation, principal_id,
+                                 connector_identity, event_type,
+                                 coalesce(canonical_filter_sha256, ''), logical_key
+                    order by updated_at desc, created_at desc, id desc
+                  ) as rn
+             from reviewer_event_subscriptions
+            where status = 'active' and logical_key is not null
+         ) where rn = 1
+       );
+    create unique index if not exists reviewer_event_subs_active_logical_unique
+      on reviewer_event_subscriptions(
+        enrollment_id,
+        enrollment_generation,
+        principal_id,
+        connector_identity,
+        event_type,
+        canonical_filter_sha256,
+        logical_key
+      )
+      where status = 'active' and logical_key is not null;
+  `);
 }

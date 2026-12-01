@@ -376,6 +376,8 @@ export interface ReviewerEventSubscription {
   };
   callbackUrl: string;
   signingSecretRef: string;
+  callbackGeneration: number;
+  revision: number;
   verifiedAt?: string;
   expiresAt: string;
   status: "pending_verification" | "active" | "expired" | "revoked";

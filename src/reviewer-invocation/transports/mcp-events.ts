@@ -1,29 +1,38 @@
 /**
- * Hardened MCP Events push transport adapter (K-WAKE-R2-010 D, F, K20-OBS-2).
+ * Hardened MCP Events push transport adapter (K-WAKE-R2-010 D, F, K20-OBS-2, R21-001..004).
  *
  * - Enforces redirect-free outbound HTTP policy (`safeOutboundPost`).
  * - Tracks authoritative per-recipient delivery states (`reviewer_event_deliveries`)
  *   and append-only attempt history keyed by `(invocationId, subscriptionId, eventId)`
  *   so retrying a partially failed fanout NEVER resends to an already-accepted,
  *   uncertain, or boundary-crossed subscriber.
+ * - R21-001: Enforces explicit absent-vs-existing recipient CAS BEFORE permitting
+ *   outbound I/O and verifies committed CAS outcomes before updating aggregate
+ *   counts or subscription health.
+ * - R21-003/004: Provides `dispatchSingleMcpEventRecipient` for narrow
+ *   `reviewer.event_recipient.retry` obligations so eligible recipients recover
+ *   independently of uncertain siblings and already-dispatched invocations.
  * - Separates metadata-only wake delivery health (`EventDeliverySummary`) from
  *   invocation claim authority and direct external execution uncertainty.
- * - Isolates recipient-local failures (429 cooldown, 401/403 quarantine,
- *   subscription-local revocation/revision changes, 5xx uncertainty) so a single
- *   broken subscriber never blocks healthy subscribers or poisons the invocation.
  * - Signs payloads with HMAC-SHA256 over `${timestamp}.${eventId}.${body}`.
  */
 import {
   buildMetadataOnlyEventPayload,
   signEventWebhookPayload,
+  type RecipientDispatchExpectation,
   type ReviewerEventSubscriptionStore,
 } from "../event-subscriptions.js";
 import { safeOutboundPost } from "../outbound-http-policy.js";
-import { eventTypeForProtocol } from "../types.js";
+import {
+  eventTypeForProtocol,
+  type ReviewerEventSubscription,
+  type ReviewerInvocation,
+} from "../types.js";
 import {
   retryAfterToRetryAt,
   type EventDeliverySummary,
   type ReviewerTransportAdapter,
+  type TransportDispatchContext,
   type TransportDispatchOutcome,
 } from "../transports.js";
 
@@ -40,7 +49,8 @@ function isInvocationWideAuthorityError(code: string): boolean {
 }
 
 function isSubscriptionLocalPreSendError(code: string): boolean {
-  return code.startsWith("subscription_") && code.endsWith("_before_dispatch");
+  return (code.startsWith("subscription_") && code.endsWith("_before_dispatch"))
+    || code === "recipient_dispatch_fence_changed";
 }
 
 function buildDeliverySummary(input: {
@@ -78,6 +88,366 @@ function buildDeliverySummary(input: {
   };
 }
 
+export interface SingleRecipientDispatchResult {
+  kind:
+    | "accepted"
+    | "failed_retryable"
+    | "failed_quarantined"
+    | "uncertain"
+    | "fence_changed"
+    | "sub_pre_send_error"
+    | "invocation_authority_error";
+  httpStatus?: number;
+  retryAt?: string;
+  code?: string;
+  reason?: string;
+  authoritativeState?: string;
+}
+
+/**
+ * R21-001/003/004: Canonical single-recipient outbound delivery with strict
+ * pre-send CAS fencing and post-response CAS verification. Shared by both
+ * initial fanout (`createMcpEventsTransport`) and targeted recipient recovery
+ * (`reviewer.event_recipient.retry` obligations in `dispatcher.ts`).
+ */
+export async function deliverSingleMcpEventRecipient(input: {
+  subscriptions: ReviewerEventSubscriptionStore;
+  invocation: ReviewerInvocation;
+  sub: ReviewerEventSubscription;
+  eventId: string;
+  body: string;
+  timestamp: string;
+  expectation: RecipientDispatchExpectation;
+  context?: TransportDispatchContext;
+  fetchImpl?: typeof fetch;
+}): Promise<SingleRecipientDispatchResult> {
+  const { subscriptions, invocation, sub, eventId, body, timestamp, expectation, context, fetchImpl } = input;
+  const eventType = eventTypeForProtocol(invocation.protocol);
+  const policy = subscriptions.getOutboundPolicy();
+
+  const secret = subscriptions.getSigningSecret(sub.signingSecretRef);
+  if (!secret) {
+    subscriptions.recordRecipientDelivery({
+      invocationId: invocation.id,
+      subscriptionId: sub.id,
+      eventId,
+      eventType,
+      state: "failed",
+      expectation,
+      callbackGeneration: sub.callbackGeneration,
+      errorCode: "signing_secret_missing",
+      errorReason: "Signing secret unavailable for subscription.",
+    });
+    return {
+      kind: "failed_retryable",
+      code: "signing_secret_missing",
+      reason: "Signing secret unavailable for subscription.",
+    };
+  }
+
+  const signature = signEventWebhookPayload(secret, timestamp, body, eventId);
+  let recipientBoundaryCrossed = false;
+  let boundaryRevision: number | undefined;
+
+  const res = await safeOutboundPost({
+    url: sub.callbackUrl,
+    policy,
+    headers: {
+      "content-type": "application/json",
+      "x-kontrol-event-id": eventId,
+      "x-kontrol-event-type": eventType,
+      "x-kontrol-subscription-id": sub.id,
+      "x-kontrol-timestamp": timestamp,
+      "x-kontrol-signature": `sha256=${signature}`,
+    },
+    body,
+    fetchImpl,
+    // K-WAKE-R10-010, R10-011 & R21-001: Revalidate BOTH live subscription state
+    // AND broker authority immediately before wire transmission, and REQUIRE a
+    // successful durable recipient CAS (`updated === true`) before permitting
+    // outbound network I/O!
+    beforeSend: () => {
+      const subCheck = subscriptions.revalidatePreparedRecipient({
+        subscriptionId: sub.id,
+        enrollmentId: sub.enrollmentId,
+        enrollmentGeneration: sub.enrollmentGeneration,
+        callbackUrl: sub.callbackUrl,
+        signingSecretRef: sub.signingSecretRef,
+        verifiedAt: sub.verifiedAt,
+        updatedAt: sub.updatedAt,
+        workspaceId: invocation.workspaceSessionId,
+        routeId: invocation.routeId,
+        protocol: invocation.protocol,
+      });
+      if (!subCheck.ok) return subCheck;
+      if (context?.revalidateAuthority) {
+        const authCheck = context.revalidateAuthority();
+        if (!authCheck.ok) return authCheck;
+      }
+      const sendBoundaryAt = new Date().toISOString();
+      const boundaryRec = subscriptions.recordRecipientDelivery({
+        invocationId: invocation.id,
+        subscriptionId: sub.id,
+        eventId,
+        eventType,
+        state: "dispatch_boundary_crossed",
+        expectation,
+        callbackGeneration: sub.callbackGeneration,
+        sendBoundaryAt,
+      });
+      // R21-001: NEVER transmit if the durable send-boundary CAS was rejected!
+      if (!boundaryRec.updated || boundaryRec.state !== "dispatch_boundary_crossed") {
+        return {
+          ok: false,
+          code: "recipient_dispatch_fence_changed",
+          reason: `Recipient delivery authority changed before transmission (current state=${boundaryRec.state}, rev=${boundaryRec.revision}).`,
+        };
+      }
+      boundaryRevision = boundaryRec.revision;
+      recipientBoundaryCrossed = true;
+      return { ok: true };
+    },
+  });
+
+  const postSendExpectation: RecipientDispatchExpectation | undefined =
+    recipientBoundaryCrossed && boundaryRevision !== undefined
+      ? { kind: "existing", revision: boundaryRevision, expectedState: "dispatch_boundary_crossed" }
+      : expectation;
+
+  if (!res.ok) {
+    if (res.code === "recipient_dispatch_fence_changed") {
+      const fresh = subscriptions.getRecipientDispatchState(invocation.id, sub.id, eventId);
+      return {
+        kind: "fence_changed",
+        code: res.code,
+        reason: res.reason,
+        authoritativeState: fresh?.state,
+      };
+    }
+
+    if (isInvocationWideAuthorityError(res.code)) {
+      subscriptions.recordRecipientDelivery({
+        invocationId: invocation.id,
+        subscriptionId: sub.id,
+        eventId,
+        eventType,
+        state: "failed",
+        expectation: postSendExpectation,
+        callbackGeneration: sub.callbackGeneration,
+        errorCode: res.code,
+        errorReason: res.reason,
+      });
+      return {
+        kind: "invocation_authority_error",
+        code: res.code,
+        reason: res.reason,
+      };
+    }
+
+    if (isSubscriptionLocalPreSendError(res.code)) {
+      subscriptions.recordRecipientDelivery({
+        invocationId: invocation.id,
+        subscriptionId: sub.id,
+        eventId,
+        eventType,
+        state: "failed",
+        expectation: postSendExpectation,
+        callbackGeneration: sub.callbackGeneration,
+        errorCode: res.code,
+        errorReason: res.reason,
+      });
+      return {
+        kind: "sub_pre_send_error",
+        code: res.code,
+        reason: res.reason,
+      };
+    }
+
+    if (recipientBoundaryCrossed && res.ambiguous) {
+      const rec = subscriptions.recordRecipientDelivery({
+        invocationId: invocation.id,
+        subscriptionId: sub.id,
+        eventId,
+        eventType,
+        state: "uncertain",
+        expectation: postSendExpectation,
+        callbackGeneration: sub.callbackGeneration,
+        errorCode: res.code,
+        errorReason: res.reason,
+      });
+      if (!rec.updated) {
+        return { kind: "fence_changed", authoritativeState: rec.state, reason: res.reason };
+      }
+      subscriptions.recordSubscriptionDeliveryFailure(sub.id, "ambiguous", { reason: res.reason });
+      return { kind: "uncertain", code: res.code, reason: res.reason };
+    }
+
+    const isInvalidDest =
+      res.code === "egress_policy_denied"
+      || res.code === "invalid_url"
+      || res.code === "redirect_blocked";
+    const backoffPreview = isInvalidDest ? null : new Date(Date.now() + 5_000).toISOString();
+    const rec = subscriptions.recordRecipientDelivery({
+      invocationId: invocation.id,
+      subscriptionId: sub.id,
+      eventId,
+      eventType,
+      state: "failed",
+      expectation: postSendExpectation,
+      callbackGeneration: sub.callbackGeneration,
+      errorCode: res.code,
+      errorReason: res.reason,
+      nextEligibleAt: backoffPreview,
+    });
+    if (!rec.updated) {
+      return { kind: "fence_changed", authoritativeState: rec.state, reason: res.reason };
+    }
+    const health = subscriptions.recordSubscriptionDeliveryFailure(
+      sub.id,
+      isInvalidDest ? "invalid_destination" : "connectivity",
+      { reason: res.reason },
+    );
+    return {
+      kind: isInvalidDest || health?.health === "quarantined" ? "failed_quarantined" : "failed_retryable",
+      code: res.code,
+      reason: res.reason,
+      retryAt: health?.retryEligibleAt ?? backoffPreview ?? undefined,
+    };
+  }
+
+  if (res.status === 429) {
+    const retryAt = retryAfterToRetryAt(res.responseHeaders?.get("retry-after") ?? undefined)
+      ?? new Date(Date.now() + 60_000).toISOString();
+    const reason = `HTTP 429 for subscription ${sub.id}; provider instructed retry at ${retryAt}`;
+    const rec = subscriptions.recordRecipientDelivery({
+      invocationId: invocation.id,
+      subscriptionId: sub.id,
+      eventId,
+      eventType,
+      state: "failed",
+      expectation: postSendExpectation,
+      callbackGeneration: sub.callbackGeneration,
+      httpStatus: 429,
+      errorCode: "provider_rate_limited",
+      errorReason: reason,
+      nextEligibleAt: retryAt,
+    });
+    if (!rec.updated) {
+      return { kind: "fence_changed", httpStatus: 429, authoritativeState: rec.state, reason };
+    }
+    subscriptions.recordSubscriptionDeliveryFailure(sub.id, "rate_limited", { retryAt, reason });
+    return {
+      kind: "failed_retryable",
+      httpStatus: 429,
+      retryAt,
+      code: "provider_rate_limited",
+      reason,
+    };
+  }
+
+  if (res.status === 401 || res.status === 403) {
+    const reason = `HTTP ${res.status} for subscription ${sub.id}`;
+    const rec = subscriptions.recordRecipientDelivery({
+      invocationId: invocation.id,
+      subscriptionId: sub.id,
+      eventId,
+      eventType,
+      state: "failed",
+      expectation: postSendExpectation,
+      callbackGeneration: sub.callbackGeneration,
+      httpStatus: res.status,
+      errorCode: "callback_auth_rejected",
+      errorReason: reason,
+      nextEligibleAt: null,
+    });
+    if (!rec.updated) {
+      return { kind: "fence_changed", httpStatus: res.status, authoritativeState: rec.state, reason };
+    }
+    subscriptions.recordSubscriptionDeliveryFailure(sub.id, "auth_rejected", { reason });
+    return {
+      kind: "failed_quarantined",
+      httpStatus: res.status,
+      code: "callback_auth_rejected",
+      reason,
+    };
+  }
+
+  if (res.status >= 200 && res.status < 300) {
+    const acceptedAt = new Date().toISOString();
+    const rec = subscriptions.recordRecipientDelivery({
+      invocationId: invocation.id,
+      subscriptionId: sub.id,
+      eventId,
+      eventType,
+      state: "accepted",
+      expectation: postSendExpectation,
+      callbackGeneration: sub.callbackGeneration,
+      deliveryEvidenceClass: "transport_accepted",
+      httpStatus: res.status,
+      acceptedAt,
+    });
+    // R21-001: Only count as accepted and mark healthy when CAS actually committed!
+    if (!rec.updated) {
+      return {
+        kind: "fence_changed",
+        httpStatus: res.status,
+        authoritativeState: rec.state,
+        reason: `Delayed HTTP ${res.status} response discarded because recipient state changed concurrently (state=${rec.state}).`,
+      };
+    }
+    subscriptions.recordSubscriptionDeliverySuccess(sub.id);
+    return { kind: "accepted", httpStatus: res.status };
+  }
+
+  if (res.status >= 500) {
+    const reason = `Event callback returned HTTP ${res.status}; delivery outcome is uncertain and requires recipient reconciliation.`;
+    const rec = subscriptions.recordRecipientDelivery({
+      invocationId: invocation.id,
+      subscriptionId: sub.id,
+      eventId,
+      eventType,
+      state: "uncertain",
+      expectation: postSendExpectation,
+      callbackGeneration: sub.callbackGeneration,
+      httpStatus: res.status,
+      errorCode: `callback_server_error_${res.status}`,
+      errorReason: reason,
+    });
+    if (!rec.updated) {
+      return { kind: "fence_changed", httpStatus: res.status, authoritativeState: rec.state, reason };
+    }
+    subscriptions.recordSubscriptionDeliveryFailure(sub.id, "server_error", { reason: `HTTP ${res.status}` });
+    return { kind: "uncertain", httpStatus: res.status, code: `callback_server_error_${res.status}`, reason };
+  }
+
+  const reason = `Event callback returned HTTP ${res.status}`;
+  const backoffPreview = new Date(Date.now() + 5_000).toISOString();
+  const rec = subscriptions.recordRecipientDelivery({
+    invocationId: invocation.id,
+    subscriptionId: sub.id,
+    eventId,
+    eventType,
+    state: "failed",
+    expectation: postSendExpectation,
+    callbackGeneration: sub.callbackGeneration,
+    httpStatus: res.status,
+    errorCode: `http_${res.status}`,
+    errorReason: reason,
+    nextEligibleAt: backoffPreview,
+  });
+  if (!rec.updated) {
+    return { kind: "fence_changed", httpStatus: res.status, authoritativeState: rec.state, reason };
+  }
+  const health = subscriptions.recordSubscriptionDeliveryFailure(sub.id, "connectivity", { reason });
+  return {
+    kind: health?.health === "quarantined" ? "failed_quarantined" : "failed_retryable",
+    httpStatus: res.status,
+    retryAt: health?.retryEligibleAt ?? backoffPreview,
+    code: `http_${res.status}`,
+    reason,
+  };
+}
+
 export function createMcpEventsTransport(deps: {
   subscriptions: ReviewerEventSubscriptionStore;
   fetchImpl?: typeof fetch;
@@ -108,12 +478,11 @@ export function createMcpEventsTransport(deps: {
         };
       }
 
-      // K20-OBS-2.2: Query complete authoritative per-recipient delivery state.
+      // K20-OBS-2.2 & R21-001: Query complete authoritative per-recipient delivery state.
       const recipientStates = deps.subscriptions.getRecipientDispatchStates(invocation.id, eventId);
       const payload = buildMetadataOnlyEventPayload(eventType, invocation, eventId);
       const body = JSON.stringify(payload);
       const timestamp = now.toISOString();
-      const policy = deps.subscriptions.getOutboundPolicy();
 
       let acceptedCount = 0;
       let failedCount = 0;
@@ -176,274 +545,67 @@ export function createMcpEventsTransport(deps: {
           }
         }
 
-        const secret = deps.subscriptions.getSigningSecret(sub.signingSecretRef);
-        if (!secret) {
-          failedCount++;
-          lastError = "Signing secret unavailable for subscription.";
-          deps.subscriptions.recordRecipientDelivery({
-            invocationId: invocation.id,
-            subscriptionId: sub.id,
-            eventId,
-            eventType,
-            state: "failed",
-            expectedRevision: prior?.revision,
-            errorCode: "signing_secret_missing",
-            errorReason: lastError,
-          });
-          continue;
-        }
+        // R21-001: Explicit absent-vs-existing admission expectation!
+        const expectation: RecipientDispatchExpectation = prior
+          ? { kind: "existing", revision: prior.revision, expectedState: "failed" }
+          : { kind: "absent" };
 
-        const signature = signEventWebhookPayload(secret, timestamp, body, eventId);
-        let recipientBoundaryCrossed = false;
-        let boundaryRevision: number | undefined = prior?.revision;
-
-        const res = await safeOutboundPost({
-          url: sub.callbackUrl,
-          policy,
-          headers: {
-            "content-type": "application/json",
-            "x-kontrol-event-id": eventId,
-            "x-kontrol-event-type": eventType,
-            "x-kontrol-subscription-id": sub.id,
-            "x-kontrol-timestamp": timestamp,
-            "x-kontrol-signature": `sha256=${signature}`,
-          },
+        const single = await deliverSingleMcpEventRecipient({
+          subscriptions: deps.subscriptions,
+          invocation,
+          sub,
+          eventId,
           body,
+          timestamp,
+          expectation,
+          context,
           fetchImpl: deps.fetchImpl,
-          // K-WAKE-R10-010 & R10-011: Revalidate BOTH live subscription state AND
-          // broker authority immediately before wire transmission, and ONLY mark
-          // per-recipient `dispatch_boundary_crossed` synchronously once all
-          // pre-send checks succeed!
-          beforeSend: () => {
-            const subCheck = deps.subscriptions.revalidatePreparedRecipient({
-              subscriptionId: sub.id,
-              enrollmentId: sub.enrollmentId,
-              enrollmentGeneration: sub.enrollmentGeneration,
-              callbackUrl: sub.callbackUrl,
-              signingSecretRef: sub.signingSecretRef,
-              verifiedAt: sub.verifiedAt,
-              updatedAt: sub.updatedAt,
-              workspaceId: invocation.workspaceSessionId,
-              routeId: invocation.routeId,
-              protocol: invocation.protocol,
-            });
-            if (!subCheck.ok) return subCheck;
-            if (context?.revalidateAuthority) {
-              const authCheck = context.revalidateAuthority();
-              if (!authCheck.ok) return authCheck;
-            }
-            const sendBoundaryAt = new Date().toISOString();
-            const boundaryRec = deps.subscriptions.recordRecipientDelivery({
-              invocationId: invocation.id,
-              subscriptionId: sub.id,
-              eventId,
-              eventType,
-              state: "dispatch_boundary_crossed",
-              expectedRevision: prior?.revision,
-              sendBoundaryAt,
-            });
-            boundaryRevision = boundaryRec.revision;
-            recipientBoundaryCrossed = true;
-            return { ok: true };
-          },
         });
 
-        if (!res.ok) {
-          // K20-OBS-2.3: Terminate fanout immediately ONLY for invocation-wide
-          // authority changes (enrollment revoked, route superseded, invocation
-          // cancelled/expired, credential rotated).
-          if (isInvocationWideAuthorityError(res.code)) {
-            deps.subscriptions.recordRecipientDelivery({
-              invocationId: invocation.id,
-              subscriptionId: sub.id,
-              eventId,
-              eventType,
-              state: "failed",
-              expectedRevision: boundaryRevision,
-              errorCode: res.code,
-              errorReason: res.reason,
-            });
-            return {
-              status: "blocked_auth",
-              code: res.code,
-              reason: res.reason,
-              deliverySummary: buildDeliverySummary({
-                eventId,
-                matchedRecipients: subs.length,
-                acceptedRecipients: acceptedCount,
-                failedRecipients: failedCount + 1,
-                uncertainRecipients: uncertainCount,
-                pendingRecipients: pendingCount,
-                hasRetryableBackoff: earliestRetryAtMs !== undefined,
-              }),
-            };
-          }
+        if (single.httpStatus !== undefined) lastStatus = single.httpStatus;
 
-          // Subscription-local pre-send failure (revoked/expired/mutated subscription):
-          // record for this recipient and continue fanout to healthy subscribers!
-          if (isSubscriptionLocalPreSendError(res.code)) {
-            failedCount++;
-            lastError = res.reason;
-            subPreSendErrors.push({ code: res.code, reason: res.reason });
-            deps.subscriptions.recordRecipientDelivery({
-              invocationId: invocation.id,
-              subscriptionId: sub.id,
+        if (single.kind === "invocation_authority_error") {
+          return {
+            status: "blocked_auth",
+            code: single.code ?? "dispatch_authority_changed",
+            reason: single.reason ?? "Invocation dispatch authority changed before transmission.",
+            deliverySummary: buildDeliverySummary({
               eventId,
-              eventType,
-              state: "failed",
-              expectedRevision: boundaryRevision,
-              errorCode: res.code,
-              errorReason: res.reason,
-            });
-            continue;
-          }
-
-          if (recipientBoundaryCrossed && res.ambiguous) {
-            uncertainCount++;
-            lastError = res.reason;
-            deps.subscriptions.recordRecipientDelivery({
-              invocationId: invocation.id,
-              subscriptionId: sub.id,
-              eventId,
-              eventType,
-              state: "uncertain",
-              expectedRevision: boundaryRevision,
-              errorCode: res.code,
-              errorReason: res.reason,
-            });
-            deps.subscriptions.recordSubscriptionDeliveryFailure(sub.id, "ambiguous", {
-              reason: res.reason,
-            });
-          } else {
-            failedCount++;
-            lastError = res.reason;
-            const isInvalidDest =
-              res.code === "egress_policy_denied"
-              || res.code === "invalid_url"
-              || res.code === "redirect_blocked";
-            const health = deps.subscriptions.recordSubscriptionDeliveryFailure(
-              sub.id,
-              isInvalidDest ? "invalid_destination" : "connectivity",
-              { reason: res.reason },
-            );
-            noteRetryAt(health?.retryEligibleAt);
-            deps.subscriptions.recordRecipientDelivery({
-              invocationId: invocation.id,
-              subscriptionId: sub.id,
-              eventId,
-              eventType,
-              state: "failed",
-              expectedRevision: boundaryRevision,
-              errorCode: res.code,
-              errorReason: res.reason,
-              nextEligibleAt: health?.retryEligibleAt ?? null,
-            });
-          }
-          continue;
+              matchedRecipients: subs.length,
+              acceptedRecipients: acceptedCount,
+              failedRecipients: failedCount + 1,
+              uncertainRecipients: uncertainCount,
+              pendingRecipients: pendingCount,
+              hasRetryableBackoff: earliestRetryAtMs !== undefined,
+            }),
+          };
         }
 
-        lastStatus = res.status;
-        if (res.status === 429) {
-          // K20-OBS-2.3 & 2.4: Recipient-specific Retry-After cooldown; do NOT
-          // abort fanout or delay other healthy subscribers!
-          failedCount++;
-          const retryAt = retryAfterToRetryAt(res.responseHeaders?.get("retry-after") ?? undefined)
-            ?? new Date(Date.now() + 60_000).toISOString();
-          lastError = `HTTP 429 for subscription ${sub.id}; provider instructed retry at ${retryAt}`;
-          noteRetryAt(retryAt);
-          deps.subscriptions.recordSubscriptionDeliveryFailure(sub.id, "rate_limited", {
-            retryAt,
-            reason: lastError,
-          });
-          deps.subscriptions.recordRecipientDelivery({
-            invocationId: invocation.id,
-            subscriptionId: sub.id,
-            eventId,
-            eventType,
-            state: "failed",
-            expectedRevision: boundaryRevision,
-            httpStatus: 429,
-            errorCode: "provider_rate_limited",
-            errorReason: lastError,
-            nextEligibleAt: retryAt,
-          });
-          continue;
-        }
-
-        if (res.status === 401 || res.status === 403) {
-          // K20-OBS-2.3 & 2.4: Quarantine this subscription pending config
-          // correction, record failure, and continue fanout to healthy siblings!
-          failedCount++;
-          lastError = `HTTP ${res.status} for subscription ${sub.id}`;
-          deps.subscriptions.recordSubscriptionDeliveryFailure(sub.id, "auth_rejected", {
-            reason: lastError,
-          });
-          deps.subscriptions.recordRecipientDelivery({
-            invocationId: invocation.id,
-            subscriptionId: sub.id,
-            eventId,
-            eventType,
-            state: "failed",
-            expectedRevision: boundaryRevision,
-            httpStatus: res.status,
-            errorCode: "callback_auth_rejected",
-            errorReason: lastError,
-          });
-          continue;
-        }
-
-        if (res.status >= 200 && res.status < 300) {
+        if (single.kind === "accepted") {
           acceptedCount++;
-          const acceptedAt = new Date().toISOString();
-          deps.subscriptions.recordRecipientDelivery({
-            invocationId: invocation.id,
-            subscriptionId: sub.id,
-            eventId,
-            eventType,
-            state: "accepted",
-            expectedRevision: boundaryRevision,
-            httpStatus: res.status,
-            acceptedAt,
-          });
-          deps.subscriptions.recordSubscriptionDeliverySuccess(sub.id);
-        } else if (res.status >= 500) {
-          // Per-recipient ambiguity: never auto-retried for this recipient,
-          // but does NOT poison healthy subscribers or block authorized pickup.
+        } else if (single.kind === "uncertain") {
           uncertainCount++;
-          lastError = `HTTP ${res.status}`;
-          deps.subscriptions.recordRecipientDelivery({
-            invocationId: invocation.id,
-            subscriptionId: sub.id,
-            eventId,
-            eventType,
-            state: "uncertain",
-            expectedRevision: boundaryRevision,
-            httpStatus: res.status,
-            errorCode: `callback_server_error_${res.status}`,
-            errorReason: `Event callback returned HTTP ${res.status}; delivery outcome is uncertain and requires recipient reconciliation.`,
+          lastError = single.reason;
+        } else if (single.kind === "sub_pre_send_error") {
+          failedCount++;
+          lastError = single.reason;
+          subPreSendErrors.push({
+            code: single.code ?? "subscription_changed_before_dispatch",
+            reason: single.reason ?? "Subscription changed before dispatch.",
           });
-          deps.subscriptions.recordSubscriptionDeliveryFailure(sub.id, "server_error", {
-            reason: lastError,
-          });
+        } else if (single.kind === "fence_changed") {
+          // Derive aggregate count from the authoritative durable state!
+          if (single.authoritativeState === "accepted") acceptedCount++;
+          else if (single.authoritativeState === "uncertain" || single.authoritativeState === "dispatch_boundary_crossed") uncertainCount++;
+          else failedCount++;
+          lastError = single.reason;
+        } else if (single.kind === "failed_quarantined") {
+          failedCount++;
+          lastError = single.reason;
         } else {
           failedCount++;
-          lastError = `HTTP ${res.status}`;
-          const health = deps.subscriptions.recordSubscriptionDeliveryFailure(sub.id, "connectivity", {
-            reason: lastError,
-          });
-          noteRetryAt(health?.retryEligibleAt);
-          deps.subscriptions.recordRecipientDelivery({
-            invocationId: invocation.id,
-            subscriptionId: sub.id,
-            eventId,
-            eventType,
-            state: "failed",
-            expectedRevision: boundaryRevision,
-            httpStatus: res.status,
-            errorCode: `http_${res.status}`,
-            errorReason: `Event callback returned HTTP ${res.status}`,
-            nextEligibleAt: health?.retryEligibleAt ?? null,
-          });
+          lastError = single.reason;
+          noteRetryAt(single.retryAt);
         }
       }
 
@@ -459,7 +621,6 @@ export function createMcpEventsTransport(deps: {
 
       // K20-OBS-2.1: If at least one authorized recipient accepted the wake
       // notification, the invocation remains available for authenticated pickup.
-      // Per-recipient failures and uncertainty stay durable in reviewer_event_deliveries.
       if (acceptedCount > 0) {
         return {
           status: "accepted",
@@ -473,9 +634,11 @@ export function createMcpEventsTransport(deps: {
         };
       }
 
-      // All attempted recipients are uncertain (0 accepted): preserve durable
-      // delivery uncertainty without blindly resending and without blocking
-      // authorized pickup.
+      // R21-004: All attempted recipients had no acceptance, and at least one is
+      // uncertain. Uncertain recipients remain fenced; any definitively retryable
+      // sibling with a future `nextEligibleAt` will be independently picked up by
+      // `consumeDueRecipientRetries` -> `reviewer.event_recipient.retry` without
+      // waiting for the uncertain sibling to be reconciled!
       if (uncertainCount > 0) {
         return {
           status: "delivery_uncertain",
@@ -486,8 +649,6 @@ export function createMcpEventsTransport(deps: {
         };
       }
 
-      // All matched recipients failed solely due to subscription-local pre-send
-      // authority checks (revoked/expired/mutated subscription).
       if (subPreSendErrors.length > 0 && subPreSendErrors.length === failedCount && pendingCount === 0) {
         return {
           status: "blocked_auth",
@@ -497,8 +658,6 @@ export function createMcpEventsTransport(deps: {
         };
       }
 
-      // All matched subscriptions are quarantined — delivery unavailable, but
-      // invocation authority remains intact.
       if (quarantinedSkippedCount === subs.length) {
         return {
           status: "failed",

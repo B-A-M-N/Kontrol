@@ -3,7 +3,8 @@
 > **Candidate identity reconciliation**:
 > - Initial isolated loopback run: `51ee93db34337eb2` (source `f3f81256`, content SHA `64eb065f…`, schema 158).
 > - Subsequent pre-remediation code-qualified candidate: `56cebc27f6f8e5bf` (source `8b3096fa`, content SHA `16324b7e…`, schema 158; superseded `51ee93db34337eb2`).
-> - Post-remediation candidate (K20-OBS-2, multi-instance service isolation, MCP session identity continuity, delivery timing, durable loopback + autonomous-worker harness): **schema 159** — see Section 8 for exact candidate identity and gate receipt.
+> - Post-remediation candidate (K20-OBS-2, multi-instance service isolation, MCP session identity continuity, delivery timing, durable loopback harness): `00d04a626decc208` (source `e0608d03`, content SHA `6c39e0c9…`, schema 159).
+> - R21 operational correctness closure candidate (recipient CAS enforcement, targeted recipient retry obligations, scoped recipient reconciliation, subscription uniqueness & create-before-switch secret rotation, instance-scoped auxiliary units & collision preflight, deterministic fixture-worker harness, `--candidate` runtime acceptance, strict operational evidence correlation): **schema 160** — see Section 9.
 > - Production instance (`kontrol-core.service`, build `1100686036a57420`, port 7676, schema 153): **untouched**.
 
 ## 1. Isolation verification (Phase A)
@@ -230,8 +231,91 @@ rereview have been remediated and verified (schema 159):
 5. **Durable qualification harness & 13/13 regression matrix**:
    - `scripts/qualify-mcp-events-loopback.mjs`: sanitized, repeatable harness
      verifying dead-subscriber isolation, reconnect-safe renewal, session
-     continuity without repeated `clientInfo`, real controlled worker
-     continuation (Round 1 → consumed continuation → Round 2), explicit
+     continuity without repeated `clientInfo`, continuation-store protocol
+     (classified as `loopback_protocol_and_continuation_store_acceptance` in
+     source mode; uses a synthetic driver — see Section 9 for the real
+     controlled-worker harness and `--candidate` runtime mode), explicit
      delivery timing, and `verifyExternalReviewerRoundTripEvidenceInDb`.
    - `src/reviewer-invocation/k20-reliability-matrix.test.ts`: full 13/13
      regression matrix wired into `npm run test:unit`.
+
+## 9. R21 Targeted Operational Correctness Closure (Schema 160)
+
+All 15 concrete correctness defects and evidence gaps from the R21 audit
+(`R21-001` through `R21-015`) have been remediated and covered by 14 new
+regressions in `src/reviewer-invocation/r21-correctness-closure.test.ts`:
+
+1. **Recipient CAS authority (`R21-001`)**: `beforeSend` in
+   `src/reviewer-invocation/transports/mcp-events.ts` now checks
+   `boundaryRec.updated && boundaryRec.state === "dispatch_boundary_crossed"`
+   and rejects outbound HTTP I/O on fence change; post-response transitions
+   also verify `rec.updated` before updating accepted counts or subscription
+   health. `recordRecipientDelivery` enforces explicit absent-vs-existing
+   expectations (`RecipientDispatchExpectation`).
+2. **Event-driven retry scheduling & targeted recipient retry (`R21-002`, `R21-003`, `R21-004`)**:
+   - `getEarliestRetryEligibleAtMs` queries only actionable deliveries joined
+     with live claimable invocations and active non-quarantined subscriptions.
+   - `consumeDueRecipientRetries` atomically consumes expired deadlines into
+     narrow `reviewer.event_recipient.retry` outbox obligations handled directly
+     by `src/reviewer-invocation/dispatcher.ts` — recovering already-`dispatched`
+     or `accepted` invocations without resetting invocation state or touching
+     sibling recipients, and preventing indefinite wake loops.
+3. **Scoped recipient reconciliation (`R21-005`, `R21-006`, `R21-007`)**:
+   - `reconcileEventRecipient` validates the action allowlist internally,
+     independently authorizes both subscription and invocation, validates
+     `transport === "mcp_events"`, canonical `eventId`, active route/epoch,
+     enrollment generation, and subscription filter.
+   - Requires an existing delivery row (`requireExisting: true`, exact
+     revision CAS) so reconciliation cannot fabricate delivery evidence; records
+     `deliveryEvidenceClass` (`receiver_acknowledged` vs `operator_reconciled`)
+     without manufacturing `acceptedAt`.
+   - `retry_verified_absent` never mutates `reviewer_dispatch_attempts`; it
+     updates only the exact recipient delivery row and enqueues
+     `reviewer.event_recipient.retry`.
+4. **Subscription uniqueness & crash-safe secret rotation (`R21-008`, `R21-009`)**:
+   - Schema Migration 160 deduplicates legacy active logical subscriptions and
+     adds partial unique index `reviewer_event_subs_active_logical_unique` plus
+     `callback_generation`, `revision`, and `delivery_evidence_class` columns.
+   - `subscribe()` uses revision CAS, increments `callbackGeneration` on URL
+     changes, resolves concurrent insert conflicts cleanly, and uses
+     create-before-switch signing-secret replacement (old secret GC only after
+     SQLite commit).
+5. **Instance-scoped auxiliary units & collision preflight (`R21-010`, `R21-011`)**:
+   - `componentServiceName(name, instanceId)` scopes non-default named
+     instances to `kontrol-<instanceId>-<name>.service` while preserving
+     `kontrol-<name>.service` for the default instance.
+   - `servicePaths(env)` defaults non-default `KONTROL_INSTANCE_ID` instances
+     to isolated `dataRoot`, `stateDir`, and `environmentFile` paths.
+   - `assertNoInstanceOwnershipCollision` fails closed before mutation on any
+     unit-file or sibling-manifest ownership collision.
+6. **Honest qualification harnesses & strict operational evidence (`R21-012`..`R21-015`)**:
+   - `scripts/qualify-mcp-events-loopback.mjs` source mode is honestly
+     classified as `loopback_protocol_and_continuation_store_acceptance`
+     (`autonomousWorkerExecutionClaimed: false`) and now supports
+     `--candidate <artifactDir>` (`isolated_candidate_runtime_acceptance`) to
+     boot and verify an exact frozen immutable candidate artifact.
+   - `scripts/qualify-controlled-worker-loop.mjs` spawns a real separate
+     deterministic fixture worker process driven end-to-end through Kontrol's
+     real `submit_to_coding_agent`, `submit_for_review`, and
+     `await_review_feedback` runtime (classified as
+     `deterministic_fixture_worker_acceptance`, distinct from live
+     inference-backed autonomous model execution).
+   - `src/qualification/external-reviewer-evidence.ts` enforces mandatory
+     `eventId` + `subscriptionId` correlation and explicit post-boundary
+     delivery timing in strict `deployment_qualification` mode, rejecting
+     legacy `created_at`-only rows and `operator_reconciled` assertions as
+     transport-accepted proof.
+
+### Evidence Classification & Remaining Unresolved External Blockers
+
+- **Established by code & local/isolated runs**:
+  - Source-level correctness & 14/14 R21 + 13/13 K20 regression matrices.
+  - Clean immutable release code gate (`npm run gate:beta:code`).
+  - Loopback protocol & continuation-store acceptance (`qualify-mcp-events-loopback.mjs`).
+  - Deterministic fixture-worker acceptance (`qualify-controlled-worker-loop.mjs`).
+  - Isolated frozen-candidate runtime acceptance (`qualify-mcp-events-loopback.mjs --candidate <artifactDir>`).
+- **Still outstanding (external operational gates — NOT claimed)**:
+  - Public-origin HTTPS external host end-to-end execution parity.
+  - Cross-provider (second-provider) operational qualification.
+  - Continuity soak and >=12h uptime qualification.
+  - Final combined release gate (`npm run gate:beta:final`).

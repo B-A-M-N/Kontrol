@@ -141,21 +141,20 @@ export function resolveAggregateTargetName(paths: Pick<ServicePaths, "aggregateT
 
 function resolveInstanceId(paths: Pick<ServicePaths, "instanceId" | "serviceName">): string {
   if (paths.instanceId?.trim()) return paths.instanceId.trim();
-  if (paths.serviceName === "kontrol-core.service") return "default";
-  const derived = paths.serviceName.replace(/^kontrol-/, "").replace(/\.service$/, "");
-  return derived || "default";
+  return "default";
 }
 
 function buildDeploymentIdentity(
   paths: ServicePaths,
   components: readonly KontrolServiceComponent[],
 ): ManagedDeploymentIdentity {
+  const instanceId = resolveInstanceId(paths);
   const ownedMemberUnits = components
-    .map((c) => componentServiceName(c.name))
+    .map((c) => componentServiceName(c.name, instanceId))
     .filter((unit) => unit !== paths.serviceName)
     .sort();
   return {
-    instanceId: resolveInstanceId(paths),
+    instanceId,
     stateDir: paths.stateDir,
     coreServiceName: paths.serviceName,
     aggregateTargetName: resolveAggregateTargetName(paths),
@@ -166,6 +165,7 @@ function buildDeploymentIdentity(
 function ownedMemberUnitsFromState(
   installed: InstalledServiceState | undefined,
   serviceName: string,
+  instanceId?: string,
 ): string[] {
   if (!installed) return [];
   if (installed.deploymentIdentity?.ownedMemberUnits) {
@@ -173,12 +173,160 @@ function ownedMemberUnitsFromState(
       .filter((unit) => unit && unit !== serviceName)
       .sort();
   }
+  const effectiveInstanceId = installed.deploymentIdentity?.instanceId ?? instanceId;
   if (installed.serviceComponents?.length) {
-    return [...new Set(installed.serviceComponents.map((c) => componentServiceName(c.name)))]
+    return [...new Set(installed.serviceComponents.map((c) => componentServiceName(c.name, effectiveInstanceId)))]
       .filter((unit) => unit !== serviceName)
       .sort();
   }
   return [];
+}
+
+function extractSystemdDirective(unitText: string, key: string): string | undefined {
+  const match = unitText.match(new RegExp(`^${key}=(.+)$`, "m"));
+  if (!match) return undefined;
+  const raw = match[1]!.trim();
+  if (raw.startsWith('"') && raw.endsWith('"')) {
+    return raw.slice(1, -1).replaceAll('\\"', '"').replaceAll("\\\\", "\\");
+  }
+  return raw;
+}
+
+function extractSystemdEnvVar(unitText: string, envKey: string): string | undefined {
+  const regex = new RegExp(`^Environment=(?:"${envKey}=([^"]*)"|${envKey}=(.+))$`, "m");
+  const match = unitText.match(regex);
+  if (!match) return undefined;
+  return (match[1] ?? match[2])?.trim();
+}
+
+/**
+ * R21-011: Fail-closed multi-instance ownership collision preflight.
+ *
+ * Refuses install/upgrade BEFORE any byte is mutated when any target unit file
+ * or sibling `service.json` manifest belongs to a different Kontrol instance
+ * (colliding stateDir, coreServiceName, aggregateTargetName, ownedMemberUnits,
+ * WorkingDirectory, or EnvironmentFile).
+ */
+export function assertNoInstanceOwnershipCollision(
+  paths: ServicePaths,
+  components: readonly KontrolServiceComponent[],
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const instanceId = resolveInstanceId(paths);
+  const targetName = resolveAggregateTargetName(paths);
+  const nextMembers = components
+    .map((c) => componentServiceName(c.name, instanceId))
+    .filter((unit) => unit !== paths.serviceName);
+  const candidateUnits = [paths.serviceName, targetName, ...nextMembers];
+  const configRoot = dirname(paths.unitPath);
+  const myDataRoot = resolve(paths.dataRoot);
+  const myStateDir = resolve(paths.stateDir);
+  const myEnvFile = resolve(paths.environmentFile);
+  const myStatePath = resolve(paths.statePath);
+
+  // 1. Inspect existing systemd unit files for foreign instance ownership.
+  for (const unit of candidateUnits) {
+    const unitFile = join(configRoot, unit);
+    if (!existsSync(unitFile)) continue;
+    let text = "";
+    try {
+      text = readFileSync(unitFile, "utf8");
+    } catch {
+      continue;
+    }
+    const existingWorkingDir = extractSystemdDirective(text, "WorkingDirectory");
+    if (existingWorkingDir && resolve(existingWorkingDir) !== myDataRoot) {
+      throw new Error(
+        `Refusing deployment: unit ${unit} is already owned by a different Kontrol instance (WorkingDirectory=${existingWorkingDir}, expected ${myDataRoot}).`,
+      );
+    }
+    const existingStateDir = extractSystemdEnvVar(text, "KONTROL_STATE_DIR");
+    if (existingStateDir && resolve(existingStateDir) !== myStateDir) {
+      throw new Error(
+        `Refusing deployment: unit ${unit} is already owned by a different Kontrol instance (KONTROL_STATE_DIR=${existingStateDir}, expected ${myStateDir}).`,
+      );
+    }
+    const existingEnvFile = extractSystemdDirective(text, "EnvironmentFile");
+    if (existingEnvFile) {
+      const normalizedEnvFile = resolve(existingEnvFile.replace(/^-/, ""));
+      if (normalizedEnvFile !== myEnvFile) {
+        throw new Error(
+          `Refusing deployment: unit ${unit} uses a different EnvironmentFile (${normalizedEnvFile}, expected ${myEnvFile}).`,
+        );
+      }
+    }
+    if (unit !== paths.serviceName && unit !== targetName) {
+      const existingPartOf = extractSystemdDirective(text, "PartOf");
+      if (existingPartOf && existingPartOf !== targetName) {
+        throw new Error(
+          `Refusing deployment: auxiliary unit ${unit} already belongs to target ${existingPartOf} (expected ${targetName}).`,
+        );
+      }
+    }
+  }
+
+  // 2. Inspect sibling instance manifests (default root + instances/* + sibling dirs).
+  const candidateManifestPaths = new Set<string>();
+  const baseDataRoot = resolve(defaultDataRoot(env));
+  const defaultSystemdDir = join(resolve(join(homeDirForEnv(env), ".config")), "systemd", "user");
+  const isDefaultSystemdDir = resolve(configRoot) === resolve(defaultSystemdDir);
+  const baseManifestPath = join(baseDataRoot, "service.json");
+  candidateManifestPaths.add(baseManifestPath);
+  for (const scanRoot of new Set([join(baseDataRoot, "instances"), dirname(myDataRoot)])) {
+    try {
+      if (!existsSync(scanRoot)) continue;
+      for (const entry of readdirSync(scanRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        candidateManifestPaths.add(join(scanRoot, entry.name, "service.json"));
+      }
+    } catch {
+      // ignore unreadable parent directory
+    }
+  }
+
+  const candidateUnitSet = new Set(candidateUnits);
+  for (const manifestPath of candidateManifestPaths) {
+    if (resolve(manifestPath) === myStatePath) continue;
+    if (!existsSync(manifestPath)) continue;
+    const other = readJson<InstalledServiceState>(manifestPath);
+    if (!other) continue;
+    const otherId = other.deploymentIdentity?.instanceId ?? other.serviceName ?? manifestPath;
+    const otherStateDir = other.deploymentIdentity?.stateDir;
+    if (otherStateDir && resolve(otherStateDir) === myStateDir) {
+      throw new Error(
+        `Refusing deployment: stateDir ${myStateDir} collides with existing Kontrol instance "${otherId}" (${manifestPath}).`,
+      );
+    }
+    // Only compare systemd unit-name collisions against manifests sharing the
+    // same systemd user unit directory (sibling manifests under the same data
+    // parent, or default dataRoot when targeting the real user systemd dir).
+    const isForeignDefaultRoot =
+      !isDefaultSystemdDir
+      && (resolve(manifestPath) === resolve(baseManifestPath)
+        || resolve(manifestPath).startsWith(`${join(baseDataRoot, "instances")}/`))
+      && !resolve(manifestPath).startsWith(`${dirname(myDataRoot)}/`);
+    if (isForeignDefaultRoot) continue;
+    const otherCore = other.deploymentIdentity?.coreServiceName ?? other.serviceName;
+    if (otherCore && otherCore === paths.serviceName) {
+      throw new Error(
+        `Refusing deployment: coreServiceName ${paths.serviceName} collides with existing Kontrol instance "${otherId}" (${manifestPath}).`,
+      );
+    }
+    const otherTarget = other.deploymentIdentity?.aggregateTargetName;
+    if (otherTarget && otherTarget === targetName) {
+      throw new Error(
+        `Refusing deployment: aggregateTargetName ${targetName} collides with existing Kontrol instance "${otherId}" (${manifestPath}).`,
+      );
+    }
+    const otherMembers = ownedMemberUnitsFromState(other, otherCore ?? "", other.deploymentIdentity?.instanceId);
+    for (const member of otherMembers) {
+      if (candidateUnitSet.has(member)) {
+        throw new Error(
+          `Refusing deployment: auxiliary unit ${member} collides with existing Kontrol instance "${otherId}" (${manifestPath}).`,
+        );
+      }
+    }
+  }
 }
 
 export function servicePaths(env: NodeJS.ProcessEnv = process.env): ServicePaths {
@@ -186,27 +334,44 @@ export function servicePaths(env: NodeJS.ProcessEnv = process.env): ServicePaths
   const explicitInstanceId = env.KONTROL_INSTANCE_ID?.trim()
     ? sanitizeInstanceId(env.KONTROL_INSTANCE_ID)
     : undefined;
+  const isNamedInstance = Boolean(
+    explicitInstanceId && explicitInstanceId !== "default" && explicitInstanceId !== "core",
+  );
   const serviceName = env.KONTROL_USER_SERVICE_NAME?.trim()
-    || (explicitInstanceId && explicitInstanceId !== "default" && explicitInstanceId !== "core"
+    || (isNamedInstance
       ? `kontrol-${explicitInstanceId}.service`
       : "kontrol-core.service");
   const aggregateTargetName = env.KONTROL_AGGREGATE_TARGET_NAME?.trim()
-    || (explicitInstanceId && explicitInstanceId !== "default" && explicitInstanceId !== "core"
+    || (isNamedInstance
       ? `kontrol-${explicitInstanceId}.target`
       : "kontrol.target");
-  const instanceId = explicitInstanceId
-    ?? (serviceName === "kontrol-core.service"
-      ? "default"
-      : serviceName.replace(/^kontrol-/, "").replace(/\.service$/, "") || "default");
-  const dataRoot = resolve(env.KONTROL_SERVICE_DATA_DIR ?? defaultDataRoot(env));
+  const instanceId = isNamedInstance ? explicitInstanceId! : "default";
+  // R21-011: Non-default named instances default to isolated per-instance
+  // dataRoot, stateDir, and environmentFile so they cannot collide with the
+  // production default instance even if individual path overrides are omitted.
+  const dataRoot = resolve(
+    env.KONTROL_SERVICE_DATA_DIR
+    ?? (isNamedInstance
+      ? join(defaultDataRoot(env), "instances", explicitInstanceId!)
+      : defaultDataRoot(env)),
+  );
+  const stateDir = isNamedInstance && !env.KONTROL_STATE_DIR
+    ? dataRoot
+    : defaultStateDir(env);
+  const environmentFile = resolve(
+    env.KONTROL_USER_ENV_FILE
+    ?? (isNamedInstance
+      ? join(configHome, "kontrol", "instances", explicitInstanceId!, "environment")
+      : join(configHome, "kontrol", "environment")),
+  );
   const configRoot = join(configHome, "systemd", "user");
   return {
     dataRoot,
     releasesRoot: join(dataRoot, "releases"),
     statePath: join(dataRoot, "service.json"),
-    stateDir: defaultStateDir(env),
+    stateDir,
     unitPath: join(configRoot, serviceName),
-    environmentFile: resolve(env.KONTROL_USER_ENV_FILE ?? join(configHome, "kontrol", "environment")),
+    environmentFile,
     serviceName,
     instanceId,
     aggregateTargetName,
@@ -357,7 +522,7 @@ function snapshotUnitFiles(paths: ServicePaths): Map<string, string | null> {
     paths.statePath,
     join(configRoot, targetName),
   ]);
-  for (const member of ownedMemberUnitsFromState(installed, paths.serviceName)) {
+  for (const member of ownedMemberUnitsFromState(installed, paths.serviceName, resolveInstanceId(paths))) {
     names.add(join(configRoot, member));
   }
   const snapshot = new Map<string, string | null>();
@@ -709,8 +874,9 @@ function writeUnit(
   }
   mkdirSync(configRoot, { recursive: true, mode: 0o700 });
   const activeNames = new Set<string>([paths.serviceName]);
+  const instanceId = resolveInstanceId(paths);
   for (const component of components) {
-    const name = componentServiceName(component.name);
+    const name = componentServiceName(component.name, instanceId);
     activeNames.add(name);
     const unitText = renderServiceComponentUnit(component, {
       artifactPath: stateWithIdentity.artifactPath,
@@ -719,6 +885,7 @@ function writeUnit(
       workingDirectory: paths.dataRoot,
       coreServiceName: paths.serviceName,
       aggregateTargetName: targetName,
+      instanceId,
     });
     const componentTemp = `${join(configRoot, name)}.tmp-${process.pid}-${randomUUID()}`;
     try {
@@ -730,7 +897,7 @@ function writeUnit(
   }
   // The target graph is generated from the same lifecycle manifest both
   // backends enumerate, so deployed units can never drift from the source.
-  const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, components });
+  const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, instanceId, components });
   const targetText = renderKontrolTargetUnit(manifest.filter((c) => c.name !== "core").map((c) => c.systemdUnit), paths.serviceName);
   const targetTemp = `${join(configRoot, targetName)}.tmp-${process.pid}-${randomUUID()}`;
   try {
@@ -1101,12 +1268,14 @@ async function install(paths: ServicePaths, dependencies: ServiceCommandDependen
     // touched, and its prior state is snapshotted so any later failure
     // restores it byte-for-byte.
     preflightCandidateAgainstLiveDatabase(paths, build);
+    assertNoInstanceOwnershipCollision(paths, components, env);
+    const instanceId = resolveInstanceId(paths);
     const targetName = resolveAggregateTargetName(paths);
     const environmentSnapshot = snapshotFile(paths.environmentFile);
     const unitSnapshot = snapshotUnitFiles(paths);
     const previousMembers = previousMemberUnits(unitSnapshot, paths.serviceName, targetName);
     const previousEnablement = snapshotMemberEnablement(previousMembers, dependencies);
-    const nextMembers = components.map((component) => componentServiceName(component.name));
+    const nextMembers = components.map((component) => componentServiceName(component.name, instanceId));
     const removedMembers = previousMembers.filter((unit) => !nextMembers.includes(unit));
     const candidateUnits = [paths.serviceName, targetName, ...nextMembers];
     try {
@@ -1179,14 +1348,14 @@ async function activate(paths: ServicePaths, operation: "start" | "stop" | "rest
     if (operation === "stop") {
       systemctl(paths, ["stop", targetName], dependencies);
       const components = readServiceComponents(env);
-      await verifyStackStopped(buildLifecycleManifest({ coreServiceName: paths.serviceName, components }), dependencies, 15_000, targetName);
+      await verifyStackStopped(buildLifecycleManifest({ coreServiceName: paths.serviceName, instanceId: resolveInstanceId(paths), components }), dependencies, 15_000, targetName);
     } else {
       // Refuse to (re)start a build that cannot read the live database
       // instead of launching another doomed start loop.
       preflightCandidateAgainstLiveDatabase(paths, installed);
       requireServiceEnvironmentFile(paths);
       const components = readServiceComponents(env);
-      const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, components });
+      const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, instanceId: resolveInstanceId(paths), components });
       // Persist every member so a reboot restores the same aggregate stack,
       // then start the target; members are pulled up through Wants.
       const members = manifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
@@ -1558,7 +1727,7 @@ function verifyCandidateForForwardRecovery(input: {
       throw new Error(`Aggregate target unit is missing at ${join(configRoot, targetName)}; refusing forward recovery.`);
     }
     for (const component of input.upgradeComponents) {
-      const unitPath = join(configRoot, componentServiceName(component.name));
+      const unitPath = join(configRoot, componentServiceName(component.name, resolveInstanceId(input.paths)));
       if (!existsSync(unitPath)) {
         throw new Error(`Configured component unit ${unitPath} is missing; refusing forward recovery.`);
       }
@@ -1693,7 +1862,7 @@ async function executeLegacyRollbackWithoutCapsule(input: {
     });
     record = updateDeploymentRecord(paths, record, { databaseRestore });
     const previousComponents = previous.serviceComponents ?? readServiceComponents(input.env);
-    const previousManifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, components: previousComponents });
+    const previousManifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, instanceId: resolveInstanceId(paths), components: previousComponents });
     const previousMembers = previousManifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
     const candidateMembers = input.stopManifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
     const addedByCandidate = candidateMembers.filter((unit) => !previousMembers.includes(unit));
@@ -1752,6 +1921,7 @@ async function upgrade(
     requireTunnelReviewerWiring(upgradeComponents, env);
     // Gates before mutation: a rejected candidate leaves no trace.
     preflightCandidateAgainstLiveDatabase(paths, build);
+    assertNoInstanceOwnershipCollision(paths, upgradeComponents, env);
     // Live schema baseline for rollback: the database restore is required
     // only when this deployment itself raised the schema past what it
     // found. An already-newer database (migrated out-of-band) is left
@@ -1793,7 +1963,7 @@ async function upgrade(
       restoreFileSnapshot(paths.environmentFile, environmentSnapshot, 0o600);
       throw error;
     }
-    const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, components: upgradeComponents });
+    const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, instanceId: resolveInstanceId(paths), components: upgradeComponents });
     const members = manifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
     const removedMembers = previousMembers.filter((unit) => !members.includes(unit));
     let record: DeploymentRecord = {
@@ -1940,7 +2110,7 @@ export async function recoverDeployment(
     }
 
     const upgradeComponents = initial.candidate?.serviceComponents ?? readServiceComponents(env);
-    const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, components: upgradeComponents });
+    const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, instanceId: resolveInstanceId(paths), components: upgradeComponents });
     const members = manifest.map((c) => c.systemdUnit).filter((unit) => unit !== paths.serviceName);
     let record = initial;
 
@@ -2127,7 +2297,7 @@ async function uninstall(paths: ServicePaths, dependencies: ServiceCommandDepend
   await withDeploymentLock(paths, "uninstall", async (_lock, deploymentId) => {
     const installed = readInstalledState(paths);
     const targetName = resolveAggregateTargetName(paths);
-    const ownedMembers = ownedMemberUnitsFromState(installed, paths.serviceName);
+    const ownedMembers = ownedMemberUnitsFromState(installed, paths.serviceName, resolveInstanceId(paths));
     const record = makeRecord(deploymentId, "uninstall", installed);
     writeDeploymentRecord(paths, record);
     try { systemctl(paths, ["disable", "--now", paths.serviceName], dependencies); } catch { /* already stopped/disabled */ }
@@ -2223,7 +2393,7 @@ export async function recoverTunnel(
         throw new Error(`refusing tunnel recovery with ${tunnels.length} tunnel components configured (${tunnels.map((t) => t.name).join(", ")}); disambiguate first`);
       }
       const tunnel = tunnels[0]!;
-      const tunnelUnit = componentServiceName(tunnel.name);
+      const tunnelUnit = componentServiceName(tunnel.name, resolveInstanceId(paths));
       const healthPort = tunnel.port ?? DEFAULT_TUNNEL_HEALTH_PORT;
       if (!(await probeCoreReady(paths, installed))) {
         const result = {
@@ -2310,7 +2480,7 @@ async function runStatus(paths: ServicePaths, dependencies: ServiceCommandDepend
     ].join("\n"));
     return;
   }
-  const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, components });
+  const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, instanceId: resolveInstanceId(paths), components });
   const probe = dependencies.probeUnit ?? defaultProbeUnit;
   const states = new Map(manifest.map((c) => [c.name, probe(c.systemdUnit)]));
   const inspection = inspectLiveDatabase(paths.stateDir);
@@ -2471,7 +2641,9 @@ export async function runServiceCommand(args: string[], env: NodeJS.ProcessEnv =
     const components = readServiceComponents(env);
     requireTunnelReviewerWiring(components, env);
     const unit = renderUserServiceUnit({ ...state, stateDir: paths.stateDir, environmentFile: paths.environmentFile, workingDirectory: paths.dataRoot });
-    const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, components });
+    const manifest = buildLifecycleManifest({ coreServiceName: paths.serviceName, instanceId: resolveInstanceId(paths), components });
+    const instanceId = resolveInstanceId(paths);
+    const targetName = resolveAggregateTargetName(paths);
     const targetMemberUnits = manifest.filter((c) => c.name !== "core").map((c) => c.systemdUnit);
     if (args.includes("--json")) {
       console.log(JSON.stringify({
@@ -2482,12 +2654,15 @@ export async function runServiceCommand(args: string[], env: NodeJS.ProcessEnv =
         components: components.map((component) => ({
           name: component.name,
           kind: component.kind,
-          unit: componentServiceName(component.name),
+          unit: componentServiceName(component.name, instanceId),
           unitText: renderServiceComponentUnit(component, {
             artifactPath: state.artifactPath,
             buildId: state.buildId,
             environmentFile: paths.environmentFile,
             workingDirectory: paths.dataRoot,
+            coreServiceName: paths.serviceName,
+            aggregateTargetName: targetName,
+            instanceId,
           }),
         })),
       }));
@@ -2499,6 +2674,9 @@ export async function runServiceCommand(args: string[], env: NodeJS.ProcessEnv =
           buildId: state.buildId,
           environmentFile: paths.environmentFile,
           workingDirectory: paths.dataRoot,
+          coreServiceName: paths.serviceName,
+          aggregateTargetName: targetName,
+          instanceId,
         }));
       }
       process.stdout.write(renderKontrolTargetUnit(targetMemberUnits, paths.serviceName));
@@ -2681,7 +2859,8 @@ export async function runServiceCommand(args: string[], env: NodeJS.ProcessEnv =
       // P1.9: configured auxiliary units are part of the production surface.
       const components = readServiceComponents(env);
       if (components.length > 0) {
-        systemctl(paths, ["--no-pager", "status", resolveAggregateTargetName(paths), ...components.map((c) => componentServiceName(c.name))], dependencies);
+        const instanceId = resolveInstanceId(paths);
+        systemctl(paths, ["--no-pager", "status", resolveAggregateTargetName(paths), ...components.map((c) => componentServiceName(c.name, instanceId))], dependencies);
       }
     } catch (error) {
       console.error(`note: systemd detail unavailable: ${error instanceof Error ? error.message : String(error)}`);
@@ -2693,7 +2872,8 @@ export async function runServiceCommand(args: string[], env: NodeJS.ProcessEnv =
     // Aggregate the core plus every configured auxiliary unit so one
     // command covers the whole stack instead of only the core journal.
     const components = readServiceComponents(env);
-    const units = [paths.serviceName, ...components.map((c) => componentServiceName(c.name))];
+    const instanceId = resolveInstanceId(paths);
+    const units = [paths.serviceName, ...components.map((c) => componentServiceName(c.name, instanceId))];
     const journalArgs = ["--user", "--no-pager", "-f"];
     for (const unit of units) journalArgs.push("-u", unit);
     const result = spawnSync("journalctl", journalArgs, { stdio: "inherit" });

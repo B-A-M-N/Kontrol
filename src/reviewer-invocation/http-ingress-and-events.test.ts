@@ -198,6 +198,22 @@ try {
     assert.ok(subA.signingSecret.length === 64, "negotiated signing secret returned once on subscribe");
 
     // Per-recipient delivery receipts: A succeeds, B fails -> retry delivers ONLY to B!
+    db.sqlite.prepare(`
+      insert into workspace_sessions (id, root, status, mode, created_at, last_used_at)
+      values ('ws-1', '/tmp/ws-1', 'active', 'checkout', datetime('now'), datetime('now'))
+      on conflict(id) do nothing
+    `).run();
+    db.sqlite.prepare(`
+      insert into work_sessions (id, workspace_session_id, submitted_by, title, status, created_at, updated_at)
+      values ('wsess-ev-1', 'ws-1', 'owner-1', 'MCP Events Test', 'review', datetime('now'), datetime('now'))
+      on conflict(id) do nothing
+    `).run();
+    db.sqlite.prepare(`
+      insert into review_routes (id, work_session_id, owner_principal_id, owner_context_id, status, route_epoch, enrollment_id, created_at, updated_at)
+      values ('route-ev-1', 'wsess-ev-1', 'owner-1', 'owner-ctx', 'active', 1, ?, datetime('now'), datetime('now'))
+      on conflict(id) do update set enrollment_id = excluded.enrollment_id, updated_at = datetime('now')
+    `).run(enrEv.id);
+
     const evInv = invocations.createOrGet({
       routeId: "route-ev-1",
       routeEpoch: 1,

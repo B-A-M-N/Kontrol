@@ -169,6 +169,7 @@ export async function maybeHandleMcpEventsRpc(input: {
     const callbackUrl = typeof params.callbackUrl === "string" ? params.callbackUrl.trim() : "";
     const logicalKey = typeof params.logicalKey === "string" ? params.logicalKey.trim() : undefined;
     const replaceSubscriptionId = typeof params.replaceSubscriptionId === "string" ? params.replaceSubscriptionId.trim() : undefined;
+    const expectedRevision = typeof params.expectedRevision === "number" ? params.expectedRevision : undefined;
     const ttlSeconds = typeof params.ttlSeconds === "number" ? params.ttlSeconds : undefined;
     const filter = params.filter && typeof params.filter === "object"
       ? params.filter as { workspaceIds?: string[]; routeIds?: string[] }
@@ -192,6 +193,7 @@ export async function maybeHandleMcpEventsRpc(input: {
       filter,
       logicalKey,
       replaceSubscriptionId,
+      expectedRevision,
       ttlSeconds,
     });
     if (!subscribed.ok) {
@@ -228,6 +230,8 @@ export async function maybeHandleMcpEventsRpc(input: {
     const subscriptionId = typeof params.subscriptionId === "string" ? params.subscriptionId.trim() : "";
     const invocationId = typeof params.invocationId === "string" ? params.invocationId.trim() : undefined;
     const eventId = typeof params.eventId === "string" ? params.eventId.trim() : undefined;
+    const deliveryId = typeof params.deliveryId === "string" ? params.deliveryId.trim() : undefined;
+    const expectedRevision = typeof params.expectedRevision === "number" ? params.expectedRevision : undefined;
     const action = typeof params.action === "string" ? params.action.trim() as RecipientRecoveryAction : undefined;
     const receiverObservedAt = typeof params.receiverObservedAt === "string" ? params.receiverObservedAt.trim() : undefined;
     const note = typeof params.note === "string" ? params.note.trim() : undefined;
@@ -250,6 +254,8 @@ export async function maybeHandleMcpEventsRpc(input: {
       invocationId,
       subscriptionId,
       eventId,
+      deliveryId,
+      expectedRevision,
       actorPrincipalId: principalId,
       actorKind: "reviewer_installation",
       connectorIdentity,

@@ -633,11 +633,12 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       reason: `Round 1 protocol "${protocol1}" does not match Round 2 protocol "${protocol2}".`,
     };
   }
+  const executionMode: QualificationExecutionMode = options?.executionMode ?? "deployment_qualification";
   const verifiedProtocol = protocol1;
   let verifiedSubscriptionId: string | undefined;
   // K20-R1: the cross-provider round-2 subscription (when distinct).
   let verifiedSecondSubscriptionId: string | undefined;
-  // K20-R3 & K20 Phase E: per-round verified subscriptions with explicit
+  // K20-R3 & K20 Phase E & R21-015: per-round verified subscriptions with explicit
   // delivery lifecycle timing (sendBoundaryAt, acceptedAt, receiverObservedAt)
   // rather than relying solely on recipient-row createdAt.
   type RoundSubTiming = {
@@ -647,6 +648,8 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     sendBoundaryAt?: string;
     acceptedAt?: string;
     receiverObservedAt?: string;
+    deliveryEvidenceClass?: string;
+    hasExplicitDeliveryTiming?: boolean;
   };
   let roundSubscriptions: { sub1: RoundSubTiming; sub2: RoundSubTiming } | undefined;
   // K20-004: causal event-triggered pickup projection (mcp_events only).
@@ -658,18 +661,23 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
       sendBoundaryAt?: string | null;
       acceptedAt?: string | null;
       receiverObservedAt?: string | null;
+      deliveryEvidenceClass?: string | null;
       createdAt?: string;
     };
     const toRoundSubTiming = (sid: string, r: DlvTimingRow): RoundSubTiming => {
       // Explicit delivery lifecycle timestamps take precedence over createdAt.
       // For causal trigger ordering against asynchronous execution start, prefer
       // receiverObservedAt -> sendBoundaryAt -> acceptedAt -> legacy createdAt.
+      const hasExplicitDeliveryTiming = Boolean(
+        r.receiverObservedAt?.trim()
+        || r.sendBoundaryAt?.trim()
+        || r.acceptedAt?.trim(),
+      );
       const effectiveDlvAt =
         r.receiverObservedAt?.trim()
         || r.sendBoundaryAt?.trim()
         || r.acceptedAt?.trim()
-        || r.createdAt
-        || "";
+        || (executionMode === "deployment_qualification" ? "" : (r.createdAt || ""));
       return {
         sid,
         ...(r.eventId?.trim() ? { eventId: r.eventId.trim() } : {}),
@@ -677,19 +685,32 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
         ...(r.sendBoundaryAt?.trim() ? { sendBoundaryAt: r.sendBoundaryAt.trim() } : {}),
         ...(r.acceptedAt?.trim() ? { acceptedAt: r.acceptedAt.trim() } : {}),
         ...(r.receiverObservedAt?.trim() ? { receiverObservedAt: r.receiverObservedAt.trim() } : {}),
+        ...(r.deliveryEvidenceClass?.trim() ? { deliveryEvidenceClass: r.deliveryEvidenceClass.trim() } : {}),
+        hasExplicitDeliveryTiming,
       };
     };
     const queryAcceptedDeliveries = (invId: string): DlvTimingRow[] => {
-      return (sqlite.prepare(`
+      const rows = (sqlite.prepare(`
         select subscription_id as subscriptionId,
                event_id as eventId,
                send_boundary_at as sendBoundaryAt,
                accepted_at as acceptedAt,
                receiver_observed_at as receiverObservedAt,
+               delivery_evidence_class as deliveryEvidenceClass,
                created_at as createdAt
           from reviewer_event_deliveries
          where invocation_id = ? and state = 'accepted'
       `).all?.(invId) ?? []) as DlvTimingRow[];
+      // R21-015: In strict deployment_qualification mode, operator-reconciled
+      // assertions without transport/receiver evidence do NOT satisfy transport
+      // acceptance proof, and legacy created_at-only rows are rejected.
+      if (executionMode === "deployment_qualification") {
+        return rows.filter((r) =>
+          r.deliveryEvidenceClass !== "operator_reconciled"
+          && Boolean(r.receiverObservedAt?.trim() || r.sendBoundaryAt?.trim() || r.acceptedAt?.trim()),
+        );
+      }
+      return rows;
     };
     const loadRoundSubscription = (invId: string, roundEnrollmentId: string): RoundSubTiming => {
       const dlvRows = queryAcceptedDeliveries(invId);
@@ -1314,22 +1335,37 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
         receiverObservedAt?: string | null;
       } | undefined;
       if (!obsRow) return false;
-      // K20 Phase E: If observation binds exact eventId or subscriptionId, enforce exact match!
-      if (obsRow.subscriptionId?.trim() && obsRow.subscriptionId.trim() !== roundSub.sid) {
-        return false;
-      }
-      if (obsRow.eventId?.trim() && roundSub.eventId && obsRow.eventId.trim() !== roundSub.eventId) {
-        return false;
+      // R21-015: In strict deployment_qualification mode, BOTH subscriptionId
+      // and eventId MUST be explicitly present and match the exact round
+      // delivery, and explicit post-boundary delivery timing is required
+      // (no legacy created_at-only fallback).
+      if (executionMode === "deployment_qualification") {
+        if (!obsRow.subscriptionId?.trim() || obsRow.subscriptionId.trim() !== roundSub.sid) {
+          return false;
+        }
+        if (!obsRow.eventId?.trim() || !roundSub.eventId || obsRow.eventId.trim() !== roundSub.eventId) {
+          return false;
+        }
+        if (!roundSub.hasExplicitDeliveryTiming && !obsRow.receiverObservedAt?.trim()) {
+          return false;
+        }
+      } else {
+        if (obsRow.subscriptionId?.trim() && obsRow.subscriptionId.trim() !== roundSub.sid) {
+          return false;
+        }
+        if (obsRow.eventId?.trim() && roundSub.eventId && obsRow.eventId.trim() !== roundSub.eventId) {
+          return false;
+        }
       }
       // Prefer receiver-side event observation timestamp when recorded (handles
       // asynchronous reviewers that start execution before returning HTTP 200),
-      // otherwise use sendBoundaryAt -> acceptedAt -> legacy createdAt.
+      // otherwise use sendBoundaryAt -> acceptedAt (-> legacy createdAt in dev mode only).
       const triggerAt =
         obsRow.receiverObservedAt?.trim()
         || roundSub.receiverObservedAt
         || roundSub.sendBoundaryAt
         || roundSub.acceptedAt
-        || roundSub.dlvAt;
+        || (executionMode === "deployment_qualification" ? "" : roundSub.dlvAt);
       const triggerMs = Date.parse(triggerAt);
       const observedStartMs = Date.parse(obsRow.observedExecutionStartedAt ?? "");
       return Number.isFinite(triggerMs) && Number.isFinite(observedStartMs) && triggerMs <= observedStartMs;
@@ -1360,7 +1396,6 @@ export function verifyExternalReviewerRoundTripEvidenceInDb(
     };
   }
 
-  const executionMode: QualificationExecutionMode = options?.executionMode ?? "deployment_qualification";
   // K-WAKE-R10-002 & K-WAKE-R11-003..004: Mandatory fail-closed qualification window validation!
   const winCheck = resolveActiveExternalQualificationWindow(sqlite, {
     qualificationWindowId: obs1.qualificationWindowId!,

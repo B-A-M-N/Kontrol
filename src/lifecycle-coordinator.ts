@@ -66,6 +66,7 @@ export function isManagedTmuxSession(name: string): boolean {
 export function buildLifecycleManifest(options: {
   coreServiceName: string;
   coreTmuxSession?: string;
+  instanceId?: string;
   components: KontrolServiceComponent[];
 }): LifecycleComponentSpec[] {
   const manifest: LifecycleComponentSpec[] = [{
@@ -79,7 +80,7 @@ export function buildLifecycleManifest(options: {
     manifest.push({
       name: component.name,
       kind: component.kind,
-      systemdUnit: componentServiceName(component.name),
+      systemdUnit: componentServiceName(component.name, options.instanceId),
       tmuxSession: component.kind === "tunnel" ? "kontrol-tunnel" : `kontrol-adapter-${component.name}`,
       ...(component.port !== undefined ? { port: component.port } : {}),
       required: true,

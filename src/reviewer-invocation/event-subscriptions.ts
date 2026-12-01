@@ -43,6 +43,19 @@ export type RecipientDeliveryState =
   | "failed"
   | "uncertain";
 
+export type DeliveryEvidenceClass =
+  | "transport_accepted"
+  | "receiver_acknowledged"
+  | "operator_reconciled";
+
+export type RecipientDispatchExpectation =
+  | { kind: "absent" }
+  | {
+      kind: "existing";
+      revision: number;
+      expectedState?: RecipientDeliveryState | readonly RecipientDeliveryState[];
+    };
+
 export interface RecipientDeliveryTiming {
   sendBoundaryAt?: string;
   acceptedAt?: string;
@@ -54,6 +67,8 @@ export interface RecipientDispatchState {
   deliveryId: string;
   state: RecipientDeliveryState;
   revision: number;
+  callbackGeneration: number;
+  deliveryEvidenceClass?: DeliveryEvidenceClass;
   attemptCount: number;
   nextEligibleAt?: string;
   sendBoundaryAt?: string;
@@ -74,6 +89,8 @@ export interface RecipientDeliveryAttemptRecord {
   eventId: string;
   attemptNumber: number;
   state: string;
+  callbackGeneration: number;
+  deliveryEvidenceClass?: DeliveryEvidenceClass;
   httpStatus?: number;
   errorCode?: string;
   errorReason?: string;
@@ -162,6 +179,8 @@ function rowToSubscription(row: ReviewerEventSubscriptionRow): ReviewerEventSubs
     filter: parseFilter(row.filterJson),
     callbackUrl: row.callbackUrl,
     signingSecretRef: row.signingSecretRef,
+    callbackGeneration: row.callbackGeneration ?? 1,
+    revision: row.revision ?? 0,
     ...(row.verifiedAt ? { verifiedAt: row.verifiedAt } : {}),
     expiresAt: row.expiresAt,
     status: row.status,
@@ -367,6 +386,7 @@ export class ReviewerEventSubscriptionStore {
     callbackUrl: string;
     filter?: ReviewerEventSubscription["filter"];
     logicalKey?: string;
+    expectedRevision?: number;
     replaceSubscriptionId?: string;
     ttlSeconds?: number;
     now?: Date;
@@ -431,12 +451,16 @@ export class ReviewerEventSubscriptionStore {
     const logicalKey = input.logicalKey?.trim() || undefined;
     const canonicalFilterSha256 = computeCanonicalFilterSha256(input.filter);
 
-    // K20-OBS-2.5: Reconnect-safe renewal/replacement when logicalKey is supplied.
-    // Binds enrollmentId + enrollmentGeneration + principalId + connectorIdentity +
-    // logicalKey + eventType + canonicalFilterSha256 so a reconnecting consumer
-    // renews or replaces its own subscription without accumulating obsolete callbacks,
-    // while independent consumers without the same logicalKey can still coexist.
-    if (logicalKey) {
+    // K20-OBS-2.5, R21-008 & R21-009: Concurrency-safe, CAS-protected renewal
+    // backed by the partial unique index `reviewer_event_subs_active_logical_unique`,
+    // with create-before-switch signing-secret replacement so a crash mid-switch
+    // never leaves an active subscription without a valid signing secret!
+    const secretsToGarbageCollect: string[] = [];
+
+    const tryRenewExisting = ():
+      | { found: false }
+      | { found: true; result: { ok: true; subscription: ReviewerEventSubscription; signingSecret: string; renewed: true } | { ok: false; error: string } } => {
+      if (!logicalKey) return { found: false };
       const existing = this.db.db.select().from(reviewerEventSubscriptions)
         .where(and(
           eq(reviewerEventSubscriptions.enrollmentId, authzAfter.enrollment.id),
@@ -449,91 +473,188 @@ export class ReviewerEventSubscriptionStore {
           eq(reviewerEventSubscriptions.status, "active"),
         ))
         .get();
+      if (!existing) return { found: false };
 
-      if (existing) {
-        const callbackChanged = existing.callbackUrl !== urlCheck.url.href;
-        let signingSecret = callbackChanged ? undefined : this.secrets.get(existing.signingSecretRef);
-        let signingSecretRef = existing.signingSecretRef;
-        if (!signingSecret) {
-          if (callbackChanged) {
-            this.secrets.delete(existing.signingSecretRef);
-            signingSecretRef = `evsec_${existing.id}_${randomBytes(4).toString("hex")}`;
-          }
-          signingSecret = this.secrets.issue(signingSecretRef);
-        }
-        this.db.db.update(reviewerEventSubscriptions)
-          .set({
-            callbackUrl: urlCheck.url.href,
-            signingSecretRef,
-            verifiedAt: nowIso,
-            expiresAt,
-            health: "healthy",
-            consecutiveFailures: 0,
-            retryEligibleAt: null,
-            quarantineReason: null,
-            updatedAt: nowIso,
-          })
-          .where(eq(reviewerEventSubscriptions.id, existing.id))
-          .run();
-        const updatedRow = this.db.db.select().from(reviewerEventSubscriptions)
-          .where(eq(reviewerEventSubscriptions.id, existing.id))
-          .get()!;
-        return { ok: true, subscription: rowToSubscription(updatedRow), signingSecret, renewed: true };
+      const currentRev = existing.revision ?? 0;
+      if (input.expectedRevision !== undefined && currentRev !== input.expectedRevision) {
+        return {
+          found: true,
+          result: {
+            ok: false,
+            error: `Subscription renewal revision conflict (expected=${input.expectedRevision}, actual=${currentRev}).`,
+          },
+        };
       }
-    }
 
-    // Explicit replacement of a specific prior subscription owned by this same caller.
-    if (input.replaceSubscriptionId?.trim()) {
-      const prior = this.db.db.select().from(reviewerEventSubscriptions)
-        .where(eq(reviewerEventSubscriptions.id, input.replaceSubscriptionId.trim()))
-        .get();
-      if (prior) {
-        if (
-          prior.principalId !== trimmedPrincipal
-          || prior.connectorIdentity !== trimmedConnector
-          || prior.enrollmentId !== authzAfter.enrollment.id
-        ) {
-          return { ok: false, error: "Forbidden: replaceSubscriptionId belongs to a different principal, connector, or enrollment." };
-        }
-        if (prior.status === "active") {
-          this.db.db.update(reviewerEventSubscriptions)
-            .set({ status: "revoked", updatedAt: nowIso })
-            .where(eq(reviewerEventSubscriptions.id, prior.id))
-            .run();
-          this.secrets.delete(prior.signingSecretRef);
+      const callbackChanged = existing.callbackUrl !== urlCheck.url.href;
+      const nextCallbackGen = callbackChanged ? (existing.callbackGeneration ?? 1) + 1 : (existing.callbackGeneration ?? 1);
+      const oldSecretRef = existing.signingSecretRef;
+      let signingSecret = callbackChanged ? undefined : this.secrets.get(oldSecretRef);
+      let signingSecretRef = oldSecretRef;
+      let newlyIssuedSecretRef: string | undefined;
+
+      // Create-before-switch: issue replacement secret BEFORE mutating SQLite!
+      if (!signingSecret) {
+        signingSecretRef = callbackChanged
+          ? `evsec_${existing.id}_g${nextCallbackGen}_${randomBytes(4).toString("hex")}`
+          : oldSecretRef;
+        signingSecret = this.secrets.issue(signingSecretRef);
+        if (signingSecretRef !== oldSecretRef) {
+          newlyIssuedSecretRef = signingSecretRef;
         }
       }
+
+      const updateRes = this.db.sqlite.prepare(`
+        update reviewer_event_subscriptions
+           set callback_url = ?,
+               signing_secret_ref = ?,
+               callback_generation = ?,
+               revision = revision + 1,
+               verified_at = ?,
+               expires_at = ?,
+               health = 'healthy',
+               consecutive_failures = 0,
+               retry_eligible_at = null,
+               quarantine_reason = null,
+               updated_at = ?
+         where id = ? and status = 'active' and revision = ?
+      `).run(
+        urlCheck.url.href,
+        signingSecretRef,
+        nextCallbackGen,
+        nowIso,
+        expiresAt,
+        nowIso,
+        existing.id,
+        currentRev,
+      );
+
+      if (updateRes.changes === 0) {
+        if (newlyIssuedSecretRef) {
+          this.secrets.delete(newlyIssuedSecretRef);
+        }
+        return {
+          found: true,
+          result: {
+            ok: false,
+            error: "Concurrent subscription revision change detected during renewal; retry with latest revision.",
+          },
+        };
+      }
+
+      // Only AFTER SQLite commits the new secret ref do we schedule old secret GC!
+      if (newlyIssuedSecretRef && oldSecretRef !== signingSecretRef) {
+        secretsToGarbageCollect.push(oldSecretRef);
+      }
+
+      const updatedRow = this.db.db.select().from(reviewerEventSubscriptions)
+        .where(eq(reviewerEventSubscriptions.id, existing.id))
+        .get()!;
+      return {
+        found: true,
+        result: { ok: true, subscription: rowToSubscription(updatedRow), signingSecret, renewed: true },
+      };
+    };
+
+    const renewedFirst = tryRenewExisting();
+    if (renewedFirst.found) {
+      for (const oldRef of secretsToGarbageCollect) {
+        try { this.secrets.delete(oldRef); } catch { /* best-effort GC after commit */ }
+      }
+      return renewedFirst.result;
     }
 
+    // Create-before-switch: prepare new subscription + secret BEFORE revoking any
+    // replaced subscription so an interruption cannot leave zero valid secrets!
     const id = `evsub_${randomUUID()}`;
     const signingSecretRef = `evsec_${id}`;
     const signingSecret = this.secrets.issue(signingSecretRef);
 
-    this.db.db.insert(reviewerEventSubscriptions).values({
-      id,
-      principalId: trimmedPrincipal,
-      connectorIdentity: trimmedConnector,
-      enrollmentId: authzAfter.enrollment.id,
-      enrollmentGeneration: authzAfter.enrollment.generation,
-      logicalKey: logicalKey ?? null,
-      canonicalFilterSha256,
-      eventType: input.eventType,
-      filterJson: JSON.stringify(input.filter ?? {}),
-      callbackUrl: urlCheck.url.href,
-      signingSecretRef,
-      verifiedAt: nowIso,
-      expiresAt,
-      status: "active",
-      health: "healthy",
-      consecutiveFailures: 0,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    }).run();
+    let priorSecretToGc: string | undefined;
+    try {
+      const txResult = this.db.sqlite.transaction(():
+        | { ok: true; subscription: ReviewerEventSubscription }
+        | { ok: false; error: string } => {
+        if (input.replaceSubscriptionId?.trim()) {
+          const prior = this.db.db.select().from(reviewerEventSubscriptions)
+            .where(eq(reviewerEventSubscriptions.id, input.replaceSubscriptionId.trim()))
+            .get();
+          if (prior) {
+            if (
+              prior.principalId !== trimmedPrincipal
+              || prior.connectorIdentity !== trimmedConnector
+              || prior.enrollmentId !== authzAfter.enrollment.id
+            ) {
+              return { ok: false, error: "Forbidden: replaceSubscriptionId belongs to a different principal, connector, or enrollment." };
+            }
+            if (prior.status === "active") {
+              // Revoke prior inside the SAME atomic transaction as inserting the
+              // replacement (unique index allows new active row once prior is revoked).
+              this.db.db.update(reviewerEventSubscriptions)
+                .set({ status: "revoked", revision: (prior.revision ?? 0) + 1, updatedAt: nowIso })
+                .where(eq(reviewerEventSubscriptions.id, prior.id))
+                .run();
+              priorSecretToGc = prior.signingSecretRef;
+            }
+          }
+        }
 
-    const row = this.db.db.select().from(reviewerEventSubscriptions)
-      .where(eq(reviewerEventSubscriptions.id, id))
-      .get()!;
-    return { ok: true, subscription: rowToSubscription(row), signingSecret };
+        this.db.db.insert(reviewerEventSubscriptions).values({
+          id,
+          principalId: trimmedPrincipal,
+          connectorIdentity: trimmedConnector,
+          enrollmentId: authzAfter.enrollment.id,
+          enrollmentGeneration: authzAfter.enrollment.generation,
+          logicalKey: logicalKey ?? null,
+          canonicalFilterSha256,
+          eventType: input.eventType,
+          filterJson: JSON.stringify(input.filter ?? {}),
+          callbackUrl: urlCheck.url.href,
+          signingSecretRef,
+          callbackGeneration: 1,
+          revision: 1,
+          verifiedAt: nowIso,
+          expiresAt,
+          status: "active",
+          health: "healthy",
+          consecutiveFailures: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        }).run();
+
+        const row = this.db.db.select().from(reviewerEventSubscriptions)
+          .where(eq(reviewerEventSubscriptions.id, id))
+          .get()!;
+        return { ok: true, subscription: rowToSubscription(row) };
+      })();
+
+      if (!txResult.ok) {
+        try { this.secrets.delete(signingSecretRef); } catch { /* best-effort */ }
+        return txResult;
+      }
+
+      // Only AFTER transaction commit do we garbage-collect the replaced secret!
+      if (priorSecretToGc) {
+        try { this.secrets.delete(priorSecretToGc); } catch { /* best-effort */ }
+      }
+      return { ok: true, subscription: txResult.subscription, signingSecret };
+    } catch (error) {
+      // Clean up the newly issued unused secret on insert failure.
+      try { this.secrets.delete(signingSecretRef); } catch { /* best-effort */ }
+      const msg = error instanceof Error ? error.message : String(error);
+      if (logicalKey && /UNIQUE constraint failed/i.test(msg)) {
+        // R21-008: Concurrent registration raced on the partial unique index;
+        // resolve cleanly by renewing the winning active logical subscription!
+        const raceRenew = tryRenewExisting();
+        if (raceRenew.found) {
+          for (const oldRef of secretsToGarbageCollect) {
+            try { this.secrets.delete(oldRef); } catch { /* best-effort */ }
+          }
+          return raceRenew.result;
+        }
+      }
+      throw error;
+    }
   }
 
   /** Idempotent owner/installation-scoped unsubscribe. */
@@ -711,25 +832,155 @@ export class ReviewerEventSubscriptionStore {
     };
   }
 
-  /** Earliest retry_eligible_at across active cooldown/degraded subscriptions or failed deliveries. */
-  getEarliestRetryEligibleAtMs(): number | undefined {
-    const subRow = this.db.sqlite.prepare(`
-      select min(retry_eligible_at) as earliest
-        from reviewer_event_subscriptions
-       where status = 'active'
-         and health in ('cooldown', 'degraded')
-         and retry_eligible_at is not null
-    `).get() as { earliest?: string | null } | undefined;
-    const dlvRow = this.db.sqlite.prepare(`
-      select min(next_eligible_at) as earliest
-        from reviewer_event_deliveries
-       where state = 'failed'
-         and next_eligible_at is not null
-    `).get() as { earliest?: string | null } | undefined;
-    const times = [subRow?.earliest, dlvRow?.earliest]
-      .filter((v): v is string => typeof v === "string" && Number.isFinite(Date.parse(v)))
-      .map((v) => Date.parse(v));
-    return times.length > 0 ? Math.min(...times) : undefined;
+  /**
+   * R21-002: Earliest actionable recipient retry deadline backed by a live
+   * claimable invocation and an active non-quarantined subscription.
+   * Never schedules expired historical cooldowns or terminal invocations.
+   */
+  getEarliestRetryEligibleAtMs(now = new Date()): number | undefined {
+    const nowIso = now.toISOString();
+    const row = this.db.sqlite.prepare(`
+      select min(
+        case
+          when s.retry_eligible_at is not null and s.retry_eligible_at > d.next_eligible_at
+            then s.retry_eligible_at
+          else d.next_eligible_at
+        end
+      ) as earliest
+        from reviewer_event_deliveries d
+        inner join reviewer_invocations i on i.id = d.invocation_id
+        inner join reviewer_event_subscriptions s on s.id = d.subscription_id
+       where d.state = 'failed'
+         and d.next_eligible_at is not null
+         and i.state in ('pending', 'dispatched', 'accepted')
+         and (i.pickup_deadline_at is null or i.pickup_deadline_at > ?)
+         and (i.max_lifetime_at is null or i.max_lifetime_at > ?)
+         and s.status = 'active'
+         and s.health != 'quarantined'
+         and s.expires_at > ?
+    `).get(nowIso, nowIso, nowIso) as { earliest?: string | null } | undefined;
+    if (!row?.earliest) return undefined;
+    const ms = Date.parse(row.earliest);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+
+  /**
+   * R21-002 & R21-004: Atomically consume due recipient retry deadlines and
+   * clear non-actionable deadlines on terminal invocations or retired/expired/
+   * quarantined subscriptions so expired cooldowns can NEVER spin the dispatcher.
+   * Returns exact recipient retry obligations to enqueue on the outbox.
+   */
+  consumeDueRecipientRetries(
+    now = new Date(),
+    limit = 20,
+  ): Array<{
+    invocationId: string;
+    eventId: string;
+    subscriptionId: string;
+    expectedDeliveryRevision: number;
+    routeEpoch: number;
+    workspaceSessionId: string;
+  }> {
+    const nowIso = now.toISOString();
+    return this.db.sqlite.transaction(() => {
+      // 1. Clear stale retry deadlines on terminal/expired invocations or inactive/quarantined subs.
+      this.db.sqlite.prepare(`
+        update reviewer_event_deliveries
+           set next_eligible_at = null,
+               updated_at = ?
+         where state = 'failed'
+           and next_eligible_at is not null
+           and (
+             invocation_id not in (
+               select id from reviewer_invocations
+                where state in ('pending', 'dispatched', 'accepted')
+                  and (pickup_deadline_at is null or pickup_deadline_at > ?)
+                  and (max_lifetime_at is null or max_lifetime_at > ?)
+             )
+             or subscription_id not in (
+               select id from reviewer_event_subscriptions
+                where status = 'active'
+                  and health != 'quarantined'
+                  and expires_at > ?
+             )
+           )
+      `).run(nowIso, nowIso, nowIso, nowIso);
+
+      // 2. Consume due actionable recipient retries atomically (clear next_eligible_at
+      //    and bump revision so the same deadline is never consumed twice).
+      const dueRows = this.db.sqlite.prepare(`
+        select d.id as deliveryId,
+               d.invocation_id as invocationId,
+               d.event_id as eventId,
+               d.subscription_id as subscriptionId,
+               d.revision as revision,
+               i.route_epoch as routeEpoch,
+               i.workspace_session_id as workspaceSessionId
+          from reviewer_event_deliveries d
+          inner join reviewer_invocations i on i.id = d.invocation_id
+          inner join reviewer_event_subscriptions s on s.id = d.subscription_id
+         where d.state = 'failed'
+           and d.next_eligible_at is not null
+           and d.next_eligible_at <= ?
+           and (s.retry_eligible_at is null or s.retry_eligible_at <= ?)
+           and i.state in ('pending', 'dispatched', 'accepted')
+           and (i.pickup_deadline_at is null or i.pickup_deadline_at > ?)
+           and (i.max_lifetime_at is null or i.max_lifetime_at > ?)
+           and s.status = 'active'
+           and s.health != 'quarantined'
+           and s.expires_at > ?
+         order by d.next_eligible_at asc
+         limit ?
+      `).all(nowIso, nowIso, nowIso, nowIso, nowIso, limit) as Array<{
+        deliveryId: string;
+        invocationId: string;
+        eventId: string;
+        subscriptionId: string;
+        revision: number;
+        routeEpoch: number;
+        workspaceSessionId: string;
+      }>;
+
+      const consumed: Array<{
+        invocationId: string;
+        eventId: string;
+        subscriptionId: string;
+        expectedDeliveryRevision: number;
+        routeEpoch: number;
+        workspaceSessionId: string;
+      }> = [];
+
+      for (const row of dueRows) {
+        const nextRev = (row.revision ?? 0) + 1;
+        const res = this.db.sqlite.prepare(`
+          update reviewer_event_deliveries
+             set next_eligible_at = null,
+                 revision = ?,
+                 updated_at = ?
+           where id = ? and state = 'failed' and revision = ?
+        `).run(nextRev, nowIso, row.deliveryId, row.revision);
+        if (res.changes > 0) {
+          // Consume subscription cooldown if it has now elapsed.
+          this.db.sqlite.prepare(`
+            update reviewer_event_subscriptions
+               set retry_eligible_at = null,
+                   health = case when health = 'cooldown' then 'degraded' else health end
+             where id = ?
+               and retry_eligible_at is not null
+               and retry_eligible_at <= ?
+          `).run(row.subscriptionId, nowIso);
+          consumed.push({
+            invocationId: row.invocationId,
+            eventId: row.eventId,
+            subscriptionId: row.subscriptionId,
+            expectedDeliveryRevision: nextRev,
+            routeEpoch: row.routeEpoch,
+            workspaceSessionId: row.workspaceSessionId,
+          });
+        }
+      }
+      return consumed;
+    })();
   }
 
   getAcceptedSubscriptionIds(invocationId: string, eventId: string): Set<string> {
@@ -741,13 +992,15 @@ export class ReviewerEventSubscriptionStore {
     return new Set(rows.map((r) => r.subscriptionId));
   }
 
-  /** K20-OBS-2.2: Authoritative per-recipient dispatch states for an invocation/event. */
+  /** K20-OBS-2.2 & R21-001/005/009: Authoritative per-recipient dispatch states. */
   getRecipientDispatchStates(invocationId: string, eventId: string): Map<string, RecipientDispatchState> {
     const rows = this.db.sqlite.prepare(`
       select id as deliveryId,
              subscription_id as subscriptionId,
              state,
              revision,
+             callback_generation as callbackGeneration,
+             delivery_evidence_class as deliveryEvidenceClass,
              attempts as attemptCount,
              next_eligible_at as nextEligibleAt,
              send_boundary_at as sendBoundaryAt,
@@ -765,6 +1018,8 @@ export class ReviewerEventSubscriptionStore {
       subscriptionId: string;
       state: RecipientDeliveryState;
       revision: number;
+      callbackGeneration: number | null;
+      deliveryEvidenceClass: DeliveryEvidenceClass | null;
       attemptCount: number;
       nextEligibleAt: string | null;
       sendBoundaryAt: string | null;
@@ -784,6 +1039,8 @@ export class ReviewerEventSubscriptionStore {
         deliveryId: r.deliveryId,
         state: r.state,
         revision: r.revision ?? 0,
+        callbackGeneration: r.callbackGeneration ?? 1,
+        ...(r.deliveryEvidenceClass ? { deliveryEvidenceClass: r.deliveryEvidenceClass } : {}),
         attemptCount: r.attemptCount ?? 1,
         ...(r.nextEligibleAt ? { nextEligibleAt: r.nextEligibleAt } : {}),
         ...(r.sendBoundaryAt ? { sendBoundaryAt: r.sendBoundaryAt } : {}),
@@ -812,6 +1069,8 @@ export class ReviewerEventSubscriptionStore {
              event_id as eventId,
              attempt_number as attemptNumber,
              state,
+             callback_generation as callbackGeneration,
+             delivery_evidence_class as deliveryEvidenceClass,
              http_status as httpStatus,
              error_code as errorCode,
              error_reason as errorReason,
@@ -830,6 +1089,8 @@ export class ReviewerEventSubscriptionStore {
       eventId: string;
       attemptNumber: number;
       state: string;
+      callbackGeneration: number | null;
+      deliveryEvidenceClass: DeliveryEvidenceClass | null;
       httpStatus: number | null;
       errorCode: string | null;
       errorReason: string | null;
@@ -846,6 +1107,8 @@ export class ReviewerEventSubscriptionStore {
       eventId: r.eventId,
       attemptNumber: r.attemptNumber,
       state: r.state,
+      callbackGeneration: r.callbackGeneration ?? 1,
+      ...(r.deliveryEvidenceClass ? { deliveryEvidenceClass: r.deliveryEvidenceClass } : {}),
       ...(r.httpStatus !== null ? { httpStatus: r.httpStatus } : {}),
       ...(r.errorCode ? { errorCode: r.errorCode } : {}),
       ...(r.errorReason ? { errorReason: r.errorReason } : {}),
@@ -857,16 +1120,9 @@ export class ReviewerEventSubscriptionStore {
   }
 
   /**
-   * K20-OBS-2.2: CAS-protected recipient delivery state transition with
-   * append-only attempt history and explicit lifecycle timestamps.
-   *
-   * Transition safety:
-   * - Once `accepted`, a delayed callback failure/uncertainty cannot overwrite
-   *   the accepted receipt.
-   * - If `expectedRevision` is supplied, the update is strictly CAS-fenced on
-   *   `revision = expectedRevision`.
-   * - Every delivery transition is appended to `reviewer_event_delivery_attempts`
-   *   so historical outcomes are never erased.
+   * K20-OBS-2.2 & R21-001/005/009: CAS-protected recipient delivery state
+   * transition with explicit absent-vs-existing admission expectations,
+   * append-only attempt history, callback generation binding, and evidence class.
    */
   recordRecipientDelivery(input: {
     invocationId: string;
@@ -874,7 +1130,11 @@ export class ReviewerEventSubscriptionStore {
     eventId: string;
     eventType: ReviewerEventType;
     state: RecipientDeliveryState;
+    expectation?: RecipientDispatchExpectation;
     expectedRevision?: number;
+    requireExisting?: boolean;
+    callbackGeneration?: number;
+    deliveryEvidenceClass?: DeliveryEvidenceClass;
     httpStatus?: number;
     errorCode?: string;
     errorReason?: string;
@@ -891,11 +1151,19 @@ export class ReviewerEventSubscriptionStore {
   }): { updated: boolean; deliveryId: string; revision: number; state: RecipientDeliveryState } {
     const nowIso = (input.now ?? new Date()).toISOString();
     const sendBoundaryAt = input.sendBoundaryAt ?? (input.state === "dispatch_boundary_crossed" ? nowIso : undefined);
-    const acceptedAt = input.acceptedAt ?? (input.state === "accepted" ? nowIso : undefined);
+    // R21-005: Only automatically populate acceptedAt for transport-level acceptance;
+    // operator/receiver reconciliation passes explicit timestamps or leaves acceptedAt unset.
+    const acceptedAt = input.acceptedAt
+      ?? (input.state === "accepted" && (!input.deliveryEvidenceClass || input.deliveryEvidenceClass === "transport_accepted")
+        ? nowIso
+        : undefined);
+    const effectiveCallbackGen = input.callbackGeneration ?? 1;
 
     return this.db.sqlite.transaction(() => {
       const existing = this.db.sqlite.prepare(`
-        select id, state, revision, attempts, send_boundary_at as sendBoundaryAt, accepted_at as acceptedAt
+        select id, state, revision, attempts, callback_generation as callbackGeneration,
+               delivery_evidence_class as deliveryEvidenceClass,
+               send_boundary_at as sendBoundaryAt, accepted_at as acceptedAt
           from reviewer_event_deliveries
          where invocation_id = ? and subscription_id = ? and event_id = ?
          limit 1
@@ -904,9 +1172,55 @@ export class ReviewerEventSubscriptionStore {
         state: RecipientDeliveryState;
         revision: number;
         attempts: number;
+        callbackGeneration: number | null;
+        deliveryEvidenceClass: DeliveryEvidenceClass | null;
         sendBoundaryAt: string | null;
         acceptedAt: string | null;
       } | undefined;
+
+      // R21-001: Explicit absent-vs-existing admission checks!
+      if (input.expectation) {
+        if (input.expectation.kind === "absent") {
+          if (existing) {
+            return {
+              updated: false,
+              deliveryId: existing.id,
+              revision: existing.revision,
+              state: existing.state,
+            };
+          }
+        } else {
+          if (!existing) {
+            return {
+              updated: false,
+              deliveryId: "",
+              revision: 0,
+              state: "failed" as RecipientDeliveryState,
+            };
+          }
+          if (existing.revision !== input.expectation.revision) {
+            return {
+              updated: false,
+              deliveryId: existing.id,
+              revision: existing.revision,
+              state: existing.state,
+            };
+          }
+          if (input.expectation.expectedState !== undefined) {
+            const allowed = Array.isArray(input.expectation.expectedState)
+              ? input.expectation.expectedState
+              : [input.expectation.expectedState];
+            if (!allowed.includes(existing.state)) {
+              return {
+                updated: false,
+                deliveryId: existing.id,
+                revision: existing.revision,
+                state: existing.state,
+              };
+            }
+          }
+        }
+      }
 
       if (existing) {
         // Strict CAS: never let a delayed callback overwrite an accepted receipt
@@ -933,11 +1247,15 @@ export class ReviewerEventSubscriptionStore {
         const nextEligibleValue = input.nextEligibleAt === undefined
           ? (input.state === "accepted" || input.state === "dispatch_boundary_crossed" ? null : undefined)
           : input.nextEligibleAt;
+        const nextCallbackGen = input.callbackGeneration ?? existing.callbackGeneration ?? 1;
+        const nextEvidenceClass = input.deliveryEvidenceClass ?? existing.deliveryEvidenceClass ?? null;
 
         const res = this.db.sqlite.prepare(`
           update reviewer_event_deliveries
              set state = ?,
                  revision = ?,
+                 callback_generation = ?,
+                 delivery_evidence_class = coalesce(?, delivery_evidence_class),
                  http_status = coalesce(?, http_status),
                  error_code = ?,
                  error_reason = ?,
@@ -955,6 +1273,8 @@ export class ReviewerEventSubscriptionStore {
         `).run(
           input.state,
           nextRevision,
+          nextCallbackGen,
+          input.deliveryEvidenceClass ?? null,
           input.httpStatus ?? null,
           input.errorCode ?? null,
           input.errorReason ?? null,
@@ -990,6 +1310,8 @@ export class ReviewerEventSubscriptionStore {
           eventId: input.eventId,
           attemptNumber: nextAttempts,
           state: input.state,
+          callbackGeneration: nextCallbackGen,
+          deliveryEvidenceClass: nextEvidenceClass,
           httpStatus: input.httpStatus ?? null,
           errorCode: input.errorCode ?? null,
           errorReason: input.errorReason ?? null,
@@ -1007,6 +1329,15 @@ export class ReviewerEventSubscriptionStore {
         };
       }
 
+      if (input.requireExisting) {
+        return {
+          updated: false,
+          deliveryId: "",
+          revision: 0,
+          state: "failed" as RecipientDeliveryState,
+        };
+      }
+
       const deliveryId = `evdlv_${randomUUID()}`;
       this.db.db.insert(reviewerEventDeliveries).values({
         id: deliveryId,
@@ -1016,6 +1347,8 @@ export class ReviewerEventSubscriptionStore {
         eventType: input.eventType,
         state: input.state,
         revision: 1,
+        callbackGeneration: effectiveCallbackGen,
+        deliveryEvidenceClass: input.deliveryEvidenceClass ?? null,
         httpStatus: input.httpStatus ?? null,
         errorCode: input.errorCode ?? null,
         errorReason: input.errorReason ?? null,
@@ -1040,6 +1373,8 @@ export class ReviewerEventSubscriptionStore {
         eventId: input.eventId,
         attemptNumber: 1,
         state: input.state,
+        callbackGeneration: effectiveCallbackGen,
+        deliveryEvidenceClass: input.deliveryEvidenceClass ?? null,
         httpStatus: input.httpStatus ?? null,
         errorCode: input.errorCode ?? null,
         errorReason: input.errorReason ?? null,

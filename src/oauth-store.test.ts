@@ -200,6 +200,7 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 157, name: "reviewer-invocation-replacement-obligations" },
       { version: 158, name: "approval-presentation-revision" },
       { version: 159, name: "mcp-events-subscription-health-and-delivery-authority" },
+      { version: 160, name: "r21-recipient-authority-and-subscription-uniqueness" },
     ]);
   } finally {
     database.close();

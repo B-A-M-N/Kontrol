@@ -12,6 +12,7 @@
  *   bounded retry or escalates to operator (`blocked_confirmation`).
  * - Never counts expiry as review completion or silently parks a worker forever.
  */
+import { randomUUID } from "node:crypto";
 import type { DatabaseHandle } from "../db/client.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import type { EventStore } from "../event-log.js";
@@ -477,18 +478,29 @@ export type RecipientRecoveryAction =
   | "retry_verified_absent"
   | "retire_subscription";
 
+const VALID_RECIPIENT_RECOVERY_ACTIONS = new Set<RecipientRecoveryAction>([
+  "confirm_delivery",
+  "confirm_not_delivered",
+  "retry_verified_absent",
+  "retire_subscription",
+]);
+
 /**
- * K20-OBS-2.7: Narrow, recipient-specific reconciliation for MCP Events.
+ * K20-OBS-2.7 / R21-005 / R21-006 / R21-007: Narrow, recipient-specific
+ * reconciliation for MCP Events.
  *
- * Authorization:
- * - An authenticated reviewer installation that owns `subscriptionId`
- *   (exact principalId + connectorIdentity + enrollmentId) may perform
- *   `confirm_delivery`, `confirm_not_delivered`, and `retire_subscription`
- *   for its own subscription ONLY. It never gains authority over unrelated
- *   executions or other subscribers.
- * - An authorized operator (`authorizeInvocationGovernance`) may perform any
- *   action, including `retry_verified_absent`, which durably resolves the
- *   exact recipient and dispatch-attempt ambiguity before re-enqueuing.
+ * Security & correctness invariants:
+ * - Validates `action` against the explicit allowlist inside the canonical function.
+ * - Independently authorizes BOTH the target subscription and any referenced
+ *   invocation (including for `retire_subscription`).
+ * - Requires an existing delivery row (`requireExisting: true`) and exact
+ *   revision CAS (`expectation: { kind: "existing", revision }`) — reconciliation
+ *   NEVER creates delivery evidence for an unobserved event.
+ * - `confirm_delivery` records `deliveryEvidenceClass` (`receiver_acknowledged`
+ *   vs `operator_reconciled`) and never manufactures a transport `acceptedAt`.
+ * - `retry_verified_absent` ONLY transitions the exact recipient delivery row and
+ *   enqueues `reviewer.event_recipient.retry` — it NEVER clears unrelated
+ *   `reviewer_dispatch_attempts` rows!
  * - Retiring a subscription preserves all historical delivery uncertainty rows.
  */
 export function reconcileEventRecipient(deps: {
@@ -499,6 +511,8 @@ export function reconcileEventRecipient(deps: {
   invocationId?: string;
   subscriptionId: string;
   eventId?: string;
+  deliveryId?: string;
+  expectedRevision?: number;
   actorPrincipalId: string;
   actorKind: "operator" | "reviewer_installation";
   connectorIdentity?: string;
@@ -518,6 +532,13 @@ export function reconcileEventRecipient(deps: {
       requeued?: boolean;
     }
   | { ok: false; code: string; message: string } {
+  if (!VALID_RECIPIENT_RECOVERY_ACTIONS.has(deps.action)) {
+    return {
+      ok: false,
+      code: "invalid_reconciliation_action",
+      message: `Unsupported recipient reconciliation action: ${String(deps.action)}`,
+    };
+  }
   const now = deps.now ?? new Date();
   const nowIso = now.toISOString();
   const enrollments = new ExternalReviewerEnrollmentStore(deps.db);
@@ -535,8 +556,12 @@ export function reconcileEventRecipient(deps: {
     if (!deps.invocationId || !inv) {
       return { ok: false, code: "invocation_not_found", message: `Unknown invocation: ${deps.invocationId ?? "(missing)"}` };
     }
+  } else if (deps.invocationId && !inv) {
+    return { ok: false, code: "invocation_not_found", message: `Unknown invocation: ${deps.invocationId}` };
   }
 
+  // R21-007: Authorize BOTH the target subscription and any referenced invocation independently.
+  const subEnrollment = enrollments.get(sub.enrollmentId);
   if (deps.actorKind === "reviewer_installation") {
     if (
       sub.principalId !== deps.actorPrincipalId.trim()
@@ -566,6 +591,15 @@ export function reconcileEventRecipient(deps: {
       };
     }
   } else {
+    // Operator MUST own the subscription's enrollment (or hold global recovery capability)...
+    if (!subEnrollment || (subEnrollment.ownerPrincipalId !== deps.actorPrincipalId && !deps.globalRecoveryCapability)) {
+      return {
+        ok: false,
+        code: "forbidden_operator_governance",
+        message: "Forbidden: operator does not own the enrollment for this subscription.",
+      };
+    }
+    // ...AND when an invocation is referenced, MUST also have governance authority over it.
     if (inv) {
       const gov = authorizeInvocationGovernance({
         db: deps.db,
@@ -575,15 +609,6 @@ export function reconcileEventRecipient(deps: {
       });
       if (!gov.allowed) {
         return { ok: false, code: gov.code, message: gov.message };
-      }
-    } else {
-      const enr = enrollments.get(sub.enrollmentId);
-      if (!enr || (enr.ownerPrincipalId !== deps.actorPrincipalId && !deps.globalRecoveryCapability)) {
-        return {
-          ok: false,
-          code: "forbidden_operator_governance",
-          message: "Forbidden: operator does not own the enrollment for this subscription.",
-        };
       }
     }
   }
@@ -621,27 +646,128 @@ export function reconcileEventRecipient(deps: {
   }
 
   const targetInv = inv!;
+  // R21-006: Delivery reconciliation applies strictly to MCP Events invocations.
+  if (targetInv.transport !== "mcp_events") {
+    return {
+      ok: false,
+      code: "invalid_transport_for_recipient_reconciliation",
+      message: `Invocation ${targetInv.id} uses transport "${targetInv.transport}", not "mcp_events".`,
+    };
+  }
+
   const eventType = eventTypeForProtocol(targetInv.protocol);
-  const eventId = deps.eventId?.trim() || `evt_${targetInv.id}_e${targetInv.routeEpoch}`;
+  const canonicalEventId = `evt_${targetInv.id}_e${targetInv.routeEpoch}`;
+  const eventId = deps.eventId?.trim() || canonicalEventId;
+  if (eventId !== canonicalEventId) {
+    return {
+      ok: false,
+      code: "event_id_mismatch",
+      message: `Provided eventId "${eventId}" does not match canonical invocation eventId "${canonicalEventId}".`,
+    };
+  }
+
+  // Validate active route & epoch, enrollment generation, and subscription scope.
+  const routeRow = deps.db.sqlite.prepare(
+    "select status, route_epoch as routeEpoch, enrollment_id as enrollmentId from review_routes where id = ? limit 1",
+  ).get(targetInv.routeId) as { status?: string; routeEpoch?: number; enrollmentId?: string | null } | undefined;
+  if (
+    !routeRow
+    || routeRow.status !== "active"
+    || routeRow.routeEpoch !== targetInv.routeEpoch
+    || (targetInv.enrollmentId && routeRow.enrollmentId !== targetInv.enrollmentId)
+  ) {
+    return {
+      ok: false,
+      code: "route_epoch_mismatch",
+      message: `Invocation route ${targetInv.routeId} (epoch ${targetInv.routeEpoch}) is no longer active or epoch-matched.`,
+    };
+  }
+  if (!subEnrollment || subEnrollment.generation !== sub.enrollmentGeneration) {
+    return {
+      ok: false,
+      code: "enrollment_generation_mismatch",
+      message: "Subscription enrollment generation does not match current enrollment.",
+    };
+  }
+  if (sub.eventType !== eventType) {
+    return {
+      ok: false,
+      code: "subscription_event_type_mismatch",
+      message: `Subscription eventType "${sub.eventType}" does not match invocation eventType "${eventType}".`,
+    };
+  }
+  if (sub.filter.routeIds?.length && !sub.filter.routeIds.includes(targetInv.routeId)) {
+    return {
+      ok: false,
+      code: "subscription_filter_mismatch",
+      message: `Subscription filter routeIds does not include route "${targetInv.routeId}".`,
+    };
+  }
+  if (sub.filter.workspaceIds?.length && !sub.filter.workspaceIds.includes(targetInv.workspaceSessionId)) {
+    return {
+      ok: false,
+      code: "subscription_filter_mismatch",
+      message: `Subscription filter workspaceIds does not include workspace "${targetInv.workspaceSessionId}".`,
+    };
+  }
+
+  // R21-005: Require an EXISTING delivery record; reconciliation may never create
+  // delivery evidence for an unobserved event.
   const currentDelivery = subscriptions.getRecipientDispatchState(targetInv.id, sub.id, eventId);
+  if (!currentDelivery) {
+    return {
+      ok: false,
+      code: "recipient_delivery_not_found",
+      message: `No recorded recipient delivery exists for invocation ${targetInv.id}, subscription ${sub.id}, event ${eventId}.`,
+    };
+  }
+  if (deps.deliveryId?.trim() && currentDelivery.deliveryId !== deps.deliveryId.trim()) {
+    return {
+      ok: false,
+      code: "delivery_id_mismatch",
+      message: `Provided deliveryId "${deps.deliveryId}" does not match recorded delivery "${currentDelivery.deliveryId}".`,
+    };
+  }
+  if (deps.expectedRevision !== undefined && currentDelivery.revision !== deps.expectedRevision) {
+    return {
+      ok: false,
+      code: "delivery_state_conflict",
+      message: `Expected delivery revision ${deps.expectedRevision}, but current revision is ${currentDelivery.revision}.`,
+    };
+  }
 
   if (deps.action === "confirm_delivery") {
-    const observedAt = deps.receiverObservedAt ?? nowIso;
-    subscriptions.recordRecipientDelivery({
+    const evidenceClass = deps.actorKind === "reviewer_installation"
+      ? "receiver_acknowledged"
+      : "operator_reconciled";
+    const observedAt = deps.receiverObservedAt
+      ?? (deps.actorKind === "reviewer_installation" ? nowIso : undefined);
+    const rec = subscriptions.recordRecipientDelivery({
       invocationId: targetInv.id,
       subscriptionId: sub.id,
       eventId,
       eventType,
       state: "accepted",
-      expectedRevision: currentDelivery?.revision,
-      acceptedAt: currentDelivery?.acceptedAt ?? nowIso,
-      receiverObservedAt: observedAt,
+      expectation: { kind: "existing", revision: currentDelivery.revision },
+      requireExisting: true,
+      callbackGeneration: currentDelivery.callbackGeneration,
+      deliveryEvidenceClass: evidenceClass,
+      // R21-005: Preserve existing transport acceptedAt only; never manufacture one.
+      ...(currentDelivery.acceptedAt ? { acceptedAt: currentDelivery.acceptedAt } : {}),
+      ...(observedAt ? { receiverObservedAt: observedAt } : {}),
       reconciledBy: deps.actorPrincipalId,
       reconciledAt: nowIso,
       reconciliationAction: "confirm_delivery",
       reconciliationNote: deps.note ?? "Delivery confirmed via recipient reconciliation.",
       now,
     });
+    if (!rec.updated) {
+      return {
+        ok: false,
+        code: "delivery_state_conflict",
+        message: `Recipient delivery state changed concurrently (state="${rec.state}", rev=${rec.revision}); confirmation rejected.`,
+      };
+    }
     subscriptions.recordSubscriptionDeliverySuccess(sub.id, now);
     const updated = subscriptions.getRecipientDispatchState(targetInv.id, sub.id, eventId);
     deps.eventStore?.appendEvent({
@@ -651,6 +777,8 @@ export function reconcileEventRecipient(deps: {
         subscriptionId: sub.id,
         invocationId: targetInv.id,
         eventId,
+        deliveryId: currentDelivery.deliveryId,
+        deliveryEvidenceClass: evidenceClass,
         actorPrincipalId: deps.actorPrincipalId,
         actorKind: deps.actorKind,
         action: deps.action,
@@ -672,7 +800,9 @@ export function reconcileEventRecipient(deps: {
       eventId,
       eventType,
       state: "failed",
-      expectedRevision: currentDelivery?.revision,
+      expectation: { kind: "existing", revision: currentDelivery.revision },
+      requireExisting: true,
+      callbackGeneration: currentDelivery.callbackGeneration,
       errorCode: "reconciled_not_delivered",
       errorReason: deps.note ?? "Recipient confirmed event was not delivered.",
       nextEligibleAt: null,
@@ -703,6 +833,7 @@ export function reconcileEventRecipient(deps: {
         subscriptionId: sub.id,
         invocationId: targetInv.id,
         eventId,
+        deliveryId: currentDelivery.deliveryId,
         actorPrincipalId: deps.actorPrincipalId,
         actorKind: deps.actorKind,
         action: deps.action,
@@ -718,6 +849,10 @@ export function reconcileEventRecipient(deps: {
   }
 
   // retry_verified_absent (operator-only)
+  // R21-006: Never mutate `reviewer_dispatch_attempts` here — recipient recovery
+  // only transitions the exact recipient delivery row and enqueues a targeted
+  // `reviewer.event_recipient.retry` obligation.
+  const reconciliationId = `rec_${randomUUID().slice(0, 12)}`;
   const result = deps.db.sqlite.transaction(() => {
     const rec = subscriptions.recordRecipientDelivery({
       invocationId: targetInv.id,
@@ -725,7 +860,9 @@ export function reconcileEventRecipient(deps: {
       eventId,
       eventType,
       state: "failed",
-      expectedRevision: currentDelivery?.revision,
+      expectation: { kind: "existing", revision: currentDelivery.revision },
+      requireExisting: true,
+      callbackGeneration: currentDelivery.callbackGeneration,
       errorCode: "reconciled_absent_for_retry",
       errorReason: deps.note ?? "Operator confirmed recipient absence and authorized targeted retry.",
       nextEligibleAt: null,
@@ -746,48 +883,30 @@ export function reconcileEventRecipient(deps: {
        where id = ? and health != 'quarantined'
     `).run(sub.id);
 
-    // Durably resolve any unresolved dispatch-attempt ambiguity for this
-    // invocation so the broker permits the targeted retry of this recipient
-    // (already-accepted or other-uncertain recipients remain skipped by
-    // per-recipient state in mcp-events.ts!).
-    deps.db.sqlite.prepare(`
-      update reviewer_dispatch_attempts
-         set reconciled_at = ?,
-             reconciled_by = ?,
-             reconciliation_action = 'retry_verified_absent',
-             reconciliation_note = ?,
-             updated_at = ?
-       where invocation_id = ?
-         and state in ('uncertain', 'dispatch_boundary_crossed')
-         and reconciled_at is null
-    `).run(
-      nowIso,
-      deps.actorPrincipalId,
-      deps.note ?? `Recipient ${sub.id} verified absent for targeted retry.`,
-      nowIso,
-      targetInv.id,
+    const canEnqueue = Boolean(
+      deps.outbox
+      && ["pending", "dispatched", "accepted"].includes(targetInv.state)
+      && sub.status === "active"
+      && sub.health.health !== "quarantined",
     );
-
-    if (deps.outbox && !["settled", "cancelled", "superseded", "expired"].includes(targetInv.state)) {
+    if (canEnqueue && deps.outbox) {
       deps.outbox.enqueue({
-        eventType: "reviewer.invocation.ready",
-        aggregateId: targetInv.id,
-        aggregateRevision: targetInv.revision + 1,
+        eventType: "reviewer.event_recipient.retry",
+        aggregateId: `${targetInv.id}:${sub.id}`,
+        aggregateRevision: rec.revision,
         payload: {
           invocationId: targetInv.id,
-          transport: targetInv.transport,
-          protocol: targetInv.protocol,
-          routeId: targetInv.routeId,
-          routeEpoch: targetInv.routeEpoch,
-          workspaceSessionId: targetInv.workspaceSessionId,
-          reconciledSubscriptionId: sub.id,
+          eventId,
+          subscriptionId: sub.id,
+          expectedDeliveryRevision: rec.revision,
+          reconciliationId,
         },
       });
     }
     return {
       ok: true as const,
       delivery: subscriptions.getRecipientDispatchState(targetInv.id, sub.id, eventId),
-      requeued: Boolean(deps.outbox),
+      requeued: canEnqueue,
     };
   })();
 
@@ -802,6 +921,8 @@ export function reconcileEventRecipient(deps: {
       subscriptionId: sub.id,
       invocationId: targetInv.id,
       eventId,
+      deliveryId: currentDelivery.deliveryId,
+      reconciliationId,
       actorPrincipalId: deps.actorPrincipalId,
       actorKind: deps.actorKind,
       action: deps.action,
