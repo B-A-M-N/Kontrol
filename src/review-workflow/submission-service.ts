@@ -248,7 +248,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
 
       const txSession = workSessions.get(input.workSessionId) ?? session;
       const latestFeedback = workSessions.getLatestFeedback?.(input.workSessionId);
-      const sessionContinuations = continuationManager.listForSession?.(input.workSessionId) ?? [];
+      const sessionContinuations = continuationManager?.listForSession?.(input.workSessionId) ?? [];
       const outstandingContinuation = latestFeedback?.verdict === "changes_requested"
         ? sessionContinuations.find((c) =>
             c.reviewId === latestFeedback.id

@@ -617,7 +617,7 @@ export async function dispatchAcpContinuation(
           // run identity is unknown in this case, so fall back to the claimed
           // continuation id as the delivered-run marker.
           await ctx.config.resumeAgent(claimed, claimed.sessionId);
-          result = { runId: claimed.id, agentName, attemptNumber: 1, status: "running", output: "" };
+          result = { runId: existingRun?.runId ?? claimed.id, agentName, attemptNumber: existingRun?.attemptNumber ?? 1, status: "running", output: "" };
         } else {
           const preTakeoverRun = ctx.config.agentRegistry.getRunByWorkSessionId(claimed.sessionId);
           const preTakeoverLease = ctx.config.workSessions.getWorkspaceLeaseForSession(claimed.sessionId);
