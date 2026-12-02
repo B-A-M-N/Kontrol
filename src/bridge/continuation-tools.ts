@@ -146,13 +146,23 @@ export function registerContinuationTools(server: McpServer, config: BridgeConfi
       // consume a continuation that belongs to a different session.
       const bind = assertWorkerSessionBinding(config, continuation.sessionId);
       if (bind) return bind;
-      if (continuation.status === "completed") {
+      const completed = config.continuationManager.completeByTool({
+        id: continuationId,
+        expectedSessionId: continuation.sessionId,
+      });
+      if (!completed.ok) {
+        return {
+          content: [{ type: "text" as const, text: completed.reason }],
+          structuredContent: { status: completed.code },
+          isError: true,
+        };
+      }
+      if (completed.status === "already_consumed") {
         return {
           content: [{ type: "text" as const, text: `Continuation ${continuationId} already consumed.` }],
           structuredContent: { status: "already_consumed" },
         };
       }
-      config.continuationManager.markCompleted(continuationId);
       return {
         content: [{ type: "text" as const, text: `Continuation ${continuationId} marked as consumed.` }],
         structuredContent: { status: "consumed" },

@@ -12,6 +12,7 @@
 export {
   cancelRemoteRun,
   cancelRemoteRunById,
+  type AcceptedDispatchIdentity,
   type AgentCallResult,
   type AgentCancelResult,
   type GatewayConfig,

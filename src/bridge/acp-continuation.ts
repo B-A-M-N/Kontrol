@@ -100,17 +100,10 @@ export function evaluateContinuationAdmission(
       previousAttemptNumber: existingRun.attemptNumber,
     };
   }
-  // 3. Exact confirmed process exit -> admit replacement.
-  // Note: provideFeedback transitions run.status to "changes_requested" while
-  // preserving finishedAt, and fast synchronous tests may record finishedAt in
-  // the same millisecond as attempt.createdAt.
-  const confirmedExit = latestAttempt
-    ? (hasConfirmedWorkerAttemptExit(existingRun, latestAttempt)
-      || (Boolean(existingRun.finishedAt)
-        && Number.isFinite(Date.parse(existingRun.finishedAt!))
-        && Number.isFinite(Date.parse(latestAttempt.createdAt))
-        && Date.parse(existingRun.finishedAt!) >= Date.parse(latestAttempt.createdAt)))
-    : Boolean(existingRun.finishedAt);
+  // 3. Exact confirmed process exit -> admit replacement (O25-006).
+  // Require canonical attempt-bound exit evidence; do not fall back to
+  // timestamp-only (>=) or historical run.finishedAt without exact attempt proof.
+  const confirmedExit = hasConfirmedWorkerAttemptExit(existingRun, latestAttempt);
   if (confirmedExit) {
     return {
       kind: "admit_next_attempt",
@@ -553,6 +546,12 @@ export async function dispatchAcpContinuation(
       }
 
       let requiresDispatchReconciliation = false;
+      let uncertainAttemptIdentity: {
+        runId: string;
+        attemptNumber?: number;
+        dispatchIdempotencyKey?: string;
+        agentId?: string;
+      } | undefined;
       const checkPreDispatchAdmission = () => {
         const currentSession = ctx.config.workSessions.get(claimed.sessionId);
         const currentRun = ctx.config.agentRegistry.getRunByWorkSessionId(claimed.sessionId);
@@ -648,12 +647,55 @@ export async function dispatchAcpContinuation(
         }
         if (result.status === "uncertain") {
           requiresDispatchReconciliation = true;
+          uncertainAttemptIdentity = {
+            runId: result.runId,
+            attemptNumber: result.attemptNumber,
+            dispatchIdempotencyKey: result.dispatchIdempotencyKey,
+            agentId: result.agentId ?? selectedAgent.id,
+          };
           throw new Error(
             transferId
               ? "Cross-agent transfer dispatch is uncertain; reconcile the exact destination attempt before retrying."
               : "ACP continuation dispatch is uncertain; reconcile the exact destination attempt before retrying.",
           );
         }
+
+        // O25-005: Resolve exact producing dispatch identity from the result itself
+        // (never via an unconstrained latest-attempt query).
+        const resolvedAcceptedIdentity = (() => {
+          const direct = result.acceptedDispatchIdentity;
+          if (
+            direct
+            && direct.runId === result.runId
+            && direct.attemptNumber === result.attemptNumber
+            && direct.dispatchIdempotencyKey
+            && direct.remoteRunId === result.remoteRunId
+          ) {
+            return direct;
+          }
+          if (result.dispatchIdempotencyKey) {
+            const exactAttempt = ctx.config.agentRegistry.getDispatchAttemptByIdempotencyKey?.(result.dispatchIdempotencyKey);
+            if (
+              exactAttempt
+              && exactAttempt.runId === result.runId
+              && exactAttempt.attemptNumber === result.attemptNumber
+              && (!result.remoteRunId || !exactAttempt.remoteRunId || exactAttempt.remoteRunId === result.remoteRunId)
+            ) {
+              const effectiveRemoteRunId = result.remoteRunId ?? exactAttempt.remoteRunId;
+              if (effectiveRemoteRunId) {
+                return {
+                  runId: exactAttempt.runId,
+                  attemptNumber: exactAttempt.attemptNumber,
+                  dispatchIdempotencyKey: exactAttempt.dispatchIdempotencyKey,
+                  agentId: exactAttempt.agentId ?? result.agentId ?? selectedAgent.id,
+                  remoteRunId: effectiveRemoteRunId,
+                  ...(exactAttempt.executionIdentitySha256 ? { executionIdentitySha256: exactAttempt.executionIdentitySha256 } : {}),
+                };
+              }
+            }
+          }
+          return undefined;
+        })();
 
         // Persist the REAL kontrol run id so reconciliation/delivery records are
         // accurate (the dispatcher id is not a run identity).
@@ -664,33 +706,58 @@ export async function dispatchAcpContinuation(
           targetRunId: result.runId,
         });
         if (!delivered) {
-          // O24-004: Destination accepted execution, so failing the local
-          // delivery CAS is a durable reconciliation obligation for BOTH
-          // ordinary same-agent continuation and cross-agent handoff.
-          const latestAcceptedAttempt = ctx.config.agentRegistry.getLatestDispatchAttemptForRun?.(result.runId);
-          const acceptedDispatchKey = latestAcceptedAttempt?.dispatchIdempotencyKey;
+          // O25-002 & O25-005: Separate Operation A (durable acceptance evidence,
+          // surviving claim expiration) from Operation B (fenced continuation
+          // projection transition that NEVER overwrites another dispatcher's claim).
+          const acceptedDispatchKey = resolvedAcceptedIdentity?.dispatchIdempotencyKey;
+          const acceptedRemoteRunId = resolvedAcceptedIdentity?.remoteRunId ?? result.remoteRunId;
+          const acceptedAgentId = resolvedAcceptedIdentity?.agentId ?? result.agentId ?? selectedAgent.id;
+          const casReason = "Destination accepted continuation execution but markDelivered CAS failed; reconcile exact accepted attempt without launching another.";
+
+          // Operation B: Fenced transition — only succeeds if this dispatcher still
+          // owns the claim OR the claim expired to an unclaimed `pending` row.
+          const transitioned = ctx.config.continuationManager.markReconciliationRequired({
+            id: claimed.id,
+            claimOwner: ctx.dispatcherId,
+            targetRunId: result.runId,
+            reason: casReason,
+            acceptedAttemptNumber: resolvedAcceptedIdentity?.attemptNumber ?? result.attemptNumber,
+            acceptedDispatchKey,
+            remoteRunId: acceptedRemoteRunId,
+            acceptanceEvidence: {
+              continuationId: claimed.id,
+              logicalRunId: result.runId,
+              acceptedAttemptNumber: resolvedAcceptedIdentity?.attemptNumber ?? result.attemptNumber,
+              acceptedDispatchKey,
+              agentId: acceptedAgentId,
+              remoteRunId: acceptedRemoteRunId,
+              ...(resolvedAcceptedIdentity?.executionIdentitySha256 ? { executionIdentitySha256: resolvedAcceptedIdentity.executionIdentitySha256 } : {}),
+              status: result.status,
+              isHandoff: Boolean(transferId && handoff),
+              recordedAt: new Date().toISOString(),
+            },
+            allowPendingUnclaimed: true,
+          });
+
+          // Operation A: Always record durable acceptance evidence in the event log
+          // (the dispatch-attempt ledger already holds the exact accepted attempt),
+          // even when claim ownership was lost to another dispatcher or completed.
           const acceptanceEvidence = {
             continuationId: claimed.id,
             logicalRunId: result.runId,
-            acceptedAttemptNumber: result.attemptNumber,
+            acceptedAttemptNumber: resolvedAcceptedIdentity?.attemptNumber ?? result.attemptNumber,
             acceptedDispatchKey,
-            remoteRunId: result.remoteRunId,
+            agentId: acceptedAgentId,
+            remoteRunId: acceptedRemoteRunId,
+            ...(resolvedAcceptedIdentity?.executionIdentitySha256 ? { executionIdentitySha256: resolvedAcceptedIdentity.executionIdentitySha256 } : {}),
             status: result.status,
             isHandoff: Boolean(transferId && handoff),
+            claimOwner: ctx.dispatcherId,
+            reconciliationTransitioned: transitioned,
+            claimLost: !transitioned,
             recordedAt: new Date().toISOString(),
           };
-          const casReason = "Destination accepted continuation execution but markDelivered CAS failed; reconcile exact accepted attempt without launching another.";
-          ctx.config.continuationManager.markReconciliationRequired({
-            id: claimed.id,
-            targetRunId: result.runId,
-            reason: casReason,
-            acceptedAttemptNumber: result.attemptNumber,
-            acceptedDispatchKey,
-            remoteRunId: result.remoteRunId,
-            acceptanceEvidence,
-            fromStatuses: ["claimed", "pending"],
-          });
-          if (transferId && handoff) {
+          if (transitioned && transferId && handoff) {
             recordHandoffState(ctx.config, claimed.sessionId, handoff, "reconciliation_required", casReason);
           }
           ctx.config.eventStore.appendEvent({
@@ -720,7 +787,15 @@ export async function dispatchAcpContinuation(
         ctx.config.eventStore.appendEvent({
           type: "continuation.delivered",
           sessionId: claimed.sessionId,
-          payload: { continuationId: claimed.id, runId: result.runId, remoteRunId: result.remoteRunId, attemptNumber: result.attemptNumber },
+          payload: {
+            continuationId: claimed.id,
+            runId: result.runId,
+            remoteRunId: resolvedAcceptedIdentity?.remoteRunId ?? result.remoteRunId,
+            attemptNumber: resolvedAcceptedIdentity?.attemptNumber ?? result.attemptNumber,
+            ...(resolvedAcceptedIdentity?.dispatchIdempotencyKey ? { dispatchIdempotencyKey: resolvedAcceptedIdentity.dispatchIdempotencyKey } : {}),
+            ...(resolvedAcceptedIdentity?.agentId ? { agentId: resolvedAcceptedIdentity.agentId } : {}),
+            ...(resolvedAcceptedIdentity?.executionIdentitySha256 ? { executionIdentitySha256: resolvedAcceptedIdentity.executionIdentitySha256 } : {}),
+          },
         });
         outboxEvent ? ctx.config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
         return "completed";
@@ -729,12 +804,23 @@ export async function dispatchAcpContinuation(
         // only genuine failures consume the dead-letter budget.
         const reason = error instanceof Error ? error.message : String(error);
         if (requiresDispatchReconciliation) {
-          const latestAttempt = ctx.config.agentRegistry.getLatestDispatchAttemptForRun(existingRun.runId);
-          const persisted = (latestAttempt || !transferId) && ctx.config.continuationManager.markReconciliationRequired({
+          const targetRunId = uncertainAttemptIdentity?.runId ?? existingRun.runId;
+          const exactUncertainAttempt = uncertainAttemptIdentity?.dispatchIdempotencyKey
+            ? ctx.config.agentRegistry.getDispatchAttemptByIdempotencyKey?.(uncertainAttemptIdentity.dispatchIdempotencyKey)
+            : ctx.config.agentRegistry.getLatestDispatchAttemptForRun(targetRunId);
+          const persisted = (exactUncertainAttempt || !transferId) && ctx.config.continuationManager.markReconciliationRequired({
             id: claimed.id,
             claimOwner: ctx.dispatcherId,
-            targetRunId: existingRun.runId,
+            targetRunId,
             reason,
+            ...(exactUncertainAttempt ? {
+              acceptedAttemptNumber: exactUncertainAttempt.attemptNumber,
+              acceptedDispatchKey: exactUncertainAttempt.dispatchIdempotencyKey,
+            } : uncertainAttemptIdentity?.attemptNumber !== undefined ? {
+              acceptedAttemptNumber: uncertainAttemptIdentity.attemptNumber,
+              acceptedDispatchKey: uncertainAttemptIdentity.dispatchIdempotencyKey,
+            } : {}),
+            allowPendingUnclaimed: true,
           });
           if (persisted && transferId && handoff) {
             recordHandoffState(ctx.config, claimed.sessionId, handoff, "reconciliation_required", reason);

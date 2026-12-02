@@ -244,7 +244,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
                 : ["claimed"],
           };
         } else if (
-          (isAuthenticatedWorkerToken || Boolean(producerClaim?.runId))
+          (isAuthenticatedWorkerToken || isWorkerCaller || Boolean(producerClaim?.runId))
           && (session.status === "changes_requested" || session.status === "resuming")
         ) {
           const latestFeedback = config.workSessions.getLatestFeedback(sessionId);

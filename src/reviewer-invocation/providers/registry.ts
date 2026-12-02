@@ -40,6 +40,11 @@ const genericWebhookAdapter: ReviewerProviderAdapter = {
     cancellation: false,
     idempotency: true,
   },
+  unsupportedCapabilities: [
+    "execution_status_lookup",
+    "cancellation",
+    "verified_provider_contract",
+  ],
   capabilityEvidence(): ProviderCapabilityProjection {
     return {
       // K17-010: the adapter code exists, but a generic webhook destination
@@ -98,6 +103,12 @@ const claudeRoutinesAdapter: ReviewerProviderAdapter = {
     cancellation: false,
     idempotency: false,
   },
+  unsupportedCapabilities: [
+    "execution_status_lookup",
+    "cancellation",
+    "idempotency",
+    "verified_provider_trigger_api",
+  ],
   capabilityEvidence(): ProviderCapabilityProjection {
     return {
       // K17-010: no provider-specific request contract for Claude Routines
@@ -128,7 +139,11 @@ const claudeRoutinesAdapter: ReviewerProviderAdapter = {
     };
   },
   normalizeResponse({ bodyText }) {
-    return parseClaudeRoutinesReceipt(bodyText);
+    const parsed = parseClaudeRoutinesReceipt(bodyText);
+    return {
+      ...parsed,
+      unsupported: ["execution_status_lookup", "cancellation"],
+    };
   },
 };
 
@@ -151,6 +166,13 @@ const chatgptWorkspaceAgentsAdapter: ReviewerProviderAdapter = {
     cancellation: false,
     idempotency: false,
   },
+  unsupportedCapabilities: [
+    "execution_status_lookup",
+    "cancellation",
+    "idempotency",
+    "isolated_invocation",
+    "verified_provider_trigger_api",
+  ],
   capabilityEvidence(): ProviderCapabilityProjection {
     return {
       // K17-010: parser fields are not a verified external trigger API.
@@ -180,7 +202,11 @@ const chatgptWorkspaceAgentsAdapter: ReviewerProviderAdapter = {
     };
   },
   normalizeResponse({ bodyText }) {
-    return parseChatGptTaskReceipt(bodyText);
+    const parsed = parseChatGptTaskReceipt(bodyText);
+    return {
+      ...parsed,
+      unsupported: ["execution_status_lookup", "cancellation"],
+    };
   },
 };
 
@@ -204,6 +230,13 @@ const chatgptScheduledPullAdapter: ReviewerProviderAdapter = {
     cancellation: false,
     idempotency: true,
   },
+  unsupportedCapabilities: [
+    "event_driven_wake",
+    "direct_execution_trigger",
+    "external_execution_identity",
+    "execution_status_lookup",
+    "cancellation",
+  ],
   capabilityEvidence(): ProviderCapabilityProjection {
     return {
       // K17-010: pull pickup tooling exists; real hosted ChatGPT scheduled
@@ -248,6 +281,13 @@ const geminiScheduledPullAdapter: ReviewerProviderAdapter = {
     cancellation: false,
     idempotency: true,
   },
+  unsupportedCapabilities: [
+    "event_driven_wake",
+    "direct_execution_trigger",
+    "external_execution_identity",
+    "execution_status_lookup",
+    "cancellation",
+  ],
   capabilityEvidence(): ProviderCapabilityProjection {
     return {
       // K17-010: pull pickup tooling exists; real scheduled Gemini reviewer
@@ -289,6 +329,15 @@ const slackNotificationAdapter: ReviewerProviderAdapter = {
     cancellation: false,
     idempotency: true,
   },
+  unsupportedCapabilities: [
+    "event_driven_wake",
+    "scheduled_pull",
+    "direct_execution_trigger",
+    "autonomous_agent_activation",
+    "external_execution_identity",
+    "execution_status_lookup",
+    "cancellation",
+  ],
   capabilityEvidence(): ProviderCapabilityProjection {
     return {
       // K17-010: notification posting is implemented; the Slack inbound
@@ -423,3 +472,129 @@ export function createProviderAdapterRegistry(): ProviderAdapterRegistry {
 
 /** Shared singleton: installed adapters are static code, one instance suffices. */
 export const providerAdapterRegistry = createProviderAdapterRegistry();
+
+export interface ProviderCapabilityMatrixEntry {
+  providerId: string;
+  installed: boolean;
+  supportedTransports: readonly string[];
+  capabilities: ReviewerProviderAdapter["capabilities"] | null;
+  unsupportedCapabilities: readonly string[];
+  evidence: ProviderCapabilityProjection;
+  notes: string;
+}
+
+/**
+ * E26-001: Honest provider capability matrix across all installed adapters
+ * plus explicitly classified non-adapter integrations (chatgpt_dots, muse).
+ * Never infers `providerContractVerified: true` from response parsers.
+ */
+export function buildProviderCapabilityMatrix(): ProviderCapabilityMatrixEntry[] {
+  const installed: ProviderCapabilityMatrixEntry[] = [...INSTALLED_ADAPTERS.values()].map((adapter) => ({
+    providerId: adapter.id,
+    installed: true,
+    supportedTransports: ADAPTER_SUPPORTED_TRANSPORTS[adapter.id] ?? [],
+    capabilities: adapter.capabilities,
+    unsupportedCapabilities: adapter.unsupportedCapabilities,
+    evidence: adapter.capabilityEvidence(),
+    notes: adapter.id === "slack_notification"
+      ? "Notification-only Slack chat.postMessage; posting a message never proves autonomous agent activation."
+      : adapter.capabilities.scheduledPull
+        ? "Scheduled pull pickup only; no inbound push trigger."
+        : "Adapter scaffolding implemented; real hosted provider trigger contract requires independent verification.",
+  }));
+  installed.push(
+    {
+      providerId: "chatgpt_dots",
+      installed: false,
+      supportedTransports: [],
+      capabilities: null,
+      unsupportedCapabilities: ["not_implemented_in_registry"],
+      evidence: {
+        implementationSupported: false,
+        providerContractVerified: false,
+        installationConfigured: false,
+        installationTested: false,
+        operationallyQualified: false,
+      },
+      notes: "Not established in provider registry; requires a documented, verified activation mechanism.",
+    },
+    {
+      providerId: "muse",
+      installed: false,
+      supportedTransports: [],
+      capabilities: null,
+      unsupportedCapabilities: ["not_a_reviewer_trigger_adapter"],
+      evidence: {
+        implementationSupported: false,
+        providerContractVerified: false,
+        installationConfigured: false,
+        installationTested: false,
+        operationallyQualified: false,
+      },
+      notes: "Uses separate federated peer-participant infrastructure; not equivalent to an external reviewer trigger adapter.",
+    },
+  );
+  return installed;
+}
+
+export type RequiredWorkflowCapability =
+  | "autonomous_execution_trigger"
+  | "scheduled_pull_pickup"
+  | "notification_only";
+
+export interface WorkflowRoutingCapabilityDecision {
+  admissible: boolean;
+  blockerCode?: string;
+  reason?: string;
+}
+
+/**
+ * E26-004: Capability-aware workflow routing admission.
+ * Prevents silent substitution of notification-only or scheduled-pull adapters
+ * for workflows requiring immediate autonomous execution triggers.
+ */
+export function evaluateWorkflowRoutingCapability(input: {
+  providerAdapterId: string;
+  requiredCapability: RequiredWorkflowCapability;
+  providerContractVerified?: boolean;
+  installationConfigured?: boolean;
+}): WorkflowRoutingCapabilityDecision {
+  const adapter = INSTALLED_ADAPTERS.get(input.providerAdapterId);
+  if (!adapter) {
+    return {
+      admissible: false,
+      blockerCode: "provider_adapter_unavailable",
+      reason: `Provider adapter "${input.providerAdapterId}" is not installed; silent substitution is prohibited.`,
+    };
+  }
+  if (input.requiredCapability === "autonomous_execution_trigger") {
+    if (!adapter.capabilities.directExecutionTrigger || !adapter.capabilities.eventDrivenWake) {
+      return {
+        admissible: false,
+        blockerCode: adapter.capabilities.scheduledPull
+          ? "provider_scheduled_pull_only"
+          : "provider_notification_only",
+        reason: `Provider "${adapter.id}" does not support immediate autonomous execution triggers (directExecutionTrigger=${adapter.capabilities.directExecutionTrigger}, eventDrivenWake=${adapter.capabilities.eventDrivenWake}).`,
+      };
+    }
+    const evidence = adapter.capabilityEvidence();
+    const contractOk = input.providerContractVerified ?? evidence.providerContractVerified;
+    const configuredOk = input.installationConfigured ?? evidence.installationConfigured;
+    if (!contractOk || !configuredOk) {
+      return {
+        admissible: false,
+        blockerCode: "provider_contract_unverified",
+        reason: `Provider "${adapter.id}" lacks verified trigger contract or configured installation (providerContractVerified=${contractOk}, installationConfigured=${configuredOk}).`,
+      };
+    }
+  } else if (input.requiredCapability === "scheduled_pull_pickup") {
+    if (!adapter.capabilities.scheduledPull) {
+      return {
+        admissible: false,
+        blockerCode: "provider_not_scheduled_pull",
+        reason: `Provider "${adapter.id}" does not support scheduled_pull pickup.`,
+      };
+    }
+  }
+  return { admissible: true };
+}

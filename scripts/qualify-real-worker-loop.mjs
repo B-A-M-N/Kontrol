@@ -151,7 +151,34 @@ async function main() {
   const buildMeta = JSON.parse(readFileSync(join(candidateDir, "build-meta.json"), "utf8"));
   const crushBin = resolveCrushBinary(args.crushBin);
   const crushVersion = detectExecutableVersion(crushBin);
-  const adapterScript = resolve(REPO_ROOT, "scripts/acp-crush-adapter.mjs");
+  const workerExecutableSha256 = createHash("sha256").update(readFileSync(crushBin)).digest("hex");
+
+  // O25-009: Launch the CRUSH adapter from the immutable verified candidate
+  // artifact (covered by assertArtifactContent & build-meta.json contentSha256),
+  // never silently from the mutable repository checkout.
+  const candidateAdapterScript = resolve(candidateDir, "scripts/acp-crush-adapter.mjs");
+  if (!existsSync(candidateAdapterScript)) {
+    throw new Error(
+      `Immutable candidate ${candidateDir} is missing bundled scripts/acp-crush-adapter.mjs; refusing to fall back to mutable repository checkout.`,
+    );
+  }
+  const adapterScript = candidateAdapterScript;
+  const adapterContentSha256 = createHash("sha256").update(readFileSync(adapterScript)).digest("hex");
+  const modelParts = String(args.model).split("/");
+  const parsedProvider = modelParts.length > 1 ? modelParts[0] : "unknown";
+  const parsedModel = modelParts.length > 1 ? modelParts.slice(1).join("/") : args.model;
+  const workerQualificationIdentity = {
+    candidateBuildId: buildMeta.buildId,
+    candidateContentSha256: buildMeta.contentSha256,
+    adapterEntrypoint: adapterScript,
+    adapterContentSha256,
+    adapterFromImmutableCandidate: true,
+    workerExecutable: crushBin,
+    workerExecutableSha256,
+    workerVersion: crushVersion,
+    provider: parsedProvider,
+    model: parsedModel,
+  };
 
   const log = (...parts) => {
     if (!args.json) console.log(...parts);
@@ -679,12 +706,16 @@ async function main() {
       },
       adapterMetadata: {
         agentName: args.agent,
-        adapterScript: "scripts/acp-crush-adapter.mjs",
-        workerExecutable: "crush",
+        adapterScript: adapterScript,
+        adapterContentSha256,
+        adapterFromImmutableCandidate: true,
+        workerExecutable: crushBin,
+        workerExecutableSha256,
         workerVersion: crushVersion,
         modelRoute: args.model,
         redactedConfigIdentitySha256,
       },
+      workerQualificationIdentity,
       workSessionId,
       workerRunId: causal.workerRunId,
       workerDispatchAttemptId: causal.workerDispatchAttemptId,

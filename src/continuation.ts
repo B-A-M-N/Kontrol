@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, lt } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, or } from "drizzle-orm";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
 import { continuations, type ContinuationRow } from "./db/schema.js";
 
@@ -86,8 +86,24 @@ export interface MarkReconciliationRequiredInput {
   acceptedDispatchKey?: string;
   remoteRunId?: string;
   acceptanceEvidence?: Record<string, unknown>;
-  /** Explicit status set allowed when transitioning after a lost claim / failed CAS. */
+  /**
+   * When true, permits transitioning an unclaimed `pending` row (in addition to
+   * `claimed` rows owned by `claimOwner`) after a dispatcher's claim expired
+   * before a remote acceptance returned. NEVER bypasses `claimOwner` on a
+   * `claimed` row.
+   */
+  allowPendingUnclaimed?: boolean;
+  /** @deprecated Legacy alias; `claimed` rows always require `claimOwner`. */
   fromStatuses?: readonly ContinuationStatus[];
+}
+
+export interface ResolveReconciliationInput {
+  id: string;
+  targetRunId: string;
+  expectedAttemptNumber?: number | null;
+  expectedDispatchKey?: string | null;
+  expectedRemoteRunId?: string | null;
+  outcome: "dispatched" | "retry_safe";
 }
 
 export interface CreateContinuationInput {
@@ -123,10 +139,19 @@ export interface ContinuationManager {
     targetRunId: string;
   }): boolean;
   markReconciliationRequired(input: MarkReconciliationRequiredInput): boolean;
-  resolveReconciliation(input: { id: string; targetRunId: string; outcome: "dispatched" | "retry_safe" }): boolean;
-  markDispatched(id: string): void;
+  resolveReconciliation(input: ResolveReconciliationInput): boolean;
+  /** Fenced completion for a claimed non-actionable continuation (e.g. dispatcher defensive guard). */
+  completeClaimedNonActionable(input: { id: string; claimOwner: string }): boolean;
+  /** Fenced completion for the explicit `mark_continuation_consumed` MCP tool. */
+  completeByTool(input: {
+    id: string;
+    expectedSessionId: string;
+    expectedClaimOwner?: string;
+  }): { ok: true; status: "consumed" | "already_consumed" } | { ok: false; code: "not_found" | "session_mismatch" | "invalid_status" | "claim_owner_mismatch"; reason: string };
+  /** @deprecated Test/fixture compatibility only. Refuses terminal/superseded/reconciliation_required rows. */
   markCompleted(id: string): void;
   completeConsumedContinuation(input: CompleteConsumedContinuationInput): CompleteConsumedContinuationResult;
+  runInTransaction<T>(fn: () => T): T;
   getPrompt(feedbackEventId: string): string | undefined;
   close(): void;
 }
@@ -385,15 +410,47 @@ export function createContinuationManager(
     const allowedStatuses: ContinuationStatus[] = input.fromStatuses?.length
       ? [...input.fromStatuses]
       : ["claimed"];
-    const predicates = [
-      eq(continuations.id, input.id),
-      allowedStatuses.length === 1
-        ? eq(continuations.status, allowedStatuses[0]!)
-        : inArray(continuations.status, allowedStatuses),
-    ];
-    if (input.claimOwner !== undefined && !input.fromStatuses?.length) {
-      predicates.push(eq(continuations.claimOwner, input.claimOwner));
+    const allowsClaimed = allowedStatuses.includes("claimed");
+    const allowsPending = Boolean(input.allowPendingUnclaimed) || allowedStatuses.includes("pending");
+
+    // O25-002: Never bypass claimOwner fencing on a `claimed` row. A delayed
+    // dispatcher whose claim expired may only transition an unclaimed `pending`
+    // row (claimOwner IS NULL), never a row claimed by another dispatcher.
+    const branchPredicates = [];
+    if (allowsClaimed) {
+      if (!input.claimOwner) {
+        // Without a claimOwner we refuse to overwrite any `claimed` row.
+        if (!allowsPending) return false;
+      } else {
+        branchPredicates.push(and(
+          eq(continuations.status, "claimed"),
+          eq(continuations.claimOwner, input.claimOwner),
+        ));
+      }
     }
+    if (allowsPending) {
+      branchPredicates.push(and(
+        eq(continuations.status, "pending"),
+        isNull(continuations.claimOwner),
+      ));
+    }
+    // Preserve any other explicitly requested non-claimed/non-pending status only if
+    // it is not a terminal status (never downgrade completed/superseded).
+    const extraSafeStatuses = allowedStatuses.filter(
+      (s) => s !== "claimed" && s !== "pending" && s !== "completed" && s !== "superseded",
+    );
+    if (extraSafeStatuses.length > 0) {
+      branchPredicates.push(
+        extraSafeStatuses.length === 1
+          ? eq(continuations.status, extraSafeStatuses[0]!)
+          : inArray(continuations.status, extraSafeStatuses),
+      );
+    }
+    if (branchPredicates.length === 0) return false;
+
+    const statusPredicate = branchPredicates.length === 1
+      ? branchPredicates[0]!
+      : or(...branchPredicates);
     const evidenceJson = input.acceptanceEvidence
       ? JSON.stringify(input.acceptanceEvidence).slice(0, 8_000)
       : null;
@@ -409,12 +466,38 @@ export function createContinuationManager(
         reconciliationRemoteRunId: input.remoteRunId ?? null,
         reconciliationEvidenceJson: evidenceJson,
       })
-      .where(and(...predicates))
+      .where(and(eq(continuations.id, input.id), statusPredicate))
       .run();
     return updated.changes > 0;
   }
 
-  function resolveReconciliation(input: { id: string; targetRunId: string; outcome: "dispatched" | "retry_safe" }): boolean {
+  function resolveReconciliation(input: ResolveReconciliationInput): boolean {
+    const predicates = [
+      eq(continuations.id, input.id),
+      eq(continuations.status, "reconciliation_required"),
+      eq(continuations.target, input.targetRunId),
+    ];
+    if (input.expectedAttemptNumber !== undefined) {
+      predicates.push(
+        input.expectedAttemptNumber === null
+          ? isNull(continuations.reconciliationAttemptNumber)
+          : eq(continuations.reconciliationAttemptNumber, input.expectedAttemptNumber),
+      );
+    }
+    if (input.expectedDispatchKey !== undefined) {
+      predicates.push(
+        input.expectedDispatchKey === null
+          ? isNull(continuations.reconciliationDispatchKey)
+          : eq(continuations.reconciliationDispatchKey, input.expectedDispatchKey),
+      );
+    }
+    if (input.expectedRemoteRunId !== undefined) {
+      predicates.push(
+        input.expectedRemoteRunId === null
+          ? isNull(continuations.reconciliationRemoteRunId)
+          : eq(continuations.reconciliationRemoteRunId, input.expectedRemoteRunId),
+      );
+    }
     const updated = database.db.update(continuations)
       .set(input.outcome === "dispatched"
         ? {
@@ -436,29 +519,83 @@ export function createContinuationManager(
             reconciliationRemoteRunId: null,
             reconciliationEvidenceJson: null,
           })
+      .where(and(...predicates))
+      .run();
+    return updated.changes > 0;
+  }
+
+  function completeClaimedNonActionable(input: { id: string; claimOwner: string }): boolean {
+    const updated = database.db
+      .update(continuations)
+      .set({ status: "completed", consumedAt: new Date().toISOString() })
       .where(and(
         eq(continuations.id, input.id),
-        eq(continuations.status, "reconciliation_required"),
-        eq(continuations.target, input.targetRunId),
+        eq(continuations.status, "claimed"),
+        eq(continuations.claimOwner, input.claimOwner),
       ))
       .run();
     return updated.changes > 0;
   }
 
-  function markDispatched(id: string): void {
-    database.db
+  function completeByTool(input: {
+    id: string;
+    expectedSessionId: string;
+    expectedClaimOwner?: string;
+  }): { ok: true; status: "consumed" | "already_consumed" } | { ok: false; code: "not_found" | "session_mismatch" | "invalid_status" | "claim_owner_mismatch"; reason: string } {
+    const row = database.db
+      .select()
+      .from(continuations)
+      .where(eq(continuations.id, input.id))
+      .get();
+    if (!row) {
+      return { ok: false, code: "not_found", reason: `Continuation ${input.id} not found.` };
+    }
+    if (row.sessionId !== input.expectedSessionId) {
+      return { ok: false, code: "session_mismatch", reason: `Continuation ${input.id} belongs to session ${row.sessionId}, not ${input.expectedSessionId}.` };
+    }
+    if (row.status === "completed") {
+      return { ok: true, status: "already_consumed" };
+    }
+    if (row.status === "superseded" || row.status === "reconciliation_required") {
+      return { ok: false, code: "invalid_status", reason: `Continuation ${input.id} is ${row.status} and cannot be marked consumed.` };
+    }
+    if (row.status === "claimed" && input.expectedClaimOwner && row.claimOwner && row.claimOwner !== input.expectedClaimOwner) {
+      return { ok: false, code: "claim_owner_mismatch", reason: `Continuation ${input.id} is claimed by ${row.claimOwner}, not ${input.expectedClaimOwner}.` };
+    }
+    const predicates = [
+      eq(continuations.id, input.id),
+      eq(continuations.sessionId, input.expectedSessionId),
+      eq(continuations.status, row.status),
+    ];
+    if (row.status === "claimed" && row.claimOwner) {
+      predicates.push(eq(continuations.claimOwner, row.claimOwner));
+    }
+    const updated = database.db
       .update(continuations)
-      .set({ status: "dispatched" })
-      .where(eq(continuations.id, id))
+      .set({ status: "completed", consumedAt: new Date().toISOString() })
+      .where(and(...predicates))
       .run();
+    if (updated.changes === 0) {
+      const reloaded = database.db.select().from(continuations).where(eq(continuations.id, input.id)).get();
+      if (reloaded?.status === "completed") return { ok: true, status: "already_consumed" };
+      return { ok: false, code: "invalid_status", reason: `Continuation ${input.id} changed concurrently (now ${reloaded?.status ?? "missing"}).` };
+    }
+    return { ok: true, status: "consumed" };
   }
 
   function markCompleted(id: string): void {
     database.db
       .update(continuations)
       .set({ status: "completed", consumedAt: new Date().toISOString() })
-      .where(eq(continuations.id, id))
+      .where(and(
+        eq(continuations.id, id),
+        inArray(continuations.status, ["pending", "claimed", "dispatched"]),
+      ))
       .run();
+  }
+
+  function runInTransaction<T>(fn: () => T): T {
+    return database.sqlite.transaction(fn)();
   }
 
   function completeConsumedContinuation(
@@ -639,9 +776,11 @@ export function createContinuationManager(
     markDelivered,
     markReconciliationRequired,
     resolveReconciliation,
-    markDispatched,
+    completeClaimedNonActionable,
+    completeByTool,
     markCompleted,
     completeConsumedContinuation,
+    runInTransaction,
     getPrompt,
     close,
   };

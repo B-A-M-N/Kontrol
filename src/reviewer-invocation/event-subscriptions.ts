@@ -113,6 +113,8 @@ const VALID_EVENT_TYPES = new Set<string>(SUPPORTED_REVIEWER_EVENT_TYPES);
 
 export interface EventCatalogEntry {
   eventType: ReviewerEventType;
+  classification: "action" | "lifecycle" | "exception";
+  wakesReviewer: boolean;
   description: string;
   payloadFields: string[];
 }
@@ -120,21 +122,29 @@ export interface EventCatalogEntry {
 export const MCP_REVIEWER_EVENT_CATALOG: readonly EventCatalogEntry[] = [
   {
     eventType: "review.requested",
+    classification: "action",
+    wakesReviewer: true,
     description: "Authorized review handoff committed for an immutable worker submission.",
     payloadFields: ["eventId", "invocationId", "handoffId", "submissionId", "routeEpoch", "reviewEpoch", "workspaceId"],
   },
   {
     eventType: "reviewer.consultation.requested",
+    classification: "action",
+    wakesReviewer: true,
     description: "Worker requested reviewer clarification or consultation.",
     payloadFields: ["eventId", "invocationId", "workSessionId", "routeEpoch", "workspaceId"],
   },
   {
     eventType: "supervisor.decision.requested",
+    classification: "action",
+    wakesReviewer: true,
     description: "Semantic supervisor evaluation required for a supervised mission.",
     payloadFields: ["eventId", "invocationId", "workSessionId", "routeEpoch", "workspaceId"],
   },
   {
     eventType: "approval.attention_required",
+    classification: "action",
+    wakesReviewer: false,
     description: "Human policy approval is pending; notification only (never grants approval).",
     payloadFields: ["eventId", "invocationId", "workSessionId", "routeEpoch", "workspaceId"],
   },

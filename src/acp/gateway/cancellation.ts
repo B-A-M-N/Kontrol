@@ -17,10 +17,23 @@ export interface GatewayConfig {
   eventStore?: EventStore;
 }
 
+export interface AcceptedDispatchIdentity {
+  runId: string;
+  attemptNumber: number;
+  dispatchIdempotencyKey: string;
+  agentId: string;
+  remoteRunId: string;
+  executionIdentitySha256?: string;
+}
+
 export interface AgentCallResult {
   runId: string;
   remoteRunId?: string;
   attemptNumber: number;
+  dispatchIdempotencyKey?: string;
+  agentId?: string;
+  executionIdentitySha256?: string;
+  acceptedDispatchIdentity?: AcceptedDispatchIdentity;
   agentName: string;
   status: string;
   output: string;

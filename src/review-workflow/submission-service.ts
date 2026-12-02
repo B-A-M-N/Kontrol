@@ -246,10 +246,83 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
         ? (producerAttempt?.dispatchIdempotencyKey ?? input.producer?.dispatchIdempotencyKey)
         : undefined;
 
-      // O24-001 & O24-002: Validate continuation binding BEFORE persisting the
-      // submission so any authority, status, feedback-round, or claim-owner
-      // mismatch fails closed inside the canonical SQLite transaction.
-      const continuationBinding = input.continuationBinding;
+      const txSession = workSessions.get(input.workSessionId) ?? session;
+      const latestFeedback = workSessions.getLatestFeedback?.(input.workSessionId);
+      const sessionContinuations = continuationManager.listForSession?.(input.workSessionId) ?? [];
+      const outstandingContinuation = latestFeedback?.verdict === "changes_requested"
+        ? sessionContinuations.find((c) =>
+            c.reviewId === latestFeedback.id
+            && c.status !== "completed"
+            && c.status !== "superseded",
+          )
+        : undefined;
+
+      // O25-003: Derive continuation consumption obligation from authoritative
+      // work-session state inside the canonical transaction, never from a
+      // caller-provided boolean.
+      const isManagedOrigin =
+        input.invocationOrigin === "worker"
+        || input.invocationOrigin === "review_barrier"
+        || (input.invocationOrigin !== "client" && Boolean(correlatedRun || producerAttempt));
+      const hasOutstandingChangesRequested = Boolean(
+        outstandingContinuation
+        && latestFeedback?.verdict === "changes_requested"
+        && (!latestFeedback.consumedAt || txSession.status === "changes_requested" || txSession.status === "resuming"),
+      );
+      const continuationObligationRequired = Boolean(isManagedOrigin && hasOutstandingChangesRequested);
+
+      // O24-001, O24-002 & O25-003: Validate continuation binding BEFORE persisting
+      // the submission so any missing required binding, authority, status,
+      // feedback-round, or claim-owner mismatch fails closed inside the transaction.
+      let continuationBinding = input.continuationBinding;
+      if (continuationObligationRequired && !continuationBinding) {
+        // Native review-barrier submissions carry authenticated run/attempt
+        // authority from the server-side ACP turn-completion handler; bind the
+        // exact dispatched/pending continuation for this run atomically.
+        const canDeriveBarrierBinding = Boolean(
+          input.invocationOrigin === "review_barrier"
+          && outstandingContinuation
+          && correlatedRun
+          && producerAttempt
+          && (
+            (outstandingContinuation.status === "dispatched" && (!outstandingContinuation.target || outstandingContinuation.target === correlatedRun.runId))
+            || outstandingContinuation.status === "pending"
+          ),
+        );
+        if (canDeriveBarrierBinding && outstandingContinuation) {
+          continuationBinding = {
+            continuationId: outstandingContinuation.id,
+            feedbackId: outstandingContinuation.reviewId,
+            workSessionId: input.workSessionId,
+            producerRunId: effectiveProducerRunId,
+            producerAttemptNumber: effectiveProducerAttemptNumber,
+            producerDispatchIdempotencyKey: effectiveProducerDispatchKey,
+            expectedClaimOwner: effectiveProducerRunId
+              ? `review_barrier:${effectiveProducerRunId}:${effectiveProducerAttemptNumber ?? 1}`
+              : undefined,
+            expectedStatus: [outstandingContinuation.status as "pending" | "dispatched"],
+          };
+        } else {
+          throw new WorkflowError(
+            "Managed resubmission requires an exact continuation binding.",
+            "conflict",
+            409,
+          );
+        }
+      }
+      if (
+        continuationObligationRequired
+        && continuationBinding
+        && outstandingContinuation
+        && continuationBinding.continuationId !== outstandingContinuation.id
+      ) {
+        throw new WorkflowError(
+          `Continuation binding "${continuationBinding.continuationId}" does not match required outstanding continuation "${outstandingContinuation.id}".`,
+          "conflict",
+          409,
+        );
+      }
+
       let resolvedContinuationExpectedStatuses: readonly ("pending" | "claimed" | "dispatched")[] | undefined;
       if (continuationBinding) {
         if (continuationBinding.workSessionId !== input.workSessionId) {
@@ -303,7 +376,6 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
             409,
           );
         }
-        const latestFeedback = workSessions.getLatestFeedback?.(input.workSessionId);
         if (latestFeedback && latestFeedback.verdict === "changes_requested" && boundContinuation.reviewId !== latestFeedback.id) {
           throw new WorkflowError(
             `Continuation "${boundContinuation.id}" references stale feedback "${boundContinuation.reviewId}"; latest changes_requested feedback is "${latestFeedback.id}".`,

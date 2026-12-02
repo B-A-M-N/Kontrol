@@ -155,7 +155,7 @@ export async function runContinuationTick(
 
       if (claimed.verdict !== "changes_requested") {
         // Defensive: pending continuations should only be changes_requested.
-        config.continuationManager.markCompleted(claimed.id);
+        config.continuationManager.completeClaimedNonActionable({ id: claimed.id, claimOwner: dispatcherId });
         outboxEvent ? config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
         return "completed";
       }

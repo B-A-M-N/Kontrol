@@ -272,6 +272,21 @@ export async function callRemoteAgent(
           );
           return snap ? { ...snap, source: "registry_snapshot" as const } : undefined;
         })();
+    const effectiveAgentId = params.agentId ?? run.agentId;
+    const acceptedDispatchIdentity = {
+      runId: run.runId,
+      attemptNumber,
+      dispatchIdempotencyKey,
+      agentId: effectiveAgentId ?? params.agentName,
+      remoteRunId,
+      ...(acceptanceIdentity?.identitySha256 ? { executionIdentitySha256: acceptanceIdentity.identitySha256 } : {}),
+    };
+    const acceptedProvenanceFields = {
+      dispatchIdempotencyKey,
+      ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
+      ...(acceptanceIdentity?.identitySha256 ? { executionIdentitySha256: acceptanceIdentity.identitySha256 } : {}),
+      acceptedDispatchIdentity,
+    };
     config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, {
       status: "accepted",
       remoteRunId,
@@ -300,6 +315,7 @@ export async function callRemoteAgent(
         runId: run.runId,
         remoteRunId,
         attemptNumber,
+        ...acceptedProvenanceFields,
         agentName: params.agentName,
         status: "running",
         output: "Agent accepted the task and is working. Observe via await_work_session_events or get_work_session.",
@@ -324,6 +340,7 @@ export async function callRemoteAgent(
         runId: run.runId,
         remoteRunId,
         attemptNumber,
+        ...acceptedProvenanceFields,
         agentName: params.agentName,
         status: result.status as "completed" | "failed" | "cancelled",
         output: outputText,
@@ -350,6 +367,8 @@ export async function callRemoteAgent(
           runId: run.runId,
           remoteRunId,
           attemptNumber,
+          dispatchIdempotencyKey,
+          ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
           agentName: params.agentName,
           status,
           output: `Adapter accepted the run after the logical session became ${status}; remote attempt was cancelled.`,
@@ -377,6 +396,8 @@ export async function callRemoteAgent(
             runId: run.runId,
             remoteRunId,
             attemptNumber,
+            dispatchIdempotencyKey,
+            ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
             agentName: params.agentName,
             status: latest?.status ?? "failed",
             output: "Adapter accepted the run, but the logical run changed before it could be marked running; remote attempt was cancelled.",
@@ -389,6 +410,7 @@ export async function callRemoteAgent(
           runId: run.runId,
           remoteRunId,
           attemptNumber,
+          ...acceptedProvenanceFields,
           agentName: params.agentName,
           status: "running",
           output: "Agent accepted the task and is working. Observe via await_work_session_events or get_work_session.",
@@ -409,6 +431,7 @@ export async function callRemoteAgent(
             runId: run.runId,
             remoteRunId,
             attemptNumber,
+            ...acceptedProvenanceFields,
             agentName: params.agentName,
             status: "awaiting_review",
             output: current?.outputPreview ?? "",
@@ -420,6 +443,7 @@ export async function callRemoteAgent(
             runId: run.runId,
             remoteRunId,
             attemptNumber,
+            ...acceptedProvenanceFields,
             agentName: params.agentName,
             status: st,
             output: current?.outputPreview ?? "",
@@ -450,6 +474,7 @@ export async function callRemoteAgent(
         runId: run.runId,
         remoteRunId,
         attemptNumber,
+        ...acceptedProvenanceFields,
         agentName: params.agentName,
         status: "running",
         output: "Agent accepted the task and is working. Use list_pending_reviews or get_work_session to observe the submission.",
@@ -490,6 +515,7 @@ export async function callRemoteAgent(
       runId: run.runId,
       remoteRunId,
       attemptNumber,
+      ...acceptedProvenanceFields,
       agentName: params.agentName,
       status,
       output: outputText,
@@ -513,6 +539,8 @@ export async function callRemoteAgent(
         runId: run.runId,
         remoteRunId: run.remoteRunId,
         attemptNumber: previousRunSnapshot?.attemptNumber ?? run.attemptNumber ?? 1,
+        dispatchIdempotencyKey,
+        ...(params.agentId ?? run.agentId ? { agentId: params.agentId ?? run.agentId } : {}),
         agentName: params.agentName,
         status: "failed",
         output: "",
@@ -532,8 +560,10 @@ export async function callRemoteAgent(
 
     return {
       runId: run.runId,
-      remoteRunId: run.remoteRunId,
-      attemptNumber: run.attemptNumber ?? 1,
+      remoteRunId: status === "dispatch_uncertain" ? undefined : run.remoteRunId,
+      attemptNumber,
+      dispatchIdempotencyKey,
+      ...(params.agentId ?? run.agentId ? { agentId: params.agentId ?? run.agentId } : {}),
       agentName: params.agentName,
       status: status === "dispatch_uncertain" ? "uncertain" : "failed",
       output: "",

@@ -112,10 +112,28 @@ export interface PersistentAcpDispatchAttempt {
 }
 
 export function hasConfirmedWorkerAttemptExit(
-  run: Pick<PersistentAcpRun, "finishedAt">,
-  latestAttempt?: Pick<PersistentAcpDispatchAttempt, "createdAt">,
+  run: Pick<PersistentAcpRun, "finishedAt"> & { attemptNumber?: number },
+  latestAttempt?: Pick<PersistentAcpDispatchAttempt, "createdAt"> & { attemptNumber?: number; status?: string },
 ): boolean {
-  if (!run.finishedAt || !latestAttempt) return false;
+  if (!latestAttempt) return false;
+  if (
+    run.attemptNumber !== undefined
+    && latestAttempt.attemptNumber !== undefined
+    && latestAttempt.attemptNumber !== run.attemptNumber
+  ) {
+    return false;
+  }
+  if (latestAttempt.status === "uncertain" || latestAttempt.status === "dispatching") {
+    return false;
+  }
+  if (
+    latestAttempt.status === "completed"
+    || latestAttempt.status === "failed"
+    || latestAttempt.status === "cancelled"
+  ) {
+    return true;
+  }
+  if (!run.finishedAt) return false;
   const finishedAt = Date.parse(run.finishedAt);
   const attemptStartedAt = Date.parse(latestAttempt.createdAt);
   return Number.isFinite(finishedAt) && Number.isFinite(attemptStartedAt) && attemptStartedAt < finishedAt;

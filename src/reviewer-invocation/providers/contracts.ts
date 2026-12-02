@@ -103,6 +103,8 @@ export interface ReviewerProviderAdapter {
   readonly id: WebhookProviderAdapterId;
   readonly version: string;
   readonly capabilities: ReviewerProviderCapabilities;
+  /** E26-001: Explicitly declared unsupported provider capabilities (never inferred as supported). */
+  readonly unsupportedCapabilities: readonly string[];
 
   /**
    * K17-010: separate evidence projection. `providerContractVerified` is true
