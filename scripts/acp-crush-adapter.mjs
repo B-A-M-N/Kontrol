@@ -784,10 +784,39 @@ async function handleRunRequest(req, res, body) {
         // violation. Report it as `failed` (which Kontrol persists) rather
         // than the unsupported `exited` type that Kontrol would reject with
         // HTTP 400 and silently strand the work session.
+        let diagSuffix = "";
+        try {
+          const crushLogPath = resolve(run.cwd, ".crush", "logs", "crush.log");
+          if (existsSync(crushLogPath)) {
+            const rawLog = readFileSync(crushLogPath, "utf8");
+            const lines = rawLog.trim().split(/\r?\n/).slice(-40);
+            for (let i = lines.length - 1; i >= 0; i--) {
+              try {
+                const entry = JSON.parse(lines[i]);
+                if (entry?.level === "ERROR") {
+                  const rawErr = String(entry.err || entry.error || entry.msg || "").trim();
+                  if (rawErr) {
+                    const scrubbed = rawErr
+                      .replace(/(?:sk|pk|key|token|bearer)[=:\s_-]+[A-Za-z0-9._-]{8,}/gi, "[redacted]")
+                      .slice(0, 240);
+                    diagSuffix = `: ${scrubbed}`;
+                    break;
+                  }
+                }
+              } catch { /* skip non-JSON line */ }
+            }
+          }
+        } catch { /* best-effort diagnostic extraction only */ }
+        const failureReason = signal
+          ? `terminated by ${signal}${diagSuffix}`
+          : `exit code ${code}${diagSuffix}`;
+        if (diagSuffix) {
+          reportOutputDelta(run, `\n[crush failure diagnostic] ${failureReason}\n`, "stderr");
+        }
         void finalizeRun(
           run,
           "failed",
-          signal ? `terminated by ${signal}` : `exit code ${code}`,
+          failureReason,
           { exitCode: code, signal },
         );
       }

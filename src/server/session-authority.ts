@@ -656,6 +656,21 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
         reviewerContextDenialReason = "review_context_invalid";
       }
     }
+  } else if (
+    verifiedOAuthReviewer
+    && oauthScopes.includes("kontrol")
+    && !verifiedExternalEnrollment
+    && !verifiedWebUiReviewer
+    && authenticatedPrincipalId
+  ) {
+    // Broad-scope OAuth owner hosts (e.g. ChatGPT over public OAuth) operate
+    // statelessly and cannot inject custom x-kontrol-reviewer-context headers.
+    // Bind a strictly principal-scoped server-issued context so this OAuth
+    // principal can open and settle ITS OWN approvals without granting
+    // cross-principal global recovery or weakening narrow reviewer boundaries.
+    trustedOwnerContextId = `v2:principal:${authenticatedPrincipalId}`;
+    reviewerContextId = `oauth-owner:${authenticatedPrincipalId}`;
+    reviewerContextScope = "scoped";
   }
 
   const label = conversationId(req);
