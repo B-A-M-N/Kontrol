@@ -79,14 +79,10 @@ export function evaluateContinuationAdmission(
     && existingRun.workerLeaseUntil
     && Date.parse(existingRun.workerLeaseUntil) > nowMs,
   );
-  const runActivelyExecuting = Boolean(
-    !existingRun.finishedAt
-    && (existingRun.status === "running" || existingRun.status === "dispatching" || existingRun.status === "starting"),
-  );
-  if (hasLiveWorkerLease || runActivelyExecuting) {
+  if (hasLiveWorkerLease) {
     return {
       kind: "defer_source_active",
-      reason: `Source worker attempt #${existingRun.attemptNumber ?? 1} is still active (status=${existingRun.status}, leaseActive=${hasLiveWorkerLease}).`,
+      reason: `Source worker attempt #${existingRun.attemptNumber ?? 1} is still active (status=${existingRun.status}, leaseActive=true).`,
       activeRunId: existingRun.runId,
       activeAttemptNumber: existingRun.attemptNumber ?? 1,
       activeDispatchKey: latestAttempt?.dispatchIdempotencyKey,

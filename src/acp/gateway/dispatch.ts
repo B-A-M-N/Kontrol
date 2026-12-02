@@ -368,7 +368,6 @@ export async function callRemoteAgent(
             remoteRunId,
             attemptNumber,
             lastHeartbeatAt: new Date().toISOString(),
-            workerLeaseUntil: new Date(Date.now() + 30_000).toISOString(),
           },
         );
         if (!updated) {
