@@ -40,7 +40,7 @@ export function directPolicyPrincipal(workspaceId: string, fallback?: {
  * and approval-pending cards from the same payload.
  */
 export function policyFailureResponse(
-  result: { allowed: boolean; approvalRequired?: boolean; approvalId?: string },
+  result: { allowed: boolean; approvalRequired?: boolean; approvalId?: string; decision?: { reason?: string } },
   deniedMessage: string,
   context: {
     tool: string;
@@ -129,25 +129,32 @@ export function policyFailureResponse(
       },
     };
   }
+  const decisionReason = result.decision?.reason?.trim();
+  const errorCode = decisionReason?.match(/^([a-z0-9_]+):/)?.[1];
+  const effectiveDeniedMessage = decisionReason ? `${deniedMessage} (${decisionReason})` : deniedMessage;
   const card: Record<string, unknown> = {
     tool: context.tool,
     workspaceId: context.workspaceId,
     status: "policy_denied",
-    summary: { status: "policy_denied", command: context.command === undefined ? undefined : shellTelemetrySync(context.command).commandPreview },
+    ...(errorCode ? { code: errorCode } : {}),
+    ...(decisionReason ? { reason: decisionReason } : {}),
+    summary: { status: "policy_denied", ...(errorCode ? { code: errorCode } : {}), command: context.command === undefined ? undefined : shellTelemetrySync(context.command).commandPreview },
   };
   if (context.path !== undefined) card.path = context.path;
   if (context.command !== undefined) card.command = shellTelemetrySync(context.command).commandPreview;
   return {
-    content: [{ type: "text", text: deniedMessage }],
+    content: [{ type: "text", text: effectiveDeniedMessage }],
     isError: true,
     _meta: { tool: context.tool, card },
     // Audit item 7: hosts that drop _meta.card still need the exact result
     // identity (tool, workspaceId, status) from structuredContent alone.
     structuredContent: {
-      result: deniedMessage,
+      result: effectiveDeniedMessage,
       tool: context.tool,
       workspaceId: context.workspaceId,
       status: "policy_denied",
+      ...(errorCode ? { code: errorCode } : {}),
+      ...(decisionReason ? { reason: decisionReason } : {}),
     },
   };
 }
