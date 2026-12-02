@@ -50,13 +50,29 @@ export function setReducerHost(next: ReducerHost): void {
   host = next;
 }
 
+const REVIEW_DELIVERY_TRIGGER_EVENTS = new Set([
+  "review.thread.activated",
+  "review.thread.reattached",
+  "review.thread.delivery_requeued",
+  "review.submitted",
+  "review.handoff.ready",
+  "review.handoff.created",
+  "reviewer.invocation.ready",
+]);
+
 export async function deliverQueuedReviewMessages(): Promise<void> {
   const app = host.getApp();
   // A missing capability means this host cannot be used as the delivery
   // channel. Keep packets queued and make no claim that the reviewer saw them.
   if (!app) return;
+  const adapter = createMcpAppsReviewHostAdapter(app);
+  if (!adapter.capabilities.sendMessage) {
+    host.setErrorMessage("Host transport blocker: this MCP App host does not support App.sendMessage(); queued review messages remain pending until an eligible reviewer surface attaches.");
+    host.render();
+    return;
+  }
   await deliverPendingReviewMessages({
-    adapter: createMcpAppsReviewHostAdapter(app),
+    adapter,
     callTool: host.callServerToolChecked,
     onUncertain: (message) => { host.setErrorMessage(message); host.render(); },
   });
@@ -82,17 +98,17 @@ export function workspaceEventTargetSessionId(event: AgentActivityEvent): string
 
 
 export function reduceWorkSessionEvent(sessionId: string, event: AgentActivityEvent): void {
+  // K-O28-004: Schedule durable review-message queue draining BEFORE checking
+  // whether a session card has hydrated. The UI card is a projection, never a
+  // prerequisite for review delivery.
+  if (REVIEW_DELIVERY_TRIGGER_EVENTS.has(event.type)) {
+    void deliverQueuedReviewMessages().catch((error) => {
+      host.setErrorMessage(`Could not deliver queued review submissions to this WebUI context: ${error instanceof Error ? error.message : String(error)}`);
+      host.render();
+    });
+  }
   const view = workSessionViews.get(sessionId);
   if (!view) {
-    // Review activation is a transport lifecycle event. A freshly activated
-    // reviewer context may not have a session card yet, but it must still
-    // drain the queue into the active WebUI conversation.
-    if (event.type === "review.thread.activated" || event.type === "review.thread.reattached" || event.type === "review.thread.delivery_requeued") {
-      void deliverQueuedReviewMessages().catch((error) => {
-        host.setErrorMessage(`Could not deliver queued review submissions to this WebUI context: ${error instanceof Error ? error.message : String(error)}`);
-        host.render();
-      });
-    }
     return;
   }
   // The server's snapshot+cursor handoff and reconnects are deliberately

@@ -165,6 +165,7 @@ export async function attachReviewRoute(
     return {
       reviewRouteId: route.id,
       reviewDeliveryTransport: "mcp_app",
+      reviewSettlementMode: route.settlementMode,
       ...(thread ? { reviewThreadId: thread.id } : {}),
     };
   }

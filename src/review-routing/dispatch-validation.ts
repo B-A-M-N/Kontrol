@@ -15,6 +15,7 @@ import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js
 import { classifyRouteReturnPathState } from "../webui/return-path-identity.js";
 import { validateExistingExternalRouteForDispatch } from "./external-route-resolver.js";
 import { isActionableReviewerContext } from "./defaults.js";
+import type { RequiredActivationMode } from "../reviewer-invocation/types.js";
 
 export interface ValidateExistingRouteInput {
   database?: DatabaseHandle;
@@ -26,6 +27,7 @@ export interface ValidateExistingRouteInput {
   actingPrincipalId?: string;
   expectedReviewerContextId?: string;
   configuredReturnPath?: { authenticatedPrincipalId?: string; connectorIdentity?: string };
+  requiredActivationMode?: RequiredActivationMode;
 }
 
 export type ValidateExistingRouteResult =
@@ -83,6 +85,17 @@ export function validateExistingReviewRouteForDispatch(
   }
 
   if (route.deliveryTransport === "mcp_app") {
+    if (
+      input.requiredActivationMode
+      && input.requiredActivationMode !== "interactive"
+      && input.requiredActivationMode !== "notification_only"
+    ) {
+      return {
+        ok: false,
+        code: "unattended_reviewer_activation_unavailable",
+        message: `Workflow requires "${input.requiredActivationMode}" reviewer activation, but existing route ${route.id} uses interactive-only mcp_app transport.`,
+      };
+    }
     if (!thread.reviewerPrincipalId?.trim() || !isActionableReviewerContext(thread.reviewerContextId)) {
       return {
         ok: false,

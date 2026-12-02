@@ -257,27 +257,85 @@ export function createPolicyEnforcer(
         const approvalKey = decision.approvalKey!;
         const operationHash = canonicalOperationHash(inv, approvalKey, path);
         const commandDigest = shellTelemetrySync(inv.command ?? "").commandHash;
-        // Explicit resume identity wins over the fingerprint: the caller
-        // echoes the approvalId from its approval_required card. Content is
-        // verified against the durable row before the original identity is
-        // adopted. A mismatch fails OPEN to a fresh fingerprint — nothing is
-        // consumed and no foreign identity is adopted, so the retry simply
-        // prompts as a new operation. Never fail closed here: a stale id
-        // (expired row, policy config changed, work-session rebind) is an
-        // availability problem, not an authorization grant.
-        const resumedKey = inv.approvalResumeId
-          ? policy.resumeOperation(inv.approvalResumeId, {
-              principalId: inv.principalId,
-              workspaceId: inv.workspaceId,
-              workSessionId: inv.workSessionId,
-              ownerContextId: inv.ownerContextId,
-              tool: canonical,
-              approvalKey,
-              path: policyPathLabel(path),
-              commandDigest,
-              operationHash,
-            })
-          : undefined;
+        // K-O28-006: Distinguish explicit resume attempts from new operation
+        // requests. A consumed, expired, denied, or mismatched explicit resume
+        // token MUST be rejected directly rather than silently creating a new
+        // approval request.
+        let resumedKey: string | undefined;
+        if (inv.approvalResumeId) {
+          const resumeContent = {
+            principalId: inv.principalId,
+            workspaceId: inv.workspaceId,
+            workSessionId: inv.workSessionId,
+            ownerContextId: inv.ownerContextId,
+            tool: canonical,
+            approvalKey,
+            path: policyPathLabel(path),
+            commandDigest,
+            operationHash,
+          };
+          if (policy.inspectResumeOperation) {
+            const inspected = policy.inspectResumeOperation(inv.approvalResumeId, resumeContent);
+            if (inspected.kind === "consumed") {
+              return {
+                allowed: false,
+                decision: {
+                  ...decision,
+                  mode: "deny",
+                  reason: "approval_already_consumed: approval token has already been consumed; submit a new request without approvalResumeId if a new operation is intended.",
+                },
+                outcome: "denied",
+              };
+            }
+            if (inspected.kind === "expired") {
+              return {
+                allowed: false,
+                decision: {
+                  ...decision,
+                  mode: "deny",
+                  reason: "approval_expired: approval token has expired; submit a new request without approvalResumeId.",
+                },
+                outcome: "denied",
+              };
+            }
+            if (inspected.kind === "denied") {
+              return {
+                allowed: false,
+                decision: {
+                  ...decision,
+                  mode: "deny",
+                  reason: "approval_denied: approval token was denied.",
+                },
+                outcome: "denied",
+              };
+            }
+            if (inspected.kind === "invalid") {
+              return {
+                allowed: false,
+                decision: {
+                  ...decision,
+                  mode: "deny",
+                  reason: "approval_resume_rejected: approvalResumeId is unknown or does not match this operation and authority.",
+                },
+                outcome: "denied",
+              };
+            }
+            resumedKey = inspected.waiterKey;
+          } else {
+            resumedKey = policy.resumeOperation(inv.approvalResumeId, resumeContent);
+            if (!resumedKey) {
+              return {
+                allowed: false,
+                decision: {
+                  ...decision,
+                  mode: "deny",
+                  reason: "approval_resume_rejected: approvalResumeId is unknown or does not match this operation and authority.",
+                },
+                outcome: "denied",
+              };
+            }
+          }
+        }
         const rowKey = resumedKey ?? approvalRowKey(inv, approvalKey, operationHash);
 
         // P0.4 dedup: the durable operation fingerprint intentionally ignores

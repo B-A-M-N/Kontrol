@@ -173,6 +173,24 @@ export async function dispatchToRegisteredAgent(
     const text = (leaseError.content?.[0]?.text as string) ?? "Workspace lease conflict.";
     return { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text };
   }
+
+  // K-O28-007: Pin the exact pre-dispatch working-tree snapshot for this work
+  // session AFTER acquiring the workspace mutation lease and BEFORE launching
+  // the worker so pre-existing unrelated workspace changes are preserved and
+  // never falsely attributed to the worker's submission diff.
+  if (createdSessionForDispatch && config.reviewCheckpoints?.captureWorkSessionBaseline) {
+    try {
+      const ws = config.workspaces.getWorkspace(workspaceSessionId);
+      await config.reviewCheckpoints.captureWorkSessionBaseline({
+        workspaceId: workspaceSessionId,
+        root: ws.root,
+        workSessionId: wsId,
+      });
+    } catch {
+      // Non-fatal fallback only when checkpoint backend is unavailable on a
+      // non-capturable root; mission paths already enforce durable baseline above.
+    }
+  }
   const dispatchLease = config.workSessions.getWorkspaceLeaseForSession(wsId);
   const runBeforeDispatch = config.agentRegistry.getRunByWorkSessionId(wsId);
   const priorAttemptKey = runBeforeDispatch

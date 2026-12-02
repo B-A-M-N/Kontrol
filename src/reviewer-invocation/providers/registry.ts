@@ -680,18 +680,30 @@ export function validateActivationModeCompatibility(input: {
       return { admissible: true };
     }
     case "event_wake": {
-      if (transport === "scheduled_pull" || transport === "manual") {
+      if (transport === "scheduled_pull" || transport === "manual" || transport === "mcp_app") {
         return {
           admissible: false,
           blockerCode: "transport_activation_mismatch",
-          reason: `Workflow requires event_wake, but transport "${transport}" does not support event-driven wake.`,
+          reason: `Workflow requires event_wake, but transport "${transport}" does not support unattended event-driven wake.`,
         };
       }
-      if (adapter && adapter.capabilities.scheduledPull && !adapter.capabilities.eventDrivenWake) {
+      if (transport === "https_webhook") {
+        if (!adapter || !adapter.capabilities.eventDrivenWake) {
+          return {
+            admissible: false,
+            blockerCode: adapter?.capabilities.scheduledPull
+              ? "provider_scheduled_pull_only"
+              : "provider_event_wake_unsupported",
+            reason: `Provider "${adapter?.id ?? providerAdapterId ?? "unresolved"}" does not positively support event_wake over https_webhook.`,
+          };
+        }
+      } else if (adapter && !adapter.capabilities.eventDrivenWake) {
         return {
           admissible: false,
-          blockerCode: "provider_scheduled_pull_only",
-          reason: `Provider "${adapter.id}" is scheduled_pull-only and cannot satisfy event_wake.`,
+          blockerCode: adapter.capabilities.scheduledPull
+            ? "provider_scheduled_pull_only"
+            : "provider_event_wake_unsupported",
+          reason: `Provider "${adapter.id}" does not support event_wake.`,
         };
       }
       return { admissible: true };

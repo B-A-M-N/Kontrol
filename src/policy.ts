@@ -124,6 +124,7 @@ export interface PolicyDecision {
   approvalKey?: string;
   source: PolicySource;
   matchedPattern?: string;
+  reason?: string;
 }
 
 export interface ScopeContext {
@@ -163,6 +164,13 @@ export interface GrantStore {
   /** Keyset-paginated effective grants scoped to a workspace and its work sessions. */
   listEffectiveForWorkspace(workspaceSessionId: string, afterId: string | undefined, limit: number, ownerContextId?: string, ownerPrincipalId?: string): EffectiveGrantPage;
 }
+
+export type ResumeOperationInspection =
+  | { kind: "resumable"; waiterKey: string }
+  | { kind: "consumed" }
+  | { kind: "expired" }
+  | { kind: "denied" }
+  | { kind: "invalid" };
 
 export interface PolicyEngine {
   evaluate(tool: string, path: PolicyInputPath | undefined, workspaceId: string): PolicyDecision;
@@ -223,6 +231,8 @@ export interface PolicyEngine {
    *  caller must present content that exactly matches the durable row; a
    *  mismatching token+content pair never adopts the original identity. */
   resumeOperation(approvalId: string, content: OperationResumeContent): string | undefined;
+  /** K-O28-006: Inspect an explicit resume token without leaking foreign approval state. */
+  inspectResumeOperation?(approvalId: string, content: OperationResumeContent): ResumeOperationInspection;
   /** Revoke all durable and in-memory grants for an exact scope. */
   revokeScope(scope: ApprovalScope, scopeId: string): void;
   /** Revoke exactly one durable grant by id, and its in-memory session
@@ -786,26 +796,38 @@ export function createPolicyEngine(
    * The row's own waiterKey is the authoritative identity — this function
    * only recovers it, it never grants anything.
    */
-  function resumeOperation(approvalId: string, content: OperationResumeContent): string | undefined {
+  function inspectResumeOperation(approvalId: string, content: OperationResumeContent): ResumeOperationInspection {
     const durable = approvalRequests?.get(approvalId)
       ?? Array.from(pendingApprovals.values()).find((request) => request.id === approvalId);
-    if (!durable) return undefined;
+    if (!durable) return { kind: "invalid" };
     const durableWorkspaceId = "workspaceSessionId" in durable ? durable.workspaceSessionId : durable.workspaceId;
-    if (durable.principalId !== content.principalId) return undefined;
-    if (durableWorkspaceId !== content.workspaceId) return undefined;
-    if ((durable.workSessionId ?? undefined) !== (content.workSessionId ?? undefined)) return undefined;
-    // Owner-context binding applies to BOTH branches: work-session rows are
-    // already fenced, and direct-MCP rows carry the trusted owner context of
-    // the conversation that requested the operation. Without this check two
-    // conversations sharing one authenticated principal (and no approval
-    // correlation ID) could resume each other's pending operations.
-    if ((durable.ownerContextId ?? undefined) !== (content.ownerContextId ?? undefined)) return undefined;
-    if ((durable.tool ?? "") !== content.tool) return undefined;
-    if (durable.approvalKey !== content.approvalKey) return undefined;
-    if ((durable.path ?? undefined) !== (content.path ?? undefined)) return undefined;
-    if (!durable.operationHash || durable.operationHash !== content.operationHash) return undefined;
-    if (!durable.commandDigest || durable.commandDigest !== content.commandDigest) return undefined;
-    return durable.waiterKey ?? undefined;
+    if (durable.principalId !== content.principalId) return { kind: "invalid" };
+    if (durableWorkspaceId !== content.workspaceId) return { kind: "invalid" };
+    if ((durable.workSessionId ?? undefined) !== (content.workSessionId ?? undefined)) return { kind: "invalid" };
+    if ((durable.ownerContextId ?? undefined) !== (content.ownerContextId ?? undefined)) return { kind: "invalid" };
+    if ((durable.tool ?? "") !== content.tool) return { kind: "invalid" };
+    if (durable.approvalKey !== content.approvalKey) return { kind: "invalid" };
+    if ((durable.path ?? undefined) !== (content.path ?? undefined)) return { kind: "invalid" };
+    if (!durable.operationHash || durable.operationHash !== content.operationHash) return { kind: "invalid" };
+    if (!durable.commandDigest || durable.commandDigest !== content.commandDigest) return { kind: "invalid" };
+    if ("status" in durable) {
+      if ("consumedAt" in durable && Boolean(durable.consumedAt)) {
+        return { kind: "consumed" };
+      }
+      if (durable.status === "expired") {
+        return { kind: "expired" };
+      }
+      if (durable.status === "denied" || durable.status === "cancelled") {
+        return { kind: "denied" };
+      }
+    }
+    if (!durable.waiterKey) return { kind: "invalid" };
+    return { kind: "resumable", waiterKey: durable.waiterKey };
+  }
+
+  function resumeOperation(approvalId: string, content: OperationResumeContent): string | undefined {
+    const inspected = inspectResumeOperation(approvalId, content);
+    return inspected.kind === "resumable" ? inspected.waiterKey : undefined;
   }
 
   function addPending(request: ToolApprovalRequest): void {
@@ -913,6 +935,7 @@ export function createPolicyEngine(
     consumeApprovedOperation,
     consumeApprovedDirectOperation,
     resumeOperation,
+    inspectResumeOperation,
     clearPending,
     resolvePending,
     addPending,

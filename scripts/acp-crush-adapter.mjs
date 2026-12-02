@@ -227,7 +227,7 @@ async function registerAgent() {
           url: `http://${ADAPTER_HOST}:${ADAPTER_PORT}`,
           description: `ACP adapter wrapping the ${AGENT_BIN} coding agent`,
           role: "agent",
-          capabilities: ["file-read", "file-write", "shell", "submit-review", "scheduled:read_only_audit", `agent:${AGENT_BIN}`],
+          capabilities: ["file-read", "file-write", "shell", "submit-review", "completion:server_managed", "scheduled:read_only_audit", `agent:${AGENT_BIN}`],
           ttlSeconds: Math.max(60, Math.floor(HEARTBEAT_INTERVAL_MS / 1000) + 30),
           runtimeMetadata: {
             adapter: "crush",
@@ -658,7 +658,31 @@ async function handleRunRequest(req, res, body) {
   }
 
   try {
-    const stdinFilePath = await writeOwnedStdinFile(STDIN_FILES_DIR, run.task, `crush-stdin-${run.remoteRunId}-${randomUUID()}.txt`);
+    // K-O28-001: Initialize explicit supervision state & absolute attempt deadline
+    // that heartbeats CANNOT extend.
+    const defaultIdleMs = Number(process.env.KONTROL_CRUSH_STUCK_IDLE_MS) > 0
+      ? Number(process.env.KONTROL_CRUSH_STUCK_IDLE_MS)
+      : 5 * 60_000;
+    const defaultCeilingMs = Number(process.env.KONTROL_CRUSH_MAX_RUN_MS) > 0
+      ? Number(process.env.KONTROL_CRUSH_MAX_RUN_MS)
+      : (process.env.KONTROL_QUALIFICATION_PROFILE ? 10 * 60_000 : 60 * 60_000);
+    run.supervisionState = "running_inference";
+    run.lastProgressAt = run.startedAt;
+    run.idleLimitMs = defaultIdleMs;
+    run.attemptDeadlineAt = run.startedAt + defaultCeilingMs;
+
+    // K-O28-002: Explicitly declare server-managed completion semantics on stdin
+    // so CRUSH executes, verifies, summarizes, and exits instead of blocking in
+    // `await_review_feedback` while Kontrol waits on process exit.
+    const serverManagedFooter = [
+      "",
+      "[Kontrol Execution Contract — completionStrategy: server_managed]",
+      "1. Execute the bounded task and verify your changes.",
+      "2. Output a concise summary of changes and verification.",
+      "3. Exit immediately when finished. Do NOT call submit_for_review or await_review_feedback; Kontrol owns snapshot capture, review submission, reviewer waiting, and continuation dispatch after this process exits.",
+    ].join("\n");
+    const effectiveTask = run.readOnlyAudit ? run.task : `${run.task}\n${serverManagedFooter}`;
+    const stdinFilePath = await writeOwnedStdinFile(STDIN_FILES_DIR, effectiveTask, `crush-stdin-${run.remoteRunId}-${randomUUID()}.txt`);
     run.stdinFilePath = stdinFilePath;
     const launchGate = await prepareOwnedChild(agentLaunch.command, agentLaunch.args, {
       cwd: run.workspaceRoot,
@@ -714,30 +738,36 @@ async function handleRunRequest(req, res, body) {
       });
     }
 
-    // Per-run heartbeat (P1 #7): Kontrol writes workerLeaseUntil on each
-    // heartbeat, so a long-lived worker does not appear to have leaked its
-    // lease. Cleared on spawn error / exit.
+    // Per-run heartbeat (P1 #7, K-O28-001): Kontrol writes workerLeaseUntil on
+    // each heartbeat, while progress liveness is tracked separately via
+    // `lastProgressAt` and an absolute `attemptDeadlineAt` that heartbeats
+    // NEVER extend. Both timeout paths terminate via terminateRun() so the
+    // process group is confirmed dead BEFORE the terminal event releases the lease.
     const heartbeatTimer = setInterval(() => {
-      void reportEvent(run, "heartbeat");
-      // P0 #5: zero-output idle is a SUSPECT signal, not authoritative proof
-      // of a wedged process — a legitimate long test can be quiet. Two
-      // bounded signals drive termination, both via terminateRun() so the
-      // child is confirmed dead BEFORE the terminal event releases the lease:
-      //   1. KONTROL_CRUSH_STUCK_IDLE_MS (default 60m): generous output-idle
-      //      window; a run that exceeds it is treated as stuck.
-      //   2. KONTROL_CRUSH_MAX_RUN_MS (default 24h): absolute emergency
-      //      ceiling regardless of activity — the runaway backstop.
-      const idleMs = Date.now() - (run.lastActivityAt ?? run.startedAt);
-      const stuckAfterMs = Number(process.env.KONTROL_CRUSH_STUCK_IDLE_MS) > 0 ? Number(process.env.KONTROL_CRUSH_STUCK_IDLE_MS) : 60 * 60_000;
-      const ceilingMs = Number(process.env.KONTROL_CRUSH_MAX_RUN_MS) > 0 ? Number(process.env.KONTROL_CRUSH_MAX_RUN_MS) : 24 * 60 * 60_000;
-      const totalMs = Date.now() - run.startedAt;
+      const nowMs = Date.now();
+      const idleMs = nowMs - (run.lastProgressAt ?? run.lastActivityAt ?? run.startedAt);
+      const stuckAfterMs = run.idleLimitMs ?? (Number(process.env.KONTROL_CRUSH_STUCK_IDLE_MS) > 0 ? Number(process.env.KONTROL_CRUSH_STUCK_IDLE_MS) : 5 * 60_000);
+      const attemptDeadlineAt = run.attemptDeadlineAt ?? (run.startedAt + (Number(process.env.KONTROL_CRUSH_MAX_RUN_MS) > 0 ? Number(process.env.KONTROL_CRUSH_MAX_RUN_MS) : 60 * 60_000));
+      const waitingExternal = run.supervisionState === "awaiting_permission" || run.supervisionState === "awaiting_reviewer";
+      void reportEvent(run, "heartbeat", {
+        supervisionState: run.supervisionState ?? "running_inference",
+        idleMs,
+        elapsedMs: nowMs - run.startedAt,
+        idleLimitMs: stuckAfterMs,
+        attemptDeadlineAt: new Date(attemptDeadlineAt).toISOString(),
+      });
       if (!run.finalized && !run.terminating) {
-        if (totalMs > ceilingMs) {
-          console.error(`[run ${run.remoteRunId}] emergency run ceiling exceeded after ${Math.round(totalMs / 60000)}m`);
-          terminateRun(run, `emergency ceiling: run exceeded ${Math.round(ceilingMs / 60000)}m`);
-        } else if (idleMs > stuckAfterMs) {
-          console.warn(`[run ${run.remoteRunId}] stuck-process detector: no output activity for ${Math.round(idleMs / 1000)}s`);
-          terminateRun(run, `stuck: no output activity for ${Math.round(idleMs / 1000)}s (exceeds KONTROL_CRUSH_STUCK_IDLE_MS)`);
+        if (nowMs > attemptDeadlineAt) {
+          run.supervisionState = "stalled";
+          const mins = Math.max(1, Math.round((nowMs - run.startedAt) / 60_000));
+          console.error(`[run ${run.remoteRunId}] attempt deadline exceeded after ${mins}m`);
+          run.supervisionState = "terminating";
+          terminateRun(run, `stalled: attempt deadline exceeded after ${mins}m`, "failed");
+        } else if (!waitingExternal && idleMs > stuckAfterMs) {
+          run.supervisionState = "stalled";
+          console.warn(`[run ${run.remoteRunId}] progress watchdog: no progress for ${Math.round(idleMs / 1000)}s (state=${run.supervisionState})`);
+          run.supervisionState = "terminating";
+          terminateRun(run, `stalled: no progress for ${Math.round(idleMs / 1000)}s (exceeds idle limit ${Math.round(stuckAfterMs / 1000)}s)`, "failed");
         }
       }
     }, RUN_HEARTBEAT_MS);
@@ -831,14 +861,18 @@ async function handleRunRequest(req, res, body) {
 
     child.stdout.on("data", (d) => {
       const text = d.toString();
-      run.lastActivityAt = Date.now();
+      const nowMs = Date.now();
+      run.lastActivityAt = nowMs;
+      if (text.trim().length > 0) run.lastProgressAt = nowMs;
       run.stdout = appendBoundedOutput(run.stdout, text);
       run.finalOutput = appendBoundedOutput(run.finalOutput, text, FINAL_OUTPUT_CHARS);
       reportOutputDelta(run, text, "stdout");
     });
     child.stderr.on("data", (d) => {
       const text = d.toString();
-      run.lastActivityAt = Date.now();
+      const nowMs = Date.now();
+      run.lastActivityAt = nowMs;
+      if (text.trim().length > 0) run.lastProgressAt = nowMs;
       run.stderr = appendBoundedOutput(run.stderr, text);
       reportOutputDelta(run, text, "stderr");
     });

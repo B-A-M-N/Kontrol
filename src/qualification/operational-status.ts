@@ -243,13 +243,22 @@ export function resolveRequiredQualificationKinds(options: {
   const contractDeclaresReplyResume = (options.requiredCapabilities ?? []).includes("native-reply-resume");
   const persistedDeclaresReplyResume = persistedAgentsDeclaringCapability(options.db, "native-reply-resume");
   const webuiSupervised = options.deploymentProfile === "webui_supervised";
-  // K17: a WebUI-supervised deployment profile EXPLICITLY declares the browser
-  // capabilities, so its transport qualifications are required — the profile
-  // is an operator-controlled deployment contract, not runtime health.
+  const unattendedExternal = options.deploymentProfile === "unattended_orchestration"
+    || options.deploymentProfile === "external_reviewer"
+    || options.deploymentProfile === "isolated_qualification";
+  // K17 & K-O28-008: a WebUI-supervised or unattended-orchestration deployment
+  // profile EXPLICITLY declares its orchestration contract, so its persistent
+  // review-loop or external-reviewer round-trip qualification is REQUIRED —
+  // never "qualified because optional". `workspace_only` stays valid for direct
+  // workspace access only.
   if (webuiSupervised) {
     required.add("webui_round_trip");
     required.add("workspace_app_human_control");
     required.add("native_surface_round_trip");
+    required.add("persistent_review_loop");
+  }
+  if (unattendedExternal) {
+    required.add("external_reviewer_round_trip");
   }
   if (
     webuiSupervised

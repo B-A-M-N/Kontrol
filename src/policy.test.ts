@@ -752,17 +752,21 @@ db.close();
   assert.equal(r2.allowed, true, `resume with matching content must consume the original approval: ${JSON.stringify(r2)}`);
   assert.equal(r2.outcome, "approved");
 
-  // Step 4: the one-shot approval is consumed — a third call re-prompts.
+  // Step 4: K-O28-006 — the one-shot approval is consumed — a third call with
+  // the consumed approvalResumeId returns explicit approval_already_consumed
+  // and does NOT create a new approval request.
   const r3 = await resumeEnforcer.enforce({
     ...base,
     mcpSessionId: "transport-2",
     approvalResumeId: originalApprovalId,
   });
   assert.equal(r3.allowed, false, "one-shot approval must not be reusable across resumed retries");
-  assert.equal(r3.approvalRequired, true);
+  assert.equal(r3.approvalRequired, undefined, "consumed resume must not create a fresh approval request");
+  assert.match(r3.decision.reason, /approval_already_consumed/);
 
   // Step 5: content verification — the SAME valid id presented with
-  // different content must NOT adopt the original operation's identity.
+  // different content is rejected without creating a new approval or leaking
+  // foreign approval information.
   const tampered = await resumeEnforcer.enforce({
     ...base,
     command: "rm -rf /elsewhere",
@@ -770,18 +774,19 @@ db.close();
     approvalResumeId: originalApprovalId,
   });
   assert.equal(tampered.allowed, false, "resume with different command must never adopt the original identity");
-  assert.equal(tampered.approvalRequired, true, "tampered resume fingerprints as a fresh operation and re-prompts");
-  assert.notEqual(tampered.approvalId, originalApprovalId, "tampered resume must create its own durable row");
+  assert.equal(tampered.approvalRequired, undefined, "tampered explicit resume must be rejected without creating a new approval");
+  assert.match(tampered.decision.reason, /approval_resume_rejected/);
 
-  // Step 6: a resumed operation with matching content but a never-seen id
-  // also prompts fresh (unknown tokens grant nothing).
+  // Step 6: a resumed operation with an unknown id is rejected cleanly without
+  // creating a new approval request.
   const unknown = await resumeEnforcer.enforce({
     ...base,
     mcpSessionId: "transport-3",
     approvalResumeId: "pol_does-not-exist",
   });
   assert.equal(unknown.allowed, false);
-  assert.equal(unknown.approvalRequired, true);
+  assert.equal(unknown.approvalRequired, undefined);
+  assert.match(unknown.decision.reason, /approval_resume_rejected/);
 
   // Step 7: a PENDING row is resumable pre-approval — a reconnecting host
   // reattaches to the original card instead of creating a duplicate.
@@ -825,12 +830,8 @@ db.close();
     approvalResumeId: expiring.approvalId,
   });
   assert.equal(expiredRetry.allowed, false, "an expired one-shot approval cannot authorize a retry");
-  assert.equal(expiredRetry.approvalRequired, true, "an expired retry requires a fresh reviewer decision");
-  assert.notEqual(expiredRetry.approvalId, expiring.approvalId, "expired authority must not be represented by the old card");
-  assert.equal(resumeApprovals.get(expiredRetry.approvalId!)?.status, "pending",
-    "the safe retry creates a new pending approval");
-  resumeDb.sqlite.prepare("update approval_requests set expires_at = ? where id = ?")
-    .run(new Date(Date.now() - 1_000).toISOString(), expiredRetry.approvalId);
+  assert.equal(expiredRetry.approvalRequired, undefined, "K-O28-006: explicit expired resume must return approval_expired without creating a new approval");
+  assert.match(expiredRetry.decision.reason, /approval_expired/);
   for (let index = 0; index < 100; index += 1) {
     resumeApprovals.create({
       kind: "tool",

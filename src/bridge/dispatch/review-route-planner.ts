@@ -34,6 +34,7 @@ import {
   deriveInvocationMode,
   isExternalReviewerTransport,
   type ExternalReviewerTransport,
+  type RequiredActivationMode,
   type ReviewerInvocationMode,
 } from "../../reviewer-invocation/types.js";
 import {
@@ -51,6 +52,8 @@ export interface DispatchReviewOptions {
   expectedConnectorIdentity?: string;
   maxRounds?: number;
   pinnedTargetId?: string;
+  /** K-O28-003: Explicit reviewer activation requirement; unattended modes refuse interactive-only mcp_app fallback. */
+  requiredActivationMode?: RequiredActivationMode;
 }
 
 export type PreparedReviewRoutePlan =
@@ -283,6 +286,24 @@ export async function prepareReviewRoute(
   }
 
   if (requestedTransport === "mcp_app") {
+    if (
+      input.review?.requiredActivationMode
+      && input.review.requiredActivationMode !== "interactive"
+      && input.review.requiredActivationMode !== "notification_only"
+    ) {
+      return {
+        ok: false,
+        code: "unattended_reviewer_activation_unavailable",
+        message: `Workflow requires "${input.review.requiredActivationMode}" reviewer activation, which interactive-only mcp_app transport cannot guarantee.`,
+      };
+    }
+    if (input.review?.settlementMode && input.review.settlementMode !== "reviewer_only") {
+      return {
+        ok: false,
+        code: "incompatible_settlement_mode",
+        message: `mcp_app transport requires settlementMode='reviewer_only'; explicit settlementMode='${input.review.settlementMode}' is not supported.`,
+      };
+    }
     const rawMode = webuiConversationMode ?? resolveDefaultConversationMode({ transport: "mcp_app", hasProjectBinding: false });
     if (rawMode === "persistent_project_thread" || rawMode === "persistent_session_thread") {
       return {
@@ -385,8 +406,26 @@ export async function prepareReviewRoute(
 
   // Zero existing verified WebUI project bindings (or no browser bootstrap):
   // attach an explicit interactive mcp_app route bound to this authenticated
-  // host conversation. Fail closed BEFORE work-session creation when no
-  // actionable server-issued reviewer context exists (never persist unknown-owner).
+  // host conversation. Refuse silent degradation to interactive mcp_app when
+  // the workflow explicitly requires an unattended activation mode.
+  if (
+    input.review?.requiredActivationMode
+    && input.review.requiredActivationMode !== "interactive"
+    && input.review.requiredActivationMode !== "notification_only"
+  ) {
+    return {
+      ok: false,
+      code: "unattended_reviewer_activation_unavailable",
+      message: `Workflow requires "${input.review.requiredActivationMode}" reviewer activation, but only interactive mcp_app fallback is available (no qualified unattended reviewer route).`,
+    };
+  }
+  if (input.review?.settlementMode && input.review.settlementMode !== "reviewer_only") {
+    return {
+      ok: false,
+      code: "incompatible_settlement_mode",
+      message: `mcp_app fallback transport requires settlementMode='reviewer_only'; explicit settlementMode='${input.review.settlementMode}' is not supported.`,
+    };
+  }
   const rawMode = webuiConversationMode ?? resolveDefaultConversationMode({ transport: "mcp_app", hasProjectBinding: false });
   if (rawMode === "persistent_project_thread") {
     return {

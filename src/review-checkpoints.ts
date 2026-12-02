@@ -326,6 +326,16 @@ export interface ReviewCheckpointManager {
   getSnapshotStore(): FilesystemSnapshotStore;
   /** Drop a terminal work-session's baseline pin so GC can reclaim it. */
   releaseWorkSessionBaseline(input: { workspaceId: string; workSessionId: string }): Promise<void>;
+  /**
+   * K-O28-007: Capture and pin the exact pre-dispatch working-tree snapshot
+   * for a work session (after acquiring the mutation lease, before launching
+   * the worker) without committing, stashing, or mutating user changes.
+   */
+  captureWorkSessionBaseline?(input: {
+    workspaceId: string;
+    root: string;
+    workSessionId: string;
+  }): Promise<{ snapshotKind: WorkspaceSnapshotKind; snapshotRef: string }>;
 }
 
 const REVIEW_REF_PREFIX = "refs/kontrol/review";
@@ -757,6 +767,23 @@ export function createReviewCheckpointManager(options: {
 
     async releaseWorkSessionBaseline({ workspaceId, workSessionId }) {
       await getFsStore().releaseWorkSessionBaseline(workspaceId, workSessionId);
+    },
+
+    async captureWorkSessionBaseline({ workspaceId, root, workSessionId }) {
+      const state = await ensureInitialized(workspaceId, root);
+      if (state.backend?.kind === "filesystem") {
+        const current = await state.backend.capture(state.root);
+        await this.commitReviewedSnapshot({ workspaceId, root, snapshot: current, workSessionId });
+        return { snapshotKind: current.kind, snapshotRef: current.ref };
+      }
+      if (!state?.gitRoot) {
+        throw new Error(state?.diagnostic ?? "Checkpoint backend unavailable for work-session baseline capture.");
+      }
+      const scope = state.workspaceRelativePath ?? ".";
+      const current = await createWorkingTreeSnapshot(state.gitRoot, scope);
+      const snapshot = gitSnapshot(current);
+      await this.commitReviewedSnapshot({ workspaceId, root, snapshot, workSessionId });
+      return { snapshotKind: snapshot.kind, snapshotRef: snapshot.ref };
     },
 
     async beginMutationIntent({ workspaceId, root, paths, workSessionId }) {
