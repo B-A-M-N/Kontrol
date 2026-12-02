@@ -1,0 +1,133 @@
+{
+  "schema": "kontrol.o24-real-inference-worker-acceptance.v1",
+  "classification": "real_inference_backed_worker_execution",
+  "workerExecutionType": "real_crush_cli_adapter",
+  "liveInferenceModelClaimed": true,
+  "externalHostParityClaimed": false,
+  "runId": "realworker_48df01f9-bf5",
+  "harnessRunId": "harness_realworker_48df01f9-bf5",
+  "measuredRuntimeIdentity": {
+    "buildId": "8ad85f9d5355aec9",
+    "artifactPath": "/home/bamn/devspace/releases/8ad85f9d5355aec9",
+    "schemaVersion": 162,
+    "deploymentId": null
+  },
+  "verifiedArtifactMetadata": {
+    "buildId": "8ad85f9d5355aec9",
+    "contentSha256": "d9bff254e025cf1ad3cc6cc54d821d561104dc2a4b6c1828e0f4ee86fdba3ad3",
+    "artifactPath": "/home/bamn/devspace/releases/8ad85f9d5355aec9"
+  },
+  "adapterMetadata": {
+    "agentName": "cli-coding-agent",
+    "adapterScript": "scripts/acp-crush-adapter.mjs",
+    "workerExecutable": "crush",
+    "workerVersion": "crush version v0.101.1-0.20261122192749-8fc14e541544",
+    "modelRoute": "openrouter/baidu/ernie-5.5-flash-preview:free",
+    "redactedConfigIdentitySha256": "b397200dd4259ef5ab0132293267f66b5ca1232e6b32892a5f2f4a7fcc3a0671"
+  },
+  "workSessionId": "wsess_028ab750-6b23-404a-9d14-6afa8d8c5ad7",
+  "workerRunId": "acp_run_ca0a98df-7e80-45ef-88af-c984bf5477e1",
+  "workerDispatchAttemptId": "disp_v1_421f1989d46cfe62910b8aa6904c12473292ecaeef236e4968290c2a36993b30_g1",
+  "workerDispatchAttemptStatus": "accepted",
+  "acceptedDispatchAttempts": [
+    {
+      "dispatchKey": "disp_v1_421f1989d46cfe62910b8aa6904c12473292ecaeef236e4968290c2a36993b30_g1",
+      "attemptNumber": 1,
+      "status": "accepted",
+      "agentId": "agent_bbef6b89-5602-4b96-9a78-ec650e5ae776",
+      "remoteRunId": "crush_fc9d07b8",
+      "executionIdentitySha256": "7b5b12344811703321a745e13e6d22267e8f82767e96beb7406c9fb51d840085"
+    }
+  ],
+  "firstSubmissionId": "wssub_a3b2965f-98b8-47b6-becc-d998ccca8d3b",
+  "firstReviewId": "wsfb_ed85162b-0578-41fe-aca3-e722615e07f5",
+  "continuationId": "cont_2c3290d3-cb98-4d85-af05-3a7e371c0b9b",
+  "continuationMode": "same_attempt_live",
+  "continuationConsumption": {
+    "id": "cont_2c3290d3-cb98-4d85-af05-3a7e371c0b9b",
+    "status": "completed",
+    "consumedByRunId": "acp_run_ca0a98df-7e80-45ef-88af-c984bf5477e1",
+    "consumedByAttemptNumber": 1,
+    "consumedByDispatchIdempotencyKey": "disp_v1_421f1989d46cfe62910b8aa6904c12473292ecaeef236e4968290c2a36993b30_g1",
+    "resultingSubmissionId": "wssub_09cd6351-00c2-421d-becd-5bc28a1b084c",
+    "consumedAt": "2026-12-02T06:59:30.508Z"
+  },
+  "secondSubmissionId": "wssub_09cd6351-00c2-421d-becd-5bc28a1b084c",
+  "secondReviewId": "wsfb_26c78c5e-020b-48e9-b4a9-9e7c7fcf1c57",
+  "terminalWorkSessionState": "approved",
+  "invocations": [
+    "inv_3d97d2a0-7bdc-4be2-88a1-cb008ad7257a",
+    "inv_fdc8ac81-6da4-40d6-a047-468965eb19fa"
+  ],
+  "subscriptionId": "evsub_a977173d-bb22-4466-ba00-adcaf9280aa4",
+  "workerUnitTestSummary": "imeoutMs\n  ---\n  duration_ms: 0.22831\n  type: 'test'\n  ...\n# Subtest: rejects invalid timeoutMs\nok 10 - rejects invalid timeoutMs\n  ---\n  duration_ms: 0.249644\n  type: 'test'\n  ...\n# Subtest: rejects invalid ports\nok 11 - rejects invalid ports\n  ---\n  duration_ms: 0.120418\n  type: 'test'\n  ...\n1..11\n# tests 11\n# suites 0\n# pass 11\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 41.742817",
+  "completedAt": "2026-12-02T06:59:31.345Z",
+  "ok": true,
+  "assertions": [
+    {
+      "name": "candidate_core_readyz_200",
+      "ok": true,
+      "detail": "buildId=8ad85f9d5355aec9"
+    },
+    {
+      "name": "candidate_live_identity_matches_artifact",
+      "ok": true,
+      "detail": "buildId=8ad85f9d5355aec9, artifactPath=/home/bamn/devspace/releases/8ad85f9d5355aec9"
+    },
+    {
+      "name": "real_crush_adapter_registered",
+      "ok": true,
+      "detail": "Registered cli-coding-agent at http://127.0.0.1:46359"
+    },
+    {
+      "name": "owner_workspace_opened",
+      "ok": true,
+      "detail": "workspaceId=ws_6994521e-f27c-4e59-b859-ddd7bcc81e98"
+    },
+    {
+      "name": "reviewer_event_subscription_verified",
+      "ok": true,
+      "detail": "subscriptionId=evsub_a977173d-bb22-4466-ba00-adcaf9280aa4"
+    },
+    {
+      "name": "crush_mcp_config_uses_authenticated_bridge",
+      "ok": true,
+      "detail": "type=stdio, configIdentitySha256=b397200dd4259ef5"
+    },
+    {
+      "name": "real_crush_dispatch_accepted",
+      "ok": true,
+      "detail": "workSessionId=wsess_028ab750-6b23-404a-9d14-6afa8d8c5ad7, runId=acp_run_ca0a98df-7e80-45ef-88af-c984bf5477e1, status=accepted"
+    },
+    {
+      "name": "round1_real_worker_submission_and_wake",
+      "ok": true,
+      "detail": "inv1Id=inv_3d97d2a0-7bdc-4be2-88a1-cb008ad7257a, eventId=evt_inv_3d97d2a0-7bdc-4be2-88a1-cb008ad7257a_e1"
+    },
+    {
+      "name": "round1_changes_requested_settled",
+      "ok": true,
+      "detail": "Round 1 changes_requested committed"
+    },
+    {
+      "name": "round2_real_worker_consumed_continuation_and_resubmitted",
+      "ok": true,
+      "detail": "inv2Id=inv_fdc8ac81-6da4-40d6-a047-468965eb19fa, eventId=evt_inv_fdc8ac81-6da4-40d6-a047-468965eb19fa_e1"
+    },
+    {
+      "name": "round2_generated_code_and_tests_verified",
+      "ok": true,
+      "detail": "node --test validator.test.mjs passed and includes whitespace-host + timeoutMs edge cases."
+    },
+    {
+      "name": "round2_approved",
+      "ok": true,
+      "detail": "Round 2 approved."
+    },
+    {
+      "name": "runtime_causal_chain_verified",
+      "ok": true,
+      "detail": "runId=acp_run_ca0a98df-7e80-45ef-88af-c984bf5477e1, mode=same_attempt_live, att1=disp_v1_421f1989d46cfe62910b8aa6904c12473292ecaeef236e4968290c2a36993b30_g1 (#1), att2=disp_v1_421f1989d46cfe62910b8aa6904c12473292ecaeef236e4968290c2a36993b30_g1 (#1), cont=cont_2c3290d3-cb98-4d85-af05-3a7e371c0b9b, terminal=approved"
+    }
+  ]
+}

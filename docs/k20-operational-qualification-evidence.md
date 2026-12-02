@@ -396,3 +396,51 @@ suite (`src/reviewer-invocation/r22-bounded-closure.test.ts`):
 
 - **Established**: source correctness (`R22-001`..`R22-012`), 16/16 R22 + 14/14 R21 + 13/13 K20 regressions, clean immutable release code gate (`npm run gate:beta:code`), and candidate-bound deterministic fixture-worker operational acceptance (`O22-001`).
 - **Not claimed / still outstanding**: live inference-backed autonomous worker execution, public-origin HTTPS external reviewer host parity, second-provider interoperability, continuity soak / >=12h uptime, and final release gate (`npm run gate:beta:final`).
+
+---
+
+## O24 Final Lifecycle Closure & Real-Worker Acceptance Evidence
+
+- **Qualified immutable candidate**: `8ad85f9d5355aec9` (frozen at commit `c4e771a7865d40ab37ccbdf78fdf037e0dbdeb1b`, clean tree)
+- **Content SHA-256**: `d9bff254e025cf1ad3cc6cc54d821d561104dc2a4b6c1828e0f4ee86fdba3ad3`
+- **Schema version**: `162` (migration `o24-continuation-consumption-and-reconciliation`)
+- **Production state**: unchanged (`1100686036a57420`, schema `153`)
+
+### Code & Correctness Closures Implemented (O24)
+
+1. **Atomic continuation consumption (`O24-001`)**:
+   - `src/review-workflow/submission-service.ts`, `src/review-workflow/types.ts`, `src/bridge/review-tools.ts`, and `src/continuation.ts` now commit submission persistence, fenced continuation consumption, `markFeedbackConsumed`, and `dispatch_outbox` (`continuation.ready`) resolution atomically inside the canonical submission SQLite transaction.
+   - `claimedAtIfPending` is anchored to `submission.createdAt` so causal timestamp ordering (`fb1 <= claimedAt <= sub2 <= consumedAt`) holds across millisecond boundaries.
+2. **Exact continuation completion fencing (`O24-002`)**:
+   - `completeConsumedContinuation(...)` enforces CAS over `expectedStatus`, exact `expectedClaimOwner`, `expectedFeedbackId`, producing attempt identity, and `resultingSubmissionId`, rejecting superseded, reconciliation-required, stale-round, and competing-owner completions while returning idempotent results on exact replay.
+3. **Source execution quiescence & send-boundary takeover revalidation (`O24-003`)**:
+   - `evaluateContinuationAdmission` in `src/bridge/acp-continuation.ts` preserves live-lease deferral while treating expired or missing leases on real managed executions without confirmed process exit as `reconciliation_required` (fail closed), distinct from confirmed exit, authoritatively unstarted attempts, and explicit synthetic fixtures.
+   - `defaultResume` revalidates continuation claim ownership, source run/attempt identity, quiescence admission, and workspace lease nonce synchronously after `realpath()` and immediately before `acquireWorkspaceLease(..., { takeover: true })`.
+4. **Accepted execution CAS reconciliation (`O24-004`)**:
+   - Failed `markDelivered` CAS after accepted worker dispatch persists exact accepted attempt identity (`reconciliation_attempt_number`, `reconciliation_dispatch_key`, `reconciliation_remote_run_id`, `reconciliation_evidence_json`) for both ordinary same-agent continuations and cross-agent handoffs, and `reconcileHandoffContinuations` resolves the existing accepted attempt to `dispatched` without launching a duplicate attempt.
+5. **Strict causal verifier & MCP bridge regression (`Section 4`, `Section 5`)**:
+   - `verifyControlledWorkerCausalChain` in `src/qualification/worker-loop-assertions.ts` strictly requires exact `consumed_by_*` / `resulting_submission_id` continuation binding and non-empty matching `execution_identity_sha256` (with explicit `compatibilityMode: "historical_fixture"` kept separate).
+   - `src/reviewer-invocation/o24-final-lifecycle-closure.test.ts` covers all 6 O24 suites including CRUSH-timing `scripts/mcp-stdio-bridge.mjs` immediate `tools/list` and unavailable-upstream bounded error regressions.
+
+### Durable Repository Qualification Evidence
+
+- **Reproducible real-worker harness**: `scripts/qualify-real-worker-loop.mjs`
+  ```bash
+  node --import tsx scripts/qualify-real-worker-loop.mjs \
+    --candidate releases/8ad85f9d5355aec9 \
+    --agent cli-coding-agent \
+    --json
+  ```
+- **Preserved O23 baseline evidence**: `qualification/evidence/o23-real-worker/receipt.json` (verbatim unmodified `b52d2007d0dde08a`, 13/13 PASS) and `qualification/evidence/o23-real-worker/manifest.json` (preserving historical `task-571` and `task-585` failure dispositions).
+- **O24 live CRUSH acceptance (`8ad85f9d5355aec9`)**: `qualification/evidence/o24-real-worker/receipt.json` (**13/13 PASS**, `mode=same_attempt_live`, strict causal verifier with exact durable continuation binding and verified `executionIdentitySha256`, 11/11 worker-generated unit tests passing).
+- **O24 deterministic controlled-worker acceptance (`8ad85f9d5355aec9`)**: **11/11 PASS**.
+- **Production migration dry-run (`153 -> 162 -> 153`)**: Verified against a protected online-backup copy of `/home/bamn/.local/share/kontrol/kontrol.sqlite` with `PRAGMA quick_check = ok`, 0 rows lost across all tables (`work_sessions: 329`, `policy_approval_grants: 77`, `dispatch_outbox: 197`, `continuations: 28`, `external_reviewer_enrollments: 1`), and verified versioned pre-migration backup restore back to schema `153`.
+
+### Evidence Boundary Summary (O24)
+
+- **Established**: O24-001..O24-004 + Sections 4-6 closures, 6/6 O24 + 6/6 O23 + 7/7 R23 regressions, full `npm run gate:beta:code` QUALIFIED (`8ad85f9d5355aec9`), deterministic controlled-worker acceptance (11/11), real inference-backed CRUSH acceptance (13/13), and protected-copy production migration + backup restore (`153 -> 162 -> 153`).
+- **Outstanding external/time-gated operational milestones (require external host / operator interaction)**:
+  - `O24-EXT-001`: Actual external ChatGPT MCP host-callable catalog & reviewer tool execution over supported public ingress against isolated candidate `8ad85f9d5355aec9` (plus real gated edit + human approval resume).
+  - `O24-EXT-002`: Public-origin HTTPS event delivery and independently triggered external reviewer execution (via supported provider activation / trigger adapter).
+  - `O24-EXT-003`: Cross-provider reviewer replacement using a second independently authenticated provider installation.
+  - Final candidate-matching continuity soak, minimum 12-hour independently verified deployment uptime, and `npm run gate:beta:final`.

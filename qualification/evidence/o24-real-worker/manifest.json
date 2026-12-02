@@ -1,0 +1,38 @@
+{
+  "schema": "kontrol.qualification-evidence-manifest.v1",
+  "series": "o24-real-worker",
+  "summary": "Real inference-backed CRUSH worker qualification evidence for O24 candidate 8ad85f9d5355aec9 (commit c4e771a7, schema 162, 13/13 PASS) verifying atomic continuation consumption, fenced completion authority, strict causal chain binding, and verified execution identity hash.",
+  "sanitizationPolicy": "No credentials, provider authentication material, raw unrestricted agent transcripts, or ephemeral databases are stored here.",
+  "reproducibleCommand": "node --import tsx scripts/qualify-real-worker-loop.mjs --candidate releases/8ad85f9d5355aec9 --agent cli-coding-agent --json",
+  "artifacts": [
+    {
+      "id": "o24-real-worker-pass",
+      "path": "qualification/evidence/o24-real-worker/receipt.json",
+      "candidateBuildId": "8ad85f9d5355aec9",
+      "candidateGitSha": "c4e771a7865d40ab37ccbdf78fdf037e0dbdeb1b",
+      "candidateContentSha256": "d9bff254e025cf1ad3cc6cc54d821d561104dc2a4b6c1828e0f4ee86fdba3ad3",
+      "schemaVersion": 162,
+      "disposition": "PASS",
+      "assertionsPassed": 13,
+      "assertionsTotal": 13,
+      "continuationMode": "same_attempt_live",
+      "strictCausalVerifier": true
+    }
+  ],
+  "productionMigrationDryRun": {
+    "sourceSchemaVersion": 153,
+    "targetSchemaVersion": 162,
+    "protectedCopyVerified": true,
+    "versionedBackupRestoreVerified": true,
+    "rowCountsPreserved": {
+      "policy_approval_requests": 0,
+      "policy_approval_grants": 77,
+      "external_reviewer_enrollments": 1,
+      "work_sessions": 329,
+      "oauth_clients": 0,
+      "dispatch_outbox": 197,
+      "continuations": 28
+    },
+    "productionServiceUnchanged": true
+  }
+}
