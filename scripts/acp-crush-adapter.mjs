@@ -926,8 +926,10 @@ export const CRUSH_STDIN_INSTRUCTION = "Execute the complete task supplied on st
 export function buildCrushArgs() {
   // CRUSH requires a positional prompt to enter run mode. Keep that prompt
   // fixed and non-sensitive; the complete task remains on stdin so it never
-  // appears in process listings or routine adapter logs.
-  return ["run", "--debug", "--quiet", CRUSH_STDIN_INSTRUCTION];
+  // appears in process listings or routine adapter logs. `-y` skips
+  // interactive permission prompts while still blocking dangerous commands
+  // (Kontrol enforces workspace boundaries, review checkpoints, and approval).
+  return ["run", "-y", "--debug", "--quiet", CRUSH_STDIN_INSTRUCTION];
 }
 
 export function buildAgentArgs() {
