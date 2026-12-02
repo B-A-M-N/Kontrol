@@ -281,8 +281,23 @@ const upstream = new McpUpstreamConnection({
   },
 });
 const activeUpstreamOperations = new Set();
+let initialStartPromise = null;
+const INITIAL_START_WAIT_MS = 10_000;
 function withUpstreamOperation(operation) {
-  const promise = Promise.resolve().then(() => operation(upstream.requireClient()));
+  const promise = (async () => {
+    if (upstream.state === "STARTING" && initialStartPromise) {
+      let waitTimer;
+      try {
+        await Promise.race([
+          initialStartPromise,
+          new Promise((resolve) => { waitTimer = setTimeout(resolve, INITIAL_START_WAIT_MS); }),
+        ]);
+      } finally {
+        if (waitTimer) clearTimeout(waitTimer);
+      }
+    }
+    return operation(upstream.requireClient());
+  })();
   activeUpstreamOperations.add(promise);
   void promise.finally(() => activeUpstreamOperations.delete(promise)).catch(() => undefined);
   return promise;
@@ -414,6 +429,7 @@ server.setRequestHandler(ReadResourceRequestSchema, async (req) => {
 });
 server.setRequestHandler(PingRequestSchema, async () => ({}));
 
+initialStartPromise = upstream.start();
 const stdio = new StdioServerTransport();
 await server.connect(stdio);
 
@@ -443,4 +459,3 @@ server.onclose = () => { void shutdown("downstream_closed"); };
 process.stdin.on("end", () => { void shutdown("stdin_eof"); });
 process.once("SIGTERM", () => { void shutdown("sigterm"); });
 process.once("SIGINT", () => { void shutdown("sigint"); });
-void upstream.start();
