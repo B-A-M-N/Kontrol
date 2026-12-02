@@ -63,7 +63,19 @@ function hasClaimedReviewSubmissionAccess(config: BridgeConfig, sessionId: strin
     && handoff.snapshotRef === submission.snapshotRef);
 }
 
+export function buildWorkerAttemptClaimOwner(
+  sessionId: string,
+  runId: string,
+  attemptNumber: number,
+  dispatchIdempotencyKey?: string,
+): string {
+  return `live-worker:${sessionId}:${runId}:att${attemptNumber}${dispatchIdempotencyKey ? `:${dispatchIdempotencyKey}` : ""}`;
+}
+
 export function registerReviewTools(server: McpServer, config: BridgeConfig): void {
+  // Exact per-connection waiter claim owners recorded when this MCP connection
+  // claims a continuation in await_review_feedback (avoids any wildcard prefix).
+  const connectionWaiterOwners = new Map<string, string>();
   registerMutationAppTool(
     server,
     "submit_for_review",
@@ -192,58 +204,103 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           ...(connAttempt?.dispatchIdempotencyKey ? { dispatchIdempotencyKey: connAttempt.dispatchIdempotencyKey } : {}),
           ...(connAttempt?.executionIdentitySha256 ? { executionIdentitySha256: connAttempt.executionIdentitySha256 } : {}),
         } : undefined);
-        // If an authenticated live worker is resubmitting directly after
-        // observing `changes_requested` while the quiescence-gated continuation
-        // is still pending (e.g. without calling `await_review_feedback`), claim
-        // it BEFORE persisting the submission so causal timestamps stay strictly
-        // ordered (`fb1 <= claimedAt <= sub2 <= consumedAt`), and release on error.
-        let preSubmissionPendingClaim: { id: string; reviewId: string; owner: string } | undefined;
-        if (isAuthenticatedWorkerToken && session.status === "changes_requested" && !continuationId && !activeParticipantClaim?.continuationId && !config.connectionContinuationId) {
+        // O24-001 & O24-002: Resolve exact continuation-consumption binding so
+        // continuation validation, submission persistence, fenced completion,
+        // markFeedbackConsumed, and continuation outbox resolution all commit
+        // atomically inside the canonical submission SQLite transaction.
+        const explicitContinuationId = continuationId ?? activeParticipantClaim?.continuationId ?? config.connectionContinuationId;
+        const workerAttemptOwner = producerClaim?.runId
+          ? buildWorkerAttemptClaimOwner(
+              sessionId,
+              producerClaim.runId,
+              producerClaim.attemptNumber ?? 1,
+              producerClaim.dispatchIdempotencyKey,
+            )
+          : undefined;
+        let continuationBinding: import("../review-workflow/types.js").SubmissionContinuationBinding | undefined;
+        if (explicitContinuationId) {
+          const boundCont = config.continuationManager.get(explicitContinuationId);
+          if (!boundCont || boundCont.sessionId !== sessionId) {
+            return {
+              content: [{ type: "text", text: `Continuation "${explicitContinuationId}" not found for work session "${sessionId}".` }],
+              isError: true,
+            };
+          }
+          const expectedOwner = activeParticipantClaim
+            ? `participant:${activeParticipantClaim.participantId}`
+            : (connectionWaiterOwners.get(boundCont.id) ?? workerAttemptOwner);
+          continuationBinding = {
+            continuationId: boundCont.id,
+            feedbackId: boundCont.reviewId,
+            workSessionId: sessionId,
+            ...(producerClaim?.runId ? { producerRunId: producerClaim.runId } : {}),
+            ...(producerClaim?.attemptNumber !== undefined ? { producerAttemptNumber: producerClaim.attemptNumber } : {}),
+            ...(producerClaim?.dispatchIdempotencyKey ? { producerDispatchIdempotencyKey: producerClaim.dispatchIdempotencyKey } : {}),
+            ...(expectedOwner ? { expectedClaimOwner: expectedOwner } : {}),
+            expectedStatus: boundCont.status === "dispatched"
+              ? ["dispatched"]
+              : boundCont.status === "pending"
+                ? ["pending"]
+                : ["claimed"],
+          };
+        } else if (
+          (isAuthenticatedWorkerToken || Boolean(producerClaim?.runId))
+          && (session.status === "changes_requested" || session.status === "resuming")
+        ) {
+          const latestFeedback = config.workSessions.getLatestFeedback(sessionId);
           const sessionContinuations = config.continuationManager.listForSession(sessionId);
-          const alreadyClaimed = sessionContinuations.some((c) => c.status === "claimed" && c.claimOwner?.startsWith("live-worker:"));
-          if (!alreadyClaimed) {
-            const pending = sessionContinuations
-              .filter((c) => c.status === "pending" && c.verdict === "changes_requested")
-              .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-            if (pending) {
-              const liveOwner = `live-worker:${sessionId}:${connAttempt?.runId ?? connRunId ?? "worker"}:att${connAttempt?.attemptNumber ?? 1}`;
-              const claimedNow = config.continuationManager.claim(liveOwner, { id: pending.id });
-              if (claimedNow) {
-                preSubmissionPendingClaim = { id: claimedNow.id, reviewId: claimedNow.reviewId, owner: liveOwner };
-              }
-            }
+          const targetContinuation = latestFeedback?.verdict === "changes_requested"
+            ? sessionContinuations.find((c) => c.reviewId === latestFeedback.id)
+            : sessionContinuations
+                .filter((c) => c.verdict === "changes_requested" && c.status !== "completed" && c.status !== "superseded")
+                .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+          if (targetContinuation) {
+            const expectedOwner = connectionWaiterOwners.get(targetContinuation.id) ?? workerAttemptOwner;
+            continuationBinding = {
+              continuationId: targetContinuation.id,
+              feedbackId: targetContinuation.reviewId,
+              workSessionId: sessionId,
+              ...(producerClaim?.runId ? { producerRunId: producerClaim.runId } : {}),
+              ...(producerClaim?.attemptNumber !== undefined ? { producerAttemptNumber: producerClaim.attemptNumber } : {}),
+              ...(producerClaim?.dispatchIdempotencyKey ? { producerDispatchIdempotencyKey: producerClaim.dispatchIdempotencyKey } : {}),
+              ...(expectedOwner ? { expectedClaimOwner: expectedOwner } : {}),
+              expectedStatus: targetContinuation.status === "dispatched"
+                ? ["dispatched"]
+                : targetContinuation.status === "pending"
+                  ? ["pending"]
+                  : ["claimed"],
+            };
           }
         }
         try {
           submitted = await config.reviewWorkflow.submitForReview({
-          workSessionId: sessionId,
-          diff: review.patch,
-          message: message ?? review.result,
-          summaryJson: JSON.stringify(review.summary),
-          files: review.summary.files,
-          changedFiles: review.files,
-          additions: review.summary.additions,
-          removals: review.summary.removals,
-          snapshotKind: review.snapshotKind,
-          snapshotRef: review.snapshotRef,
-          snapshotCommit: review.snapshotCommit,
-          invocationOrigin: isAuthenticatedWorkerToken || producerClaim
-            ? "worker"
-            : isWorkerCaller
-              ? "review_barrier"
-              : "client",
-          ...(producerClaim ? { producer: producerClaim } : {}),
+            workSessionId: sessionId,
+            diff: review.patch,
+            message: message ?? review.result,
+            summaryJson: JSON.stringify(review.summary),
+            files: review.summary.files,
+            changedFiles: review.files,
+            additions: review.summary.additions,
+            removals: review.summary.removals,
+            snapshotKind: review.snapshotKind,
+            snapshotRef: review.snapshotRef,
+            snapshotCommit: review.snapshotCommit,
+            invocationOrigin: isAuthenticatedWorkerToken || producerClaim
+              ? "worker"
+              : isWorkerCaller
+                ? "review_barrier"
+                : "client",
+            ...(producerClaim ? { producer: producerClaim } : {}),
+            ...(continuationBinding ? { continuationBinding } : {}),
           });
         } catch (error) {
-          if (preSubmissionPendingClaim) {
-            try {
-              config.continuationManager.release(preSubmissionPendingClaim.owner, { id: preSubmissionPendingClaim.id });
-            } catch { /* best-effort rollback */ }
-          }
           if (error instanceof Error && "code" in error && "httpStatus" in error) {
             return { content: [{ type: "text", text: error.message }], isError: true };
           }
           throw error;
+        }
+        if (continuationBinding) {
+          connectionWaiterOwners.delete(continuationBinding.continuationId);
         }
 
         const housekeepingWarnings: string[] = [];
@@ -284,38 +341,18 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           recordHousekeepingFailure("checkpoint_commit", error);
         }
 
-        try {
-          const completedContinuationId = continuationId ?? activeParticipantClaim?.continuationId ?? config.connectionContinuationId;
-          if (completedContinuationId) {
-            const continuation = config.continuationManager.get(completedContinuationId);
-            if (continuation && continuation.sessionId === sessionId) {
-              config.continuationManager.markCompleted(completedContinuationId);
-              config.workSessions.markFeedbackConsumed(sessionId, continuation.reviewId);
-            }
-          } else if (preSubmissionPendingClaim) {
-            config.continuationManager.markCompleted(preSubmissionPendingClaim.id);
-            config.workSessions.markFeedbackConsumed(sessionId, preSubmissionPendingClaim.reviewId);
-          } else {
-            const claimed = config.continuationManager
-              .listForSession(sessionId)
-              .filter((c) => c.status === "claimed" && c.claimOwner?.startsWith("live-worker:"))
-              .sort((a, b) => (b.claimedAt ?? "").localeCompare(a.claimedAt ?? ""))[0];
-            if (claimed) {
-              config.continuationManager.markCompleted(claimed.id);
-              config.workSessions.markFeedbackConsumed(sessionId, claimed.reviewId);
-            }
-          }
-          if (activeParticipantClaim && config.db) {
+        if (activeParticipantClaim && config.db) {
+          try {
             createParticipantStore(config.db).markClaimSubmitted({
               workSessionId: sessionId,
               participantId: activeParticipantClaim.participantId,
               assignmentId: activeParticipantClaim.assignmentId,
               executionGeneration: activeParticipantClaim.executionGeneration,
-              continuationId: completedContinuationId,
+              continuationId: explicitContinuationId,
             });
+          } catch (error) {
+            recordHousekeepingFailure("participant_claim_submitted", error);
           }
-        } catch (error) {
-          recordHousekeepingFailure("continuation_cleanup", error);
         }
 
         const submission = {
@@ -1024,7 +1061,16 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       // not also spawn a duplicate worker for this session. Cleared on exit.
       const liveWaiters = config.liveWaiters ?? defaultLiveWaiters;
       const waiterId = liveWaiters.add(sessionId);
-      const waiterOwner = `live-worker:${sessionId}:${waiterId}`;
+      const waitAttempt = config.connectionContext?.workerAttemptBinding;
+      const waitRunId = waitAttempt?.runId ?? config.connectionContext?.runId;
+      const waiterOwner = waitRunId
+        ? buildWorkerAttemptClaimOwner(
+            sessionId,
+            waitRunId,
+            waitAttempt?.attemptNumber ?? config.connectionContext?.workerControlBinding?.attemptNumber ?? 1,
+            waitAttempt?.dispatchIdempotencyKey,
+          )
+        : `live-worker:${sessionId}:${waiterId}`;
 
       // P1 #8: emit worker.waiter.closed when this is the LAST live waiter on the
       // session, so the continuation dispatcher redrives immediately instead of
@@ -1140,6 +1186,9 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       const claimed = continuation
         ? config.continuationManager.claim(waiterOwner, { id: continuation.id })
         : null;
+      if (claimed) {
+        connectionWaiterOwners.set(claimed.id, waiterOwner);
+      }
       structured.continuationId = claimed?.id;
 
       cleanup();

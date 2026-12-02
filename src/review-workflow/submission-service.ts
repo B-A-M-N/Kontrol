@@ -29,6 +29,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
   const {
     workSessions,
     eventStore,
+    continuationManager,
     agentRegistry,
     db,
     workspaces,
@@ -235,6 +236,137 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
       }
 
       const shouldBindProducer = input.invocationOrigin !== "client" && Boolean(input.producer || producerAttempt);
+      const effectiveProducerRunId = shouldBindProducer
+        ? (input.producer?.runId ?? correlatedRun?.runId)
+        : undefined;
+      const effectiveProducerAttemptNumber = shouldBindProducer
+        ? (producerAttempt?.attemptNumber ?? input.producer?.attemptNumber ?? correlatedRun?.attemptNumber)
+        : undefined;
+      const effectiveProducerDispatchKey = shouldBindProducer
+        ? (producerAttempt?.dispatchIdempotencyKey ?? input.producer?.dispatchIdempotencyKey)
+        : undefined;
+
+      // O24-001 & O24-002: Validate continuation binding BEFORE persisting the
+      // submission so any authority, status, feedback-round, or claim-owner
+      // mismatch fails closed inside the canonical SQLite transaction.
+      const continuationBinding = input.continuationBinding;
+      let resolvedContinuationExpectedStatuses: readonly ("pending" | "claimed" | "dispatched")[] | undefined;
+      if (continuationBinding) {
+        if (continuationBinding.workSessionId !== input.workSessionId) {
+          throw new WorkflowError(
+            `Continuation binding workSessionId "${continuationBinding.workSessionId}" does not match submission session "${input.workSessionId}".`,
+            "conflict",
+            409,
+          );
+        }
+        if (producerAttempt) {
+          if (continuationBinding.producerRunId && continuationBinding.producerRunId !== producerAttempt.runId) {
+            throw new WorkflowError(
+              `Continuation binding producerRunId "${continuationBinding.producerRunId}" does not match authenticated run "${producerAttempt.runId}".`,
+              "conflict",
+              409,
+            );
+          }
+          if (
+            continuationBinding.producerAttemptNumber !== undefined
+            && continuationBinding.producerAttemptNumber !== producerAttempt.attemptNumber
+          ) {
+            throw new WorkflowError(
+              `Continuation binding producerAttemptNumber #${continuationBinding.producerAttemptNumber} does not match authenticated attempt #${producerAttempt.attemptNumber}.`,
+              "conflict",
+              409,
+            );
+          }
+          if (
+            continuationBinding.producerDispatchIdempotencyKey
+            && continuationBinding.producerDispatchIdempotencyKey !== producerAttempt.dispatchIdempotencyKey
+          ) {
+            throw new WorkflowError(
+              `Continuation binding dispatch key "${continuationBinding.producerDispatchIdempotencyKey}" does not match authenticated attempt "${producerAttempt.dispatchIdempotencyKey}".`,
+              "conflict",
+              409,
+            );
+          }
+        }
+        const boundContinuation = continuationManager.get(continuationBinding.continuationId);
+        if (!boundContinuation || boundContinuation.sessionId !== input.workSessionId) {
+          throw new WorkflowError(
+            `Continuation "${continuationBinding.continuationId}" not found for work session "${input.workSessionId}".`,
+            "conflict",
+            409,
+          );
+        }
+        if (boundContinuation.reviewId !== continuationBinding.feedbackId) {
+          throw new WorkflowError(
+            `Continuation "${boundContinuation.id}" belongs to feedback "${boundContinuation.reviewId}", not "${continuationBinding.feedbackId}".`,
+            "conflict",
+            409,
+          );
+        }
+        const latestFeedback = workSessions.getLatestFeedback?.(input.workSessionId);
+        if (latestFeedback && latestFeedback.verdict === "changes_requested" && boundContinuation.reviewId !== latestFeedback.id) {
+          throw new WorkflowError(
+            `Continuation "${boundContinuation.id}" references stale feedback "${boundContinuation.reviewId}"; latest changes_requested feedback is "${latestFeedback.id}".`,
+            "conflict",
+            409,
+          );
+        }
+        input.onTransactionStage?.("after_continuation_select");
+        if (boundContinuation.status === "superseded") {
+          throw new WorkflowError(
+            `Continuation "${boundContinuation.id}" has been superseded and cannot be consumed.`,
+            "conflict",
+            409,
+          );
+        }
+        if (boundContinuation.status === "reconciliation_required") {
+          throw new WorkflowError(
+            `Continuation "${boundContinuation.id}" requires reconciliation and cannot be consumed directly.`,
+            "conflict",
+            409,
+          );
+        }
+        if (boundContinuation.status === "completed") {
+          throw new WorkflowError(
+            `Continuation "${boundContinuation.id}" is already completed for submission "${boundContinuation.resultingSubmissionId ?? "(unknown)"}".`,
+            "conflict",
+            409,
+          );
+        }
+        const expectedStatuses = continuationBinding.expectedStatus
+          ? (Array.isArray(continuationBinding.expectedStatus)
+              ? continuationBinding.expectedStatus
+              : [continuationBinding.expectedStatus])
+          : [boundContinuation.status];
+        if (!expectedStatuses.includes(boundContinuation.status)) {
+          throw new WorkflowError(
+            `Continuation "${boundContinuation.id}" is in status "${boundContinuation.status}", expected ${expectedStatuses.join("|")}.`,
+            "conflict",
+            409,
+          );
+        }
+        if (boundContinuation.status === "claimed") {
+          if (!continuationBinding.expectedClaimOwner || boundContinuation.claimOwner !== continuationBinding.expectedClaimOwner) {
+            throw new WorkflowError(
+              `Continuation "${boundContinuation.id}" is owned by "${boundContinuation.claimOwner ?? "(none)"}", not "${continuationBinding.expectedClaimOwner ?? "(none)"}".`,
+              "conflict",
+              409,
+            );
+          }
+        } else if (boundContinuation.status === "dispatched") {
+          const boundRunId = effectiveProducerRunId ?? continuationBinding.producerRunId;
+          if (boundContinuation.target && boundRunId && boundContinuation.target !== boundRunId) {
+            throw new WorkflowError(
+              `Continuation "${boundContinuation.id}" was dispatched to run "${boundContinuation.target}", not "${boundRunId}".`,
+              "conflict",
+              409,
+            );
+          }
+        }
+        resolvedContinuationExpectedStatuses = expectedStatuses as readonly ("pending" | "claimed" | "dispatched")[];
+        input.onTransactionStage?.("after_continuation_claim");
+      }
+
       const submission = workSessions.submitForReview({
         workSessionId: input.workSessionId,
         diff: input.diff,
@@ -247,13 +379,49 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
         snapshotCommit: input.snapshotCommit,
         coverage,
         ...(shouldBindProducer ? {
-          producerRunId: input.producer?.runId ?? correlatedRun?.runId,
-          producerAttemptNumber: producerAttempt?.attemptNumber ?? input.producer?.attemptNumber ?? correlatedRun?.attemptNumber,
-          producerDispatchIdempotencyKey: producerAttempt?.dispatchIdempotencyKey ?? input.producer?.dispatchIdempotencyKey,
+          producerRunId: effectiveProducerRunId,
+          producerAttemptNumber: effectiveProducerAttemptNumber,
+          producerDispatchIdempotencyKey: effectiveProducerDispatchKey,
           producerAgentId: producerAttempt?.agentId ?? input.producer?.agentId ?? correlatedRun?.agentId,
           producerExecutionIdentitySha256: verifiedProducerIdentity?.ok ? verifiedProducerIdentity.identitySha256 : undefined,
         } : {}),
       });
+      input.onTransactionStage?.("after_submission_insert");
+
+      let consumedContinuationId: string | undefined;
+      if (continuationBinding) {
+        const completed = continuationManager.completeConsumedContinuation({
+          continuationId: continuationBinding.continuationId,
+          expectedStatus: resolvedContinuationExpectedStatuses ?? ["pending", "claimed", "dispatched"],
+          expectedClaimOwner: continuationBinding.expectedClaimOwner,
+          expectedFeedbackId: continuationBinding.feedbackId,
+          expectedSessionId: input.workSessionId,
+          producerRunId: effectiveProducerRunId ?? continuationBinding.producerRunId,
+          producerAttemptNumber: effectiveProducerAttemptNumber ?? continuationBinding.producerAttemptNumber,
+          producerDispatchIdempotencyKey: effectiveProducerDispatchKey ?? continuationBinding.producerDispatchIdempotencyKey,
+          resultingSubmissionId: submission.id,
+          claimOwnerIfPending: continuationBinding.expectedClaimOwner,
+        });
+        if (!completed.ok) {
+          throw new WorkflowError(completed.reason, "conflict", 409);
+        }
+        consumedContinuationId = completed.continuation.id;
+        workSessions.markFeedbackConsumed(input.workSessionId, continuationBinding.feedbackId);
+        input.onTransactionStage?.("after_feedback_consumed");
+        const nowIso = new Date().toISOString();
+        db.sqlite.prepare(`
+          update dispatch_outbox
+             set status = 'completed',
+                 completed_at = ?,
+                 claimed_by = null,
+                 claim_token = null,
+                 claim_expires_at = null
+           where event_type = 'continuation.ready'
+             and aggregate_id = ?
+             and status in ('pending', 'claimed', 'failed')
+        `).run(nowIso, continuationBinding.continuationId);
+        input.onTransactionStage?.("after_outbox_resolved");
+      }
 
       if (correlatedRun) {
         agentRegistry.updateRun(correlatedRun.runId, { status: "awaiting_review" });
@@ -434,7 +602,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           },
         });
       }
-      return { submission, runId: correlatedRun?.runId, handoff };
+      return { submission, runId: correlatedRun?.runId, handoff, consumedContinuationId };
     })();
     eventStore.publishEvents(publishQueue);
 
@@ -450,6 +618,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
       handoffId: result.handoff?.id,
       handoffStatus: result.handoff?.status,
       roundNumber: result.handoff?.roundNumber,
+      ...(result.consumedContinuationId ? { consumedContinuationId: result.consumedContinuationId } : {}),
     };
   };
 }

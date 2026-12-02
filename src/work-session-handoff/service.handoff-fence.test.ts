@@ -322,7 +322,7 @@ try {
       status: "accepted",
       remoteRunId: "source-remote-1",
     });
-    agentRegistry.updateRun(run.runId, { status: "completed", remoteRunId: "source-remote-1" });
+    agentRegistry.updateRun(run.runId, { status: "completed", remoteRunId: "source-remote-1", finishedAt: new Date().toISOString() });
 
     const sub1 = workSessions.submitForReview({
       workSessionId: session.id,

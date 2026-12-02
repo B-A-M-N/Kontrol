@@ -713,8 +713,8 @@ async function main() {
                ('fb-c-2', 'work-c', 'sub-c-2', 'approve', ?)
       `).run(t(2000), t(6000));
       db.sqlite.prepare(`
-        insert into continuations (id, session_id, review_id, feedback_event_id, review_epoch, verdict, status, target, claim_owner, prompt_text, created_at, delivered_at, consumed_at)
-        values ('cont-c-1', 'work-c', 'fb-c-1', 'ev-c-1', 1, 'changes_requested', 'completed', 'run-c', 'kontrol-dispatcher', 'fix', ?, ?, ?)
+        insert into continuations (id, session_id, review_id, feedback_event_id, review_epoch, verdict, status, target, claim_owner, prompt_text, created_at, delivered_at, consumed_at, consumed_by_run_id, consumed_by_attempt_number, consumed_by_dispatch_idempotency_key, resulting_submission_id)
+        values ('cont-c-1', 'work-c', 'fb-c-1', 'ev-c-1', 1, 'changes_requested', 'completed', 'run-c', 'kontrol-dispatcher', 'fix', ?, ?, ?, 'run-c', 2, 'att-c-2', 'sub-c-2')
       `).run(t(2500), t(3100), t(4900));
 
       // Multi-attempt continuation (attempt 1 -> attempt 2) PASSES!

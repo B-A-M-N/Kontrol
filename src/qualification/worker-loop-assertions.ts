@@ -40,10 +40,29 @@ const ACCEPTED_DISPATCH_ATTEMPT_STATUSES = new Set([
   "succeeded",
 ]);
 
+export interface VerifyControlledWorkerCausalOptions {
+  /**
+   * "strict" (default): requires exact durable continuation consumption binding
+   * (`consumed_by_run_id`, `consumed_by_attempt_number`,
+   * `consumed_by_dispatch_idempotency_key`, `resulting_submission_id`) and
+   * non-empty matching `execution_identity_sha256` on producing attempts and
+   * submissions.
+   * "historical_fixture": explicit compatibility mode for legacy or synthetic
+   * fixtures without durable consumption binding or execution identity hashes.
+   */
+  compatibilityMode?: "strict" | "historical_fixture";
+  requireExecutionIdentityHash?: boolean;
+  requireExactContinuationBinding?: boolean;
+}
+
 export function verifyControlledWorkerCausalChain(
   sqlite: SqliteQueryLike,
   workSessionId: string,
+  options?: VerifyControlledWorkerCausalOptions,
 ): ControlledWorkerCausalResult | ControlledWorkerCausalFailure {
+  const isHistoricalFixture = options?.compatibilityMode === "historical_fixture";
+  const requireExactContinuationBinding = options?.requireExactContinuationBinding ?? !isHistoricalFixture;
+  const requireExecutionIdentityHash = options?.requireExecutionIdentityHash ?? !isHistoricalFixture;
   const runRows = (sqlite.prepare(`
     select run_id as id,
            agent_id as agentId,
@@ -189,6 +208,13 @@ export function verifyControlledWorkerCausalChain(
         reason: `Submission "${sub.id}" (#${sub.submissionNumber}) references producer_agent_id="${sub.producerAgentId ?? "(none)"}", expected "${expectedAgentId}".`,
       };
     }
+    if (requireExecutionIdentityHash && !producingAttempt.executionIdentitySha256) {
+      return {
+        ok: false,
+        code: "producing_attempt_execution_identity_missing",
+        reason: `Producing dispatch attempt "${producingAttempt.id}" (#${producingAttempt.attemptNumber}) for submission "${sub.id}" is missing required execution_identity_sha256.`,
+      };
+    }
     if (
       producingAttempt.executionIdentitySha256
       && sub.producerExecutionIdentitySha256 !== producingAttempt.executionIdentitySha256
@@ -260,7 +286,11 @@ export function verifyControlledWorkerCausalChain(
            claim_owner as claimOwner,
            claimed_at as claimedAt,
            delivered_at as deliveredAt,
-           consumed_at as consumedAt
+           consumed_at as consumedAt,
+           consumed_by_run_id as consumedByRunId,
+           consumed_by_attempt_number as consumedByAttemptNumber,
+           consumed_by_dispatch_idempotency_key as consumedByDispatchIdempotencyKey,
+           resulting_submission_id as resultingSubmissionId
       from continuations
      where session_id = ?
      order by created_at asc
@@ -273,6 +303,10 @@ export function verifyControlledWorkerCausalChain(
     claimedAt?: string | null;
     deliveredAt?: string | null;
     consumedAt?: string | null;
+    consumedByRunId?: string | null;
+    consumedByAttemptNumber?: number | null;
+    consumedByDispatchIdempotencyKey?: string | null;
+    resultingSubmissionId?: string | null;
   }>;
 
   if (contRows.length !== 1) {
@@ -298,24 +332,45 @@ export function verifyControlledWorkerCausalChain(
     };
   }
 
-  // Continuation delivery/claim must match the continuation mode:
-  // - next_attempt_resumed: target must be the logical runId (dispatched to a new attempt)
-  // - same_attempt_live: either claimOwner is live-worker:<workSessionId>:... (and sub2 was
-  //   produced by the exact same accepted attempt) or target is runId.
+  // O24 Section 4: Strict qualification requires exact durable continuation
+  // consumption binding (consuming run, attempt number, dispatch key, and
+  // resulting submission) rather than a generic `live-worker:` prefix.
   const contTarget = cont.target?.trim() || "";
   const contClaimOwner = cont.claimOwner?.trim() || "";
-  const referencesOriginalWorker = continuationMode === "next_attempt_resumed"
-    ? contTarget === run.id
-    : (
-        contTarget === run.id
-        || (!contTarget && contClaimOwner.startsWith(`live-worker:${workSessionId}:`) && sub2Attempt.id === sub1Attempt.id)
-      );
-  if (!referencesOriginalWorker) {
-    return {
-      ok: false,
-      code: "continuation_worker_mismatch",
-      reason: `Continuation "${cont.id}" target="${contTarget || "(none)"}", claimOwner="${contClaimOwner || "(none)"}" does not reference original worker run "${run.id}".`,
-    };
+  if (requireExactContinuationBinding) {
+    if (
+      cont.consumedByRunId !== run.id
+      || cont.consumedByAttemptNumber !== sub2Attempt.attemptNumber
+      || cont.consumedByDispatchIdempotencyKey !== sub2Attempt.id
+      || cont.resultingSubmissionId !== sub2.id
+    ) {
+      return {
+        ok: false,
+        code: "continuation_consumption_binding_invalid",
+        reason: `Continuation "${cont.id}" consumption binding (run=${cont.consumedByRunId ?? "(none)"}, att=${cont.consumedByAttemptNumber ?? "(none)"}, dispatch=${cont.consumedByDispatchIdempotencyKey ?? "(none)"}, sub=${cont.resultingSubmissionId ?? "(none)"}) does not match producing attempt "${sub2Attempt.id}" (#${sub2Attempt.attemptNumber}) and submission "${sub2.id}".`,
+      };
+    }
+    if (continuationMode === "next_attempt_resumed" && contTarget !== run.id) {
+      return {
+        ok: false,
+        code: "continuation_worker_mismatch",
+        reason: `Resumed continuation "${cont.id}" target="${contTarget || "(none)"}" does not reference original worker run "${run.id}".`,
+      };
+    }
+  } else {
+    const referencesOriginalWorker = continuationMode === "next_attempt_resumed"
+      ? contTarget === run.id
+      : (
+          contTarget === run.id
+          || (!contTarget && contClaimOwner.startsWith(`live-worker:${workSessionId}:`) && sub2Attempt.id === sub1Attempt.id)
+        );
+    if (!referencesOriginalWorker) {
+      return {
+        ok: false,
+        code: "continuation_worker_mismatch",
+        reason: `Continuation "${cont.id}" target="${contTarget || "(none)"}", claimOwner="${contClaimOwner || "(none)"}" does not reference original worker run "${run.id}".`,
+      };
+    }
   }
 
   const deliveryOrClaimIso = cont.deliveredAt ?? cont.claimedAt ?? cont.consumedAt ?? "";

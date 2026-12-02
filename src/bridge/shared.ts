@@ -731,7 +731,12 @@ export function requireWorkSessionRead(config: BridgeConfig, sessionId: string) 
   return forbidden(config.principalRole, "work-session read");
 }
 
-export async function acquireCheckoutModifyLease(config: BridgeConfig, workspaceSessionId: string, workSessionId: string, options: { takeover?: boolean } = {}) {
+export async function acquireCheckoutModifyLease(
+  config: BridgeConfig,
+  workspaceSessionId: string,
+  workSessionId: string,
+  options: { takeover?: boolean; validateBeforeAcquire?: () => string | null } = {},
+) {
   const workspace = config.workspaces.getWorkspace(workspaceSessionId);
   let canonicalRoot: string;
   try {
@@ -739,6 +744,13 @@ export async function acquireCheckoutModifyLease(config: BridgeConfig, workspace
   } catch (error) {
     return {
       content: [{ type: "text" as const, text: `Unable to resolve checkout root for ${workspaceSessionId}: ${error instanceof Error ? error.message : String(error)}` }],
+      isError: true as const,
+    };
+  }
+  const revalidationError = options.validateBeforeAcquire?.();
+  if (revalidationError) {
+    return {
+      content: [{ type: "text" as const, text: revalidationError }],
       isError: true as const,
     };
   }

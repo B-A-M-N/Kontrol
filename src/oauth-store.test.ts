@@ -202,6 +202,7 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 159, name: "mcp-events-subscription-health-and-delivery-authority" },
       { version: 160, name: "r21-recipient-authority-and-subscription-uniqueness" },
       { version: 161, name: "r23-observation-delivery-correlation" },
+      { version: 162, name: "o24-continuation-consumption-and-reconciliation" },
     ]);
   } finally {
     database.close();

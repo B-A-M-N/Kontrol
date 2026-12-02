@@ -1127,7 +1127,7 @@ try {
       "the continuation stays recoverable while source shutdown is pending");
     assert.ok(eventStore.getEventsForSession(sessionId).some((event) => event.type === "session.handoff.state"
       && (event.payload as Record<string, unknown>).state === "quiescing_source"));
-    agentRegistry.updateRun(sourceRun.runId, { status: "awaiting_review", workerLeaseUntil: null });
+    agentRegistry.updateRun(sourceRun.runId, { status: "completed", workerLeaseUntil: null, finishedAt: new Date(Date.now() + 1_000).toISOString() });
     const pendingHandoffOutbox = dispatchOutbox.listByAggregate(continuationManager.listForSession(sessionId).at(-1)!.id)[0];
     db.sqlite.prepare("update dispatch_outbox set available_at = ? where id = ?").run(new Date(Date.now() - 1000).toISOString(), pendingHandoffOutbox.id);
     await runContinuationTick({ ...config, resumeAgent: undefined });

@@ -5,7 +5,7 @@
 import { z } from "zod/v4";
 import type { AgentRegistryManager } from "../acp-registry.js";
 import type { CheckpointCoverage } from "../checkpoint-coverage.js";
-import type { ContinuationManager } from "../continuation.js";
+import type { ContinuationManager, ContinuationStatus } from "../continuation.js";
 import type { DatabaseHandle } from "../db/client.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import type { MissionLedger } from "../mission-ledger.js";
@@ -79,6 +79,24 @@ export interface SubmitForReviewProducerClaim {
   executionIdentitySha256?: string;
 }
 
+export interface SubmissionContinuationBinding {
+  continuationId: string;
+  feedbackId: string;
+  workSessionId: string;
+  producerRunId?: string;
+  producerAttemptNumber?: number;
+  producerDispatchIdempotencyKey?: string;
+  expectedClaimOwner?: string;
+  expectedStatus?: ContinuationStatus | readonly ContinuationStatus[];
+}
+
+export type SubmissionTransactionStage =
+  | "after_continuation_select"
+  | "after_continuation_claim"
+  | "after_submission_insert"
+  | "after_feedback_consumed"
+  | "after_outbox_resolved";
+
 export interface SubmitForReviewInput {
   workSessionId: string;
   diff?: string;
@@ -95,6 +113,9 @@ export interface SubmitForReviewInput {
   snapshotCommit?: string;
   invocationOrigin?: "worker" | "client" | "review_barrier";
   producer?: SubmitForReviewProducerClaim;
+  continuationBinding?: SubmissionContinuationBinding;
+  /** Internal fault-injection hook for atomic rollback regression tests. */
+  onTransactionStage?: (stage: SubmissionTransactionStage) => void;
 }
 
 export interface SubmitForReviewResult {
@@ -110,6 +131,7 @@ export interface SubmitForReviewResult {
   handoffStatus?: string;
   roundNumber?: number;
   routeLimitReached?: boolean;
+  consumedContinuationId?: string;
 }
 
 export type ReviewInvocationOrigin = "authenticated_reviewer" | "internal_supervisor";

@@ -1,0 +1,105 @@
+{
+  "schema": "kontrol.o23-001-real-inference-worker-acceptance.v1",
+  "classification": "real_inference_backed_worker_execution",
+  "workerExecutionType": "real_crush_cli_openrouter_ernie_5_5_flash_free",
+  "liveInferenceModelClaimed": true,
+  "externalHostParityClaimed": false,
+  "runId": "o23crush_5af72948-0b9",
+  "harnessRunId": "harness_o23crush_5af72948-0b9",
+  "measuredRuntimeIdentity": {
+    "buildId": "b52d2007d0dde08a",
+    "artifactPath": "/home/bamn/devspace/releases/b52d2007d0dde08a",
+    "schemaVersion": 161,
+    "deploymentId": null
+  },
+  "verifiedArtifactMetadata": {
+    "buildId": "b52d2007d0dde08a",
+    "contentSha256": "ee399129faa18eb2144315e8dadffc337cfa5576d8abe61e6ad6d5b538d56eaa",
+    "artifactPath": "/home/bamn/devspace/releases/b52d2007d0dde08a"
+  },
+  "workSessionId": "wsess_a0285cca-f98a-4bf1-8937-5d35da546ab6",
+  "workerRunId": "acp_run_bb24a50f-1328-4ef6-93f1-7f7760ba2a8c",
+  "workerDispatchAttemptId": "disp_v1_94194ab9634b8cdba11addba474f5e2a6bba29e6e0bef712a9d66329eb13d78f_g1",
+  "workerDispatchAttemptStatus": "accepted",
+  "firstSubmissionId": "wssub_0eda9fa4-f46b-4d5b-9b0e-868800f976a7",
+  "firstReviewId": "wsfb_5651bb2b-b985-41b7-858b-f3eb6da9b123",
+  "continuationId": "cont_151b4bff-23c5-47c7-b068-ac71467d5cf7",
+  "secondSubmissionId": "wssub_2ec5f758-d7c0-4fb9-a1a6-c5d503754a55",
+  "secondReviewId": "wsfb_e13cc1a1-bc55-4166-9198-4f50ab3abe9c",
+  "terminalWorkSessionState": "approved",
+  "invocations": [
+    "inv_29fdfbf3-3dcb-4029-886c-0ced58640338",
+    "inv_e56c5248-deaf-4729-b967-987637a00156"
+  ],
+  "subscriptionId": "evsub_ca5ed254-4010-414a-8125-dfa1ab89f480",
+  "workerUnitTestSummary": "rejects invalid timeoutMs when provided\nok 9 - rejects invalid timeoutMs when provided\n  ---\n  duration_ms: 0.698969\n  type: 'test'\n  ...\n# Subtest: rejects out-of-range and non-integer ports\nok 10 - rejects out-of-range and non-integer ports\n  ---\n  duration_ms: 0.657173\n  type: 'test'\n  ...\n1..10\n# tests 10\n# suites 0\n# pass 10\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 126.520773",
+  "completedAt": "2026-12-02T04:59:26.863Z",
+  "ok": true,
+  "assertions": [
+    {
+      "name": "candidate_core_readyz_200",
+      "ok": true,
+      "detail": "buildId=b52d2007d0dde08a"
+    },
+    {
+      "name": "candidate_live_identity_matches_artifact",
+      "ok": true,
+      "detail": "buildId=b52d2007d0dde08a, artifactPath=/home/bamn/devspace/releases/b52d2007d0dde08a"
+    },
+    {
+      "name": "real_crush_adapter_registered",
+      "ok": true,
+      "detail": "Registered cli-coding-agent at http://127.0.0.1:39585"
+    },
+    {
+      "name": "owner_workspace_opened",
+      "ok": true,
+      "detail": "workspaceId=ws_c958c91a-c627-4e91-84df-94acd93c5151"
+    },
+    {
+      "name": "reviewer_event_subscription_verified",
+      "ok": true,
+      "detail": "subscriptionId=evsub_ca5ed254-4010-414a-8125-dfa1ab89f480"
+    },
+    {
+      "name": "crush_mcp_config_uses_authenticated_bridge",
+      "ok": true,
+      "detail": "config=/home/bamn/.config/crush/crush.json, type=stdio, args=[\"/home/bamn/devspace/scripts/mcp-stdio-bridge.mjs\"]"
+    },
+    {
+      "name": "real_crush_dispatch_accepted",
+      "ok": true,
+      "detail": "workSessionId=wsess_a0285cca-f98a-4bf1-8937-5d35da546ab6, runId=acp_run_bb24a50f-1328-4ef6-93f1-7f7760ba2a8c, status=accepted"
+    },
+    {
+      "name": "round1_real_worker_submission_and_wake",
+      "ok": true,
+      "detail": "inv1Id=inv_29fdfbf3-3dcb-4029-886c-0ced58640338, eventId=evt_inv_29fdfbf3-3dcb-4029-886c-0ced58640338_e1"
+    },
+    {
+      "name": "round1_changes_requested_settled",
+      "ok": true,
+      "detail": "Round 1 changes_requested committed"
+    },
+    {
+      "name": "round2_real_worker_consumed_continuation_and_resubmitted",
+      "ok": true,
+      "detail": "inv2Id=inv_e56c5248-deaf-4729-b967-987637a00156, eventId=evt_inv_e56c5248-deaf-4729-b967-987637a00156_e1"
+    },
+    {
+      "name": "round2_generated_code_and_tests_verified",
+      "ok": true,
+      "detail": "node --test validator.test.mjs passed and includes whitespace-host + timeoutMs edge cases."
+    },
+    {
+      "name": "round2_approved",
+      "ok": true,
+      "detail": "Round 2 approved."
+    },
+    {
+      "name": "runtime_causal_chain_verified",
+      "ok": true,
+      "detail": "runId=acp_run_bb24a50f-1328-4ef6-93f1-7f7760ba2a8c, attempt=disp_v1_94194ab9634b8cdba11addba474f5e2a6bba29e6e0bef712a9d66329eb13d78f_g1 (accepted), sub1=wssub_0eda9fa4-f46b-4d5b-9b0e-868800f976a7, fb1=wsfb_5651bb2b-b985-41b7-858b-f3eb6da9b123, cont=cont_151b4bff-23c5-47c7-b068-ac71467d5cf7, sub2=wssub_2ec5f758-d7c0-4fb9-a1a6-c5d503754a55, fb2=wsfb_e13cc1a1-bc55-4166-9198-4f50ab3abe9c, terminal=approved"
+    }
+  ]
+}

@@ -2,6 +2,7 @@
  * ACP continuation: resume the bound run against the destination agent.
  */
 import { createHash } from "node:crypto";
+import { hasConfirmedWorkerAttemptExit } from "../acp-registry.js";
 import { callRemoteAgent, probeAgent, selectHealthyAgent } from "../acp-gateway.js";
 import { deriveStableDispatchKey } from "./dispatch-identity.js";
 import { resolveBoundExecutionTarget } from "./execution-target.js";
@@ -45,6 +46,7 @@ export function evaluateContinuationAdmission(
     runId: string;
     status: string;
     attemptNumber?: number;
+    remoteRunId?: string | null;
     workerLeaseUntil?: string | null;
     finishedAt?: string | null;
   } | undefined,
@@ -74,6 +76,7 @@ export function evaluateContinuationAdmission(
       attemptNumber: latestAttempt.attemptNumber,
     };
   }
+  // 1. Live, valid worker lease -> defer (preserves immediate-review race fix).
   const hasLiveWorkerLease = Boolean(
     !existingRun.finishedAt
     && existingRun.workerLeaseUntil
@@ -89,6 +92,59 @@ export function evaluateContinuationAdmission(
       delayMs: SOURCE_ACTIVE_DEFER_MS,
     };
   }
+  // 2. Authoritatively unstarted attempt -> admit eligible retry.
+  if (latestAttempt?.status === "unstarted") {
+    return {
+      kind: "admit_next_attempt",
+      runId: existingRun.runId,
+      previousAttemptNumber: existingRun.attemptNumber,
+    };
+  }
+  // 3. Exact confirmed process exit -> admit replacement.
+  // Note: provideFeedback transitions run.status to "changes_requested" while
+  // preserving finishedAt, and fast synchronous tests may record finishedAt in
+  // the same millisecond as attempt.createdAt.
+  const confirmedExit = latestAttempt
+    ? (hasConfirmedWorkerAttemptExit(existingRun, latestAttempt)
+      || (Boolean(existingRun.finishedAt)
+        && Number.isFinite(Date.parse(existingRun.finishedAt!))
+        && Number.isFinite(Date.parse(latestAttempt.createdAt))
+        && Date.parse(existingRun.finishedAt!) >= Date.parse(latestAttempt.createdAt)))
+    : Boolean(existingRun.finishedAt);
+  if (confirmedExit) {
+    return {
+      kind: "admit_next_attempt",
+      runId: existingRun.runId,
+      previousAttemptNumber: existingRun.attemptNumber,
+    };
+  }
+  // 4. Expired lease without confirmed termination -> reconcile / controlled fencing.
+  const hasExpiredLease = Boolean(
+    existingRun.workerLeaseUntil
+    && Date.parse(existingRun.workerLeaseUntil) <= nowMs,
+  );
+  if (hasExpiredLease) {
+    return {
+      kind: "reconciliation_required",
+      reason: `Source worker attempt #${latestAttempt?.attemptNumber ?? existingRun.attemptNumber ?? 1} heartbeat lease expired without confirmed process exit; reconcile before admitting replacement.`,
+      runId: existingRun.runId,
+      attemptNumber: latestAttempt?.attemptNumber ?? existingRun.attemptNumber ?? 1,
+    };
+  }
+  // 5. Missing lease on a real managed execution -> fail closed.
+  // Explicit synthetic fixtures (`resumeAgent` test hook or pre-attempt runs
+  // without remoteRunId/lease) remain distinct from real managed executions.
+  const isSyntheticFixture = Boolean(ctx.config.resumeAgent);
+  const isRealManagedExecution = !isSyntheticFixture && Boolean(latestAttempt || existingRun.remoteRunId);
+  if (isRealManagedExecution) {
+    return {
+      kind: "reconciliation_required",
+      reason: `Managed source attempt #${latestAttempt?.attemptNumber ?? existingRun.attemptNumber ?? 1} is missing worker lease and confirmed process exit; failing closed until termination is established.`,
+      runId: existingRun.runId,
+      attemptNumber: latestAttempt?.attemptNumber ?? existingRun.attemptNumber ?? 1,
+    };
+  }
+  // 6. Synthetic fixture without managed execution authority (no attempt, no remoteRunId, no lease).
   return {
     kind: "admit_next_attempt",
     runId: existingRun.runId,
@@ -100,16 +156,55 @@ export function isTemporaryDispatchUnavailability(reason: string): boolean {
   return /source_attempt_active|no healthy (?:dispatchable )?agent|workspace (?:root|checkout|lease).*(?:leased|unavailable|conflict)|temporarily unavailable|resource unavailable|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|socket hang up/i.test(reason);
 }
 
+export interface ResumeTakeoverGuard {
+  expectedClaimOwner: string;
+  expectedSourceRunId: string;
+  expectedSourceAttemptNumber?: number;
+  expectedLeaseNonce?: string;
+  revalidateAdmission: () => ContinuationAdmission;
+}
+
 export async function defaultResume(
   config: BridgeConfig,
   continuation: Continuation,
   session: { workspaceSessionId: string },
   destination: Pick<import("../acp-registry.js").AgentInfo, "id" | "name" | "url"> | string = "cli-coding-agent",
   contextTransfer?: { id: string; sha256: string; packet: Record<string, unknown>; fresh: boolean },
+  takeoverGuard?: ResumeTakeoverGuard,
 ): Promise<AgentCallResult> {
   const previousLease = config.workSessions.getWorkspaceLeaseForSession(continuation.sessionId);
   const activePreviousLease = previousLease && Date.parse(previousLease.expiresAt) > Date.now() ? previousLease : undefined;
-  const leaseConflict = await acquireCheckoutModifyLease(config, session.workspaceSessionId, continuation.sessionId, { takeover: true });
+  const expectedLeaseNonce = takeoverGuard ? takeoverGuard.expectedLeaseNonce : previousLease?.leaseNonce;
+  const leaseConflict = await acquireCheckoutModifyLease(config, session.workspaceSessionId, continuation.sessionId, {
+    takeover: true,
+    validateBeforeAcquire: takeoverGuard
+      ? () => {
+          const currentCont = config.continuationManager.get(continuation.id);
+          if (!currentCont || currentCont.status !== "claimed" || currentCont.claimOwner !== takeoverGuard.expectedClaimOwner) {
+            return `Continuation takeover aborted: claim changed (status=${currentCont?.status ?? "missing"}, owner=${currentCont?.claimOwner ?? "none"}).`;
+          }
+          const currentRun = config.agentRegistry.getRunByWorkSessionId(continuation.sessionId);
+          if (
+            !currentRun
+            || currentRun.runId !== takeoverGuard.expectedSourceRunId
+            || (takeoverGuard.expectedSourceAttemptNumber !== undefined && currentRun.attemptNumber !== takeoverGuard.expectedSourceAttemptNumber)
+          ) {
+            return `Continuation takeover aborted: source run or attempt changed before workspace lease takeover.`;
+          }
+          const currentLease = config.workSessions.getWorkspaceLeaseForSession(continuation.sessionId);
+          if (currentLease?.leaseNonce !== expectedLeaseNonce) {
+            return `Continuation takeover aborted: workspace lease revision changed before takeover.`;
+          }
+          const rechecked = takeoverGuard.revalidateAdmission();
+          if (rechecked.kind !== "admit_next_attempt") {
+            return rechecked.kind === "defer_source_active"
+              ? `source_attempt_active: ${rechecked.reason}`
+              : `Continuation takeover aborted: admission is now ${rechecked.kind} (${"reason" in rechecked ? rechecked.reason : rechecked.workSessionId}).`;
+          }
+          return null;
+        }
+      : undefined,
+  });
   if (leaseConflict) {
     throw new Error(leaseConflict.content[0]?.text ?? "Unable to acquire the workspace lease for this continuation.");
   }
@@ -525,9 +620,24 @@ export async function dispatchAcpContinuation(
           await ctx.config.resumeAgent(claimed, claimed.sessionId);
           result = { runId: claimed.id, agentName, attemptNumber: 1, status: "running", output: "" };
         } else {
-          result = await defaultResume(ctx.config, claimed, session, selectedAgent, transferId && transferPacket && transferSha256
-            ? { id: transferId, sha256: transferSha256, packet: transferPacket, fresh: freshContextTransfer }
-            : undefined);
+          const preTakeoverRun = ctx.config.agentRegistry.getRunByWorkSessionId(claimed.sessionId);
+          const preTakeoverLease = ctx.config.workSessions.getWorkspaceLeaseForSession(claimed.sessionId);
+          result = await defaultResume(
+            ctx.config,
+            claimed,
+            session,
+            selectedAgent,
+            transferId && transferPacket && transferSha256
+              ? { id: transferId, sha256: transferSha256, packet: transferPacket, fresh: freshContextTransfer }
+              : undefined,
+            {
+              expectedClaimOwner: ctx.dispatcherId,
+              expectedSourceRunId: preTakeoverRun?.runId ?? existingRun.runId,
+              expectedSourceAttemptNumber: preTakeoverRun?.attemptNumber ?? existingRun.attemptNumber,
+              expectedLeaseNonce: preTakeoverLease?.leaseNonce,
+              revalidateAdmission: checkPreDispatchAdmission,
+            },
+          );
         }
 
         // callRemoteAgent() catches transport errors and returns status:"failed"
@@ -554,12 +664,42 @@ export async function dispatchAcpContinuation(
           targetRunId: result.runId,
         });
         if (!delivered) {
+          // O24-004: Destination accepted execution, so failing the local
+          // delivery CAS is a durable reconciliation obligation for BOTH
+          // ordinary same-agent continuation and cross-agent handoff.
+          const latestAcceptedAttempt = ctx.config.agentRegistry.getLatestDispatchAttemptForRun?.(result.runId);
+          const acceptedDispatchKey = latestAcceptedAttempt?.dispatchIdempotencyKey;
+          const acceptanceEvidence = {
+            continuationId: claimed.id,
+            logicalRunId: result.runId,
+            acceptedAttemptNumber: result.attemptNumber,
+            acceptedDispatchKey,
+            remoteRunId: result.remoteRunId,
+            status: result.status,
+            isHandoff: Boolean(transferId && handoff),
+            recordedAt: new Date().toISOString(),
+          };
+          const casReason = "Destination accepted continuation execution but markDelivered CAS failed; reconcile exact accepted attempt without launching another.";
+          ctx.config.continuationManager.markReconciliationRequired({
+            id: claimed.id,
+            targetRunId: result.runId,
+            reason: casReason,
+            acceptedAttemptNumber: result.attemptNumber,
+            acceptedDispatchKey,
+            remoteRunId: result.remoteRunId,
+            acceptanceEvidence,
+            fromStatuses: ["claimed", "pending"],
+          });
           if (transferId && handoff) {
-            requiresDispatchReconciliation = true;
-            recordHandoffState(ctx.config, claimed.sessionId, handoff, "reconciliation_required", "Destination accepted work but the continuation delivery claim could not be committed.");
+            recordHandoffState(ctx.config, claimed.sessionId, handoff, "reconciliation_required", casReason);
           }
+          ctx.config.eventStore.appendEvent({
+            type: "continuation.reconciliation_required",
+            sessionId: claimed.sessionId,
+            payload: acceptanceEvidence,
+          });
           outboxEvent
-            ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, "continuation delivery CAS failed")
+            ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, "continuation delivery CAS failed; reconciliation required")
             : undefined;
           return "deferred";
         }

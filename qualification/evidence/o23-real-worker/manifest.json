@@ -1,0 +1,35 @@
+{
+  "schema": "kontrol.qualification-evidence-manifest.v1",
+  "series": "o23-real-worker",
+  "summary": "Real inference-backed CRUSH worker qualification evidence for candidate b52d2007d0dde08a (13/13 PASS) plus preserved historical failed runs (task-571, task-585) that exposed the MCP bridge startup race and direct live-worker continuation consumption defects.",
+  "sanitizationPolicy": "No credentials, provider authentication material, raw unrestricted agent transcripts, or ephemeral databases are stored here.",
+  "reproducibleCommand": "node --import tsx scripts/qualify-real-worker-loop.mjs --candidate releases/<build-id> --agent cli-coding-agent --json",
+  "artifacts": [
+    {
+      "id": "o23-001-real-worker-pass",
+      "path": "qualification/evidence/o23-real-worker/receipt.json",
+      "candidateBuildId": "b52d2007d0dde08a",
+      "candidateContentSha256": "ee399129faa18eb2144315e8dadffc337cfa5576d8abe61e6ad6d5b538d56eaa",
+      "schemaVersion": 161,
+      "disposition": "PASS",
+      "assertionsPassed": 13,
+      "assertionsTotal": 13,
+      "preservedUnmodified": true
+    }
+  ],
+  "historicalFailedRuns": [
+    {
+      "taskId": "task-571",
+      "disposition": "FAIL",
+      "exposedDefect": "MCP stdio bridge startup race: immediate tools/list after CRUSH initialize failed before upstream authentication and catalog discovery completed, causing CRUSH to improvise an unauthenticated direct MCP client.",
+      "remediationCommit": "bae3da0b"
+    },
+    {
+      "taskId": "task-585",
+      "disposition": "FAIL",
+      "exposedDefect": "Direct live-worker resubmission after observing changes_requested left the pending continuation unconsumed because submit_for_review only completed continuations already claimed via await_review_feedback.",
+      "remediationCommit": "ed20df30",
+      "hardenedIn": "O24-001/O24-002 (atomic continuation consumption inside canonical submission transaction)"
+    }
+  ]
+}

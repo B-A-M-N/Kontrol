@@ -1026,15 +1026,19 @@ async function main(): Promise<void> {
         insert into continuations (id, session_id, review_id, feedback_event_id, review_epoch, verdict, status, target, claim_owner, prompt_text, created_at, delivered_at, consumed_at)
         values ('c1', 'work-007', 'wrong-review', 'ev1', 1, 'changes_requested', 'completed', 'run-007', 'live-worker:work-007:w1', 'fix', ?, ?, ?)
       `).run(t(2500), t(3000), t(4000));
-      const badContReview = verifyControlledWorkerCausalChain(db.sqlite, "work-007");
+      const badContReview = verifyControlledWorkerCausalChain(db.sqlite, "work-007", { compatibilityMode: "historical_fixture" });
       assert.equal(badContReview.ok, false);
       assert.equal(badContReview.code, "continuation_review_mismatch");
 
-      // Fix continuation review -> complete valid chain PASSES!
+      // Fix continuation review -> complete valid historical fixture chain PASSES!
       db.sqlite.prepare("update continuations set review_id = 'f1' where id = 'c1'").run();
-      const validCausal = verifyControlledWorkerCausalChain(db.sqlite, "work-007");
+      const validCausal = verifyControlledWorkerCausalChain(db.sqlite, "work-007", { compatibilityMode: "historical_fixture" });
       assert.equal(validCausal.ok, true);
       assert.equal(validCausal.workerDispatchAttemptId, "att-007");
+      // Strict mode must reject the fixture lacking execution_identity_sha256!
+      const strictRejected = verifyControlledWorkerCausalChain(db.sqlite, "work-007");
+      assert.equal(strictRejected.ok, false);
+      assert.equal(strictRejected.code, "producing_attempt_execution_identity_missing");
 
       db.close();
       console.log("  [7/7] PASS: Controlled-worker causal receipt assertions enforce exact attempt/producer/continuation linkage (R23-007)");

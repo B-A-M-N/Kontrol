@@ -184,6 +184,7 @@ const migrations: Migration[] = [
   { version: 159, name: "mcp-events-subscription-health-and-delivery-authority", up: migrateMcpEventsSubscriptionHealthAndDeliveryAuthority },
   { version: 160, name: "r21-recipient-authority-and-subscription-uniqueness", up: migrateR21RecipientAuthorityAndSubscriptionUniqueness },
   { version: 161, name: "r23-observation-delivery-correlation", up: migrateR23ObservationDeliveryCorrelation },
+  { version: 162, name: "o24-continuation-consumption-and-reconciliation", up: migrateO24ContinuationConsumptionAndReconciliation },
 ];
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
@@ -3861,4 +3862,18 @@ function migrateR23ObservationDeliveryCorrelation(sqlite: Database.Database): vo
   addColumnIfMissing(sqlite, "external_execution_observations", "callback_generation", "integer");
   addColumnIfMissing(sqlite, "external_execution_observations", "delivery_id", "text");
   addColumnIfMissing(sqlite, "external_execution_observations", "delivery_attempt_id", "text");
+}
+
+// O24-001/002/004: Persist exact continuation consumption binding (producing
+// run, attempt number, dispatch key, resulting submission) and accepted-dispatch
+// reconciliation metadata on continuations.
+function migrateO24ContinuationConsumptionAndReconciliation(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "continuations", "consumed_by_run_id", "text");
+  addColumnIfMissing(sqlite, "continuations", "consumed_by_attempt_number", "integer");
+  addColumnIfMissing(sqlite, "continuations", "consumed_by_dispatch_idempotency_key", "text");
+  addColumnIfMissing(sqlite, "continuations", "resulting_submission_id", "text");
+  addColumnIfMissing(sqlite, "continuations", "reconciliation_attempt_number", "integer");
+  addColumnIfMissing(sqlite, "continuations", "reconciliation_dispatch_key", "text");
+  addColumnIfMissing(sqlite, "continuations", "reconciliation_remote_run_id", "text");
+  addColumnIfMissing(sqlite, "continuations", "reconciliation_evidence_json", "text");
 }
