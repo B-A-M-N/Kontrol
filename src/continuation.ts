@@ -100,9 +100,10 @@ export interface MarkReconciliationRequiredInput {
 export interface ResolveReconciliationInput {
   id: string;
   targetRunId: string;
-  expectedAttemptNumber?: number | null;
-  expectedDispatchKey?: string | null;
-  expectedRemoteRunId?: string | null;
+  /** O26-009: Mandatory, explicitly nullable reconciliation identity fences. */
+  expectedAttemptNumber: number | null;
+  expectedDispatchKey: string | null;
+  expectedRemoteRunId: string | null;
   outcome: "dispatched" | "retry_safe";
 }
 
@@ -434,18 +435,6 @@ export function createContinuationManager(
         isNull(continuations.claimOwner),
       ));
     }
-    // Preserve any other explicitly requested non-claimed/non-pending status only if
-    // it is not a terminal status (never downgrade completed/superseded).
-    const extraSafeStatuses = allowedStatuses.filter(
-      (s) => s !== "claimed" && s !== "pending" && s !== "completed" && s !== "superseded",
-    );
-    if (extraSafeStatuses.length > 0) {
-      branchPredicates.push(
-        extraSafeStatuses.length === 1
-          ? eq(continuations.status, extraSafeStatuses[0]!)
-          : inArray(continuations.status, extraSafeStatuses),
-      );
-    }
     if (branchPredicates.length === 0) return false;
 
     const statusPredicate = branchPredicates.length === 1
@@ -472,32 +461,22 @@ export function createContinuationManager(
   }
 
   function resolveReconciliation(input: ResolveReconciliationInput): boolean {
+    // O26-009: Always enforce all three reconciliation identity predicates
+    // using explicit null-aware comparisons.
     const predicates = [
       eq(continuations.id, input.id),
       eq(continuations.status, "reconciliation_required"),
       eq(continuations.target, input.targetRunId),
+      input.expectedAttemptNumber === null
+        ? isNull(continuations.reconciliationAttemptNumber)
+        : eq(continuations.reconciliationAttemptNumber, input.expectedAttemptNumber),
+      input.expectedDispatchKey === null
+        ? isNull(continuations.reconciliationDispatchKey)
+        : eq(continuations.reconciliationDispatchKey, input.expectedDispatchKey),
+      input.expectedRemoteRunId === null
+        ? isNull(continuations.reconciliationRemoteRunId)
+        : eq(continuations.reconciliationRemoteRunId, input.expectedRemoteRunId),
     ];
-    if (input.expectedAttemptNumber !== undefined) {
-      predicates.push(
-        input.expectedAttemptNumber === null
-          ? isNull(continuations.reconciliationAttemptNumber)
-          : eq(continuations.reconciliationAttemptNumber, input.expectedAttemptNumber),
-      );
-    }
-    if (input.expectedDispatchKey !== undefined) {
-      predicates.push(
-        input.expectedDispatchKey === null
-          ? isNull(continuations.reconciliationDispatchKey)
-          : eq(continuations.reconciliationDispatchKey, input.expectedDispatchKey),
-      );
-    }
-    if (input.expectedRemoteRunId !== undefined) {
-      predicates.push(
-        input.expectedRemoteRunId === null
-          ? isNull(continuations.reconciliationRemoteRunId)
-          : eq(continuations.reconciliationRemoteRunId, input.expectedRemoteRunId),
-      );
-    }
     const updated = database.db.update(continuations)
       .set(input.outcome === "dispatched"
         ? {

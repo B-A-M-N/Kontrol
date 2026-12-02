@@ -30,7 +30,7 @@ export const AUTHORITATIVE_EVENT_COVERAGE_MATRIX: readonly AuthoritativeEventCov
     wakesReviewer: true,
     externallySubscribable: true,
     sourceModule: "src/review-workflow/submission-service.ts",
-    durableOutboxEventType: "reviewer.invocation.dispatch",
+    durableOutboxEventType: "reviewer.invocation.ready",
     settlementOrRecoveryPath: "claim_next_review -> get_review_packet -> submit_review_verdict",
   },
   {
@@ -39,7 +39,7 @@ export const AUTHORITATIVE_EVENT_COVERAGE_MATRIX: readonly AuthoritativeEventCov
     wakesReviewer: true,
     externallySubscribable: true,
     sourceModule: "src/bridge/message-tools.ts",
-    durableOutboxEventType: "reviewer.invocation.dispatch",
+    durableOutboxEventType: "reviewer.invocation.ready",
     settlementOrRecoveryPath: "claim_next_review -> resolve_consultation -> reply-dispatcher",
   },
   {
@@ -48,7 +48,7 @@ export const AUTHORITATIVE_EVENT_COVERAGE_MATRIX: readonly AuthoritativeEventCov
     wakesReviewer: true,
     externallySubscribable: true,
     sourceModule: "src/bridge/supervisor-tools.ts",
-    durableOutboxEventType: "reviewer.invocation.dispatch",
+    durableOutboxEventType: "reviewer.invocation.ready",
     settlementOrRecoveryPath: "claim_next_review -> submit_supervisor_decision",
   },
   {
@@ -56,8 +56,8 @@ export const AUTHORITATIVE_EVENT_COVERAGE_MATRIX: readonly AuthoritativeEventCov
     classification: "action",
     wakesReviewer: false,
     externallySubscribable: true,
-    sourceModule: "src/bridge/approval-tools.ts",
-    durableOutboxEventType: "reviewer.invocation.dispatch",
+    sourceModule: "src/server.ts",
+    durableOutboxEventType: "reviewer.invocation.ready",
     settlementOrRecoveryPath: "human provide_policy_approval (never auto-approved by external reviewer)",
   },
   {
@@ -81,7 +81,7 @@ export const AUTHORITATIVE_EVENT_COVERAGE_MATRIX: readonly AuthoritativeEventCov
     eventType: "continuation.reconciliation_required",
     classification: "exception",
     wakesReviewer: false,
-    externallySubscribable: false,
+    externallySubscribable: true,
     sourceModule: "src/bridge/acp-continuation.ts",
     settlementOrRecoveryPath: "src/bridge/handoff-reconciliation.ts exact-attempt recovery",
   },
@@ -89,7 +89,7 @@ export const AUTHORITATIVE_EVENT_COVERAGE_MATRIX: readonly AuthoritativeEventCov
     eventType: "work_session.cancelled",
     classification: "lifecycle",
     wakesReviewer: false,
-    externallySubscribable: false,
+    externallySubscribable: true,
     sourceModule: "src/review-workflow/cancellation-service.ts",
     durableOutboxEventType: "work_session.cancel",
     settlementOrRecoveryPath: "remote worker cancellation confirmation -> terminal cancelled",
@@ -100,14 +100,22 @@ export const AUTHORITATIVE_EVENT_COVERAGE_MATRIX: readonly AuthoritativeEventCov
     wakesReviewer: false,
     externallySubscribable: false,
     sourceModule: "src/reviewer-invocation/replacement-materialization.ts",
-    durableOutboxEventType: "reviewer.invocation.dispatch",
+    durableOutboxEventType: "reviewer.invocation.ready",
     settlementOrRecoveryPath: "fence prior enrollment/routeEpoch -> materialize replacement invocation",
+  },
+  {
+    eventType: "reviewer.invocation.blocked",
+    classification: "exception",
+    wakesReviewer: false,
+    externallySubscribable: true,
+    sourceModule: "src/reviewer-invocation/broker.ts",
+    settlementOrRecoveryPath: "operator/enrollment remediation -> re-dispatch",
   },
   {
     eventType: "reviewer.invocation.expired",
     classification: "exception",
     wakesReviewer: false,
-    externallySubscribable: false,
+    externallySubscribable: true,
     sourceModule: "src/reviewer-invocation/recovery.ts",
     settlementOrRecoveryPath: "watchdog expiry -> operator or re-invocation recovery",
   },
@@ -115,7 +123,7 @@ export const AUTHORITATIVE_EVENT_COVERAGE_MATRIX: readonly AuthoritativeEventCov
     eventType: "work_session.completed",
     classification: "lifecycle",
     wakesReviewer: false,
-    externallySubscribable: false,
+    externallySubscribable: true,
     sourceModule: "src/review-workflow/feedback-service.ts",
     settlementOrRecoveryPath: "terminal state (approved/rejected)",
   },
@@ -137,9 +145,11 @@ export interface InvocationActivationStages {
   invocationId: string;
   /** Stage 1: Kontrol committed a durable invocation obligation. */
   eventEmitted: boolean;
+  /** Pull-mode availability (distinct from outbound push transport acceptance). */
+  scheduledPullAvailable: boolean;
   /** Stage 2: Outbound callback/notification endpoint returned HTTP 2xx / accepted. */
   transportAccepted: boolean;
-  /** Stage 3: A directExecutionTrigger provider returned an externalExecutionId. */
+  /** Stage 3: A verified directExecutionTrigger provider returned a qualifying execution receipt. */
   providerExecutionAccepted: boolean;
   /** Stage 4: An authenticated reviewer acquired the exact invocation claim. */
   reviewerClaimed: boolean;
@@ -153,22 +163,36 @@ export function projectInvocationActivationStages(input: {
   attempts?: readonly ReviewerDispatchAttempt[];
   recipientDeliveriesAccepted?: number;
   adapterCapabilities?: Pick<ReviewerProviderCapabilities, "directExecutionTrigger">;
+  /** O26-002: Must come from authoritative readiness/promotion evidence; defaults to false. */
+  providerContractVerified?: boolean;
 }): InvocationActivationStages {
   const { invocation, attempts = [], recipientDeliveriesAccepted = 0, adapterCapabilities } = input;
+  const isPullTransport = invocation.transport === "scheduled_pull" || invocation.transport === "manual";
+  const scheduledPullAvailable = isPullTransport;
+  const acceptedAttemptWithExecutionId = attempts.find((a) => a.state === "accepted" && Boolean(a.externalExecutionId));
   const hasAcceptedAttempt = attempts.some((a) => a.state === "accepted");
-  const transportAccepted = Boolean(
+  const hasHttp2xxReceipt = Boolean(
+    invocation.deliveryReceipt?.httpStatus !== undefined
+    && invocation.deliveryReceipt.httpStatus >= 200
+    && invocation.deliveryReceipt.httpStatus < 300,
+  );
+  // O26-002: Separate pull availability from outbound transport acceptance.
+  const transportAccepted = !isPullTransport && Boolean(
     hasAcceptedAttempt
     || recipientDeliveriesAccepted > 0
-    || invocation.dispatchedAt
-    || invocation.acceptedAt
-    || invocation.deliveryReceipt?.httpStatus !== undefined && invocation.deliveryReceipt.httpStatus >= 200 && invocation.deliveryReceipt.httpStatus < 300,
+    || hasHttp2xxReceipt
+    || invocation.acceptedAt,
   );
   const externalExecutionId =
-    invocation.externalExecutionId
+    acceptedAttemptWithExecutionId?.externalExecutionId
     ?? invocation.deliveryReceipt?.externalExecutionId
-    ?? attempts.find((a) => a.state === "accepted" && a.externalExecutionId)?.externalExecutionId;
-  // Notification-only adapters (directExecutionTrigger === false) NEVER establish provider execution acceptance.
-  const canConfirmExecution = adapterCapabilities ? adapterCapabilities.directExecutionTrigger : true;
+    ?? invocation.externalExecutionId;
+  // O26-002: Fail closed when adapterCapabilities or providerContractVerified is missing.
+  const hasQualifyingReceipt = Boolean(acceptedAttemptWithExecutionId || (hasHttp2xxReceipt && invocation.deliveryReceipt?.externalExecutionId));
+  const canConfirmExecution =
+    adapterCapabilities?.directExecutionTrigger === true
+    && input.providerContractVerified === true
+    && hasQualifyingReceipt;
   const providerExecutionAccepted = Boolean(canConfirmExecution && externalExecutionId);
   const reviewerClaimed = Boolean(
     invocation.pickedUpAt
@@ -181,6 +205,7 @@ export function projectInvocationActivationStages(input: {
   return {
     invocationId: invocation.id,
     eventEmitted: true,
+    scheduledPullAvailable,
     transportAccepted,
     providerExecutionAccepted,
     reviewerClaimed,

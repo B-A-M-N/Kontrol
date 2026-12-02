@@ -257,19 +257,38 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           )
         : undefined;
 
-      // O25-003: Derive continuation consumption obligation from authoritative
-      // work-session state inside the canonical transaction, never from a
-      // caller-provided boolean.
+      // O25-003 & O26-010: Derive continuation consumption obligation from
+      // authoritative managed work-session state and applicable changes_requested
+      // feedback INDEPENDENTLY of whether the continuation row exists. A missing
+      // required continuation must fail closed as a reconciliation/conflict error,
+      // never become permission to submit.
       const isManagedOrigin =
         input.invocationOrigin === "worker"
         || input.invocationOrigin === "review_barrier"
         || (input.invocationOrigin !== "client" && Boolean(correlatedRun || producerAttempt));
-      const hasOutstandingChangesRequested = Boolean(
-        outstandingContinuation
-        && latestFeedback?.verdict === "changes_requested"
-        && (!latestFeedback.consumedAt || txSession.status === "changes_requested" || txSession.status === "resuming"),
+      const feedbackAlreadyCompleted = Boolean(
+        latestFeedback?.verdict === "changes_requested"
+        && sessionContinuations.some((c) => c.reviewId === latestFeedback.id && c.status === "completed"),
       );
-      const continuationObligationRequired = Boolean(isManagedOrigin && hasOutstandingChangesRequested);
+      const hasActiveChangesRequestedFeedback = Boolean(
+        latestFeedback?.verdict === "changes_requested"
+        && (!latestFeedback.consumedAt || txSession.status === "changes_requested" || txSession.status === "resuming")
+        && !feedbackAlreadyCompleted,
+      );
+      const continuationObligationRequired = Boolean(
+        isManagedOrigin
+        && hasActiveChangesRequestedFeedback
+        && Boolean(continuationManager),
+      );
+
+      // O26-010: Missing required continuation record -> explicit reconciliation/conflict error.
+      if (continuationObligationRequired && !outstandingContinuation) {
+        throw new WorkflowError(
+          `Managed resubmission for feedback "${latestFeedback!.id}" requires an active continuation record, but none exists; reconciliation required.`,
+          "conflict",
+          409,
+        );
+      }
 
       // O24-001, O24-002 & O25-003: Validate continuation binding BEFORE persisting
       // the submission so any missing required binding, authority, status,

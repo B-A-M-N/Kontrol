@@ -340,13 +340,23 @@ export type ReviewerEventType =
   | "review.requested"
   | "reviewer.consultation.requested"
   | "supervisor.decision.requested"
-  | "approval.attention_required";
+  | "approval.attention_required"
+  | "reviewer.invocation.blocked"
+  | "reviewer.invocation.expired"
+  | "continuation.reconciliation_required"
+  | "work_session.completed"
+  | "work_session.cancelled";
 
 export const SUPPORTED_REVIEWER_EVENT_TYPES: readonly ReviewerEventType[] = [
   "review.requested",
   "reviewer.consultation.requested",
   "supervisor.decision.requested",
   "approval.attention_required",
+  "reviewer.invocation.blocked",
+  "reviewer.invocation.expired",
+  "continuation.reconciliation_required",
+  "work_session.completed",
+  "work_session.cancelled",
 ] as const;
 
 export type SubscriptionHealthState = "healthy" | "degraded" | "cooldown" | "quarantined";

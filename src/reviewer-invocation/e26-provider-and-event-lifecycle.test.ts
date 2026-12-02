@@ -111,17 +111,37 @@ describe("E26 Provider Trigger Contracts, Event Lifecycle & External Tool Surfac
         state: "dispatched",
         externalExecutionId: "slack-ts-1234",
         dispatchedAt: new Date().toISOString(),
+        deliveryReceipt: { transport: "https_webhook", attemptedAt: new Date().toISOString(), httpStatus: 200, externalExecutionId: "slack-ts-1234" },
       }),
       adapterCapabilities: slackCaps,
+      providerContractVerified: true,
     });
     assert.equal(sSlack.transportAccepted, true);
     assert.equal(sSlack.providerExecutionAccepted, false, "Slack notification must NEVER imply autonomous provider execution");
 
-    // Stage 3 -> 4 -> 5 progression for directExecutionTrigger adapter
+    // Stage 3 -> 4 -> 5 progression for verified directExecutionTrigger adapter with qualifying receipt
     const directCaps = providerAdapterRegistry.get("generic_webhook")!.capabilities;
-    const s3 = projectInvocationActivationStages({
-      invocation: makeInvocation({ state: "accepted", externalExecutionId: "exec-42", acceptedAt: new Date().toISOString() }),
+    const s3Unverified = projectInvocationActivationStages({
+      invocation: makeInvocation({
+        state: "accepted",
+        externalExecutionId: "exec-42",
+        acceptedAt: new Date().toISOString(),
+        deliveryReceipt: { transport: "https_webhook", attemptedAt: new Date().toISOString(), httpStatus: 200, externalExecutionId: "exec-42" },
+      }),
       adapterCapabilities: directCaps,
+      providerContractVerified: false,
+    });
+    assert.equal(s3Unverified.providerExecutionAccepted, false, "unverified provider contract must not claim providerExecutionAccepted");
+
+    const s3 = projectInvocationActivationStages({
+      invocation: makeInvocation({
+        state: "accepted",
+        externalExecutionId: "exec-42",
+        acceptedAt: new Date().toISOString(),
+        deliveryReceipt: { transport: "https_webhook", attemptedAt: new Date().toISOString(), httpStatus: 200, externalExecutionId: "exec-42" },
+      }),
+      adapterCapabilities: directCaps,
+      providerContractVerified: true,
     });
     assert.equal(s3.providerExecutionAccepted, true);
     assert.equal(s3.reviewerClaimed, false);
@@ -132,25 +152,35 @@ describe("E26 Provider Trigger Contracts, Event Lifecycle & External Tool Surfac
         state: "settled",
         externalExecutionId: "exec-42",
         acceptedAt: new Date().toISOString(),
+        deliveryReceipt: { transport: "https_webhook", attemptedAt: new Date().toISOString(), httpStatus: 200, externalExecutionId: "exec-42" },
         pickedUpAt: new Date().toISOString(),
         claimGeneration: 1,
         claimedByEnrollmentId: "enr_1",
         settledAt: new Date().toISOString(),
       }),
       adapterCapabilities: directCaps,
+      providerContractVerified: true,
     });
     assert.equal(s5.reviewerClaimed, true);
     assert.equal(s5.reviewerSettled, true);
   });
 
-  it("E26-003 & E26-005: authoritative event coverage matrix & MCP Events catalog preserve action/lifecycle/exception boundaries", () => {
-    // All 4 external attention events exist in both catalog and coverage matrix
-    assert.equal(MCP_REVIEWER_EVENT_CATALOG.length, 4);
+  it("E26-003 & E26-005 & O26-004: authoritative event coverage matrix & MCP Events catalog preserve action/lifecycle/exception boundaries", () => {
+    // All 9 external events exist (4 action + 3 exception + 2 lifecycle)
+    assert.equal(MCP_REVIEWER_EVENT_CATALOG.length, 9);
     const approvalEntry = MCP_REVIEWER_EVENT_CATALOG.find((e) => e.eventType === "approval.attention_required")!;
     assert.equal(approvalEntry.classification, "action");
     assert.equal(approvalEntry.wakesReviewer, false, "human approval attention must NEVER wake autonomous reviewer");
 
+    for (const entry of MCP_REVIEWER_EVENT_CATALOG) {
+      if (entry.classification === "lifecycle" || entry.classification === "exception") {
+        assert.equal(entry.wakesReviewer, false, `catalog passive/exception event ${entry.eventType} must not auto-wake reviewer`);
+      }
+    }
     for (const entry of AUTHORITATIVE_EVENT_COVERAGE_MATRIX) {
+      if (entry.durableOutboxEventType) {
+        assert.notEqual(entry.durableOutboxEventType, "reviewer.invocation.dispatch", "O26-003: outbox event is reviewer.invocation.ready");
+      }
       if (entry.classification === "lifecycle" || entry.classification === "exception") {
         assert.equal(entry.wakesReviewer, false, `passive/exception event ${entry.eventType} must not auto-wake reviewer`);
       }

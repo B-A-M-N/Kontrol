@@ -148,6 +148,41 @@ export const MCP_REVIEWER_EVENT_CATALOG: readonly EventCatalogEntry[] = [
     description: "Human policy approval is pending; notification only (never grants approval).",
     payloadFields: ["eventId", "invocationId", "workSessionId", "routeEpoch", "workspaceId"],
   },
+  {
+    eventType: "reviewer.invocation.blocked",
+    classification: "exception",
+    wakesReviewer: false,
+    description: "Reviewer invocation is durably blocked (auth, capability, or confirmation); observation only.",
+    payloadFields: ["eventId", "invocationId", "workSessionId", "routeEpoch", "workspaceId", "blockerCode"],
+  },
+  {
+    eventType: "reviewer.invocation.expired",
+    classification: "exception",
+    wakesReviewer: false,
+    description: "Reviewer invocation expired before settlement; observation only.",
+    payloadFields: ["eventId", "invocationId", "workSessionId", "routeEpoch", "workspaceId"],
+  },
+  {
+    eventType: "continuation.reconciliation_required",
+    classification: "exception",
+    wakesReviewer: false,
+    description: "Worker continuation requires exact-attempt reconciliation before resuming; observation only.",
+    payloadFields: ["eventId", "continuationId", "workSessionId", "runId", "workspaceId"],
+  },
+  {
+    eventType: "work_session.completed",
+    classification: "lifecycle",
+    wakesReviewer: false,
+    description: "Work session reached a terminal approved/rejected outcome; passive lifecycle notification.",
+    payloadFields: ["eventId", "workSessionId", "status", "workspaceId"],
+  },
+  {
+    eventType: "work_session.cancelled",
+    classification: "lifecycle",
+    wakesReviewer: false,
+    description: "Work session reached confirmed terminal cancellation; passive lifecycle notification.",
+    payloadFields: ["eventId", "workSessionId", "status", "workspaceId"],
+  },
 ] as const;
 
 function parseFilter(raw: string): ReviewerEventSubscription["filter"] {

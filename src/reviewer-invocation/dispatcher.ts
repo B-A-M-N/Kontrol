@@ -80,6 +80,8 @@ export function createReviewerInvocationDispatcher(deps: {
    * broker — supplied only by an authoritative qualification harness,
    * never from remote request data. Production leaves this undefined. */
   qualificationMode?: boolean;
+  /** O26-005: Current runtime build identity for promotion subject binding. */
+  currentBuildId?: string;
 }): ReviewerInvocationDispatcher {
   const clock: DispatcherClock = deps.clock ?? {
     now: () => new Date(),
@@ -220,6 +222,7 @@ export function createReviewerInvocationDispatcher(deps: {
     dispatchOutbox: deps.outbox,
     eventStore: deps.eventStore,
     resolveCredentialGeneration: (refId) => transportCredentials.getReference(refId)?.generation,
+    ...(deps.currentBuildId ? { currentBuildId: deps.currentBuildId } : {}),
     clock: () => clock.now(),
     qualificationMode: deps.qualificationMode === true ? true : undefined,
     transports: {

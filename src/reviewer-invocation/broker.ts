@@ -16,8 +16,8 @@ import type { DatabaseHandle } from "../db/client.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import type { EventStore } from "../event-log.js";
 import type { ReviewerInvocationStore } from "./invocation-store.js";
-import { providerAdapterRegistry } from "./providers/registry.js";
-import { resolveInstallationReadiness } from "./providers/installation-readiness.js";
+import { evaluateWorkflowRoutingCapability, providerAdapterRegistry } from "./providers/registry.js";
+import { resolveInstallationConfigIdentity, resolveInstallationReadiness } from "./providers/installation-readiness.js";
 import { runRecoverableWatchdogSweep } from "./recovery.js";
 import type { ReviewerTransportAdapter, TransportDispatchOutcome } from "./transports.js";
 import {
@@ -89,6 +89,8 @@ export function createAuthorizedInvocationDispatcher(deps: {
   eventStore?: Pick<EventStore, "appendEvent">;
   transports?: Partial<Record<ReviewerTransport, ReviewerTransportAdapter>>;
   resolveCredentialGeneration?: (credentialRefId: string) => number | undefined;
+  /** O26-005: Measured runtime build identity for promotion subject binding. */
+  currentBuildId?: string;
   clock?: () => Date;
 }): AuthorizedInvocationDispatcher {
   const broker = createReviewerInvocationBroker(deps);
@@ -102,6 +104,8 @@ export function createReviewerInvocationBroker(deps: {
   eventStore?: Pick<EventStore, "appendEvent">;
   transports?: Partial<Record<ReviewerTransport, ReviewerTransportAdapter>>;
   resolveCredentialGeneration?: (credentialRefId: string) => number | undefined;
+  /** O26-005: Measured runtime build identity for promotion subject binding. */
+  currentBuildId?: string;
   clock?: () => Date;
   /**
    * K18-007/K19-003: execution-trigger admission is FAIL-CLOSED by default —
@@ -196,36 +200,67 @@ export function createReviewerInvocationBroker(deps: {
       };
     }
     const capabilities = adapter.capabilities;
-    const evidence = adapter.capabilityEvidence();
+    const execAuth = resolveWebhookExecutionAuthorization(deps.db, invocation.enrollmentId);
+
+    // O26-001: Wire capability-aware routing directly into production broker
+    // admission. If an installation explicitly requires autonomous execution
+    // triggering (`executionAuthorization: true`) or attaches a scheduled-pull
+    // adapter to an event-push webhook, evaluateWorkflowRoutingCapability fails
+    // closed without silent provider substitution.
+    if (execAuth || (invocation.invocationMode === "event_push" && capabilities.scheduledPull)) {
+      const capCheck = evaluateWorkflowRoutingCapability({
+        providerAdapterId: adapterId,
+        requiredCapability: "autonomous_execution_trigger",
+        // Contract/installation promotion is enforced immediately below via
+        // resolveInstallationReadiness; check structural adapter capability here.
+        providerContractVerified: true,
+        installationConfigured: true,
+      });
+      if (!capCheck.admissible) {
+        return {
+          ok: false,
+          code: capCheck.blockerCode ?? "provider_capability_mismatch",
+          reason: capCheck.reason ?? `Provider "${adapterId}" cannot satisfy required autonomous execution capability.`,
+        };
+      }
+    }
+
     // K20-003: a generic metadata notification webhook is NOT an
     // execution-trigger webhook. Only an adapter that explicitly declares
     // `directExecutionTrigger` and is EXPLICITLY authorized for execution
     // (durable `executionAuthorization` in its transport config) may start
     // external execution; metadata-only webhooks follow the notification path.
     if (adapterId === "generic_webhook") {
-      const execAuth = resolveWebhookExecutionAuthorization(deps.db, invocation.enrollmentId);
       if (!execAuth) {
         return { ok: true };
       }
     }
     // Notification-only and scheduled-pull adapters never required a
-    // provider-native execution contract: their scope IS notification or
-    // pull, and the authenticated MCP return path carries the authority.
+    // provider-native execution contract when used for notification/pull scope.
     if (!capabilities.directExecutionTrigger) {
       return { ok: true };
     }
-    // K20-R2: production execution admission consumes the ONE authoritative
-    // installation-readiness projection — adapter installed, config active,
-    // implementation-level contract verified, a binding passing receipt, and
-    // an unexpired operator promotion bound to the CURRENT config revision /
-    // credential generation / candidate build. Static adapter booleans are
-    // consumed INSIDE the projection, never as a separate admission gate.
+    // K20-R2 & O26-005: production execution admission consumes the ONE
+    // authoritative installation-readiness projection with actual measured
+    // build identity and current credential generation bound fail-closed.
     if (deps.db && invocation.enrollmentId) {
       const cfgId = resolveEnrollmentTransportConfigId(deps.db, invocation.enrollmentId);
       if (cfgId) {
+        const cfgIdentity = resolveInstallationConfigIdentity(deps.db.sqlite, cfgId);
+        const currentCredentialGeneration = cfgIdentity?.credentialRefId && deps.resolveCredentialGeneration
+          ? deps.resolveCredentialGeneration(cfgIdentity.credentialRefId)
+          : undefined;
+        const effectiveBuildId = deps.currentBuildId ?? process.env.KONTROL_EXPECTED_BUILD_ID ?? process.env.KONTROL_BUILD_ID;
+        const requireIdentityBinding = Boolean(
+          deps.currentBuildId !== undefined
+          || deps.resolveCredentialGeneration !== undefined,
+        );
         const readiness = resolveInstallationReadiness(deps.db.sqlite, {
           providerAdapterId: adapterId,
           transportConfigId: cfgId,
+          currentBuildId: effectiveBuildId,
+          currentCredentialGeneration,
+          requireIdentityBinding,
         });
         if (!readiness.operationallyQualified) {
           return {

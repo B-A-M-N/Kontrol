@@ -73,12 +73,24 @@ function expectedReconciliationFence(continuation: Continuation): {
   };
 }
 
+class RunCasRollbackError extends Error {
+  constructor() {
+    super("Logical run CAS failed during atomic recovery; rolling back projection updates.");
+    this.name = "RunCasRollbackError";
+  }
+}
+
 /**
- * O25-004: Atomic post-lookup / post-verification recovery commit.
- * Reloads authoritative session, run, continuation, attempt, and handoff state
- * inside a single SQLite transaction. Always persists exact attempt evidence
- * (Operation A), then applies logical run & continuation projection updates
- * (Operation B) ONLY if every lifecycle, generation, and handoff fence holds.
+ * O25-004, O26-007 & O26-008: Atomic post-lookup / post-verification recovery commit.
+ *
+ * Step 1 (Operation A): Persist exact attempt evidence independently so it
+ * survives any downstream projection CAS failure.
+ * Step 2 (Operation B): Inside a single SQLite transaction, reload authoritative
+ * attempt, session, run, continuation, and handoff state; derive the recovery
+ * decision from the RELOADED authoritative attempt disposition (O26-007 — a
+ * delayed `unstarted` lookup can NEVER override an already-accepted attempt);
+ * verify the `updateRunIfCurrent` CAS return value and roll back continuation
+ * and handoff mutations if it fails (O26-008).
  */
 function commitAtomicRecovery(
   ctx: DispatchContext,
@@ -90,152 +102,216 @@ function commitAtomicRecovery(
     toAgentId: string;
   },
 ): boolean {
-  return runAtomic(ctx, () => {
-    const currentAttempt = ctx.config.agentRegistry.getDispatchAttemptByIdempotencyKey(identity.dispatchIdempotencyKey);
-
-    // Operation A: Persist exact attempt evidence unconditionally when the
-    // dispatch-attempt row matches exact (runId, attemptNumber, agentId).
-    if (
-      currentAttempt
-      && currentAttempt.runId === identity.runId
-      && currentAttempt.attemptNumber === identity.attemptNumber
-      && (!currentAttempt.agentId || !identity.agentId || currentAttempt.agentId === identity.agentId)
-    ) {
-      if (receipt.status === "unstarted") {
-        if (currentAttempt.status === "uncertain" || currentAttempt.status === "dispatching") {
-          ctx.config.agentRegistry.updateDispatchAttempt(identity.dispatchIdempotencyKey, {
-            status: "unstarted",
-          });
-        }
-      } else if (receipt.status === "accepted" && receipt.remoteRunId) {
-        if (
-          currentAttempt.status === "uncertain"
-          || currentAttempt.status === "dispatching"
-          || currentAttempt.status === "accepted"
-        ) {
-          ctx.config.agentRegistry.updateDispatchAttempt(identity.dispatchIdempotencyKey, {
-            status: "accepted",
-            remoteRunId: receipt.remoteRunId,
-            ...(receipt.executionIdentityJson && receipt.executionIdentitySha256 ? {
-              executionIdentityJson: receipt.executionIdentityJson,
-              executionIdentitySha256: receipt.executionIdentitySha256,
-              executionIdentitySource: receipt.executionIdentitySource ?? "peer_replay",
-            } : {}),
-          });
-        }
+  // Operation A: Persist exact attempt evidence unconditionally when the
+  // dispatch-attempt row matches exact (runId, attemptNumber, agentId).
+  // Kept outside the projection rollback boundary so recorded execution
+  // evidence is never lost if Operation B rolls back.
+  const preAttempt = ctx.config.agentRegistry.getDispatchAttemptByIdempotencyKey(identity.dispatchIdempotencyKey);
+  if (
+    preAttempt
+    && preAttempt.runId === identity.runId
+    && preAttempt.attemptNumber === identity.attemptNumber
+    && (!preAttempt.agentId || !identity.agentId || preAttempt.agentId === identity.agentId)
+  ) {
+    if (receipt.status === "unstarted") {
+      if (preAttempt.status === "uncertain" || preAttempt.status === "dispatching") {
+        ctx.config.agentRegistry.updateDispatchAttempt(identity.dispatchIdempotencyKey, {
+          status: "unstarted",
+        });
+      }
+    } else if (receipt.status === "accepted" && receipt.remoteRunId) {
+      if (
+        preAttempt.status === "uncertain"
+        || preAttempt.status === "dispatching"
+        || preAttempt.status === "accepted"
+      ) {
+        ctx.config.agentRegistry.updateDispatchAttempt(identity.dispatchIdempotencyKey, {
+          status: "accepted",
+          remoteRunId: receipt.remoteRunId,
+          ...(receipt.executionIdentityJson && receipt.executionIdentitySha256 ? {
+            executionIdentityJson: receipt.executionIdentityJson,
+            executionIdentitySha256: receipt.executionIdentitySha256,
+            executionIdentitySource: receipt.executionIdentitySource ?? "peer_replay",
+          } : {}),
+        });
       }
     }
+  }
 
-    // Reload all authoritative projection state after any awaited network I/O.
-    const currentSession = ctx.config.workSessions.get(identity.workSessionId);
-    const currentRun = ctx.config.agentRegistry.getRun(identity.runId);
-    const currentContinuation = ctx.config.continuationManager.get(identity.continuationId);
-    if (!currentSession || !currentRun || !currentContinuation) return false;
-    if (TERMINAL_OR_BLOCKED_SESSION_STATUSES.has(currentSession.status)) return false;
-    if (NON_RESURRECTABLE_RUN_STATUSES.has(currentRun.status)) return false;
-
-    // Execution-generation fence: never regress a run whose attempt advanced.
-    if (currentRun.attemptNumber !== identity.attemptNumber) return false;
-
-    // Continuation state & exact reconciliation-identity fence.
-    if (
-      currentContinuation.status !== "reconciliation_required"
-      || currentContinuation.target !== identity.runId
-      || (currentContinuation.reconciliationAttemptNumber ?? null) !== identity.expectedAttemptNumber
-      || (currentContinuation.reconciliationDispatchKey ?? null) !== identity.expectedDispatchKey
-      || (currentContinuation.reconciliationRemoteRunId ?? null) !== identity.expectedRemoteRunId
-    ) {
-      return false;
-    }
-
-    // Handoff destination fence: reject if a newer handoff superseded destination.
-    if (handoffContext) {
-      const currentHandoff = latestHandoff(ctx.config, identity.workSessionId);
-      const currentPayload = currentHandoff?.payload as Record<string, unknown> | undefined;
+  try {
+    return runAtomic(ctx, () => {
+      // O26-007: Reload authoritative attempt state AFTER evidence persistence
+      // and derive the recovery decision from the authoritative disposition.
+      const authoritativeAttempt = ctx.config.agentRegistry.getDispatchAttemptByIdempotencyKey(identity.dispatchIdempotencyKey);
       if (
-        !currentHandoff
-        || currentPayload?.transferId !== handoffContext.transferId
-        || currentPayload?.toAgentId !== handoffContext.toAgentId
+        !authoritativeAttempt
+        || authoritativeAttempt.runId !== identity.runId
+        || authoritativeAttempt.attemptNumber !== identity.attemptNumber
       ) {
         return false;
       }
-    }
 
-    const outcome: "dispatched" | "retry_safe" = receipt.status === "accepted" ? "dispatched" : "retry_safe";
-    if (outcome === "dispatched" && !receipt.remoteRunId) return false;
+      // Contradictory observation check: if lookup returned `unstarted` while
+      // the authoritative attempt is already accepted/running/completed, NEVER
+      // authorize `retry_safe`; record both observations and stay fenced.
+      if (
+        receipt.status === "unstarted"
+        && (ACCEPTED_ATTEMPT_STATUSES.has(authoritativeAttempt.status) || Boolean(authoritativeAttempt.remoteRunId))
+      ) {
+        ctx.config.eventStore.appendEvent({
+          type: "continuation.reconciliation_conflict",
+          sessionId: identity.workSessionId,
+          payload: {
+            continuationId: identity.continuationId,
+            runId: identity.runId,
+            attemptNumber: identity.attemptNumber,
+            dispatchIdempotencyKey: identity.dispatchIdempotencyKey,
+            authoritativeAttemptStatus: authoritativeAttempt.status,
+            authoritativeRemoteRunId: authoritativeAttempt.remoteRunId ?? null,
+            incomingLookupStatus: receipt.status,
+            reason: "Delayed unstarted lookup contradicted an already-started/accepted authoritative attempt; retry blocked.",
+          },
+        });
+        return false;
+      }
 
-    // Operation B: Fenced continuation transition FIRST so a failed fence never
-    // mutates the logical run or appends a duplicate event.
-    const resolved = ctx.config.continuationManager.resolveReconciliation({
-      id: identity.continuationId,
-      targetRunId: identity.runId,
-      expectedAttemptNumber: identity.expectedAttemptNumber,
-      expectedDispatchKey: identity.expectedDispatchKey,
-      expectedRemoteRunId: identity.expectedRemoteRunId,
-      outcome,
-    });
-    if (!resolved) return false;
+      // Reload all authoritative projection state after any awaited network I/O.
+      const currentSession = ctx.config.workSessions.get(identity.workSessionId);
+      const currentRun = ctx.config.agentRegistry.getRun(identity.runId);
+      const currentContinuation = ctx.config.continuationManager.get(identity.continuationId);
+      if (!currentSession || !currentRun || !currentContinuation) return false;
+      if (TERMINAL_OR_BLOCKED_SESSION_STATUSES.has(currentSession.status)) return false;
+      if (NON_RESURRECTABLE_RUN_STATUSES.has(currentRun.status)) return false;
 
-    if (outcome === "retry_safe") {
+      // Execution-generation fence: never regress a run whose attempt advanced.
+      if (currentRun.attemptNumber !== identity.attemptNumber) return false;
+
+      // Continuation state & exact reconciliation-identity fence.
+      if (
+        currentContinuation.status !== "reconciliation_required"
+        || currentContinuation.target !== identity.runId
+        || (currentContinuation.reconciliationAttemptNumber ?? null) !== identity.expectedAttemptNumber
+        || (currentContinuation.reconciliationDispatchKey ?? null) !== identity.expectedDispatchKey
+        || (currentContinuation.reconciliationRemoteRunId ?? null) !== identity.expectedRemoteRunId
+      ) {
+        return false;
+      }
+
+      // Handoff destination fence: reject if a newer handoff superseded destination.
       if (handoffContext) {
-        recordHandoffState(
+        const currentHandoff = latestHandoff(ctx.config, identity.workSessionId);
+        const currentPayload = currentHandoff?.payload as Record<string, unknown> | undefined;
+        if (
+          !currentHandoff
+          || currentPayload?.transferId !== handoffContext.transferId
+          || currentPayload?.toAgentId !== handoffContext.toAgentId
+        ) {
+          return false;
+        }
+      }
+
+      // Derive outcome strictly from the revalidated authoritative attempt disposition.
+      let outcome: "dispatched" | "retry_safe";
+      let effectiveRemoteRunId: string | undefined;
+      if (
+        receipt.status === "accepted"
+        && ACCEPTED_ATTEMPT_STATUSES.has(authoritativeAttempt.status)
+        && Boolean(authoritativeAttempt.remoteRunId)
+      ) {
+        outcome = "dispatched";
+        effectiveRemoteRunId = authoritativeAttempt.remoteRunId!;
+      } else if (
+        receipt.status === "unstarted"
+        && (authoritativeAttempt.status === "unstarted" || (authoritativeAttempt.status === "rejected" && !authoritativeAttempt.remoteRunId))
+      ) {
+        outcome = "retry_safe";
+      } else {
+        return false;
+      }
+
+      // Operation B: Fenced continuation transition FIRST so a failed fence never
+      // mutates the logical run or appends a duplicate event.
+      const resolved = ctx.config.continuationManager.resolveReconciliation({
+        id: identity.continuationId,
+        targetRunId: identity.runId,
+        expectedAttemptNumber: identity.expectedAttemptNumber,
+        expectedDispatchKey: identity.expectedDispatchKey,
+        expectedRemoteRunId: identity.expectedRemoteRunId,
+        outcome,
+      });
+      if (!resolved) return false;
+
+      if (outcome === "retry_safe") {
+        if (handoffContext) {
+          recordHandoffState(
+            ctx.config,
+            identity.workSessionId,
+            handoffContext.handoff,
+            "retry_safe",
+            "The destination adapter confirmed this attempt never started; a fresh attempt is safe.",
+          );
+        }
+        return true;
+      }
+
+      const remoteRunId = effectiveRemoteRunId!;
+      const nextRunStatus = currentRun.status === "awaiting_review" ? "awaiting_review" : "running";
+      // O26-008: Inspect updateRunIfCurrent return value; roll back continuation
+      // and handoff projection mutations on a failed logical run CAS.
+      const runUpdated = ctx.config.agentRegistry.updateRunIfCurrent(
+        currentRun.runId,
+        { status: currentRun.status, attemptNumber: identity.attemptNumber },
+        {
+          status: nextRunStatus,
+          remoteRunId,
+          attemptNumber: identity.attemptNumber,
+          lastHeartbeatAt: new Date().toISOString(),
+          finishedAt: undefined,
+          errorMessage: undefined,
+        },
+      );
+      if (!runUpdated) {
+        throw new RunCasRollbackError();
+      }
+
+      if (handoffContext) {
+        const handoffPayload = handoffContext.handoff.payload as Record<string, unknown>;
+        recordHandoffState(ctx.config, identity.workSessionId, handoffContext.handoff, "destination_ready");
+        recordHandoffState(ctx.config, identity.workSessionId, handoffContext.handoff, "committed");
+        const latestTransferContext = ctx.config.eventStore.getLatestEventForSession(
+          identity.workSessionId,
+          "session.handoff.context",
+          { field: "transferId", value: handoffContext.transferId },
+        );
+        markTransferredFeedbackConsumed(
           ctx.config,
           identity.workSessionId,
-          handoffContext.handoff,
-          "retry_safe",
-          "The destination adapter confirmed this attempt never started; a fresh attempt is safe.",
+          (latestTransferContext?.payload as { contextTransferPacket?: unknown } | undefined)?.contextTransferPacket
+            ?? handoffPayload.contextTransferPacket,
         );
       }
+
+      ctx.config.eventStore.appendEvent({
+        type: "continuation.delivered",
+        sessionId: identity.workSessionId,
+        payload: {
+          continuationId: identity.continuationId,
+          runId: identity.runId,
+          remoteRunId,
+          attemptNumber: identity.attemptNumber,
+          dispatchIdempotencyKey: identity.dispatchIdempotencyKey,
+          ...(identity.agentId ? { agentId: identity.agentId } : {}),
+          reconciled: true,
+        },
+      });
       return true;
-    }
-
-    const remoteRunId = receipt.remoteRunId!;
-    const nextRunStatus = currentRun.status === "awaiting_review" ? "awaiting_review" : "running";
-    ctx.config.agentRegistry.updateRunIfCurrent(
-      currentRun.runId,
-      { status: currentRun.status, attemptNumber: identity.attemptNumber },
-      {
-        status: nextRunStatus,
-        remoteRunId,
-        attemptNumber: identity.attemptNumber,
-        lastHeartbeatAt: new Date().toISOString(),
-        finishedAt: undefined,
-        errorMessage: undefined,
-      },
-    );
-
-    if (handoffContext) {
-      const handoffPayload = handoffContext.handoff.payload as Record<string, unknown>;
-      recordHandoffState(ctx.config, identity.workSessionId, handoffContext.handoff, "destination_ready");
-      recordHandoffState(ctx.config, identity.workSessionId, handoffContext.handoff, "committed");
-      const latestTransferContext = ctx.config.eventStore.getLatestEventForSession(
-        identity.workSessionId,
-        "session.handoff.context",
-        { field: "transferId", value: handoffContext.transferId },
-      );
-      markTransferredFeedbackConsumed(
-        ctx.config,
-        identity.workSessionId,
-        (latestTransferContext?.payload as { contextTransferPacket?: unknown } | undefined)?.contextTransferPacket
-          ?? handoffPayload.contextTransferPacket,
-      );
-    }
-
-    ctx.config.eventStore.appendEvent({
-      type: "continuation.delivered",
-      sessionId: identity.workSessionId,
-      payload: {
-        continuationId: identity.continuationId,
-        runId: identity.runId,
-        remoteRunId,
-        attemptNumber: identity.attemptNumber,
-        dispatchIdempotencyKey: identity.dispatchIdempotencyKey,
-        ...(identity.agentId ? { agentId: identity.agentId } : {}),
-        reconciled: true,
-      },
     });
-    return true;
-  });
+  } catch (error) {
+    if (error instanceof RunCasRollbackError) {
+      return false;
+    }
+    throw error;
+  }
 }
 
 /** Handoff & ordinary continuation reconciliation: quiesce sources and reconcile durable state. */

@@ -252,6 +252,12 @@ export function resolveInstallationReadiness(
     currentBuildId?: string;
     /** Current credential generation; promotion invalidates on rotation. */
     currentCredentialGeneration?: number | null;
+    /**
+     * O26-005: When true (production dispatch admission), fail closed if
+     * required build or credential generation identity is unavailable rather
+     * than treating `undefined` as matching.
+     */
+    requireIdentityBinding?: boolean;
     now?: Date;
   },
 ): InstallationReadinessProjection {
@@ -311,10 +317,17 @@ export function resolveInstallationReadiness(
     const promotionNotExpired = !promotion.expiresAt || Date.parse(promotion.expiresAt) > now.getTime();
     const receiptNotExpired = !promotion.receiptExpiresAt || Date.parse(promotion.receiptExpiresAt) > now.getTime();
     const revisionUnchanged = identity !== undefined && identity.revision === promotion.transportConfigRevision;
+    const strict = input.requireIdentityBinding === true;
     const credentialUnchanged = promotion.credentialGeneration === null
-      || input.currentCredentialGeneration === undefined
-      || promotion.credentialGeneration === input.currentCredentialGeneration;
-    const buildUnchanged = !input.currentBuildId || !promotion.buildId || promotion.buildId === input.currentBuildId;
+      ? true
+      : input.currentCredentialGeneration === undefined
+        ? !strict
+        : promotion.credentialGeneration === input.currentCredentialGeneration;
+    const buildUnchanged = !promotion.buildId
+      ? !strict
+      : !input.currentBuildId
+        ? !strict
+        : promotion.buildId === input.currentBuildId;
     promotionValid = promotionNotExpired && receiptNotExpired && revisionUnchanged && credentialUnchanged && buildUnchanged;
     if (!promotionValid) {
       promotionDriftReason = !promotionNotExpired
@@ -324,8 +337,12 @@ export function resolveInstallationReadiness(
           : !revisionUnchanged
             ? "transport config revision changed since promotion"
             : !credentialUnchanged
-              ? "credential generation rotated since promotion"
-              : "candidate build changed since promotion";
+              ? (input.currentCredentialGeneration === undefined
+                  ? "current credential generation unavailable for promoted installation"
+                  : "credential generation rotated since promotion")
+              : (!input.currentBuildId
+                  ? "current build identity unavailable for promoted installation"
+                  : "candidate build changed since promotion");
     }
     promotionBinding = {
       transportConfigRevision: promotion.transportConfigRevision ?? "",
