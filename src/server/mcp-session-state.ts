@@ -63,6 +63,17 @@ export interface McpSessionState {
   approvalCorrelationId?: string;
   /** Durable work session that authenticated this worker transport, if any. */
   workSessionId?: string;
+  /** Bound worker-attempt authority captured at session initialization (never stores raw signed token). */
+  workerSessionBinding?: {
+    workSessionId: string;
+    workspaceSessionId?: string;
+    runId?: string;
+    attemptNumber?: number;
+    agentId?: string;
+    dispatchIdempotencyKey?: string;
+    executionIdentitySha256?: string;
+    workspaceLeaseNonce?: string;
+  };
   createdAt: number;
   /** Any request/stream activity, including protocol heartbeats and SSE. */
   lastTransportActivityAt: number;

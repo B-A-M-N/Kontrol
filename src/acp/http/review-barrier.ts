@@ -161,13 +161,46 @@ export function makeReviewBarrier(ctx: AcpContext) {
           payload: { runId, resumable: true, reason: "worker exited after submitting review" },
         });
         break;
-      case "changes_requested":
+      case "changes_requested": {
+        // If the exiting attempt is the exact attempt that already produced
+        // session.latestSubmission (i.e. the reviewer requested changes while
+        // this attempt was still finishing its turn), do NOT auto-submit its
+        // unchanged tree as a new submission. Mark the attempt finished and
+        // emit worker.attempt.exited so the continuation dispatcher wakes up
+        // and admits the next attempt cleanly.
+        const exitingRun = agentRegistry.getRun(runId);
+        const exitingAttemptNumber = exitingRun?.attemptNumber;
+        const latestSub = session.latestSubmission;
+        const exitingProducedReviewedSubmission = Boolean(
+          latestSub
+          && latestSub.producerRunId === runId
+          && (exitingAttemptNumber === undefined || latestSub.producerAttemptNumber === exitingAttemptNumber),
+        );
+        if (exitingProducedReviewedSubmission) {
+          agentRegistry.updateRun(runId, {
+            status: "changes_requested",
+            finishedAt: new Date().toISOString(),
+            workerLeaseUntil: null,
+          });
+          eventStore?.appendEvent({
+            type: "worker.attempt.exited",
+            sessionId: workSessionId,
+            payload: {
+              runId,
+              attemptNumber: exitingAttemptNumber,
+              resumable: true,
+              reason: "source worker exited after changes were requested",
+            },
+          });
+          break;
+        }
         // Native ACP continuations also return as bounded turns. Capture their
         // new exact snapshot before leaving changes_requested; otherwise a
         // successful Hermes correction can never re-enter verification.
         if (await submitReviewBarrierForCompletedTurn(runId, workSessionId)) break;
-        agentRegistry.updateRun(runId, { status: "changes_requested", finishedAt: new Date().toISOString() });
+        agentRegistry.updateRun(runId, { status: "changes_requested", finishedAt: new Date().toISOString(), workerLeaseUntil: null });
         break;
+      }
       case "in_progress":
       case "resuming":
         // Native ACP agents are supervised from the outside: when a turn ends,

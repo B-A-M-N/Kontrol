@@ -178,53 +178,132 @@ export function validateLiveWorkerControlClaims(
   return true;
 }
 
+export type WorkerAuthenticationRejectionCode =
+  | "worker_token_invalid"
+  | "worker_token_expired"
+  | "worker_attempt_superseded"
+  | "worker_lease_lost"
+  | "worker_scope_mismatch";
+
+export type WorkerAuthenticationResult =
+  | { kind: "absent" }
+  | { kind: "authenticated"; claims: WorkerTokenClaims }
+  | { kind: "rejected"; code: WorkerAuthenticationRejectionCode };
+
+export interface WorkerMcpSessionBinding {
+  workSessionId: string;
+  workspaceSessionId?: string;
+  runId?: string;
+  attemptNumber?: number;
+  agentId?: string;
+  dispatchIdempotencyKey?: string;
+  executionIdentitySha256?: string;
+  workspaceLeaseNonce?: string;
+}
+
+export function buildWorkerMcpSessionBinding(claims: WorkerTokenClaims): WorkerMcpSessionBinding {
+  const leaseNonce = (claims as WorkerTokenClaims & { workspaceLeaseNonce?: string }).workspaceLeaseNonce;
+  return {
+    workSessionId: claims.workSessionId,
+    ...(claims.workspaceSessionId ? { workspaceSessionId: claims.workspaceSessionId } : {}),
+    ...(claims.runId ? { runId: claims.runId } : {}),
+    ...(typeof claims.attemptNumber === "number" ? { attemptNumber: claims.attemptNumber } : {}),
+    ...(claims.agentId ? { agentId: claims.agentId } : {}),
+    ...(claims.dispatchIdempotencyKey ? { dispatchIdempotencyKey: claims.dispatchIdempotencyKey } : {}),
+    ...(claims.executionIdentitySha256 ? { executionIdentitySha256: claims.executionIdentitySha256 } : {}),
+    ...(leaseNonce ? { workspaceLeaseNonce: leaseNonce } : {}),
+  };
+}
+
+export function workerSessionBindingMatches(
+  expected: WorkerMcpSessionBinding | undefined,
+  actual: WorkerMcpSessionBinding | undefined,
+): boolean {
+  if (!expected || !actual) return false;
+  return expected.workSessionId === actual.workSessionId
+    && expected.workspaceSessionId === actual.workspaceSessionId
+    && expected.runId === actual.runId
+    && expected.attemptNumber === actual.attemptNumber
+    && expected.agentId === actual.agentId
+    && expected.dispatchIdempotencyKey === actual.dispatchIdempotencyKey
+    && expected.executionIdentitySha256 === actual.executionIdentitySha256
+    && expected.workspaceLeaseNonce === actual.workspaceLeaseNonce;
+}
+
 /** Central live validation for v2 attempt-bound general worker tokens.
  * Enforces non-terminal work session, current logical run, exact current
  * attemptNumber + agentId + dispatchIdempotencyKey, and exact verified
  * executionIdentitySha256 when carried by the token. Stale/superseded v2
  * tokens fail closed and cease to authenticate as a worker. */
-export function validateLiveWorkerAttemptClaims(
+export function classifyLiveWorkerAttemptClaims(
   claims: WorkerTokenClaims,
   deps: Pick<McpHttpDeps, "workSessions" | "agentRegistry">,
-): boolean {
+): { ok: true } | { ok: false; code: WorkerAuthenticationRejectionCode } {
   const isV2 = claims.tokenVersion === 2
     || (typeof claims.attemptNumber === "number" && typeof claims.agentId === "string");
-  if (!isV2) return true;
+  if (!isV2) return { ok: true };
   if (!claims.runId || !Number.isSafeInteger(claims.attemptNumber) || (claims.attemptNumber ?? 0) < 1 || !claims.agentId) {
-    return false;
+    return { ok: false, code: "worker_token_invalid" };
   }
   const session = deps.workSessions?.get?.(claims.workSessionId);
-  if (!session) return false;
-  if (claims.workspaceSessionId && session.workspaceSessionId !== claims.workspaceSessionId) return false;
-  if (WORKER_CONTROL_TERMINAL_SESSION_STATUSES.has(session.status)) return false;
+  if (!session) return { ok: false, code: "worker_attempt_superseded" };
+  if (claims.workspaceSessionId && session.workspaceSessionId !== claims.workspaceSessionId) {
+    return { ok: false, code: "worker_scope_mismatch" };
+  }
+  if (WORKER_CONTROL_TERMINAL_SESSION_STATUSES.has(session.status)) {
+    return { ok: false, code: "worker_attempt_superseded" };
+  }
 
   if (claims.workspaceLeaseNonce) {
     const lease = deps.workSessions?.getWorkspaceLeaseForSession?.(claims.workSessionId);
-    if (!lease || lease.leaseNonce !== claims.workspaceLeaseNonce) return false;
+    if (!lease || lease.leaseNonce !== claims.workspaceLeaseNonce) {
+      return { ok: false, code: "worker_lease_lost" };
+    }
     const leaseExpiresMs = Date.parse(lease.expiresAt);
-    if (!Number.isFinite(leaseExpiresMs) || leaseExpiresMs <= Date.now()) return false;
+    if (!Number.isFinite(leaseExpiresMs) || leaseExpiresMs <= Date.now()) {
+      return { ok: false, code: "worker_lease_lost" };
+    }
   }
 
   const run = deps.agentRegistry?.getRun?.(claims.runId);
-  if (!run || run.workSessionId !== claims.workSessionId) return false;
-  if (WORKER_CONTROL_TERMINAL_RUN_STATUSES.has(run.status)) return false;
-  if (run.attemptNumber !== claims.attemptNumber) return false;
+  if (!run || run.workSessionId !== claims.workSessionId) {
+    return { ok: false, code: "worker_scope_mismatch" };
+  }
+  if (WORKER_CONTROL_TERMINAL_RUN_STATUSES.has(run.status)) {
+    return { ok: false, code: "worker_attempt_superseded" };
+  }
+  if (run.attemptNumber !== claims.attemptNumber) {
+    return { ok: false, code: "worker_attempt_superseded" };
+  }
 
   const latestAttempt = deps.agentRegistry?.getLatestDispatchAttemptForRun?.(claims.runId);
-  if (!latestAttempt) return false;
-  if (latestAttempt.attemptNumber !== claims.attemptNumber) return false;
-  if (latestAttempt.agentId !== claims.agentId) return false;
-  if (latestAttempt.status !== "accepted" && latestAttempt.status !== "dispatching") return false;
+  if (!latestAttempt) return { ok: false, code: "worker_attempt_superseded" };
+  if (latestAttempt.attemptNumber !== claims.attemptNumber) {
+    return { ok: false, code: "worker_attempt_superseded" };
+  }
+  if (latestAttempt.agentId !== claims.agentId) {
+    return { ok: false, code: "worker_scope_mismatch" };
+  }
+  if (latestAttempt.status !== "accepted" && latestAttempt.status !== "dispatching") {
+    return { ok: false, code: "worker_attempt_superseded" };
+  }
   if (claims.dispatchIdempotencyKey && latestAttempt.dispatchIdempotencyKey !== claims.dispatchIdempotencyKey) {
-    return false;
+    return { ok: false, code: "worker_attempt_superseded" };
   }
   if (claims.executionIdentitySha256) {
     const verifiedIdentity = verifyExecutionIdentity(latestAttempt);
     if (!verifiedIdentity.ok || verifiedIdentity.identitySha256 !== claims.executionIdentitySha256) {
-      return false;
+      return { ok: false, code: "worker_attempt_superseded" };
     }
   }
-  return true;
+  return { ok: true };
+}
+
+export function validateLiveWorkerAttemptClaims(
+  claims: WorkerTokenClaims,
+  deps: Pick<McpHttpDeps, "workSessions" | "agentRegistry">,
+): boolean {
+  return classifyLiveWorkerAttemptClaims(claims, deps).ok;
 }
 
 /** A presented native-worker-control credential is valid only while its
@@ -242,6 +321,7 @@ export function hasValidWorkerControlScope(token: string | undefined, secret: st
 export function authenticatedConnection(req: Request, deps: McpHttpDeps, requestId?: string): {
   context: ConnectionContext;
   workerClaims?: WorkerTokenClaims;
+  workerAuth: WorkerAuthenticationResult;
 } {
   const { config } = deps;
   const peer = req.peerPrincipal;
@@ -287,35 +367,51 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
         clientCapabilities: capabilities,
         ...(nativeSurfaceCapability ? { nativeSurfaceCapability } : {}),
       },
+      workerAuth: { kind: "absent" },
     };
   }
 
   let workerClaims: WorkerTokenClaims | undefined;
-  const workerToken = req.header("x-kontrol-worker-token");
-  if (workerToken && config.acpAgentSecret) {
-    try {
-      workerClaims = verifyWorkerToken(workerToken, config.acpAgentSecret);
-    } catch (error) {
-      logEvent(config.logging, "warn", "worker_token_rejected", {
-        requestId,
-        reason: error instanceof Error ? error.message : String(error),
-        ...requestLogFields(req, config),
-      });
+  let workerAuth: WorkerAuthenticationResult = { kind: "absent" };
+  const workerToken = req.header("x-kontrol-worker-token")?.trim();
+  if (workerToken) {
+    if (!config.acpAgentSecret) {
+      workerAuth = { kind: "rejected", code: "worker_token_invalid" };
+    } else {
+      try {
+        workerClaims = verifyWorkerToken(workerToken, config.acpAgentSecret);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        logEvent(config.logging, "warn", "worker_token_rejected", {
+          requestId,
+          reason,
+          ...requestLogFields(req, config),
+        });
+        workerAuth = {
+          kind: "rejected",
+          code: /expired/i.test(reason) ? "worker_token_expired" : "worker_token_invalid",
+        };
+      }
     }
   }
   const ptyCredential = ptyReviewCredential(req, deps);
-  if (workerClaims?.agentPtyReview && !ptyCredential) workerClaims = undefined;
+  if (workerClaims?.agentPtyReview && !ptyCredential) {
+    workerClaims = undefined;
+    workerAuth = { kind: "rejected", code: "worker_scope_mismatch" };
+  }
   if (ptyCredential) workerClaims = ptyCredential.claims;
   // Enforce live attempt-bound authority for v2 general worker tokens centrally
   // (excluding narrow workerControl/PTY credentials which have their own gates).
   if (workerClaims && !workerClaims.workerControl && !workerClaims.agentPtyReview) {
-    if (!validateLiveWorkerAttemptClaims(workerClaims, deps)) {
+    const liveValidation = classifyLiveWorkerAttemptClaims(workerClaims, deps);
+    if (!liveValidation.ok) {
       logEvent(config.logging, "warn", "worker_attempt_token_fenced", {
         requestId,
         workSessionId: workerClaims.workSessionId,
         runId: workerClaims.runId,
         attemptNumber: workerClaims.attemptNumber,
         agentId: workerClaims.agentId,
+        rejectionCode: liveValidation.code,
         ...requestLogFields(req, config),
       });
       // K-150-008: the authoritative fence receipt is a durable event, not the
@@ -334,6 +430,7 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
         principalId: workerClaims.agentId,
         operation: "worker_attempt_token_validation",
         rejectionCode: "worker_attempt_token_fenced",
+        workerRejectionCode: liveValidation.code,
         probeCorrelationId,
         requestId,
         observedAt: new Date().toISOString(),
@@ -354,10 +451,11 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
         });
       }
       workerClaims = undefined;
+      workerAuth = { kind: "rejected", code: liveValidation.code };
     }
   }
   // Native-worker question channel: signed ACP/PTY binding, narrow tool set.
-  const workerControlToken = req.header("x-kontrol-worker-token");
+  const workerControlToken = workerToken;
   type VerifiedWorkerControlClaims = WorkerTokenClaims & { workerControl: NonNullable<WorkerTokenClaims["workerControl"]> };
   let workerControlClaims: VerifiedWorkerControlClaims | undefined;
   if (workerControlToken && config.acpAgentSecret) {
@@ -371,10 +469,16 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
       } else {
         // Stale/superseded attempt token must never fall through as a generic worker.
         if (workerClaims?.workerControl) workerClaims = undefined;
+        workerAuth = { kind: "rejected", code: "worker_attempt_superseded" };
       }
     } catch {
-      // Invalid/expired worker-control credentials continue through normal auth.
+      // Non-worker-control tokens fail verification here; general worker auth above governs them.
     }
+  }
+  if (workerClaims) {
+    workerAuth = { kind: "authenticated", claims: workerClaims };
+  } else if (workerToken && workerAuth.kind === "absent") {
+    workerAuth = { kind: "rejected", code: "worker_token_invalid" };
   }
   // K-WAKE-R2-005: Authenticate dedicated external reviewer bearer credential (`Bearer krv_...`)
   // BEFORE falling back to generic reviewer/OAuth paths. Works on hosts without custom headers
@@ -765,7 +869,7 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     ...(authenticatedParticipant ? { authenticatedParticipant } : {}),
     ...(participantAuthError ? { participantAuthError } : {}),
   };
-  return { context, workerClaims };
+  return { context, workerClaims, workerAuth };
 }
 
 export function isLoopbackAddress(address: string | undefined): boolean {

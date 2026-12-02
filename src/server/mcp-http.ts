@@ -67,7 +67,15 @@ import type { McpHttpDeps } from "./request-context.js";
 import { maybeHandleMcpEventsRpc } from "./mcp-events-handler.js";
 import { EXTERNAL_REVIEWER_TOKEN_PREFIX, ExternalReviewerEnrollmentStore } from "../reviewer-invocation/enrollment-store.js";
 import { externalCorrelation, qualificationCaptureId, requestAdmissionTimeout } from "./request-context.js";
-import { authenticatedConnection, hasValidWorkerControlScope, isLoopbackAddress, presentsPtyReviewScope, ptyReviewCredential } from "./session-authority.js";
+import {
+  authenticatedConnection,
+  buildWorkerMcpSessionBinding,
+  hasValidWorkerControlScope,
+  isLoopbackAddress,
+  presentsPtyReviewScope,
+  ptyReviewCredential,
+  workerSessionBindingMatches,
+} from "./session-authority.js";
 import { catalogRefreshStats, clearStandaloneSseDelivery, rearmCatalogRefreshDelivery, responseChunkBytes, sendCatalogRefreshPulse } from "./stream-lifecycle.js";
 import { type CatalogRefreshPhase, modernCatalogAcknowledgementMap, modernCatalogMap, modernEventBus } from "./stream-lifecycle.js";
 import { handleModernMcpHttpRequest } from "./stateless-handler.js";
@@ -844,7 +852,53 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
         // reviewer session must only be resumed by the exact enrollment,
         // generation, credential generation, principal, and connector used at
         // initialization. Revocation or credential rotation fences the session.
-        const requestAuthContext = authenticatedConnection(req, deps, requestId).context;
+        const {
+          context: requestAuthContext,
+          workerClaims: requestWorkerClaims,
+          workerAuth: requestWorkerAuth,
+        } = authenticatedConnection(req, deps, requestId);
+        if (requestWorkerAuth.kind === "rejected") {
+          logEvent(config.logging, "warn", "mcp_session_worker_token_rejected", {
+            requestId,
+            sessionIdPrefix: sessionIdPrefix(sessionId),
+            rejectionCode: requestWorkerAuth.code,
+          });
+          if (sessionState?.authSource === "worker_token") {
+            finalizeMcpSession(sessionId, "client_closed", { evictionReason: requestWorkerAuth.code });
+            sendJsonRpcError(
+              res,
+              403,
+              -32001,
+              `MCP session worker authorization has been superseded (${requestWorkerAuth.code}); initialize a fresh session`,
+            );
+            return;
+          }
+          sendJsonRpcError(res, 401, -32001, `Unauthorized: worker credential rejected (${requestWorkerAuth.code}).`);
+          return;
+        }
+        if (sessionState?.authSource === "worker_token") {
+          const workerBindingMatches = requestWorkerAuth.kind === "authenticated"
+            && Boolean(requestWorkerClaims)
+            && workerSessionBindingMatches(
+              sessionState.workerSessionBinding,
+              buildWorkerMcpSessionBinding(requestWorkerAuth.claims),
+            );
+          if (!workerBindingMatches) {
+            logEvent(config.logging, "warn", "mcp_session_worker_authorization_stale", {
+              requestId,
+              sessionIdPrefix: sessionIdPrefix(sessionId),
+              expectedWorkSessionId: sessionState.workerSessionBinding?.workSessionId ?? sessionState.workSessionId,
+              actualWorkSessionId: requestWorkerClaims?.workSessionId,
+              expectedRunId: sessionState.workerSessionBinding?.runId,
+              actualRunId: requestWorkerClaims?.runId,
+              expectedAttemptNumber: sessionState.workerSessionBinding?.attemptNumber,
+              actualAttemptNumber: requestWorkerClaims?.attemptNumber,
+            });
+            finalizeMcpSession(sessionId, "client_closed", { evictionReason: "worker_authorization_superseded" });
+            sendJsonRpcError(res, 403, -32001, "MCP session worker authorization has been superseded; initialize a fresh session");
+            return;
+          }
+        }
         if (sessionState?.authSource === "external_reviewer_token") {
           const enrollmentMatches =
             requestAuthContext.authSource === "external_reviewer_token"
@@ -1012,7 +1066,25 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           return;
         }
       } else if (initializeRequest) {
-        const { context: connectionContext } = authenticatedConnection(req, deps, requestId);
+        const {
+          context: connectionContext,
+          workerClaims: initWorkerClaims,
+          workerAuth: initWorkerAuth,
+        } = authenticatedConnection(req, deps, requestId);
+        if (initWorkerAuth.kind === "rejected") {
+          logEvent(config.logging, "warn", "mcp_initialize_worker_token_rejected", {
+            requestId,
+            rejectionCode: initWorkerAuth.code,
+          });
+          sendJsonRpcError(
+            res,
+            401,
+            -32001,
+            `Unauthorized: worker credential rejected (${initWorkerAuth.code}).`,
+            (req.body as { id?: unknown } | undefined)?.id ?? null,
+          );
+          return;
+        }
         if (connectionContext.participantAuthError === "conflicting_auth_headers") {
           sendJsonRpcError(
             res,
@@ -1135,6 +1207,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 trustedOwnerContextId: connectionContext.trustedOwnerContextId,
                 approvalCorrelationId: connectionContext.reviewerContextId,
                 workSessionId: connectionContext.workSessionId,
+                ...(initWorkerClaims ? { workerSessionBinding: buildWorkerMcpSessionBinding(initWorkerClaims) } : {}),
                 ...(connectionContext.webuiProvider ? { webuiProvider: connectionContext.webuiProvider } : {}),
                 ...(connectionContext.connectorIdentity ? { connectorIdentity: connectionContext.connectorIdentity } : {}),
                 ...(connectionContext.externalEnrollmentId ? { externalEnrollmentId: connectionContext.externalEnrollmentId } : {}),

@@ -559,10 +559,16 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
     // Defect #1: a worker CRASH while the review is still open must not emit the
     // terminal agent.run.failed — the WebUI would drop a resumable session. That
     // case is handled below with the non-terminal worker.attempt.failed event.
+    const currentSessionForCrash = sessionId !== undefined ? workSessions.get(sessionId) : undefined;
+    const changesRequestedSourceExit = Boolean(
+      currentSessionForCrash?.status === "changes_requested"
+      && currentSessionForCrash.latestSubmission?.producerRunId === run.runId
+      && (run.attemptNumber === undefined || currentSessionForCrash.latestSubmission.producerAttemptNumber === run.attemptNumber),
+    );
     const awaitingReviewCrash =
       (body.type === "failed" || body.type === "exited") &&
       sessionId !== undefined &&
-      workSessions.get(sessionId)?.status === "awaiting_review";
+      (currentSessionForCrash?.status === "awaiting_review" || changesRequestedSourceExit);
     const workflowHandledCancellation =
       body.type === "cancelled" &&
       sessionId !== undefined &&
@@ -701,14 +707,13 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
         attemptNumber: run.attemptNumber ?? 1,
       });
       const errorMessage = failureEvidence.reason ?? "worker process exited";
-      if (session && session.status === "awaiting_review") {
-        // Worker died after submitting but before the reviewer responded. Keep
-        // the durable review OPEN (resumable): mark the attempt detached and do
-        // NOT mark the session terminal — the reviewer can still approve/reject.
-        // Emit the NON-terminal worker.attempt.failed (not agent.run.failed) so
-        // the WebUI keeps watching the resumable session (defect #1).
+      if (session && (session.status === "awaiting_review" || changesRequestedSourceExit)) {
+        // Worker died after submitting (either while awaiting review or while
+        // finishing after changes_requested). Keep the durable review OPEN
+        // (resumable): mark the attempt detached and do NOT mark the session
+        // terminal — the continuation dispatcher can resume attempt N+1.
         agentRegistry.updateRun(run.runId, {
-          status: "awaiting_review",
+          status: session.status === "changes_requested" ? "changes_requested" : "awaiting_review",
           finishedAt: new Date().toISOString(),
           workerLeaseUntil: null,
         });

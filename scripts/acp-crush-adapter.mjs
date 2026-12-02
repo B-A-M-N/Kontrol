@@ -440,9 +440,30 @@ async function handleRunRequest(req, res, body) {
     }
   }
 
-  // Idempotent reject on duplicate work session
+  // Idempotent reject on duplicate work session or active predecessor attempt
   if (workSessionId && activeBySession.has(workSessionId)) {
     const existing = activeBySession.get(workSessionId);
+    const sameDispatchKey = Boolean(dispatchKey && existing.dispatchIdempotencyKey === dispatchKey);
+    if (!sameDispatchKey) {
+      // A new continuation attempt arrived while the predecessor attempt is
+      // still active. Because this request has not been registered in
+      // dispatchReceipts and has not spawned any child process, it is
+      // authoritatively unstarted.
+      return writeJson(res, 409, {
+        error: {
+          code: "source_attempt_active",
+          message: "A prior worker attempt is still active for this work session",
+        },
+        work_session_id: workSessionId,
+        active_remote_run_id: existing.remoteRunId,
+        active_attempt_number: existing.attemptNumber,
+        active_dispatch_idempotency_key: existing.dispatchIdempotencyKey,
+        authoritatively_unstarted: true,
+        run_id: existing.remoteRunId,
+        remote_run_id: existing.remoteRunId,
+        dispatch_idempotency_key: existing.dispatchIdempotencyKey,
+      });
+    }
     return writeJson(res, 409, {
       error: { code: "duplicate_session", message: "A worker is already running for this work session" },
       run_id: existing.remoteRunId,

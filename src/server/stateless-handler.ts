@@ -68,11 +68,23 @@ export async function handleModernMcpHttpRequest(
     res.status(401).json({ error: "unauthorized" });
     return;
   }
-  const { context: connectionContext, workerClaims } = authenticatedConnection(
+  const { context: connectionContext, workerClaims, workerAuth } = authenticatedConnection(
     req,
     deps,
     res.locals.requestId as string | undefined,
   );
+  if (workerAuth.kind === "rejected") {
+    res.status(401).json({
+      jsonrpc: "2.0",
+      id: (req.body as { id?: unknown } | undefined)?.id ?? null,
+      error: {
+        code: -32001,
+        message: `Unauthorized: worker credential rejected (${workerAuth.code}).`,
+        data: { code: workerAuth.code },
+      },
+    });
+    return;
+  }
   if (connectionContext.participantAuthError === "conflicting_auth_headers") {
     res.status(403).json({
       jsonrpc: "2.0",

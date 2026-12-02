@@ -60,6 +60,12 @@ export async function callRemoteAgent(
   let run: ReturnType<GatewayConfig["agentRegistry"]["createRun"]>;
   let attemptNumber = 1;
   let expectedDispatchStatus = "created";
+  let previousRunSnapshot: {
+    status: string;
+    attemptNumber: number;
+    finishedAt?: string | null;
+    errorMessage?: string | null;
+  } | undefined;
   if (params.existingRunId) {
     const existing = config.agentRegistry.getRun(params.existingRunId);
     if (!existing) {
@@ -69,6 +75,12 @@ export async function callRemoteAgent(
       throw new Error(`Cannot resume non-resumable run ${existing.runId}: ${existing.status}`);
     }
     run = existing;
+    previousRunSnapshot = {
+      status: existing.status,
+      attemptNumber: existing.attemptNumber ?? 1,
+      finishedAt: existing.finishedAt,
+      errorMessage: existing.errorMessage,
+    };
     const priorAttempt = params.dispatchIdempotencyKey
       ? config.agentRegistry.getDispatchAttemptByIdempotencyKey(params.dispatchIdempotencyKey)
       : undefined;
@@ -356,6 +368,7 @@ export async function callRemoteAgent(
             remoteRunId,
             attemptNumber,
             lastHeartbeatAt: new Date().toISOString(),
+            workerLeaseUntil: new Date(Date.now() + 30_000).toISOString(),
           },
         );
         if (!updated) {
@@ -485,6 +498,28 @@ export async function callRemoteAgent(
     };
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
+    if (error instanceof AcpDispatchError && error.errorCode === "source_attempt_active") {
+      config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, {
+        status: "unstarted",
+      });
+      if (previousRunSnapshot) {
+        config.agentRegistry.updateRun(run.runId, {
+          status: previousRunSnapshot.status,
+          attemptNumber: previousRunSnapshot.attemptNumber,
+          finishedAt: previousRunSnapshot.finishedAt ?? undefined,
+          errorMessage: previousRunSnapshot.errorMessage ?? undefined,
+        });
+      }
+      return {
+        runId: run.runId,
+        remoteRunId: run.remoteRunId,
+        attemptNumber: previousRunSnapshot?.attemptNumber ?? run.attemptNumber ?? 1,
+        agentName: params.agentName,
+        status: "failed",
+        output: "",
+        error: errorMessage,
+      };
+    }
     const certainty = error instanceof AcpDispatchError
       ? error.certainty
       : requestState === "in_flight" ? "uncertain" : "rejected";

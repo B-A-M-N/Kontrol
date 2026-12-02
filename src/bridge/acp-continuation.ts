@@ -21,8 +21,87 @@ const DISPATCH_BLOCKED_SESSION_STATUSES = new Set([...TERMINAL_STATUSES, "cancel
 
 /** ACP continuation: resume the bound run against the destination agent. */
 
+export const SOURCE_ACTIVE_DEFER_MS = 1_500;
+
+export type ContinuationAdmission =
+  | { kind: "deliver_to_live_worker"; workSessionId: string }
+  | {
+      kind: "defer_source_active";
+      reason: string;
+      activeRunId: string;
+      activeAttemptNumber: number;
+      activeDispatchKey?: string;
+      delayMs: number;
+    }
+  | { kind: "admit_next_attempt"; runId: string; previousAttemptNumber?: number }
+  | { kind: "reconciliation_required"; reason: string; runId: string; attemptNumber: number }
+  | { kind: "obsolete"; reason: string };
+
+export function evaluateContinuationAdmission(
+  ctx: DispatchContext,
+  continuation: Continuation,
+  session: { id: string; status: string } | undefined,
+  existingRun: {
+    runId: string;
+    status: string;
+    attemptNumber?: number;
+    workerLeaseUntil?: string | null;
+    finishedAt?: string | null;
+  } | undefined,
+  nowMs: number = Date.now(),
+): ContinuationAdmission {
+  if (!session) {
+    return { kind: "obsolete", reason: "session not found" };
+  }
+  if (DISPATCH_BLOCKED_SESSION_STATUSES.has(session.status)) {
+    return { kind: "obsolete", reason: `session is ${session.status}` };
+  }
+  if (continuation.verdict !== "changes_requested") {
+    return { kind: "obsolete", reason: `verdict is ${continuation.verdict}` };
+  }
+  if (ctx.liveWaiters.has(continuation.sessionId)) {
+    return { kind: "deliver_to_live_worker", workSessionId: continuation.sessionId };
+  }
+  if (!existingRun) {
+    return { kind: "obsolete", reason: "original ACP run not found" };
+  }
+  const latestAttempt = ctx.config.agentRegistry.getLatestDispatchAttemptForRun?.(existingRun.runId);
+  if (latestAttempt?.status === "uncertain") {
+    return {
+      kind: "reconciliation_required",
+      reason: `Latest dispatch attempt #${latestAttempt.attemptNumber} is uncertain; reconcile before admitting a new continuation attempt.`,
+      runId: existingRun.runId,
+      attemptNumber: latestAttempt.attemptNumber,
+    };
+  }
+  const hasLiveWorkerLease = Boolean(
+    !existingRun.finishedAt
+    && existingRun.workerLeaseUntil
+    && Date.parse(existingRun.workerLeaseUntil) > nowMs,
+  );
+  const runActivelyExecuting = Boolean(
+    !existingRun.finishedAt
+    && (existingRun.status === "running" || existingRun.status === "dispatching" || existingRun.status === "starting"),
+  );
+  if (hasLiveWorkerLease || runActivelyExecuting) {
+    return {
+      kind: "defer_source_active",
+      reason: `Source worker attempt #${existingRun.attemptNumber ?? 1} is still active (status=${existingRun.status}, leaseActive=${hasLiveWorkerLease}).`,
+      activeRunId: existingRun.runId,
+      activeAttemptNumber: existingRun.attemptNumber ?? 1,
+      activeDispatchKey: latestAttempt?.dispatchIdempotencyKey,
+      delayMs: SOURCE_ACTIVE_DEFER_MS,
+    };
+  }
+  return {
+    kind: "admit_next_attempt",
+    runId: existingRun.runId,
+    previousAttemptNumber: existingRun.attemptNumber,
+  };
+}
+
 export function isTemporaryDispatchUnavailability(reason: string): boolean {
-  return /no healthy (?:dispatchable )?agent|workspace (?:root|checkout|lease).*(?:leased|unavailable|conflict)|temporarily unavailable|resource unavailable|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|socket hang up/i.test(reason);
+  return /source_attempt_active|no healthy (?:dispatchable )?agent|workspace (?:root|checkout|lease).*(?:leased|unavailable|conflict)|temporarily unavailable|resource unavailable|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|socket hang up/i.test(reason);
 }
 
 export async function defaultResume(
@@ -382,24 +461,64 @@ export async function dispatchAcpContinuation(
         });
       }
 
-      let requiresTransferReconciliation = false;
-      try {
-        const preDispatchSession = ctx.config.workSessions.get(claimed.sessionId);
-        if (!preDispatchSession || DISPATCH_BLOCKED_SESSION_STATUSES.has(preDispatchSession.status)) {
-          const reason = preDispatchSession ? `session is ${preDispatchSession.status}` : "session not found";
-          supersedeContinuation(ctx.config, claimed.id, claimed.sessionId, reason);
+      let requiresDispatchReconciliation = false;
+      const checkPreDispatchAdmission = () => {
+        const currentSession = ctx.config.workSessions.get(claimed.sessionId);
+        const currentRun = ctx.config.agentRegistry.getRunByWorkSessionId(claimed.sessionId);
+        return evaluateContinuationAdmission(ctx, claimed, currentSession, currentRun);
+      };
+      const handleNonAdmitted = (admission: ContinuationAdmission): "completed" | "deferred" | "failed" | null => {
+        if (admission.kind === "admit_next_attempt") return null;
+        if (admission.kind === "obsolete") {
+          supersedeContinuation(ctx.config, claimed.id, claimed.sessionId, admission.reason);
           outboxEvent ? ctx.config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
           return "completed";
         }
+        if (admission.kind === "deliver_to_live_worker") {
+          ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+          outboxEvent ? ctx.config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
+          return "completed";
+        }
+        if (admission.kind === "defer_source_active") {
+          ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+          if (outboxEvent) {
+            ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), admission.delayMs, admission.reason);
+          }
+          ctx.config.eventStore.appendEvent({
+            type: "continuation.deferred_source_active",
+            sessionId: claimed.sessionId,
+            payload: {
+              continuationId: claimed.id,
+              runId: admission.activeRunId,
+              attemptNumber: admission.activeAttemptNumber,
+              ...(admission.activeDispatchKey ? { dispatchId: admission.activeDispatchKey } : {}),
+              reason: admission.reason,
+            },
+          });
+          return "deferred";
+        }
+        // reconciliation_required
+        const persisted = ctx.config.continuationManager.markReconciliationRequired({
+          id: claimed.id,
+          claimOwner: ctx.dispatcherId,
+          targetRunId: admission.runId,
+          reason: admission.reason,
+        });
+        if (persisted && transferId && handoff) {
+          recordHandoffState(ctx.config, claimed.sessionId, handoff, "reconciliation_required", admission.reason);
+        }
+        if (outboxEvent) {
+          ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, admission.reason);
+        }
+        return "deferred";
+      };
+      try {
+        const preDispatchOutcome = handleNonAdmitted(checkPreDispatchAdmission());
+        if (preDispatchOutcome) return preDispatchOutcome;
         if (ctx.config.beforeContinuationDispatch) {
           await ctx.config.beforeContinuationDispatch(claimed, claimed.sessionId);
-          const afterHookSession = ctx.config.workSessions.get(claimed.sessionId);
-          if (!afterHookSession || DISPATCH_BLOCKED_SESSION_STATUSES.has(afterHookSession.status)) {
-            const reason = afterHookSession ? `session is ${afterHookSession.status}` : "session not found";
-            supersedeContinuation(ctx.config, claimed.id, claimed.sessionId, reason);
-            outboxEvent ? ctx.config.dispatchOutbox?.markCompleted(claimOf(outboxEvent)) : undefined;
-            return "completed";
-          }
+          const afterHookOutcome = handleNonAdmitted(checkPreDispatchAdmission());
+          if (afterHookOutcome) return afterHookOutcome;
         }
 
         let result: AgentCallResult;
@@ -421,9 +540,13 @@ export async function dispatchAcpContinuation(
         if (result.status === "failed") {
           throw new Error(result.error ?? "ACP continuation dispatch failed");
         }
-        if (transferId && result.status === "uncertain") {
-          requiresTransferReconciliation = true;
-          throw new Error("Cross-agent transfer dispatch is uncertain; reconcile the exact destination attempt before retrying.");
+        if (result.status === "uncertain") {
+          requiresDispatchReconciliation = true;
+          throw new Error(
+            transferId
+              ? "Cross-agent transfer dispatch is uncertain; reconcile the exact destination attempt before retrying."
+              : "ACP continuation dispatch is uncertain; reconcile the exact destination attempt before retrying.",
+          );
         }
 
         // Persist the REAL kontrol run id so reconciliation/delivery records are
@@ -436,7 +559,7 @@ export async function dispatchAcpContinuation(
         });
         if (!delivered) {
           if (transferId && handoff) {
-            requiresTransferReconciliation = true;
+            requiresDispatchReconciliation = true;
             recordHandoffState(ctx.config, claimed.sessionId, handoff, "reconciliation_required", "Destination accepted work but the continuation delivery claim could not be committed.");
           }
           outboxEvent
@@ -469,23 +592,26 @@ export async function dispatchAcpContinuation(
         // Availability failures release the logical outbox row with backoff;
         // only genuine failures consume the dead-letter budget.
         const reason = error instanceof Error ? error.message : String(error);
-        if (requiresTransferReconciliation && transferId && handoff) {
+        if (requiresDispatchReconciliation) {
           const latestAttempt = ctx.config.agentRegistry.getLatestDispatchAttemptForRun(existingRun.runId);
-          const persisted = latestAttempt && ctx.config.continuationManager.markReconciliationRequired({
+          const persisted = (latestAttempt || !transferId) && ctx.config.continuationManager.markReconciliationRequired({
             id: claimed.id,
             claimOwner: ctx.dispatcherId,
             targetRunId: existingRun.runId,
             reason,
           });
-          if (persisted) recordHandoffState(ctx.config, claimed.sessionId, handoff, "reconciliation_required", reason);
+          if (persisted && transferId && handoff) {
+            recordHandoffState(ctx.config, claimed.sessionId, handoff, "reconciliation_required", reason);
+          }
           if (outboxEvent) ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, reason);
           return "deferred";
         }
         ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
         if (transferId && handoff) recordHandoffState(ctx.config, claimed.sessionId, handoff, "blocked", reason);
         if (isTemporaryDispatchUnavailability(reason)) {
+          const backoffMs = /source_attempt_active/i.test(reason) ? SOURCE_ACTIVE_DEFER_MS : DEFAULT_CLAIM_LEASE_MS;
           outboxEvent
-            ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, reason)
+            ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), backoffMs, reason)
             : undefined;
           return "deferred";
         }

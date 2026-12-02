@@ -166,6 +166,18 @@ export async function dispatchToPeer(params: {
       };
       return { status: response.status, body: parsed, text, executionReceipt: duplicateExecutionReceipt };
     }
+    if (
+      response.status === 409
+      && code === "source_attempt_active"
+      && parsed?.authoritatively_unstarted === true
+    ) {
+      throw new AcpDispatchError(
+        `ACP request deferred (409) source_attempt_active: ${text.slice(0, 500) || "source attempt still active"}`,
+        "rejected",
+        response.status,
+        "source_attempt_active",
+      );
+    }
     const certainty = code === "workspace_lease_lost" || code === "dispatch_receipt_capacity"
       ? "rejected"
       : response.status >= 400 && response.status < 500

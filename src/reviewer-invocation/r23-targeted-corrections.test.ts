@@ -1007,9 +1007,9 @@ async function main(): Promise<void> {
       // Mark attempt accepted + add submissions with wrong producer -> must fail
       db.sqlite.prepare("update acp_run_dispatch_attempts set status = 'accepted' where dispatch_idempotency_key = 'att-007'").run();
       db.sqlite.prepare(`
-        insert into work_session_submissions (id, work_session_id, submission_number, diff, diff_sha256, review_epoch, status, producer_run_id, producer_dispatch_idempotency_key, producer_agent_id, created_at)
-        values ('s1', 'work-007', 1, 'd1', 'h1', 1, 'changes_requested', 'wrong-run', 'att-007', 'agent-007', ?),
-               ('s2', 'work-007', 2, 'd2', 'h2', 2, 'approved', 'run-007', 'att-007', 'agent-007', ?)
+        insert into work_session_submissions (id, work_session_id, submission_number, diff, diff_sha256, review_epoch, status, producer_run_id, producer_attempt_number, producer_dispatch_idempotency_key, producer_agent_id, created_at)
+        values ('s1', 'work-007', 1, 'd1', 'h1', 1, 'changes_requested', 'wrong-run', 1, 'att-007', 'agent-007', ?),
+               ('s2', 'work-007', 2, 'd2', 'h2', 2, 'approved', 'run-007', 1, 'att-007', 'agent-007', ?)
       `).run(t(1000), t(5000));
       const badProducer = verifyControlledWorkerCausalChain(db.sqlite, "work-007");
       assert.equal(badProducer.ok, false);

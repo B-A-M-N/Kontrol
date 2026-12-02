@@ -186,9 +186,26 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           producerAttempt = latestAttempt;
         }
       } else if (input.invocationOrigin === "client") {
+        if (correlatedRun) {
+          throw new WorkflowError(
+            `Work session ${input.workSessionId} is bound to managed worker run ${correlatedRun.runId}; review submission requires an authenticated worker credential bound to the active attempt.`,
+            "conflict",
+            403,
+          );
+        }
         producerAttempt = undefined;
       } else {
         producerAttempt = latestAttempt;
+      }
+
+      if (input.invocationOrigin === "worker" && correlatedRun && !latestAttempt) {
+        if (!input.producer?.runId || correlatedRun.runId !== input.producer.runId) {
+          throw new WorkflowError(
+            `Worker submission requires a valid bound runId matching work session ${input.workSessionId}.`,
+            "conflict",
+            409,
+          );
+        }
       }
 
       const verifiedProducerIdentity = producerAttempt ? verifyExecutionIdentity(producerAttempt) : undefined;
@@ -201,6 +218,17 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
       ) {
         throw new WorkflowError(
           `Execution identity integrity check failed (${verifiedProducerIdentity.reason}) for dispatch attempt ${producerAttempt.dispatchIdempotencyKey}; refusing submission.`,
+          "conflict",
+          409,
+        );
+      }
+      if (
+        input.producer?.executionIdentitySha256
+        && verifiedProducerIdentity?.ok
+        && verifiedProducerIdentity.identitySha256 !== input.producer.executionIdentitySha256
+      ) {
+        throw new WorkflowError(
+          `Execution identity mismatch for dispatch attempt ${producerAttempt?.dispatchIdempotencyKey ?? "unknown"}; refusing submission.`,
           "conflict",
           409,
         );

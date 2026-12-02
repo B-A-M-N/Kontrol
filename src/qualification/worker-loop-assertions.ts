@@ -15,9 +15,14 @@ export interface ControlledWorkerCausalResult {
   workerDispatchAttemptId: string;
   workerDispatchAttemptStatus: string;
   firstSubmissionId: string;
+  firstSubmissionAttemptNumber: number;
+  firstSubmissionDispatchAttemptId: string;
   firstReviewId: string;
   continuationId: string;
+  continuationMode: "same_attempt_live" | "next_attempt_resumed";
   secondSubmissionId: string;
+  secondSubmissionAttemptNumber: number;
+  secondSubmissionDispatchAttemptId: string;
   secondReviewId: string;
   terminalWorkSessionState: string;
 }
@@ -63,14 +68,15 @@ export function verifyControlledWorkerCausalChain(
   }
   const run = runRows[0]!;
 
-  // R23-007: Require an actual accepted dispatch-attempt row belonging to the
-  // reported worker run. NEVER substitute workerRunId when the attempt is missing.
+  // R23-007 / O23-D3: Require actual accepted dispatch-attempt rows belonging
+  // to the reported worker run. NEVER substitute workerRunId when missing.
   const attemptRows = (sqlite.prepare(`
     select dispatch_idempotency_key as id,
            run_id as runId,
            attempt_number as attemptNumber,
            status,
-           agent_id as agentId
+           agent_id as agentId,
+           execution_identity_sha256 as executionIdentitySha256
       from acp_run_dispatch_attempts
      where run_id = ?
      order by attempt_number asc, created_at asc
@@ -80,6 +86,7 @@ export function verifyControlledWorkerCausalChain(
     attemptNumber: number;
     status: string;
     agentId?: string | null;
+    executionIdentitySha256?: string | null;
   }>;
 
   if (attemptRows.length < 1) {
@@ -89,6 +96,7 @@ export function verifyControlledWorkerCausalChain(
       reason: `No acp_run_dispatch_attempts row found for worker run "${run.id}".`,
     };
   }
+  const attemptByKey = new Map(attemptRows.map((a) => [a.id, a]));
   const acceptedAttempt = attemptRows.find(
     (a) => a.runId === run.id && ACCEPTED_DISPATCH_ATTEMPT_STATUSES.has(a.status),
   );
@@ -107,6 +115,7 @@ export function verifyControlledWorkerCausalChain(
            producer_attempt_number as producerAttemptNumber,
            producer_dispatch_idempotency_key as producerDispatchIdempotencyKey,
            producer_agent_id as producerAgentId,
+           producer_execution_identity_sha256 as producerExecutionIdentitySha256,
            created_at as createdAt
       from work_session_submissions
      where work_session_id = ?
@@ -118,6 +127,7 @@ export function verifyControlledWorkerCausalChain(
     producerAttemptNumber?: number | null;
     producerDispatchIdempotencyKey?: string | null;
     producerAgentId?: string | null;
+    producerExecutionIdentitySha256?: string | null;
     createdAt: string;
   }>;
 
@@ -130,7 +140,10 @@ export function verifyControlledWorkerCausalChain(
   }
   const [sub1, sub2] = [subRows[0]!, subRows[1]!];
 
-  // R23-007: Both submissions must carry valid producer identity bound to the reported run.
+  // R23-007 / O23-D3: Resolve each submission against its own exact producing
+  // accepted dispatch attempt within the logical run. Supports both
+  // same-attempt in-process continuation and later-attempt resumed continuation.
+  const resolvedAttempts: Array<(typeof attemptRows)[number]> = [];
   for (const sub of [sub1, sub2]) {
     if (!sub.producerRunId || sub.producerRunId !== run.id) {
       return {
@@ -139,28 +152,67 @@ export function verifyControlledWorkerCausalChain(
         reason: `Submission "${sub.id}" (#${sub.submissionNumber}) has producer_run_id="${sub.producerRunId ?? "(none)"}", expected "${run.id}".`,
       };
     }
-    if (
-      sub.producerDispatchIdempotencyKey
-      && sub.producerDispatchIdempotencyKey !== acceptedAttempt.id
-    ) {
+    if (!sub.producerDispatchIdempotencyKey) {
+      return {
+        ok: false,
+        code: "submission_producer_dispatch_key_missing",
+        reason: `Submission "${sub.id}" (#${sub.submissionNumber}) is missing producer_dispatch_idempotency_key.`,
+      };
+    }
+    const producingAttempt = attemptByKey.get(sub.producerDispatchIdempotencyKey);
+    if (!producingAttempt || producingAttempt.runId !== run.id) {
       return {
         ok: false,
         code: "submission_producer_attempt_mismatch",
-        reason: `Submission "${sub.id}" (#${sub.submissionNumber}) references dispatch attempt "${sub.producerDispatchIdempotencyKey}", expected "${acceptedAttempt.id}".`,
+        reason: `Submission "${sub.id}" (#${sub.submissionNumber}) references unknown dispatch attempt "${sub.producerDispatchIdempotencyKey}" for run "${run.id}".`,
       };
     }
-    if (
-      run.agentId
-      && sub.producerAgentId
-      && sub.producerAgentId !== run.agentId
-    ) {
+    if (!ACCEPTED_DISPATCH_ATTEMPT_STATUSES.has(producingAttempt.status)) {
+      return {
+        ok: false,
+        code: "submission_producer_attempt_not_accepted",
+        reason: `Submission "${sub.id}" (#${sub.submissionNumber}) references non-accepted dispatch attempt "${producingAttempt.id}" (status="${producingAttempt.status}").`,
+      };
+    }
+    if (sub.producerAttemptNumber !== producingAttempt.attemptNumber) {
+      return {
+        ok: false,
+        code: "submission_producer_attempt_number_mismatch",
+        reason: `Submission "${sub.id}" (#${sub.submissionNumber}) has producer_attempt_number=${sub.producerAttemptNumber ?? "(none)"}, expected ${producingAttempt.attemptNumber}.`,
+      };
+    }
+    const expectedAgentId = producingAttempt.agentId ?? run.agentId;
+    if (expectedAgentId && sub.producerAgentId !== expectedAgentId) {
       return {
         ok: false,
         code: "submission_producer_agent_mismatch",
-        reason: `Submission "${sub.id}" (#${sub.submissionNumber}) references producer_agent_id="${sub.producerAgentId}", expected "${run.agentId}".`,
+        reason: `Submission "${sub.id}" (#${sub.submissionNumber}) references producer_agent_id="${sub.producerAgentId ?? "(none)"}", expected "${expectedAgentId}".`,
       };
     }
+    if (
+      producingAttempt.executionIdentitySha256
+      && sub.producerExecutionIdentitySha256 !== producingAttempt.executionIdentitySha256
+    ) {
+      return {
+        ok: false,
+        code: "submission_producer_execution_identity_mismatch",
+        reason: `Submission "${sub.id}" (#${sub.submissionNumber}) has producer_execution_identity_sha256="${sub.producerExecutionIdentitySha256 ?? "(none)"}", expected "${producingAttempt.executionIdentitySha256}".`,
+      };
+    }
+    resolvedAttempts.push(producingAttempt);
   }
+  const [sub1Attempt, sub2Attempt] = [resolvedAttempts[0]!, resolvedAttempts[1]!];
+  if (sub2Attempt.attemptNumber < sub1Attempt.attemptNumber) {
+    return {
+      ok: false,
+      code: "submission_attempt_order_invalid",
+      reason: `Second submission attempt #${sub2Attempt.attemptNumber} precedes first submission attempt #${sub1Attempt.attemptNumber}.`,
+    };
+  }
+  const continuationMode: "same_attempt_live" | "next_attempt_resumed" =
+    sub2Attempt.attemptNumber > sub1Attempt.attemptNumber
+      ? "next_attempt_resumed"
+      : "same_attempt_live";
 
   const fbRows = (sqlite.prepare(`
     select id,
@@ -246,14 +298,18 @@ export function verifyControlledWorkerCausalChain(
     };
   }
 
-  // Continuation delivery/claim must reference the original worker (either target=runId
-  // for ACP continuation delivery or claimOwner=live-worker:<workSessionId>:... for
-  // live-worker await_review_feedback delivery).
+  // Continuation delivery/claim must match the continuation mode:
+  // - next_attempt_resumed: target must be the logical runId (dispatched to a new attempt)
+  // - same_attempt_live: either claimOwner is live-worker:<workSessionId>:... (and sub2 was
+  //   produced by the exact same accepted attempt) or target is runId.
   const contTarget = cont.target?.trim() || "";
   const contClaimOwner = cont.claimOwner?.trim() || "";
-  const referencesOriginalWorker =
-    contTarget === run.id
-    || (!contTarget && contClaimOwner.startsWith(`live-worker:${workSessionId}:`));
+  const referencesOriginalWorker = continuationMode === "next_attempt_resumed"
+    ? contTarget === run.id
+    : (
+        contTarget === run.id
+        || (!contTarget && contClaimOwner.startsWith(`live-worker:${workSessionId}:`) && sub2Attempt.id === sub1Attempt.id)
+      );
   if (!referencesOriginalWorker) {
     return {
       ok: false,
@@ -305,12 +361,17 @@ export function verifyControlledWorkerCausalChain(
   return {
     ok: true,
     workerRunId: run.id,
-    workerDispatchAttemptId: acceptedAttempt.id,
-    workerDispatchAttemptStatus: acceptedAttempt.status,
+    workerDispatchAttemptId: sub1Attempt.id,
+    workerDispatchAttemptStatus: sub1Attempt.status,
     firstSubmissionId: sub1.id,
+    firstSubmissionAttemptNumber: sub1Attempt.attemptNumber,
+    firstSubmissionDispatchAttemptId: sub1Attempt.id,
     firstReviewId: fb1.id,
     continuationId: cont.id,
+    continuationMode,
     secondSubmissionId: sub2.id,
+    secondSubmissionAttemptNumber: sub2Attempt.attemptNumber,
+    secondSubmissionDispatchAttemptId: sub2Attempt.id,
     secondReviewId: fb2.id,
     terminalWorkSessionState: wsRow.status,
   };
