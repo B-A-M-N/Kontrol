@@ -508,7 +508,14 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     && config.authMode === "tunnel"
     && constantTimeStringEqual(req.header("x-kontrol-tunnel-reviewer"), config.tunnelReviewerSecret);
   const oauthScopes = Array.isArray(req.auth?.scopes) ? req.auth.scopes : [];
-  const isOAuthExternalReviewerScope = deps.oauthEnabled() && oauthScopes.includes("kontrol:external_reviewer");
+  // Only lock an OAuth session to the narrow 12-tool external_invocation_reviewer
+  // catalog when the token carries `kontrol:external_reviewer` WITHOUT broad
+  // `kontrol` operator scope. Standard MCP hosts (e.g. ChatGPT) request all
+  // advertised `scopes_supported` ("kontrol kontrol:external_reviewer"); holding
+  // full `kontrol` scope must keep the full workspace/operator tool surface.
+  const isOAuthExternalReviewerScope = deps.oauthEnabled()
+    && oauthScopes.includes("kontrol:external_reviewer")
+    && !oauthScopes.includes("kontrol");
   const verifiedOAuthReviewer = !verifiedExternalEnrollment && !verifiedWebUiReviewer && deps.oauthEnabled() && oauthScopes.some((scope) =>
     scope === "kontrol" || scope === "kontrol:review" || scope === "kontrol:approve"
       || scope === "kontrol:mission" || scope === "kontrol:dispatch" || scope === "kontrol:external_reviewer",
