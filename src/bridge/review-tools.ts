@@ -192,6 +192,28 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           ...(connAttempt?.dispatchIdempotencyKey ? { dispatchIdempotencyKey: connAttempt.dispatchIdempotencyKey } : {}),
           ...(connAttempt?.executionIdentitySha256 ? { executionIdentitySha256: connAttempt.executionIdentitySha256 } : {}),
         } : undefined);
+        // If an authenticated live worker is resubmitting directly after
+        // observing `changes_requested` while the quiescence-gated continuation
+        // is still pending (e.g. without calling `await_review_feedback`), claim
+        // it BEFORE persisting the submission so causal timestamps stay strictly
+        // ordered (`fb1 <= claimedAt <= sub2 <= consumedAt`), and release on error.
+        let preSubmissionPendingClaim: { id: string; reviewId: string; owner: string } | undefined;
+        if (isAuthenticatedWorkerToken && session.status === "changes_requested" && !continuationId && !activeParticipantClaim?.continuationId && !config.connectionContinuationId) {
+          const sessionContinuations = config.continuationManager.listForSession(sessionId);
+          const alreadyClaimed = sessionContinuations.some((c) => c.status === "claimed" && c.claimOwner?.startsWith("live-worker:"));
+          if (!alreadyClaimed) {
+            const pending = sessionContinuations
+              .filter((c) => c.status === "pending" && c.verdict === "changes_requested")
+              .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+            if (pending) {
+              const liveOwner = `live-worker:${sessionId}:${connAttempt?.runId ?? connRunId ?? "worker"}:att${connAttempt?.attemptNumber ?? 1}`;
+              const claimedNow = config.continuationManager.claim(liveOwner, { id: pending.id });
+              if (claimedNow) {
+                preSubmissionPendingClaim = { id: claimedNow.id, reviewId: claimedNow.reviewId, owner: liveOwner };
+              }
+            }
+          }
+        }
         try {
           submitted = await config.reviewWorkflow.submitForReview({
           workSessionId: sessionId,
@@ -213,6 +235,11 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
           ...(producerClaim ? { producer: producerClaim } : {}),
           });
         } catch (error) {
+          if (preSubmissionPendingClaim) {
+            try {
+              config.continuationManager.release(preSubmissionPendingClaim.owner, { id: preSubmissionPendingClaim.id });
+            } catch { /* best-effort rollback */ }
+          }
           if (error instanceof Error && "code" in error && "httpStatus" in error) {
             return { content: [{ type: "text", text: error.message }], isError: true };
           }
@@ -265,6 +292,9 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
               config.continuationManager.markCompleted(completedContinuationId);
               config.workSessions.markFeedbackConsumed(sessionId, continuation.reviewId);
             }
+          } else if (preSubmissionPendingClaim) {
+            config.continuationManager.markCompleted(preSubmissionPendingClaim.id);
+            config.workSessions.markFeedbackConsumed(sessionId, preSubmissionPendingClaim.reviewId);
           } else {
             const claimed = config.continuationManager
               .listForSession(sessionId)
