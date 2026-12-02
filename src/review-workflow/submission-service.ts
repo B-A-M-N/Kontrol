@@ -401,6 +401,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           producerDispatchIdempotencyKey: effectiveProducerDispatchKey ?? continuationBinding.producerDispatchIdempotencyKey,
           resultingSubmissionId: submission.id,
           claimOwnerIfPending: continuationBinding.expectedClaimOwner,
+          claimedAtIfPending: submission.createdAt,
         });
         if (!completed.ok) {
           throw new WorkflowError(completed.reason, "conflict", 409);

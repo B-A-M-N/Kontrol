@@ -285,6 +285,9 @@ async function main() {
       assert.equal(committedCont.consumedByAttemptNumber, 1);
       assert.equal(committedCont.consumedByDispatchIdempotencyKey, dk1);
       assert.equal(committedCont.resultingSubmissionId, sub2.submissionId);
+      const sub2Row = workSessions.getSubmissions(ws.id).find((s) => s.id === sub2.submissionId)!;
+      assert.ok(Date.parse(committedCont.claimedAt!) <= Date.parse(sub2Row.createdAt), "claimedAt must not trail sub2.createdAt across ms boundaries");
+      assert.ok(Date.parse(committedCont.consumedAt!) >= Date.parse(committedCont.claimedAt!), "consumedAt must be >= claimedAt");
       assert.equal(workSessions.get(ws.id)?.lastConsumedFeedbackId, fb1.feedbackId);
       const resolvedOutbox = db.sqlite.prepare("select status from dispatch_outbox where event_type = 'continuation.ready' and aggregate_id = ?").get(cont.id) as { status: string };
       assert.equal(resolvedOutbox.status, "completed");

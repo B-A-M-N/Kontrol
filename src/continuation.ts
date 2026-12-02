@@ -55,6 +55,8 @@ export interface CompleteConsumedContinuationInput {
   resultingSubmissionId: string;
   /** Claim owner to stamp when atomically transitioning from `pending` to `completed`. */
   claimOwnerIfPending?: string;
+  /** Optional claim timestamp (e.g. submission.createdAt) to keep causal order `claimedAt <= sub.createdAt <= consumedAt` across ms boundaries. */
+  claimedAtIfPending?: string;
 }
 
 export type CompleteConsumedContinuationResult =
@@ -570,7 +572,7 @@ export function createContinuationManager(
       .set({
         status: "completed",
         consumedAt: now,
-        claimedAt: existing.claimedAt ?? (existing.status === "pending" ? now : null),
+        claimedAt: existing.claimedAt ?? (existing.status === "pending" ? (input.claimedAtIfPending ?? now) : null),
         claimOwner: existing.status === "pending"
           ? (input.claimOwnerIfPending ?? input.expectedClaimOwner ?? null)
           : (existing.claimOwner ?? null),
