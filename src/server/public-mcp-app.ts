@@ -229,8 +229,10 @@ export function publicTrustProxyValue(policy: TrustedProxyPolicy): boolean | ((i
  * loopback. Wildcards are impossible — normalizeHostAllowlist throws on them.
  */
 export function publicMcpAllowedHosts(config: ServerConfig): string[] {
+  const publicUrl = new URL(config.publicBaseUrl);
   return normalizeHostAllowlist([
-    new URL(config.publicBaseUrl).hostname,
+    publicUrl.hostname,
+    publicUrl.host,
     ...(config.ingress?.profiles ?? [])
       .filter((profile) => profile.enabled && profile.audience === "owner_public" && profile.target === "public_oauth_listener")
       .flatMap((profile) => profile.allowedHosts),
