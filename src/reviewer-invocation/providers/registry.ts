@@ -23,7 +23,13 @@ import {
 import { buildMetadataOnlyEventPayload } from "../event-subscriptions.js";
 import { validateSlackTriggerConfiguration } from "../transports/slack.js";
 import type { ReviewerInvocation } from "../types.js";
-import { eventTypeForProtocol } from "../types.js";
+import {
+  eventTypeForProtocol,
+  type RequiredActivationMode,
+  type ReviewerInvocationMode,
+  type ReviewerInvocationProtocol,
+  type ReviewerTransport,
+} from "../types.js";
 
 /** Generic webhook: metadata-only POST; receipt contract executionId/sessionUrl. */
 const genericWebhookAdapter: ReviewerProviderAdapter = {
@@ -597,4 +603,127 @@ export function evaluateWorkflowRoutingCapability(input: {
     }
   }
   return { admissible: true };
+}
+
+/**
+ * O27-004: Derive the authoritative workflow/route-level activation requirement.
+ */
+export function deriveRequiredActivationMode(input: {
+  explicitRequiredMode?: RequiredActivationMode;
+  invocationMode?: ReviewerInvocationMode;
+  transport: ReviewerTransport;
+  protocol?: ReviewerInvocationProtocol;
+  executionAuthorized?: boolean;
+}): RequiredActivationMode {
+  if (input.explicitRequiredMode) return input.explicitRequiredMode;
+  if (input.protocol === "kontrol.human-approval-notice.v1") return "notification_only";
+  if (input.invocationMode === "interactive" || input.transport === "mcp_app") return "interactive";
+  if (input.invocationMode === "scheduled_pull" || input.transport === "scheduled_pull") return "scheduled_pickup";
+  if (input.invocationMode === "manual" || input.transport === "manual") return "notification_only";
+  if (input.transport === "mcp_events" || input.transport === "email_relay") return "event_wake";
+  if (input.transport === "https_webhook" && input.executionAuthorized === true) return "direct_execution";
+  if (input.transport === "native_cdp") return "direct_execution";
+  return "notification_only";
+}
+
+/**
+ * O27-004: Validate structural transport, provider capability, and execution
+ * authorization compatibility against the authoritative required activation
+ * mode. Never bypassed by qualificationMode — qualificationMode only bypasses
+ * previously obtained promotion evidence, not structural compatibility or
+ * execution authorization.
+ */
+export function validateActivationModeCompatibility(input: {
+  requiredActivationMode: RequiredActivationMode;
+  transport: ReviewerTransport;
+  providerAdapterId?: string;
+  executionAuthorized?: boolean;
+}): WorkflowRoutingCapabilityDecision {
+  const { requiredActivationMode, transport, providerAdapterId, executionAuthorized } = input;
+  const adapter = providerAdapterId ? INSTALLED_ADAPTERS.get(providerAdapterId) : undefined;
+  if (providerAdapterId && !adapter) {
+    return {
+      admissible: false,
+      blockerCode: "provider_adapter_unknown",
+      reason: `Provider adapter "${providerAdapterId}" is not installed; refusing ${requiredActivationMode} admission.`,
+    };
+  }
+
+  switch (requiredActivationMode) {
+    case "direct_execution": {
+      if (transport !== "https_webhook" && transport !== "native_cdp") {
+        return {
+          admissible: false,
+          blockerCode: "transport_activation_mismatch",
+          reason: `Workflow requires direct_execution, but transport "${transport}" cannot trigger direct external execution.`,
+        };
+      }
+      if (transport === "https_webhook") {
+        const resolvedAdapter = adapter ?? INSTALLED_ADAPTERS.get("generic_webhook");
+        if (!resolvedAdapter || !resolvedAdapter.capabilities.directExecutionTrigger || !resolvedAdapter.capabilities.eventDrivenWake) {
+          return {
+            admissible: false,
+            blockerCode: resolvedAdapter?.capabilities.scheduledPull
+              ? "provider_scheduled_pull_only"
+              : "provider_notification_only",
+            reason: `Provider "${resolvedAdapter?.id ?? providerAdapterId ?? "unknown"}" does not support direct_execution (notification-only or scheduled-pull cannot substitute).`,
+          };
+        }
+        if (executionAuthorized !== true) {
+          return {
+            admissible: false,
+            blockerCode: "execution_authorization_required",
+            reason: `Workflow requires direct_execution, but installation "${resolvedAdapter.id}" is configured for notification-only delivery (missing executionAuthorization="external_execution").`,
+          };
+        }
+      }
+      return { admissible: true };
+    }
+    case "event_wake": {
+      if (transport === "scheduled_pull" || transport === "manual") {
+        return {
+          admissible: false,
+          blockerCode: "transport_activation_mismatch",
+          reason: `Workflow requires event_wake, but transport "${transport}" does not support event-driven wake.`,
+        };
+      }
+      if (adapter && adapter.capabilities.scheduledPull && !adapter.capabilities.eventDrivenWake) {
+        return {
+          admissible: false,
+          blockerCode: "provider_scheduled_pull_only",
+          reason: `Provider "${adapter.id}" is scheduled_pull-only and cannot satisfy event_wake.`,
+        };
+      }
+      return { admissible: true };
+    }
+    case "scheduled_pickup": {
+      if (transport !== "scheduled_pull") {
+        return {
+          admissible: false,
+          blockerCode: "transport_activation_mismatch",
+          reason: `Workflow requires scheduled_pickup, but transport is "${transport}".`,
+        };
+      }
+      if (adapter && !adapter.capabilities.scheduledPull) {
+        return {
+          admissible: false,
+          blockerCode: "provider_not_scheduled_pull",
+          reason: `Provider "${adapter.id}" does not support scheduled_pickup.`,
+        };
+      }
+      return { admissible: true };
+    }
+    case "interactive": {
+      if (transport !== "mcp_app" && transport !== "native_cdp") {
+        return {
+          admissible: false,
+          blockerCode: "transport_activation_mismatch",
+          reason: `Workflow requires interactive participation, but transport is "${transport}".`,
+        };
+      }
+      return { admissible: true };
+    }
+    case "notification_only":
+      return { admissible: true };
+  }
 }

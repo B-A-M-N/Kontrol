@@ -10,6 +10,7 @@ import type { EventStoreEvent } from "../event-log.js";
 import type { ReviewHandoff } from "../review-handoff/route-store.js";
 import { commitPreparedWorkSessionHandoff } from "../work-session-handoff/service.js";
 import type { InvocationSettlementReceipt } from "../reviewer-invocation/types.js";
+import { enqueueExternalWorkflowEvent } from "../reviewer-invocation/external-events.js";
 import { recordInvocationSettlementReceiptTx, settleInvocationInFeedbackTx, type SettledInvocationTxState } from "./invocation-settlement-tx.js";
 import { validateFeedbackPreflight } from "./feedback-validation.js";
 import { requireCurrentReviewClaim } from "./review-claim-authority.js";
@@ -161,6 +162,25 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
           type: terminalEvent,
           sessionId: input.sessionId,
           payload: { runId: correlatedRun?.runId, verdict: input.verdict },
+        });
+        const completedAtIso = new Date().toISOString();
+        enqueueExternalWorkflowEvent(db.sqlite, {
+          eventId: `ws_completed_${input.sessionId}_${nextStatus}`,
+          eventType: "work_session.completed",
+          classification: "lifecycle",
+          workSessionId: input.sessionId,
+          workspaceSessionId: session.workspaceSessionId,
+          aggregateId: input.sessionId,
+          aggregateRevision: currentPending.reviewEpoch,
+          occurredAt: completedAtIso,
+          ...(committedHandoff?.routeId ? { routeId: committedHandoff.routeId } : {}),
+          ...(committedHandoff?.routeEpoch !== undefined ? { routeEpoch: committedHandoff.routeEpoch } : {}),
+          payload: {
+            status: nextStatus,
+            verdict: input.verdict,
+            submissionId: input.submissionId,
+            reviewEpoch: currentPending.reviewEpoch,
+          },
         });
         // F-024: Atomically transition any active federated participant task claim
         // inside the same terminal feedback commit transaction.

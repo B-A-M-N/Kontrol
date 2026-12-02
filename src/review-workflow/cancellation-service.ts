@@ -18,6 +18,7 @@
  *   and finalizes parents once all quiescence conditions hold.
  */
 import type { EventStoreEvent } from "../event-log.js";
+import { enqueueExternalWorkflowEvent } from "../reviewer-invocation/external-events.js";
 import {
   ACTIVE_PARTICIPANT_CLAIM_STATUSES,
   hasActiveExternalParticipantExecution,
@@ -134,6 +135,19 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
             attemptNumber: input.adapterEvent.attemptNumber,
             dispatchId: input.adapterEvent.dispatchIdempotencyKey,
           } : {}),
+        },
+      });
+      enqueueExternalWorkflowEvent(db.sqlite, {
+        eventId: `ws_cancelled_${input.sessionId}`,
+        eventType: "work_session.cancelled",
+        classification: "lifecycle",
+        workSessionId: input.sessionId,
+        workspaceSessionId: session.workspaceSessionId,
+        aggregateId: input.sessionId,
+        aggregateRevision: 1,
+        occurredAt: nowIso,
+        payload: {
+          status: "cancelled",
         },
       });
     })();

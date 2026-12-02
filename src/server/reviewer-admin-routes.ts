@@ -26,6 +26,9 @@ import type { PolicyToolConfig } from "../policy/types.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import type { EventStore } from "../event-log.js";
 import { reconcileEventRecipient, type RecipientRecoveryAction } from "../reviewer-invocation/recovery.js";
+import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
+import { projectInvocationActivationStages } from "../reviewer-invocation/event-classification.js";
+import { providerAdapterRegistry } from "../reviewer-invocation/providers/registry.js";
 
 export interface ReviewerAdminRoutesDeps {
   db: DatabaseHandle;
@@ -857,8 +860,55 @@ export function mountProviderInstallationAdminRoutes(app: Express, deps: Reviewe
          ${whereSql}
          order by d.updated_at desc
          limit 100
-      `).all(...params);
-      res.setHeader("Cache-Control", "no-store").status(200).json({ ok: true, deliveries });
+      `).all(...params) as Array<{ state?: string }>;
+      let activationStages: ReturnType<typeof projectInvocationActivationStages> | undefined;
+      if (invocationId) {
+        const invStore = new ReviewerInvocationStore(deps.db);
+        const inv = invStore.get(invocationId);
+        if (inv) {
+          const latestAttempt = invStore.getLatestDispatchAttempt(invocationId);
+          const attempts = latestAttempt ? [latestAttempt] : [];
+          const acceptedCount = deliveries.filter((d) => d.state === "accepted").length;
+          const transmittedCount = deliveries.filter((d) => d.state === "accepted" || d.state === "dispatch_boundary_crossed" || d.state === "uncertain").length;
+          let adapterCapabilities: { directExecutionTrigger: boolean } | undefined;
+          let providerContractVerified = false;
+          if (inv.enrollmentId) {
+            const enr = deps.db.sqlite.prepare(
+              "select transport_config_id as transportConfigId from external_reviewer_enrollments where id = ? limit 1",
+            ).get(inv.enrollmentId) as { transportConfigId?: string | null } | undefined;
+            if (enr?.transportConfigId) {
+              const cfg = deps.db.sqlite.prepare(
+                "select provider_adapter_id as providerAdapterId from reviewer_transport_configs where id = ? limit 1",
+              ).get(enr.transportConfigId) as { providerAdapterId?: string | null } | undefined;
+              const adapterId = cfg?.providerAdapterId ?? undefined;
+              const adapter = adapterId ? providerAdapterRegistry.get(adapterId) : undefined;
+              if (adapter && adapterId) {
+                adapterCapabilities = adapter.capabilities;
+                const readiness = resolveInstallationReadiness(deps.db.sqlite, {
+                  providerAdapterId: adapterId,
+                  transportConfigId: enr.transportConfigId,
+                  currentBuildId: deps.currentBuildId,
+                });
+                providerContractVerified = readiness.operationallyQualified || readiness.providerContractVerified;
+              }
+            }
+          }
+          activationStages = projectInvocationActivationStages({
+            invocation: inv,
+            attempts,
+            recipientDeliveriesAccepted: acceptedCount,
+            recipientDeliveriesTotal: deliveries.length,
+            recipientDeliveriesTransmitted: transmittedCount,
+            adapterCapabilities,
+            providerContractVerified,
+          });
+        }
+      }
+      res.setHeader("Cache-Control", "no-store").status(200).json({
+        ok: true,
+        deliveries,
+        ...(activationStages ? { activationStages } : {}),
+      });
     } catch (error) {
       res.status(500).json({ ok: false, code: "delivery_inspection_failed", message: error instanceof Error ? error.message : String(error) });
     }

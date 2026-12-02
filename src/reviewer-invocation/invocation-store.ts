@@ -14,6 +14,7 @@ import {
   type ReviewerInvocationSettlementRow,
 } from "../db/schema.js";
 import { enrollmentAllowsWorkspace } from "./enrollment-store.js";
+import { enqueueExternalWorkflowEvent } from "./external-events.js";
 import {
   WATCHDOG_DEFAULTS,
   type ExternalReviewerEnrollment,
@@ -519,25 +520,53 @@ export class ReviewerInvocationStore {
       return undefined;
     }
     const nowIso = now.toISOString();
-    const res = this.db.sqlite.prepare(`
-      update reviewer_invocations
-         set state = ?,
-             blocker_code = ?,
-             blocker_reason = ?,
-             delivery_receipt_json = coalesce(?, delivery_receipt_json),
-             revision = revision + 1,
-             updated_at = ?
-       where id = ? and revision = ?
-    `).run(
-      state,
-      blockerCode,
-      blockerReason,
-      receipt ? JSON.stringify(receipt) : null,
-      nowIso,
-      id,
-      existing.revision,
-    );
-    return res.changes > 0 ? this.get(id) : undefined;
+    const shouldEmitBlockedEvent = existing.state !== state || existing.blockerCode !== blockerCode;
+    const updated = this.db.sqlite.transaction((): ReviewerInvocation | undefined => {
+      const res = this.db.sqlite.prepare(`
+        update reviewer_invocations
+           set state = ?,
+               blocker_code = ?,
+               blocker_reason = ?,
+               delivery_receipt_json = coalesce(?, delivery_receipt_json),
+               revision = revision + 1,
+               updated_at = ?
+         where id = ? and revision = ?
+      `).run(
+        state,
+        blockerCode,
+        blockerReason,
+        receipt ? JSON.stringify(receipt) : null,
+        nowIso,
+        id,
+        existing.revision,
+      );
+      if (res.changes <= 0) return undefined;
+      const next = this.get(id);
+      if (next && shouldEmitBlockedEvent) {
+        enqueueExternalWorkflowEvent(this.db.sqlite, {
+          eventId: `inv_blocked_${next.id}_r${next.revision}`,
+          eventType: "reviewer.invocation.blocked",
+          classification: "exception",
+          workSessionId: next.workSessionId,
+          workspaceSessionId: next.workspaceSessionId,
+          aggregateId: next.id,
+          aggregateRevision: next.revision,
+          occurredAt: nowIso,
+          invocationId: next.id,
+          routeId: next.routeId,
+          routeEpoch: next.routeEpoch,
+          ...(next.enrollmentId ? { enrollmentId: next.enrollmentId } : {}),
+          protocol: next.protocol,
+          payload: {
+            blockerCode,
+            state: next.state,
+            previousState: existing.state,
+          },
+        });
+      }
+      return next;
+    })();
+    return updated;
   }
 
   /**
@@ -1402,14 +1431,39 @@ export class ReviewerInvocationStore {
     `).all(nowIso, nowIso) as Array<{ id: string }>;
     const expiredIds: string[] = [];
     for (const row of rows) {
-      const res = this.db.sqlite.prepare(`
-        update reviewer_invocations
-           set state = 'expired',
-               revision = revision + 1,
-               updated_at = ?
-         where id = ? and state not in ('settled', 'superseded', 'cancelled', 'expired')
-      `).run(nowIso, row.id);
-      if (res.changes > 0) expiredIds.push(row.id);
+      const expiredInv = this.db.sqlite.transaction((): ReviewerInvocation | undefined => {
+        const res = this.db.sqlite.prepare(`
+          update reviewer_invocations
+             set state = 'expired',
+                 revision = revision + 1,
+                 updated_at = ?
+           where id = ? and state not in ('settled', 'superseded', 'cancelled', 'expired')
+        `).run(nowIso, row.id);
+        if (res.changes <= 0) return undefined;
+        const next = this.get(row.id);
+        if (next) {
+          enqueueExternalWorkflowEvent(this.db.sqlite, {
+            eventId: `inv_expired_${next.id}_r${next.revision}`,
+            eventType: "reviewer.invocation.expired",
+            classification: "exception",
+            workSessionId: next.workSessionId,
+            workspaceSessionId: next.workspaceSessionId,
+            aggregateId: next.id,
+            aggregateRevision: next.revision,
+            occurredAt: nowIso,
+            invocationId: next.id,
+            routeId: next.routeId,
+            routeEpoch: next.routeEpoch,
+            ...(next.enrollmentId ? { enrollmentId: next.enrollmentId } : {}),
+            protocol: next.protocol,
+            payload: {
+              state: "expired",
+            },
+          });
+        }
+        return next;
+      })();
+      if (expiredInv) expiredIds.push(expiredInv.id);
     }
     return { expiredIds };
   }

@@ -14,10 +14,12 @@ import type { DispatchOutbox } from "../dispatch-outbox.js";
 import {
   deriveContextPolicyFromRouteMode,
   deriveInvocationMode,
+  type RequiredActivationMode,
   type ReviewerContextPolicy,
   type ReviewerInvocationMode,
   type ReviewerTransport,
 } from "../reviewer-invocation/types.js";
+import { validateActivationModeCompatibility } from "../reviewer-invocation/providers/registry.js";
 
 export type { ReviewRouteMode };
 export type ReviewRoutePurpose = "review_loop" | "supervisor_transport";
@@ -47,6 +49,8 @@ export interface ReviewRoute {
   deliveryTransport: ReviewDeliveryTransport;
   invocationMode?: ReviewerInvocationMode;
   reviewerTransport?: ReviewerTransport;
+  /** O27-004: Authoritative route-level activation requirement, independent of transport config. */
+  requiredActivationMode?: RequiredActivationMode;
   contextPolicy?: ReviewerContextPolicy;
   enrollmentId?: string;
   settlementMode: ReviewSettlementMode;
@@ -108,6 +112,8 @@ export interface ConfigureReviewLoopInput {
   deliveryTransport?: ReviewDeliveryTransport;
   invocationMode?: ReviewerInvocationMode;
   reviewerTransport?: ReviewerTransport;
+  /** O27-004: Authoritative route-level activation requirement, independent of transport config. */
+  requiredActivationMode?: RequiredActivationMode;
   contextPolicy?: ReviewerContextPolicy;
   enrollmentId?: string;
   settlementMode?: ReviewSettlementMode;
@@ -423,6 +429,39 @@ export function createReviewRouteStore(database: DatabaseHandle, options: {
       const requestedTransport = input.deliveryTransport ?? "mcp_app";
       const requestedSettlementMode = input.settlementMode ?? "reviewer_only";
       const requestedPurpose = input.purpose ?? "review_loop";
+      const requestedReviewerTransport = input.reviewerTransport ?? requestedTransport;
+      if (input.requiredActivationMode) {
+        let providerAdapterId: string | undefined;
+        let executionAuthorized = false;
+        if (input.enrollmentId) {
+          try {
+            const enrRow = database.sqlite.prepare(
+              "select transport_config_id as transportConfigId from external_reviewer_enrollments where id = ? limit 1",
+            ).get(input.enrollmentId) as { transportConfigId?: string | null } | undefined;
+            if (enrRow?.transportConfigId) {
+              const cfgRow = database.sqlite.prepare(
+                "select provider_adapter_id as providerAdapterId, config_json as configJson from reviewer_transport_configs where id = ? and status = 'active' limit 1",
+              ).get(enrRow.transportConfigId) as { providerAdapterId?: string | null; configJson?: string | null } | undefined;
+              providerAdapterId = cfgRow?.providerAdapterId ?? undefined;
+              if (cfgRow?.configJson) {
+                try {
+                  const parsed = JSON.parse(cfgRow.configJson) as { executionAuthorization?: unknown };
+                  executionAuthorized = parsed.executionAuthorization === "external_execution";
+                } catch { /* ignore malformed config_json */ }
+              }
+            }
+          } catch { /* ignore on schemas without enrollment tables */ }
+        }
+        const compat = validateActivationModeCompatibility({
+          requiredActivationMode: input.requiredActivationMode,
+          transport: requestedReviewerTransport,
+          providerAdapterId,
+          executionAuthorized,
+        });
+        if (!compat.admissible) {
+          throw new Error(`${compat.blockerCode ?? "provider_capability_mismatch"}: ${compat.reason ?? "Route transport/installation does not satisfy requiredActivationMode."}`);
+        }
+      }
       const requestedProfileId = requestedTransport === "native_cdp" ? input.browserProfileId : undefined;
       let requestedProvider: WebUiProviderId = (input.webuiProvider?.trim().toLowerCase() || "chatgpt") as WebUiProviderId;
       if (input.webuiProvider !== undefined && !input.webuiProvider.trim()) {

@@ -359,6 +359,43 @@ export const SUPPORTED_REVIEWER_EVENT_TYPES: readonly ReviewerEventType[] = [
   "work_session.cancelled",
 ] as const;
 
+export type ExternalWorkflowEventClassification = "action" | "lifecycle" | "exception";
+
+export const EXTERNAL_WORKFLOW_EVENT_OUTBOX_TYPE = "reviewer.external_event.ready" as const;
+
+/**
+ * O27-002: Typed external workflow event envelope supporting both
+ * invocation-bound attention/exception events and passive lifecycle
+ * observations without requiring synthetic reviewer invocations.
+ */
+export interface ExternalWorkflowEvent {
+  eventId: string;
+  eventType: ReviewerEventType;
+  classification: ExternalWorkflowEventClassification;
+  workSessionId: string;
+  workspaceSessionId: string;
+  aggregateId: string;
+  aggregateRevision: number;
+  occurredAt: string;
+  invocationId?: string;
+  routeId?: string;
+  routeEpoch?: number;
+  enrollmentId?: string;
+  protocol?: ReviewerInvocationProtocol;
+  payload: Record<string, unknown>;
+}
+
+/**
+ * O27-004: Authoritative workflow/route-level activation requirement,
+ * independent of the selected transport installation.
+ */
+export type RequiredActivationMode =
+  | "direct_execution"
+  | "event_wake"
+  | "scheduled_pickup"
+  | "interactive"
+  | "notification_only";
+
 export type SubscriptionHealthState = "healthy" | "degraded" | "cooldown" | "quarantined";
 
 export interface SubscriptionHealth {

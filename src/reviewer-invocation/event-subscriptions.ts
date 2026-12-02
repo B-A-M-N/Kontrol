@@ -28,6 +28,7 @@ import type { ExternalReviewerEnrollmentStore } from "./enrollment-store.js";
 import { safeOutboundPost, validateOutboundUrl, type OutboundHttpPolicy } from "./outbound-http-policy.js";
 import {
   SUPPORTED_REVIEWER_EVENT_TYPES,
+  type ExternalWorkflowEvent,
   type ReviewerEventSubscription,
   type ReviewerEventType,
   type ReviewerInvocation,
@@ -184,6 +185,15 @@ export const MCP_REVIEWER_EVENT_CATALOG: readonly EventCatalogEntry[] = [
     payloadFields: ["eventId", "workSessionId", "status", "workspaceId"],
   },
 ] as const;
+
+/**
+ * O27-003: Single authoritative source of implemented external event types
+ * (used by MCP initialize capabilities, events/list, subscription validation,
+ * and contract regressions).
+ */
+export function getImplementedExternalEventCatalog(): readonly EventCatalogEntry[] {
+  return MCP_REVIEWER_EVENT_CATALOG;
+}
 
 function parseFilter(raw: string): ReviewerEventSubscription["filter"] {
   try {
@@ -784,6 +794,98 @@ export class ReviewerEventSubscriptionStore {
       matched.push(sub);
     }
     return matched;
+  }
+
+  /**
+   * O27-002: Find verified, active, unexpired, enrollment-authorized
+   * subscriptions for a typed ExternalWorkflowEvent (supports both
+   * invocation-bound exceptions and passive work-session/continuation events).
+   */
+  findMatchingSubscriptionsForExternalEvent(
+    event: ExternalWorkflowEvent,
+    now = new Date(),
+  ): ReviewerEventSubscription[] {
+    const nowMs = now.getTime();
+    const rows = this.db.db.select().from(reviewerEventSubscriptions)
+      .where(and(
+        eq(reviewerEventSubscriptions.eventType, event.eventType),
+        eq(reviewerEventSubscriptions.status, "active"),
+      ))
+      .all()
+      .map(rowToSubscription);
+
+    const matched: ReviewerEventSubscription[] = [];
+    for (const sub of rows) {
+      if (!sub.verifiedAt) continue;
+      if (Date.parse(sub.expiresAt) <= nowMs) {
+        this.db.db.update(reviewerEventSubscriptions)
+          .set({ status: "expired", updatedAt: now.toISOString() })
+          .where(eq(reviewerEventSubscriptions.id, sub.id))
+          .run();
+        continue;
+      }
+      if (event.enrollmentId && sub.enrollmentId !== event.enrollmentId) {
+        continue;
+      }
+      const authz = this.enrollments.authorize({
+        enrollmentId: sub.enrollmentId,
+        authenticatedPrincipalId: sub.principalId,
+        connectorIdentity: sub.connectorIdentity,
+        expectedGeneration: sub.enrollmentGeneration,
+        workspaceId: event.workspaceSessionId,
+        ...(event.routeId ? { routeId: event.routeId } : {}),
+        requiredCapability: "subscribe_events",
+        now,
+      });
+      if (!authz.ok) continue;
+      if (sub.filter.workspaceIds?.length && !sub.filter.workspaceIds.includes(event.workspaceSessionId)) continue;
+      if (sub.filter.routeIds?.length) {
+        if (!event.routeId || !sub.filter.routeIds.includes(event.routeId)) continue;
+      }
+      if (sub.filter.protocols?.length) {
+        if (!event.protocol || !sub.filter.protocols.includes(event.protocol)) continue;
+      }
+      matched.push(sub);
+    }
+    return matched;
+  }
+
+  /**
+   * O27-002: Revalidate live subscription status, callback generation, and
+   * enrollment authorization immediately before outbound event transmission.
+   */
+  revalidateSubscriptionForExternalEvent(
+    sub: ReviewerEventSubscription,
+    event: ExternalWorkflowEvent,
+    now = new Date(),
+  ): { ok: true } | { ok: false; code: string; reason: string } {
+    const live = this.getSubscription(sub.id);
+    if (!live || live.status !== "active" || !live.verifiedAt) {
+      return { ok: false, code: "subscription_revoked_before_dispatch", reason: `Subscription ${sub.id} is no longer active.` };
+    }
+    if (Date.parse(live.expiresAt) <= now.getTime()) {
+      return { ok: false, code: "subscription_expired_before_dispatch", reason: `Subscription ${sub.id} expired before dispatch.` };
+    }
+    if (live.callbackGeneration !== sub.callbackGeneration || live.signingSecretRef !== sub.signingSecretRef) {
+      return { ok: false, code: "subscription_generation_changed_before_dispatch", reason: `Subscription ${sub.id} callback generation changed.` };
+    }
+    if (live.health.health === "quarantined") {
+      return { ok: false, code: "subscription_quarantined_before_dispatch", reason: live.health.quarantineReason ?? `Subscription ${sub.id} is quarantined.` };
+    }
+    const authz = this.enrollments.authorize({
+      enrollmentId: live.enrollmentId,
+      authenticatedPrincipalId: live.principalId,
+      connectorIdentity: live.connectorIdentity,
+      expectedGeneration: live.enrollmentGeneration,
+      workspaceId: event.workspaceSessionId,
+      ...(event.routeId ? { routeId: event.routeId } : {}),
+      requiredCapability: "subscribe_events",
+      now,
+    });
+    if (!authz.ok) {
+      return { ok: false, code: "enrollment_unauthorized_before_dispatch", reason: authz.reason };
+    }
+    return { ok: true };
   }
 
   // ---- K-WAKE-R2-010 F & K20-OBS-2.2/2.4: Per-recipient delivery receipts & subscription health ----

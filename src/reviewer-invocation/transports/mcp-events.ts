@@ -22,9 +22,11 @@ import {
   type RecipientDispatchExpectation,
   type ReviewerEventSubscriptionStore,
 } from "../event-subscriptions.js";
+import { buildMetadataOnlyExternalEventPayload } from "../external-events.js";
 import { safeOutboundPost } from "../outbound-http-policy.js";
 import {
   eventTypeForProtocol,
+  type ExternalWorkflowEvent,
   type ReviewerEventSubscription,
   type ReviewerInvocation,
 } from "../types.js";
@@ -785,4 +787,367 @@ export function createMcpEventsTransport(deps: {
       };
     },
   };
+}
+
+export interface ExternalEventDispatchOutcome {
+  status: "delivered" | "partial_retryable" | "retryable" | "no_subscribers" | "uncertain";
+  deliverySummary: EventDeliverySummary;
+  earliestRetryAtMs?: number;
+  lastError?: string;
+}
+
+/**
+ * O27-002: Deliver a typed ExternalWorkflowEvent envelope (lifecycle, exception,
+ * or action) to all matching verified MCP Event subscriptions without requiring
+ * a synthetic reviewer invocation.
+ *
+ * Uses the exact same signed metadata-only envelope, redirect-free outbound HTTP
+ * policy, callback generation fencing, per-recipient delivery receipts
+ * (`reviewer_event_deliveries`), and duplicate suppression as invocation-bound
+ * events.
+ */
+export async function deliverExternalWorkflowEvent(input: {
+  subscriptions: ReviewerEventSubscriptionStore;
+  event: ExternalWorkflowEvent;
+  now?: Date;
+  fetchImpl?: typeof fetch;
+}): Promise<ExternalEventDispatchOutcome> {
+  const { subscriptions, event, fetchImpl } = input;
+  const now = input.now ?? new Date();
+  const nowMs = now.getTime();
+  const timestamp = now.toISOString();
+  const correlationId = event.invocationId ?? event.aggregateId;
+  const subs = subscriptions.findMatchingSubscriptionsForExternalEvent(event, now);
+  if (subs.length === 0) {
+    return {
+      status: "no_subscribers",
+      deliverySummary: buildDeliverySummary({
+        eventId: event.eventId,
+        matchedRecipients: 0,
+        acceptedRecipients: 0,
+        failedRecipients: 0,
+        uncertainRecipients: 0,
+        pendingRecipients: 0,
+        hasRetryableBackoff: false,
+      }),
+    };
+  }
+
+  const recipientStates = subscriptions.getRecipientDispatchStates(correlationId, event.eventId);
+  const payload = buildMetadataOnlyExternalEventPayload(event);
+  const body = JSON.stringify(payload);
+  const policy = subscriptions.getOutboundPolicy();
+
+  let acceptedCount = 0;
+  let failedCount = 0;
+  let uncertainCount = 0;
+  let pendingCount = 0;
+  let retryableCount = 0;
+  let earliestRetryAtMs: number | undefined;
+  let lastError: string | undefined;
+
+  const noteRetryAt = (iso?: string): void => {
+    if (!iso) return;
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) return;
+    if (earliestRetryAtMs === undefined || ms < earliestRetryAtMs) {
+      earliestRetryAtMs = ms;
+    }
+  };
+
+  for (const sub of subs) {
+    const prior = recipientStates.get(sub.id);
+    if (prior?.state === "accepted") {
+      acceptedCount++;
+      continue;
+    }
+    if (prior?.state === "uncertain" || prior?.state === "dispatch_boundary_crossed") {
+      uncertainCount++;
+      continue;
+    }
+    if (prior?.state === "failed" && prior.nextEligibleAt) {
+      const eligibleMs = Date.parse(prior.nextEligibleAt);
+      if (Number.isFinite(eligibleMs) && eligibleMs > nowMs) {
+        pendingCount++;
+        retryableCount++;
+        noteRetryAt(prior.nextEligibleAt);
+        continue;
+      }
+    }
+    if (sub.health.health === "quarantined") {
+      failedCount++;
+      lastError = sub.health.quarantineReason ?? `Subscription ${sub.id} is quarantined.`;
+      continue;
+    }
+    if (
+      (sub.health.health === "cooldown" || sub.health.health === "degraded")
+      && sub.health.retryEligibleAt
+    ) {
+      const eligibleMs = Date.parse(sub.health.retryEligibleAt);
+      if (Number.isFinite(eligibleMs) && eligibleMs > nowMs) {
+        pendingCount++;
+        retryableCount++;
+        noteRetryAt(sub.health.retryEligibleAt);
+        continue;
+      }
+    }
+
+    const secret = subscriptions.getSigningSecret(sub.signingSecretRef);
+    const expectation: RecipientDispatchExpectation = prior
+      ? { kind: "existing", revision: prior.revision, expectedState: prior.state }
+      : { kind: "absent" };
+    const healthGenGuard = {
+      expectedCallbackGeneration: sub.callbackGeneration,
+      expectedSigningSecretRef: sub.signingSecretRef,
+    };
+
+    if (!secret) {
+      subscriptions.recordRecipientDelivery({
+        invocationId: correlationId,
+        subscriptionId: sub.id,
+        eventId: event.eventId,
+        eventType: event.eventType,
+        state: "failed",
+        expectation,
+        callbackGeneration: sub.callbackGeneration,
+        errorCode: "signing_secret_missing",
+        errorReason: "Signing secret unavailable for subscription.",
+        nextEligibleAt: null,
+      });
+      failedCount++;
+      lastError = "Signing secret unavailable for subscription.";
+      continue;
+    }
+
+    const signature = signEventWebhookPayload(secret, timestamp, body, event.eventId);
+    let recipientBoundaryCrossed = false;
+    let boundaryRevision: number | undefined;
+
+    const res = await safeOutboundPost({
+      url: sub.callbackUrl,
+      policy,
+      headers: {
+        "content-type": "application/json",
+        "x-kontrol-event-id": event.eventId,
+        "x-kontrol-event-type": event.eventType,
+        "x-kontrol-subscription-id": sub.id,
+        "x-kontrol-timestamp": timestamp,
+        "x-kontrol-signature": `sha256=${signature}`,
+      },
+      body,
+      fetchImpl,
+      beforeSend: () => {
+        const subCheck = subscriptions.revalidateSubscriptionForExternalEvent(sub, event, now);
+        if (!subCheck.ok) return subCheck;
+        const boundaryRec = subscriptions.recordRecipientDelivery({
+          invocationId: correlationId,
+          subscriptionId: sub.id,
+          eventId: event.eventId,
+          eventType: event.eventType,
+          state: "dispatch_boundary_crossed",
+          expectation,
+          callbackGeneration: sub.callbackGeneration,
+          sendBoundaryAt: now.toISOString(),
+          now,
+        });
+        if (!boundaryRec.updated || boundaryRec.state !== "dispatch_boundary_crossed") {
+          return {
+            ok: false,
+            code: "recipient_dispatch_fence_changed",
+            reason: `Recipient delivery authority changed before transmission (state=${boundaryRec.state}, rev=${boundaryRec.revision}).`,
+          };
+        }
+        boundaryRevision = boundaryRec.revision;
+        recipientBoundaryCrossed = true;
+        return { ok: true };
+      },
+    });
+
+    const postSendExpectation: RecipientDispatchExpectation | undefined =
+      recipientBoundaryCrossed && boundaryRevision !== undefined
+        ? { kind: "existing", revision: boundaryRevision, expectedState: "dispatch_boundary_crossed" }
+        : expectation;
+
+    if (!res.ok) {
+      if (res.code === "recipient_dispatch_fence_changed") {
+        const fresh = subscriptions.getRecipientDispatchState(correlationId, sub.id, event.eventId);
+        if (fresh?.state === "accepted") acceptedCount++;
+        else if (fresh?.state === "uncertain" || fresh?.state === "dispatch_boundary_crossed") uncertainCount++;
+        else failedCount++;
+        continue;
+      }
+      if (isSubscriptionLocalPreSendError(res.code) || isInvocationWideAuthorityError(res.code)) {
+        subscriptions.recordRecipientDelivery({
+          invocationId: correlationId,
+          subscriptionId: sub.id,
+          eventId: event.eventId,
+          eventType: event.eventType,
+          state: "failed",
+          expectation: postSendExpectation,
+          callbackGeneration: sub.callbackGeneration,
+          errorCode: res.code,
+          errorReason: res.reason,
+          nextEligibleAt: null,
+        });
+        failedCount++;
+        lastError = res.reason;
+        continue;
+      }
+      if (recipientBoundaryCrossed && (res.code === "timeout" || res.code === "network_error")) {
+        subscriptions.recordRecipientDelivery({
+          invocationId: correlationId,
+          subscriptionId: sub.id,
+          eventId: event.eventId,
+          eventType: event.eventType,
+          state: "uncertain",
+          expectation: postSendExpectation,
+          callbackGeneration: sub.callbackGeneration,
+          errorCode: res.code,
+          errorReason: res.reason,
+        });
+        subscriptions.recordSubscriptionDeliveryFailure(sub.id, "connectivity", { reason: res.reason, ...healthGenGuard });
+        uncertainCount++;
+        lastError = res.reason;
+        continue;
+      }
+      const backoffPreview = new Date(nowMs + 5_000).toISOString();
+      subscriptions.recordRecipientDelivery({
+        invocationId: correlationId,
+        subscriptionId: sub.id,
+        eventId: event.eventId,
+        eventType: event.eventType,
+        state: "failed",
+        expectation: postSendExpectation,
+        callbackGeneration: sub.callbackGeneration,
+        errorCode: res.code,
+        errorReason: res.reason,
+        nextEligibleAt: backoffPreview,
+      });
+      const health = subscriptions.recordSubscriptionDeliveryFailure(sub.id, "connectivity", { reason: res.reason, ...healthGenGuard });
+      failedCount++;
+      lastError = res.reason;
+      if (health?.health !== "quarantined") {
+        retryableCount++;
+        noteRetryAt(health?.retryEligibleAt ?? backoffPreview);
+      }
+      continue;
+    }
+
+    if (res.status >= 200 && res.status < 300) {
+      subscriptions.recordRecipientDelivery({
+        invocationId: correlationId,
+        subscriptionId: sub.id,
+        eventId: event.eventId,
+        eventType: event.eventType,
+        state: "accepted",
+        expectation: postSendExpectation,
+        callbackGeneration: sub.callbackGeneration,
+        httpStatus: res.status,
+        deliveryEvidenceClass: "transport_accepted",
+        acceptedAt: now.toISOString(),
+        nextEligibleAt: null,
+        now,
+      });
+      subscriptions.recordSubscriptionDeliverySuccess(sub.id, { now, ...healthGenGuard });
+      acceptedCount++;
+      continue;
+    }
+
+    if (res.status === 429) {
+      const retryAfter = retryAfterToRetryAt(res.responseHeaders.get("retry-after") ?? undefined);
+      const retryAt = retryAfter ?? new Date(nowMs + 15_000).toISOString();
+      subscriptions.recordRecipientDelivery({
+        invocationId: correlationId,
+        subscriptionId: sub.id,
+        eventId: event.eventId,
+        eventType: event.eventType,
+        state: "failed",
+        expectation: postSendExpectation,
+        callbackGeneration: sub.callbackGeneration,
+        httpStatus: 429,
+        errorCode: "callback_rate_limited",
+        errorReason: `Event callback rate-limited (HTTP 429).`,
+        nextEligibleAt: retryAt,
+      });
+      subscriptions.recordSubscriptionDeliveryFailure(sub.id, "rate_limited", { retryAt, ...healthGenGuard });
+      failedCount++;
+      retryableCount++;
+      noteRetryAt(retryAt);
+      lastError = "Event callback rate-limited (HTTP 429).";
+      continue;
+    }
+
+    if (res.status >= 500) {
+      const backoffPreview = new Date(nowMs + 5_000).toISOString();
+      subscriptions.recordRecipientDelivery({
+        invocationId: correlationId,
+        subscriptionId: sub.id,
+        eventId: event.eventId,
+        eventType: event.eventType,
+        state: "failed",
+        expectation: postSendExpectation,
+        callbackGeneration: sub.callbackGeneration,
+        httpStatus: res.status,
+        errorCode: `callback_server_error_${res.status}`,
+        errorReason: `Event callback returned HTTP ${res.status}.`,
+        nextEligibleAt: backoffPreview,
+      });
+      const health = subscriptions.recordSubscriptionDeliveryFailure(sub.id, "server_error", { reason: `HTTP ${res.status}`, ...healthGenGuard });
+      failedCount++;
+      lastError = `Event callback returned HTTP ${res.status}.`;
+      if (health?.health !== "quarantined") {
+        retryableCount++;
+        noteRetryAt(health?.retryEligibleAt ?? backoffPreview);
+      }
+      continue;
+    }
+
+    // 4xx non-429: terminal recipient failure
+    subscriptions.recordRecipientDelivery({
+      invocationId: correlationId,
+      subscriptionId: sub.id,
+      eventId: event.eventId,
+      eventType: event.eventType,
+      state: "failed",
+      expectation: postSendExpectation,
+      callbackGeneration: sub.callbackGeneration,
+      httpStatus: res.status,
+      errorCode: `http_${res.status}`,
+      errorReason: `Event callback rejected with HTTP ${res.status}.`,
+      nextEligibleAt: null,
+    });
+    subscriptions.recordSubscriptionDeliveryFailure(
+      sub.id,
+      res.status === 401 || res.status === 403 ? "auth_rejected" : "invalid_destination",
+      { reason: `HTTP ${res.status}`, ...healthGenGuard },
+    );
+    failedCount++;
+    lastError = `Event callback rejected with HTTP ${res.status}.`;
+  }
+
+  const deliverySummary = buildDeliverySummary({
+    eventId: event.eventId,
+    matchedRecipients: subs.length,
+    acceptedRecipients: acceptedCount,
+    failedRecipients: failedCount,
+    uncertainRecipients: uncertainCount,
+    pendingRecipients: pendingCount,
+    hasRetryableBackoff: retryableCount > 0,
+  });
+
+  if (retryableCount > 0) {
+    return {
+      status: acceptedCount > 0 ? "partial_retryable" : "retryable",
+      deliverySummary,
+      ...(earliestRetryAtMs !== undefined ? { earliestRetryAtMs } : {}),
+      ...(lastError ? { lastError } : {}),
+    };
+  }
+  if (acceptedCount > 0) {
+    return { status: "delivered", deliverySummary };
+  }
+  if (uncertainCount > 0) {
+    return { status: "uncertain", deliverySummary, ...(lastError ? { lastError } : {}) };
+  }
+  return { status: "delivered", deliverySummary, ...(lastError ? { lastError } : {}) };
 }

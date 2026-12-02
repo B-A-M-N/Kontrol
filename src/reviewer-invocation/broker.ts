@@ -16,13 +16,19 @@ import type { DatabaseHandle } from "../db/client.js";
 import type { DispatchOutbox } from "../dispatch-outbox.js";
 import type { EventStore } from "../event-log.js";
 import type { ReviewerInvocationStore } from "./invocation-store.js";
-import { evaluateWorkflowRoutingCapability, providerAdapterRegistry } from "./providers/registry.js";
+import {
+  deriveRequiredActivationMode,
+  evaluateWorkflowRoutingCapability,
+  providerAdapterRegistry,
+  validateActivationModeCompatibility,
+} from "./providers/registry.js";
 import { resolveInstallationConfigIdentity, resolveInstallationReadiness } from "./providers/installation-readiness.js";
 import { runRecoverableWatchdogSweep } from "./recovery.js";
 import type { ReviewerTransportAdapter, TransportDispatchOutcome } from "./transports.js";
 import {
   deriveInvocationMode,
   type InvocationResourceKind,
+  type RequiredActivationMode,
   type ReviewerContextPolicy,
   type ReviewerInvocation,
   type ReviewerInvocationMode,
@@ -43,6 +49,8 @@ export interface EnqueueReviewerInvocationInput {
   submissionId?: string;
   reviewEpoch?: number;
   packetSha256?: string;
+  /** O27-004: Authoritative workflow/route activation requirement, independent of transport config. */
+  requiredActivationMode?: RequiredActivationMode;
   inspectionManifestJson?: string;
   inspectionManifestSha256?: string;
   requiresImmutableInspectionManifest?: boolean;
@@ -167,14 +175,42 @@ export function createReviewerInvocationBroker(deps: {
       return false;
     }
   };
+  const invocationRequiredModes = new Map<string, RequiredActivationMode>();
+
   const executionTriggerAdmission = (invocation: ReviewerInvocation): { ok: true } | { ok: false; code: string; reason: string } => {
-    // K19-003: qualification bypass is derived from an authoritative
-    // deployment/invocation context, never a blanket remote boolean.
-    if (deps.qualificationMode === true) {
-      // Only event-push execution-trigger attempts qualify through this
-      // bypass; scheduled pickup keeps its independent admission.
-      return { ok: true };
+    const adapterId = invocationEnrolledProviderAdapterId(deps.db, invocation)
+      ?? (invocation.transport === "https_webhook" ? "generic_webhook" : undefined);
+    const execAuth = resolveWebhookExecutionAuthorization(deps.db, invocation.enrollmentId);
+    const explicitRequiredMode = invocationRequiredModes.get(invocation.id);
+    const requiredActivationMode = deriveRequiredActivationMode({
+      explicitRequiredMode,
+      invocationMode: invocation.invocationMode,
+      transport: invocation.transport,
+      protocol: invocation.protocol,
+      executionAuthorized: execAuth,
+    });
+
+    // O27-004: Validate structural transport, provider capability, and
+    // execution authorization compatibility BEFORE any qualification-mode
+    // promotion bypass or transport-specific early return. Qualification mode
+    // may bypass previously obtained promotion evidence, NEVER structural
+    // provider/transport compatibility or authorization.
+    if (explicitRequiredMode !== undefined || adapterId !== undefined) {
+      const compat = validateActivationModeCompatibility({
+        requiredActivationMode,
+        transport: invocation.transport,
+        providerAdapterId: adapterId,
+        executionAuthorized: execAuth,
+      });
+      if (!compat.admissible) {
+        return {
+          ok: false,
+          code: compat.blockerCode ?? "provider_capability_mismatch",
+          reason: compat.reason ?? `Installation cannot satisfy required activation mode "${requiredActivationMode}".`,
+        };
+      }
     }
+
     // Scheduled pickup, manual delivery, and metadata-only wake transports
     // (mcp_events, email_relay) have their own independent admission — they
     // never trigger an external provider execution API; the reviewer claims
@@ -187,20 +223,20 @@ export function createReviewerInvocationBroker(deps: {
     ) {
       return { ok: true };
     }
+
     // K19-003: FAIL-CLOSED production default — verified execution-trigger
     // admission is REQUIRED unless the deployment explicitly opts out for a
     // notification-only profile (KONTROL-style contract, operator-owned).
-    const adapterId = invocationEnrolledProviderAdapterId(deps.db, invocation) ?? "generic_webhook";
-    const adapter = providerAdapterRegistry.get(adapterId);
+    const resolvedAdapterId = adapterId ?? "generic_webhook";
+    const adapter = providerAdapterRegistry.get(resolvedAdapterId);
     if (!adapter) {
       return {
         ok: false,
         code: "provider_adapter_unknown",
-        reason: `Provider adapter "${adapterId}" is not installed; refusing event-push execution dispatch.`,
+        reason: `Provider adapter "${resolvedAdapterId}" is not installed; refusing event-push execution dispatch.`,
       };
     }
     const capabilities = adapter.capabilities;
-    const execAuth = resolveWebhookExecutionAuthorization(deps.db, invocation.enrollmentId);
 
     // O26-001: Wire capability-aware routing directly into production broker
     // admission. If an installation explicitly requires autonomous execution
@@ -209,7 +245,7 @@ export function createReviewerInvocationBroker(deps: {
     // closed without silent provider substitution.
     if (execAuth || (invocation.invocationMode === "event_push" && capabilities.scheduledPull)) {
       const capCheck = evaluateWorkflowRoutingCapability({
-        providerAdapterId: adapterId,
+        providerAdapterId: resolvedAdapterId,
         requiredCapability: "autonomous_execution_trigger",
         // Contract/installation promotion is enforced immediately below via
         // resolveInstallationReadiness; check structural adapter capability here.
@@ -220,7 +256,7 @@ export function createReviewerInvocationBroker(deps: {
         return {
           ok: false,
           code: capCheck.blockerCode ?? "provider_capability_mismatch",
-          reason: capCheck.reason ?? `Provider "${adapterId}" cannot satisfy required autonomous execution capability.`,
+          reason: capCheck.reason ?? `Provider "${resolvedAdapterId}" cannot satisfy required autonomous execution capability.`,
         };
       }
     }
@@ -230,7 +266,7 @@ export function createReviewerInvocationBroker(deps: {
     // `directExecutionTrigger` and is EXPLICITLY authorized for execution
     // (durable `executionAuthorization` in its transport config) may start
     // external execution; metadata-only webhooks follow the notification path.
-    if (adapterId === "generic_webhook") {
+    if (resolvedAdapterId === "generic_webhook") {
       if (!execAuth) {
         return { ok: true };
       }
@@ -240,6 +276,14 @@ export function createReviewerInvocationBroker(deps: {
     if (!capabilities.directExecutionTrigger) {
       return { ok: true };
     }
+
+    // K19-003 & O27-004: Controlled qualification mode bypasses ONLY the
+    // requirement for previously obtained promotion evidence — structural
+    // compatibility and execution authorization have already been enforced above.
+    if (deps.qualificationMode === true) {
+      return { ok: true };
+    }
+
     // K20-R2 & O26-005: production execution admission consumes the ONE
     // authoritative installation-readiness projection with actual measured
     // build identity and current credential generation bound fail-closed.
@@ -256,7 +300,7 @@ export function createReviewerInvocationBroker(deps: {
           || deps.resolveCredentialGeneration !== undefined,
         );
         const readiness = resolveInstallationReadiness(deps.db.sqlite, {
-          providerAdapterId: adapterId,
+          providerAdapterId: resolvedAdapterId,
           transportConfigId: cfgId,
           currentBuildId: effectiveBuildId,
           currentCredentialGeneration,
@@ -266,7 +310,7 @@ export function createReviewerInvocationBroker(deps: {
           return {
             ok: false,
             code: "installation_not_promoted",
-            reason: `Installation "${adapterId}/${cfgId}" is not promoted for production execution: ${readiness.promotionBlocker ?? "no promotion evidence"}.`,
+            reason: `Installation "${resolvedAdapterId}/${cfgId}" is not promoted for production execution: ${readiness.promotionBlocker ?? "no promotion evidence"}.`,
           };
         }
         return { ok: true };
@@ -278,12 +322,34 @@ export function createReviewerInvocationBroker(deps: {
     return {
       ok: false,
       code: "installation_not_promoted",
-      reason: `Execution-trigger adapter "${adapterId}" has no durable enrollment transport-config binding; production execution triggering is unavailable (controlled qualification mode only).`,
+      reason: `Execution-trigger adapter "${resolvedAdapterId}" has no durable enrollment transport-config binding; production execution triggering is unavailable (controlled qualification mode only).`,
     };
   };
   return {
     enqueue(input, now = new Date()) {
       const invocationMode = input.invocationMode ?? deriveInvocationMode(input.transport);
+      if (input.requiredActivationMode) {
+        const adapterId = input.enrollmentId && deps.db
+          ? (() => {
+              const cfgId = resolveEnrollmentTransportConfigId(deps.db, input.enrollmentId);
+              if (!cfgId) return undefined;
+              const row = deps.db.sqlite.prepare(
+                "select provider_adapter_id as providerAdapterId from reviewer_transport_configs where id = ? and status = 'active' limit 1",
+              ).get(cfgId) as { providerAdapterId?: string | null } | undefined;
+              return row?.providerAdapterId ?? undefined;
+            })()
+          : undefined;
+        const execAuth = resolveWebhookExecutionAuthorization(deps.db, input.enrollmentId);
+        const compat = validateActivationModeCompatibility({
+          requiredActivationMode: input.requiredActivationMode,
+          transport: input.transport,
+          providerAdapterId: adapterId,
+          executionAuthorized: execAuth,
+        });
+        if (!compat.admissible) {
+          throw new Error(`${compat.blockerCode ?? "provider_capability_mismatch"}: ${compat.reason ?? "Invocation transport/provider does not satisfy requiredActivationMode."}`);
+        }
+      }
       const { invocation, created } = deps.invocations.createOrGet({
         routeId: input.routeId,
         routeEpoch: input.routeEpoch,
@@ -308,6 +374,9 @@ export function createReviewerInvocationBroker(deps: {
         pickupDeadlineAt: input.pickupDeadlineAt,
         maxLifetimeAt: input.maxLifetimeAt,
       }, now);
+      if (input.requiredActivationMode) {
+        invocationRequiredModes.set(invocation.id, input.requiredActivationMode);
+      }
 
       let outboxEnqueued = false;
       if (!created) {

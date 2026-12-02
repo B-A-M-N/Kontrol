@@ -137,47 +137,100 @@ export const EXTERNAL_ACTION_EVENT_TYPES: readonly ReviewerEventType[] = [
 ] as const;
 
 /**
- * E26-002: Five strictly separated activation/execution stages.
- * An HTTP 200 at stage 2 (transportAccepted) NEVER implies stage 3, 4, or 5.
- * A notification-only adapter (e.g. slack_notification) NEVER satisfies stage 3.
+ * E26-002 & O27-006: Strictly separated activation/execution stages derived
+ * from durable operational state.
+ * - An HTTP 200 at `transportAccepted` NEVER implies `providerExecutionAccepted`,
+ *   `reviewerClaimed`, or `reviewerSettled`.
+ * - A notification-only adapter NEVER satisfies `providerExecutionAccepted`.
+ * - `manual` transport NEVER satisfies `scheduledPullAvailable`.
+ * - Expired, blocked, superseded, cancelled, or settled invocations NEVER
+ *   satisfy `pickupEligible` or `scheduledPullAvailable`.
  */
 export interface InvocationActivationStages {
   invocationId: string;
-  /** Stage 1: Kontrol committed a durable invocation obligation. */
+  /** Durable invocation obligation exists in SQLite. */
+  invocationCommitted: boolean;
+  /** External delivery obligation exists (outbox/attempt/recipient delivery recorded). */
+  eventQueued: boolean;
+  /** Outbound send boundary crossed for a push/event transport. */
+  eventTransmitted: boolean;
+  /** Legacy alias for `invocationCommitted`. */
   eventEmitted: boolean;
-  /** Pull-mode availability (distinct from outbound push transport acceptance). */
+  /** Scheduled-pull pickup is currently eligible (scheduled_pull transport + claimable state + unexpired). */
   scheduledPullAvailable: boolean;
-  /** Stage 2: Outbound callback/notification endpoint returned HTTP 2xx / accepted. */
+  /** Invocation is currently eligible for authenticated reviewer claim/pickup. */
+  pickupEligible: boolean;
+  /** Outbound callback/notification endpoint returned HTTP 2xx / accepted. */
   transportAccepted: boolean;
-  /** Stage 3: A verified directExecutionTrigger provider returned a qualifying execution receipt. */
+  /** A verified directExecutionTrigger provider returned a qualifying execution receipt. */
   providerExecutionAccepted: boolean;
-  /** Stage 4: An authenticated reviewer acquired the exact invocation claim. */
+  /** An authenticated reviewer acquired the exact invocation claim. */
   reviewerClaimed: boolean;
-  /** Stage 5: An authorized verdict/decision was durably committed. */
+  /** An authorized verdict/decision was durably committed. */
   reviewerSettled: boolean;
   externalExecutionId?: string;
 }
+
+const CLAIMABLE_INVOCATION_STATES = new Set(["pending", "dispatched", "accepted"]);
 
 export function projectInvocationActivationStages(input: {
   invocation: ReviewerInvocation;
   attempts?: readonly ReviewerDispatchAttempt[];
   recipientDeliveriesAccepted?: number;
+  recipientDeliveriesTotal?: number;
+  recipientDeliveriesTransmitted?: number;
+  eventQueued?: boolean;
   adapterCapabilities?: Pick<ReviewerProviderCapabilities, "directExecutionTrigger">;
   /** O26-002: Must come from authoritative readiness/promotion evidence; defaults to false. */
   providerContractVerified?: boolean;
+  now?: Date;
 }): InvocationActivationStages {
-  const { invocation, attempts = [], recipientDeliveriesAccepted = 0, adapterCapabilities } = input;
-  const isPullTransport = invocation.transport === "scheduled_pull" || invocation.transport === "manual";
-  const scheduledPullAvailable = isPullTransport;
+  const {
+    invocation,
+    attempts = [],
+    recipientDeliveriesAccepted = 0,
+    recipientDeliveriesTotal = recipientDeliveriesAccepted,
+    recipientDeliveriesTransmitted = recipientDeliveriesAccepted,
+    adapterCapabilities,
+  } = input;
+  const nowMs = (input.now ?? new Date()).getTime();
+  const isPullOrManual = invocation.transport === "scheduled_pull" || invocation.transport === "manual";
+  const deadlineExpired = Boolean(
+    (invocation.pickupDeadlineAt && Date.parse(invocation.pickupDeadlineAt) <= nowMs)
+    || (invocation.maxLifetimeAt && Date.parse(invocation.maxLifetimeAt) <= nowMs),
+  );
+  const pickupEligible = CLAIMABLE_INVOCATION_STATES.has(invocation.state) && !deadlineExpired;
+  // O27-006: Manual transport is NOT scheduled-pull availability, and expired/blocked/
+  // superseded/cancelled/settled invocations are NOT available for pickup.
+  const scheduledPullAvailable = invocation.transport === "scheduled_pull" && pickupEligible;
+
+  const invocationCommitted = Boolean(invocation.id && invocation.createdAt);
   const acceptedAttemptWithExecutionId = attempts.find((a) => a.state === "accepted" && Boolean(a.externalExecutionId));
   const hasAcceptedAttempt = attempts.some((a) => a.state === "accepted");
+  const hasTransmittedAttempt = attempts.some(
+    (a) => a.state === "dispatch_boundary_crossed" || a.state === "accepted" || a.state === "uncertain",
+  );
   const hasHttp2xxReceipt = Boolean(
     invocation.deliveryReceipt?.httpStatus !== undefined
     && invocation.deliveryReceipt.httpStatus >= 200
     && invocation.deliveryReceipt.httpStatus < 300,
   );
+  const eventQueued = Boolean(
+    input.eventQueued === true
+    || attempts.length > 0
+    || recipientDeliveriesTotal > 0
+    || invocation.dispatchedAt
+    || invocation.acceptedAt,
+  );
+  const eventTransmitted = !isPullOrManual && Boolean(
+    hasTransmittedAttempt
+    || recipientDeliveriesTransmitted > 0
+    || hasHttp2xxReceipt
+    || invocation.dispatchedAt
+    || invocation.acceptedAt,
+  );
   // O26-002: Separate pull availability from outbound transport acceptance.
-  const transportAccepted = !isPullTransport && Boolean(
+  const transportAccepted = !isPullOrManual && Boolean(
     hasAcceptedAttempt
     || recipientDeliveriesAccepted > 0
     || hasHttp2xxReceipt
@@ -204,8 +257,12 @@ export function projectInvocationActivationStages(input: {
 
   return {
     invocationId: invocation.id,
-    eventEmitted: true,
+    invocationCommitted,
+    eventQueued,
+    eventTransmitted,
+    eventEmitted: invocationCommitted,
     scheduledPullAvailable,
+    pickupEligible,
     transportAccepted,
     providerExecutionAccepted,
     reviewerClaimed,

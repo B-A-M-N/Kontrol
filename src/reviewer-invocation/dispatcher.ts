@@ -36,10 +36,11 @@ import {
   createScheduledPullTransport,
   type ReviewerTransportAdapter,
 } from "./transports.js";
-import { deliverSingleMcpEventRecipient } from "./transports/mcp-events.js";
+import { deliverExternalWorkflowEvent, deliverSingleMcpEventRecipient } from "./transports/mcp-events.js";
+import { parseExternalWorkflowEvent } from "./external-events.js";
 import { buildMetadataOnlyEventPayload } from "./event-subscriptions.js";
 import { providerAdapterRegistry } from "./providers/registry.js";
-import { eventTypeForProtocol, type ReviewerTransport } from "./types.js";
+import { EXTERNAL_WORKFLOW_EVENT_OUTBOX_TYPE, eventTypeForProtocol, type ReviewerTransport } from "./types.js";
 
 export interface DispatcherClock {
   now(): Date;
@@ -243,7 +244,11 @@ export function createReviewerInvocationDispatcher(deps: {
   const workerId = `reviewer-invocation-dispatcher:${process.pid}`;
   const leaseMs = 60_000;
 
-  const DISPATCHER_OUTBOX_EVENT_TYPES = ["reviewer.invocation.ready", "reviewer.event_recipient.retry"];
+  const DISPATCHER_OUTBOX_EVENT_TYPES = [
+    "reviewer.invocation.ready",
+    "reviewer.event_recipient.retry",
+    EXTERNAL_WORKFLOW_EVENT_OUTBOX_TYPE,
+  ];
 
   function scheduleNextDeadline(overrideDelayMs?: number, now = clock.now()): void {
     if (stopped) return;
@@ -487,6 +492,43 @@ export function createReviewerInvocationDispatcher(deps: {
       if (!item || !item.claimToken) break;
       const claim = { eventId: item.id, claimOwner: workerId, claimToken: item.claimToken };
       const itemNow = currentNow();
+
+      // O27-002: Deliver typed external workflow event envelopes (lifecycle &
+      // exception observations) to matching verified MCP Event subscriptions
+      // without creating synthetic reviewer invocations.
+      if (item.eventType === EXTERNAL_WORKFLOW_EVENT_OUTBOX_TYPE) {
+        try {
+          const parsedEvent = parseExternalWorkflowEvent(item.payload);
+          if (!parsedEvent) {
+            deps.outbox.markCompleted(claim);
+            processed++;
+            continue;
+          }
+          const outcome = await deliverExternalWorkflowEvent({
+            subscriptions,
+            event: parsedEvent,
+            now: itemNow,
+            fetchImpl: deps.fetchImpl,
+          });
+          processed++;
+          if (outcome.status === "partial_retryable" || outcome.status === "retryable") {
+            const delayMs = outcome.earliestRetryAtMs !== undefined
+              ? Math.max(1_000, outcome.earliestRetryAtMs - currentNow().getTime())
+              : 10_000;
+            deps.outbox.markFailed(
+              claim,
+              outcome.lastError ?? `External workflow event ${parsedEvent.eventType} delivery incomplete`,
+              delayMs,
+            );
+          } else {
+            deps.outbox.markCompleted(claim);
+          }
+        } catch (error) {
+          reportError(error);
+          deps.outbox.markFailed(claim, error instanceof Error ? error.message : String(error), 15_000);
+        }
+        continue;
+      }
 
       // R21-003/004 & R22-002/003/004/006: Narrow targeted recipient retry obligation.
       // Uses canonical notification dispatch authority, enforces callback generation

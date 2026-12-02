@@ -174,10 +174,26 @@ export function recordProviderInstallationPromotion(
       `Qualification receipt "${input.qualificationReceiptId}" does not bind transport config "${input.transportConfigId}"; promotion refused.`,
     );
   }
+  const verifiedAdapter = typeof evidence.verifiedProviderAdapterId === "string" ? evidence.verifiedProviderAdapterId.trim() : undefined;
+  if (verifiedAdapter && verifiedAdapter !== input.providerAdapterId.trim()) {
+    throw new Error(
+      `Qualification receipt "${input.qualificationReceiptId}" binds adapter "${verifiedAdapter}", not "${input.providerAdapterId}"; promotion refused.`,
+    );
+  }
+  if (receipt.buildId && receipt.buildId.trim() && receipt.buildId.trim() !== input.buildId.trim()) {
+    throw new Error(
+      `Qualification receipt "${input.qualificationReceiptId}" build "${receipt.buildId}" does not match promotion build "${input.buildId}"; promotion refused.`,
+    );
+  }
   const identity = resolveInstallationConfigIdentity(sqlite, input.transportConfigId);
   if (!identity || identity.revision !== input.transportConfigRevision) {
     throw new Error(
       `Transport config "${input.transportConfigId}" revision changed since the promotion request was built (${identity?.revision ?? "missing"} != ${input.transportConfigRevision}); promotion refused.`,
+    );
+  }
+  if (identity.credentialRefId && input.credentialRefId !== identity.credentialRefId) {
+    throw new Error(
+      `Transport config "${input.transportConfigId}" requires credentialRef "${identity.credentialRefId}", not "${input.credentialRefId ?? "null"}"; promotion refused.`,
     );
   }
   const id = input.id ?? `piprom_${createHash("sha256").update(`${input.providerAdapterId}:${input.transportConfigId}:${input.transportConfigRevision}:${input.qualificationReceiptId}:${input.promotedAt}`).digest("hex").slice(0, 24)}`;
@@ -275,26 +291,14 @@ export function resolveInstallationReadiness(
     && providerAdapterRegistry.validateInstallation({ providerAdapterId: input.providerAdapterId, transport: cfg.kind as never }).ok,
   );
 
-  // Installation-tested: a PASSING receipt whose evidence binds this exact
-  // transport config. A receipt for a different installation never promotes
-  // this one.
-  let installationTested = false;
-  if (configured) {
-    const rows = sqlite.prepare(`
-      select evidence_json as evidenceJson from runtime_qualification_receipts
-       where status = 'passed'
-       order by created_at desc limit 200
-    `).all() as Array<{ evidenceJson?: string }>;
-    installationTested = rows.some((r) => evidenceVerifiedTransportConfig(parseEvidence(r.evidenceJson)) === input.transportConfigId.trim());
-  }
-
   // Operator promotion evidence — validated against the CURRENT installation
-  // subject: config revision, credential generation, candidate build, receipt
-  // and promotion expiry. Any drift invalidates.
+  // subject: exact referenced receipt, adapter identity, config revision,
+  // credential reference & generation, candidate build, and expiry.
   ensureProviderInstallationPromotionTable(sqlite);
   const promotion = sqlite.prepare(`
     select id, transport_config_revision as transportConfigRevision, credential_ref_id as credentialRefId,
            credential_generation as credentialGeneration, build_id as buildId,
+           qualification_receipt_id as qualificationReceiptId,
            receipt_expires_at as receiptExpiresAt, expires_at as expiresAt
       from provider_installation_promotions
      where provider_adapter_id = ? and transport_config_id = ?
@@ -305,11 +309,89 @@ export function resolveInstallationReadiness(
     credentialRefId?: string | null;
     credentialGeneration?: number | null;
     buildId?: string;
+    qualificationReceiptId?: string;
     receiptExpiresAt?: string | null;
     expiresAt?: string | null;
   } | undefined;
 
   const identity = resolveInstallationConfigIdentity(sqlite, input.transportConfigId);
+
+  const validateReceiptRow = (
+    receipt: {
+      id?: string;
+      kind?: string;
+      status?: string;
+      evidenceJson?: string;
+      expiresAt?: string | null;
+      buildId?: string | null;
+    } | undefined,
+    expectedBuildId?: string,
+  ): { ok: true } | { ok: false; reason: string } => {
+    if (!receipt?.id) return { ok: false, reason: "referenced qualification receipt is missing" };
+    if (receipt.status !== "passed") return { ok: false, reason: `referenced qualification receipt status is "${receipt.status ?? "unknown"}"` };
+    if (receipt.expiresAt && Date.parse(receipt.expiresAt) <= now.getTime()) {
+      return { ok: false, reason: "referenced qualification receipt expired" };
+    }
+    const ev = parseEvidence(receipt.evidenceJson);
+    if (evidenceVerifiedTransportConfig(ev) !== input.transportConfigId.trim()) {
+      return { ok: false, reason: "referenced qualification receipt does not bind this transport config" };
+    }
+    const evAdapter = typeof ev.verifiedProviderAdapterId === "string" ? ev.verifiedProviderAdapterId.trim() : undefined;
+    if (evAdapter && evAdapter !== input.providerAdapterId.trim()) {
+      return { ok: false, reason: `referenced qualification receipt binds adapter "${evAdapter}", not "${input.providerAdapterId}"` };
+    }
+    const evRev = typeof ev.verifiedTransportConfigRevision === "string" ? ev.verifiedTransportConfigRevision.trim() : undefined;
+    if (evRev && identity && evRev !== identity.revision) {
+      return { ok: false, reason: "referenced qualification receipt config revision does not match current config" };
+    }
+    const evCredRef = typeof ev.verifiedCredentialRefId === "string" ? ev.verifiedCredentialRefId.trim() : undefined;
+    if (evCredRef && identity?.credentialRefId && evCredRef !== identity.credentialRefId) {
+      return { ok: false, reason: "referenced qualification receipt credential reference does not match current config" };
+    }
+    const evCredGen = typeof ev.verifiedCredentialGeneration === "number" ? ev.verifiedCredentialGeneration : undefined;
+    if (
+      evCredGen !== undefined
+      && input.currentCredentialGeneration !== undefined
+      && input.currentCredentialGeneration !== null
+      && evCredGen !== input.currentCredentialGeneration
+    ) {
+      return { ok: false, reason: "referenced qualification receipt credential generation does not match current credential" };
+    }
+    if (expectedBuildId && receipt.buildId && receipt.buildId.trim() && receipt.buildId.trim() !== expectedBuildId.trim()) {
+      return { ok: false, reason: "referenced qualification receipt build does not match promoted build" };
+    }
+    return { ok: true };
+  };
+
+  // O27-005: When a promotion exists, validate the EXACT receipt referenced by
+  // the promotion rather than scanning an arbitrary recent passing receipt.
+  let installationTested = false;
+  let referencedReceiptFailure: string | undefined;
+  if (configured) {
+    if (promotion?.id && promotion.qualificationReceiptId) {
+      const exactReceipt = sqlite.prepare(`
+        select id, kind, status, evidence_json as evidenceJson, expires_at as expiresAt, build_id as buildId
+          from runtime_qualification_receipts
+         where id = ? limit 1
+      `).get(promotion.qualificationReceiptId) as {
+        id?: string; kind?: string; status?: string; evidenceJson?: string; expiresAt?: string | null; buildId?: string | null;
+      } | undefined;
+      const check = validateReceiptRow(exactReceipt, promotion.buildId || input.currentBuildId);
+      installationTested = check.ok;
+      if (!check.ok) referencedReceiptFailure = check.reason;
+    } else {
+      const rows = sqlite.prepare(`
+        select id, kind, status, evidence_json as evidenceJson, expires_at as expiresAt, build_id as buildId
+          from runtime_qualification_receipts
+         where status = 'passed'
+         order by created_at desc limit 200
+      `).all() as Array<{
+        id?: string; kind?: string; status?: string; evidenceJson?: string; expiresAt?: string | null; buildId?: string | null;
+      }>;
+      installationTested = rows.some((r) => validateReceiptRow(r, input.currentBuildId).ok);
+    }
+  }
+
   let promotionValid = false;
   let promotionBinding: InstallationReadinessProjection["promotionBinding"] | undefined;
   let promotionDriftReason: string | undefined;
@@ -318,31 +400,51 @@ export function resolveInstallationReadiness(
     const receiptNotExpired = !promotion.receiptExpiresAt || Date.parse(promotion.receiptExpiresAt) > now.getTime();
     const revisionUnchanged = identity !== undefined && identity.revision === promotion.transportConfigRevision;
     const strict = input.requireIdentityBinding === true;
-    const credentialUnchanged = promotion.credentialGeneration === null
+    const isCredentialBacked = Boolean(identity?.credentialRefId || promotion.credentialRefId);
+    const credentialRefMatches = !isCredentialBacked
+      || (identity?.credentialRefId !== null && identity?.credentialRefId === promotion.credentialRefId);
+    const credentialUnchanged = !isCredentialBacked
       ? true
-      : input.currentCredentialGeneration === undefined
-        ? !strict
-        : promotion.credentialGeneration === input.currentCredentialGeneration;
+      : !credentialRefMatches
+        ? false
+        : promotion.credentialGeneration === null
+          ? !strict
+          : input.currentCredentialGeneration === undefined || input.currentCredentialGeneration === null
+            ? !strict
+            : promotion.credentialGeneration === input.currentCredentialGeneration;
     const buildUnchanged = !promotion.buildId
       ? !strict
       : !input.currentBuildId
         ? !strict
         : promotion.buildId === input.currentBuildId;
-    promotionValid = promotionNotExpired && receiptNotExpired && revisionUnchanged && credentialUnchanged && buildUnchanged;
+    const receiptBoundValid = referencedReceiptFailure === undefined;
+    promotionValid =
+      promotionNotExpired
+      && receiptNotExpired
+      && receiptBoundValid
+      && revisionUnchanged
+      && credentialUnchanged
+      && buildUnchanged;
     if (!promotionValid) {
       promotionDriftReason = !promotionNotExpired
         ? "promotion expired"
         : !receiptNotExpired
           ? "qualification receipt expired"
-          : !revisionUnchanged
-            ? "transport config revision changed since promotion"
-            : !credentialUnchanged
-              ? (input.currentCredentialGeneration === undefined
-                  ? "current credential generation unavailable for promoted installation"
-                  : "credential generation rotated since promotion")
-              : (!input.currentBuildId
-                  ? "current build identity unavailable for promoted installation"
-                  : "candidate build changed since promotion");
+          : !receiptBoundValid
+            ? referencedReceiptFailure
+            : !revisionUnchanged
+              ? "transport config revision changed since promotion"
+              : !credentialRefMatches
+                ? "credential reference changed since promotion"
+                : !credentialUnchanged
+                  ? (promotion.credentialGeneration === null
+                      ? "credential-backed installation promotion missing credential generation"
+                      : (input.currentCredentialGeneration === undefined || input.currentCredentialGeneration === null
+                          ? "current credential generation unavailable for promoted installation"
+                          : "credential generation rotated since promotion"))
+                  : (!input.currentBuildId
+                      ? "current build identity unavailable for promoted installation"
+                      : "candidate build changed since promotion");
     }
     promotionBinding = {
       transportConfigRevision: promotion.transportConfigRevision ?? "",
@@ -356,9 +458,10 @@ export function resolveInstallationReadiness(
   let promotionBlocker: string | undefined;
   if (!adapter) promotionBlocker = `Provider adapter "${input.providerAdapterId}" is not installed.`;
   else if (!configured) promotionBlocker = `Transport config "${input.transportConfigId}" is missing, inactive, or incompatible with the adapter.`;
-  else if (!installationTested) promotionBlocker = `No passing qualification receipt binds transport config "${input.transportConfigId}".`;
+  else if (!promotion?.id && !installationTested) promotionBlocker = `No passing qualification receipt binds transport config "${input.transportConfigId}".`;
   else if (!promotion?.id) promotionBlocker = `No operator promotion evidence for "${input.providerAdapterId}" on config "${input.transportConfigId}".`;
   else if (!promotionValid) promotionBlocker = `Promotion for "${input.providerAdapterId}" on config "${input.transportConfigId}" is invalid: ${promotionDriftReason}.`;
+  else if (!installationTested) promotionBlocker = `Referenced qualification receipt for "${input.providerAdapterId}" on config "${input.transportConfigId}" is invalid: ${referencedReceiptFailure ?? "missing"}.`;
 
   return {
     providerAdapterId: input.providerAdapterId,

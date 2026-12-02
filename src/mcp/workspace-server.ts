@@ -47,6 +47,7 @@ import {
   type ToolCatalogFingerprint,
 } from "./tool-catalog-handshake.js";
 import { evaluateProtocolContractCoverage } from "./protocol-contract-registry.js";
+import { getMcpEventsCapabilityAdvertisement } from "../server/mcp-events-handler.js";
 import {
   NATIVE_SURFACE_CAPABILITY,
   parseNativeSurfaceCapability,
@@ -489,16 +490,7 @@ export function createMcpServer(
         required: config.mcpToolCatalogAckRequired === true,
       },
       [NATIVE_SURFACE_CAPABILITY]: serverNativeSurfaceCapabilityAdvertisement(),
-      "io.kontrol.events": {
-        version: 1,
-        methods: ["events/list", "events/subscribe", "events/unsubscribe"],
-        eventTypes: [
-          "review.requested",
-          "reviewer.consultation.requested",
-          "supervisor.decision.requested",
-          "approval.attention_required",
-        ],
-      },
+      "io.kontrol.events": getMcpEventsCapabilityAdvertisement(connectionContext),
     },
   });
   onPhaseTiming?.("mcp.server_construction", performance.now() - serverConstructionStartedAt);

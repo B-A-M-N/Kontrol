@@ -14,6 +14,7 @@ import type { Request, Response } from "express";
 import type { ConnectionContext } from "../mcp/workspace-server.js";
 import { ExternalReviewerEnrollmentStore } from "../reviewer-invocation/enrollment-store.js";
 import {
+  getImplementedExternalEventCatalog,
   ReviewerEventSubscriptionStore,
   SubscriptionSecretStore,
 } from "../reviewer-invocation/event-subscriptions.js";
@@ -22,17 +23,44 @@ import { reconcileEventRecipient, type RecipientRecoveryAction } from "../review
 import type { ReviewerEventType } from "../reviewer-invocation/types.js";
 import type { McpHttpDeps } from "./request-context.js";
 
-export const MCP_EVENTS_METHODS = new Set([
+export const MCP_EVENTS_METHOD_LIST = [
   "events/list",
   "events/subscribe",
   "events/unsubscribe",
   "events/reconcile_recipient",
-]);
+] as const;
 
-export function isMcpEventsMethod(
-  method: unknown,
-): method is "events/list" | "events/subscribe" | "events/unsubscribe" | "events/reconcile_recipient" {
+export type McpEventsMethod = (typeof MCP_EVENTS_METHOD_LIST)[number];
+
+export const MCP_EVENTS_METHODS = new Set<string>(MCP_EVENTS_METHOD_LIST);
+
+export function isMcpEventsMethod(method: unknown): method is McpEventsMethod {
   return typeof method === "string" && MCP_EVENTS_METHODS.has(method);
+}
+
+/**
+ * O27-003: Single authoritative `io.kontrol.events` initialize capability
+ * advertisement derived from the implemented external event catalog and actual
+ * supported RPC protocol methods.
+ */
+export function getMcpEventsCapabilityAdvertisement(connectionContext?: ConnectionContext): {
+  version: 1;
+  methods: McpEventsMethod[];
+  eventTypes: ReviewerEventType[];
+  authorized: boolean;
+} {
+  const authorized = Boolean(
+    connectionContext?.authenticatedRole === "reviewer"
+    && connectionContext.authenticatedPrincipalId?.trim()
+    && connectionContext.connectorIdentity?.trim()
+    && connectionContext.externalEnrollmentId?.trim(),
+  );
+  return {
+    version: 1,
+    methods: [...MCP_EVENTS_METHOD_LIST],
+    eventTypes: getImplementedExternalEventCatalog().map((entry) => entry.eventType),
+    authorized,
+  };
 }
 
 export async function maybeHandleMcpEventsRpc(input: {

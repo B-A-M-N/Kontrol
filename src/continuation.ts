@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNull, lt, or } from "drizzle-orm";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
 import { continuations, type ContinuationRow } from "./db/schema.js";
+import { enqueueExternalWorkflowEvent } from "./reviewer-invocation/external-events.js";
 
 /**
  * Continuation — durable review-to-agent handoff packet.
@@ -443,21 +444,53 @@ export function createContinuationManager(
     const evidenceJson = input.acceptanceEvidence
       ? JSON.stringify(input.acceptanceEvidence).slice(0, 8_000)
       : null;
-    const updated = database.db.update(continuations)
-      .set({
-        status: "reconciliation_required",
-        target: input.targetRunId,
-        feedbackSummary: input.reason.slice(0, 2_000),
-        claimOwner: null,
-        claimedAt: null,
-        reconciliationAttemptNumber: input.acceptedAttemptNumber ?? null,
-        reconciliationDispatchKey: input.acceptedDispatchKey ?? null,
-        reconciliationRemoteRunId: input.remoteRunId ?? null,
-        reconciliationEvidenceJson: evidenceJson,
-      })
-      .where(and(eq(continuations.id, input.id), statusPredicate))
-      .run();
-    return updated.changes > 0;
+    const nowIso = new Date().toISOString();
+    return database.sqlite.transaction((): boolean => {
+      const updated = database.db.update(continuations)
+        .set({
+          status: "reconciliation_required",
+          target: input.targetRunId,
+          feedbackSummary: input.reason.slice(0, 2_000),
+          claimOwner: null,
+          claimedAt: null,
+          reconciliationAttemptNumber: input.acceptedAttemptNumber ?? null,
+          reconciliationDispatchKey: input.acceptedDispatchKey ?? null,
+          reconciliationRemoteRunId: input.remoteRunId ?? null,
+          reconciliationEvidenceJson: evidenceJson,
+        })
+        .where(and(eq(continuations.id, input.id), statusPredicate))
+        .run();
+      if (updated.changes <= 0) return false;
+      const row = database.db.select().from(continuations).where(eq(continuations.id, input.id)).get();
+      if (row) {
+        let workspaceSessionId = row.sessionId;
+        try {
+          const wsRow = database.sqlite.prepare(
+            "select workspace_session_id as workspaceSessionId from work_sessions where id = ? limit 1",
+          ).get(row.sessionId) as { workspaceSessionId?: string | null } | undefined;
+          if (wsRow?.workspaceSessionId) workspaceSessionId = wsRow.workspaceSessionId;
+        } catch { /* fallback to sessionId on bare schemas */ }
+        enqueueExternalWorkflowEvent(database.sqlite, {
+          eventId: `cont_reconcile_${row.id}_${input.acceptedAttemptNumber ?? 0}_${input.acceptedDispatchKey ?? "none"}`,
+          eventType: "continuation.reconciliation_required",
+          classification: "exception",
+          workSessionId: row.sessionId,
+          workspaceSessionId,
+          aggregateId: row.id,
+          aggregateRevision: row.reviewEpoch ?? 0,
+          occurredAt: nowIso,
+          payload: {
+            continuationId: row.id,
+            runId: input.targetRunId,
+            ...(input.acceptedAttemptNumber !== undefined && input.acceptedAttemptNumber !== null
+              ? { attemptNumber: input.acceptedAttemptNumber }
+              : {}),
+            status: "reconciliation_required",
+          },
+        });
+      }
+      return true;
+    })();
   }
 
   function resolveReconciliation(input: ResolveReconciliationInput): boolean {
