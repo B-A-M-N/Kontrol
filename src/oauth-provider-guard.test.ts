@@ -26,6 +26,7 @@ function makeConfig(overrides: Partial<OAuthConfig> = {}): OAuthConfig {
     refreshTokenTtlSeconds: 86_400,
     scopes: ["read", "write"],
     allowedRedirectHosts: ["client.example.test"],
+    expiryScanIntervalMs: 30_000,
     ...overrides,
   };
 }
