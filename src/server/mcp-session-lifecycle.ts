@@ -67,6 +67,18 @@ export interface McpSessionLifecycle {
     matches: (state: McpSessionState) => boolean,
     reason: string,
   ): number;
+  /**
+   * K-REV (B1): authoritative forced termination of every active session
+   * whose authenticated principal matches. Principals are the durable,
+   * non-secret identity strings already recorded on session state
+   * (`oauth-client:<id>`, `participant:<id>`, `worker-work-session:<id>`, …).
+   * finalizeMcpSession is the single owner of physical transport.close().
+   * Returns the number of sessions invalidated (logical termination).
+   */
+  invalidatePrincipalSessions(
+    principalIds: readonly string[],
+    reason: string,
+  ): number;
   estimateMcpSessionMemoryCost(): { bytesPerSession: number; peakRss: number; peakCount: number };
   trackMcpSessionMemory(): void;
   getMemoryPressureState(): { level: "low" | "moderate" | "high"; effectiveHardCap: number; effectiveSoftCap: number };
@@ -508,7 +520,18 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
     // transport stays attached keeps delivering and holds the socket. The
     // transport's own reentrant close callback is a no-op at this point
     // because the maps are already updated (missing-session branch above).
-    void options.transport?.close().catch(() => {});
+    // K-REV-012/B3: closure failure is OBSERVABLE, not silently discarded —
+    // authority invalidation is already committed (the session is out of the
+    // maps and every future request re-validates), so a failed close degrades
+    // to a logged transport leak with the fencing still intact.
+    options.transport?.close().catch((error) => {
+      logEvent(config.logging, "warn", "mcp_session_transport_close_failed", {
+        sessionIdPrefix: sessionIdPrefix(sessionId),
+        terminationReason: state.terminationReason ?? reason,
+        authorityInvalidated: true,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
     if (reason === "expired") {
       mcpSessionMetrics.evicted++;
       logEvent(config.logging, "info", "mcp_session_expired", {
@@ -700,6 +723,18 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
     reason: string,
   ): number => invalidateSessionsMatching(matches, reason);
 
+  const invalidatePrincipalSessions = (
+    principalIds: readonly string[],
+    reason: string,
+  ): number => {
+    const affected = new Set(principalIds);
+    if (affected.size === 0) return 0;
+    return invalidateSessionsMatching((state) => {
+      const principal = state.authenticatedPrincipalId;
+      return principal !== undefined && affected.has(principal);
+    }, reason);
+  };
+
   return {
     metrics: mcpSessionMetrics,
     capacityRejectionsByTool: mcpCapacityRejectionsByTool,
@@ -726,5 +761,6 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
     finalizeMcpSession,
     reapIdleMcpSessions,
     invalidateOAuthSessions,
+    invalidatePrincipalSessions,
   };
 }

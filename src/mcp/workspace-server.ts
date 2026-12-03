@@ -250,6 +250,7 @@ export function createMcpServer(
     target: { reviewerContextId: string; surfaceInstanceId: string; connectionGeneration: string },
     available: boolean,
   ) => void,
+  onParticipantRevoked?: (participantId: string) => void,
 ): McpServer {
   // note: parameters remain in declared order; scheduledJobs precedes reviewRoutes.
   const serverConstructionStartedAt = performance.now();
@@ -562,6 +563,7 @@ export function createMcpServer(
       webuiReviewBootstrap,
       webuiProviders: reviewBrowserController?.providers,
       onSupervisorResume,
+      onParticipantRevoked,
       onScheduledJobCreated,
       agentMessages,
       approvalRequests,

@@ -83,6 +83,19 @@ export class SqliteOAuthStore {
   }
 
   /**
+   * K-REV (B2): bounded probe for cross-process revocation reconciliation.
+   * Returns the live registered client ids — a caller caches the previous
+   * set and diffs; removed ids are externally committed revocations. Bounded
+   * by the DCR ceiling on row count; one indexed scan.
+   */
+  listClientIds(): string[] {
+    const rows = this.database.sqlite
+      .prepare("select client_id from oauth_clients")
+      .all() as { client_id: string }[];
+    return rows.map((row) => row.client_id);
+  }
+
+  /**
    * Administratively update a registered client's durable scope ceiling in
    * `oauth_clients` without requiring a schema change (K-WAKE-MI-004).
    */

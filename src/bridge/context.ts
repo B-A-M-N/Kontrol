@@ -56,6 +56,12 @@ export interface BridgeConfig {
   webuiProjectService?: import("../webui-projects/service.js").WebUiProjectService;
   webuiReviewBootstrap?: import("../webui-projects/types.js").WebUiReviewBootstrap;
   onSupervisorResume?: (workSessionId: string) => void;
+  /**
+   * K-REV (B1): invoked after a committed participant revocation so active
+   * transports admitted under that principal are terminated without waiting
+   * for a new request from the revoked participant.
+   */
+  onParticipantRevoked?: (participantId: string) => void;
   /** Durable agent→WebUI messages/artifacts (clarifications, blockers, findings). */
   agentMessages?: AgentMessageManager;
   /** Pending approval requests for tools/commands that require human approval. */

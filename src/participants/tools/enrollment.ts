@@ -357,6 +357,9 @@ export function registerParticipantEnrollmentTools(
       if (!gov.allowed) return governanceDenied(gov.reason!);
       try {
         const participant = store.revoke(participantId, reason);
+        // K-REV (B1): terminate active transports admitted under this
+        // participant's principal immediately after the durable revocation.
+        config.onParticipantRevoked?.(participantId);
         config.eventStore.appendEvent({
           type: "participant.revoked",
           sessionId: participantId,

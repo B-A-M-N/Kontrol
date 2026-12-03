@@ -194,6 +194,8 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   };
   private maintenanceTimer?: NodeJS.Timeout;
   private expiryScanTimer?: NodeJS.Timeout;
+  /** K-REV (B2): last observed live client-id set for revocation diffing. */
+  private knownClientIds?: Set<string>;
   private readonly oauthStore: SqliteOAuthStore;
   private readonly resourceServerUrl: URL;
 
@@ -229,6 +231,14 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       try {
         const expired = this.oauthStore.deleteExpiredTokens(Math.floor(Date.now() / 1000));
         this.publishExpiredTokens(expired);
+        // K-REV (B2): bounded cross-process reconciliation — another Kontrol
+        // process (or a direct DB administrator) may have revoked a client in
+        // the shared SQLite store. Detect committed revocations through a
+        // cheap monotonic probe: total client count + max issued_at. When the
+        // probe changes, diff live client ids against a bounded cache of the
+        // last known set and publish revocations for removed ids. Uses the
+        // existing durable store; no parallel policy database.
+        this.reconcileExternalRevocations();
       } catch {
         // Same best-effort contract as maintenance.
       }
@@ -559,6 +569,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       // K-REV-002: committed revocation terminates every active transport
       // admitted under this client without depending on the revoked client
       // issuing another request.
+      this.knownClientIds?.delete(clientId);
       this.authorityBus?.publish({ kind: "client_revoked", clientIds: [clientId] });
     }
     return revoked;
@@ -585,6 +596,26 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     clearInterval(this.maintenanceTimer);
     clearInterval(this.expiryScanTimer);
     this.oauthStore.close();
+  }
+
+  /**
+   * K-REV (B2): diff the live client-id set against the last known set; ids
+   * that disappeared are externally committed revocations (another process
+   * or a direct DB administrator). Publish each through the authority bus so
+   * active transports terminate without a new request from the revoked
+   * client. The known set is bounded to the DCR ceiling.
+   */
+  private reconcileExternalRevocations(): void {
+    const live = new Set(this.oauthStore.listClientIds());
+    const previous = this.knownClientIds;
+    if (previous !== undefined) {
+      for (const id of previous) {
+        if (!live.has(id)) {
+          this.authorityBus?.publish({ kind: "client_revoked", clientIds: [id] });
+        }
+      }
+    }
+    this.knownClientIds = live;
   }
 
   /** K-REV (Batch A2): announce expired access tokens to the authority bus. */

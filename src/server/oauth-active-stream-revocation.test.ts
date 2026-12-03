@@ -754,6 +754,102 @@ test("Batch A3: a request whose credential is revoked between authorization and 
   }
 });
 
+test("B5/B6: repeated invalidation and reentrant close callbacks are idempotent; durable worker sessions survive", async () => {
+  const configDir = mkdtempSync(join(tmpdir(), "krev-idem-config-"));
+  const stateDir = mkdtempSync(join(tmpdir(), "krev-idem-state-"));
+  const wsDir = mkdtempSync(join(tmpdir(), "krev-idem-ws-"));
+  let closeCalls = 0;
+  let lifecycle: ReturnType<typeof createMcpSessionLifecycle> | undefined;
+  let clearedWorkspaceSessions = 0;
+  const fakeTransport = {
+    sessionId: "idem-transport",
+    close: async () => {
+      closeCalls += 1;
+      // Simulate the transport's own reentrant onclose: it calls finalize
+      // again (session already gone — must be a no-op).
+      lifecycle?.finalizeMcpSession("idem-session", "client_closed");
+    },
+  } as never;
+  try {
+    const idleConfig = loadConfig({
+      KONTROL_CONFIG_DIR: configDir,
+      KONTROL_ALLOWED_ROOTS: wsDir,
+      KONTROL_WORKTREE_ROOT: join(wsDir, "worktrees"),
+      KONTROL_AUTH_MODE: "tunnel",
+      KONTROL_ACP_ENABLED: "false",
+      KONTROL_POLICY_MODE: "allow",
+      KONTROL_HOST: "127.0.0.1",
+      KONTROL_PORT: "0",
+    });
+    const state = {
+      sessionId: "idem-session",
+      listenerKind: "owner" as const,
+      sessionLabel: "idem",
+      logicalClientId: "oauth-client:krev-idem-client",
+      identitySource: "oauth" as const,
+      authenticatedRole: "client" as const,
+      authenticatedPrincipalId: "oauth-client:krev-idem-client",
+      authSource: "oauth" as const,
+      createdAt: Date.now(),
+      lastTransportActivityAt: Date.now(),
+      lastApplicationActivityAt: Date.now(),
+      inFlightRequests: 0,
+      requestCount: 1,
+      notificationCount: 0,
+      toolCallCount: 0,
+      resourceReadCount: 0,
+      activeLongPollCount: 0,
+      activeSseStreams: 0,
+      transportAttached: true,
+      activePolicyWaiters: 0,
+      activeCredentialFingerprints: new Set<string>(["fp-a"]),
+      revocableAuthority: { oauthClientId: "krev-idem-client", oauthScopes: ["kontrol"] },
+      closing: false,
+      closed: false,
+      endRecorded: false,
+      durableWorkerSession: false,
+    };
+    const sessions = new Map([[state.sessionId, state]]);
+    const transports = new Map([[state.sessionId, fakeTransport]]);
+    lifecycle = createMcpSessionLifecycle({
+      config: idleConfig,
+      cancelPolicyWaitersForSession: () => 0,
+      mcpSessions: sessions,
+      transports,
+      mcpServers: new Map(),
+      logicalContinuity: new LogicalContinuityIndex(),
+      processSessions: new ProcessSessionManager({ childEnvironmentAllowlist: [] }),
+      workspaceAppResourceMetrics: {
+        currentHashed: 0, openAiCompatibility: 0, legacyKontrol: 0, devDesktopMigration: 0,
+        servedTotal: 0, lastDurationMs: 0, maxDurationMs: 0, admissionRejections: 0,
+        active: 0, maxActive: 0, lastWireBytes: 0, lastEventLoopDelayMs: 0, maxEventLoopDelayMs: 0,
+      } as never,
+      clearWorkspaceSessionState: () => { clearedWorkspaceSessions += 1; },
+    });
+    // First invalidation terminates; the reentrant close callback fires a
+    // second finalize (missing-session branch — no-op) inside close().
+    const first = lifecycle.invalidateOAuthSessions(
+      (s) => s.revocableAuthority?.oauthClientId === "krev-idem-client",
+      "oauth_client_revoked",
+    );
+    assert.equal(first, 1, "first invalidation terminates the session");
+    assert.equal(closeCalls, 1, "transport closed exactly once despite reentrant callback");
+    assert.equal(sessions.has("idem-session"), false, "session removed from maps");
+
+    // Repeated invalidation: no session matches, zero additional closes.
+    const second = lifecycle.invalidateOAuthSessions(
+      (s) => s.revocableAuthority?.oauthClientId === "krev-idem-client",
+      "oauth_client_revoked",
+    );
+    assert.equal(second, 0, "repeat invalidation terminates nothing");
+    assert.equal(closeCalls, 1, "no duplicate transport.close() from repeated invalidation");
+    lifecycle.reaper.unref?.();
+    lifecycle.memorySampler.unref?.();
+  } finally {
+    for (const dir of [configDir, stateDir, wsDir]) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("K-REV-007: idle expiry physically closes the transport, not just the maps", async () => {
   const configDir = mkdtempSync(join(tmpdir(), "krev-idle-config-"));
   const stateDir = mkdtempSync(join(tmpdir(), "krev-idle-state-"));

@@ -1565,6 +1565,11 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       approvalAttentionDispatcher,
       approvalSurfaceEvents,
       onApprovalAttentionTargetIdentity,
+      // K-REV (B1): terminate active transports on participant revocation.
+      (participantId) => sessionLifecycle.invalidatePrincipalSessions(
+        [`participant:${participantId}`],
+        "participant_revoked",
+      ),
     ),
     mutationReceipts,
     workspaces,
@@ -1601,7 +1606,24 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   // the peer middleware) drives all peer authorization.
   let peerApp: import("express").Express | undefined;
   if (config.peer) {
-    const peerRegistry = PeerCredentialRegistry.open(config.peer.credentialFile);
+    // K-REV (B1): peer credential registry hot-reload must terminate active
+    // peer transports without waiting for a new request. The reload bumps
+    // the grant generation; any session whose recorded revision is stale is
+    // force-terminated. This is proactive closure of an already-superseded
+    // authority — the per-request fence at mcp-http:839 stays as the
+    // second line.
+    const peerRegistry = PeerCredentialRegistry.open(config.peer.credentialFile, {
+      onReload: (event) => {
+        if (!event.changed) return;
+        sessionLifecycle.invalidateOAuthSessions((state) => {
+          if (state.authSource !== "peer_token") return false;
+          // No revision recorded (legacy session): fall back to client-wide
+          // so authority loss never fails open.
+          return state.peerAuthorizationRevision === undefined
+            || state.peerAuthorizationRevision < event.generation;
+        }, "peer_authority_registry_reload");
+      },
+    });
     const peerMcpDeps: McpHttpDeps = { ...mcpHttpDeps, isPeerListener: () => true };
     peerApp = createPeerHttpApp({
       config,
