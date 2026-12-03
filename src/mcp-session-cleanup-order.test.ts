@@ -6,7 +6,7 @@ import { createMcpSessionLifecycle } from "./server/mcp-session-lifecycle.js";
 import { loadConfig } from "./config.js";
 import { LogicalContinuityIndex } from "./mcp-logical-continuity.js";
 import { ProcessSessionManager } from "./process-sessions.js";
-import type { McpSessionState } from "./server/mcp-session-state.js";
+import type { ActiveAuthoritySurface, McpSessionState } from "./server/mcp-session-state.js";
 
 const now = Date.now();
 const config = loadConfig({
@@ -39,7 +39,7 @@ const state: McpSessionState = {
   activeSseStreams: 1,
   transportAttached: true,
   activePolicyWaiters: 0,
-  activeCredentialFingerprints: new Set<string>(),
+  activeAuthoritySurfaces: new Map<string, ActiveAuthoritySurface>(),
   closing: false,
   closed: false,
   endRecorded: false,

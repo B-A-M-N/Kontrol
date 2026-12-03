@@ -84,7 +84,7 @@ export interface McpSessionLifecycle {
   getMemoryPressureState(): { level: "low" | "moderate" | "high"; effectiveHardCap: number; effectiveSoftCap: number };
   finalizeMcpSession(
     sessionId: string,
-    reason: "client_closed" | "server_shutdown" | "expired",
+    reason: "client_closed" | "server_shutdown" | "expired" | "authoritative_invalidation",
     options?: { transport?: Transport; evictionReason?: string; at?: number },
   ): boolean;
   reapIdleMcpSessions(forceClientId?: string): void;
@@ -103,6 +103,10 @@ function buildSessionWindowMetrics(events: Array<{ at: number; kind: McpSessionW
     sessionsPerToolCall: sessionsCreated / Math.max(toolCalls, 1),
   };
 }
+
+/** K-REV-022: bounded transport close retry budget and backoff base. */
+const CLOSE_RETRY_MAX_ATTEMPTS = 3;
+const CLOSE_RETRY_BACKOFF_MS = 250;
 
 export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSessionLifecycle {
   const { config, mcpSessions, transports, mcpServers, logicalContinuity, processSessions, workspaceAppResourceMetrics, clearWorkspaceSessionState } = deps;
@@ -125,6 +129,13 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
     windowEvents: [],
     completedToolCounts: [],
     terminationReasons: new Map(),
+    terminationStates: {
+      authorityInvalidated: 0,
+      closing: 0,
+      closed: 0,
+      closureFailed: 0,
+      closeRetries: 0,
+    },
   };
   const mcpTimingSamples: McpTimingSample[] = [];
   const phaseTimingSamples: PhaseTimingSample[] = [];
@@ -520,18 +531,55 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
     // transport stays attached keeps delivering and holds the socket. The
     // transport's own reentrant close callback is a no-op at this point
     // because the maps are already updated (missing-session branch above).
-    // K-REV-012/B3: closure failure is OBSERVABLE, not silently discarded —
-    // authority invalidation is already committed (the session is out of the
-    // maps and every future request re-validates), so a failed close degrades
-    // to a logged transport leak with the fencing still intact.
-    options.transport?.close().catch((error) => {
-      logEvent(config.logging, "warn", "mcp_session_transport_close_failed", {
-        sessionIdPrefix: sessionIdPrefix(sessionId),
-        terminationReason: state.terminationReason ?? reason,
-        authorityInvalidated: true,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
+    // K-REV-012/B3 + K-REV-022: closure failure is OBSERVABLE and BOUNDEDLY
+    // RECOVERED. Authority invalidation is committed before the close (the
+    // session is out of the maps and every future request re-validates), so
+    // a close failure can no longer authorize anything — but the physical
+    // stream may still deliver. The retry loop re-attempts close with
+    // bounded exponential backoff and logs each failure; the termination
+    // states are: invalidated (committed here) → closing (close invoked) →
+    // closed (no error) or closure_failed after the retry budget exhausts.
+    const transportForClose = options.transport;
+    if (transportForClose) {
+      // K-REV-022 (B4): structured lifecycle — authority invalidation is
+      // committed at this point; physical termination transitions follow.
+      mcpSessionMetrics.terminationStates.authorityInvalidated++;
+      mcpSessionMetrics.terminationStates.closing++;
+      const closeAttempt = async (attempt: number): Promise<void> => {
+        try {
+          await transportForClose.close();
+          mcpSessionMetrics.terminationStates.closed++;
+          logEvent(config.logging, "info", "mcp_session_transport_closed", {
+            sessionIdPrefix: sessionIdPrefix(sessionId),
+            terminationReason: state.terminationReason ?? reason,
+            attempt,
+          });
+        } catch (error) {
+          if (attempt < CLOSE_RETRY_MAX_ATTEMPTS) {
+            const backoffMs = CLOSE_RETRY_BACKOFF_MS * 2 ** (attempt - 1);
+            mcpSessionMetrics.terminationStates.closeRetries++;
+            logEvent(config.logging, "warn", "mcp_session_transport_close_retry_scheduled", {
+              sessionIdPrefix: sessionIdPrefix(sessionId),
+              terminationReason: state.terminationReason ?? reason,
+              attempt,
+              backoffMs,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            setTimeout(() => void closeAttempt(attempt + 1), backoffMs).unref?.();
+          } else {
+            mcpSessionMetrics.terminationStates.closureFailed++;
+            logEvent(config.logging, "error", "mcp_session_transport_close_failed", {
+              sessionIdPrefix: sessionIdPrefix(sessionId),
+              terminationReason: state.terminationReason ?? reason,
+              authorityInvalidated: true,
+              attempts: attempt,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      };
+      void closeAttempt(1);
+    }
     if (reason === "expired") {
       mcpSessionMetrics.evicted++;
       logEvent(config.logging, "info", "mcp_session_expired", {

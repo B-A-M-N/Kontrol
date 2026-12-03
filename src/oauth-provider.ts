@@ -195,7 +195,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   private maintenanceTimer?: NodeJS.Timeout;
   private expiryScanTimer?: NodeJS.Timeout;
   /** K-REV (B2): last observed live client-id set for revocation diffing. */
-  private knownClientIds?: Set<string>;
+
   private readonly oauthStore: SqliteOAuthStore;
   private readonly resourceServerUrl: URL;
 
@@ -569,7 +569,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       // K-REV-002: committed revocation terminates every active transport
       // admitted under this client without depending on the revoked client
       // issuing another request.
-      this.knownClientIds?.delete(clientId);
+
       this.authorityBus?.publish({ kind: "client_revoked", clientIds: [clientId] });
     }
     return revoked;
@@ -598,24 +598,51 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     this.oauthStore.close();
   }
 
+  /** K-REV-021: last observed durable authority snapshot for reconciliation. */
+  private knownAuthoritySnapshot?: Map<string, { tokenHashes: Set<string>; scopes: string[] }>;
+
   /**
-   * K-REV (B2): diff the live client-id set against the last known set; ids
-   * that disappeared are externally committed revocations (another process
-   * or a direct DB administrator). Publish each through the authority bus so
-   * active transports terminate without a new request from the revoked
-   * client. The known set is bounded to the DCR ceiling.
+   * K-REV-021: diff the durable authority state against the last snapshot
+   * and publish every externally committed change:
+   * - a client that disappeared → client_revoked;
+   * - an access token that disappeared → token_revoked (exact fingerprint);
+   * - a scope ceiling that shrank → scope_ceiling_narrowed.
+   * Work is bounded to live authorities (indexed lookups, DCR ceiling).
    */
   private reconcileExternalRevocations(): void {
-    const live = new Set(this.oauthStore.listClientIds());
-    const previous = this.knownClientIds;
+    const live = this.oauthStore.listClientAuthorities();
+    const liveIds = new Set(live.map((entry) => entry.clientId));
+    const previous = this.knownAuthoritySnapshot;
     if (previous !== undefined) {
-      for (const id of previous) {
-        if (!live.has(id)) {
-          this.authorityBus?.publish({ kind: "client_revoked", clientIds: [id] });
+      for (const [clientId, known] of previous) {
+        if (!liveIds.has(clientId)) {
+          this.authorityBus?.publish({ kind: "client_revoked", clientIds: [clientId] });
+          continue;
+        }
+        const now = live.find((entry) => entry.clientId === clientId)!;
+        for (const tokenHash of known.tokenHashes) {
+          if (!now.tokenHashes.includes(tokenHash)) {
+            this.authorityBus?.publish({
+              kind: "token_revoked",
+              clientIds: [clientId],
+              accessTokenSha256: tokenHash,
+            });
+          }
+        }
+        const ceilingShrank = known.scopes.length > 0
+          && (now.scopes.length === 0 || !known.scopes.every((scope) => now.scopes.includes(scope)));
+        if (ceilingShrank) {
+          this.authorityBus?.publish({
+            kind: "scope_ceiling_narrowed",
+            clientIds: [clientId],
+            narrowedScopes: now.scopes,
+          });
         }
       }
     }
-    this.knownClientIds = live;
+    this.knownAuthoritySnapshot = new Map(
+      live.map((entry) => [entry.clientId, { tokenHashes: new Set(entry.tokenHashes), scopes: entry.scopes }]),
+    );
   }
 
   /** K-REV (Batch A2): announce expired access tokens to the authority bus. */

@@ -251,6 +251,7 @@ export function createMcpServer(
     available: boolean,
   ) => void,
   onParticipantRevoked?: (participantId: string) => void,
+  onExternalEnrollmentRevoked?: (enrollmentId: string) => void,
 ): McpServer {
   // note: parameters remain in declared order; scheduledJobs precedes reviewRoutes.
   const serverConstructionStartedAt = performance.now();
@@ -564,6 +565,7 @@ export function createMcpServer(
       webuiProviders: reviewBrowserController?.providers,
       onSupervisorResume,
       onParticipantRevoked,
+      onExternalEnrollmentRevoked,
       onScheduledJobCreated,
       agentMessages,
       approvalRequests,

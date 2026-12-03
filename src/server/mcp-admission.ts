@@ -131,11 +131,19 @@ export class McpAdmission {
     private readonly maxInflightPerKey: number,
     private readonly maxQueue: number,
     private readonly maxQueuePerKey = maxQueue,
+    /**
+     * K-REV-019: deterministic test barrier — every successful admission is
+     * delayed by this many milliseconds AFTER capacity is granted but BEFORE
+     * the grant resolves, holding the request between authorization and
+     * surface registration. Production default 0 (no barrier).
+     */
+    private readonly admissionDelayMs = 0,
   ) {
     if (!Number.isInteger(maxInflight) || maxInflight < 1) throw new Error("maxInflight must be positive");
     if (!Number.isInteger(maxInflightPerKey) || maxInflightPerKey < 1) throw new Error("maxInflightPerKey must be positive");
     if (!Number.isInteger(maxQueue) || maxQueue < 0) throw new Error("maxQueue must be non-negative");
     if (!Number.isInteger(maxQueuePerKey) || maxQueuePerKey < 0) throw new Error("maxQueuePerKey must be non-negative");
+    if (!Number.isFinite(admissionDelayMs) || admissionDelayMs < 0) throw new Error("admissionDelayMs must be non-negative");
   }
 
   getStats(): { active: number; activeWeight: number; availableWeight: number; queued: number; maxInflight: number; maxInflightPerKey: number; maxQueue: number; maxQueuePerKey: number } {
@@ -159,7 +167,15 @@ export class McpAdmission {
     if (this.closed) return Promise.resolve(null);
     if (!Number.isInteger(weight) || weight < 1 || weight > this.maxInflight || weight > this.maxInflightPerKey) return Promise.resolve(null);
     if (signal?.aborted) return Promise.resolve(null);
-    if (this.canAdmit(key, weight)) return Promise.resolve(this.grant(key, weight));
+    if (this.canAdmit(key, weight)) {
+      const grant = this.grant(key, weight);
+      // K-REV-019: deterministic barrier — hold the granted admission before
+      // resolving so a revocation can land between authorization and surface
+      // registration. Capacity is already consumed; the release handle is
+      // unaffected.
+      if (this.admissionDelayMs <= 0) return Promise.resolve(grant);
+      return new Promise((resolve) => setTimeout(() => resolve(grant), this.admissionDelayMs));
+    }
     if (this.queue.length >= this.maxQueue || (this.queuedByKey.get(key) ?? 0) >= this.maxQueuePerKey) return Promise.resolve(null);
 
     return new Promise((resolve) => {

@@ -207,6 +207,8 @@ export interface ServerConfig {
   /** Retained inactive logical-client metric rows; active clients are never evicted. */
   mcpClientMetricsHistoryLimit: number;
   mcpSessionMaxPerClient: number;
+  /** K-REV-019: deterministic admission barrier for revocation-race tests (0 in production). */
+  mcpAdmissionDelayMs: number;
   mcpSessionSoftCap: number;
   mcpSessionHardCap: number;
   /** Require an MCP client catalog acknowledgement before tools/call. */
@@ -1196,6 +1198,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     mcpLogicalContinuityRetentionMs: parsePositiveInteger(env.KONTROL_MCP_LOGICAL_CONTINUITY_RETENTION_MS, 72 * 60 * 60_000, "KONTROL_MCP_LOGICAL_CONTINUITY_RETENTION_MS"),
     mcpClientMetricsHistoryLimit: parsePositiveInteger(env.KONTROL_MCP_CLIENT_METRICS_HISTORY_LIMIT, 5_000, "KONTROL_MCP_CLIENT_METRICS_HISTORY_LIMIT"),
     mcpSessionMaxPerClient: parsePositiveInteger(env.KONTROL_MCP_SESSION_MAX_PER_CLIENT, 20, "KONTROL_MCP_SESSION_MAX_PER_CLIENT"),
+    // K-REV-019: deterministic admission barrier — 0 in production.
+    mcpAdmissionDelayMs: parsePositiveInteger(env.KONTROL_MCP_ADMISSION_DELAY_MS, 0, "KONTROL_MCP_ADMISSION_DELAY_MS") || 0,
     mcpSessionSoftCap: parsePositiveInteger(env.KONTROL_MCP_SESSION_SOFT_CAP, 150, "KONTROL_MCP_SESSION_SOFT_CAP"),
     mcpSessionHardCap: parsePositiveInteger(env.KONTROL_MCP_SESSION_HARD_CAP, 200, "KONTROL_MCP_SESSION_HARD_CAP"),
     mcpToolCatalogAckRequired: parseBoolean(env.KONTROL_MCP_REQUIRE_TOOL_CATALOG_ACK),

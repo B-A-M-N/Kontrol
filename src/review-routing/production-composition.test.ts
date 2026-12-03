@@ -89,7 +89,7 @@ import { readMcpServerVersion } from "../mcp/tool-logging.js";
 import { deriveWebUiSubjectFingerprint } from "../qualification/runtime-qualification.js";
 import { RuntimeQualificationReceiptStore } from "../qualification/runtime-receipts.js";
 import { inspectWorkflowLifecycleRecovery } from "../server/startup-recovery.js";
-import type { McpSessionState } from "../server/mcp-session-state.js";
+import type { ActiveAuthoritySurface, McpSessionState } from "../server/mcp-session-state.js";
 
 const stateDir = mkdtempSync(join(tmpdir(), "kontrol-prod-composition-"));
 let db = openDatabase(stateDir);
@@ -745,7 +745,7 @@ try {
     activeSseStreams: 0,
     transportAttached: false,
     activePolicyWaiters: 0,
-    activeCredentialFingerprints: new Set<string>(),
+    activeAuthoritySurfaces: new Map<string, ActiveAuthoritySurface>(),
     closing: false,
     closed: false,
     endRecorded: false,

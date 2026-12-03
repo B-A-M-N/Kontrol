@@ -26,6 +26,7 @@ import {
   logicalClientIdentity,
   mcpSessionLabel,
   sendJsonRpcError,
+  type ActiveAuthoritySurface,
   type McpPolicyWaiter,
   type McpSessionState,
 } from "./mcp-session-state.js";
@@ -293,9 +294,10 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
     // this request must not re-arm a successor surface that already replaced
     // it.
     let standaloneStreamGeneration: number | undefined;
-    // K-REV-015: the credential fingerprint that admitted THIS request/stream;
-    // removed from the session's authority set at teardown.
-    let requestAdmissionFingerprint: string | undefined;
+    // K-REV-015/020: the authority surface THIS request/stream registered;
+    // removed from the session's registry at teardown.
+    let requestAdmissionSurfaceId: string | undefined;
+    const requestSurfaceId = `${randomUUID()}`;
     const requestAbort = new AbortController();
     const instrumentedResponse = res as unknown as {
       write: (...args: unknown[]) => unknown;
@@ -1011,10 +1013,10 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
             sessionState.inFlightRequests++;
             sessionExecutionCounted = true;
           }
-          // K-REV-015: bind THIS request/stream's exact credential to the
-          // session's authority set. A credential refresh adds a second
-          // fingerprint while older surfaces drain; each surface carries its
-          // own admission authority.
+          // K-REV-015/020: bind THIS request/stream's exact credential as a
+          // per-surface authority entry. A credential refresh adds a second
+          // surface while older surfaces drain; each surface carries its own
+          // admission authority, scopes, and expiry.
           const admissionFingerprint = req.auth?.token
             ? oauthAccessTokenFingerprint(req.auth.token)
             : undefined;
@@ -1029,7 +1031,18 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               const verifier = deps.oauthVerifier();
               const presentedToken = req.auth?.token;
               if (!verifier || !presentedToken) throw new Error("no verifier or token");
-              await verifier.verifyAccessToken(presentedToken);
+              const authInfo = await verifier.verifyAccessToken(presentedToken) as { expiresAt?: number };
+              sessionState.activeAuthoritySurfaces.set(requestSurfaceId, {
+                surfaceId: requestSurfaceId,
+                sessionId,
+                ...(requestAuthContext.authenticatedPrincipalId ? { principalId: requestAuthContext.authenticatedPrincipalId } : {}),
+                credentialFingerprint: admissionFingerprint,
+                grantedScopes: [...(requestAuthContext.oauthScopes ?? [])],
+                ...(authInfo?.expiresAt !== undefined ? { expiresAt: authInfo.expiresAt } : {}),
+                kind: requestIsSseStream ? "get_sse" : requestIsWaiter ? "waiter" : "post",
+                admittedAt: Date.now(),
+              });
+              requestAdmissionSurfaceId = requestSurfaceId;
             } catch {
               deps.recordMcpConnectionEvent?.({
                 kind: "admission_revocation_race_rejected",
@@ -1039,8 +1052,6 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               sendJsonRpcError(res, 401, -32001, "Unauthorized: token revoked between authorization and admission");
               return;
             }
-            sessionState.activeCredentialFingerprints.add(admissionFingerprint);
-            requestAdmissionFingerprint = admissionFingerprint;
           }
           sessionState.requestCount++;
           const rpcMethod = (req.body as { method?: string })?.method;
@@ -1276,12 +1287,11 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                       ...(connectionContext.externalCredentialGeneration !== undefined ? { externalCredentialGeneration: connectionContext.externalCredentialGeneration } : {}),
                     }
                   : undefined,
-                // K-REV-015: per-surface tracking fills this set at admission
-                // and drains it at teardown. The initializing request itself
-                // is an execution surface, so its fingerprint is added by the
-                // admission path, not here — a fingerprint belongs in the set
-                // only while some live surface still carries it.
-                activeCredentialFingerprints: new Set<string>(),
+                // K-REV-020: per-surface tracking fills this registry at
+                // admission and drains it at teardown. The initializing
+                // request itself is an execution surface, so its entry is
+                // added by the admission path, not here.
+                activeAuthoritySurfaces: new Map<string, ActiveAuthoritySurface>(),
                 closing: false,
                 closed: false,
                 endRecorded: false,
@@ -1834,22 +1844,13 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           }
           else if (sessionRequestClass === "waiter" && state.activeLongPollCount > 0) state.activeLongPollCount--;
           else if (sessionRequestClass === "execution" && sessionExecutionCounted && state.inFlightRequests > 0) state.inFlightRequests--;
-          // K-REV-015: after the decrement, drop this surface's credential
-          // fingerprint when the session has no remaining active surface.
-          // Fingerprints admitted by still-live surfaces stay so a later
-          // revocation matches them. This drains the set as surfaces end so
-          // long-lived sessions do not accumulate stale credentials forever;
-          // a set larger than the live surface count is harmless (matching is
-          // over-terminating ONLY if a stale fingerprint equals a revoked
-          // token, which is safe for security, just conservative).
-          if (
-            requestAdmissionFingerprint
-            && state.activeSseStreams === 0
-            && state.activeLongPollCount === 0
-            && state.inFlightRequests === 0
-            && state.activePolicyWaiters === 0
-          ) {
-            state.activeCredentialFingerprints.delete(requestAdmissionFingerprint);
+          // K-REV-020: remove THIS surface's authority entry — precise,
+          // per-surface. A stale fingerprint can no longer accumulate: each
+          // entry dies with its own surface, and revocation matching walks
+          // only live entries.
+          if (requestAdmissionSurfaceId) {
+            state.activeAuthoritySurfaces.delete(requestAdmissionSurfaceId);
+            requestAdmissionSurfaceId = undefined;
           }
           const activityAt = Date.now();
           state.lastTransportActivityAt = activityAt;

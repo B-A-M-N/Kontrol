@@ -170,6 +170,9 @@ export function registerInvocationReviewerTools(server: McpServer, config: Bridg
       if (!svc) return err("Database unavailable.");
       const res = svc.governance.transitionStatus(config, { enrollmentId, status: "revoked", expectedGeneration });
       if (!res.ok) return err(res.message, res.code);
+      // K-REV (B1): terminate active transports admitted under this
+      // enrollment immediately after the durable revocation.
+      config.onExternalEnrollmentRevoked?.(enrollmentId);
       return {
         content: [{ type: "text" as const, text: `Revoked external reviewer enrollment ${enrollmentId} (generation=${res.data.generation}).` }],
         structuredContent: { revoked: true, enrollmentId, generation: res.data.generation },

@@ -318,12 +318,14 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     config.mcpMaxInflightPerSession,
     config.mcpMaxQueue,
     config.mcpMaxQueuePerSession,
+    config.mcpAdmissionDelayMs,
   );
   const mcpWaiterAdmission = new McpAdmission(
     config.mcpMaxWaiters,
     config.mcpMaxWaitersPerSession,
     config.mcpMaxWaiterQueue,
     config.mcpMaxQueuePerSession,
+    config.mcpAdmissionDelayMs,
   );
   // P0 resource admission: dedicated, deliberately small pool for Workspace
   // App resource reads (multi-megabyte serializations). Independent of execution and
@@ -557,26 +559,37 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       if (!affected.has(authority.oauthClientId)) return false;
       if (change.kind === "client_revoked") return true;
       if (change.kind === "token_revoked") {
-        // K-REV-015: match against the set of credentials that actually
-        // admitted live surfaces (requests, streams, waiters), not just the
-        // initializing credential. A stream admitted under token B dies when
-        // B is revoked even though the session was initialized with A.
-        // Legacy sessions with an empty set fall back to the initializing
-        // fingerprint so authority loss never fails open.
-        if (state.activeCredentialFingerprints.size > 0) {
+        // K-REV-020: match against per-surface entries. A stream admitted
+        // under token B dies when B is revoked even though the session was
+        // initialized with A. Legacy sessions with an empty registry fall
+        // back to the initializing fingerprint so authority loss never fails
+        // open.
+        if (state.activeAuthoritySurfaces.size > 0) {
           return change.accessTokenSha256 !== undefined
-            && state.activeCredentialFingerprints.has(change.accessTokenSha256);
+            && [...state.activeAuthoritySurfaces.values()].some(
+              (surface) => surface.credentialFingerprint === change.accessTokenSha256,
+            );
         }
         return authority.accessTokenSha256 === undefined
           || authority.accessTokenSha256 === change.accessTokenSha256;
       }
-      // scope_ceiling_narrowed: terminate only sessions whose admitted scopes
-      // exceed the new ceiling. K-REV-009: a session entirely inside the
-      // ceiling keeps its transport.
+      // scope_ceiling_narrowed: K-REV-020 — evaluate each LIVE surface's own
+      // granted scopes against the new ceiling. A surface whose scopes are
+      // entirely inside the ceiling survives; a surface with withdrawn
+      // permissions terminates (the session terminates when any of its live
+      // surfaces must, since they share one transport).
       if (!change.narrowedScopes || change.narrowedScopes.length === 0) return true;
-      if (!authority.oauthScopes || authority.oauthScopes.length === 0) return true;
       const ceiling = new Set(change.narrowedScopes);
-      return !authority.oauthScopes.every((scope) => ceiling.has(scope));
+      const surfaces = [...state.activeAuthoritySurfaces.values()];
+      if (surfaces.length === 0) {
+        // Legacy: fall back to the session's admitted scopes.
+        if (!authority.oauthScopes || authority.oauthScopes.length === 0) return true;
+        return !authority.oauthScopes.every((scope) => ceiling.has(scope));
+      }
+      return surfaces.some((surface) => {
+        if (surface.grantedScopes.length === 0) return true;
+        return !surface.grantedScopes.every((scope) => ceiling.has(scope));
+      });
     }, `oauth_${change.kind}`);
   });
   const {
@@ -1569,6 +1582,12 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       (participantId) => sessionLifecycle.invalidatePrincipalSessions(
         [`participant:${participantId}`],
         "participant_revoked",
+      ),
+      // K-REV (B1): terminate active transports on external reviewer
+      // enrollment revocation.
+      (enrollmentId) => sessionLifecycle.invalidateOAuthSessions(
+        (state) => state.externalEnrollmentId === enrollmentId,
+        "external_enrollment_revoked",
       ),
     ),
     mutationReceipts,

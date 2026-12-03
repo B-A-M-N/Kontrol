@@ -96,6 +96,38 @@ export class SqliteOAuthStore {
   }
 
   /**
+   * K-REV-021: cross-process authority probe. Returns, per live client, the
+   * set of access-token fingerprints and the current scope ceiling — the
+   * canonical durable state a reconciler diffs against its last known
+   * snapshot. Deleted tokens and narrowed ceilings are visible here; bounded
+   * by the DCR ceiling (indexed lookups only).
+   */
+  listClientAuthorities(): { clientId: string; tokenHashes: string[]; scopes: string[] }[] {
+    const clients = this.database.sqlite
+      .prepare("select client_id, client_json from oauth_clients")
+      .all() as { client_id: string; client_json: string }[];
+    const tokens = this.database.sqlite
+      .prepare("select token_hash, client_id from oauth_access_tokens")
+      .all() as { token_hash: string; client_id: string }[];
+    const tokensByClient = new Map<string, string[]>();
+    for (const row of tokens) {
+      const list = tokensByClient.get(row.client_id) ?? [];
+      list.push(row.token_hash);
+      tokensByClient.set(row.client_id, list);
+    }
+    return clients.map((client) => {
+      let scopes: string[] = [];
+      try {
+        const info = JSON.parse(client.client_json) as { scope?: string };
+        scopes = (info.scope ?? "").split(/\s+/).filter(Boolean);
+      } catch {
+        // Malformed client row: treat as no scopes.
+      }
+      return { clientId: client.client_id, tokenHashes: tokensByClient.get(client.client_id) ?? [], scopes };
+    });
+  }
+
+  /**
    * Administratively update a registered client's durable scope ceiling in
    * `oauth_clients` without requiring a schema change (K-WAKE-MI-004).
    */

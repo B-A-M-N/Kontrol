@@ -62,6 +62,12 @@ export interface BridgeConfig {
    * for a new request from the revoked participant.
    */
   onParticipantRevoked?: (participantId: string) => void;
+  /**
+   * K-REV (B1): invoked after a committed external reviewer enrollment
+   * revocation so active transports admitted under that enrollment are
+   * terminated without waiting for a new request.
+   */
+  onExternalEnrollmentRevoked?: (enrollmentId: string) => void;
   /** Durable agent→WebUI messages/artifacts (clarifications, blockers, findings). */
   agentMessages?: AgentMessageManager;
   /** Pending approval requests for tools/commands that require human approval. */

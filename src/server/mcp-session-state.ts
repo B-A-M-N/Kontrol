@@ -30,6 +30,26 @@ export function resolveMcpMemoryBudget(explicitBytes?: number): number {
   }
 }
 
+/**
+ * K-REV-020: one live authority surface. Created at admission with the exact
+ * admitting credential; removed at teardown. Revocation matching walks these
+ * entries — per-surface scopes and expiry, not session-level aggregates.
+ */
+export interface ActiveAuthoritySurface {
+  surfaceId: string;
+  sessionId: string;
+  principalId?: string;
+  /** Canonical sha256 fingerprint (raw bearer never stored). */
+  credentialFingerprint: string;
+  /** Effective scopes granted to THIS surface's credential. */
+  grantedScopes: readonly string[];
+  /** Epoch seconds; undefined when the credential does not expire. */
+  expiresAt?: number;
+  authorityGeneration?: number;
+  kind: "initialize" | "get_sse" | "post" | "waiter";
+  admittedAt: number;
+}
+
 export interface McpSessionState {
   sessionId: string;
   sessionLabel: string;
@@ -119,16 +139,16 @@ export interface McpSessionState {
     externalCredentialGeneration?: number;
   };
   /**
-   * K-REV-015: canonical fingerprints of EVERY credential currently carrying
-   * an active authority surface on this session — in-flight requests, active
-   * GET SSE delivery surfaces, streaming POST responses, policy waiters. A
-   * credential refresh legitimately introduces a second fingerprint while
-   * older surfaces drain; concurrent requests may carry different
-   * credentials. Revocation matching consults this set, so revoking token B
-   * terminates exactly the surfaces token B admitted, never token A's.
-   * Raw bearer tokens are never stored — canonical sha256 only.
+   * K-REV-020: per-surface authority registry. One entry per live authority
+   * surface (in-flight request, GET SSE stream, streaming POST, waiter),
+   * carrying the exact credential, effective scopes, expiry, and surface
+   * kind. Revocation matching evaluates THIS registry, so a revoked
+   * credential terminates exactly the surfaces it admitted; sibling
+   * credentials and still-authorized surfaces survive. Raw bearer tokens are
+   * never stored — canonical sha256 fingerprints only. Keyed by
+   * server-generated surfaceId; bounded by concurrent-surface limits.
    */
-  activeCredentialFingerprints: Set<string>;
+  activeAuthoritySurfaces: Map<string, ActiveAuthoritySurface>;
   closing: boolean;
   closed: boolean;
   endRecorded: boolean;
@@ -241,6 +261,20 @@ export interface McpSessionMetrics {
   windowEvents: Array<{ at: number; kind: McpSessionWindowKind }>;
   completedToolCounts: number[];
   terminationReasons: Map<string, number>;
+  /**
+   * K-REV-022 (B4): structured termination lifecycle counters.
+   * authorityInvalidated: committed (session removed from maps).
+   * closing / closed: transport.close() invoked / completed without error.
+   * closureFailed: close retry budget exhausted — authority fencing holds,
+   * physical channel may linger. Bounded recovery attempts recorded too.
+   */
+  terminationStates: {
+    authorityInvalidated: number;
+    closing: number;
+    closed: number;
+    closureFailed: number;
+    closeRetries: number;
+  };
 }
 
 export interface McpTimingSample {
