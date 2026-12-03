@@ -111,6 +111,8 @@ export interface McpSessionState {
    */
   revocableAuthority?: {
     oauthClientId?: string;
+    /** sha256 of the admitting access token (raw bearer never stored). */
+    accessTokenSha256?: string;
     oauthScopes?: string[] | null;
     externalEnrollmentId?: string;
     externalCredentialGeneration?: number;

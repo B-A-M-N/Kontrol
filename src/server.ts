@@ -195,7 +195,7 @@ import {
   type WorkspaceAppResourceMetrics,
 } from "./server/mcp-session-state.js";
 import { deriveAuth } from "./server/auth.js";
-import { onOAuthAuthorityChange } from "./server/oauth-revocation-bus.js";
+import { createOAuthAuthorityBus } from "./server/oauth-revocation-bus.js";
 import { createHttpApp, mountWorkspaceAppAssets } from "./server/app.js";
 import { createPeerHttpApp } from "./server/peer-app.js";
 import { createPublicMcpApp } from "./server/public-mcp-app.js";
@@ -366,7 +366,11 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   };
   const workspaceAppResources = createWorkspaceAppResourceServer(config, workspaceAppResourceMetrics, mcpResourceAdmission);
   const serveWorkspaceAppResource = workspaceAppResources.serve;
-  const { oauthEnabled, oauthProvider, bearerAuth, publicBearerAuth, resourceServerUrl, oauthRouter } = deriveAuth(config);
+  // K-REV-013: instance-scoped authority bus — the OAuth provider publishes
+  // committed changes through it and the MCP lifecycle subscribes on it. Two
+  // server instances in one process never observe each other.
+  const oauthAuthorityBus = createOAuthAuthorityBus();
+  const { oauthEnabled, oauthProvider, bearerAuth, publicBearerAuth, resourceServerUrl, oauthRouter } = deriveAuth(config, oauthAuthorityBus);
   const { app } = createHttpApp({ config, oauthProvider, resourceServerUrl, bearerAuth, oauthRouter });
   // ONE shared DB handle for every manager + the review workflow service, so the
   // workflow can commit state + event log in a SINGLE transaction (P1 #15).
@@ -540,14 +544,33 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     },
     clearWorkspaceSessionState: (sessionId) => workspaces.clearSessionState(sessionId),
   });
-  // K-REV-001/002: committed OAuth authority changes (client revocation,
-  // per-token revocation, restrictive scope ceilings) force-terminate every
-  // active transport admitted under the affected client. The provider is
-  // created before the lifecycle, so the subscription is the bridge; the bus
-  // swallows subscriber errors so the OAuth mutation path can never be broken
-  // by invalidation failures.
-  const unsubscribeOAuthInvalidation = onOAuthAuthorityChange((change) => {
-    sessionLifecycle.invalidateOAuthSessions(change.clientIds, `oauth_${change.kind}`);
+  // K-REV-001/002/008/009: committed OAuth authority changes force-terminate
+  // only the sessions whose authority is actually affected. Matching is
+  // precise per change kind — exact token fingerprint for single-token
+  // revocation, client-wide for client revocation, and effective-scope
+  // evaluation for ceiling narrowing (still-authorized sessions survive).
+  const unsubscribeOAuthInvalidation = oauthAuthorityBus.subscribe((change) => {
+    const affected = new Set(change.clientIds);
+    sessionLifecycle.invalidateOAuthSessions((state) => {
+      const authority = state.revocableAuthority;
+      if (!authority?.oauthClientId) return false;
+      if (!affected.has(authority.oauthClientId)) return false;
+      if (change.kind === "client_revoked") return true;
+      if (change.kind === "token_revoked") {
+        // No fingerprint recorded (legacy session admitted before the field
+        // existed): fall back to client-wide so authority loss never fails
+        // open. With a fingerprint, match exactly.
+        return authority.accessTokenSha256 === undefined
+          || authority.accessTokenSha256 === change.accessTokenSha256;
+      }
+      // scope_ceiling_narrowed: terminate only sessions whose admitted scopes
+      // exceed the new ceiling. K-REV-009: a session entirely inside the
+      // ceiling keeps its transport.
+      if (!change.narrowedScopes || change.narrowedScopes.length === 0) return true;
+      if (!authority.oauthScopes || authority.oauthScopes.length === 0) return true;
+      const ceiling = new Set(change.narrowedScopes);
+      return !authority.oauthScopes.every((scope) => ceiling.has(scope));
+    }, `oauth_${change.kind}`);
   });
   const {
     recordMcpTiming,
@@ -1816,6 +1839,10 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     qualificationReceipts,
     runtimeQualificationAuthority,
     close: async () => {
+      // K-REV-013: the authority-change subscription belongs to THIS server
+      // instance and is disposed by its own close lifecycle — never by a
+      // global reset.
+      unsubscribeOAuthInvalidation();
       const peerJobRoutesHandle = (peerApp?.locals as { peerJobRoutesHandle?: { close?: () => Promise<void> } } | undefined)?.peerJobRoutesHandle;
       await peerJobRoutesHandle?.close?.();
       await reviewerInvocationDispatcher.stop();
@@ -2087,14 +2114,10 @@ export async function runServer(config = loadConfig()): Promise<void> {
   }
 
   let shutdownStarted = false;
-  // Assigned after the OAuth session lifecycle is created (line ~549); the
-  // bus subscription must live as long as shutdown can run.
-  let unsubscribeOAuthInvalidation: (() => void) | undefined;
   const shutdown = async () => {
     if (shutdownStarted) return;
     shutdownStarted = true;
     try {
-      unsubscribeOAuthInvalidation?.();
       await drain();
       await new Promise<void>((resolve) => {
         let settled = false;

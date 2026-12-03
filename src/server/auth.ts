@@ -21,6 +21,7 @@ import {
 import type { ServerConfig } from "../config.js";
 import type { EffectiveMcpProfile } from "../mcp/connection-context.js";
 import { SingleUserOAuthProvider } from "../oauth-provider.js";
+import type { OAuthAuthorityBus } from "./oauth-revocation-bus.js";
 
 export interface IngressAuthorityProfile {
   readonly listenerKind: "owner_tunnel" | "owner_oauth" | "external_reviewer_oauth";
@@ -141,7 +142,7 @@ export function createKontrolOAuthRouter(options: AuthRouterOptions): import("ex
   return router;
 }
 
-export function deriveAuth(config: ServerConfig): DerivedAuth {
+export function deriveAuth(config: ServerConfig, authorityBus?: OAuthAuthorityBus): DerivedAuth {
   // K-WAKE-R2-011: Separate OAuth service initialization from listener-specific
   // authentication policy so enabling publicMcp alongside tunnel mode NEVER
   // mounts OAuth or bearerAuth onto the trusted loopback tunnel listener.
@@ -159,7 +160,7 @@ export function deriveAuth(config: ServerConfig): DerivedAuth {
   if (initializeOAuthService) {
     const mcpUrl = resolveMcpResourceUrl(config.publicBaseUrl);
     resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
-    oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir, config.stateAccess);
+    oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir, config.stateAccess, authorityBus);
     const resourceMetadataUrl = getOAuthProtectedResourceMetadataUrl(resourceServerUrl);
     const admissibleScopes = new Set(config.oauth.scopes.length > 0 ? config.oauth.scopes : ["kontrol"]);
     const baseBearerAuth = requireBearerAuth({

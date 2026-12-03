@@ -5,6 +5,7 @@
  * explicit dependency object destructured at function entry.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { oauthAccessTokenFingerprint } from "../oauth-provider.js";
 import { Readable } from "node:stream";
 import type { Socket } from "node:net";
 import { createMcpHandler, InMemoryServerEventBus, isInitializeRequest, isLegacyRequest, checkResourceAllowed } from "@modelcontextprotocol/server";
@@ -1232,6 +1233,10 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 revocableAuthority: connectionContext.authSource === "oauth" && connectionContext.authenticatedPrincipalId?.startsWith("oauth-client:")
                   ? {
                       oauthClientId: connectionContext.authenticatedPrincipalId.slice("oauth-client:".length),
+                      // K-REV-008: exact admitting-credential fingerprint
+                      // (canonical sha256 form shared with the provider).
+                      // Raw token never persisted.
+                      ...(req.auth?.token ? { accessTokenSha256: oauthAccessTokenFingerprint(req.auth.token) } : {}),
                       oauthScopes: connectionContext.oauthScopes ? [...connectionContext.oauthScopes] : null,
                       ...(connectionContext.externalEnrollmentId ? { externalEnrollmentId: connectionContext.externalEnrollmentId } : {}),
                       ...(connectionContext.externalCredentialGeneration !== undefined ? { externalCredentialGeneration: connectionContext.externalCredentialGeneration } : {}),

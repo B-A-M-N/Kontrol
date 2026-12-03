@@ -1,50 +1,60 @@
 /**
- * K-REV-002: In-process notification bus connecting committed OAuth authority
- * changes (client revocation, token revocation, restrictive scope ceilings) to
- * active MCP session/transport invalidation.
+ * K-REV-002/013: instance-scoped notification boundary connecting committed
+ * OAuth authority changes (client revocation, token revocation, restrictive
+ * scope ceilings) to active MCP session/transport invalidation.
  *
- * The OAuth provider publishes AFTER the durable store mutation commits; the
- * MCP HTTP layer subscribes and force-terminates affected sessions. This is
- * deliberately not an event emitter with wildcard semantics: subscribers get
- * the exact clientIds and token fingerprint scopes so matching is precise and
- * idempotent.
+ * The bus is created per server instance (createServer) and handed to both
+ * the OAuth provider (publisher) and the MCP HTTP lifecycle (subscriber), so
+ * two server instances in one process never observe each other's authority
+ * changes and no global listener registry exists to leak.
  *
- * Bounded reconciliation: the publisher must never throw into the OAuth
- * mutation path, and subscriber callbacks must never block it — failures are
- * logged by the subscriber, not propagated here.
+ * The publisher must never throw into the OAuth mutation path, and subscriber
+ * callbacks must never block it — failures are logged by the subscriber, not
+ * propagated here.
  */
 
 export interface OAuthAuthorityChange {
   kind: "client_revoked" | "token_revoked" | "scope_ceiling_narrowed";
   /** Affected OAuth client id(s). */
   clientIds: string[];
+  /**
+   * K-REV-008: for token_revoked, the canonical sha256 fingerprint of the
+   * revoked access token — the exact credential identity. Sessions admitted
+   * under a different token of the same client MUST NOT be terminated by a
+   * single-token revocation.
+   */
+  accessTokenSha256?: string;
   /** For token_revoked / scope_ceiling_narrowed: the new scope ceiling, when applicable. */
   narrowedScopes?: string[];
 }
 
-type Listener = (change: OAuthAuthorityChange) => void;
+export type OAuthAuthorityListener = (change: OAuthAuthorityChange) => void;
 
-const listeners = new Set<Listener>();
+export interface OAuthAuthorityBus {
+  /** Publisher side: the OAuth provider announces committed changes. */
+  publish(change: OAuthAuthorityChange): void;
+  /** Subscriber side: returns this subscription's disposer. */
+  subscribe(listener: OAuthAuthorityListener): () => void;
+}
 
-export function onOAuthAuthorityChange(listener: Listener): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
+export function createOAuthAuthorityBus(): OAuthAuthorityBus {
+  const listeners = new Set<OAuthAuthorityListener>();
+  return {
+    publish(change: OAuthAuthorityChange): void {
+      for (const listener of [...listeners]) {
+        try {
+          listener(change);
+        } catch {
+          // A failing subscriber must never break the OAuth mutation that
+          // already committed. The subscriber owns its error handling.
+        }
+      }
+    },
+    subscribe(listener: OAuthAuthorityListener): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
   };
-}
-
-export function publishOAuthAuthorityChange(change: OAuthAuthorityChange): void {
-  for (const listener of [...listeners]) {
-    try {
-      listener(change);
-    } catch {
-      // A failing subscriber must never break the OAuth mutation that already
-      // committed. The subscriber owns its error handling.
-    }
-  }
-}
-
-/** Test-only: drop every listener so isolated suites never observe each other. */
-export function resetOAuthAuthorityListenersForTest(): void {
-  listeners.clear();
 }
