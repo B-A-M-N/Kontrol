@@ -38,6 +38,7 @@ import type { McpQualificationEvidenceJournal } from "./mcp-qualification-eviden
 import type { McpPolicyWaiterRegistry } from "./policy-waiters.js";
 import type { LogicalContinuityIndex } from "../mcp-logical-continuity.js";
 import { startMcpSseHeartbeat } from "./mcp-sse-heartbeat.js";
+import { registerActiveDeliverySurface } from "./delivery-fencing.js";
 import { logEvent, requestPath, sessionIdPrefix } from "../logger.js";
 import { verifyWorkerToken, type WorkerTokenClaims } from "../acp-worker-token.mjs";
 import { exchangeAgentPtyReviewCredential } from "../agent-pty-review-credential.js";
@@ -299,6 +300,33 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
     let requestAdmissionSurfaceId: string | undefined;
     const requestSurfaceId = `${randomUUID()}`;
     const requestAbort = new AbortController();
+    // K-REV-023: register this HTTP surface for forced delivery termination.
+    // The session key resolves either from the header (post-initialize
+    // traffic) or from the transport-assigned id once initialization
+    // completes. The disposer unregisters at request teardown.
+    let unregisterDeliverySurface: (() => void) | undefined;
+    // K-REV-023: register this HTTP surface for forced delivery termination.
+    // Dependencies (restoreResponseWriters, stopSseHeartbeat) are captured
+    // through getters at invocation time — the registry is installed before
+    // those declarations execute.
+    let registeredSurface: import("./delivery-fencing.js").ActiveDeliverySurface | undefined;
+    const registerDeliverySurface = (deliverySessionId: string): void => {
+      if (unregisterDeliverySurface) return;
+      registeredSurface = {
+        request: req,
+        response: res,
+        abortRequest: () => requestAbort.abort(),
+        stopHeartbeat: () => {
+          stopSseHeartbeat?.();
+          stopSseHeartbeat = undefined;
+        },
+        get restoreWriters() {
+          return restoreResponseWriters;
+        },
+      };
+      unregisterDeliverySurface = registerActiveDeliverySurface(deliverySessionId, registeredSurface);
+    };
+    if (sessionId) registerDeliverySurface(sessionId);
     const instrumentedResponse = res as unknown as {
       write: (...args: unknown[]) => unknown;
       end: (...args: unknown[]) => unknown;
@@ -538,6 +566,8 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
       res.off("finish", onResponseFinish);
       restoreResponseWriters();
       removeSocketAbort?.();
+      unregisterDeliverySurface?.();
+      unregisterDeliverySurface = undefined;
     };
     // P0.2: catch BOTH the request-level abort (req.once aborted) AND the
     // underlying socket close. The latter fires earlier when a tunnel proxy
@@ -1141,6 +1171,11 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           );
           return;
         }
+        // K-REV-024: the initialization revocation fence lives AFTER the
+        // admission grant resolves and BEFORE transport.handleRequest (see
+        // the fence near the dispatch site) — that position covers both the
+        // plain authorization window AND the deterministic admission barrier,
+        // while still running before the SDK registers the session.
         // P1 #31: Admission pressure control — enforce caps at session creation
         const clientIdentity = logicalClientIdentity(req, connectionContext);
         const clientId = clientIdentity.id;
@@ -1236,6 +1271,11 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           sessionIdGenerator: () => randomUUID(),
           onsessioninitialized: (newSessionId) => {
             boundSessionId = newSessionId;
+            // K-REV-023: the initializing request's own response surface is
+            // now keyed by the transport-assigned session id, so authority
+            // invalidation can force-terminate it even before the transport
+            // close path runs.
+            registerDeliverySurface(newSessionId);
             if (transport) {
               transports.set(newSessionId, transport);
               mcpSessions.set(newSessionId, {
@@ -1697,6 +1737,43 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
         }
         admissionRelease = acquiredAdmission;
         res.setHeader("x-kontrol-admission-wait-ms", String(Math.round(admissionWaitMs)));
+      }
+
+      // K-REV-024: initialization race fence, positioned AFTER the admission
+      // grant resolves (the deterministic K-REV-019 barrier release point)
+      // and BEFORE transport.handleRequest — i.e. after authorization AND
+      // after any admission-barrier window, but before the SDK registers the
+      // session in onsessioninitialized. A revocation committed at any point
+      // up to this line rejects the initialize with 401 before a session id,
+      // transport, or protected response can exist.
+      if (initializeRequest && req.auth?.token && deps.oauthEnabled()) {
+        try {
+          const initAuth = authenticatedConnection(req, deps, requestId);
+          if (initAuth.context.authSource === "oauth") {
+            const verifier = deps.oauthVerifier();
+            if (!verifier) throw new Error("no verifier");
+            await verifier.verifyAccessToken(req.auth.token);
+          }
+        } catch {
+          deps.recordMcpConnectionEvent?.({
+            kind: "initialize_revocation_race_rejected",
+            sessionId,
+            requestId,
+            requestKind: "initialize",
+          });
+          logEvent(config.logging, "warn", "mcp_initialize_revocation_race_rejected", {
+            requestId,
+            sessionIdPrefix: sessionIdPrefix(sessionId),
+          });
+          sendJsonRpcError(
+            res,
+            401,
+            -32001,
+            "Unauthorized: token revoked between authorization and session registration",
+            (req.body as { id?: unknown } | undefined)?.id ?? null,
+          );
+          return;
+        }
       }
 
       handlerStartedAt = performance.now();

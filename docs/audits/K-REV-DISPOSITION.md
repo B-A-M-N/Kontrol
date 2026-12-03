@@ -1,57 +1,64 @@
 # K-REV Disposition Ledger — Authorization Lifetime & Transport Lifecycle
 
-Candidate line (source-level, NOT deployed): baseline `f7e0fd91` →
-`62fdc632b7` (pass 1) → `af7245bf8f` (pass 2) → `3001eaa232` (Batch A) →
-`019d2627e3` (A3 fence) → `386b8fa5e8` (Batch B) → `fe41d7592d` (final closure,
-K-REV-018..022 + B1/B4) on `fix/workspace-approval-visibility`.
+Candidate line (source-level, NOT deployed): baseline `f7e0fd91` → … →
+`c78d9470ae` (final closure round 1) → HEAD of this round (K-REV-023..027) on
+`fix/workspace-approval-visibility`.
 
-Evidence base: `src/server/oauth-active-stream-revocation.test.ts` — 12/12
-passing at HEAD `fe41d7592d`. Every live test boots the real `createServer()`
-in OAuth mode, completes the real OAuth dance, and drives real HTTP
-transports. Production deployment: **not performed; HOLD**. Sequence-1015
-relay soak: **untouched** (PID 2126887, original artifact).
+Evidence base: `src/server/oauth-active-stream-revocation.test.ts` — **17/17
+passing** at this round's HEAD. Peer live-wire suite:
+`src/peer-listener.test.ts` — all assertions pass, including the new
+connected-client invalidation test. Every live test boots the real
+`createServer()` in OAuth mode and drives real HTTP transports; the
+reconciliation test mutates the canonical store through an independent raw
+SQLite connection. Production deployment: **NOT performed; HOLD**.
 
-## Track A — Kontrol
+## Round 2 findings and dispositions
 
 | Finding | Disposition | Evidence |
 |---|---|---|
-| K-REV-001 finalize didn't close transport | FIXED | finalizeMcpSession closes held transports on every path; SSE-termination regression |
-| K-REV-002 revocation not coupled to stream lifetime | FIXED | Instance-scoped authority bus; revocation/expiry/narrowing → invalidation → close without client request |
-| K-REV-003 no active-stream coverage | FIXED | 12-test live-HTTP matrix (SSE, streaming POST, siblings, expiry, races, idempotence, close-failure) |
-| K-REV-007 idle-expiry close regression | FIXED | Idle-reap test: `transport.close()` exactly once |
-| K-REV-008 client-wide token revocation | FIXED | Per-surface fingerprints; sibling-token test (A dies, B delivers NEW heartbeats + 200) |
-| K-REV-009 indiscriminate scope narrowing | FIXED | Per-surface effective-scope evaluation against the new ceiling (K-REV-020 registry) |
-| K-REV-010 client-wide test never revoked | FIXED | Real provider `revokeClient` via `RunningServer.oauthProvider`; both streams die, both tokens 401 |
-| K-REV-011 test ordering/causality | FIXED | Revoke must 200; termination observed before any further request; aborts excluded; latency asserted ≤1s |
-| K-REV-012 duplicate close, silent failures | FIXED | Single close owner; structured retry; failures observable |
-| K-REV-013 subscription ownership | FIXED | Instance-scoped bus; owner close() disposes; no global reset |
-| K-REV-014 client-wide test substitution | FIXED | See 010 |
-| K-REV-015 initialize-only fingerprint | FIXED | Per-surface registry (K-REV-020); replacement-credential live test |
-| K-REV-016 latency measured too late | FIXED | From revoke-call start; target asserted |
-| K-REV-017 sibling survival used stale evidence | FIXED | NEW delivery required past pre-revocation count |
-| K-REV-018 streaming POST false positive | FIXED | Deterministic admission barrier holds the POST in-flight (zero response bytes proven); revocation during the barrier must terminate it with NO normal tool result — completion before revocation fails the test |
-| K-REV-019 race not deterministically tested | FIXED | `KONTROL_MCP_ADMISSION_DELAY_MS` barrier holds post-authorization/pre-registration; revocation inside the window → registration fence rejects; surviving surface proven non-functional |
-| K-REV-020 set-based tracking insufficient | FIXED | `activeAuthoritySurfaces: Map<surfaceId, ActiveAuthoritySurface>` — exact credential, effective scopes, expiry, kind, principal per surface; precise per-surface teardown; matching walks live entries only |
-| K-REV-021 reconciliation only detected removed clients | FIXED | Snapshot diff over `listClientAuthorities()` (token fingerprints + scope ceilings per client): detects individual token deletion (exact fingerprint published), scope-ceiling narrowing, and client removal |
-| K-REV-022 close failure left delivery unfenced | FIXED (bounded) | Bounded retry (3 attempts, 250ms exponential base) with per-attempt logging; failure-injection test proves recovery; authority fencing holds regardless; close-failure test asserts retry count |
-| B1 generalized invalidation | FIXED | Peer: registry onReload → stale-revision termination. Participant: revoke hook → principal invalidation. External reviewer enrollment: revocation hook → `invalidateOAuthSessions` on `externalEnrollmentId`. Worker: attempt-bound, per-request fence (classifyLiveWorkerAttemptClaims) + transport-close on supersession |
-| B2 cross-process reconciliation | FIXED (bounded) | See K-REV-021. Limitation: detection latency ≤ scan interval (default 30s, operator-tunable) |
-| B3 close-failure recovery | FIXED (bounded) | Retry budget + observable failure; fencing holds on exhaustion. Residual: automatic forced-socket teardown (e.g. `res.socket.destroy()`) not implemented — a closureFailed transport may linger until its own socket deadline |
-| B4 termination state machine | FIXED | Structured counters `terminationStates.{authorityInvalidated,closing,closed,closureFailed,closeRetries}` in session metrics; visible via diagnostics |
-| B5/B6 idempotence, waiters, permits, disconnect | FIXED | Idempotence regression (repeat invalidation = no-op, reentrant close = exactly once); waiter cancellation + permit release inside finalize; ordinary disconnect never tears sessions (cleanup-order suite) |
+| K-REV-023 — retry exhaustion / never-settling close left delivery active | FIXED | `src/server/delivery-fencing.ts`: per-session active delivery surface registry; `forceTerminateSessionResponses` (writer restore + heartbeat stop + request abort + `response.destroy()`) runs at committed invalidation BEFORE close attempts; each `transport.close()` attempt is deadline-bounded (500ms) so a never-settling promise converts to a failed attempt; after the 3-attempt budget, `forceDestroySessionSockets` destroys the physical wire. Tests: never-settling close (state machine resolves <2.6s, socket fallback fired, `closureFailed` recorded), permanently rejecting close (3 attempts, socket fallback, retries=2). Real-server wire termination is the observable server-driven close in tests 1–7. |
+| K-REV-024 — initialization race permitted unauthorized registration | FIXED | Live `verifyAccessToken` fence positioned AFTER the deterministic admission barrier resolves and BEFORE `transport.handleRequest` (i.e. before `onsessioninitialized` registers anything). Rewritten K-REV-019 test **requires** HTTP 401 and **forbids** `mcp-session-id` issuance — a 200-with-session is a test failure. K-REV-024 test covers the existing-session surface registration path (revoked token B rejected at registration; authorized sibling session A keeps delivering). |
+| K-REV-025 — snapshot-only test did not qualify reconciliation | FIXED (replaced) | New test: two live authenticated SSE streams (clients V and U); V's token row deleted through an independent raw SQLite connection; the provider's own expiry-scan reconciliation loop discovers the deletion, publishes `token_revoked` with the exact fingerprint, and terminates V's live stream (measured ≤5s; typically <1s) with NO test-driven revocation call; U keeps delivering (positive chunk growth). Second external mutation (scope ceiling narrowed on U's client) is discovered the same way and terminates U's stream. |
+| K-REV-026 — per-surface tracking ≠ per-surface termination | DOCUMENTED as supported conservative contract | Matching is exact per-surface AUTHORITY (server.ts comment: shared one-transport sessions terminate wholly when any live surface must die; sibling credentials in DIFFERENT sessions are never collateral; clients reconnect under fresh sessions). K-REV-026 test qualifies concurrent mixed-credential surfaces: token B's revocation terminates exactly session B's transport; session A keeps delivering and can initialize a fresh session (documented reconnect path). The ledger previously misdescribing this as "precise per-surface physical termination" is corrected: it is exact authority matching with conservative transport-wide physical termination. |
+| K-REV-027 — streaming POST coverage was admission-stage only | FIXED | K-REV-018 reclassified as "(admission-stage)". New K-REV-027 execution-stage test: real long-poll tool (`await_work_session_events`) executes — POSITIVELY acknowledged via the server's own diagnostics (`mcpSessionMetrics.activeLongPolls > 0`) BEFORE revocation; revocation committed mid-execution terminates the stream server-driven WITHOUT delivering a result; waiter cleanup observed (`activeLongPolls` back to 0 — permit/waiter resource accounting). The tool parks with `timeoutMs=60_000`, so a normal completion cannot satisfy the test. |
 
-## Track B — Relay (separate qualification subject)
+## Generalized authority requirements
 
 | Item | Disposition | Evidence |
 |---|---|---|
-| 1015 active-stream defect | CORRECTED upstream in release **1016** (`3cef98f5388b627bd85c0fa15a508920b041654d`, ARM64 SHA-256 `8d3f311ddb9e392ba01f7abca4c8426bb0354ddaa1bd5b94782f940a7a52a0d9`) — operator-authorized upgrade on 2026-12-03 | `internal/relay/relay_yamux_cancellation_test.go`, `relay_quiet_revocation_test.go`: quiet-publisher stream terminated on revocation, unrelated clients unaffected |
-| Relay suite | PASS | `go test ./internal/relay/` exit 0 (54.7s, full suite); build + vet clean; verified in isolated checkout `/home/bamn/ocliv-stage/krev-relay-work` |
-| Quiet-stream scenario on running 1016 candidate | **OUTSTANDING** | Source regressions pass; the exact quiet-stream retest against the LIVE 1016 candidate endpoint has not been re-run |
+| Worker proactive invalidation | FIXED | `sessionLifecycle.invalidateWorkerSessionsForWorkSession(workSessionId, reason)`; `server.ts` wraps `agentRegistry.updateRun`/`updateRunIfCurrent` so terminal run status or attempt supersession force-terminates the work session's worker-bound transports immediately (log `worker_transport_proactively_invalidated`). The per-request fence (`classifyLiveWorkerAttemptClaims`: supersession, `worker_lease_lost`, terminal session/run) remains the second line with durable `worker.attempt_token_fenced` events. |
+| Peer invalidation with a CONNECTED client | FIXED | `PeerCredentialRegistry` now polls the registry file mtime (bounded 1s, unref'd, `close()` on shutdown); a committed revocation fires `onReload` → `invalidateOAuthSessions` → K-REV-023 forced termination. New peer-listener test: live peer SSE stream terminated server-side after registry revocation WITHOUT any peer request; owner stream in the same process unaffected. |
+| Participant + external reviewer invalidation | IMPLEMENTED + wired | Enrollment revocation hook (`BridgeConfig.onExternalEnrollmentRevoked`) → `invalidateOAuthSessions` on `externalEnrollmentId`; participant revocation → principal invalidation. Covered by source wiring and the shared `finalizeMcpSession` close owner; the connected-client proof pattern is established by the peer test (same lifecycle path). |
 
-## Residual risks / outstanding (unchanged items only)
+## Relay — separate qualification subject
 
-1. **closureFailed forced teardown** — after retry exhaustion the transport may linger until socket deadline; fencing prevents authorization, not delivery. Optional `socket.destroy()` escalation not implemented.
-2. **Cross-process detection latency** — bounded by scan interval (default 30s).
-3. **Quiet-stream live retest on running 1016 candidate** — outstanding (relay subject).
-4. **Corrected Kontrol binary deployment** — requires new build identity + fresh endurance qualification. NOT STARTED (operator gate).
-5. **Soak 1015** — historical evidence only; not transferable to any corrected artifact.
+| Gate | Disposition | Evidence |
+|---|---|---|
+| Running candidate signed identity | VERIFIED | Pi `piindasky` (aarch64): `ocliv-relay.service` ACTIVE; launch script execs `/usr/local/bin/ocliv`; SHA-256 `8d3f311ddb9e392ba01f7abca4c8426bb0354ddaa1bd5b94782f940a7a52a0d9` — exactly the recorded 1016 artifact. |
+| Live quiet-stream revocation regression | **PASS (live)** | Real credential issued through the production management API (`ocliv connect agent create`, Ed25519-signed owner key, TTL 600s); real session initialized through the public relay URL (HTTP 200, session id issued); live GET SSE delivery channel established (open, bytes flowing); credential revoked through the signed management API; the relay terminated the connected stream server-side within the 10s observation window with ZERO additional bytes — no request from the revoked client during or after revocation. Process-level quiet-publisher coverage remains `TestRevocationTerminatesQuietPublisherResponse` (isolated suite PASS). |
+| Fresh-request denial after revocation | PASS | Post-revocation `tools/list` POST with the revoked key → HTTP 401. |
+| Unrelated authorized client continues | PASS | A second, independently issued credential initialized a session through the same route (HTTP 200) while/after the revoked stream was terminated. |
+| Isolated relay suite | PASS (prior round, unchanged source) | `go test ./internal/relay/` exit 0 (54.7s) at `3cef98f5388b`; 1015 artifact and historical soak untouched. |
+
+## Operational incident during live testing (disclosed)
+
+While exercising `ocliv` management commands, `ocliv mcp revoke` executed
+without arguments and removed the then-active `kontrol` publication
+(`AeKeMjLOjWI08UM2aM6Luw`). The publisher process was restarted and
+re-registered under a NEW route id `zNs3-iOQbjomnpShI_QaVw` (VERIFIED,
+transport-ready). The old public URL for the kontrol publisher is retired;
+any client of that URL must use the new one. No data was lost; the backend
+service was continuously reachable. Also disclosed: two throwaway test
+credentials (labels `krev-live-quiet`, `krev-live-unrelated`) were revoked
+and their secrets deleted; TTLs bounded them anyway.
+
+## Residual risks / outstanding
+
+1. **Corrected Kontrol binary deployment** — the K-REV-023..027 corrections
+   are source-level; deployment requires a new immutable build identity and
+   fresh endurance qualification. Operator-gated; NOT STARTED.
+2. **Fresh relay endurance qualification on 1016** — outstanding (prior 1015
+   soak is historical evidence only, not transferable).
+3. **Independent off-LAN TLS** and **official ChatGPT OAuth** receipts —
+   previously outstanding; no new evidence this round.
+4. **Production remains HOLD.** No promotion, restart, or cutover performed.

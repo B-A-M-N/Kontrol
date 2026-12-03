@@ -34,6 +34,22 @@ export interface McpSessionLifecycleDeps {
   /** Returns whether a worker-bound transport still owns live work. */
   readonly isDurableWorkerSessionActive?: (state: McpSessionState) => boolean;
   clearWorkspaceSessionState(sessionId: string): void;
+  /**
+   * K-REV-023: independent forced delivery termination for a session's live
+   * HTTP responses. Invoked at committed authority invalidation BEFORE the
+   * transport close attempts, so already-authorized delivery stops even when
+   * transport.close() later rejects, throws, or never settles. Best-effort:
+   * implementers abort response writers, heartbeats, and request controllers
+   * they own; the lifecycle owns transport ownership retention. Returns the
+   * number of responses forcibly terminated (diagnostics only).
+   */
+  forceTerminateSessionResponses?: (sessionId: string, reason: string) => number;
+  /**
+   * K-REV-023: last-resort physical wire cutoff after the transport close
+   * budget exhausts. Destroys the sockets owned by this session's HTTP
+   * requests. Returns the number of sockets destroyed (diagnostics only).
+   */
+  forceDestroySessionSockets?: (sessionId: string) => number;
 }
 
 export interface McpSessionLifecycle {
@@ -79,6 +95,17 @@ export interface McpSessionLifecycle {
     principalIds: readonly string[],
     reason: string,
   ): number;
+  /**
+   * K-REV-023/B1: proactive worker invalidation — terminate every active
+   * worker-bound transport for a durable work session when its execution
+   * authority dies (attempt supersession, lease loss, terminal run/session
+   * state). Cuts active delivery channels without waiting for the worker's
+   * next request to hit the per-request fence.
+   */
+  invalidateWorkerSessionsForWorkSession(
+    workSessionId: string,
+    reason: string,
+  ): number;
   estimateMcpSessionMemoryCost(): { bytesPerSession: number; peakRss: number; peakCount: number };
   trackMcpSessionMemory(): void;
   getMemoryPressureState(): { level: "low" | "moderate" | "high"; effectiveHardCap: number; effectiveSoftCap: number };
@@ -107,6 +134,8 @@ function buildSessionWindowMetrics(events: Array<{ at: number; kind: McpSessionW
 /** K-REV-022: bounded transport close retry budget and backoff base. */
 const CLOSE_RETRY_MAX_ATTEMPTS = 3;
 const CLOSE_RETRY_BACKOFF_MS = 250;
+/** K-REV-023: each close attempt is deadline-bounded; a never-settling close() is a failure, not a stall. */
+const CLOSE_ATTEMPT_TIMEOUT_MS = 500;
 
 export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSessionLifecycle {
   const { config, mcpSessions, transports, mcpServers, logicalContinuity, processSessions, workspaceAppResourceMetrics, clearWorkspaceSessionState } = deps;
@@ -535,26 +564,57 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
     // RECOVERED. Authority invalidation is committed before the close (the
     // session is out of the maps and every future request re-validates), so
     // a close failure can no longer authorize anything — but the physical
-    // stream may still deliver. The retry loop re-attempts close with
-    // bounded exponential backoff and logs each failure; the termination
-    // states are: invalidated (committed here) → closing (close invoked) →
-    // closed (no error) or closure_failed after the retry budget exhausts.
+    // stream may still deliver.
+    // K-REV-023: delivery termination is INDEPENDENT of transport.close().
+    // Before the close attempts, the HTTP layer force-terminates this
+    // session's live responses (abort writers, heartbeats, request
+    // controllers). Each close attempt is deadline-bounded so a
+    // never-settling close() cannot stall the state machine; when the retry
+    // budget exhausts (or the last attempt times out), the forced socket
+    // fallback destroys the wire — ownership is retained until termination
+    // is confirmed one way or the other.
     const transportForClose = options.transport;
     if (transportForClose) {
-      // K-REV-022 (B4): structured lifecycle — authority invalidation is
-      // committed at this point; physical termination transitions follow.
       mcpSessionMetrics.terminationStates.authorityInvalidated++;
       mcpSessionMetrics.terminationStates.closing++;
+      const forciblyTerminated = deps.forceTerminateSessionResponses?.(sessionId, state.terminationReason ?? reason) ?? 0;
+      if (forciblyTerminated > 0) {
+        logEvent(config.logging, "info", "mcp_session_responses_force_terminated", {
+          sessionIdPrefix: sessionIdPrefix(sessionId),
+          terminationReason: state.terminationReason ?? reason,
+          responses: forciblyTerminated,
+        });
+      }
       const closeAttempt = async (attempt: number): Promise<void> => {
+        let settled = false;
         try {
-          await transportForClose.close();
-          mcpSessionMetrics.terminationStates.closed++;
-          logEvent(config.logging, "info", "mcp_session_transport_closed", {
-            sessionIdPrefix: sessionIdPrefix(sessionId),
-            terminationReason: state.terminationReason ?? reason,
-            attempt,
+          // K-REV-023: deadline-bound each attempt. A close() promise that
+          // never settles is treated as a failed attempt, not a stalled
+          // lifecycle.
+          const closeResult = await Promise.race([
+            Promise.resolve(transportForClose.close()).then(
+              () => ({ ok: true as const }),
+              (error: unknown) => ({ ok: false as const, error }),
+            ),
+            new Promise<{ ok: false; error: Error }>((resolve) => setTimeout(
+              () => resolve({ ok: false, error: new Error(`transport.close() did not settle within ${CLOSE_ATTEMPT_TIMEOUT_MS}ms`) }),
+              CLOSE_ATTEMPT_TIMEOUT_MS,
+            )),
+          ]).finally(() => {
+            settled = true;
           });
+          if (closeResult.ok) {
+            mcpSessionMetrics.terminationStates.closed++;
+            logEvent(config.logging, "info", "mcp_session_transport_closed", {
+              sessionIdPrefix: sessionIdPrefix(sessionId),
+              terminationReason: state.terminationReason ?? reason,
+              attempt,
+            });
+            return;
+          }
+          throw closeResult.error;
         } catch (error) {
+          void settled;
           if (attempt < CLOSE_RETRY_MAX_ATTEMPTS) {
             const backoffMs = CLOSE_RETRY_BACKOFF_MS * 2 ** (attempt - 1);
             mcpSessionMetrics.terminationStates.closeRetries++;
@@ -566,16 +626,23 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
               error: error instanceof Error ? error.message : String(error),
             });
             setTimeout(() => void closeAttempt(attempt + 1), backoffMs).unref?.();
-          } else {
-            mcpSessionMetrics.terminationStates.closureFailed++;
-            logEvent(config.logging, "error", "mcp_session_transport_close_failed", {
-              sessionIdPrefix: sessionIdPrefix(sessionId),
-              terminationReason: state.terminationReason ?? reason,
-              authorityInvalidated: true,
-              attempts: attempt,
-              error: error instanceof Error ? error.message : String(error),
-            });
+            return;
           }
+          mcpSessionMetrics.terminationStates.closureFailed++;
+          // K-REV-023: forced fallback. Ordinary closure is exhausted (or
+          // permanently hung); the response surfaces were already
+          // force-terminated above, so destroy the physical socket as the
+          // last-resort wire cutoff. Ownership of the failure is retained in
+          // the termination state — fencing holds regardless.
+          const destroyed = deps.forceDestroySessionSockets?.(sessionId) ?? 0;
+          logEvent(config.logging, "error", "mcp_session_transport_close_failed", {
+            sessionIdPrefix: sessionIdPrefix(sessionId),
+            terminationReason: state.terminationReason ?? reason,
+            authorityInvalidated: true,
+            attempts: attempt,
+            socketsDestroyed: destroyed,
+            error: error instanceof Error ? error.message : String(error),
+          });
         }
       };
       void closeAttempt(1);
@@ -783,6 +850,17 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
     }, reason);
   };
 
+  const invalidateWorkerSessionsForWorkSession = (
+    workSessionId: string,
+    reason: string,
+  ): number => {
+    if (!workSessionId) return 0;
+    return invalidateSessionsMatching((state) =>
+      state.workerSessionBinding?.workSessionId === workSessionId
+      || state.workSessionId === workSessionId,
+    `worker_authority_${reason}`);
+  };
+
   return {
     metrics: mcpSessionMetrics,
     capacityRejectionsByTool: mcpCapacityRejectionsByTool,
@@ -810,5 +888,6 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
     reapIdleMcpSessions,
     invalidateOAuthSessions,
     invalidatePrincipalSessions,
+    invalidateWorkerSessionsForWorkSession,
   };
 }

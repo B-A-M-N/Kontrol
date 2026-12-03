@@ -61,6 +61,11 @@ export class PeerCredentialRegistry {
   private degradedAt: number | undefined;
   private degradedReason: PeerCredentialReload["reason"];
   private lastFailure: string | undefined;
+  /** K-REV-023/B1: bounded mtime poll so committed revocations/rotations are
+   * discovered proactively — connected delivery channels must be terminated
+   * without waiting for a peer request to trigger maybeReload(). */
+  private reloadTimer?: NodeJS.Timeout;
+  private closed = false;
   onReload?: ((event: PeerCredentialReload) => void) | undefined;
 
   private constructor(
@@ -79,11 +84,34 @@ export class PeerCredentialRegistry {
     this.onReload = onReload;
   }
 
-  static open(filePath: string, options?: { onReload?: (event: PeerCredentialReload) => void }): PeerCredentialRegistry {
+  static open(filePath: string, options?: { onReload?: (event: PeerCredentialReload) => void; reloadPollMs?: number }): PeerCredentialRegistry {
     const file = loadPeerCredentialFile(filePath);
     const stat = statSync(filePath);
     const grantHash = peerGrantHash(file.peers);
-    return new PeerCredentialRegistry(filePath, file.peers, stat.mtimeMs, grantHash, Date.now(), options?.onReload);
+    const registry = new PeerCredentialRegistry(filePath, file.peers, stat.mtimeMs, grantHash, Date.now(), options?.onReload);
+    // K-REV-023/B1: proactive discovery of committed registry changes.
+    // The timer is bounded (default 1s), unref'd so it never holds the
+    // process, and a test/operator can disable it with reloadPollMs: 0.
+    const pollMs = options?.reloadPollMs ?? 1_000;
+    if (pollMs > 0) {
+      registry.reloadTimer = setInterval(() => {
+        if (registry.closed) return;
+        try {
+          registry.maybeReload();
+        } catch {
+          // maybeReload owns its failure semantics; the poll itself must
+          // never crash the interval.
+        }
+      }, pollMs);
+      registry.reloadTimer.unref?.();
+    }
+    return registry;
+  }
+
+  /** Stops the proactive reload poll (server shutdown). */
+  close(): void {
+    this.closed = true;
+    if (this.reloadTimer) clearInterval(this.reloadTimer);
   }
 
   get currentGeneration(): number {

@@ -84,6 +84,7 @@ import { createWorkspaceStore } from "./workspace-store.js";
 import { formatAgentsPath, WorkspaceRegistry } from "./workspaces.js";
 import { createWorkSessionManager, type WorkSessionManager } from "./work-sessions.js";
 import { createAgentRegistryManager } from "./acp-registry.js";
+import type { PersistentAcpRun } from "./acp/registry/types.js";
 import { createAcpServer } from "./acp-server.js";
 import { type ContinuationDispatcher, type LiveWaiterRegistry } from "./acp-bridge.js";
 import { createEventStore } from "./event-log.js";
@@ -196,6 +197,7 @@ import {
 } from "./server/mcp-session-state.js";
 import { deriveAuth } from "./server/auth.js";
 import { createOAuthAuthorityBus } from "./server/oauth-revocation-bus.js";
+import { forceTerminateSessionResponses, forceDestroySessionSockets } from "./server/delivery-fencing.js";
 import { createHttpApp, mountWorkspaceAppAssets } from "./server/app.js";
 import { createPeerHttpApp } from "./server/peer-app.js";
 import { createPublicMcpApp } from "./server/public-mcp-app.js";
@@ -545,6 +547,10 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       return workSession?.lifecycle === "active_worker" || workSession?.status === "resuming";
     },
     clearWorkspaceSessionState: (sessionId) => workspaces.clearSessionState(sessionId),
+    // K-REV-023: independent delivery fencing — terminate live responses and
+    // (as last resort) destroy sockets without depending on transport.close().
+    forceTerminateSessionResponses: (sessionId) => forceTerminateSessionResponses(sessionId),
+    forceDestroySessionSockets: (sessionId) => forceDestroySessionSockets(sessionId),
   });
   // K-REV-001/002/008/009: committed OAuth authority changes force-terminate
   // only the sessions whose authority is actually affected. Matching is
@@ -576,8 +582,18 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       // scope_ceiling_narrowed: K-REV-020 — evaluate each LIVE surface's own
       // granted scopes against the new ceiling. A surface whose scopes are
       // entirely inside the ceiling survives; a surface with withdrawn
-      // permissions terminates (the session terminates when any of its live
-      // surfaces must, since they share one transport).
+      // permissions terminates.
+      //
+      // K-REV-026 — SUPPORTED CONSERVATIVE TRANSPORT CONTRACT (documented,
+      // not an implementation accident): an MCP session shares ONE HTTP
+      // transport across all its concurrent request/stream surfaces. When
+      // any live surface loses authority, the whole transport terminates.
+      // This is exact per-surface AUTHORITY matching (a sibling credential
+      // in a DIFFERENT session is never collateral), but deliberately NOT
+      // per-surface physical termination. Clients reconnect and re-admit
+      // their still-authorized surfaces under a fresh session/credential
+      // (the ordinary reconnect path). Precision of authority never claims
+      // surgical survival of sibling surfaces on the SAME transport.
       if (!change.narrowedScopes || change.narrowedScopes.length === 0) return true;
       const ceiling = new Set(change.narrowedScopes);
       const surfaces = [...state.activeAuthoritySurfaces.values()];
@@ -745,6 +761,47 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     },
   });
   const agentRegistry = createAgentRegistryManager(db, { enabled: config.webhookEnabled, allowedHosts: config.webhookAllowedHosts });
+  // K-REV-023/B1: proactive worker invalidation. When a run's authority
+  // dies (terminal status or attempt supersession), every worker-bound
+  // transport for that run's durable work session is force-terminated
+  // immediately — the per-request fence (classifyLiveWorkerAttemptClaims)
+  // still catches any racing request, but active delivery channels no
+  // longer wait for one.
+  const rawRegistryUpdateRun = agentRegistry.updateRun.bind(agentRegistry);
+  const rawRegistryUpdateRunIfCurrent = agentRegistry.updateRunIfCurrent?.bind(agentRegistry);
+  const onWorkerRunAuthorityChange = (runId: string, updates: Partial<PersistentAcpRun>): void => {
+    const terminalStatus = typeof updates.status === "string"
+      && ["completed", "failed", "cancelled"].includes(updates.status);
+    const superseded = typeof updates.attemptNumber === "number" && updates.attemptNumber > 0;
+    if (!terminalStatus && !superseded) return;
+    const run = agentRegistry.getRun(runId);
+    const workSessionId = run?.workSessionId ?? updates.workSessionId;
+    if (!workSessionId) return;
+    const terminated = sessionLifecycle.invalidateWorkerSessionsForWorkSession(
+      workSessionId,
+      terminalStatus ? `run_${updates.status}` : "attempt_superseded",
+    );
+    if (terminated > 0) {
+      logEvent(config.logging, "warn", "worker_transport_proactively_invalidated", {
+        runId,
+        workSessionId,
+        terminalStatus: terminalStatus ? updates.status : undefined,
+        attemptNumber: updates.attemptNumber,
+        sessionsTerminated: terminated,
+      });
+    }
+  };
+  agentRegistry.updateRun = ((runId: string, updates: Partial<PersistentAcpRun>) => {
+    rawRegistryUpdateRun(runId, updates);
+    onWorkerRunAuthorityChange(runId, updates);
+  }) as typeof agentRegistry.updateRun;
+  if (rawRegistryUpdateRunIfCurrent) {
+    agentRegistry.updateRunIfCurrent = ((runId: string, expected: { status: string; attemptNumber: number }, updates: Partial<PersistentAcpRun>) => {
+      const applied = rawRegistryUpdateRunIfCurrent(runId, expected, updates);
+      if (applied) onWorkerRunAuthorityChange(runId, updates);
+      return applied;
+    }) as typeof agentRegistry.updateRunIfCurrent;
+  }
   // Seed the well-known topology: the WebUI is the ACP reviewer;
   // the CLI coding agent registers itself as the ACP *agent* at runtime.
   agentRegistry.ensure({
@@ -1624,6 +1681,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   // same code path with isPeerListener set; req.peerPrincipal (attached by
   // the peer middleware) drives all peer authorization.
   let peerApp: import("express").Express | undefined;
+  let peerRegistry: import("./peer/auth.js").PeerCredentialRegistry | undefined;
   if (config.peer) {
     // K-REV (B1): peer credential registry hot-reload must terminate active
     // peer transports without waiting for a new request. The reload bumps
@@ -1631,7 +1689,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     // force-terminated. This is proactive closure of an already-superseded
     // authority — the per-request fence at mcp-http:839 stays as the
     // second line.
-    const peerRegistry = PeerCredentialRegistry.open(config.peer.credentialFile, {
+    peerRegistry = PeerCredentialRegistry.open(config.peer.credentialFile, {
       onReload: (event) => {
         if (!event.changed) return;
         sessionLifecycle.invalidateOAuthSessions((state) => {
@@ -1901,6 +1959,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       // instance and is disposed by its own close lifecycle — never by a
       // global reset.
       unsubscribeOAuthInvalidation();
+      peerRegistry?.close();
       const peerJobRoutesHandle = (peerApp?.locals as { peerJobRoutesHandle?: { close?: () => Promise<void> } } | undefined)?.peerJobRoutesHandle;
       await peerJobRoutesHandle?.close?.();
       await reviewerInvocationDispatcher.stop();

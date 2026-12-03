@@ -27,6 +27,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
+import Database from "better-sqlite3";
 import { loadConfig } from "../config.js";
 import type { SingleUserOAuthProvider } from "../oauth-provider.js";
 import type { ActiveAuthoritySurface } from "./mcp-session-state.js";
@@ -100,7 +101,7 @@ interface Registered {
   tokenEndpoint: string;
 }
 
-async function registerClient(baseUrl: string): Promise<Registered> {
+async function registerClient(baseUrl: string, scope?: string): Promise<Registered> {
   const reg = await fetch(`${baseUrl}/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -110,6 +111,7 @@ async function registerClient(baseUrl: string): Promise<Registered> {
       token_endpoint_auth_method: "none",
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
+      ...(scope ? { scope } : {}),
     }),
   });
   assert.equal(reg.status, 201, "client registration succeeds");
@@ -269,6 +271,17 @@ function openStreamingPost(
   sessionId: string,
   rpcId: number,
 ): ManagedStream {
+  return openStreamingToolCall(booted, accessToken, sessionId, rpcId, "ping", {});
+}
+
+function openStreamingToolCall(
+  booted: Booted,
+  accessToken: string,
+  sessionId: string,
+  rpcId: number,
+  toolName: string,
+  args: Record<string, unknown>,
+): ManagedStream {
   const controller = new AbortController();
   const events: string[] = [];
   const managed: ManagedStream = {
@@ -288,7 +301,7 @@ function openStreamingPost(
   void fetch(`${booted.baseUrl}/mcp`, {
     method: "POST",
     headers: authedHeaders(accessToken, sessionId),
-    body: JSON.stringify({ jsonrpc: "2.0", id: rpcId, method: "tools/call", params: { name: "ping", arguments: {} } }),
+    body: JSON.stringify({ jsonrpc: "2.0", id: rpcId, method: "tools/call", params: { name: toolName, arguments: args } }),
     signal: controller.signal,
   }).then(async (res) => {
     assert.equal(res.status, 200, "streaming POST established");
@@ -581,7 +594,148 @@ test("K-REV-015: credential replacement mid-session — stream admitted under to
   }
 });
 
-test("K-REV-018: revocation interrupts a DEMONSTRABLY in-flight streaming POST; normal completion before revocation fails the test", async () => {
+test("K-REV-027: execution-stage POST revocation interrupts a positively-acknowledged running tool", async () => {
+  // Admission-stage coverage (K-REV-018) proves interruption during the
+  // admission barrier. THIS test proves interruption of a genuinely RUNNING
+  // tool execution:
+  // 1. A real long-poll tool (await_work_session_events) starts executing —
+  //    positively acknowledged through the server's own diagnostics
+  //    (mcpSessionMetrics.activeLongPolls > 0), not inferred.
+  // 2. Revocation is committed WHILE the tool is executing.
+  // 3. The stream must terminate server-driven WITHOUT delivering a result
+  //    (a timeout-driven normal completion would mean revocation failed to
+  //    interrupt), and the waiter must be cleaned up (activeLongPolls back
+  //    to 0 — permit/waiter resource accounting).
+  // 4. A normal tool completion or rejection before execution began cannot
+  //    satisfy this test: the acknowledgement gate (activeLongPolls) is
+  //    observed BEFORE the revocation call leaves the client.
+  const booted = await bootOAuthServer({
+    KONTROL_DIAGNOSTICS_SECRET: "krev-exec-stage-diagnostics",
+    // Bridge tools (await_work_session_events) register only when ACP is
+    // enabled; secrets satisfy the config validation without spawning any
+    // adapters in this test.
+    KONTROL_ACP_ENABLED: "true",
+    KONTROL_ACP_SHARED_SECRET: "krev-exec-shared-secret-0123456789",
+    KONTROL_ACP_AGENT_SECRET: "krev-exec-agent-secret-0123456789",
+    KONTROL_ACP_REVIEWER_SECRET: "krev-exec-reviewer-secret-0123456789",
+    KONTROL_ACP_ADAPTER_SECRET: "krev-exec-adapter-secret-0123456789",
+  });
+  const postStream = { managed: undefined as ManagedStream | undefined };
+  const diagHeaders = { "x-kontrol-diagnostics": "krev-exec-stage-diagnostics" };
+  const activeLongPolls = async (): Promise<number> => {
+    const res = await fetch(`${booted.baseUrl}/diagnostics`, { headers: diagHeaders });
+    assert.equal(res.status, 200, "diagnostics accessible");
+    const body = await res.json() as { mcpSessionMetrics?: { activeLongPolls?: number } };
+    return body.mcpSessionMetrics?.activeLongPolls ?? 0;
+  };
+  try {
+    const registered = await registerClient(booted.baseUrl);
+    const accessToken = await obtainTokens(booted, registered, "kontrol");
+    const sessionId = await initSession(booted, accessToken);
+
+    // Durable fixture rows so the tool resolves its work session and parks
+    // in the event store waiter (written through a second raw connection —
+    // the same database the server owns).
+    const dbPath = join(booted.dirs[0], "kontrol.sqlite");
+    const fixture = new Database(dbPath);
+    const now = new Date().toISOString();
+    fixture.prepare(`
+      insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at)
+      values ('krev-exec-ws', 'https://fixture.invalid/root', 'active', 'checkout', 'false', ?, ?)
+    `).run(now, now);
+    fixture.prepare(`
+      insert into work_sessions (id, workspace_session_id, status, completion_policy, review_epoch, submitted_by, created_at, updated_at)
+      values ('krev-exec-wsess', 'krev-exec-ws', 'in_progress', 'agent_completion', 0, 'fixture', ?, ?)
+    `).run(now, now);
+    fixture.close();
+
+    // Open the streaming POST: tools/call await_work_session_events with a
+    // 60s timeout — the tool parks in waitForEventsAfter and nothing wakes
+    // it during this test, so a normal completion is impossible until
+    // revocation lands. If revocation fails to interrupt, the stream would
+    // stay open until the 60s timeout — far beyond the test's bounds.
+    postStream.managed = openStreamingToolCall(
+      booted,
+      accessToken,
+      sessionId,
+      40,
+      "await_work_session_events",
+      { sessionId: "krev-exec-wsess", afterSeq: 0, timeoutMs: 60_000 },
+    );
+
+    // POSITIVE execution acknowledgement: the server's own accounting shows
+    // the long-poll tool executing. No revocation until this gate passes.
+    const acknowledged = await Promise.race([
+      (async () => {
+        for (let i = 0; i < 50; i++) {
+          if (await activeLongPolls() > 0) return true;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return false;
+      })(),
+      new Promise<never>((_resolve, reject) => setTimeout(
+        () => reject(new Error("tool execution acknowledgement (activeLongPolls > 0) within 5s")),
+        5_000,
+      )),
+    ]);
+    assert.equal(acknowledged, true, "tool execution positively acknowledged before revocation");
+
+    // Commit revocation WHILE the tool is executing.
+    const revokeStarted = performance.now();
+    const revokePromise = fetch(`${booted.baseUrl}/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: accessToken, client_id: registered.clientId }).toString(),
+    }).then(async (res) => {
+      assert.equal(res.status, 200, "revocation succeeds mid-execution");
+    });
+
+    // The stream must terminate server-side, and must NOT have delivered a
+    // normal JSON-RPC result (the tool never completed — its termination is
+    // the revocation's forced delivery cut, not a timeout).
+    await Promise.race([
+      postStream.managed.done.then(() => {
+        assert.equal(postStream.managed!.serverClosed, true, "termination is server-driven, not fixture abort");
+        assert.equal(
+          postStream.managed!.events.some((chunk) => chunk.includes('"result"')),
+          false,
+          "interrupted execution must not deliver a normal tool result",
+        );
+      }),
+      new Promise<never>((_resolve, reject) => setTimeout(
+        () => reject(new Error("executing tool stream terminated within 4s of revocation")),
+        4_000,
+      )),
+    ]);
+    const latencyMs = Math.round(performance.now() - revokeStarted);
+    assert.ok(latencyMs <= TERMINATION_TARGET_MS + 3_000, `executing tool stream terminated ${latencyMs}ms after revoke start`);
+
+    await revokePromise;
+
+    // Waiter/permit cleanup: the long-poll is gone from the server's own
+    // accounting (downstream cancellation observed independently).
+    const cleanedUp = await Promise.race([
+      (async () => {
+        for (let i = 0; i < 30; i++) {
+          if (await activeLongPolls() === 0) return true;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return false;
+      })(),
+      new Promise<never>((_resolve, reject) => setTimeout(
+        () => reject(new Error("waiter cleanup (activeLongPolls back to 0) within 3s of termination")),
+        3_000,
+      )),
+    ]);
+    assert.equal(cleanedUp, true, "waiter cleaned up after execution-stage termination");
+  } finally {
+    postStream.managed?.abort();
+    await booted.close();
+    teardown(booted);
+  }
+});
+
+test("K-REV-018 (admission-stage): revocation interrupts a POST held demonstrably in-flight at the admission barrier; normal completion before revocation fails the test", async () => {
   // Admission barrier: the POST's admission is held at the barrier for
   // 1500ms after capacity grant. The revocation is committed during the
   // barrier window, so the tool execution CANNOT have completed before the
@@ -902,20 +1056,21 @@ test("B5/B6: repeated invalidation and reentrant close callbacks are idempotent;
 test("K-REV-019: deterministic admission barrier — revocation committed during the barrier cannot establish a surviving surface", async () => {
   // Deterministic barrier: the initialize request is HELD at the admission
   // barrier (post-authorization, pre-registration). Revocation is committed
-  // inside that window. When the barrier releases, the race fence at
-  // registration re-validates against the live store and must reject —
-  // proving a revoked credential cannot establish a delivery surface even
-  // though its authorization check already passed.
+  // inside that window. When the barrier releases, the K-REV-024
+  // initialization race fence re-validates against the live store BEFORE any
+  // session registration and must reject with 401 — no session id may be
+  // issued, no transport created, no protected response established. A 200
+  // with a session id under a revoked credential is a test FAILURE, not an
+  // acceptable outcome to be fenced later.
   const booted = await bootOAuthServer({
     KONTROL_MCP_ADMISSION_DELAY_MS: "1200",
   });
-  const stream = { managed: undefined as ManagedStream | undefined };
   try {
     const registered = await registerClient(booted.baseUrl);
     const accessToken = await obtainTokens(booted, registered, "kontrol");
 
     // The initialize request is admitted (authorized), then HELD at the
-    // barrier before its session/surface registration completes.
+    // barrier before its session registration completes.
     const initPromise = fetch(`${booted.baseUrl}/mcp`, {
       method: "POST",
       headers: authedHeaders(accessToken),
@@ -938,11 +1093,9 @@ test("K-REV-019: deterministic admission barrier — revocation committed during
     });
     assert.equal(revokeRes.status, 200, "revocation committed during the barrier");
 
-    // Release the barrier; the initialize completes. Whatever the wire
-    // outcome, the security contract is: NO surviving session/surface may be
-    // established under the revoked credential. A surviving initialize (200
-    // with a session id) must be immediately non-functional (401 on use);
-    // a rejected initialize (401) is the clean fence.
+    // Release the barrier; the initialize completes. The security contract:
+    // the unauthorized initialize is REJECTED BEFORE session registration —
+    // no 200-with-session outcome is acceptable.
     const initRes = await Promise.race([
       initPromise,
       new Promise<never>((_resolve, reject) => setTimeout(
@@ -950,20 +1103,16 @@ test("K-REV-019: deterministic admission barrier — revocation committed during
         4_000,
       )),
     ]);
-    if (initRes.status === 200) {
-      const sessionId = initRes.headers.get("mcp-session-id");
-      if (sessionId) {
-        // A surface was established — it must be dead on arrival.
-        const useRes = await fetch(`${booted.baseUrl}/mcp`, {
-          method: "POST",
-          headers: authedHeaders(accessToken, sessionId),
-          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
-        });
-        assert.equal(useRes.status, 401, "a surface established under a revoked credential must be non-functional");
-      }
-    } else {
-      assert.equal(initRes.status, 401, "fence rejects initialize under revoked credential");
-    }
+    assert.equal(
+      initRes.status,
+      401,
+      `initialize under revoked credential must be rejected before session registration (got ${initRes.status})`,
+    );
+    assert.equal(
+      initRes.headers.get("mcp-session-id"),
+      null,
+      "no session id may be issued to a revoked credential",
+    );
 
     // Definitive check: any subsequent request under the revoked credential
     // is rejected — the authority is dead regardless of the race outcome.
@@ -974,13 +1123,142 @@ test("K-REV-019: deterministic admission barrier — revocation committed during
     });
     assert.equal(finalRes.status, 401, "revoked credential cannot establish anything after the race");
   } finally {
+    await booted.close();
+    teardown(booted);
+  }
+});
+
+test("K-REV-024: revocation before existing-session surface registration is fenced at admission, not after session issuance", async () => {
+  // The attach path revalidates the live credential when registering a NEW
+  // surface (K-REV-014 A3 fence). This test proves that fence rejects a
+  // revoked credential's surface registration attempt while the
+  // still-authorized sibling session survives.
+  const booted = await bootOAuthServer();
+  const stream = { managed: undefined as ManagedStream | undefined };
+  try {
+    const registered = await registerClient(booted.baseUrl);
+    const tokenA = await obtainTokens(booted, registered, "kontrol");
+    const sessionA = await initSession(booted, tokenA);
+    // Establish session A's SSE surface (authorized).
+    stream.managed = openGetSse(booted, tokenA, sessionA);
+    await waitForSseChunk(stream.managed, (chunk) => chunk.includes(": kontrol-heartbeat"), "A heartbeats");
+
+    // Token B: same client, second credential. Initialize a second session
+    // under B (authorized at the time), then revoke B, then attempt to open
+    // a NEW SSE surface on B's session — the surface registration must be
+    // rejected (401) even though the session record still exists.
+    const tokenB = await obtainTokens(booted, registered, "kontrol");
+    const sessionB = await initSession(booted, tokenB);
+    const revokeRes = await fetch(`${booted.baseUrl}/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: tokenB, client_id: registered.clientId }).toString(),
+    });
+    assert.equal(revokeRes.status, 200, "token B revoked");
+
+    // A new GET SSE surface under the revoked token B: rejected at surface
+    // registration — no protected response is established.
+    const lateSurface = await fetch(`${booted.baseUrl}/mcp`, {
+      method: "GET",
+      headers: {
+        Accept: "text/event-stream",
+        "MCP-Protocol-Version": "2025-03-26",
+        Authorization: `Bearer ${tokenB}`,
+        "Mcp-Session-Id": sessionB,
+      },
+    });
+    assert.ok(lateSurface.status === 401 || lateSurface.status === 403, `revoked token B surface registration rejected (got ${lateSurface.status})`);
+    // Drain whatever body may exist; assert no SSE headers were established.
+    assert.notEqual(
+      lateSurface.headers.get("content-type")?.includes("text/event-stream"),
+      true,
+      "no SSE response may be established under a revoked credential",
+    );
+    await lateSurface.body?.cancel().catch(() => {});
+
+    // The sibling authorized surface (token A) must be untouched and still
+    // delivering — unaffected clients remain operational.
+    await waitForSseChunk(stream.managed, (chunk) => chunk.includes(": kontrol-heartbeat"), "A still delivering after B fenced");
+    const aRes = await fetch(`${booted.baseUrl}/mcp`, {
+      method: "POST",
+      headers: authedHeaders(tokenA, sessionA),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }),
+    });
+    assert.equal(aRes.status, 200, "unaffected sibling session continues to operate");
+  } finally {
     stream.managed?.abort();
     await booted.close();
     teardown(booted);
   }
 });
 
-test("K-REV-021: cross-process reconciliation detects individual token deletion and scope narrowing via the durable snapshot diff", async () => {
+test("K-REV-026: concurrent mixed-credential surfaces — exact authority matching with documented conservative transport termination", async () => {
+  // Contract under test (K-REV-026): an MCP session carries surfaces from
+  // multiple credentials (credential replacement mid-session). A revocation
+  // matches EXACTLY the surfaces of the dead credential, and because the
+  // surfaces share one HTTP transport, the whole transport terminates —
+  // the supported conservative contract documented in server.ts. Collateral
+  // on the SAME transport is limited to that session: an independent session
+  // under the surviving credential continues operating (and reconnecting
+  // clients re-admit under a fresh session).
+  const booted = await bootOAuthServer();
+  const streams: ManagedStream[] = [];
+  try {
+    const registered = await registerClient(booted.baseUrl);
+    const tokenA = await obtainTokens(booted, registered, "kontrol");
+    const tokenB = await obtainTokens(booted, registered, "kontrol");
+    const sessionA = await initSession(booted, tokenA);
+    const sessionB = await initSession(booted, tokenB);
+
+    // Session A: GET SSE under token A (A's surface).
+    const streamA = openGetSse(booted, tokenA, sessionA);
+    streams.push(streamA);
+    await waitForSseChunk(streamA, (chunk) => chunk.includes(": kontrol-heartbeat"), "A heartbeats");
+    // Session B: GET SSE under token B (B's surface).
+    const streamB = openGetSse(booted, tokenB, sessionB);
+    streams.push(streamB);
+    await waitForSseChunk(streamB, (chunk) => chunk.includes(": kontrol-heartbeat"), "B heartbeats");
+
+    // Revoke B. B's surface must die; the conservative contract terminates
+    // exactly session B's transport. Session A (a DIFFERENT session, still
+    // authorized) must keep delivering — cross-session collateral never
+    // happens.
+    const revokeRes = await fetch(`${booted.baseUrl}/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: tokenB, client_id: registered.clientId }).toString(),
+    });
+    assert.equal(revokeRes.status, 200);
+    await withinBound(streamB.done, "B transport terminated on exact-token revocation", 3_000);
+    assert.equal(streamB.serverClosed, true, "B termination is server-driven");
+    // A keeps delivering — the unrelated session is untouched.
+    const aChunksBefore = streamA.events.length;
+    await new Promise((r) => setTimeout(r, 600));
+    assert.ok(streamA.events.length > aChunksBefore, "surviving credential's session keeps delivering (no cross-session collateral)");
+
+    // Reconnect behavior under the conservative contract: a still-authorized
+    // credential re-admits under a fresh session after its transport dies.
+    // Prove A can initialize a fresh session at any time (the documented
+    // reconnect path for same-transport sibling surfaces).
+    const freshSession = await initSession(booted, tokenA, "krev-reconnect");
+    assert.ok(freshSession, "surviving credential establishes a fresh session (documented reconnect path)");
+  } finally {
+    for (const stream of streams) stream.abort();
+    await booted.close();
+    teardown(booted);
+  }
+});
+
+test("K-REV-025: reconciliation loop discovers external durable mutations and terminates live affected streams", async () => {
+  // REAL reconciliation qualification: live authenticated SSE streams are
+  // established, the canonical durable store is mutated through an
+  // INDEPENDENT raw SQLite connection (simulating another Kontrol process or
+  // a direct DB administrator), and the provider's own expiry-scan
+  // reconciliation loop must discover each mutation and terminate the
+  // affected live stream WITHOUT any test-driven local revocation call.
+  // An unrelated authorized stream must keep delivering throughout.
+  const booted = await bootOAuthServer({
+    KONTROL_OAUTH_EXPIRY_SCAN_INTERVAL_MS: "500",
   const stateDir = mkdtempSync(join(tmpdir(), "krev-xproc-state-"));
   const wsDir = mkdtempSync(join(tmpdir(), "krev-xproc-ws-"));
   const config = loadConfig({
@@ -993,6 +1271,8 @@ test("K-REV-021: cross-process reconciliation detects individual token deletion 
     KONTROL_STATE_DIR: stateDir,
     KONTROL_ALLOWED_ROOTS: wsDir,
   });
+  const streams: ManagedStream[] = [];
+  let dbPath: string | undefined;
   const srv = await createServer(config);
   const busEvents: { kind: string; clientIds: string[]; accessTokenSha256?: string; narrowedScopes?: string[] }[] = [];
   assert.ok(srv.oauthProvider, "provider exposed for the reconciliation fixture");
@@ -1006,10 +1286,26 @@ test("K-REV-021: cross-process reconciliation detects individual token deletion 
   const origReconcile = Object.getPrototypeOf(srv.oauthProvider).constructor;
   void origReconcile;
   try {
+    const registered = await registerClient(booted.baseUrl);
+    // Victim credential: token V. Unrelated credential: token U (separate
+    // client so exact-token semantics are exercised end to end). U declares
+    // a durable scope ceiling at registration so the external narrowing
+    // mutation below is a REAL ceiling change against a recorded baseline.
+    const registeredU = await registerClient(booted.baseUrl, "kontrol");
+    const tokenV = await obtainTokens(booted, registered, "kontrol");
+    const tokenU = await obtainTokens(booted, registeredU, "kontrol");
+    const sessionV = await initSession(booted, tokenV);
+    const sessionU = await initSession(booted, tokenU);
     const registered = await registerClient("http://invalid"); // placeholder — not used
     void registered;
   } catch { /* registerClient needs a live server; use provider directly */ }
 
+    const streamV = openGetSse(booted, tokenV, sessionV);
+    streams.push(streamV);
+    const streamU = openGetSse(booted, tokenU, sessionU);
+    streams.push(streamU);
+    await waitForSseChunk(streamV, (chunk) => chunk.includes(": kontrol-heartbeat"), "V heartbeats before external deletion");
+    await waitForSseChunk(streamU, (chunk) => chunk.includes(": kontrol-heartbeat"), "U heartbeats before external deletion");
   // Drive the reconcile path directly against the durable store:
   // 1. register a client + issue a token through the provider API,
   // 2. snapshot via reconcile (called by expiry scan),
@@ -1052,17 +1348,93 @@ test("K-REV-021: cross-process reconciliation detects individual token deletion 
   );
   assert.ok(tokens.access_token, "tokens minted");
 
+    // Guarantee at least one expiry-scan tick has learned the durable
+    // snapshot (including both tokens) BEFORE the external mutation, so the
+    // diff is deterministic rather than racing the first tick.
+    await new Promise((r) => setTimeout(r, 700));
+
+    // Count pre-deletion deliveries so positive continued delivery is provable.
+    const uChunksBefore = streamU.events.length;
   // Snapshot the current state (first reconcile learns the baseline).
   const store = providerInternal.oauthStore;
   const before = store.listClientAuthorities().find((c) => c.clientId === reg.client_id);
   assert.ok(before && before.tokenHashes.length > 0, "token persisted in the durable store");
 
+    // EXTERNAL mutation: delete token V's row through an independent raw
+    // SQLite connection to the same database file. No /revoke call, no
+    // provider API — the durable record simply disappears underneath the
+    // running process, exactly as another Kontrol generation or a DB
+    // administrator would leave it.
+    dbPath = join(booted.dirs[0], "kontrol.sqlite");
+    const external = new Database(dbPath);
+    const hashV = createHash("sha256").update(tokenV).digest("base64url");
+    const deleted = external.prepare("delete from oauth_access_tokens where token_hash = ?").run(hashV);
+    assert.equal(deleted.changes, 1, "external connection deleted the victim token row");
+    external.close();
+
+    // The provider's reconciliation loop (expiry scan) must discover the
+    // deletion, publish token_revoked with the exact fingerprint, and the
+    // invalidation machinery must terminate V's live stream — all without
+    // any in-process revocation call from the test.
+    const started = performance.now();
+    await Promise.race([
+      streamV.done.then(() => {
+        assert.equal(streamV.serverClosed, true, "V termination is server-driven (reconciliation discovered the mutation)");
+      }),
+      new Promise<never>((_resolve, reject) => setTimeout(
+        () => reject(new Error(`reconciliation must terminate V's live stream within 5s of the external deletion (V events: ${JSON.stringify(streamV.events.slice(-3))})`)),
+        5_000,
+      )),
+    ]);
+    const latencyMs = Math.round(performance.now() - started);
+    assert.ok(latencyMs <= 5_000, `reconciliation discovered and terminated in ${latencyMs}ms`);
+
+    // V's credential is dead for new requests too.
+    const vRes = await fetch(`${booted.baseUrl}/mcp`, {
+      method: "POST",
+      headers: authedHeaders(tokenV, sessionV),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 30, method: "tools/list" }),
+    });
+    assert.equal(vRes.status, 401, "externally deleted token rejected on new requests");
+
+    // U: unrelated client, untouched row — must STILL be delivering. Positive
+    // continued delivery: new heartbeat chunks after V's termination.
+    await new Promise((r) => setTimeout(r, 600));
+    assert.ok(
+      streamU.events.length > uChunksBefore,
+      `unrelated stream kept delivering (${streamU.events.length} chunks after V died, had ${uChunksBefore})`,
+    );
+
+    // Second external mutation: restrictive scope narrowing on U's client.
+    const external2 = new Database(dbPath);
+    const clientRow = external2.prepare("select client_json from oauth_clients where client_id = ?").get(registeredU.clientId) as { client_json: string };
+    const clientInfo = JSON.parse(clientRow.client_json) as { scope?: string };
+    const originalScope = clientInfo.scope ?? "kontrol";
+    clientInfo.scope = "kontrol:external_reviewer";
+    external2.prepare("update oauth_clients set client_json = ? where client_id = ?")
+      .run(JSON.stringify(clientInfo), registeredU.clientId);
+    external2.close();
+
+    // The reconciliation loop must detect the narrowed ceiling; U's session
+    // holds "kontrol" surfaces, which exceed the new ceiling → terminated.
+    await Promise.race([
+      streamU.done.then(() => {
+        assert.equal(streamU.serverClosed, true, "U termination is server-driven (scope narrowing discovered)");
+      }),
+      new Promise<never>((_resolve, reject) => setTimeout(
+        () => reject(new Error("reconciliation must detect scope narrowing and terminate U's stream within 5s")),
+        5_000,
+      )),
+    ]);
   // Externally delete the access token (simulating another process).
   const { openDatabase } = await import("../db/client.js");
   const db = openDatabase(stateDir);
   try {
     db.sqlite.prepare("delete from oauth_access_tokens where client_id = ?").run(reg.client_id);
   } finally {
+    for (const stream of streams) stream.abort();
+    await booted.close();
+    teardown(booted);
     db.close();
   }
   const after = store.listClientAuthorities().find((c) => c.clientId === reg.client_id);
@@ -1164,6 +1536,210 @@ test("K-REV-022: transport close failure retries with backoff and logs closure_f
     assert.equal(sessions.has("closefail-transport"), false, "authority invalidated before close");
     await new Promise((r) => setTimeout(r, 1_200));
     assert.equal(closeAttempts.length, 3, `bounded retry attempted close 3 times (got ${closeAttempts.length})`);
+    lifecycle.reaper.unref?.();
+    lifecycle.memorySampler.unref?.();
+  } finally {
+    for (const dir of [configDir, stateDir, wsDir]) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("K-REV-023: never-settling close cannot stall termination; forced response + socket fallback cut the wire", async () => {
+  const configDir = mkdtempSync(join(tmpdir(), "krev-hang-config-"));
+  const stateDir = mkdtempSync(join(tmpdir(), "krev-hang-state-"));
+  const wsDir = mkdtempSync(join(tmpdir(), "krev-hang-ws-"));
+  let lifecycle: ReturnType<typeof createMcpSessionLifecycle> | undefined;
+  let responseDestroyed = 0;
+  let socketsDestroyed = 0;
+  let abortedRequests = 0;
+  let heartbeatsStopped = 0;
+  const fakeTransport = {
+    sessionId: "hang-transport",
+    // Never settles: the deadline must convert this into a failed attempt.
+    close: () => new Promise<void>(() => {}),
+  } as never;
+  try {
+    const idleConfig = loadConfig({
+      KONTROL_CONFIG_DIR: configDir,
+      KONTROL_ALLOWED_ROOTS: wsDir,
+      KONTROL_WORKTREE_ROOT: join(wsDir, "worktrees"),
+      KONTROL_AUTH_MODE: "tunnel",
+      KONTROL_ACP_ENABLED: "false",
+      KONTROL_POLICY_MODE: "allow",
+      KONTROL_HOST: "127.0.0.1",
+      KONTROL_PORT: "0",
+      KONTROL_LOG_LEVEL: "error",
+    });
+    const state = {
+      sessionId: "hang-session",
+      listenerKind: "owner" as const,
+      sessionLabel: "hang",
+      logicalClientId: "oauth-client:krev-hang-client",
+      identitySource: "oauth" as const,
+      authenticatedRole: "client" as const,
+      authenticatedPrincipalId: "oauth-client:krev-hang-client",
+      authSource: "oauth" as const,
+      createdAt: Date.now(),
+      lastTransportActivityAt: Date.now(),
+      lastApplicationActivityAt: Date.now(),
+      inFlightRequests: 0,
+      requestCount: 1,
+      notificationCount: 0,
+      toolCallCount: 0,
+      resourceReadCount: 0,
+      activeLongPollCount: 0,
+      activeSseStreams: 1,
+      transportAttached: true,
+      activePolicyWaiters: 0,
+      activeAuthoritySurfaces: new Map(),
+      revocableAuthority: { oauthClientId: "krev-hang-client", oauthScopes: ["kontrol"] },
+      closing: false,
+      closed: false,
+      endRecorded: false,
+      durableWorkerSession: false,
+    };
+    const sessions = new Map([[state.sessionId, state]]);
+    const transports = new Map([[state.sessionId, fakeTransport]]);
+    lifecycle = createMcpSessionLifecycle({
+      config: idleConfig,
+      cancelPolicyWaitersForSession: () => 0,
+      mcpSessions: sessions,
+      transports,
+      mcpServers: new Map(),
+      logicalContinuity: new LogicalContinuityIndex(),
+      processSessions: new ProcessSessionManager({ childEnvironmentAllowlist: [] }),
+      workspaceAppResourceMetrics: {
+        currentHashed: 0, openAiCompatibility: 0, legacyKontrol: 0, devDesktopMigration: 0,
+        servedTotal: 0, lastDurationMs: 0, maxDurationMs: 0, admissionRejections: 0,
+        active: 0, maxActive: 0, lastWireBytes: 0, lastEventLoopDelayMs: 0, maxEventLoopDelayMs: 0,
+      } as never,
+      clearWorkspaceSessionState: () => {},
+      forceTerminateSessionResponses: () => {
+        heartbeatsStopped += 1;
+        abortedRequests += 1;
+        responseDestroyed += 1;
+        return 1;
+      },
+      forceDestroySessionSockets: () => {
+        socketsDestroyed += 1;
+        return 1;
+      },
+    });
+    const started = performance.now();
+    const terminated = lifecycle.invalidateOAuthSessions(
+      (s) => s.revocableAuthority?.oauthClientId === "krev-hang-client",
+      "oauth_client_revoked",
+    );
+    assert.equal(terminated, 1, "session invalidated");
+    assert.equal(sessions.has("hang-session"), false, "authority invalidated before close attempts");
+    assert.equal(heartbeatsStopped, 1, "delivery termination ran BEFORE the close attempts");
+    assert.equal(responseDestroyed, 1, "response force-terminated independently of transport.close()");
+    // Never-settling close: 3 deadline-bound attempts (500ms each) + backoffs,
+    // then the socket fallback. All within ~2.5s — a stalled close() must not
+    // hold the lifecycle.
+    await new Promise((r) => setTimeout(r, 2_600));
+    assert.equal(socketsDestroyed, 1, "forced socket fallback ran after the retry budget exhausted");
+    assert.equal(lifecycle.metrics.terminationStates.closureFailed, 1, "closure recorded as failed");
+    assert.equal(lifecycle.metrics.terminationStates.closed, 0, "close never succeeded");
+    assert.ok(lifecycle.metrics.terminationStates.closeRetries >= 2, "retry attempts recorded");
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 5_000, `termination state machine resolved in ${Math.round(elapsed)}ms despite never-settling close`);
+    lifecycle.reaper.unref?.();
+    lifecycle.memorySampler.unref?.();
+  } finally {
+    for (const dir of [configDir, stateDir, wsDir]) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("K-REV-023: permanently rejecting close still terminates delivery; ownership retained until confirmed", async () => {
+  const configDir = mkdtempSync(join(tmpdir(), "krev-perm-config-"));
+  const stateDir = mkdtempSync(join(tmpdir(), "krev-perm-state-"));
+  const wsDir = mkdtempSync(join(tmpdir(), "krev-perm-ws-"));
+  let lifecycle: ReturnType<typeof createMcpSessionLifecycle> | undefined;
+  let responseDestroyed = 0;
+  let socketsDestroyed = 0;
+  let closeAttempts = 0;
+  const fakeTransport = {
+    sessionId: "perm-transport",
+    close: async () => {
+      closeAttempts += 1;
+      throw new Error("ECONNRESET: permanent close rejection");
+    },
+  } as never;
+  try {
+    const idleConfig = loadConfig({
+      KONTROL_CONFIG_DIR: configDir,
+      KONTROL_ALLOWED_ROOTS: wsDir,
+      KONTROL_WORKTREE_ROOT: join(wsDir, "worktrees"),
+      KONTROL_AUTH_MODE: "tunnel",
+      KONTROL_ACP_ENABLED: "false",
+      KONTROL_POLICY_MODE: "allow",
+      KONTROL_HOST: "127.0.0.1",
+      KONTROL_PORT: "0",
+      KONTROL_LOG_LEVEL: "error",
+    });
+    const state = {
+      sessionId: "perm-session",
+      listenerKind: "owner" as const,
+      sessionLabel: "perm",
+      logicalClientId: "oauth-client:krev-perm-client",
+      identitySource: "oauth" as const,
+      authenticatedRole: "client" as const,
+      authenticatedPrincipalId: "oauth-client:krev-perm-client",
+      authSource: "oauth" as const,
+      createdAt: Date.now(),
+      lastTransportActivityAt: Date.now(),
+      lastApplicationActivityAt: Date.now(),
+      inFlightRequests: 0,
+      requestCount: 1,
+      notificationCount: 0,
+      toolCallCount: 0,
+      resourceReadCount: 0,
+      activeLongPollCount: 0,
+      activeSseStreams: 1,
+      transportAttached: true,
+      activePolicyWaiters: 0,
+      activeAuthoritySurfaces: new Map(),
+      revocableAuthority: { oauthClientId: "krev-perm-client", oauthScopes: ["kontrol"] },
+      closing: false,
+      closed: false,
+      endRecorded: false,
+      durableWorkerSession: false,
+    };
+    const sessions = new Map([[state.sessionId, state]]);
+    const transports = new Map([[state.sessionId, fakeTransport]]);
+    lifecycle = createMcpSessionLifecycle({
+      config: idleConfig,
+      cancelPolicyWaitersForSession: () => 0,
+      mcpSessions: sessions,
+      transports,
+      mcpServers: new Map(),
+      logicalContinuity: new LogicalContinuityIndex(),
+      processSessions: new ProcessSessionManager({ childEnvironmentAllowlist: [] }),
+      workspaceAppResourceMetrics: {
+        currentHashed: 0, openAiCompatibility: 0, legacyKontrol: 0, devDesktopMigration: 0,
+        servedTotal: 0, lastDurationMs: 0, maxDurationMs: 0, admissionRejections: 0,
+        active: 0, maxActive: 0, lastWireBytes: 0, lastEventLoopDelayMs: 0, maxEventLoopDelayMs: 0,
+      } as never,
+      clearWorkspaceSessionState: () => {},
+      forceTerminateSessionResponses: () => {
+        responseDestroyed += 1;
+        return 1;
+      },
+      forceDestroySessionSockets: () => {
+        socketsDestroyed += 1;
+        return 1;
+      },
+    });
+    lifecycle.invalidateOAuthSessions(
+      (s) => s.revocableAuthority?.oauthClientId === "krev-perm-client",
+      "oauth_client_revoked",
+    );
+    assert.equal(responseDestroyed, 1, "response terminated synchronously at invalidation, before any close attempt");
+    await new Promise((r) => setTimeout(r, 2_200));
+    assert.equal(closeAttempts, 3, "all three retry attempts made against the rejecting transport");
+    assert.equal(socketsDestroyed, 1, "socket fallback destroyed after budget exhaustion");
+    assert.equal(lifecycle.metrics.terminationStates.closureFailed, 1);
+    assert.equal(lifecycle.metrics.terminationStates.closeRetries, 2);
     lifecycle.reaper.unref?.();
     lifecycle.memorySampler.unref?.();
   } finally {

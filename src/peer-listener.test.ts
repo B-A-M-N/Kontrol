@@ -529,6 +529,17 @@ async function peerDelete(sessionId: string): Promise<void> {
   console.log("peer-listener: raw peer token never reaches logs (auth, failure, revocation)");
 }
 
+  // The prior leak-log section left the registry revoked; re-enable first.
+  writeRegistry([
+    {
+      id: PEER_ID,
+      credentialId: CREDENTIAL_ID,
+      credentialHash: hashPeerCredential(CREDENTIAL_ID, SECRET),
+      capabilities: ["workspace:inspect"],
+      grantedRoots: [root],
+    },
+  ]);
+  await new Promise((r) => setTimeout(r, 100)); // hot-reload poll interval
 // ---------------------------------------------------------------------------
 // Gap 3 (audit matrix "Parallel peer + ChatGPT MCP work"): with peer enabled
 // alongside the owner listener, open a peer session AND an owner session
