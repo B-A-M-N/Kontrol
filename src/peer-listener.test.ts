@@ -529,6 +529,13 @@ async function peerDelete(sessionId: string): Promise<void> {
   console.log("peer-listener: raw peer token never reaches logs (auth, failure, revocation)");
 }
 
+// --- Connected-client invalidation: revocation cuts a live peer SSE stream ----
+{
+  // K-REV-023/B1 qualification over a CONNECTED client: a peer session with
+  // an attached standalone GET SSE delivery channel must have that channel
+  // terminated server-side when the credential registry revokes the peer —
+  // without the peer issuing any further request. The owner session in the
+  // same process is unaffected.
   // The prior leak-log section left the registry revoked; re-enable first.
   writeRegistry([
     {
@@ -540,6 +547,100 @@ async function peerDelete(sessionId: string): Promise<void> {
     },
   ]);
   await new Promise((r) => setTimeout(r, 100)); // hot-reload poll interval
+  const sessionId = await peerInitialize();
+  const before = await peerRpc("tools/list", {}, sessionId);
+  assert.equal(before.response.status, 200, "peer session works before revocation");
+
+  // Attach a live GET SSE delivery surface on the peer listener.
+  let peerStreamServerClosed = false;
+  let resolvePeerStreamEnd: (() => void) | undefined;
+  const peerStreamEnded = new Promise<void>((r) => { resolvePeerStreamEnd = r; });
+  const peerController = new AbortController();
+  void fetch(peerUrl, {
+    method: "GET",
+    headers: {
+      Accept: "text/event-stream",
+      "MCP-Protocol-Version": "2025-06-18",
+      authorization: token,
+      "mcp-session-id": sessionId,
+    },
+    signal: peerController.signal,
+  }).then(async (res) => {
+    assert.equal(res.status, 200, "peer SSE established");
+    const reader = res.body!.getReader();
+    for (;;) {
+      const { done } = await reader.read();
+      if (done) break;
+    }
+    peerStreamServerClosed = true;
+    resolvePeerStreamEnd?.();
+  }).catch(() => {
+    if (!peerController.signal.aborted) { peerStreamServerClosed = true; resolvePeerStreamEnd?.(); }
+  });
+  // Let the stream attach.
+  await new Promise((r) => setTimeout(r, 300));
+
+  // Owner side: an established owner SSE stream in the same process must
+  // survive the peer revocation (unrelated client continues).
+  const ownerSessionInit = await rpc(ownerUrl, "initialize", {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "mcp:owner-survivor", version: "1.0.0" },
+  });
+  const ownerSessionId = ownerSessionInit.sessionId!;
+  let ownerStreamServerClosed = false;
+  let resolveOwnerStreamEnd: (() => void) | undefined;
+  const ownerStreamEnded = new Promise<void>((r) => { resolveOwnerStreamEnd = r; });
+  const ownerController = new AbortController();
+  void fetch(ownerUrl, {
+    method: "GET",
+    headers: {
+      Accept: "text/event-stream",
+      "MCP-Protocol-Version": "2025-06-18",
+      "mcp-session-id": ownerSessionId,
+    },
+    signal: ownerController.signal,
+  }).then(async (res) => {
+    const reader = res.body!.getReader();
+    for (;;) {
+      const { done } = await reader.read();
+      if (done) break;
+    }
+    ownerStreamServerClosed = true;
+    resolveOwnerStreamEnd?.();
+  }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 200));
+
+  // Revoke the peer credential in the durable registry (mtime hot-reload).
+  writeRegistry([
+    {
+      id: PEER_ID,
+      credentialId: CREDENTIAL_ID,
+      credentialHash: hashPeerCredential(CREDENTIAL_ID, SECRET),
+      capabilities: ["workspace:inspect"],
+      grantedRoots: [root],
+      revokedAt: new Date().toISOString(),
+    },
+  ]);
+
+  // The connected peer delivery channel must be terminated server-side
+  // WITHOUT the peer issuing any further request.
+  const terminated = await Promise.race([
+    peerStreamEnded.then(() => true),
+    new Promise<boolean>((r) => setTimeout(() => r(false), 6_000)),
+  ]);
+  assert.ok(terminated, "revoked peer's connected SSE stream terminated server-side");
+  assert.equal(peerStreamServerClosed, true, "peer stream termination is server-driven");
+
+  // Unrelated owner stream survives.
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(ownerStreamServerClosed, false, "owner stream unaffected by peer revocation");
+  ownerController.abort();
+  peerController.abort();
+  await peerDelete(sessionId).catch(() => {});
+  console.log("peer-listener: revocation force-terminates the connected peer delivery channel; owner unaffected");
+}
+
 // ---------------------------------------------------------------------------
 // Gap 3 (audit matrix "Parallel peer + ChatGPT MCP work"): with peer enabled
 // alongside the owner listener, open a peer session AND an owner session

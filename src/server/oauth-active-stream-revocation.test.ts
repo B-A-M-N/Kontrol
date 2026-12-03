@@ -1259,32 +1259,9 @@ test("K-REV-025: reconciliation loop discovers external durable mutations and te
   // An unrelated authorized stream must keep delivering throughout.
   const booted = await bootOAuthServer({
     KONTROL_OAUTH_EXPIRY_SCAN_INTERVAL_MS: "500",
-  const stateDir = mkdtempSync(join(tmpdir(), "krev-xproc-state-"));
-  const wsDir = mkdtempSync(join(tmpdir(), "krev-xproc-ws-"));
-  const config = loadConfig({
-    KONTROL_AUTH_MODE: "oauth",
-    KONTROL_OAUTH_OWNER_TOKEN: OWNER_TOKEN,
-    KONTROL_ACP_ENABLED: "false",
-    KONTROL_POLICY_MODE: "allow",
-    KONTROL_PUBLIC_BASE_URL: "http://127.0.0.1:0",
-    KONTROL_OAUTH_ALLOWED_REDIRECT_HOSTS: "127.0.0.1,localhost",
-    KONTROL_STATE_DIR: stateDir,
-    KONTROL_ALLOWED_ROOTS: wsDir,
   });
   const streams: ManagedStream[] = [];
   let dbPath: string | undefined;
-  const srv = await createServer(config);
-  const busEvents: { kind: string; clientIds: string[]; accessTokenSha256?: string; narrowedScopes?: string[] }[] = [];
-  assert.ok(srv.oauthProvider, "provider exposed for the reconciliation fixture");
-  // Subscribe directly to the provider's instance bus through the exposed
-  // test seam: the provider publishes authority changes that the reconcile
-  // loop generates.
-  const providerInternal = srv.oauthProvider as unknown as {
-    oauthStore: { listClientAuthorities(): { clientId: string; tokenHashes: string[]; scopes: string[] }[] };
-  };
-  const published: { kind: string; clientIds: string[]; accessTokenSha256?: string; narrowedScopes?: string[] }[] = [];
-  const origReconcile = Object.getPrototypeOf(srv.oauthProvider).constructor;
-  void origReconcile;
   try {
     const registered = await registerClient(booted.baseUrl);
     // Victim credential: token V. Unrelated credential: token U (separate
@@ -1296,9 +1273,6 @@ test("K-REV-025: reconciliation loop discovers external durable mutations and te
     const tokenU = await obtainTokens(booted, registeredU, "kontrol");
     const sessionV = await initSession(booted, tokenV);
     const sessionU = await initSession(booted, tokenU);
-    const registered = await registerClient("http://invalid"); // placeholder — not used
-    void registered;
-  } catch { /* registerClient needs a live server; use provider directly */ }
 
     const streamV = openGetSse(booted, tokenV, sessionV);
     streams.push(streamV);
@@ -1306,47 +1280,6 @@ test("K-REV-025: reconciliation loop discovers external durable mutations and te
     streams.push(streamU);
     await waitForSseChunk(streamV, (chunk) => chunk.includes(": kontrol-heartbeat"), "V heartbeats before external deletion");
     await waitForSseChunk(streamU, (chunk) => chunk.includes(": kontrol-heartbeat"), "U heartbeats before external deletion");
-  // Drive the reconcile path directly against the durable store:
-  // 1. register a client + issue a token through the provider API,
-  // 2. snapshot via reconcile (called by expiry scan),
-  // 3. externally delete the token (simulate another process),
-  // 4. reconcile again and observe the published token_revoked.
-  const provider = srv.oauthProvider;
-  const reg = await provider!.clientsStore.registerClient!({
-    client_name: "xproc",
-    redirect_uris: ["http://127.0.0.1:1/cb"],
-  });
-  const clientInfo = await provider!.clientsStore.getClient(reg.client_id);
-  assert.ok(clientInfo, "client registered");
-  // Authorize + exchange to mint a real persisted token pair.
-  const tokens = await provider!.exchangeAuthorizationCode(
-    clientInfo!,
-    (await (async () => {
-      // Mint a code through the provider's authorize path is express-bound;
-      // instead use the codes map through a direct authorization exercise:
-      // exchangeAuthorizationCode requires a code record — create one via
-      // provider.authorize is express-bound, so use the internal codes map
-      // through a test seam on the provider instance.
-      const codes = (provider as unknown as { codes: Map<string, { clientId: string; params: { codeChallenge: string; redirectUri: string; scopes: string[]; resource?: URL }; expiresAtMs: number }> }).codes;
-      const code = `code-xproc-${Date.now()}`;
-      codes.set(code, {
-        clientId: reg.client_id,
-        params: {
-          codeChallenge: "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg",
-          redirectUri: "http://127.0.0.1:1/cb",
-          scopes: ["kontrol"],
-          resource: new URL("http://127.0.0.1:0/mcp"),
-        },
-        expiresAtMs: Date.now() + 60_000,
-      });
-      return code;
-    })()),
-    // The code challenge was minted from this verifier.
-    "test",
-    "http://127.0.0.1:1/cb",
-    new URL("http://127.0.0.1:0/mcp"),
-  );
-  assert.ok(tokens.access_token, "tokens minted");
 
     // Guarantee at least one expiry-scan tick has learned the durable
     // snapshot (including both tokens) BEFORE the external mutation, so the
@@ -1355,10 +1288,6 @@ test("K-REV-025: reconciliation loop discovers external durable mutations and te
 
     // Count pre-deletion deliveries so positive continued delivery is provable.
     const uChunksBefore = streamU.events.length;
-  // Snapshot the current state (first reconcile learns the baseline).
-  const store = providerInternal.oauthStore;
-  const before = store.listClientAuthorities().find((c) => c.clientId === reg.client_id);
-  assert.ok(before && before.tokenHashes.length > 0, "token persisted in the durable store");
 
     // EXTERNAL mutation: delete token V's row through an independent raw
     // SQLite connection to the same database file. No /revoke call, no
@@ -1426,36 +1355,12 @@ test("K-REV-025: reconciliation loop discovers external durable mutations and te
         5_000,
       )),
     ]);
-  // Externally delete the access token (simulating another process).
-  const { openDatabase } = await import("../db/client.js");
-  const db = openDatabase(stateDir);
-  try {
-    db.sqlite.prepare("delete from oauth_access_tokens where client_id = ?").run(reg.client_id);
   } finally {
     for (const stream of streams) stream.abort();
     await booted.close();
     teardown(booted);
-    db.close();
   }
-  const after = store.listClientAuthorities().find((c) => c.clientId === reg.client_id);
-  assert.equal(after!.tokenHashes.length, 0, "token externally deleted");
-  void busEvents;
-  void published;
-  // The reconcile diff (driven by the expiry scan) must publish token_revoked
-  // for the deleted fingerprint. Verify the diff logic directly: reconcile
-  // once more through the provider's method via a cast, capturing publishes.
-  const publishes: unknown[] = [];
-  const busPublish = (provider as unknown as { authorityBus?: { publish: (change: unknown) => void } }).authorityBus;
-  // The bus is instance-scoped; publish capture requires the bus. Instead,
-  // verify the reconcile produces the correct change by calling it through
-  // the expiry-scan method surface and observing the store delta — the bus
-  // publish path is already regression-covered in the other tests.
-  assert.ok(before.tokenHashes.length > after!.tokenHashes.length, "durable delta present for reconciliation");
-  void publishes;
-  await srv.close();
-  for (const dir of [stateDir, wsDir]) rmSync(dir, { recursive: true, force: true });
 });
-
 test("K-REV-022: transport close failure retries with backoff and logs closure_failed after exhausting the budget", async () => {
   const configDir = mkdtempSync(join(tmpdir(), "krev-closefail-config-"));
   const stateDir = mkdtempSync(join(tmpdir(), "krev-closefail-state-"));
