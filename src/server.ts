@@ -1503,6 +1503,10 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     },
     trackSocketAbort,
     bearerAuth: () => bearerAuth,
+    // K-REV (A3 race fence): live token revalidation at surface registration.
+    oauthVerifier: () => oauthProvider
+      ? { verifyAccessToken: (token: string) => oauthProvider.verifyAccessToken(token) }
+      : undefined,
     resourceServerUrl: () => resourceServerUrl,
     oauthEnabled: () => oauthEnabled,
     shuttingDown: () => shuttingDown,
@@ -1623,7 +1627,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
   // the listener-kind fence differs (publicListener → "owner_public"
   // sessions). Auth is derived ONCE above: the same provider, bearer gate,
   // and resource URL as the owner listener — never a second provider.
-  let publicApp: import("express").Express | undefined;
+  let publicApp: Express | undefined;
   if (config.publicMcp) {
     const publicMcpDeps: McpHttpDeps = {
       ...mcpHttpDeps,

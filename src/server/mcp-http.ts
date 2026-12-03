@@ -1019,6 +1019,26 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
             ? oauthAccessTokenFingerprint(req.auth.token)
             : undefined;
           if (admissionFingerprint) {
+            // K-REV-014 (A3 race fence): authorization happened earlier in
+            // the request (bearerAuth). A revocation committed between that
+            // check and this registration must not admit a surface under a
+            // dead credential. Re-verify against the live store; on failure,
+            // reject this request — the session survives for still-valid
+            // credentials.
+            try {
+              const verifier = deps.oauthVerifier();
+              const presentedToken = req.auth?.token;
+              if (!verifier || !presentedToken) throw new Error("no verifier or token");
+              await verifier.verifyAccessToken(presentedToken);
+            } catch {
+              deps.recordMcpConnectionEvent?.({
+                kind: "admission_revocation_race_rejected",
+                sessionId,
+                requestKind: requestIsSseStream ? "sse_stream" : "post_response",
+              });
+              sendJsonRpcError(res, 401, -32001, "Unauthorized: token revoked between authorization and admission");
+              return;
+            }
             sessionState.activeCredentialFingerprints.add(admissionFingerprint);
             requestAdmissionFingerprint = admissionFingerprint;
           }

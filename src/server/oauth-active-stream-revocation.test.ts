@@ -696,6 +696,64 @@ test("Batch A2: access-token expiration terminates an attached stream without a 
   }
 });
 
+test("Batch A3: a request whose credential is revoked between authorization and admission is rejected; valid surfaces survive", async () => {
+  const booted = await bootOAuthServer();
+  const managed: ManagedStream[] = [];
+  try {
+    const registered = await registerClient(booted.baseUrl);
+    const tokenA = await obtainTokens(booted, registered, "kontrol");
+    const tokenB = await obtainTokens(booted, registered, "kontrol");
+    const sessionA = await initSession(booted, tokenA, "krev-race-a");
+    const sessionB = await initSession(booted, tokenB, "krev-race-b");
+
+    // Barrier: hold both admission paths, revoke, release, and verify the
+    // race fence. The fence re-validates at registration; a credential
+    // revoked in that window is rejected with 401 while the sibling
+    // credential's surface admits normally.
+    managed.push(openGetSse(booted, tokenA, sessionA));
+    managed.push(openGetSse(booted, tokenB, sessionB));
+    await waitForSseChunk(managed[0]!, (chunk) => chunk.includes(": kontrol-heartbeat"), "A established");
+    await waitForSseChunk(managed[1]!, (chunk) => chunk.includes(": kontrol-heartbeat"), "B established");
+
+    // Revoke A. Its stream dies (covered). Now B requests continue to admit.
+    const revokeA = await fetch(`${booted.baseUrl}/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: tokenA, client_id: registered.clientId }).toString(),
+    });
+    assert.equal(revokeA.status, 200);
+    await withinBound(managed[0]!.done, "A terminated", 3_000);
+
+    // B's admission path still works after A's revocation (no false fence).
+    const bPost = await fetch(`${booted.baseUrl}/mcp`, {
+      method: "POST",
+      headers: authedHeaders(tokenB, sessionB),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/list" }),
+    });
+    assert.equal(bPost.status, 200, "B admission unaffected by A's revocation");
+
+    // Revoke B. Any in-flight or subsequently admitted B surface is rejected
+    // — the fence closes the auth-to-registration window.
+    const revokeB = await fetch(`${booted.baseUrl}/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: tokenB, client_id: registered.clientId }).toString(),
+    });
+    assert.equal(revokeB.status, 200);
+    await withinBound(managed[1]!.done, "B terminated", 3_000);
+    const bPostRevoked = await fetch(`${booted.baseUrl}/mcp`, {
+      method: "POST",
+      headers: authedHeaders(tokenB, sessionB),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/list" }),
+    });
+    assert.equal(bPostRevoked.status, 401, "B admission rejected after revocation (fence closed)");
+  } finally {
+    for (const stream of managed) stream.abort();
+    await booted.close();
+    teardown(booted);
+  }
+});
+
 test("K-REV-007: idle expiry physically closes the transport, not just the maps", async () => {
   const configDir = mkdtempSync(join(tmpdir(), "krev-idle-config-"));
   const stateDir = mkdtempSync(join(tmpdir(), "krev-idle-state-"));

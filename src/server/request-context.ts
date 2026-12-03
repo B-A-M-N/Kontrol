@@ -110,6 +110,13 @@ export interface McpHttpDeps {
   readonly workspaceAppResourceMetrics: { currentHashed: number; previousHashed: number; staleHashMisses: number; openAiCompatibility: number; legacyKontrol: number; devDesktopMigration: number };
   trackSocketAbort(socket: Socket, controller: AbortController): () => void;
   bearerAuth(): ((req: Request, res: Response, next: (error?: unknown) => void) => void) | undefined;
+  /**
+   * K-REV (A3 race fence): live revalidation of an OAuth access token at
+   * surface-registration time, closing the authorization-vs-revocation race.
+   * Rejects the request when the credential died between bearerAuth and
+   * admission.
+   */
+  oauthVerifier(): { verifyAccessToken(token: string): Promise<unknown> } | undefined;
   resourceServerUrl(): URL | undefined;
   oauthEnabled(): boolean;
   shuttingDown(): boolean;
