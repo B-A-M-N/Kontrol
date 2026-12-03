@@ -5,6 +5,7 @@ import type { AuthInfo, OAuthClientInformationFull, OAuthTokenRevocationRequest,
 import { AccessDeniedError, InvalidGrantError, InvalidRequestError, InvalidTokenError } from "@modelcontextprotocol/server-legacy/auth";
 import type { OAuthRegisteredClientsStore, OAuthServerProvider, AuthorizationParams } from "@modelcontextprotocol/server-legacy/auth";
 import { SqliteOAuthClientsStore, SqliteOAuthStore } from "./oauth-store.js";
+import { publishOAuthAuthorityChange } from "./server/oauth-revocation-bus.js";
 import type { StateOwnershipContext } from "./state-directory.js";
 
 export interface OAuthConfig {
@@ -508,7 +509,17 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
    */
   setClientScopeCeiling(clientId: string, scopes: string[]): OAuthClientInformationFull | undefined {
     const normalized = scopes.map((s) => s.trim()).filter(Boolean);
-    return this.oauthStore.updateClientScope(clientId, normalized.join(" "));
+    const updated = this.oauthStore.updateClientScope(clientId, normalized.join(" "));
+    if (updated) {
+      // K-REV-002: a committed narrowing immediately fences sessions admitted
+      // under the previous, wider ceiling.
+      publishOAuthAuthorityChange({
+        kind: "scope_ceiling_narrowed",
+        clientIds: [clientId],
+        narrowedScopes: normalized,
+      });
+    }
+    return updated;
   }
 
   /**
@@ -521,13 +532,27 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         this.codes.delete(code);
       }
     }
-    return this.oauthStore.revokeClient(clientId);
+    const revoked = this.oauthStore.revokeClient(clientId);
+    if (revoked) {
+      // K-REV-002: committed revocation terminates every active transport
+      // admitted under this client without depending on the revoked client
+      // issuing another request.
+      publishOAuthAuthorityChange({ kind: "client_revoked", clientIds: [clientId] });
+    }
+    return revoked;
   }
 
   async revokeToken(_client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
     const hashed = hashToken(request.token);
+    const record = this.oauthStore.getAccessToken(hashed);
     this.oauthStore.deleteAccessToken(hashed);
     this.oauthStore.deleteRefreshToken(hashed);
+    if (record) {
+      // K-REV-002: per-token revocation fences the sessions admitted under
+      // this exact client (the fingerprint is client-scoped, so all sessions
+      // of the client whose sole authority was this token are terminated).
+      publishOAuthAuthorityChange({ kind: "token_revoked", clientIds: [record.clientId] });
+    }
   }
 
   close(): void {

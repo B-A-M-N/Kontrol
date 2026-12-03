@@ -56,6 +56,15 @@ export interface McpSessionLifecycle {
   recordMcpWindowEvent(kind: McpSessionWindowKind, at?: number): void;
   mcpSessionReuseMetrics(): Record<string, unknown>;
   mcpSessionTerminationMetrics(): Record<string, number>;
+  /**
+   * K-REV-001/002: authoritative forced termination of every active session
+   * admitted under the given OAuth client identities. Physically closes the
+   * transport (unlike passive `client_closed` finalization), aborts affected
+   * in-flight work through the transport's own close path, and remains
+   * idempotent under reentrant close callbacks. Returns the number of
+   * sessions terminated.
+   */
+  invalidateOAuthSessions(clientIds: readonly string[], reason: string): number;
   estimateMcpSessionMemoryCost(): { bytesPerSession: number; peakRss: number; peakCount: number };
   trackMcpSessionMemory(): void;
   getMemoryPressureState(): { level: "low" | "moderate" | "high"; effectiveHardCap: number; effectiveSoftCap: number };
@@ -452,7 +461,7 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
    */
   const finalizeMcpSession = (
     sessionId: string,
-    reason: "client_closed" | "server_shutdown" | "expired",
+    reason: "client_closed" | "server_shutdown" | "expired" | "authoritative_invalidation",
     options: { transport?: Transport; evictionReason?: string; at?: number } = {},
   ): boolean => {
     const now = options.at ?? Date.now();
@@ -463,6 +472,11 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
       return false;
     }
     if (reason === "expired" && mcpSessionHasActiveResponsibility(state)) return false;
+    // "authoritative_invalidation" deliberately does NOT consult the
+    // active-responsibility guard: revoking the session's OAuth authority must
+    // terminate the transport even while an SSE stream or in-flight request is
+    // attached (K-REV-001/002). That guard protects idle reaping, not
+    // committed authority loss.
     state.terminationReason = options.evictionReason ?? reason;
     clearWorkspaceSessionState(sessionId);
     state.closing = true;
@@ -489,7 +503,6 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
     }
     if (reason === "expired") {
       mcpSessionMetrics.evicted++;
-      void options.transport?.close().catch(() => {});
       logEvent(config.logging, "info", "mcp_session_expired", {
         sessionIdPrefix: sessionIdPrefix(sessionId),
         logicalClientId: state.logicalClientId,
@@ -508,6 +521,13 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
       });
       return true;
     }
+    // K-REV-001: physical closure is not exclusive to expiry. Whenever the
+    // caller holds the transport (reaper, authoritative invalidation,
+    // superseded-authorization paths in mcp-http), it must be closed even when
+    // the finalize reason is passive cleanup — a logical session teardown
+    // without transport.close() leaves the SSE/POST streams attached and
+    // delivering. Idempotent under reentrant close callbacks.
+    void options.transport?.close().catch(() => {});
     logEvent(config.logging, "info", "mcp_session_closed", {
       sessionIdPrefix: sessionIdPrefix(sessionId),
       logicalClientId: state.logicalClientId,
@@ -638,6 +658,48 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
   const memorySampler = setInterval(trackMcpSessionMemory, 30_000);
   memorySampler.unref?.();
 
+  /**
+   * K-REV-001/002: authoritative forced termination of every active session
+   * admitted under the given OAuth client identities. Distinguishes physical
+   * transport closure from passive cleanup: captures the transport reference
+   * BEFORE deleting the maps, closes it explicitly, and tolerates reentrant
+   * close callbacks (the transport's own `onclose` finalizes a session that is
+   * already gone — finalizeMcpSession's missing-session branch is a no-op).
+   */
+  const invalidateOAuthSessions = (clientIds: readonly string[], reason: string): number => {
+    const affected = new Set(clientIds);
+    if (affected.size === 0) return 0;
+    let terminated = 0;
+    for (const [sessionId, state] of [...mcpSessions]) {
+      const principal = state.revocableAuthority?.oauthClientId
+        ?? (state.authenticatedPrincipalId?.startsWith("oauth-client:")
+          ? state.authenticatedPrincipalId.slice("oauth-client:".length)
+          : undefined);
+      if (!principal || !affected.has(principal)) continue;
+      // Capture the transport before the maps are mutated so the physical
+      // close cannot be skipped by an earlier delete.
+      const transport = transports.get(sessionId);
+      const closed = finalizeMcpSession(sessionId, "authoritative_invalidation", {
+        transport,
+        evictionReason: reason,
+      });
+      if (closed) {
+        terminated += 1;
+        // Physical closure is mandatory on authoritative invalidation, not
+        // optional: do not rely on the caller having passed the transport.
+        void transport?.close().catch(() => {});
+      }
+    }
+    if (terminated > 0) {
+      logEvent(config.logging, "warn", "mcp_oauth_authority_invalidated", {
+        clientCount: affected.size,
+        sessionsTerminated: terminated,
+        reason,
+      });
+    }
+    return terminated;
+  };
+
   return {
     metrics: mcpSessionMetrics,
     capacityRejectionsByTool: mcpCapacityRejectionsByTool,
@@ -663,5 +725,6 @@ export function createMcpSessionLifecycle(deps: McpSessionLifecycleDeps): McpSes
     getMemoryPressureState,
     finalizeMcpSession,
     reapIdleMcpSessions,
+    invalidateOAuthSessions,
   };
 }

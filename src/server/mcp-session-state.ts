@@ -102,6 +102,19 @@ export interface McpSessionState {
    */
   deliveryGeneration?: number;
   activePolicyWaiters: number;
+  /**
+   * Revocable OAuth authority bound to this session (K-REV-002): the
+   * server-authenticated OAuth client identity and the scope ceiling the
+   * session was admitted under. Non-secret identifiers only — never the raw
+   * bearer token. `null` scopes means admitted before any narrowing; a later
+   * restrictive ceiling change must still invalidate.
+   */
+  revocableAuthority?: {
+    oauthClientId?: string;
+    oauthScopes?: string[] | null;
+    externalEnrollmentId?: string;
+    externalCredentialGeneration?: number;
+  };
   closing: boolean;
   closed: boolean;
   endRecorded: boolean;

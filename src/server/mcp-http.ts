@@ -844,7 +844,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           // Rejection alone leaves a stale standalone SSE transport attached.
           // Close the transport and run the same lifecycle cleanup as an
           // explicit close so direct process ownership and waiters are fenced.
-          finalizeMcpSession(sessionId, "client_closed", { evictionReason: "peer_authorization_superseded" });
+          finalizeMcpSession(sessionId, "client_closed", { transport, evictionReason: "peer_authorization_superseded" });
           sendJsonRpcError(res, 403, -32001, "MCP session authorization has been superseded; initialize a fresh session");
           return;
         }
@@ -864,7 +864,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
             rejectionCode: requestWorkerAuth.code,
           });
           if (sessionState?.authSource === "worker_token") {
-            finalizeMcpSession(sessionId, "client_closed", { evictionReason: requestWorkerAuth.code });
+            finalizeMcpSession(sessionId, "client_closed", { transport, evictionReason: requestWorkerAuth.code });
             sendJsonRpcError(
               res,
               403,
@@ -894,7 +894,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               expectedAttemptNumber: sessionState.workerSessionBinding?.attemptNumber,
               actualAttemptNumber: requestWorkerClaims?.attemptNumber,
             });
-            finalizeMcpSession(sessionId, "client_closed", { evictionReason: "worker_authorization_superseded" });
+            finalizeMcpSession(sessionId, "client_closed", { transport, evictionReason: "worker_authorization_superseded" });
             sendJsonRpcError(res, 403, -32001, "MCP session worker authorization has been superseded; initialize a fresh session");
             return;
           }
@@ -916,7 +916,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
               expectedCredentialGen: sessionState.externalCredentialGeneration,
               actualCredentialGen: requestAuthContext.externalCredentialGeneration,
             });
-            finalizeMcpSession(sessionId, "client_closed", { evictionReason: "enrollment_authorization_superseded" });
+            finalizeMcpSession(sessionId, "client_closed", { transport, evictionReason: "enrollment_authorization_superseded" });
             sendJsonRpcError(res, 403, -32001, "MCP session enrollment authorization has been superseded; initialize a fresh session");
             return;
           }
@@ -1226,6 +1226,17 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 activeSseStreams: 0,
                 transportAttached: false,
                 activePolicyWaiters: 0,
+                // K-REV-002: bind the non-secret OAuth authority fingerprint
+                // at admission so a later committed revocation or scope
+                // narrowing can terminate this exact session.
+                revocableAuthority: connectionContext.authSource === "oauth" && connectionContext.authenticatedPrincipalId?.startsWith("oauth-client:")
+                  ? {
+                      oauthClientId: connectionContext.authenticatedPrincipalId.slice("oauth-client:".length),
+                      oauthScopes: connectionContext.oauthScopes ? [...connectionContext.oauthScopes] : null,
+                      ...(connectionContext.externalEnrollmentId ? { externalEnrollmentId: connectionContext.externalEnrollmentId } : {}),
+                      ...(connectionContext.externalCredentialGeneration !== undefined ? { externalCredentialGeneration: connectionContext.externalCredentialGeneration } : {}),
+                    }
+                  : undefined,
                 closing: false,
                 closed: false,
                 endRecorded: false,

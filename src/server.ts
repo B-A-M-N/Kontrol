@@ -195,6 +195,7 @@ import {
   type WorkspaceAppResourceMetrics,
 } from "./server/mcp-session-state.js";
 import { deriveAuth } from "./server/auth.js";
+import { onOAuthAuthorityChange } from "./server/oauth-revocation-bus.js";
 import { createHttpApp, mountWorkspaceAppAssets } from "./server/app.js";
 import { createPeerHttpApp } from "./server/peer-app.js";
 import { createPublicMcpApp } from "./server/public-mcp-app.js";
@@ -538,6 +539,15 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       return workSession?.lifecycle === "active_worker" || workSession?.status === "resuming";
     },
     clearWorkspaceSessionState: (sessionId) => workspaces.clearSessionState(sessionId),
+  });
+  // K-REV-001/002: committed OAuth authority changes (client revocation,
+  // per-token revocation, restrictive scope ceilings) force-terminate every
+  // active transport admitted under the affected client. The provider is
+  // created before the lifecycle, so the subscription is the bridge; the bus
+  // swallows subscriber errors so the OAuth mutation path can never be broken
+  // by invalidation failures.
+  const unsubscribeOAuthInvalidation = onOAuthAuthorityChange((change) => {
+    sessionLifecycle.invalidateOAuthSessions(change.clientIds, `oauth_${change.kind}`);
   });
   const {
     recordMcpTiming,
@@ -2077,10 +2087,14 @@ export async function runServer(config = loadConfig()): Promise<void> {
   }
 
   let shutdownStarted = false;
+  // Assigned after the OAuth session lifecycle is created (line ~549); the
+  // bus subscription must live as long as shutdown can run.
+  let unsubscribeOAuthInvalidation: (() => void) | undefined;
   const shutdown = async () => {
     if (shutdownStarted) return;
     shutdownStarted = true;
     try {
+      unsubscribeOAuthInvalidation?.();
       await drain();
       await new Promise<void>((resolve) => {
         let settled = false;
