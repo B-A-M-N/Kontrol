@@ -39,6 +39,7 @@ const state: McpSessionState = {
   activeSseStreams: 1,
   transportAttached: true,
   activePolicyWaiters: 0,
+  activeCredentialFingerprints: new Set<string>(),
   closing: false,
   closed: false,
   endRecorded: false,

@@ -557,9 +557,16 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       if (!affected.has(authority.oauthClientId)) return false;
       if (change.kind === "client_revoked") return true;
       if (change.kind === "token_revoked") {
-        // No fingerprint recorded (legacy session admitted before the field
-        // existed): fall back to client-wide so authority loss never fails
-        // open. With a fingerprint, match exactly.
+        // K-REV-015: match against the set of credentials that actually
+        // admitted live surfaces (requests, streams, waiters), not just the
+        // initializing credential. A stream admitted under token B dies when
+        // B is revoked even though the session was initialized with A.
+        // Legacy sessions with an empty set fall back to the initializing
+        // fingerprint so authority loss never fails open.
+        if (state.activeCredentialFingerprints.size > 0) {
+          return change.accessTokenSha256 !== undefined
+            && state.activeCredentialFingerprints.has(change.accessTokenSha256);
+        }
         return authority.accessTokenSha256 === undefined
           || authority.accessTokenSha256 === change.accessTokenSha256;
       }
@@ -1838,6 +1845,12 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     dispatcher,
     qualificationReceipts,
     runtimeQualificationAuthority,
+    /**
+     * K-REV-014: the canonical OAuth authority for this instance. Test
+     * fixtures invoke revokeClient here — the same authority production
+     * admin paths use — instead of substituting token revocation.
+     */
+    oauthProvider,
     close: async () => {
       // K-REV-013: the authority-change subscription belongs to THIS server
       // instance and is disposed by its own close lifecycle — never by a

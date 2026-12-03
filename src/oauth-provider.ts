@@ -14,6 +14,11 @@ export interface OAuthConfig {
   refreshTokenTtlSeconds: number;
   scopes: string[];
   allowedRedirectHosts: string[];
+  /**
+   * K-REV (Batch A2): cadence for the access-token expiry scan that
+   * terminates attached streams without a new client request.
+   */
+  expiryScanIntervalMs: number;
 }
 
 interface AuthorizationCodeRecord {
@@ -187,7 +192,8 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     owner: newFailureTracker(),
     public: newFailureTracker(),
   };
-  private maintenanceTimer?: ReturnType<typeof setInterval>;
+  private maintenanceTimer?: NodeJS.Timeout;
+  private expiryScanTimer?: NodeJS.Timeout;
   private readonly oauthStore: SqliteOAuthStore;
   private readonly resourceServerUrl: URL;
 
@@ -208,12 +214,26 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       try {
         this.purgeExpiredCodes();
         this.purgeExpiredFailures();
-        this.oauthStore.deleteExpiredTokens(Math.floor(Date.now() / 1000));
+        const expired = this.oauthStore.deleteExpiredTokens(Math.floor(Date.now() / 1000));
+        this.publishExpiredTokens(expired);
       } catch {
         // Maintenance is best-effort; never crash the provider from a timer.
       }
     }, MAINTENANCE_INTERVAL_MS);
     this.maintenanceTimer.unref?.();
+    // K-REV (Batch A2): dedicated expiry scan — token expiration must
+    // terminate attached streams WITHOUT waiting for the 10-minute
+    // maintenance sweep or a new client request. Bounded to a 30s scan
+    // interval; the scan itself is a single indexed DELETE.
+    this.expiryScanTimer = setInterval(() => {
+      try {
+        const expired = this.oauthStore.deleteExpiredTokens(Math.floor(Date.now() / 1000));
+        this.publishExpiredTokens(expired);
+      } catch {
+        // Same best-effort contract as maintenance.
+      }
+    }, this.config.expiryScanIntervalMs);
+    this.expiryScanTimer.unref?.();
   }
 
   /** True when the given key (or the global ceiling) is currently locked out. */
@@ -562,8 +582,20 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   }
 
   close(): void {
-    if (this.maintenanceTimer) clearInterval(this.maintenanceTimer);
+    clearInterval(this.maintenanceTimer);
+    clearInterval(this.expiryScanTimer);
     this.oauthStore.close();
+  }
+
+  /** K-REV (Batch A2): announce expired access tokens to the authority bus. */
+  private publishExpiredTokens(expired: { clientId: string; tokenHash: string }[]): void {
+    for (const expiredToken of expired) {
+      this.authorityBus?.publish({
+        kind: "token_revoked",
+        clientIds: [expiredToken.clientId],
+        accessTokenSha256: expiredToken.tokenHash,
+      });
+    }
   }
 
   private validCodeRecord(

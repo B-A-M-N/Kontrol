@@ -15,6 +15,7 @@ const oauthConfig = {
   refreshTokenTtlSeconds: 2592000,
   scopes: ["kontrol"],
   allowedRedirectHosts: ["chatgpt.com"],
+  expiryScanIntervalMs: 30_000,
 };
 const mcpUrl = new URL("https://agent.example.com/mcp");
 const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";

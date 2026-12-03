@@ -264,7 +264,14 @@ export class SqliteOAuthStore {
     this.database.close();
   }
 
-  deleteExpiredTokens(nowSeconds: number): void {
+  deleteExpiredTokens(nowSeconds: number): { clientId: string; tokenHash: string }[] {
+    // K-REV: return the expired ACCESS token identities so the provider can
+    // notify active-session invalidation (termination without a new client
+    // request). Refresh tokens expire silently — they never carry an active
+    // surface.
+    const expired = this.database.sqlite
+      .prepare("select token_hash, client_id from oauth_access_tokens where expires_at < ?")
+      .all(nowSeconds) as { token_hash: string; client_id: string }[];
     this.database.sqlite.prepare("delete from oauth_access_tokens where expires_at < ?").run(nowSeconds);
     this.database.sqlite.prepare("delete from oauth_refresh_tokens where expires_at < ?").run(nowSeconds);
     // P1 #6: bound dynamic client registrations — clients that have never
@@ -275,6 +282,7 @@ export class SqliteOAuthStore {
          and client_id not in (select distinct client_id from oauth_access_tokens)
          and client_id not in (select distinct client_id from oauth_refresh_tokens)
     `).run(nowSeconds - CLIENT_RETENTION_SECONDS);
+    return expired.map((row) => ({ clientId: row.client_id, tokenHash: row.token_hash }));
   }
 }
 

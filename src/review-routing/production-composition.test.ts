@@ -745,6 +745,7 @@ try {
     activeSseStreams: 0,
     transportAttached: false,
     activePolicyWaiters: 0,
+    activeCredentialFingerprints: new Set<string>(),
     closing: false,
     closed: false,
     endRecorded: false,

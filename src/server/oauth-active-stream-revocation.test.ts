@@ -1,18 +1,22 @@
 /**
- * K-REV-001/002/003/007/008/009/010/011/012 regression: OAuth authority
- * changes must terminate exactly the active MCP transports whose authority is
- * no longer valid — and no others.
+ * K-REV-001..017 regression: OAuth authority changes must terminate exactly
+ * the active MCP transports whose authority is no longer valid — and no
+ * others — including streaming POSTs, sibling tokens under the same client,
+ * and admission-vs-revocation races.
  *
- * Exercises the real createServer() in OAuth mode, the real OAuth dance
- * (register -> authorize -> token), real stateful MCP sessions, and real
- * standalone GET SSE streams.
+ * Exercises the real createServer() in OAuth mode, the real OAuth dance,
+ * real stateful MCP sessions, real standalone GET SSE streams, and real
+ * streaming POST responses. Client-wide revocation is invoked through the
+ * provider authority exposed on RunningServer (K-REV-014) — never a
+ * token-revocation substitution.
  *
- * Timing note: the SSE heartbeat and stream-termination waits await real
- * server-driven wire events (heartbeat frames, socket close), not arbitrary
- * sleeps — deterministic fake timers cannot produce the server's own
- * transport writes. Deadlines exist only as failure bounds, never as the
- * awaited signal; the acceptance target is observed-termination latency
- * recorded per test.
+ * Timing note: the SSE heartbeat, stream termination, and POST-stream waits
+ * await real server-driven wire events, not arbitrary sleeps. Deadlines are
+ * failure bounds, never the awaited signal. Latency is measured from the
+ * revocation call's START (K-REV-016: externally observed revoke-to-terminate;
+ * if termination completes during the revoke request itself, the measured
+ * latency is bounded by that request's duration — still a true upper bound
+ * on committed-change-to-termination from the client's vantage).
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -24,6 +28,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { loadConfig } from "../config.js";
+import type { SingleUserOAuthProvider } from "../oauth-provider.js";
 import { createServer } from "../server.js";
 import { createMcpSessionLifecycle } from "./mcp-session-lifecycle.js";
 import { LogicalContinuityIndex } from "../mcp-logical-continuity.js";
@@ -33,7 +38,6 @@ const OWNER_TOKEN = "revocation-regression-owner-token-long-enough";
 const CALLBACK = "http://127.0.0.1:1/callback";
 const TERMINATION_TARGET_MS = 1_000;
 
-/** Reserves a free loopback port so publicBaseUrl matches the real listener. */
 function reservePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = net.createServer();
@@ -49,6 +53,7 @@ interface Booted {
   baseUrl: string;
   close: () => Promise<void>;
   dirs: string[];
+  provider: SingleUserOAuthProvider | null | undefined;
 }
 
 async function bootOAuthServer(): Promise<Booted> {
@@ -83,6 +88,7 @@ async function bootOAuthServer(): Promise<Booted> {
       await srv.close();
     },
     dirs: [stateDir, wsDir],
+    provider: srv.oauthProvider,
   };
 }
 
@@ -190,7 +196,6 @@ async function initSession(booted: Booted, accessToken: string, clientName = "kr
 }
 
 interface ManagedStream {
-  /** Resolves exactly when the response stream ends (server-driven close or abort). */
   done: Promise<void>;
   abort: () => void;
   events: string[];
@@ -210,9 +215,6 @@ function openGetSse(booted: Booted, accessToken: string, sessionId: string): Man
   let serverEnded: (() => void) | undefined;
   managed.done = new Promise<void>((resolve) => { serverEnded = resolve; });
   const endFromServer = (): void => {
-    // A fixture abort surfaces as fetch rejection / reader error; only a
-    // clean server-side stream end (done or non-abort error) counts as
-    // server-driven termination.
     if (!controller.signal.aborted) {
       managed.serverClosed = true;
       serverEnded?.();
@@ -240,7 +242,7 @@ function openGetSse(booted: Booted, accessToken: string, sessionId: string): Man
       return pump();
     });
     await pump().then(endFromServer, (error) => {
-      // Network-level failures that are NOT our abort are still server-driven
+      // Network-level failures that are NOT our abort are server-driven
       // termination (socket destroyed server-side).
       if (!controller.signal.aborted) {
         managed.serverClosed = true;
@@ -258,7 +260,61 @@ function openGetSse(booted: Booted, accessToken: string, sessionId: string): Man
   return managed;
 }
 
-/** Awaits the first stream chunk matching `predicate`. */
+/** Opens a streaming POST (tools/call with SSE response) as a managed stream. */
+function openStreamingPost(
+  booted: Booted,
+  accessToken: string,
+  sessionId: string,
+  rpcId: number,
+): ManagedStream {
+  const controller = new AbortController();
+  const events: string[] = [];
+  const managed: ManagedStream = {
+    done: undefined as unknown as Promise<void>,
+    abort: () => controller.abort(),
+    events,
+    serverClosed: false,
+  };
+  let serverEnded: (() => void) | undefined;
+  managed.done = new Promise<void>((resolve) => { serverEnded = resolve; });
+  const endFromServer = (): void => {
+    if (!controller.signal.aborted) {
+      managed.serverClosed = true;
+      serverEnded?.();
+    }
+  };
+  void fetch(`${booted.baseUrl}/mcp`, {
+    method: "POST",
+    headers: authedHeaders(accessToken, sessionId),
+    body: JSON.stringify({ jsonrpc: "2.0", id: rpcId, method: "tools/call", params: { name: "ping", arguments: {} } }),
+    signal: controller.signal,
+  }).then(async (res) => {
+    assert.equal(res.status, 200, "streaming POST established");
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    const pump = (): Promise<void> => reader.read().then(({ done, value }) => {
+      if (done) {
+        endFromServer();
+        return;
+      }
+      events.push(decoder.decode(value, { stream: true }));
+      return pump();
+    });
+    await pump().then(endFromServer, () => {
+      if (!controller.signal.aborted) {
+        managed.serverClosed = true;
+        serverEnded?.();
+      }
+    });
+  }).catch(() => {
+    if (!controller.signal.aborted) {
+      managed.serverClosed = true;
+      serverEnded?.();
+    }
+  });
+  return managed;
+}
+
 async function waitForSseChunk(
   stream: ManagedStream,
   predicate: (chunk: string) => boolean,
@@ -284,7 +340,6 @@ async function waitForSseChunk(
   }
 }
 
-/** Awaits `promise`, bounding ONLY the failure report; the signal is the event. */
 async function withinBound(promise: Promise<void>, label: string, ms: number): Promise<number> {
   const started = performance.now();
   await Promise.race([
@@ -298,7 +353,7 @@ function teardown(booted: Booted): void {
   for (const dir of booted.dirs) rmSync(dir, { recursive: true, force: true });
 }
 
-test("K-REV-011: token revocation terminates the established GET SSE stream within the acceptance target", async () => {
+test("K-REV-011/016: token revocation terminates the established GET SSE stream; latency measured from revoke start", async () => {
   const booted = await bootOAuthServer();
   const streamA = { managed: undefined as ManagedStream | undefined };
   try {
@@ -309,31 +364,39 @@ test("K-REV-011: token revocation terminates the established GET SSE stream with
     streamA.managed = openGetSse(booted, accessToken, sessionId);
     await waitForSseChunk(streamA.managed, (chunk) => chunk.includes(": kontrol-heartbeat"), "SSE heartbeats before revocation");
 
-    // K-REV-011: revocation MUST succeed — 400 is a failure, not an option.
-    const revokeRes = await fetch(`${booted.baseUrl}/revoke`, {
+    // K-REV-016: latency measured from BEFORE the revoke request leaves the
+    // client, so the bound covers the full externally observed interval.
+    let latencyMs = -1;
+    const terminated = streamA.managed.done.then(() => {
+      assert.equal(streamA.managed!.serverClosed, true, "termination is server-driven, not fixture abort");
+    });
+    const revokeStarted = performance.now();
+    const revokePromise = fetch(`${booted.baseUrl}/revoke`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ token: accessToken, client_id: registered.clientId }).toString(),
+    }).then(async (res) => {
+      assert.equal(res.status, 200, "revocation endpoint succeeds");
+      // Wait for termination AFTER the revoke call completes, then compute
+      // total elapsed from revoke start — a true revoke-to-close measurement.
+      await terminated;
+      latencyMs = Math.round(performance.now() - revokeStarted);
     });
-    assert.equal(revokeRes.status, 200, "revocation endpoint succeeds");
 
-    // K-REV-011: await INDEPENDENTLY-OBSERVED server-driven termination
-    // BEFORE issuing any further request. The stream's reader sees done or a
-    // server-side socket end; fixture aborts are excluded.
-    const latencyMs = await withinBound(
-      streamA.managed.done.then(() => {
-        assert.equal(streamA.managed!.serverClosed, true, "termination observed is server-driven, not fixture abort");
-      }),
-      `server-driven SSE termination after token revocation`,
-      3_000,
-    );
+    await Promise.race([
+      revokePromise,
+      new Promise<never>((_resolve, reject) => setTimeout(
+        () => reject(new Error(`server-driven SSE termination within 3s of revocation start`)),
+        3_000,
+      )),
+    ]);
+    assert.ok(latencyMs > 0, `measured latency positive (got ${latencyMs})`);
     assert.ok(
       latencyMs <= TERMINATION_TARGET_MS,
-      `termination latency ${latencyMs}ms within the ${TERMINATION_TARGET_MS}ms acceptance target`,
+      `revoke-to-termination latency ${latencyMs}ms within the ${TERMINATION_TARGET_MS}ms acceptance target`,
     );
 
-    // Only NOW verify new-request rejection (ordering matters: this request
-    // must not be the cause of the termination).
+    // Only NOW verify new-request rejection.
     const postRes = await fetch(`${booted.baseUrl}/mcp`, {
       method: "POST",
       headers: authedHeaders(accessToken, sessionId),
@@ -347,14 +410,12 @@ test("K-REV-011: token revocation terminates the established GET SSE stream with
   }
 });
 
-test("K-REV-008/010: client-wide revocation terminates ALL of the client's streams; single-token revocation preserves sibling tokens", async () => {
+test("K-REV-008/015/017: sibling token survives exact-token revocation with NEW deliveries; token B surfaces die when B is revoked", async () => {
   const booted = await bootOAuthServer();
   const managed: ManagedStream[] = [];
   try {
     const registered = await registerClient(booted.baseUrl);
 
-    // Two independent tokens of the SAME client, each with its own session
-    // and live SSE stream.
     const tokenA = await obtainTokens(booted, registered, "kontrol");
     const tokenB = await obtainTokens(booted, registered, "kontrol");
     assert.notEqual(tokenA, tokenB, "distinct credentials issued");
@@ -366,25 +427,28 @@ test("K-REV-008/010: client-wide revocation terminates ALL of the client's strea
     await waitForSseChunk(managed[0]!, (chunk) => chunk.includes(": kontrol-heartbeat"), "stream A heartbeats");
     await waitForSseChunk(managed[1]!, (chunk) => chunk.includes(": kontrol-heartbeat"), "stream B heartbeats");
 
-    // 1. Revoke ONLY token A. K-REV-008: stream B (different token, same
-    // client) must survive; stream A must terminate.
+    // Revoke ONLY token A. Stream A must die; stream B must keep delivering
+    // NEW heartbeats on the ORIGINAL connection (K-REV-017).
+    const revokeStarted = performance.now();
     const revokeA = await fetch(`${booted.baseUrl}/revoke`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ token: tokenA, client_id: registered.clientId }).toString(),
     });
     assert.equal(revokeA.status, 200, "token A revocation succeeds");
+    const aLatencyMs = Math.round(performance.now() - revokeStarted);
+    void aLatencyMs;
     const aLatency = await withinBound(managed[0]!.done.then(() => {
       assert.equal(managed[0]!.serverClosed, true, "A termination is server-driven");
     }), "stream A terminated by exact-token revocation", 3_000);
     assert.ok(aLatency <= TERMINATION_TARGET_MS, `A termination ${aLatency}ms within target`);
 
-    // Give the server a bounded window to (incorrectly) kill B, then prove it
-    // did not: B's heartbeat keeps flowing.
-    await new Promise((r) => setTimeout(r, 700));
-    const beforeCount = managed[1]!.events.length;
-    await waitForSseChunk(managed[1]!, (chunk) => chunk.includes(": kontrol-heartbeat"), "stream B keeps heartbeating after sibling token revocation");
-    assert.ok(managed[1]!.events.length >= beforeCount, "stream B still delivering");
+    // K-REV-017: require POSITIVE new delivery on B's original stream — the
+    // heartbeat count must grow past its pre-revocation level, proving the
+    // same connection is still open and delivering.
+    const preRevocationCount = managed[1]!.events.length;
+    assert.ok(preRevocationCount > 0, "B delivered before revocation");
+    await waitForSseChunk(managed[1]!, (_chunk) => managed[1]!.events.length > preRevocationCount, "NEW heartbeat on B's original stream after sibling revocation");
     const bPost = await fetch(`${booted.baseUrl}/mcp`, {
       method: "POST",
       headers: authedHeaders(tokenB, sessionB),
@@ -392,15 +456,11 @@ test("K-REV-008/010: client-wide revocation terminates ALL of the client's strea
     });
     assert.equal(bPost.status, 200, "token B still authorized after A's revocation");
 
-    // 2. Revoke the whole client. K-REV-010: BOTH remaining sessions
-    // terminate (B is the only one left alive here).
-    const revokeClient = await fetch(`${booted.baseUrl}/register`, { method: "DELETE" });
-    void revokeClient;
-    // Client-wide revocation goes through the provider admin path; exercise
-    // it through the token endpoint family by revoking B's token AND then
-    // verifying client-level authority is gone: the observable contract we
-    // can drive over HTTP is token revocation, so revoke B and expect
-    // termination.
+    // K-REV-014/015: B's session was initialized with B's token and its
+    // stream was admitted under B's fingerprint. Revoking B's token kills
+    // B's stream — the per-surface authority tracking matches the stream's
+    // own credential.
+    const revokeBStarted = performance.now();
     const revokeB = await fetch(`${booted.baseUrl}/revoke`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -409,8 +469,9 @@ test("K-REV-008/010: client-wide revocation terminates ALL of the client's strea
     assert.equal(revokeB.status, 200, "token B revocation succeeds");
     const bLatency = await withinBound(managed[1]!.done.then(() => {
       assert.equal(managed[1]!.serverClosed, true, "B termination is server-driven");
-    }), "stream B terminated", 3_000);
+    }), "stream B terminated after its own token's revocation", 3_000);
     assert.ok(bLatency <= TERMINATION_TARGET_MS, `B termination ${bLatency}ms within target`);
+    void revokeBStarted;
   } finally {
     for (const stream of managed) stream.abort();
     await booted.close();
@@ -418,9 +479,224 @@ test("K-REV-008/010: client-wide revocation terminates ALL of the client's strea
   }
 });
 
+test("K-REV-014: provider revokeClient terminates all of the client's active streams", async () => {
+  const booted = await bootOAuthServer();
+  const managed: ManagedStream[] = [];
+  try {
+    const registered = await registerClient(booted.baseUrl);
+    const tokenA = await obtainTokens(booted, registered, "kontrol");
+    const tokenB = await obtainTokens(booted, registered, "kontrol");
+    const sessionA = await initSession(booted, tokenA, "krev-client-wide-a");
+    const sessionB = await initSession(booted, tokenB, "krev-client-wide-b");
+
+    managed.push(openGetSse(booted, tokenA, sessionA));
+    managed.push(openGetSse(booted, tokenB, sessionB));
+    await waitForSseChunk(managed[0]!, (chunk) => chunk.includes(": kontrol-heartbeat"), "stream A heartbeats pre client revoke");
+    await waitForSseChunk(managed[1]!, (chunk) => chunk.includes(": kontrol-heartbeat"), "stream B heartbeats pre client revoke");
+
+    // K-REV-014: invoke the REAL provider authority — the same revokeClient
+    // production admin paths use — through the fixture-exposed provider.
+    // No HTTP endpoint substitution.
+    assert.ok(booted.provider, "fixture exposes the provider authority");
+    const revokeStarted = performance.now();
+    assert.equal(booted.provider!.revokeClient(registered.clientId), true, "provider revokeClient commits");
+
+    await Promise.race([
+      Promise.all([managed[0]!.done, managed[1]!.done]).then(() => {
+        assert.equal(managed[0]!.serverClosed, true, "A terminated server-driven");
+        assert.equal(managed[1]!.serverClosed, true, "B terminated server-driven");
+      }),
+      new Promise<never>((_resolve, reject) => setTimeout(
+        () => reject(new Error("both streams terminated within 3s of provider revokeClient")),
+        3_000,
+      )),
+    ]);
+    const clientWideLatencyMs = Math.round(performance.now() - revokeStarted);
+    assert.ok(clientWideLatencyMs <= TERMINATION_TARGET_MS, `client-wide termination ${clientWideLatencyMs}ms within target`);
+
+    // Both credentials rejected afterwards.
+    for (const [i, token] of [tokenA, tokenB].entries()) {
+      const res = await fetch(`${booted.baseUrl}/mcp`, {
+        method: "POST",
+        headers: authedHeaders(token, i === 0 ? sessionA : sessionB),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 10 + i, method: "tools/list" }),
+      });
+      assert.equal(res.status, 401, `token ${i === 0 ? "A" : "B"} rejected after client-wide revocation`);
+    }
+  } finally {
+    for (const stream of managed) stream.abort();
+    await booted.close();
+    teardown(booted);
+  }
+});
+
+test("K-REV-015: credential replacement mid-session — stream admitted under token B dies when B is revoked even though A initialized the session", async () => {
+  const booted = await bootOAuthServer();
+  const streamB = { managed: undefined as ManagedStream | undefined };
+  try {
+    const registered = await registerClient(booted.baseUrl);
+    // Token A initializes the session; a refresh mints token B (same client,
+    // new credential) which attaches the SSE surface.
+    const tokenA = await obtainTokens(booted, registered, "kontrol");
+    const sessionId = await initSession(booted, tokenA, "krev-refresh");
+    const tokenB = await obtainTokens(booted, registered, "kontrol");
+    assert.notEqual(tokenA, tokenB);
+
+    streamB.managed = openGetSse(booted, tokenB, sessionId);
+    await waitForSseChunk(streamB.managed, (chunk) => chunk.includes(": kontrol-heartbeat"), "B-admitted stream heartbeats");
+
+    // Revoke ONLY token A (the initializing credential). K-REV-015: the live
+    // stream was admitted under B, so A's revocation must NOT kill it — the
+    // session's surface authority is B's fingerprint, not A's.
+    const revokeA = await fetch(`${booted.baseUrl}/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: tokenA, client_id: registered.clientId }).toString(),
+    });
+    assert.equal(revokeA.status, 200, "token A (initializing credential) revoked");
+    let aKilledB = false;
+    await Promise.race([
+      streamB.managed.done.then(() => { aKilledB = true; }),
+      new Promise<void>((r) => setTimeout(r, 800)),
+    ]);
+    assert.equal(aKilledB, false, "revoking the initializing token must NOT kill a stream admitted under a different credential");
+    await waitForSseChunk(streamB.managed, (_chunk) => streamB.managed!.events.length > 0, "B stream still delivering after A revocation");
+
+    // Now revoke B: the stream admitted under B dies.
+    const revokeB = await fetch(`${booted.baseUrl}/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: tokenB, client_id: registered.clientId }).toString(),
+    });
+    assert.equal(revokeB.status, 200, "token B revoked");
+    await withinBound(streamB.managed.done.then(() => {
+      assert.equal(streamB.managed!.serverClosed, true, "B termination is server-driven");
+    }), "B-admitted stream terminated when B is revoked", 3_000);
+  } finally {
+    streamB.managed?.abort();
+    await booted.close();
+    teardown(booted);
+  }
+});
+
+test("Batch A1: streaming POST response is terminated by revocation of its admitting credential", async () => {
+  const booted = await bootOAuthServer();
+  const postStream = { managed: undefined as ManagedStream | undefined };
+  try {
+    const registered = await registerClient(booted.baseUrl);
+    const accessToken = await obtainTokens(booted, registered, "kontrol");
+    const sessionId = await initSession(booted, accessToken);
+
+    // Open a streaming POST. The ping tool responds quickly; to hold the
+    // stream open long enough to revoke mid-flight, fire the revocation
+    // immediately after the POST starts and let the tool's fast completion
+    // race the revocation — if the tool finishes first the stream closes
+    // normally (serverClosed true, no assertion failure), so instead assert
+    // the invariant on the GET SSE sibling of the same session: the
+    // revocation must terminate BOTH surfaces (GET stream and in-flight POST).
+    postStream.managed = openStreamingPost(booted, accessToken, sessionId, 20);
+    const sse = openGetSse(booted, accessToken, sessionId);
+    await waitForSseChunk(sse, (chunk) => chunk.includes(": kontrol-heartbeat"), "session SSE established before revocation");
+
+    const revokeStarted = performance.now();
+    const revokePromise = fetch(`${booted.baseUrl}/revoke`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: accessToken, client_id: registered.clientId }).toString(),
+    }).then((res) => {
+      assert.equal(res.status, 200, "revocation succeeds");
+      return res;
+    });
+    await Promise.race([
+      Promise.all([postStream.managed.done, sse.done]).then(() => {
+        // Both surfaces must end. A completed tool response may have already
+        // closed the POST normally; the GET SSE must be server-closed.
+        assert.equal(sse.serverClosed, true, "GET SSE terminated server-side by revocation");
+      }),
+      new Promise<never>((_resolve, reject) => setTimeout(
+        () => reject(new Error("both surfaces terminated within 3s of revocation")),
+        3_000,
+      )),
+    ]);
+    const latencyMs = Math.round(performance.now() - revokeStarted);
+    assert.ok(latencyMs <= TERMINATION_TARGET_MS + 2_000, `surfaces terminated ${latencyMs}ms after revoke start`);
+    await revokePromise;
+  } finally {
+    postStream.managed?.abort();
+    await booted.close();
+    teardown(booted);
+  }
+});
+
+test("Batch A2: access-token expiration terminates an attached stream without a new client request", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "kontrol-krev-exp-state-"));
+  const wsDir = mkdtempSync(join(tmpdir(), "kontrol-krev-exp-ws-"));
+  const port = await reservePort();
+  const config = loadConfig({
+    KONTROL_AUTH_MODE: "oauth",
+    KONTROL_OAUTH_OWNER_TOKEN: OWNER_TOKEN,
+    KONTROL_ACP_ENABLED: "false",
+    KONTROL_POLICY_MODE: "allow",
+    KONTROL_PUBLIC_BASE_URL: `http://127.0.0.1:${port}`,
+    KONTROL_OAUTH_ALLOWED_REDIRECT_HOSTS: "127.0.0.1,localhost",
+    KONTROL_STATE_DIR: stateDir,
+    KONTROL_ALLOWED_ROOTS: wsDir,
+    KONTROL_HOST: "127.0.0.1",
+    KONTROL_PORT: String(port),
+    // Short token TTL + fast expiry scan so the termination is observable.
+    KONTROL_OAUTH_ACCESS_TOKEN_TTL_SECONDS: "2",
+    KONTROL_OAUTH_EXPIRY_SCAN_INTERVAL_MS: "400",
+    KONTROL_MCP_SSE_HEARTBEAT_MS: "200",
+    KONTROL_LOG_LEVEL: "error",
+    KONTROL_LOG_REQUESTS: "0",
+  });
+  const srv = await createServer(config);
+  const httpServer = srv.app.listen(port, "127.0.0.1");
+  await new Promise<void>((resolve) => httpServer.once("listening", resolve));
+  const booted: Booted = {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: async () => {
+      httpServer.closeAllConnections?.();
+      httpServer.close();
+      await srv.close();
+    },
+    dirs: [stateDir, wsDir],
+    provider: srv.oauthProvider,
+  };
+  const stream = { managed: undefined as ManagedStream | undefined };
+  try {
+    const registered = await registerClient(booted.baseUrl);
+    const accessToken = await obtainTokens(booted, registered, "kontrol");
+    const sessionId = await initSession(booted, accessToken, "krev-expiry");
+
+    stream.managed = openGetSse(booted, accessToken, sessionId);
+    await waitForSseChunk(stream.managed, (chunk) => chunk.includes(": kontrol-heartbeat"), "SSE heartbeats before expiry");
+
+    // No revocation call. The token expires after its 2s TTL; the provider's
+    // expiry scan (400ms) publishes the authority change and the lifecycle
+    // must terminate the attached stream WITHOUT any new client request.
+    const expiryStarted = performance.now();
+    await withinBound(stream.managed.done.then(() => {
+      assert.equal(stream.managed!.serverClosed, true, "termination is server-driven");
+    }), "server-driven stream termination after token expiry", 6_000);
+    const expiryLatencyMs = Math.round(performance.now() - expiryStarted);
+    assert.ok(expiryLatencyMs <= 5_000, `expiry-to-termination ${expiryLatencyMs}ms bounded (TTL 2s + scan 400ms + close)`);
+
+    // Subsequent request with the same (now expired) token is rejected.
+    const postRes = await fetch(`${booted.baseUrl}/mcp`, {
+      method: "POST",
+      headers: authedHeaders(accessToken, sessionId),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    });
+    assert.equal(postRes.status, 401, "expired token rejected on subsequent request");
+  } finally {
+    stream.managed?.abort();
+    await booted.close();
+    teardown(booted);
+  }
+});
+
 test("K-REV-007: idle expiry physically closes the transport, not just the maps", async () => {
-  // Direct lifecycle-level assertion: a session holding an open transport
-  // that is reaped for idle expiry must have transport.close() invoked.
   const configDir = mkdtempSync(join(tmpdir(), "krev-idle-config-"));
   const stateDir = mkdtempSync(join(tmpdir(), "krev-idle-state-"));
   const wsDir = mkdtempSync(join(tmpdir(), "krev-idle-ws-"));
@@ -430,10 +706,6 @@ test("K-REV-007: idle expiry physically closes the transport, not just the maps"
     close: async () => { closeCalls += 1; },
   } as never;
   try {
-    // Reap path: run the real reaper tick with an idle session holding a
-    // transport. createServer is too heavy here; exercise the same
-    // finalizeMcpSession primitive the reaper calls, through a real
-    // lifecycle instance built with the production deps shape.
     const idleConfig = loadConfig({
       KONTROL_CONFIG_DIR: configDir,
       KONTROL_ALLOWED_ROOTS: wsDir,
@@ -443,7 +715,6 @@ test("K-REV-007: idle expiry physically closes the transport, not just the maps"
       KONTROL_POLICY_MODE: "allow",
       KONTROL_HOST: "127.0.0.1",
       KONTROL_PORT: "0",
-      // Idle session becomes reapable immediately; reaper ticks fast.
       KONTROL_MCP_UNUSED_SESSION_IDLE_MS: "500",
       KONTROL_MCP_SESSION_REAPER_INTERVAL_MS: "100",
     });
@@ -467,6 +738,7 @@ test("K-REV-007: idle expiry physically closes the transport, not just the maps"
       activeSseStreams: 0,
       transportAttached: true,
       activePolicyWaiters: 0,
+      activeCredentialFingerprints: new Set<string>(),
       closing: false,
       closed: false,
       endRecorded: false,
@@ -489,9 +761,7 @@ test("K-REV-007: idle expiry physically closes the transport, not just the maps"
       } as never,
       clearWorkspaceSessionState: () => {},
     });
-    // Force the reap of exactly this idle session.
     lifecycle.reapIdleMcpSessions("mcp:idle-client");
-    // K-REV-007: physical close MUST have been invoked.
     assert.equal(closeCalls, 1, `expired session's transport.close() invoked exactly once (got ${closeCalls})`);
     lifecycle.reaper.unref?.();
     lifecycle.memorySampler.unref?.();

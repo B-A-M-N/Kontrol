@@ -9,6 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ContinuationDispatcher } from "../acp-bridge.js";
 import type { ServerConfig } from "../config.js";
+import type { SingleUserOAuthProvider } from "../oauth-provider.js";
 import { constantTimeStringEqual } from "../mcp/workspace-server.js";
 import { sessionIdPrefix } from "../logger.js";
 import type { Express, NextFunction, Request, Response } from "express";
@@ -117,6 +118,17 @@ export interface McpSessionState {
     externalEnrollmentId?: string;
     externalCredentialGeneration?: number;
   };
+  /**
+   * K-REV-015: canonical fingerprints of EVERY credential currently carrying
+   * an active authority surface on this session — in-flight requests, active
+   * GET SSE delivery surfaces, streaming POST responses, policy waiters. A
+   * credential refresh legitimately introduces a second fingerprint while
+   * older surfaces drain; concurrent requests may carry different
+   * credentials. Revocation matching consults this set, so revoking token B
+   * terminates exactly the surfaces token B admitted, never token A's.
+   * Raw bearer tokens are never stored — canonical sha256 only.
+   */
+  activeCredentialFingerprints: Set<string>;
   closing: boolean;
   closed: boolean;
   endRecorded: boolean;
@@ -340,6 +352,13 @@ export interface RunningServer {
    */
   publicApp?: Express;
   config: ServerConfig;
+  /**
+   * K-REV-014: canonical OAuth authority for this instance (undefined when
+   * OAuth is disabled). Test fixtures invoke revokeClient here — the same
+   * authority production admin paths use — never a token-revocation
+   * substitution.
+   */
+  oauthProvider?: SingleUserOAuthProvider | null;
   qualificationReceipts: import("../qualification/runtime-receipts.js").RuntimeQualificationReceiptStore;
   runtimeQualificationAuthority: import("../qualification/runtime-receipts.js").RuntimeQualificationAuthorityContext;
   dispatcher?: ContinuationDispatcher;

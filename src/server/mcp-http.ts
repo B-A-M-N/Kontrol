@@ -293,6 +293,9 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
     // this request must not re-arm a successor surface that already replaced
     // it.
     let standaloneStreamGeneration: number | undefined;
+    // K-REV-015: the credential fingerprint that admitted THIS request/stream;
+    // removed from the session's authority set at teardown.
+    let requestAdmissionFingerprint: string | undefined;
     const requestAbort = new AbortController();
     const instrumentedResponse = res as unknown as {
       write: (...args: unknown[]) => unknown;
@@ -1008,6 +1011,17 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
             sessionState.inFlightRequests++;
             sessionExecutionCounted = true;
           }
+          // K-REV-015: bind THIS request/stream's exact credential to the
+          // session's authority set. A credential refresh adds a second
+          // fingerprint while older surfaces drain; each surface carries its
+          // own admission authority.
+          const admissionFingerprint = req.auth?.token
+            ? oauthAccessTokenFingerprint(req.auth.token)
+            : undefined;
+          if (admissionFingerprint) {
+            sessionState.activeCredentialFingerprints.add(admissionFingerprint);
+            requestAdmissionFingerprint = admissionFingerprint;
+          }
           sessionState.requestCount++;
           const rpcMethod = (req.body as { method?: string })?.method;
           sessionState.lastRpcMethod = rpcMethod;
@@ -1242,6 +1256,12 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                       ...(connectionContext.externalCredentialGeneration !== undefined ? { externalCredentialGeneration: connectionContext.externalCredentialGeneration } : {}),
                     }
                   : undefined,
+                // K-REV-015: per-surface tracking fills this set at admission
+                // and drains it at teardown. The initializing request itself
+                // is an execution surface, so its fingerprint is added by the
+                // admission path, not here — a fingerprint belongs in the set
+                // only while some live surface still carries it.
+                activeCredentialFingerprints: new Set<string>(),
                 closing: false,
                 closed: false,
                 endRecorded: false,
@@ -1780,6 +1800,11 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
       if (sessionId && handlerSettled) {
         const state = mcpSessions.get(sessionId);
         if (state && sessionRequestClass) {
+          // K-REV-015: decrement FIRST (below), then release this surface's
+          // admission credential only when no remaining active surface still
+          // exists — a session fully drained of surfaces drops its authority
+          // set entries. While ANY surface remains, its fingerprint stays
+          // (a revocation during a live stream must match).
           if (sessionRequestClass === "stream" && state.activeSseStreams > 0) {
             state.activeSseStreams--;
             state.transportAttached = state.activeSseStreams > 0;
@@ -1789,6 +1814,23 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
           }
           else if (sessionRequestClass === "waiter" && state.activeLongPollCount > 0) state.activeLongPollCount--;
           else if (sessionRequestClass === "execution" && sessionExecutionCounted && state.inFlightRequests > 0) state.inFlightRequests--;
+          // K-REV-015: after the decrement, drop this surface's credential
+          // fingerprint when the session has no remaining active surface.
+          // Fingerprints admitted by still-live surfaces stay so a later
+          // revocation matches them. This drains the set as surfaces end so
+          // long-lived sessions do not accumulate stale credentials forever;
+          // a set larger than the live surface count is harmless (matching is
+          // over-terminating ONLY if a stale fingerprint equals a revoked
+          // token, which is safe for security, just conservative).
+          if (
+            requestAdmissionFingerprint
+            && state.activeSseStreams === 0
+            && state.activeLongPollCount === 0
+            && state.inFlightRequests === 0
+            && state.activePolicyWaiters === 0
+          ) {
+            state.activeCredentialFingerprints.delete(requestAdmissionFingerprint);
+          }
           const activityAt = Date.now();
           state.lastTransportActivityAt = activityAt;
           if (sessionRequestClass !== "stream") state.lastApplicationActivityAt = activityAt;

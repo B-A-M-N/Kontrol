@@ -21,6 +21,9 @@ export type AuthMode = "oauth" | "tunnel";
 const DEFAULT_OAUTH_ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
 const DEFAULT_OAUTH_REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
 
+/** K-REV (Batch A2): default expiry-scan cadence for stream termination. */
+const DEFAULT_EXPIRY_SCAN_INTERVAL_MS = 30_000;
+
 export interface ServerConfig {
   host: string;
   port: number;
@@ -533,6 +536,12 @@ function parseOAuthConfig(
       "localhost",
       "127.0.0.1",
     ]),
+    // K-REV (Batch A2): access-token expiry scan cadence.
+    expiryScanIntervalMs: parsePositiveInteger(
+      env.KONTROL_OAUTH_EXPIRY_SCAN_INTERVAL_MS,
+      DEFAULT_EXPIRY_SCAN_INTERVAL_MS,
+      "KONTROL_OAUTH_EXPIRY_SCAN_INTERVAL_MS",
+    ),
   };
 }
 
