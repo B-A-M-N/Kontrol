@@ -579,6 +579,7 @@ test("K-WAKE-MI-004: OAuth scope narrowing, checkbox form, administrative ceilin
       refreshTokenTtlSeconds: 86400,
       scopes: ["kontrol", "kontrol:external_reviewer"],
       allowedRedirectHosts: ["client.example.test"],
+      expiryScanIntervalMs: 30_000,
     },
     resourceUrl,
     stateDir,
