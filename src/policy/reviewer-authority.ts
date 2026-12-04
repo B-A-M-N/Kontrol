@@ -119,14 +119,30 @@ export function approvalPresentationProjection(config: PolicyToolConfig, approva
 }
 
 export function approvalOwnedByAnotherContext(
-  _config: PolicyToolConfig,
+  config: PolicyToolConfig,
   authority: ReviewerAuthority,
   approvalOwnerContextId?: string,
 ): boolean {
   if (!approvalOwnerContextId) return false;
   if (isGlobalRecoveryAuthority(authority)) return false;
-  const reviewerOwner = authority.kind === "none" ? undefined : authority.ownerContextId;
-  return !reviewerOwner || approvalOwnerContextId !== reviewerOwner;
+  // K-REV-028A: the durable approval's ownerContextId is minted through
+  // mcpOwnerContextId (the OWNERSHIP subject: principal-scoped for
+  // authenticated principals, transport/instance-scoped for anonymous
+  // traffic). The ReviewerAuthority's ownerContextId is a DECISION authority
+  // composition (e.g. v2:principal:<p>|review:<correlation>) that is a
+  // different string by design and was never equal to the ownership subject,
+  // so comparing against it wrongly rejected the OWNER's own presentation
+  // and listing views. Compare against the canonical ownership subject of
+  // the presenting connection (liveOwner = mcpOwnerContextId) with the
+  // authority's own ownerContextId as the narrow fallback for authority
+  // kinds that carry one (work-session/enrollment ownership). Authority
+  // itself continues to gate DECISIONS.
+  const ownershipSubject = liveOwner(config)
+    ?? (authority.kind === "stateful" || authority.kind === "external_enrollment"
+      ? authority.ownerContextId
+      : undefined);
+  if (!ownershipSubject) return false;
+  return approvalOwnerContextId !== ownershipSubject;
 }
 
 export function grantAuthorizedForAuthority(
@@ -154,7 +170,10 @@ export function listAllApprovals(config: PolicyToolConfig, workspaceId?: string)
       .map(genericApprovalToCard) ?? []),
   ];
   const globallyAuthorized = isGlobalRecoveryAuthority(authority);
-  const owner = authority.kind === "none" ? undefined : authority.ownerContextId;
+  // K-REV-028A: compare the same OWNERSHIP subject the enforcer records on
+  // approval rows (liveOwner = mcpOwnerContextId), not the decision-authority
+  // composition string.
+  const owner = authority.kind === "none" ? undefined : (liveOwner(config) ?? authority.ownerContextId);
   const scoped = globallyAuthorized ? all : owner ? all.filter((approval) => {
     const candidate = approval as { ownerContextId?: string };
     return candidate.ownerContextId === owner;

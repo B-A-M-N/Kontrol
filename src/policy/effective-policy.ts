@@ -6,6 +6,7 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { workspaceAppModelAndAppMeta } from "../bridge/shared.js";
 import { directPolicyPrincipal } from "../mcp/tool-policy.js";
+import { liveOwner } from "./types.js";
 import { workspaceAppRenderToolMeta } from "../workspace-app-resource.js";
 import {
   projectApprovalSurfaceState,
@@ -345,7 +346,11 @@ export function registerApprovalInspectionTools(server: McpServer, config: Polic
       }
       const authority = resolvePolicyReviewerAuthority(config);
       if (authority.kind === "none") return authorityErrorResponse(authority);
-      const owner = reviewerOwnerContextId(config);
+      // K-REV-028A: compare the durable row's OWNERSHIP subject
+      // (mcpOwnerContextId, what the enforcer recorded), not the decision
+      // authority composition (v2:principal:<p>|review:<corr>), which was
+      // never equal to the ownership string.
+      const owner = liveOwner(config) ?? reviewerOwnerContextId(config);
       const forbidOtherConversation = {
         content: [{ type: "text" as const, text: "Forbidden: approval belongs to another conversation." }],
         isError: true as const,
