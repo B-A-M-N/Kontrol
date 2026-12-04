@@ -184,6 +184,12 @@ function requestedScopesAllowed(requested: string[], allowed: string[]): boolean
 }
 
 export class SingleUserOAuthProvider implements OAuthServerProvider {
+  // K-REV-035B: PKCE is enforced in OUR exchangeAuthorizationCode (timing-safe
+  // S256(verifier) comparison against the recorded challenge). Setting the
+  // SDK's documented skipLocalPkceValidation flag makes the SDK token handler
+  // FORWARD the presented code_verifier instead of validating locally and
+  // passing undefined — one strict server-side implementation decides.
+  readonly skipLocalPkceValidation = true;
   readonly clientsStore: OAuthRegisteredClientsStore;
   private readonly codes = new Map<string, AuthorizationCodeRecord>();
   /** Failed authorizations keyed by listener domain + "clientId|sourceIp". */
@@ -449,11 +455,25 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   async exchangeAuthorizationCode(
     client: OAuthClientInformationFull,
     authorizationCode: string,
-    _codeVerifier?: string,
+    codeVerifier?: string,
     redirectUri?: string,
     resource?: URL,
   ): Promise<OAuthTokens> {
     const record = this.validCodeRecord(client, authorizationCode);
+    // K-REV-035B: RFC 7636 — an authorization code issued with a PKCE
+    // challenge can only be exchanged with a verifier whose S256 transform
+    // matches. A stolen code alone must never yield tokens.
+    if (record.params.codeChallenge) {
+      if (!codeVerifier) {
+        throw new InvalidGrantError("PKCE code_verifier is required for this authorization code");
+      }
+      const derived = createHash("sha256").update(codeVerifier, "utf8").digest("base64url");
+      const expected = Buffer.from(record.params.codeChallenge, "utf8");
+      const presented = Buffer.from(derived, "utf8");
+      if (expected.length !== presented.length || !timingSafeEqual(expected, presented)) {
+        throw new InvalidGrantError("PKCE code_verifier does not match the authorization challenge");
+      }
+    }
     if (redirectUri && redirectUri !== record.params.redirectUri) {
       throw new InvalidGrantError("redirect_uri does not match the authorization request");
     }

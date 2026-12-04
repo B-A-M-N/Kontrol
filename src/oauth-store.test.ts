@@ -356,7 +356,7 @@ async function testProviderRestartRotationAndRevocation(stateDir: string): Promi
     clientId: client.client_id,
     params: {
       redirectUri,
-      codeChallenge: "challenge",
+      codeChallenge: "zLBCRhqDqPMnf8s2wkpEGceCE60lH350VCGMh6kcN2U",
       scopes: ["kontrol"],
       resource: mcpUrl,
     },
@@ -365,7 +365,9 @@ async function testProviderRestartRotationAndRevocation(stateDir: string): Promi
   const issued = await firstProvider.exchangeAuthorizationCode(
     client,
     code,
-    undefined,
+    // K-REV-035B: the seeded code carries an S256 challenge; the exchange
+    // must present the matching verifier.
+    "challenge-verifier-matching-seed-0123456789abcdef",
     redirectUri,
     mcpUrl,
   );

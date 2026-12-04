@@ -786,7 +786,7 @@ async function peerDelete(sessionId: string): Promise<void> {
     clientId: oauthClient.client_id,
     params: {
       redirectUri,
-      codeChallenge: "peer-audit-challenge",
+      codeChallenge: "aokqJhuQbhA7l5_J1O3OvMYYFZpt4KIwrQQ3_DIDeno",
       scopes: ["kontrol"],
       resource: new URL("/mcp", oauthConfig.publicBaseUrl),
     },
@@ -795,7 +795,8 @@ async function peerDelete(sessionId: string): Promise<void> {
   const oauthTokens = await issuingProvider.exchangeAuthorizationCode(
     oauthClient,
     authorizationCode,
-    undefined,
+    // K-REV-035B: S256 challenge seeded above; exchange presents its verifier.
+    "peer-verifier-matching-seed-0123456789abcdef",
     redirectUri,
     new URL("/mcp", oauthConfig.publicBaseUrl),
   );

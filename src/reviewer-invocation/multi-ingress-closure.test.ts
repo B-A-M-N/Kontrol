@@ -596,7 +596,7 @@ test("K-WAKE-MI-004: OAuth scope narrowing, checkbox form, administrative ceilin
     });
 
     // Reviewer-only client requesting owner scope `kontrol` is rejected.
-    const { challenge } = makePkce();
+    const { challenge, verifier: pkceVerifier } = makePkce();
     await assert.rejects(
       () =>
         provider.authorize(
@@ -661,7 +661,9 @@ test("K-WAKE-MI-004: OAuth scope narrowing, checkbox form, administrative ceilin
     const narrowedTokens = await provider.exchangeAuthorizationCode(
       unscopedClient,
       narrowedCode,
-      undefined,
+      // K-REV-035B: the code was issued with an S256 challenge; present the
+      // matching verifier (RFC 7636 is now enforced at the exchange).
+      pkceVerifier,
       "https://client.example.test/callback",
       resourceUrl,
     );
@@ -691,7 +693,7 @@ test("K-WAKE-MI-004: OAuth scope narrowing, checkbox form, administrative ceilin
     const broadTokens = await provider.exchangeAuthorizationCode(
       unscopedClient,
       broadCode,
-      undefined,
+      pkceVerifier,
       "https://client.example.test/callback",
       resourceUrl,
     );

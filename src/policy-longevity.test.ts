@@ -97,7 +97,7 @@ oauthProvider["codes"].set(authorizationCode, {
   clientId: oauthClient.client_id,
   params: {
     redirectUri,
-    codeChallenge: "longevity-test-challenge",
+    codeChallenge: "vGMZCCXWjAR13w4LE42WK7AK-ZaP7j2xEsnBOZahkKc",
     scopes: ["kontrol:client"],
     resource: new URL("/mcp", config.publicBaseUrl),
   },
@@ -106,7 +106,9 @@ oauthProvider["codes"].set(authorizationCode, {
 const oauthTokens = await oauthProvider.exchangeAuthorizationCode(
   oauthClient,
   authorizationCode,
-  undefined,
+  // K-REV-035B: the seeded code carries an S256 challenge; exchange must
+  // present its matching verifier.
+  "longevity-verifier-matching-seed-0123456789abcdef",
   redirectUri,
   new URL("/mcp", config.publicBaseUrl),
 );

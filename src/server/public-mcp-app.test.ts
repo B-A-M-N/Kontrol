@@ -308,7 +308,7 @@ issuingProvider["codes"].set(authorizationCode, {
   clientId: oauthClient.client_id,
   params: {
     redirectUri,
-    codeChallenge: "public-audit-challenge",
+    codeChallenge: "KwNdoF98TN4JXHXpTR0gSETos-RGDXhMJoE9rCZO-hQ",
     scopes: ["kontrol"],
     resource: new URL("/mcp", config.publicBaseUrl),
   },
@@ -317,7 +317,8 @@ issuingProvider["codes"].set(authorizationCode, {
 const oauthTokens = await issuingProvider.exchangeAuthorizationCode(
   oauthClient,
   authorizationCode,
-  undefined,
+  // K-REV-035B: S256 challenge seeded above; exchange presents its verifier.
+  "public-verifier-matching-seed-0123456789abcdef",
   redirectUri,
   new URL("/mcp", config.publicBaseUrl),
 );
