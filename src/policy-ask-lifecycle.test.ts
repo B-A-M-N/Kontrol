@@ -352,7 +352,7 @@ try {
     const resumeFirst = await rpc("tools/call", {
       name: "bash",
       arguments: { workspaceId: resumeWorkspaceId, command: "printf resume-runs" },
-    }, { sessionId: resumeSessionId });
+    }, { sessionId: resumeSessionId, clientInstance: RESUME_INSTANCE });
     assert.equal(resumeFirst.response.status, 200, JSON.stringify(resumeFirst.payload));
     assert.equal(resumeFirst.payload?.result?.structuredContent?.status, "approval_required");
     const resumeApprovalId = resumeFirst.payload?.result?.structuredContent?.approvalId;
@@ -372,17 +372,17 @@ try {
       protocolVersion: "2025-06-18",
       capabilities: {},
       clientInfo: { name: "ask-mode-resume-reconnect", version: "1.0.0" },
-    });
+    }, { clientInstance: RESUME_INSTANCE });
     assert.equal(resumeReconnectInit.response.status, 200);
     const resumeReconnectSessionId = resumeReconnectInit.sessionId!;
-    await rpc("notifications/initialized", {}, { sessionId: resumeReconnectSessionId });
+    await rpc("notifications/initialized", {}, { sessionId: resumeReconnectSessionId, clientInstance: RESUME_INSTANCE });
     const resumeRetry = await rpc("tools/call", {
       name: "bash",
       arguments: {
         workspaceId: resumeWorkspaceId,
         command: "printf resume-runs",
       },
-    }, { sessionId: resumeReconnectSessionId });
+    }, { sessionId: resumeReconnectSessionId, clientInstance: RESUME_INSTANCE });
     assert.equal(resumeRetry.response.status, 200, JSON.stringify(resumeRetry.payload));
     assert.notEqual(resumeRetry.payload?.result?.isError, true,
       `resumed retry must consume the original approval without re-prompting: ${JSON.stringify(resumeRetry.payload)}`);
@@ -403,7 +403,7 @@ try {
     const resumeWriteFirst = await rpc("tools/call", {
       name: "write",
       arguments: resumeWriteArgs,
-    }, { sessionId: resumeReconnectSessionId });
+    }, { sessionId: resumeReconnectSessionId, clientInstance: RESUME_INSTANCE });
     assert.equal(resumeWriteFirst.payload?.result?.structuredContent?.status, "approval_required");
     const resumeWriteApprovalId = await waitForMatchingApproval(reviewerSessionId, resumeWorkspaceId);
     const resumeWriteApprove = await rpc("tools/call", {
@@ -414,7 +414,7 @@ try {
     const resumeWriteRetry = await rpc("tools/call", {
       name: "write",
       arguments: { ...resumeWriteArgs, approvalResumeId: resumeWriteApprovalId },
-    }, { sessionId: resumeReconnectSessionId });
+    }, { sessionId: resumeReconnectSessionId, clientInstance: RESUME_INSTANCE });
     assert.notEqual(resumeWriteRetry.payload?.result?.isError, true,
       `write retry must consume the original approval: ${JSON.stringify(resumeWriteRetry.payload)}`);
 
@@ -426,7 +426,7 @@ try {
     const resumeEditFirst = await rpc("tools/call", {
       name: "edit",
       arguments: resumeEditArgs,
-    }, { sessionId: resumeReconnectSessionId });
+    }, { sessionId: resumeReconnectSessionId, clientInstance: RESUME_INSTANCE });
     assert.equal(resumeEditFirst.payload?.result?.structuredContent?.status, "approval_required");
     const resumeEditApprovalId = await waitForMatchingApproval(reviewerSessionId, resumeWorkspaceId);
     const resumeEditApprove = await rpc("tools/call", {
@@ -437,7 +437,7 @@ try {
     const resumeEditRetry = await rpc("tools/call", {
       name: "edit",
       arguments: { ...resumeEditArgs, approvalResumeId: resumeEditApprovalId },
-    }, { sessionId: resumeReconnectSessionId });
+    }, { sessionId: resumeReconnectSessionId, clientInstance: RESUME_INSTANCE });
     assert.notEqual(resumeEditRetry.payload?.result?.isError, true,
       `edit retry must consume the original approval: ${JSON.stringify(resumeEditRetry.payload)}`);
 
@@ -447,7 +447,7 @@ try {
     const readPending = await rpc("tools/call", {
       name: "read",
       arguments: { workspaceId: resumeWorkspaceId, path: "resume-read.txt" },
-    }, { sessionId: resumeSessionId });
+    }, { sessionId: resumeSessionId, clientInstance: RESUME_INSTANCE });
     assert.equal(readPending.payload?.result?.structuredContent?.status, "approval_required",
       `path-protected read should surface a retryable approval: ${JSON.stringify(readPending.payload)}`);
     const readApprovalId = readPending.payload?.result?.structuredContent?.approvalId;
@@ -460,7 +460,7 @@ try {
     const readAfterResume = await rpc("tools/call", {
       name: "read",
       arguments: { workspaceId: resumeWorkspaceId, path: "resume-read.txt", approvalResumeId: readApprovalId },
-    }, { sessionId: resumeReconnectSessionId });
+    }, { sessionId: resumeReconnectSessionId, clientInstance: RESUME_INSTANCE });
     assert.notEqual(readAfterResume.payload?.result?.structuredContent?.status, "approval_required",
       `read should consume the approved operation instead of prompting again: ${JSON.stringify(readAfterResume.payload)}`);
     assert.ok(JSON.stringify(readAfterResume.payload?.result).includes("resume-read-marker"),
@@ -476,7 +476,7 @@ try {
         command: "printf resume-runs",
         approvalResumeId: resumeApprovalId,
       },
-    }, { sessionId: resumeReconnectSessionId });
+    }, { sessionId: resumeReconnectSessionId, clientInstance: RESUME_INSTANCE });
     assert.equal(resumeSecond.payload?.result?.structuredContent?.status, "policy_denied",
       "one-shot approval must not survive a second resumed retry");
     assert.match(
@@ -491,7 +491,7 @@ try {
     const chooserBash = await rpc("tools/call", {
       name: "bash",
       arguments: { workspaceId: resumeWorkspaceId, command: "printf chooser-run" },
-    }, { sessionId: resumeReconnectSessionId });
+    }, { sessionId: resumeReconnectSessionId, clientInstance: RESUME_INSTANCE });
     assert.equal(chooserBash.payload?.result?.structuredContent?.status, "approval_required");
 
     // ── Phase C.1 / C.2 / C.7 / Phase E: explicit workspace context and the
