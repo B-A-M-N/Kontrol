@@ -1756,6 +1756,20 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       edgeOAuthSurfaceMaxPerMinute: config.publicMcp.edgeOAuthSurfaceMaxPerMinute,
       edgeMcpMaxPerMinute: config.publicMcp.edgeMcpMaxPerMinute,
       edgeAuthorizeMaxAttemptsPerWindow: config.publicMcp.edgeAuthorizeMaxAttemptsPerWindow,
+      // K-REV endurance: boolean operational readiness for the deployed
+      // HTTPS intermediary (the stable-beta soak's deployed-intermediary
+      // check). Reuses the owner readiness pipeline's aggregate verdict;
+      // the boolean is the ONLY thing this exposes — check detail stays on
+      // the owner listener.
+      publicReady: async () => {
+        try {
+          const probeRequest = { headers: {} } as unknown as Request;
+          const checks = await readinessChecks(readinessDeps, probeRequest, false);
+          return Object.values(checks).every((check) => check.ok);
+        } catch {
+          return false;
+        }
+      },
       handleMcpRequest: (req, res) => {
         void handleMcpHttpRequest(publicMcpDeps, req, res);
       },

@@ -35,6 +35,15 @@ export interface PublicMcpAppDeps {
   readonly bearerAuth: NonNullable<DerivedAuth["bearerAuth"]>;
   /** Bound MCP request handler (handleMcpHttpRequest with public-listener deps). */
   readonly handleMcpRequest: (req: Request, res: Response) => void;
+  /**
+   * Boolean operational readiness for the deployed HTTPS intermediary.
+   * K-REV endurance: the stable-beta soak's deployed-intermediary check
+   * requires GET /readyz on the public origin. The handler exposes ONLY the
+   * boolean aggregate — never build/process/session/workflow detail, which
+   * remain behind the owner listener's authenticated boundaries.
+   * Undefined keeps the endpoint absent (404).
+   */
+  readonly publicReady?: () => boolean | Promise<boolean>;
   /** Defaults to direct (socket-address-only): forwarded headers are never honored. */
   readonly trustedProxyPolicy?: TrustedProxyPolicy;
   /**
@@ -461,6 +470,20 @@ export function createPublicMcpApp(deps: PublicMcpAppDeps): { app: Express } {
     res.setHeader("Cache-Control", "no-store");
     res.json({ ok: true, name: "kontrol-public-mcp" });
   });
+
+  // Boolean operational readiness for the deployed HTTPS intermediary
+  // (K-REV endurance). Boolean aggregate only — the detail remains on the
+  // owner listener's authenticated boundaries. Absent when no probe wired.
+  if (deps.publicReady) {
+    app.get("/readyz", async (_req: Request, res: Response) => {
+      res.setHeader("Cache-Control", "no-store");
+      try {
+        res.json({ ok: await deps.publicReady!() });
+      } catch {
+        res.json({ ok: false });
+      }
+    });
+  }
 
   return { app };
 }
