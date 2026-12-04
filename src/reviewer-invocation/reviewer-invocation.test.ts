@@ -44,6 +44,7 @@ import { resolveTestGitIdentity } from "../test-git-identity.js";
 import { deriveWebUiSubjectFingerprint } from "../qualification/runtime-qualification.js";
 import { resolveReviewerAuthority } from "../mcp/reviewer-authority.js";
 import { createReviewerInvocationDispatcher } from "./dispatcher.js";
+import { MCP_REVIEWER_EVENT_CATALOG } from "./event-subscriptions.js";
 
 const dir = mkdtempSync(join(tmpdir(), "kontrol-wake-test-"));
 const stateDir = join(dir, "state");
@@ -728,7 +729,11 @@ try {
   assert.equal(handledList, true);
   assert.equal(capturedStatus, 200);
   const listResult = capturedBody.result as { events: unknown[]; subscriptions: Array<Record<string, unknown>> };
-  assert.equal(listResult.events.length, 4);
+  // O27/K-REV-031C: bind the count to the authoritative event catalog instead
+  // of a stale literal (the catalog grew from 4 to 9 entries across k20..o28).
+  assert.equal(listResult.events.length, MCP_REVIEWER_EVENT_CATALOG.length);
+  assert.ok((listResult.events as Array<{ eventType?: string }>).every((entry) => typeof entry.eventType === "string"),
+    "every catalog entry carries its eventType");
   assert.equal(listResult.subscriptions.length, 1);
   assert.equal(listResult.subscriptions[0]?.signingSecretRef, undefined, "signingSecretRef never exposed in events/list");
 
