@@ -875,6 +875,68 @@ async function runServerPublicBindFailure(): Promise<void> {
   console.log("public-mcp: runServer public bind failure rolls back owner+peer listeners and runtime lock");
 }
 
+// ---------------------------------------------------------------------------
+// K-REV-036: public /readyz semantics over real HTTP.
+// States: ready -> 200 {ok:true}; dependency unavailable -> 503 {ok:false};
+// readiness exception -> 503 {ok:false}; deadline exceeded -> 503 {ok:false};
+// callback absent -> 404. No internal diagnostics in any body.
+// ---------------------------------------------------------------------------
+{
+  const readyzApp = (publicReady?: () => boolean | Promise<boolean>) => createPublicMcpApp({
+    config: { ...config, publicMcp: { ...config.publicMcp!, port: 7998, bindHost: "127.0.0.1" } },
+    oauthProvider: issuingProvider,
+    resourceServerUrl: new URL("/mcp", config.publicBaseUrl),
+    bearerAuth: (() => {}) as never,
+    handleMcpRequest: () => {},
+    publicReady,
+  });
+  const probe = async (appDeps: { app: { listen: never } | object }, path = "/readyz") => {
+    const listener = await listen(appDeps.app as unknown as Server);
+    try {
+      const res = await fetch(`http://127.0.0.1:${listener.port}${path}`);
+      const body = await res.json().catch(() => undefined);
+      return { status: res.status, body };
+    } finally {
+      await closeServer(listener.server);
+    }
+  };
+
+  const ready = await probe(readyzApp(() => true));
+  assert.equal(ready.status, 200, "fully ready is 200");
+  assert.deepEqual(ready.body, { ok: true }, "ready body is exactly {ok:true} (no internals)");
+
+  const notReady = await probe(readyzApp(() => false));
+  assert.equal(notReady.status, 503, "dependency unavailable is 503");
+  assert.deepEqual(notReady.body, { ok: false });
+
+  const throws = await probe(readyzApp(() => { throw new Error("dep exploded"); }));
+  assert.equal(throws.status, 503, "readiness exception is 503");
+  assert.deepEqual(throws.body, { ok: false });
+
+  const hangs = await probe(readyzApp(() => new Promise<boolean>(() => {})));
+  assert.equal(hangs.status, 503, "readiness deadline exceeded is bounded 503");
+  assert.deepEqual(hangs.body, { ok: false });
+
+  const slowThenReady = await probe(readyzApp(() => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 50))));
+  assert.equal(slowThenReady.status, 200, "slow-but-bounded readiness still resolves within the deadline");
+
+  const absent = await probe(readyzApp(undefined));
+  assert.equal(absent.status, 404, "readiness callback absent is 404");
+
+  // healthz stays pure liveness regardless of readiness state.
+  const healthzListener = await listen(readyzApp(() => false).app as unknown as Server);
+  try {
+    const healthz = await fetch(`http://127.0.0.1:${healthzListener.port}/healthz`);
+    assert.equal(healthz.status, 200, "healthz liveness is independent of readiness");
+    const healthzBody = await healthz.json();
+    assert.deepEqual(Object.keys(healthzBody).sort(), ["name", "ok"], "healthz exposes no diagnostics");
+  } finally {
+    await closeServer(healthzListener.server);
+  }
+
+  console.log("public-mcp: K-REV-036 readyz semantics (200/503/bounded/404/no-diagnostics) verified");
+}
+
 await closeServer(publicListener.server);
 await closeServer(ownerListener.server);
 await running.close();

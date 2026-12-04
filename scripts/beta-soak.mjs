@@ -385,7 +385,13 @@ async function checkTunnel() {
   report.tunnelChecks += 2;
   try {
     await requestAt(tunnelUrl, "/healthz");
-    await requestAt(tunnelUrl, "/readyz");
+    // K-REV-036: /readyz carries its readiness in the BODY (ok:true) and the
+    // HTTP status (200 vs 503). A 200 with ok:false must count as NOT ready.
+    const readyzResponse = await requestAt(tunnelUrl, "/readyz");
+    const readyzBody = await readyzResponse.json().catch(() => undefined);
+    if (readyzBody?.ok !== true) {
+      throw new Error(`/readyz reported not ready: HTTP ${readyzResponse.status} body ${JSON.stringify(readyzBody) ?? "unparsable"}`);
+    }
     if (transportMode === "secure_mcp_tunnel") {
       const statusResponse = await fetch(`${tunnelUrl}/api/status`, { signal: AbortSignal.timeout(5_000) });
       if (statusResponse.ok) {
@@ -908,7 +914,14 @@ async function iteration() {
   try {
     await request("/healthz");
     await request("/core-readyz");
-    await request("/readyz");
+    // K-REV-036: both status and body must agree on readiness.
+    const readyz = await request("/readyz");
+    const readyzBody = await readyz.json().catch(() => undefined);
+    if (readyzBody?.ok !== true) {
+      const error = new Error(`/readyz reported not ready: body ${JSON.stringify(readyzBody) ?? "unparsable"}`);
+      error.status = readyz.status;
+      throw error;
+    }
     await checkTunnel();
     if (report.iterations % sseProbeCadence === 0) await checkSseStreaming();
     const initialized = await rpc("initialize", {

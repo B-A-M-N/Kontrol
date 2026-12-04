@@ -473,15 +473,24 @@ export function createPublicMcpApp(deps: PublicMcpAppDeps): { app: Express } {
 
   // Boolean operational readiness for the deployed HTTPS intermediary
   // (K-REV endurance). Boolean aggregate only — the detail remains on the
-  // owner listener's authenticated boundaries. Absent when no probe wired.
+  // owner listener's authenticated boundaries. HTTP semantics: 200 only when
+  // ready, 503 when not ready, on a readiness exception, or when the
+  // evaluation exceeds its bounded deadline — a hung dependency must not hold
+  // the request open. Absent when no probe wired.
   if (deps.publicReady) {
+    const READYZ_TIMEOUT_MS = 5_000;
     app.get("/readyz", async (_req: Request, res: Response) => {
       res.setHeader("Cache-Control", "no-store");
+      let ready = false;
       try {
-        res.json({ ok: await deps.publicReady!() });
+        ready = (await Promise.race([
+          Promise.resolve(deps.publicReady!()),
+          new Promise<false>((resolve) => setTimeout(() => resolve(false), READYZ_TIMEOUT_MS)),
+        ])) === true;
       } catch {
-        res.json({ ok: false });
+        ready = false;
       }
+      res.status(ready ? 200 : 503).json({ ok: ready });
     });
   }
 
