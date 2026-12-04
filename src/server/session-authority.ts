@@ -854,6 +854,19 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
     ...(reviewerContextGeneration !== undefined ? { reviewerContextGeneration } : {}),
     ...(globalRecoveryCapability ? { globalRecoveryCapability: true } : {}),
     ...(reviewerContextDenialReason ? { reviewerContextDenialReason } : {}),
+    // K-REV-028A: server-verified rotation fence for approval continuity.
+    // Peer grant revision, external-enrollment credential generation, and
+    // reviewer-context generation all fence recovery of prior approvals.
+    ...((() => {
+      const candidates = [
+        authenticatedParticipant?.credentialGeneration,
+        verifiedExternalEnrollment?.credentialGeneration,
+        reviewerContextGeneration,
+      ].filter((value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
+      return candidates.length > 0
+        ? { continuityCredentialGeneration: Math.max(...candidates) }
+        : {};
+    })()),
     workspaceSessionId: workerClaims?.workspaceSessionId || req.header("x-kontrol-workspace-session") || undefined,
     workSessionId: workerClaims?.workSessionId,
     runId: workerClaims?.runId || req.header("x-kontrol-run") || undefined,

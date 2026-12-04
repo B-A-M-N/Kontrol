@@ -87,6 +87,8 @@ export interface ToolApprovalRequest {
   conversationId?: string;
   orphanedAt?: string;
   reattachDeadline?: string;
+  /** K-REV-028A: requester credential fence captured at creation. */
+  requesterCredentialGeneration?: number;
   options?: ApprovalOption[];
   tool: string;
   path?: string;
@@ -117,6 +119,25 @@ export interface OperationResumeContent {
   path?: string;
   commandDigest: string;
   operationHash: string;
+  /** K-REV-028A: server-verified credential-rotation fence presented by the retrying caller. */
+  continuityCredentialGeneration?: number;
+}
+
+/**
+ * K-REV-028B: continuity authority presented when IMPLICITLY consuming a
+ * previously approved operation. The enforcer derives this from the live
+ * invocation; the consumer revalidates it against the durable row so the
+ * waiter key (an internal fingerprint) never acts as a bearer credential.
+ * `credentialGeneration` fences recovery when a credential was rotated or
+ * revoked: it must equal the generation recorded on the approved row.
+ */
+export interface ApprovedOperationAuthority {
+  principalId: string;
+  workspaceId: WorkspaceId;
+  workSessionId?: WorkSessionId;
+  ownerContextId?: string;
+  operationHash: string;
+  credentialGeneration?: number;
 }
 
 export interface PolicyDecision {
@@ -202,7 +223,7 @@ export interface PolicyEngine {
     approvalId: string,
     status: "approved" | "denied" | "expired" | "cancelled",
     reason?: string,
-    resolution?: { scope?: ApprovalScope; optionId?: string },
+    resolution?: { scope?: ApprovalScope; optionId?: string; credentialGeneration?: number },
   ): void;
   addPending(request: ToolApprovalRequest): void;
   /** Mark the live waiter for a durable approval row as detached. The
@@ -223,7 +244,7 @@ export interface PolicyEngine {
    *  diagnostics to distinguish "durable cards" from "live waiters". */
   countLiveWaiters(approvalId: string): number;
   /** Consume a resolved one-shot operation approval exactly once. */
-  consumeApprovedOperation(waiterKey: string): boolean;
+  consumeApprovedOperation(waiterKey: string, authority: ApprovedOperationAuthority): boolean;
   /** Consume a direct one-shot approval only for the exact principal, owner,
    * workspace, and complete operation. */
   consumeApprovedDirectOperation(input: { principalId: string; workspaceId: WorkspaceId; ownerContextId: string; operationHash: string }): boolean;
@@ -730,7 +751,7 @@ export function createPolicyEngine(
     approvalId: string,
     status: "approved" | "denied" | "expired" | "cancelled",
     reason?: string,
-    resolution: { scope?: ApprovalScope; optionId?: string } = {},
+    resolution: { scope?: ApprovalScope; optionId?: string; credentialGeneration?: number } = {},
   ): void {
     const pending = pendingApprovals.get(approvalId);
     const durable = approvalRequests?.get(approvalId);
@@ -761,12 +782,16 @@ export function createPolicyEngine(
         ? status === "approved" ? "approve" : status === "denied" ? "deny" : undefined
         : undefined,
       scope: resolution.scope,
+      credentialGeneration: resolution.credentialGeneration,
     });
   }
 
-  function consumeApprovedOperation(waiterKey: string): boolean {
-    if (approvalRequests?.consumeApprovedOperation(waiterKey)) return true;
+  function consumeApprovedOperation(waiterKey: string, authority: ApprovedOperationAuthority): boolean {
+    if (approvalRequests?.consumeApprovedOperation(waiterKey, authority)) return true;
     if (!approvalRequests && inMemoryOneShotApprovals.has(waiterKey)) {
+      // K-REV-028B: the in-memory twin is scoped to exactly the waiter key
+      // minted under this process's own canonical operation hash, which
+      // already binds principal + owner context. No cross-identity adoption.
       inMemoryOneShotApprovals.delete(waiterKey);
       return true;
     }
@@ -810,6 +835,15 @@ export function createPolicyEngine(
     if ((durable.path ?? undefined) !== (content.path ?? undefined)) return { kind: "invalid" };
     if (!durable.operationHash || durable.operationHash !== content.operationHash) return { kind: "invalid" };
     if (!durable.commandDigest || durable.commandDigest !== content.commandDigest) return { kind: "invalid" };
+    // K-REV-028A: credential-lifetime fencing against the REQUESTER fence
+    // recorded when the row was created. A caller whose credential was
+    // rotated/revoked since creation presents a different generation and
+    // can never resume. Rows created before the fence (undefined) are not
+    // rejected by generation alone — the content equality checks above bind.
+    if (durable.requesterCredentialGeneration !== undefined
+      && content.continuityCredentialGeneration !== durable.requesterCredentialGeneration) {
+      return { kind: "invalid" };
+    }
     if ("status" in durable) {
       if ("consumedAt" in durable && Boolean(durable.consumedAt)) {
         return { kind: "consumed" };
@@ -871,6 +905,7 @@ export function createPolicyEngine(
         conversationId: safeRequest.conversationId,
         orphanedAt: safeRequest.orphanedAt,
         reattachDeadline: safeRequest.reattachDeadline,
+        requesterCredentialGeneration: safeRequest.requesterCredentialGeneration,
         title: `Approve ${safeRequest.tool}`,
         tool: safeRequest.tool,
         path: safeRequest.path,

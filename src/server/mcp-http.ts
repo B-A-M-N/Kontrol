@@ -1292,6 +1292,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 conversationId: requestConversationId,
                 trustedOwnerContextId: connectionContext.trustedOwnerContextId,
                 approvalCorrelationId: connectionContext.reviewerContextId,
+                ...(connectionContext.continuityCredentialGeneration !== undefined ? { continuityCredentialGeneration: connectionContext.continuityCredentialGeneration } : {}),
                 workSessionId: connectionContext.workSessionId,
                 ...(initWorkerClaims ? { workerSessionBinding: buildWorkerMcpSessionBinding(initWorkerClaims) } : {}),
                 ...(connectionContext.webuiProvider ? { webuiProvider: connectionContext.webuiProvider } : {}),
@@ -1787,6 +1788,12 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
         principalId: sessionState?.authenticatedPrincipalId,
         trustedOwnerContextId: sessionState?.trustedOwnerContextId,
         approvalCorrelationId: sessionState?.approvalCorrelationId,
+        continuityCredentialGeneration: sessionState?.continuityCredentialGeneration,
+        stableClientId: sessionState?.identitySource === "instance_header"
+          ? sessionState.logicalClientId.startsWith("instance:")
+            ? sessionState.logicalClientId.slice("instance:".length)
+            : sessionState.logicalClientId
+          : undefined,
         onPolicyWaitStart,
         onPolicyWaitEnd,
       }, async () => {

@@ -84,7 +84,12 @@ assert.equal(approved.status, "approved");
 assert.equal(approved.scope, "once");
 assert.equal(approved.reviewerId, "test-reviewer");
 assert.equal(approved.consumed, false, "approved but not yet retried: not consumed");
-assert.equal(approvalRequests.consumeApprovedOperation("waiter-status-probe"), true);
+assert.equal(approvalRequests.consumeApprovedOperation("waiter-status-probe", {
+  principalId: "principal-a",
+  workspaceId: workspace.id,
+  ownerContextId: "v2:context:conv-a",
+  operationHash: "",
+}), true);
 const consumed = await statusOf(pending.approvalId);
 assert.equal(consumed.status, "approved");
 assert.equal(consumed.consumed, true, "the retry consumed the one-shot grant");
@@ -103,7 +108,12 @@ await serverA.handlers.get("provide_policy_approval")!({ approvalId: deniedRow.a
 const denied = await statusOf(deniedRow.approvalId);
 assert.equal(denied.status, "denied");
 assert.equal(denied.consumed, false);
-assert.equal(approvalRequests.consumeApprovedOperation("waiter-status-denied"), false);
+assert.equal(approvalRequests.consumeApprovedOperation("waiter-status-denied", {
+  principalId: "principal-a",
+  workspaceId: workspace.id,
+  ownerContextId: "v2:context:conv-a",
+  operationHash: "",
+}), false);
 
 // Unknown ids are explicit, not errors.
 const missing = await statusOf("apr_does_not_exist");

@@ -720,6 +720,8 @@ export const approvalRequests = sqliteTable("approval_requests", {
   resolvedAt: text("resolved_at"),
   resolutionJson: text("resolution_json"),
   consumedAt: text("consumed_at"),
+  /** K-REV-028A: requester credential fence captured at row creation. */
+  requesterCredentialGeneration: integer("requester_credential_generation"),
 }, (table) => [
   index("approval_requests_workspace_status_idx").on(table.workspaceSessionId, table.status, table.createdAt),
   index("approval_requests_work_session_status_idx").on(table.workSessionId, table.status, table.createdAt),

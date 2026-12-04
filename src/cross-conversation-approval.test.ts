@@ -110,8 +110,18 @@ assert.equal(
   "once",
   "approved generic decision persists a consumable once scope",
 );
-assert.equal(approvalRequests.consumeApprovedOperation("waiter-cross-conv"), true);
-assert.equal(approvalRequests.consumeApprovedOperation("waiter-cross-conv"), false);
+assert.equal(approvalRequests.consumeApprovedOperation("waiter-cross-conv", {
+  principalId: "principal-a",
+  workspaceId: workspace.id,
+  ownerContextId: "v2:context:conv-a",
+  operationHash: "",
+}), true);
+assert.equal(approvalRequests.consumeApprovedOperation("waiter-cross-conv", {
+  principalId: "principal-a",
+  workspaceId: workspace.id,
+  ownerContextId: "v2:context:conv-a",
+  operationHash: "",
+}), false);
 
 approvalRequests.close();
 workspaceStore.close();

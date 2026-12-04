@@ -62,6 +62,8 @@ export interface ApprovalRequest {
   resolvedAt?: string;
   consumedAt?: string;
   resolution?: Record<string, unknown>;
+  /** K-REV-028A: requester credential fence captured at creation. */
+  requesterCredentialGeneration?: number;
 }
 
 export interface CreateApprovalRequestInput {
@@ -93,6 +95,8 @@ export interface CreateApprovalRequestInput {
   path?: string;
   options?: ApprovalOption[];
   expiresAt?: string;
+  /** K-REV-028A: requester credential fence at creation time. */
+  requesterCredentialGeneration?: number;
 }
 
 export interface ApprovalRequestManager {
@@ -111,13 +115,20 @@ export interface ApprovalRequestManager {
   };
   /** Atomically move expired pending requests to expired. */
   expirePending(now?: string, limit?: number): ApprovalRequest[];
-  resolve(id: string, input: { status: ApprovalStatus; optionId?: string; effect?: ApprovalOption["effect"]; scope?: "once" | "work_session" | "workspace"; reason?: string; reviewerId?: string }): ApprovalRequest | undefined;
+  resolve(id: string, input: { status: ApprovalStatus; optionId?: string; effect?: ApprovalOption["effect"]; scope?: "once" | "work_session" | "workspace"; reason?: string; reviewerId?: string; credentialGeneration?: number }): ApprovalRequest | undefined;
   detachLiveWaiter(id: string, liveWaiterId: string): void;
   reattachLiveWaiter(id: string, liveWaiterId: string): void;
   /** Refresh the bounded reattachment window for a direct retry. */
   touchDirectApproval(id: string, now?: string): void;
   /** Atomically consume a resolved one-shot operation approval. */
-  consumeApprovedOperation(waiterKey: string): boolean;
+  consumeApprovedOperation(waiterKey: string, authority: {
+    principalId: string;
+    workspaceId: string;
+    workSessionId?: string;
+    ownerContextId?: string;
+    operationHash: string;
+    credentialGeneration?: number;
+  }): boolean;
   /** Consume a direct one-shot approval bound to its exact owner, workspace,
    * principal, and canonical full-operation hash. */
   consumeApprovedDirectOperation(input: { principalId: string; workspaceSessionId: string; ownerContextId: string; operationHash: string }): boolean;
@@ -229,6 +240,9 @@ export function createApprovalRequestManager(
         conversationId: request.conversationId ?? null,
         orphanedAt: request.orphanedAt ?? null,
         reattachDeadline: request.reattachDeadline ?? null,
+        requesterCredentialGeneration: typeof request.requesterCredentialGeneration === "number"
+          ? request.requesterCredentialGeneration
+          : null,
         title: request.title,
         description: request.description ?? null,
         risk: request.risk ?? null,
@@ -327,7 +341,7 @@ export function createApprovalRequestManager(
 
   function resolve(
     id: string,
-    input: { status: ApprovalStatus; optionId?: string; effect?: ApprovalOption["effect"]; scope?: "once" | "work_session" | "workspace"; reason?: string; reviewerId?: string },
+    input: { status: ApprovalStatus; optionId?: string; effect?: ApprovalOption["effect"]; scope?: "once" | "work_session" | "workspace"; reason?: string; reviewerId?: string; credentialGeneration?: number },
   ): ApprovalRequest | undefined {
     if (!["approved", "denied", "expired", "cancelled"].includes(input.status)) {
       throw new Error(`Invalid approval resolution status: ${input.status}`);
@@ -375,12 +389,18 @@ export function createApprovalRequestManager(
     // event into the durable row). That scope is derived from the reviewer
     // decision enum, never from client input, so it is accepted as-is.
     const now = new Date().toISOString();
+    // K-REV-028A: record the server-verified credential fence the decision
+    // was made under, so a later resume/consume is rejected when the
+    // presenting credential has been rotated or revoked.
     const resolution = {
       optionId: input.optionId,
       effect: input.effect,
       scope: input.scope,
       reason: input.reason,
       reviewerId: input.reviewerId,
+      ...(typeof input.credentialGeneration === "number" && Number.isSafeInteger(input.credentialGeneration)
+        ? { credentialGeneration: input.credentialGeneration }
+        : {}),
     };
     const updated = database.db.update(approvalRequests)
       .set({ status: input.status, resolvedAt: now, resolutionJson: JSON.stringify(resolution) })
@@ -467,7 +487,21 @@ export function createApprovalRequestManager(
       .run();
   }
 
-  function consumeApprovedOperation(waiterKey: string): boolean {
+  function consumeApprovedOperation(waiterKey: string, authority: {
+    principalId: string;
+    workspaceId: string;
+    workSessionId?: string;
+    ownerContextId?: string;
+    operationHash: string;
+    credentialGeneration?: number;
+  }): boolean {
+    // K-REV-028B/C: authority-aware one-shot consumption. The waiter key is
+    // an internal fingerprint, not a bearer token: every candidate row must
+    // match the presenting caller's principal, workspace, work-session
+    // binding, server-verified owner context, and exact operation hash.
+    // A revoked/rotated credential (different generation) never consumes.
+    // The consumedAt CAS keeps concurrent redemption single-winner; losing
+    // callers observe consumed rows and return false deterministically.
     const candidates = database.db
       .select()
       .from(approvalRequests)
@@ -483,6 +517,28 @@ export function createApprovalRequestManager(
         ? JSON.parse(candidate.resolutionJson) as { scope?: string }
         : {};
       if (resolution.scope !== "once") continue;
+      if (candidate.principalId !== authority.principalId) continue;
+      if (candidate.workspaceSessionId !== authority.workspaceId) continue;
+      if ((candidate.workSessionId ?? undefined) !== (authority.workSessionId ?? undefined)) continue;
+      if ((candidate.ownerContextId ?? undefined) !== (authority.ownerContextId ?? undefined)) continue;
+      // K-REV-028B: bind the exact operation when the durable row carries
+      // its hash (every enforcer-created row does). A legacy row without one
+      // stays protected by the waiterKey itself, which post-K-REV-028B is
+      // minted from the authority-scoped canonical operation hash.
+      if (candidate.operationHash !== null && candidate.operationHash !== undefined
+        && candidate.operationHash !== authority.operationHash) continue;
+      // K-REV-028A: credential-lifetime fencing against the REQUESTER fence
+      // recorded when the row was created. A caller whose credential was
+      // rotated/revoked since creation presents a different generation and
+      // can never consume. Rows created without a fence (legacy) are not
+      // rejected by generation alone — authority fields above still bind.
+      if (candidate.requesterCredentialGeneration !== null
+        && candidate.requesterCredentialGeneration !== undefined
+        && candidate.requesterCredentialGeneration !== authority.credentialGeneration) continue;
+      if (candidate.expiresAt) {
+        const expiresMs = Date.parse(candidate.expiresAt);
+        if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) continue;
+      }
       const updated = database.db.update(approvalRequests)
         .set({ consumedAt: new Date().toISOString() })
         .where(and(
@@ -600,5 +656,6 @@ function rowToApproval(row: ApprovalRequestRow): ApprovalRequest {
     resolvedAt: row.resolvedAt ?? undefined,
     consumedAt: row.consumedAt ?? undefined,
     resolution: row.resolutionJson ? JSON.parse(row.resolutionJson) as Record<string, unknown> : undefined,
+    requesterCredentialGeneration: row.requesterCredentialGeneration ?? undefined,
   };
 }

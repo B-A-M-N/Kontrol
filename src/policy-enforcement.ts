@@ -46,6 +46,10 @@ export interface PolicyInvocation {
   /** Stable trusted client/conversation identity. Generic clientInfo fallback
    *  is deliberately excluded so unrelated transports cannot coalesce. */
   approvalCorrelationId?: string;
+  /** K-REV-028A: server-verified credential-rotation fence. Present on the
+   *  invocation and in every consumption/resume authority check so a rotated
+   *  or revoked credential can never recover a prior approval. */
+  continuityCredentialGeneration?: number;
   /**
    * Identity of the originating live invocation. These IDs are retained for
    * cancellation/telemetry; durable approval deduplication uses the canonical
@@ -174,33 +178,61 @@ function canonicalOperationValue(value: unknown): unknown {
   return value;
 }
 
-function canonicalOperationHash(inv: PolicyInvocation, approvalKey: string, path: PolicyInputPath | undefined): string {
-  const operation = JSON.stringify({
+function canonicalOperationValueSet(inv: PolicyInvocation, approvalKey: string, path: PolicyInputPath | undefined) {
+  return {
     principalId: inv.principalId,
     workspaceId: inv.workspaceId,
     workSessionId: inv.workSessionId ?? "",
-    // Transport/conversation ownership is correlation, not authorization.
-    // Bind trusted correlation when available; work-session operations retain
-    // their explicit owner binding.
     correlation: inv.approvalCorrelationId ?? "",
-    ownerContextId: inv.workSessionId ? inv.ownerContextId ?? "" : "",
     tool: canonicalToolName(inv.tool),
     approvalKey,
     path: policyPathLabel(path) ?? "",
     paths: inv.paths?.map(policyPathLabel) ?? [],
     command: inv.command ?? "",
     content: canonicalOperationValue(inv.operationContent ?? null),
+  };
+}
+
+/**
+ * K-REV-028B: AUTHORITY operation identity — binds the server-verified
+ * continuity subject (ownerContextId) on top of the canonical operation.
+ * Stored on durable rows and revalidated at every consumption/resume so a
+ * different caller can never implicitly consume another caller's approval,
+ * even with an identical operation.
+ */
+function canonicalOperationHash(inv: PolicyInvocation, approvalKey: string, path: PolicyInputPath | undefined): string {
+  const operation = JSON.stringify({
+    ...canonicalOperationValueSet(inv, approvalKey, path),
+    // The continuity subject is authorization, not correlation. A caller
+    // carrying a different verified owner context (or none, i.e. plain
+    // transport identity) computes a different authority identity.
+    ownerContextId: inv.ownerContextId ?? "",
   });
   return createHash("sha256").update(operation).digest("hex");
 }
 
-function approvalRowKey(inv: PolicyInvocation, _approvalKey: string, operationHash: string): string {
-  // operationHash already covers the canonical operation, workspace,
-  // principal, and trusted correlation. Never key durable approval identity
-  // on a disposable MCP session or request ID.
+/**
+ * K-REV-028B: COALESCENCE identity — deliberately EXCLUDES the continuity
+ * subject. Used only to dedup PENDING approval rows across transport
+ * replacement (one card per exact operation; P0.4). It never authorizes
+ * consumption: consuming an approved row requires the authority hash plus
+ * the row-level authority revalidation in consumeApprovedOperation.
+ */
+function canonicalCoalesceHash(inv: PolicyInvocation, approvalKey: string, path: PolicyInputPath | undefined): string {
+  const operation = JSON.stringify(canonicalOperationValueSet(inv, approvalKey, path));
+  return createHash("sha256").update(operation).digest("hex");
+}
+
+function approvalRowKey(inv: PolicyInvocation, _approvalKey: string, coalesceHash: string): string {
+  // K-REV-028B: the waiter key is the COALESCENCE identity (P0.4 dedup across
+  // transport replacement), not the authorization identity. Consuming the
+  // approved row revalidates the caller's authority against the row's stored
+  // ownerContextId + authority operationHash, so a waiter key never acts as a
+  // bearer credential. Never key durable approval identity on a disposable
+  // MCP session or request ID.
   return inv.mcpSessionId || inv.mcpRequestId
-    ? `operation:${operationHash}`
-    : `legacy:${operationHash}:${randomUUID()}`;
+    ? `operation:${coalesceHash}`
+    : `legacy:${coalesceHash}:${randomUUID()}`;
 }
 
 export function createPolicyEnforcer(
@@ -255,7 +287,11 @@ export function createPolicyEnforcer(
         path: PolicyInputPath | undefined,
       ): Promise<{ allowed: boolean; decision: PolicyDecision; outcome?: PolicyWaitOutcome; approvalRequired?: boolean; approvalId?: string }> {
         const approvalKey = decision.approvalKey!;
+        // K-REV-028B: two identities. operationHash binds the continuity
+        // subject (authority: storage + consumption revalidation);
+        // coalesceHash excludes it (pending-row dedup across transports).
         const operationHash = canonicalOperationHash(inv, approvalKey, path);
+        const coalesceHash = canonicalCoalesceHash(inv, approvalKey, path);
         const commandDigest = shellTelemetrySync(inv.command ?? "").commandHash;
         // K-O28-006: Distinguish explicit resume attempts from new operation
         // requests. A consumed, expired, denied, or mismatched explicit resume
@@ -273,6 +309,7 @@ export function createPolicyEnforcer(
             path: policyPathLabel(path),
             commandDigest,
             operationHash,
+            continuityCredentialGeneration: inv.continuityCredentialGeneration,
           };
           if (policy.inspectResumeOperation) {
             const inspected = policy.inspectResumeOperation(inv.approvalResumeId, resumeContent);
@@ -336,13 +373,26 @@ export function createPolicyEnforcer(
             }
           }
         }
-        const rowKey = resumedKey ?? approvalRowKey(inv, approvalKey, operationHash);
+        const rowKey = resumedKey ?? approvalRowKey(inv, approvalKey, coalesceHash);
 
         // P0.4 dedup: the durable operation fingerprint intentionally ignores
         // transient transport/request IDs, so a retry from a new MCP session
-        // finds the same pending or approved operation.
+        // finds the same pending or approved operation. K-REV-028B: implicit
+        // consumption revalidates the FULL continuity authority (principal +
+        // owner context + credential lifetime) against the durable row — the
+        // row key alone is never bearer authorization.
         const existing = policy.findPendingByKey(rowKey);
-        if (!existing && policy.consumeApprovedOperation(rowKey)) {
+        if (
+          !existing
+          && policy.consumeApprovedOperation(rowKey, {
+            principalId: inv.principalId,
+            workspaceId: inv.workspaceId,
+            workSessionId: inv.workSessionId,
+            ownerContextId: inv.ownerContextId,
+            operationHash,
+            credentialGeneration: inv.continuityCredentialGeneration,
+          })
+        ) {
           return { allowed: true, decision, outcome: "approved" };
         }
         if (!existing && !inv.approvalResumeId && inv.blockingApproval === false
@@ -421,6 +471,7 @@ export function createPolicyEnforcer(
             origin: inv.workSessionId ? "work_session" : "direct_mcp",
             conversationId: inv.conversationId,
             ownerContextId: inv.ownerContextId,
+            requesterCredentialGeneration: inv.continuityCredentialGeneration,
             requestedAt,
             expiresAt,
             options,
@@ -557,7 +608,19 @@ export function createPolicyEnforcer(
             await endLifecycle("caller_gone");
             return { allowed: false, decision, outcome: "caller_gone" };
           }
-          if (scope === "once") policy.consumeApprovedOperation(rowKey);
+          if (scope === "once") {
+            policy.consumeApprovedOperation(rowKey, {
+              principalId: inv.principalId,
+              workspaceId: inv.workspaceId,
+              workSessionId: inv.workSessionId,
+              ownerContextId: inv.ownerContextId,
+              operationHash,
+              // K-REV-028A: the reviewer just resolved this row in-process;
+              // no credential rotation happened between request and decision,
+              // so the caller's own live authority is authoritative here.
+              credentialGeneration: undefined,
+            });
+          }
           await endLifecycle("approved");
           return { allowed: true, decision, outcome: "approved" };
         } finally {

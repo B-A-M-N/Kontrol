@@ -185,7 +185,17 @@ const migrations: Migration[] = [
   { version: 160, name: "r21-recipient-authority-and-subscription-uniqueness", up: migrateR21RecipientAuthorityAndSubscriptionUniqueness },
   { version: 161, name: "r23-observation-delivery-correlation", up: migrateR23ObservationDeliveryCorrelation },
   { version: 162, name: "o24-continuation-consumption-and-reconciliation", up: migrateO24ContinuationConsumptionAndReconciliation },
+  { version: 163, name: "approval-requester-credential-fence", up: migrateApprovalRequesterCredentialFence },
 ];
+
+// K-REV-028A: the credential-rotation fence of the REQUESTER captured when
+// the approval row was created. Resume/consume is refused when the presenting
+// caller's current fence differs, so a rotated or revoked credential can
+// never recover a prior approval. Rows created before the fence (NULL) stay
+// consumable under the authority-scoped waiter key alone.
+function migrateApprovalRequesterCredentialFence(sqlite: Database.Database): void {
+  addColumnIfMissing(sqlite, "approval_requests", "requester_credential_generation", "integer");
+}
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
   addColumnIfMissing(sqlite, "work_sessions", "root_deadline_at", "text");

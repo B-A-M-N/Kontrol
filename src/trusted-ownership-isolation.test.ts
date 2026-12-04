@@ -55,9 +55,13 @@ function fakeServer() {
   });
 
   assert.equal(isLegacyOwnerContextId(legacySession.ownerContextId), true);
+  // K-REV-028A: conversationId NEVER participates in ownership. The result
+  // for an authenticated principal is the transport-stable principal-scoped
+  // identity — identical with or without the conversation header — so the
+  // header provably contributes nothing.
   assert.equal(
     mcpOwnerContextId({ authenticatedPrincipalId: "reviewer-1", conversationId: "old-conv" }),
-    undefined,
+    mcpOwnerContextId({ authenticatedPrincipalId: "reviewer-1" }),
     "mcpOwnerContextId must never derive ownership from conversationId",
   );
 

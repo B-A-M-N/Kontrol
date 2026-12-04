@@ -67,6 +67,8 @@ export interface McpSessionState {
   externalEnrollmentId?: string;
   externalEnrollmentGeneration?: number;
   externalCredentialGeneration?: number;
+  /** K-REV-028A: rotation fence captured at session initialization. */
+  continuityCredentialGeneration?: number;
   /** Negotiated MCP clientInfo captured during initialize (K20 Phase D). */
   negotiatedClientInfo?: { name?: string; version?: string };
   /**

@@ -15,6 +15,10 @@ export interface McpRequestContext {
   principalId?: string;
   trustedOwnerContextId?: string;
   approvalCorrelationId?: string;
+  /** K-REV-028A: server-verified credential-rotation fence for approval continuity. */
+  continuityCredentialGeneration?: number;
+  /** K-REV-028A: stable logical client identity (instance header) for continuity scoping. */
+  stableClientId?: string;
   onPolicyWaitStart?: (context: PolicyWaitContext) => void | Promise<void>;
   onPolicyWaitEnd?: (context: PolicyWaitContext & { outcome: PolicyWaitOutcome }) => void | Promise<void>;
 }

@@ -77,13 +77,16 @@ function parseRpc(text: string): any {
 async function rpc(
   method: string,
   params: Record<string, unknown>,
-  opts: { sessionId?: string; reviewer?: boolean } = {},
+  opts: { sessionId?: string; reviewer?: boolean; clientInstance?: string } = {},
 ): Promise<{ response: Response; payload?: any; sessionId?: string }> {
   const headers: Record<string, string> = {
     "content-type": "application/json",
     accept: "application/json, text/event-stream",
     ...(opts.sessionId ? { "mcp-session-id": opts.sessionId } : {}),
     ...(!opts.reviewer ? { "x-kontrol-conversation-id": "ask-mode-conversation" } : {}),
+    // K-REV-028A: a stable logical client identity is the continuity subject
+    // that lets a replacement transport recover THIS client's approvals.
+    ...(opts.clientInstance ? { "x-kontrol-client-instance": opts.clientInstance } : {}),
   };
   if (opts.reviewer) headers["x-kontrol-reviewer-token"] = reviewerToken;
   const response = await fetch(url, {
@@ -99,21 +102,21 @@ async function rpc(
   };
 }
 
-async function openWorkspace(label = "ask-mode-test-client", path = root): Promise<{ sessionId: string; workspaceId: string }> {
+async function openWorkspace(label = "ask-mode-test-client", path = root, clientInstance?: string): Promise<{ sessionId: string; workspaceId: string }> {
   const initialized = await rpc("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},
     clientInfo: { name: label, version: "1.0.0" },
-  });
+  }, { clientInstance });
   assert.equal(initialized.response.status, 200);
   const sessionId = initialized.sessionId;
   assert.ok(sessionId, "initialize did not return mcp-session-id");
-  const notification = await rpc("notifications/initialized", {}, { sessionId });
+  const notification = await rpc("notifications/initialized", {}, { sessionId, clientInstance });
   assert.ok([200, 202].includes(notification.response.status));
   const opened = await rpc("tools/call", {
     name: "open_workspace",
     arguments: { path, mode: "checkout" },
-  }, { sessionId });
+  }, { sessionId, clientInstance });
   assert.equal(opened.response.status, 200, JSON.stringify(opened.payload));
   const workspaceId = opened.payload?.result?.structuredContent?.workspaceId
     ?? opened.payload?.result?.workspaceId;
@@ -176,7 +179,11 @@ async function waitFor<T>(predicate: () => Promise<T | null | undefined>, timeou
 }
 
 try {
-  const { sessionId, workspaceId } = await openWorkspace();
+  // K-REV-028A: the ORIGINAL transport already presents the stable logical
+  // client identity, so its durable approvals bind to the instance-scoped
+  // continuity subject rather than a disposable transport id.
+  const CLIENT_INSTANCE = "ask-mode-instance-1";
+  const { sessionId, workspaceId } = await openWorkspace("ask-mode-test-client", root, CLIENT_INSTANCE);
   const reviewerSessionId = await openReviewerSession();
   assert.ok(workspaceId.length > 0, "workspaceId returned from open_workspace");
 
@@ -186,7 +193,7 @@ try {
   const firstBash = await rpc("tools/call", {
     name: "bash",
     arguments: { workspaceId, command: "printf ask-mode-runs" },
-  }, { sessionId });
+  }, { sessionId, clientInstance: CLIENT_INSTANCE });
   assert.equal(firstBash.response.status, 200, JSON.stringify(firstBash.payload));
   assert.equal(firstBash.payload?.result?.structuredContent?.status, "approval_required", JSON.stringify(firstBash.payload));
   assert.equal(firstBash.payload?.result?.structuredContent?.retryable, true, JSON.stringify(firstBash.payload));
@@ -198,11 +205,14 @@ try {
   // Simulate the original HTTP transport disappearing and the host retrying
   // on a fresh MCP session while approval is still pending. The durable
   // operation fingerprint must prevent a duplicate approval row.
+  // K-REV-028A: the replacement transport presents the SAME stable logical
+  // client identity as the original session, establishing the continuity
+  // subject that lets it coalesce onto and later recover this operation.
   const reconnectInit = await rpc("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},
     clientInfo: { name: "ask-mode-reconnect", version: "1.0.0" },
-  });
+  }, { clientInstance: CLIENT_INSTANCE });
   assert.equal(reconnectInit.response.status, 200);
   const reconnectSessionId = reconnectInit.sessionId!;
   assert.ok(reconnectSessionId, "reconnect initialize did not return mcp-session-id");
@@ -210,7 +220,7 @@ try {
   const retryBeforeApproval = await rpc("tools/call", {
     name: "bash",
     arguments: { workspaceId, command: "printf ask-mode-runs" },
-  }, { sessionId: reconnectSessionId });
+  }, { sessionId: reconnectSessionId, clientInstance: CLIENT_INSTANCE });
   assert.equal(retryBeforeApproval.response.status, 200, JSON.stringify(retryBeforeApproval.payload));
   assert.equal(retryBeforeApproval.payload?.result?.structuredContent?.status, "approval_required");
   assert.equal(retryBeforeApproval.payload?.result?.structuredContent?.approvalId, approvalId);
@@ -233,7 +243,7 @@ try {
   const finalBash = await rpc("tools/call", {
     name: "bash",
     arguments: { workspaceId, command: "printf ask-mode-runs" },
-  }, { sessionId: reconnectSessionId });
+  }, { sessionId: reconnectSessionId, clientInstance: CLIENT_INSTANCE });
   assert.equal(finalBash.response.status, 200, JSON.stringify(finalBash.payload));
   assert.notEqual(finalBash.payload?.result?.isError, true, `bash invocation should have run after approval: ${JSON.stringify(finalBash.payload)}`);
   // The bash command writes "ask-mode-runs" — verify the actual command output
@@ -332,7 +342,10 @@ try {
     writeFileSync(join(resumeRoot, "marker.txt"), "resume-marker\n");
     writeFileSync(join(resumeRoot, "resume-edit.txt"), "before\n");
     writeFileSync(join(resumeRoot, "resume-read.txt"), "resume-read-marker\n");
-    const resumeWs = await openWorkspace("ask-mode-resume-client", resumeRoot);
+    // K-REV-028A: stable logical client identity for this resume scenario,
+    // presented from the ORIGINAL transport onward.
+    const RESUME_INSTANCE = "ask-mode-resume-instance-1";
+    const resumeWs = await openWorkspace("ask-mode-resume-client", resumeRoot, RESUME_INSTANCE);
     const resumeSessionId = resumeWs.sessionId;
     const resumeWorkspaceId = resumeWs.workspaceId;
 
@@ -453,7 +466,9 @@ try {
     assert.ok(JSON.stringify(readAfterResume.payload?.result).includes("resume-read-marker"),
       "resumed read should return the guarded file content");
 
-    // The one-shot result is consumed: a second resumed retry prompts again.
+    // The one-shot result is consumed: a second resumed retry is refused
+    // (K-REV-028D: consumed-token replay is denied, never re-executed and
+    // never silently re-prompted as a fresh request).
     const resumeSecond = await rpc("tools/call", {
       name: "bash",
       arguments: {
@@ -462,23 +477,22 @@ try {
         approvalResumeId: resumeApprovalId,
       },
     }, { sessionId: resumeReconnectSessionId });
-    assert.equal(resumeSecond.payload?.result?.structuredContent?.status, "approval_required",
+    assert.equal(resumeSecond.payload?.result?.structuredContent?.status, "policy_denied",
       "one-shot approval must not survive a second resumed retry");
+    assert.match(
+      String(resumeSecond.payload?.result?.structuredContent?.code ?? ""),
+      /approval_already_consumed|approval_resume_rejected/,
+      "consumed replay must be explicitly rejected, not re-authorized");
 
-    // Content binding: the SAME id with a DIFFERENT command never adopts the
-    // original decision — it prompts as its own fresh operation.
-    const resumeTamper = await rpc("tools/call", {
+    // K-REV-028D: a NEW pending operation in the resume workspace keeps the
+    // multi-workspace chooser projection exercised. (The tampered-retry
+    // denial above no longer creates a durable row: modified content is
+    // rejected outright, never re-registered as a fresh operation.)
+    const chooserBash = await rpc("tools/call", {
       name: "bash",
-      arguments: {
-        workspaceId: resumeWorkspaceId,
-        command: "printf tampered-operation",
-        approvalResumeId: resumeApprovalId,
-      },
+      arguments: { workspaceId: resumeWorkspaceId, command: "printf chooser-run" },
     }, { sessionId: resumeReconnectSessionId });
-    assert.equal(resumeTamper.payload?.result?.structuredContent?.status, "approval_required",
-      "tampered resume content must re-prompt");
-    assert.notEqual(resumeTamper.payload?.result?.structuredContent?.approvalId, resumeApprovalId,
-      "tampered resume must create its own durable row");
+    assert.equal(chooserBash.payload?.result?.structuredContent?.status, "approval_required");
 
     // ── Phase C.1 / C.2 / C.7 / Phase E: explicit workspace context and the
     // renderer action. A pending approval in the primary workspace gives the

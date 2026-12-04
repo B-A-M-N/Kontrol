@@ -203,6 +203,7 @@ export async function enforceToolPolicy(
           transportSessionId: mcpRequestContext.getStore()?.transportSessionId,
           mcpSessionId: mcpRequestContext.getStore()?.mcpSessionId,
           principalId: mcpRequestContext.getStore()?.principalId,
+          stableClientId: mcpRequestContext.getStore()?.stableClientId,
         }),
     runId,
     tool,
@@ -221,6 +222,7 @@ export async function enforceToolPolicy(
     blockingApproval: Boolean(workSessionId),
     conversationId: mcpRequestContext.getStore()?.conversationId,
     approvalCorrelationId: mcpRequestContext.getStore()?.approvalCorrelationId,
+    continuityCredentialGeneration: mcpRequestContext.getStore()?.continuityCredentialGeneration,
     // Explicit opaque operation-resume identity: when a retrying caller
     // echoes the approvalId from its approval_required card, verified
     // content adopts the original durable operation instead of prompting

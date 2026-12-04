@@ -37,6 +37,14 @@ export interface ConnectionContext {
   externalEnrollmentGeneration?: number;
   /** Server-verified ExternalReviewerEnrollment credential generation bound to this connection (K20 Phase D). */
   externalCredentialGeneration?: number;
+  /**
+   * K-REV-028A: server-verified credential lifetime token for approval
+   * continuity. Bumped on any credential rotation/revocation that should
+   * fence recovery of previously approved operations (peer grant revision,
+   * external enrollment credential generation, reviewer-context generation).
+   * Undefined = no rotation-fenced credential is in play.
+   */
+  continuityCredentialGeneration?: number;
   /** Provider/host scope bound to an authenticated WebUI connection (e.g. "chatgpt", "gemini"). */
   webuiProvider?: string;
   /** Canonical authenticated connector identity derived from existing connection auth metadata. */

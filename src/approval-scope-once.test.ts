@@ -44,9 +44,17 @@ import { genericApprovalScope } from "./policy-tools.js";
     assert.equal((resolved?.resolution as { scope?: string } | undefined)?.scope, "once");
     assert.equal((resolved?.resolution as { reviewerId?: string } | undefined)?.reviewerId, "reviewer-1");
 
-    assert.equal(approvals.consumeApprovedOperation("waiter-scope-once"), true,
+    assert.equal(approvals.consumeApprovedOperation("waiter-scope-once", {
+      principalId: "principal-scope",
+      workspaceId: workspace.id,
+      operationHash: "",
+    }), true,
       "first retry of the exact operation must consume the approval");
-    assert.equal(approvals.consumeApprovedOperation("waiter-scope-once"), false,
+    assert.equal(approvals.consumeApprovedOperation("waiter-scope-once", {
+      principalId: "principal-scope",
+      workspaceId: workspace.id,
+      operationHash: "",
+    }), false,
       "a second consumption must be refused: one-shot means once");
   } finally {
     approvals.close();
@@ -99,7 +107,11 @@ import { genericApprovalScope } from "./policy-tools.js";
       status: "denied", optionId: "deny", effect: "deny", reviewerId: "reviewer-1",
     });
     assert.equal(resolvedDenied?.status, "denied");
-    assert.equal(approvals.consumeApprovedOperation("waiter-denied"), false,
+    assert.equal(approvals.consumeApprovedOperation("waiter-denied", {
+      principalId: "principal-mismatch",
+      workspaceId: workspace.id,
+      operationHash: "",
+    }), false,
       "a denial must never authorize the operation");
   } finally {
     approvals.close();
