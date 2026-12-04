@@ -45,6 +45,8 @@ function passingSoak(buildId = "b1") {
     startedAt: "2026-10-31T00:00:00.000Z",
     finishedAt: "2026-10-31T01:00:00.000Z",
     expectedBuildId: buildId,
+    // K-REV-029: a release soak records its exact-build admission decision.
+    soakAdmission: { admitted: true, mode: "release", releaseIneligible: false, reason: "exact-build mission prerequisite satisfied" },
     snapshots: {
       started: { buildId, gitSha: "sha" },
       finished: { buildId, gitSha: "sha", gitDirty: 0 },
@@ -114,6 +116,21 @@ function passingSoak(buildId = "b1") {
   assert.equal(bad.buildMatches, false);
   assert.ok(typeof bad.reason === "string" && bad.reason.length > 0);
   console.log("qualification-evaluator.test: soak identity binding — ok");
+}
+
+// 5b. K-REV-029: a diagnostic-only soak is permanently ineligible, and a
+// receipt with no admission decision cannot pass either.
+{
+  const diagnostic = evaluateSoakEvidence({
+    ...passingSoak("b1"),
+    soakAdmission: { admitted: true, mode: "diagnostic", releaseIneligible: true, reason: "diagnostic-only" },
+  }, { candidateBuildId: "b1", sourceStartedGitSha: "sha" });
+  assert.equal(diagnostic.passed, false, "diagnostic-only soak can never pass the release gate");
+  assert.match(diagnostic.reason ?? "", /ineligible/);
+  const noAdmission = evaluateSoakEvidence({ ...passingSoak("b1"), soakAdmission: undefined },
+    { candidateBuildId: "b1", sourceStartedGitSha: "sha" });
+  assert.equal(noAdmission.passed, false, "missing admission decision blocks qualification");
+  console.log("qualification-evaluator.test: diagnostic-only and admission-less soaks are rejected — ok");
 }
 
 // 6. Code passes but soak evidence fails → CODE QUALIFIED verdict, not qualified.
