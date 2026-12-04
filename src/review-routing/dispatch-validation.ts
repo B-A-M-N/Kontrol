@@ -14,7 +14,7 @@ import { createDefaultWebUiProviderRegistry } from "../review-browser/provider-r
 import type { WebUiProviderRegistry } from "../review-browser/provider-driver.js";
 import { classifyRouteReturnPathState } from "../webui/return-path-identity.js";
 import { validateExistingExternalRouteForDispatch } from "./external-route-resolver.js";
-import { isActionableReviewerContext } from "./defaults.js";
+import { validateExistingMcpAppRouteForDispatch } from "./mcp-app-dispatch-validation.js";
 import type { RequiredActivationMode } from "../reviewer-invocation/types.js";
 
 export interface ValidateExistingRouteInput {
@@ -85,41 +85,12 @@ export function validateExistingReviewRouteForDispatch(
   }
 
   if (route.deliveryTransport === "mcp_app") {
-    if (
-      input.requiredActivationMode
-      && input.requiredActivationMode !== "interactive"
-      && input.requiredActivationMode !== "notification_only"
-    ) {
-      return {
-        ok: false,
-        code: "unattended_reviewer_activation_unavailable",
-        message: `Workflow requires "${input.requiredActivationMode}" reviewer activation, but existing route ${route.id} uses interactive-only mcp_app transport.`,
-      };
-    }
-    if (!thread.reviewerPrincipalId?.trim() || !isActionableReviewerContext(thread.reviewerContextId)) {
-      return {
-        ok: false,
-        code: "mcp_app_reviewer_context_required",
-        message: `Existing mcp_app review thread ${thread.id} lacks an actionable authenticated reviewer principal/context.`,
-      };
-    }
-    if (thread.reviewerPrincipalId === "webui-reviewer") {
-      return {
-        ok: false,
-        code: "review_thread_transport_mismatch",
-        message: `Existing mcp_app review route ${route.id} is bound to automated principal "webui-reviewer" instead of an interactive reviewer.`,
-      };
-    }
-    if (input.expectedReviewerContextId && isActionableReviewerContext(input.expectedReviewerContextId)) {
-      if (route.mode === "pinned_conversation" && thread.reviewerContextId !== input.expectedReviewerContextId) {
-        return {
-          ok: false,
-          code: "mcp_app_reviewer_context_mismatch",
-          message: `Existing pinned mcp_app review thread ${thread.id} is bound to a different reviewer context.`,
-        };
-      }
-    }
-    return { ok: true, route, thread };
+    return validateExistingMcpAppRouteForDispatch({
+      route,
+      thread,
+      expectedReviewerContextId: input.expectedReviewerContextId,
+      requiredActivationMode: input.requiredActivationMode,
+    });
   }
 
   const provider = (route.webuiProvider?.trim().toLowerCase() || "chatgpt") as WebUiProjectProvider;

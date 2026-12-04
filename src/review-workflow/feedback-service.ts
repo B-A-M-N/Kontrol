@@ -1,20 +1,20 @@
 /**
  * Atomic review feedback & continuation commit service (R-005).
  *
- * CRITICAL INVARIANT: All durable writes for feedback, handoff settlement,
- * browser-turn settlement, terminal event OR atomic worker handoff +
- * continuation creation + outbox enqueue, and `onBeforeCommit` execute inside
- * ONE SQLite transaction — never split across multiple commits.
+ * CRITICAL INVARIANT: every durable write (feedback, handoff/browser-turn
+ * settlement, terminal event, worker handoff + continuation + outbox,
+ * `onBeforeCommit`) executes inside ONE SQLite transaction — never split.
  */
 import type { EventStoreEvent } from "../event-log.js";
 import type { ReviewHandoff } from "../review-handoff/route-store.js";
-import { commitPreparedWorkSessionHandoff } from "../work-session-handoff/service.js";
 import type { InvocationSettlementReceipt } from "../reviewer-invocation/types.js";
+import { commitPreparedWorkSessionHandoff } from "../work-session-handoff/service.js";
 import { enqueueExternalWorkflowEvent } from "../reviewer-invocation/external-events.js";
 import { recordInvocationSettlementReceiptTx, settleInvocationInFeedbackTx, type SettledInvocationTxState } from "./invocation-settlement-tx.js";
 import { validateFeedbackPreflight } from "./feedback-validation.js";
 import { requireCurrentReviewClaim } from "./review-claim-authority.js";
 import { WorkflowError, type ProvideFeedbackInput, type ProvideFeedbackResult, type ReviewWorkflowDeps } from "./types.js";
+import { buildBeforeCommitPayload, projectFeedbackResponse } from "./feedback-response-projection.js";
 import { approvalLeaseBlock, withWorkspaceBoundary } from "./workspace-boundary.js";
 
 export function createFeedbackService(deps: ReviewWorkflowDeps) {
@@ -258,16 +258,14 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
       }
 
       if (input.onBeforeCommit) {
-        input.onBeforeCommit({
-          feedbackId: feedback.id,
+        input.onBeforeCommit(buildBeforeCommitPayload({
+          feedback,
           status: nextStatus,
           verdict: input.verdict,
           submissionId: input.submissionId,
-          handoffId: committedHandoff?.id,
-          routeId: committedHandoff?.routeId,
-          routeEpoch: committedHandoff?.routeEpoch,
-          workerHandoff: committedWorkerHandoff,
-        });
+          committedHandoff,
+          committedWorkerHandoff,
+        }));
       }
       if (input.verdict !== "changes_requested") reviewRoutes?.closeThreadForSession(input.sessionId);
 
@@ -289,20 +287,7 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
       await onBrowserTargetsSettled(result.settledFreshTargets).catch(() => undefined);
     }
 
-    return {
-      status: nextStatus,
-      verdict: input.verdict,
-      submissionId: input.submissionId,
-      feedbackId: result.feedback.id,
-      runId: result.correlatedRun?.runId,
-      continuationId: result.continuationId,
-      feedbackEventId: result.feedbackEvent.id,
-      handoffId: result.committedHandoff?.id,
-      handoffRevision: result.committedHandoff?.revision,
-      handoffStatus: result.committedHandoff?.status,
-      ...(result.settlementReceipt ? { settlementReceipt: result.settlementReceipt } : {}),
-      ...(result.committedWorkerHandoff ? { workerHandoff: result.committedWorkerHandoff } : {}),
-    };
+    return projectFeedbackResponse({ status: nextStatus, verdict: input.verdict, submissionId: input.submissionId }, result);
   }
 
   return async function provideFeedback(input: ProvideFeedbackInput): Promise<ProvideFeedbackResult> {
