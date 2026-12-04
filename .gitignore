@@ -46,3 +46,4 @@ deployment-uptime-qualification.json
 
 # Generated plugin release archives and metadata (kontrol-plugin/build-plugin-package.mjs)
 kontrol-plugin/artifacts/
+qual-receipts/
