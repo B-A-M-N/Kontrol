@@ -417,6 +417,7 @@ export async function handleDiagnostics(deps: DiagnosticsDeps, req: Request, res
         generationId: generationAuthority.generationId,
         artifactPath: generationAuthority.artifactPath,
         source: generationAuthority.source,
+        instanceId: generationAuthority.instanceId,
         generationRecordSameTrack: generationAuthority.generationRecordSameTrack,
         generationRecordActiveBuildId: generationAuthority.generationRecordActiveBuildId,
         generationRecordStatus: generationAuthority.generationRecordStatus,

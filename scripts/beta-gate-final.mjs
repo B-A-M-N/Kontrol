@@ -133,6 +133,12 @@ const soakIdentity = Boolean(
   soak?.status === "passed"
   && soak?.monitoring?.diagnosticsRequired !== false
   && soak?.monitoring?.tunnelRequired !== false
+  // K-REV-029: a diagnostic-only soak (admitted without the exact-build
+  // mission prerequisite) is permanently ineligible; a receipt with no
+  // admission decision is equally unacceptable.
+  && soak?.soakAdmission?.admitted === true
+  && soak?.soakAdmission?.releaseIneligible !== true
+  && soak?.soakAdmission?.mode !== "diagnostic"
   && candidateBuildId
   && soak?.expectedBuildId === candidateBuildId
   && soakStart?.buildId === candidateBuildId

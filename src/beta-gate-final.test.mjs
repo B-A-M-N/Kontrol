@@ -299,6 +299,10 @@ const assertions = {
   expiredHandlerAccounting: true,
   approvalContinuityCapable: true,
   conversationContinuityProven: true,
+  transportsReclaimed: true,
+  generationIdentityPresent: true,
+  noUnclassifiedFailures: true,
+  measuredDurationMeetsPolicy: true,
   supervisedMissionLoopQualified: true,
 };
 /**
@@ -322,6 +326,8 @@ const soak = {
   finishedAt: "2026-08-27T12:00:00.000Z",
   expectedBuildId: buildId,
   monitoring: { diagnosticsRequired: true, tunnelRequired: true },
+  // K-REV-029: a release soak records its exact-build admission decision.
+  soakAdmission: { admitted: true, mode: "release", releaseIneligible: false, reason: "exact-build mission prerequisite satisfied" },
   snapshots: {
     started: { buildId, gitSha: sha, gitDirty: 0, generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
     finished: { buildId, gitSha: sha, gitDirty: 0, generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
@@ -868,7 +874,25 @@ try {
   assert.equal(rejectedReceipt.qualified, false);
   assert.equal(rejectedReceipt.checks.soakIdentity, false);
 
+  // K-REV-029: a diagnostic-only soak (admitted without the exact-build
+  // mission prerequisite) is permanently ineligible for release promotion,
+  // even with every assertion green and a matching build.
+  writeFileSync(soakReportPath, JSON.stringify({
+    ...soak,
+    soakAdmission: { admitted: true, mode: "diagnostic", releaseIneligible: true, reason: "diagnostic-only" },
+  }));
+  const diagnosticSoak = runFinal();
+  assert.notEqual(diagnosticSoak.status, 0, "a diagnostic-only soak must never qualify a release");
+  assert.equal(JSON.parse(readFileSync(receiptPath, "utf8")).checks.soakIdentity, false,
+    "diagnostic soak must fail the soak-evidence check");
   writeFileSync(soakReportPath, JSON.stringify(soak));
+
+  // K-REV-029: a soak receipt with NO admission decision is rejected.
+  writeFileSync(soakReportPath, JSON.stringify({ ...soak, soakAdmission: undefined }));
+  const noAdmission = runFinal();
+  assert.notEqual(noAdmission.status, 0, "a soak without a valid admission decision must not qualify");
+  writeFileSync(soakReportPath, JSON.stringify(soak));
+
   writeFileSync(externalCatalogReceiptPath, JSON.stringify({
     ...externalCatalog,
     hostCatalogVersion: "1.0.3+stale",

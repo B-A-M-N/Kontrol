@@ -46,6 +46,12 @@ const expectedBuildId = option("--build-id", process.env.KONTROL_BETA_BUILD_ID);
 const codeReceiptPath = resolve(process.env.KONTROL_BETA_CODE_RECEIPT ?? join(root, "beta-code-qualification.json"));
 const skipDiagnostics = process.argv.includes("--skip-diagnostics");
 const skipTunnel = process.argv.includes("--skip-tunnel");
+// K-REV-029: a release-qualification soak REQUIRES the exact-build supervised
+// mission fault-matrix prerequisite to be satisfied BEFORE the long workload
+// starts. --diagnostic-soak admits a run without the prerequisite but
+// permanently marks the receipt as release-INELIGIBLE: diagnostic evidence
+// can never be laundered into a passing release qualification.
+const diagnosticSoak = process.argv.includes("--diagnostic-soak");
 // P1: approval-continuity qualification. ChatGPT and similar tunnel
 // connectors do not send conversation headers, so their sessions resolve to
 // client_info_fallback by design. Continuity for that traffic is carried by
@@ -54,6 +60,11 @@ const skipTunnel = process.argv.includes("--skip-tunnel");
 // fallback sessions. The reviewer secret authorizes the decision session
 // only; the agent session stays unprivileged.
 const reviewerSecret = option("--reviewer-secret", process.env.KONTROL_TUNNEL_REVIEWER_SECRET ?? process.env.KONTROL_ACP_REVIEWER_SECRET);
+// K-REV-030: the deployment qualification subject this soak exercises. The
+// gate requires the uptime receipt's subject (service + state directory) to
+// equal these, so evidence always binds to one declared deployment.
+const deploymentSubjectServiceName = option("--deployment-subject-service", process.env.KONTROL_QUALIFY_SERVICE_NAME ?? "kontrol-core.service");
+const deploymentSubjectStateDir = option("--deployment-subject-state-dir", process.env.KONTROL_QUALIFY_STATE_DIR ?? process.env.KONTROL_STATE_DIR ?? "");
 const approvalCadence = Math.max(1, Number(option("--approval-cadence", "10")));
 if (!Number.isInteger(resourceReadCadence) || resourceReadCadence < 1) {
   throw new Error("--resource-read-cadence must be a positive integer");
@@ -113,7 +124,34 @@ const report = {
   intervalMs,
   conversationId,
   expectedBuildId,
+  // K-REV-030: declared deployment qualification subject for gate equality.
+  deploymentSubject: {
+    serviceName: deploymentSubjectServiceName,
+    stateDirectory: deploymentSubjectStateDir || undefined,
+  },
   supervisedMissionLoopQualification: readSupervisedMissionLoopQualification(),
+  // K-REV-029: admission decision recorded ON THE RECEIPT. A release soak
+  // starts only when the exact-build prerequisite holds; a diagnostic soak
+  // carries releaseIneligible forever so downstream gates can never accept it.
+  soakAdmission: (() => {
+    const qualification = readSupervisedMissionLoopQualification();
+    if (qualification.qualified === true || diagnosticSoak) {
+      return {
+        admitted: true,
+        mode: diagnosticSoak && qualification.qualified !== true ? "diagnostic" : "release",
+        releaseIneligible: diagnosticSoak && qualification.qualified !== true,
+        reason: diagnosticSoak && qualification.qualified !== true
+          ? "diagnostic-only: exact-build mission prerequisite not satisfied; permanently ineligible for release promotion"
+          : "exact-build mission prerequisite satisfied",
+      };
+    }
+    return {
+      admitted: false,
+      mode: "release",
+      releaseIneligible: true,
+      reason: `supervised-mission qualification does not match candidate ${expectedBuildId ?? "(no --build-id)"}: ${JSON.stringify(qualification)}`,
+    };
+  })(),
   status: "running",
   iterations: 0,
   workspaceAppResourceReads: 0,
@@ -129,6 +167,8 @@ const report = {
   conversationContinuitySuccesses: 0,
   approvalResumes: 0,
   approvalResumeFailures: 0,
+  // K-REV-031D: foreign-instance continuity isolation denials (must be > 0).
+  approvalForeignDenials: 0,
   tunnelChecks: 0,
   tunnelFailures: 0,
   tunnelLastError: undefined,
@@ -156,11 +196,57 @@ function persist() {
   renameSync(temporary, reportPath);
 }
 
+// K-REV-029: FAIL CLOSED before the 12-hour workload when the exact-build
+// supervised-mission prerequisite is unsatisfied and the run was not
+// explicitly designated diagnostic.
+if (report.soakAdmission.admitted !== true) {
+  persist();
+  throw new Error(`[beta-soak] ADMISSION REFUSED (release soak): ${report.soakAdmission.reason}`);
+}
+if (report.soakAdmission.releaseIneligible === true) {
+  console.warn(`[beta-soak] DIAGNOSTIC SOAK — permanently ineligible for release promotion: ${report.soakAdmission.reason}`);
+}
+
+// K-REV-031A: typed failure classification. Errors carry `soakFailureClass`
+// when thrown at a classified site; every other error is UNCLASSIFIED and
+// blocking — an unknown failure is never assumed transient.
+const SOAK_FAILURE_CLASSES = [
+  "network_transient",
+  "rate_limited",
+  "upstream_unavailable",
+  "stale_route",
+  "authentication_failure",
+  "authorization_failure",
+  "protocol_failure",
+  "assertion_failure",
+  "cleanup_failure",
+  "resource_leak",
+  "identity_mismatch",
+  "unclassified",
+];
+
 function classifyFailure(error) {
+  const declared = error?.soakFailureClass;
+  if (typeof declared === "string" && SOAK_FAILURE_CLASSES.includes(declared)) {
+    report.failureClasses = report.failureClasses ?? {};
+    report.failureClasses[declared] = (report.failureClasses[declared] ?? 0) + 1;
+    if (declared === "stale_route") report.staleRouteFailures++;
+    if (declared === "network_transient" || declared === "rate_limited" || declared === "upstream_unavailable") {
+      report.transientFailures++;
+    }
+    return;
+  }
+  // Legacy HTTP-status heuristics still feed the transport counters, but a
+  // bare Error (no status, no declared class) is UNCLASSIFIED — it is
+  // counted separately and BLOCKS the run; it is never "transient".
   const status = error?.status;
   const normalizedStatus = Number.isInteger(status) ? status : 0;
   if (normalizedStatus === 404) report.staleRouteFailures++;
-  else if (normalizedStatus === 429 || normalizedStatus >= 500 || normalizedStatus === 0) report.transientFailures++;
+  else if (normalizedStatus === 429 || normalizedStatus >= 500) report.transientFailures++;
+  else {
+    report.failureClasses = report.failureClasses ?? {};
+    report.failureClasses.unclassified = (report.failureClasses.unclassified ?? 0) + 1;
+  }
 }
 
 async function requestAt(origin, path, init = {}, timeoutMs = 10_000) {
@@ -202,6 +288,11 @@ function summarizeDiagnostics(value) {
     ),
     pid: value.pid,
     buildId: value.buildMeta?.buildId ?? value.build?.buildId,
+    // K-REV-030: runtime generation + instance identity carried through the
+    // snapshots so the gate can require the uptime receipt to describe the
+    // SAME deployment instance and generation that endured the soak.
+    generationId: value.generationAuthority?.generationId,
+    instanceId: value.generationAuthority?.instanceId,
     gitSha: value.buildMeta?.gitSha,
     gitDirty: value.buildMeta?.gitDirty,
     schema: value.schema,
@@ -324,8 +415,10 @@ async function rpc(method, params, sessionId, opts = {}) {
       // The reviewer decision session presents the secret-backed assertion;
       // agent/resume sessions stay unprivileged and header-free so their
       // identity degrades to client_info_fallback exactly like tunnel
-      // connector traffic.
+      // connector traffic. K-REV-031D: a caller MAY present a stable
+      // x-kontrol-client-instance continuity subject via opts.clientInstance.
       ...(opts.reviewer ? { "x-kontrol-reviewer-token": reviewerSecret } : {}),
+      ...(opts.clientInstance ? { "x-kontrol-client-instance": opts.clientInstance } : {}),
       // P1 fix (conversation continuity): the continuity workload previously
       // DECLARED a conversationId but never sent it, so the reconnect drill
       // only proved that tools/list works on a fresh transport. The header
@@ -356,11 +449,40 @@ async function rpc(method, params, sessionId, opts = {}) {
   return { payload, sessionId: response.headers.get("mcp-session-id") ?? sessionId };
 }
 
+// K-REV-031B: owned transport registry. Every initialized MCP transport is
+// recorded with its lifecycle so cleanup is verifiable: the final assertions
+// bound outstanding transports instead of assuming reclamation.
+const ownedTransports = new Map();
+
+function registerTransport(sessionId, meta = {}) {
+  if (!sessionId) return;
+  ownedTransports.set(sessionId, {
+    openedAt: Date.now(),
+    closedAt: undefined,
+    closeError: undefined,
+    ...meta,
+  });
+}
+
+function markTransportClosed(sessionId, closeError) {
+  const record = sessionId ? ownedTransports.get(sessionId) : undefined;
+  if (record) {
+    record.closedAt = Date.now();
+    record.closeError = closeError ? String(closeError) : undefined;
+  }
+}
+
+function outstandingTransportCount() {
+  return [...ownedTransports.values()].filter((record) => record.closedAt === undefined).length;
+}
+
 async function closeSession(sessionId) {
   if (!sessionId) return;
   try {
     await request("/mcp", { method: "DELETE", headers: { "mcp-session-id": sessionId } });
+    markTransportClosed(sessionId);
   } catch (error) {
+    markTransportClosed(sessionId, error);
     // A disconnected transport is itself one of the conditions this soak is
     // measuring. Do not turn cleanup of an already-dead session into a second
     // iteration failure.
@@ -375,9 +497,22 @@ async function dropTransport(sessionId) {
   if (!response.ok) {
     const error = new Error(`HTTP ${response.status} from SSE transport`);
     error.status = response.status;
+    markTransportClosed(sessionId, error);
     throw error;
   }
   await response.body?.cancel();
+  // K-REV-031B: an SSE drop does NOT close the logical MCP session — the
+  // DELETE below does. Both steps are recorded; a transport still outstanding
+  // after its drop is visible in the registry and bounded by the final
+  // assertion.
+  markTransportClosed(sessionId, "sse-body-cancelled-session-delete-pending");
+  try {
+    await request("/mcp", { method: "DELETE", headers: { "mcp-session-id": sessionId } });
+    markTransportClosed(sessionId);
+  } catch (error) {
+    markTransportClosed(sessionId, error);
+    if (error?.status !== 404) throw error;
+  }
 }
 
 async function checkTunnel() {
@@ -596,6 +731,7 @@ async function exerciseConversationContinuity() {
       clientInfo: { name: "kontrol-beta-soak-continuity", version: "1" },
     });
     sessionIdA = initA.sessionId;
+    registerTransport(sessionIdA, { kind: "continuity-agent-a" });
     if (!sessionIdA) throw new Error("continuity A initialize did not return mcp-session-id");
     await rpc("notifications/initialized", {}, sessionIdA);
     if (workspacePath) {
@@ -640,6 +776,7 @@ async function exerciseConversationContinuity() {
           clientInfo: { name: "kontrol-beta-soak-continuity-reviewer", version: "1" },
         }, undefined, { reviewer: true, headerless: true });
         reviewerSessionId = reviewerInit.sessionId;
+    registerTransport(reviewerSessionId, { kind: "reviewer" });
         if (!reviewerSessionId) throw new Error("continuity reviewer initialize did not return mcp-session-id");
         await rpc("notifications/initialized", {}, reviewerSessionId, { reviewer: true, headerless: true });
         const listing = await rpc("tools/call", {
@@ -675,6 +812,7 @@ async function exerciseConversationContinuity() {
     clientInfo: { name: "kontrol-beta-soak-continuity", version: "1" },
   });
   const sessionIdA2 = initA2.sessionId;
+    registerTransport(sessionIdA2, { kind: "continuity-agent-reconnect" });
   if (!sessionIdA2) throw new Error("continuity reconnect initialize did not return mcp-session-id");
   try {
     await rpc("notifications/initialized", {}, sessionIdA2);
@@ -734,6 +872,7 @@ async function exerciseConversationContinuity() {
           clientInfo: { name: "kontrol-beta-soak-foreign", version: "1" },
         }, undefined, { conversationOverride: `foreign-${process.pid}-${report.iterations}` });
         const foreignSessionId = foreignInit.sessionId;
+    registerTransport(foreignSessionId, { kind: "continuity-foreign" });
         if (foreignSessionId) {
           await rpc("notifications/initialized", {}, foreignSessionId, { conversationOverride: `foreign-${process.pid}-${report.iterations}` });
           // Directly reusing conversation A's (now closed) session id under a
@@ -754,6 +893,7 @@ async function exerciseConversationContinuity() {
               clientInfo: { name: "kontrol-beta-soak-continuity", version: "1" },
             });
             const liveAId = liveA.sessionId;
+    registerTransport(liveAId, { kind: "continuity-live-a" });
             await rpc("notifications/initialized", {}, liveAId);
             let bound = false;
             try {
@@ -791,11 +931,13 @@ async function exerciseConversationContinuity() {
 //      approval_required with a durable approvalId
 //   2. a reviewer-authoritized session lists pending approvals and approves
 //      that operation once
-//   3. the agent session RETRIES with approvalResumeId and the retried call
-//      must EXECUTE (consuming the human decision instead of re-prompting)
-// The retry deliberately runs on a FRESH transport whose session id differs
-// from the original, proving the opaque resume token carries continuity
-// across a transport replacement with fallback client identity.
+//   3. POSITIVE profile: the retry runs on a FRESH transport presenting the
+//      SAME x-kontrol-client-instance continuity subject — the authorized
+//      context recovers the exact approved operation (K-REV-031D).
+//   4. NEGATIVE profile: a second fresh transport with a DIFFERENT client
+//      instance is DENIED both with and without the resume token — a foreign
+//      transport can never inherit approval authority (K-REV-028/031D).
+// Side effects are durable (the printf output text), not just HTTP statuses.
 async function exerciseApprovalResume() {
   if (!workspacePath) throw new Error("approval-resume qualification requires --workspace-path");
   if (!reviewerSecret) throw new Error("approval-resume qualification requires --reviewer-secret (or KONTROL_TUNNEL_REVIEWER_SECRET / KONTROL_ACP_REVIEWER_SECRET)");
@@ -810,6 +952,11 @@ async function exerciseApprovalResume() {
   mkdirSync(exerciseDir, { recursive: true });
   writeFileSync(join(exerciseDir, "marker.txt"), `${command}\n`);
   const openArguments = { path: exerciseDir, mode: "checkout" };
+  // K-REV-031D: the continuity subject shared by the original and the
+  // authorized-reconnect transport, and a foreign one for the negative case.
+  const continuityInstance = `kontrol-soak-${process.pid}`;
+  const foreignInstance = `kontrol-soak-foreign-${process.pid}`;
+  const instanceHeaders = (instance) => ({ "x-kontrol-client-instance": instance });
 
   // 1. Agent session: approval_required card.
   const agentInit = await rpc("initialize", {
@@ -818,6 +965,7 @@ async function exerciseApprovalResume() {
     clientInfo: { name: "kontrol-beta-soak-agent", version: "1" },
   }, undefined, { headerless: true });
   const agentSessionId = agentInit.sessionId;
+    registerTransport(agentSessionId, { kind: "approval-resume-agent" });
   if (!agentSessionId) throw new Error("approval-resume agent initialize did not return mcp-session-id");
   let reviewerSessionId;
   try {
@@ -846,6 +994,7 @@ async function exerciseApprovalResume() {
       clientInfo: { name: "kontrol-beta-soak-reviewer", version: "1" },
     }, undefined, { reviewer: true, headerless: true });
     reviewerSessionId = reviewerInit.sessionId;
+    registerTransport(reviewerSessionId, { kind: "reviewer" });
     if (!reviewerSessionId) throw new Error("approval-resume reviewer initialize did not return mcp-session-id");
     await rpc("notifications/initialized", {}, reviewerSessionId, { reviewer: true, headerless: true });
     const listing = await rpc("tools/call", {
@@ -866,26 +1015,29 @@ async function exerciseApprovalResume() {
       throw new Error(`approval-resume approve failed: ${JSON.stringify(decision.payload)}`);
     }
 
-    // 3. Fresh agent transport: retry with the echoed resume token.
+    // 3. POSITIVE profile (K-REV-031D): fresh agent transport presenting the
+    // SAME stable client-instance continuity subject — the authorized context
+    // recovers the exact approved operation.
     const resumeInit = await rpc("initialize", {
       protocolVersion: "2025-06-18",
       capabilities: {},
       clientInfo: { name: "kontrol-beta-soak-agent", version: "1" },
-    }, undefined, { headerless: true });
+    }, undefined, { headerless: true, clientInstance: continuityInstance });
     const resumeSessionId = resumeInit.sessionId;
+    registerTransport(resumeSessionId, { kind: "approval-resume-retry" });
     if (!resumeSessionId) throw new Error("approval-resume retry initialize did not return mcp-session-id");
     try {
-      await rpc("notifications/initialized", {}, resumeSessionId, { headerless: true });
+      await rpc("notifications/initialized", {}, resumeSessionId, { headerless: true, clientInstance: continuityInstance });
       const reopened = await rpc("tools/call", {
         name: "open_workspace",
         arguments: openArguments,
-      }, resumeSessionId, { headerless: true });
+      }, resumeSessionId, { headerless: true, clientInstance: continuityInstance });
       const resumeWorkspaceId = reopened.payload?.result?.structuredContent?.workspaceId;
       if (!resumeWorkspaceId) throw new Error("approval-resume retry open_workspace returned no workspaceId");
       const retried = await rpc("tools/call", {
         name: "bash",
         arguments: { workspaceId: resumeWorkspaceId, command, approvalResumeId: approvalId },
-      }, resumeSessionId, { headerless: true });
+      }, resumeSessionId, { headerless: true, clientInstance: continuityInstance });
       const resultText = (retried.payload?.result?.content ?? [])
         .map((chunk) => chunk.text ?? "")
         .join("");
@@ -897,6 +1049,45 @@ async function exerciseApprovalResume() {
       report.approvalResumes++;
     } finally {
       try { await closeSession(resumeSessionId); } catch { /* counted by iteration cleanup */ }
+    }
+
+    // 4. NEGATIVE profile (K-REV-028/031D): a foreign client instance can
+    // never inherit this approval — with the resume token AND without it.
+    // The approval is already consumed, so the strongest observable is that
+    // the foreign transport NEVER executes the operation.
+    const foreignInit = await rpc("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "kontrol-beta-soak-foreign", version: "1" },
+    }, undefined, { headerless: true, clientInstance: foreignInstance });
+    const foreignSessionId = foreignInit.sessionId;
+    registerTransport(foreignSessionId, { kind: "approval-resume-foreign" });
+    if (!foreignSessionId) throw new Error("approval-resume foreign initialize did not return mcp-session-id");
+    try {
+      await rpc("notifications/initialized", {}, foreignSessionId, { headerless: true, clientInstance: foreignInstance });
+      const foreignOpened = await rpc("tools/call", {
+        name: "open_workspace",
+        arguments: openArguments,
+      }, foreignSessionId, { headerless: true, clientInstance: foreignInstance });
+      const foreignWorkspaceId = foreignOpened.payload?.result?.structuredContent?.workspaceId;
+      if (!foreignWorkspaceId) throw new Error("approval-resume foreign open_workspace returned no workspaceId");
+      const foreignWithToken = await rpc("tools/call", {
+        name: "bash",
+        arguments: { workspaceId: foreignWorkspaceId, command, approvalResumeId: approvalId },
+      }, foreignSessionId, { headerless: true, clientInstance: foreignInstance });
+      const foreignWithoutToken = await rpc("tools/call", {
+        name: "bash",
+        arguments: { workspaceId: foreignWorkspaceId, command },
+      }, foreignSessionId, { headerless: true, clientInstance: foreignInstance });
+      const foreignExecuted = (call) => call.payload?.result?.isError !== true
+        && call.payload?.result?.structuredContent?.status !== "approval_required"
+        && call.payload?.result?.structuredContent?.status !== "policy_denied";
+      if (foreignExecuted(foreignWithToken) || foreignExecuted(foreignWithoutToken)) {
+        throw new Error("continuity isolation broken: a foreign client instance executed or consumed another caller's approval");
+      }
+      report.approvalForeignDenials++;
+    } finally {
+      try { await closeSession(foreignSessionId); } catch { /* counted by iteration cleanup */ }
     }
   } catch (error) {
     report.approvalResumeFailures++;
@@ -931,6 +1122,7 @@ async function iteration() {
     });
     sessionId = initialized.sessionId;
     if (!sessionId) throw new Error("initialize did not return mcp-session-id");
+    registerTransport(sessionId, { kind: "iteration-agent" });
     await rpc("notifications/initialized", {}, sessionId);
     await rpc("tools/list", {}, sessionId);
     if (workspacePath) {
@@ -1119,16 +1311,32 @@ if (startedSnapshot && finishedSnapshot) {
     // stranded by the exercise.
     approvalContinuityCapable: report.approvalResumes > 0
       && report.approvalResumeFailures === 0
+      // K-REV-031D: the negative profile must have run and denied foreign
+      // recovery — a soak that never proved isolation proves nothing.
+      && report.approvalForeignDenials > 0
       && finishedSnapshot.sessions.pendingApprovalRows === 0
       && finishedSnapshot.sessions.activePolicyWaiters === 0,
     // P1: REQUIRED — the declared conversation identity must actually be
     // exercised and must carry durable state across transport replacement.
-    // A soak that ran long enough to reconnect but never proved conversation
-    // continuity fails.
-    conversationContinuityProven: report.conversationContinuityRuns === 0
-      ? report.reconnects === 0 // short soak: nothing to prove
-      : report.conversationContinuitySuccesses === report.conversationContinuityRuns,
+    // K-REV-031C: a soak that never reconnected proves NOTHING — the vacuous
+    // "reconnects === 0" pass is gone. A release soak must have reconnected
+    // at least once AND every continuity run must have recovered state.
+    conversationContinuityProven: report.reconnects > 0
+      && report.conversationContinuityRuns > 0
+      && report.conversationContinuitySuccesses === report.conversationContinuityRuns,
     supervisedMissionLoopQualified: report.supervisedMissionLoopQualification.qualified === true,
+    // K-REV-031B: bounded transport reclamation, verified through the owned
+    // registry. Every transport this soak opened must be observed closed
+    // (DELETE accepted or 404-gone), and the run duration must satisfy the
+    // declared policy window.
+    transportsReclaimed: outstandingTransportCount() === 0
+      && ownedTransports.size > 0
+      && [...ownedTransports.values()].every((record) => record.closedAt !== undefined),
+    generationIdentityPresent: Boolean(finishedSnapshot.generationId)
+      && (!startedSnapshot.generationId || startedSnapshot.generationId === finishedSnapshot.generationId),
+    noUnclassifiedFailures: (report.failureClasses?.unclassified ?? 0) === 0,
+    measuredDurationMeetsPolicy: Boolean(report.finishedAt)
+      && (Date.parse(report.finishedAt) - Date.parse(report.startedAt)) >= report.requestedHours * 60 * 60_000 * 0.99,
   };
 }
 report.status = stopping ? "interrupted" : (report.failures === 0 ? "passed" : "failed");

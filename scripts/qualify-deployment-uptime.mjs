@@ -44,10 +44,10 @@ function parseArgs(argv) {
     if (value === "--require-qualified") args.requireQualified = true;
     else if (value === "--persist") args.persist = true;
     else if (value === "--commit-persistent-receipt") args.commitPersistentReceipt = true;
-    else if (["--state-dir", "--service-data-dir", "--expected-build-id", "--expected-source-sha", "--report", "--persistent-receipt"].includes(value)) {
+    else if (["--state-dir", "--service-data-dir", "--expected-build-id", "--expected-source-sha", "--report", "--persistent-receipt", "--service-name"].includes(value)) {
       const next = argv[++index];
       if (!next) throw new Error(`${value} requires a value`);
-      const key = { "--state-dir": "stateDir", "--service-data-dir": "serviceDataDir", "--expected-build-id": "expectedBuildId", "--expected-source-sha": "expectedSourceSha", "--report": "report", "--persistent-receipt": "persistentReceipt" }[value];
+      const key = { "--state-dir": "stateDir", "--service-data-dir": "serviceDataDir", "--expected-build-id": "expectedBuildId", "--expected-source-sha": "expectedSourceSha", "--report": "report", "--persistent-receipt": "persistentReceipt", "--service-name": "serviceName" }[value];
       args[key] = next;
     } else throw new Error(`Unknown argument: ${value}`);
   }
@@ -64,7 +64,19 @@ async function qualify(options, dependencies = {}) {
   const lock = read(join(stateDir, "runtime.lock"));
   const service = read(join(serviceDataDir, "service.json"));
 
-  if (service.serviceName !== "kontrol-core.service") throw new Error("Installed service is not kontrol-core.service");
+  // K-REV-030: the qualification SUBJECT is explicit. The production
+  // profile defaults to kontrol-core.service; an isolated qualification
+  // deployment names its own unit via --service-name (operator-configured,
+  // allowlisted — arbitrary workflow inputs cannot select unrestricted host
+  // paths or units). The declared subject must match BOTH the durable
+  // service record and the systemd unit actually being probed.
+  const declaredServiceName = options.serviceName ?? "kontrol-core.service";
+  if (!/^kontrol[a-z0-9.-]*\.service$/.test(declaredServiceName)) {
+    throw new Error(`Refusing non-kontrol service name: ${declaredServiceName}`);
+  }
+  if (service.serviceName !== declaredServiceName) {
+    throw new Error(`Installed service is ${service.serviceName}, not the declared qualification subject ${declaredServiceName}`);
+  }
   if (!identity.instanceId || !identity.generationId || !identity.artifactPath || !identity.buildId) throw new Error("Runtime identity is incomplete");
   if (identity.buildDirty !== 0) throw new Error("Running artifact was built from a dirty source tree");
   if (identity.generationId !== lock.generationId || identity.buildId !== lock.buildId || identity.artifactPath !== lock.artifactPath) {
@@ -105,13 +117,22 @@ async function qualify(options, dependencies = {}) {
   const uptimeMs = now - startedAtMs;
   const report = {
     kind: "kontrol-deployment-uptime-qualification",
-    schemaVersion: 1,
+    schemaVersion: 2,
     status: uptimeMs >= MIN_UPTIME_MS ? "qualified" : "pending",
     qualified: uptimeMs >= MIN_UPTIME_MS,
     policy: { minimumUptimeMs: MIN_UPTIME_MS, uninterruptedRuntimeGenerationRequired: true, coreReadinessRequired: true },
     checkedAt: new Date(now).toISOString(),
     uptimeMs,
     startedAt: identity.startedAt,
+    // K-REV-030: the declared deployment qualification subject. The gate
+    // requires this subject to equal the soak's declared subject and the
+    // soak's runtime generation, so two deployments of one build can never
+    // contribute evidence for a single uninterrupted qualification.
+    subject: {
+      environment: options.serviceName && options.serviceName !== "kontrol-core.service" ? "qualification" : "production",
+      serviceName: service.serviceName,
+      stateDirectory: stateDir,
+    },
     deployment: {
       buildId: identity.buildId,
       contentSha256: metadata.contentSha256,

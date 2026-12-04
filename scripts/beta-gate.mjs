@@ -466,6 +466,13 @@ if (!codeOnly) {
     sourceSha: receipt.source.started.gitSha,
     contentSha256: receipt.candidate?.metadata?.contentSha256,
     minimumCheckedAt: soak?.finishedAt,
+    // K-REV-030: subject + generation equality. The soak's declared
+    // deployment subject (service, state directory) and the runtime
+    // generation it observed must equal the uptime receipt's.
+    expectedServiceName: soak?.deploymentSubject?.serviceName,
+    expectedStateDirectory: soak?.deploymentSubject?.stateDirectory,
+    expectedGenerationId: soak?.snapshots?.finished?.generationId,
+    expectedInstanceId: soak?.snapshots?.finished?.instanceId,
   });
   receipt.deploymentUptime = {
     path: deploymentUptimeReceiptPath,

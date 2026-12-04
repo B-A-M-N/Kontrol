@@ -60,6 +60,15 @@ export function evaluateSoakEvidence(soak, { candidateBuildId, sourceStartedGitS
   if (soak.monitoring?.diagnosticsRequired === false || soak.monitoring?.tunnelRequired === false) {
     return { passed: false, reason: "soak skipped required diagnostics or tunnel monitoring" };
   }
+  // K-REV-029: a diagnostic soak (admitted without the exact-build mission
+  // prerequisite) is permanently ineligible — it can never satisfy the
+  // release gate regardless of its assertions.
+  if (soak.soakAdmission?.releaseIneligible === true || soak.soakAdmission?.mode === "diagnostic") {
+    return { passed: false, reason: "soak was admitted as diagnostic-only and is permanently ineligible for release promotion" };
+  }
+  if (soak.soakAdmission?.admitted !== true) {
+    return { passed: false, reason: "soak receipt carries no valid admission decision" };
+  }
   const started = soak.snapshots?.started;
   const finished = soak.snapshots?.finished;
   const startedAtMs = Date.parse(soak.startedAt ?? "");

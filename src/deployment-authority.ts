@@ -50,6 +50,8 @@ export interface GenerationAuthority {
   generationId?: string;
   artifactPath?: string;
   source: GenerationAuthoritySource;
+  /** K-REV-030: deployment instance identity from server.identity.json. */
+  instanceId?: string;
   /** True when the persisted generation record belongs to the live track. */
   generationRecordSameTrack: boolean;
   generationRecordActiveBuildId?: string;
@@ -162,11 +164,17 @@ export function resolveGenerationAuthority(stateDir: string): GenerationAuthorit
         ? `; generation record active=${recordActiveBuildId ?? "unknown"} track=${recordStatus}`
         : "; no generation record");
 
+  // K-REV-030: the deployment instance identity (server.identity.json) lets
+  // evidence consumers require that the SAME instance endured the soak and
+  // the uptime window — two deployments of one build cannot pool evidence.
+  const authorityIdentity = readRuntimeIdentity(stateDir);
+
   return {
     activeBuildId,
     generationId,
     artifactPath,
     source,
+    instanceId: authorityIdentity?.instanceId,
     generationRecordSameTrack: sameTrack,
     generationRecordActiveBuildId: recordActiveBuildId,
     generationRecordStatus: recordStatus,

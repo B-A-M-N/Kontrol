@@ -26,6 +26,14 @@ export const REQUIRED_BETA_SOAK_ASSERTIONS = Object.freeze([
   // recover durable state across transport replacement — not merely re-run
   // tools/list on a fresh transport.
   "conversationContinuityProven",
+  // K-REV-031B: the soak's owned transport registry proves bounded cleanup.
+  "transportsReclaimed",
+  // K-REV-031C: explicit runtime generation identity throughout the run, and
+  // no unclassified (unknown-cause) failures — unknown failures block.
+  "generationIdentityPresent",
+  "noUnclassifiedFailures",
+  // K-REV-031C: measured elapsed duration satisfies the declared window.
+  "measuredDurationMeetsPolicy",
   // The soak is tied to a code-gate receipt that passed the mission outcome
   // loop scenario for this exact immutable build.
   "supervisedMissionLoopQualified",
@@ -64,6 +72,24 @@ export function validateBetaDeploymentUptimeReceipt(receipt, options = {}) {
   }
   if (typeof receipt?.workflow?.repository !== "string" || !receipt.workflow.repository) reasons.push("GitHub workflow identity is missing");
   if (typeof receipt?.workflow?.runId !== "string" || !receipt.workflow.runId) reasons.push("GitHub workflow run identity is missing");
+  // K-REV-030: the uptime receipt must describe the SAME deployment subject
+  // (service + state directory) and the SAME runtime generation that endured
+  // the continuity workload. Two deployments of one build can never pool
+  // their evidence into a single uninterrupted qualification; if separate
+  // instances are intentionally used for separate evidence classes, that is
+  // a DECLARED multi-instance contract, not an implied continuity.
+  if (options.expectedServiceName && receipt?.subject?.serviceName !== options.expectedServiceName) {
+    reasons.push(`deployment subject mismatch: uptime receipt names ${receipt?.subject?.serviceName ?? "(none)"}, soak declares ${options.expectedServiceName}`);
+  }
+  if (options.expectedStateDirectory && receipt?.subject?.stateDirectory !== options.expectedStateDirectory) {
+    reasons.push("deployment state directory differs from the soak's declared subject");
+  }
+  if (options.expectedGenerationId && receipt?.deployment?.generationId !== options.expectedGenerationId) {
+    reasons.push("uptime generation differs from the generation that underwent the soak");
+  }
+  if (options.expectedInstanceId && receipt?.deployment?.instanceId !== options.expectedInstanceId) {
+    reasons.push("uptime deployment instance differs from the soak's deployment instance");
+  }
   return { valid: reasons.length === 0, reasons, startedAtMs, checkedAtMs, uptimeMs };
 }
 
