@@ -66,7 +66,10 @@ export async function deliverQueuedReviewMessages(): Promise<void> {
   // channel. Keep packets queued and make no claim that the reviewer saw them.
   if (!app) return;
   const adapter = createMcpAppsReviewHostAdapter(app);
-  if (!adapter.capabilities.sendMessage) {
+  // K-O28-004 regression fix: `capabilities` is a function; the o28 commit
+  // read `.sendMessage` off the function object (always undefined), so every
+  // drain short-circuited and queued review packets were never claimed.
+  if (!adapter.capabilities().sendMessage) {
     host.setErrorMessage("Host transport blocker: this MCP App host does not support App.sendMessage(); queued review messages remain pending until an eligible reviewer surface attaches.");
     host.render();
     return;
