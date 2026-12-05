@@ -1,5 +1,47 @@
 # K-REV Disposition Ledger — Authorization Lifetime & Transport Lifecycle
 
+## Round 4 — corrective release-closure round (2026-12-05, in progress)
+
+Round 4 directive findings and dispositions. Prior rounds' tables below.
+
+| Finding | Disposition | Evidence |
+|---|---|---|
+| K-REV-028A/B/C — approval continuity, implicit-consumption closure, transactional redemption | IMPLEMENTED + VERIFIED (Phase 1) | Approval continuity authority distinguishes transport identity from authenticated continuity subject; explicit and implicit redemption consolidated behind authority-aware consumption; atomic one-shot preserved with expiry, revocation-recheck, and no-blind-replay. Regression matrix driven over real HTTP MCP transports. |
+| K-REV-028D — approval regression matrix | DONE | HTTP-transport regression scenarios (fresh transport, foreign context, modified operation, consumed replay, concurrent redemption, restart recovery) pass at the Round 4 candidate HEAD. |
+| K-REV-029 — exact-build mission qualification | FIXED | `scripts/beta-soak.mjs` admission refuses a release soak whose supervised-mission receipt does not match the candidate build; diagnostic soaks carry `releaseIneligible` permanently; `scripts/lib/qualification-evaluator.mjs` rejects diagnostic soaks at the gate regardless of assertions. Fresh gate run at this HEAD shows `supervised-mission-loop` fault case passed for the exact build. |
+| K-REV-030 — profile-aware deployment uptime qualification | FIXED + subject binding tightened | `scripts/qualify-deployment-uptime.mjs` supports explicit isolated qualification profiles (`--profile-id/--environment/--service-name/--state-dir`) with the same runtime-identity/lock/artifact checks as production; production unit cannot be aliased. `scripts/beta-gate-final.mjs` and `scripts/beta-gate.mjs` now enforce uptime-receipt ↔ soak declared-subject, generation, and instance equality (negative tests: service, state-dir, generation, instance, undeclared-subject rejections — `src/beta-gate-final.test.mjs`, `scripts/lib/beta-soak-contract.test.mjs`). |
+| K-REV-031 — endurance accounting | FIXED | Typed failure classification (unknown errors block, never silently transient); owned transport registry with bounded-reclamation assertion; vacuous continuity pass removed (reconnects > 0 required); minimum-exercise and measured-duration guards; continuity profiles split positive/negative (`approvalForeignDenials` required). Live 11.7h exercise before stop: 7,229 iterations / 0 failures, max sessions.current = 1 (bounded reclamation observed). |
+| K-REV-032 — exact-candidate release UAT | IN PROGRESS (cycle restarted) | Corrective commits moved HEAD, so the prior candidate `7403f5fcc70a7749` (built from `fe3e1cb4`) is no longer the qualified source. Its 11.7h soak was STOPPED and preserved as diagnostic (`qual-receipts/beta-soak-7403.subject-mismatch-diagnostic.json`): additionally its declared deployment subject was the harness default (`kontrol-core.service`) rather than the actual unit `kontrol-soak-7403.service` — unfixable in a running receipt, so it could never pair with a valid uptime receipt. New immutable candidate building now via `gate:beta:code` at clean HEAD `8948c4ac`. |
+| K-REV-033 — authority-specific live revocation matrix | DONE | Live-wire revocation regressions per authority (OAuth client, peer, participant, external reviewer, worker) wired into the canonical chain; suite green at Round 4 HEAD. |
+| K-REV-034 — relay 1017 integration/endurance | OPERATOR-BLOCKED (unchanged) | Prerequisites (cand-tenant publisher enrollment, relay-host sudo for process observation/drop hooks, 24h qualify-soak.sh) remain unavailable from this machine. Kontrol-side machinery ready; wrapper refuses ambiguous revoke/delete/publication-replacement operations. |
+| K-REV-035 — official ChatGPT OAuth acceptance | AUTOMATED SURFACE DONE; client observation OPERATOR-GATED | Protocol verification suite extended (auth-code exchange with PKCE, redirect exact-match, code replay rejection, refresh semantics, revocation denial, client independence, metadata consistency). Official-client consent/execution remains operator-only; documented in receipt, not manufactured. |
+| K-REV-036 — public readiness semantics | FIXED | `/readyz` returns 503 with `{ok:false}` on unready/exception/deadline; consuming probes validate the body; scope-limited to Kontrol origins (follow-up commit). Regression states covered. |
+| K-REV-037 — unified promotion evidence | FIXED + strengthened | `beta-gate-final.mjs` binds uptime evidence to the exact declared deployment subject/generation/instance; evidence tiers distinguish code/artifact/deployment qualification; deployment tier cannot imply promotion readiness. Negative tests for stale/mismatched/substituted receipts. |
+
+### Round 4 operational disclosures
+
+1. The 7,229-iteration soak (candidate `7403f5fcc70a7749`) was stopped by SIGTERM
+   at 11.7h with **0 failures** — deliberately, not due to any defect: its
+   receipt could not be paired with a qualifying deployment-uptime subject, and
+   its source SHA was superseded by the Round 4 gate fixes. Preserved
+   (pre-stop copy + post-stop receipt) as diagnostic evidence only.
+2. Two fresh corrective commits this round:
+   `e76147f7` (gate: bind uptime receipt to soak subject/generation/instance),
+   `d8d8db74` (beta-gate: require declared subject), `8948c4ac` (qualifier:
+   isolated deployment profiles).
+3. Production remains HOLD; no promotion, restart, or production credential
+   operation performed.
+
+### Round 4 residual risks / outstanding
+
+1. New candidate build + full 12h soak + matching uptime receipt — cycle
+   restarted 2026-12-05; evidence pending.
+2. Relay 1017 endurance — operator prerequisites outstanding.
+3. Official ChatGPT client observation — operator-only.
+4. Combined promotion gate run — after fresh soak completes.
+
+---
+
 Candidate line (source-level, NOT deployed): baseline `f7e0fd91` → … →
 `c78d9470ae` (final closure round 1) → HEAD of this round (K-REV-023..027) on
 `fix/workspace-approval-visibility`.

@@ -54,7 +54,16 @@ const deps = { currentArtifactPath: () => ${JSON.stringify(join(root, "artifact"
   systemctl: () => { throw new Error("injected daemon-reload failure"); }, waitForReady: async () => undefined };
 await runServiceCommand(["install"], env, deps);
 `;
-const first = spawnSync(process.execPath, ["--import", "tsx", "--eval", runner, "fi"], { cwd: process.cwd(), encoding: "utf8", env: { ...process.env, HOME: process.env.HOME } });
+// Test isolation: the fixture defines its own XDG_CONFIG_HOME and
+// KONTROL_STATE_DIR. Any ambient KONTROL_* environment (e.g. a session inside
+// a qualification deployment: KONTROL_CONFIG_DIR, KONTROL_AUTH_MODE,
+// KONTROL_ACP_* ...) would leak into the spawned installer and change which
+// config/components/environment-file paths it resolves, failing the fixture
+// before the injected daemon-reload failure is ever reached. Scrub them.
+const isolatedEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !key.startsWith("KONTROL_")),
+);
+const first = spawnSync(process.execPath, ["--import", "tsx", "--eval", runner, "fi"], { cwd: process.cwd(), encoding: "utf8", env: { ...isolatedEnv, HOME: process.env.HOME } });
 assert.notEqual(first.status, 0, "install with injected failure exits nonzero");
 assert.match(first.stderr ?? first.stdout, /injected daemon-reload failure/);
 const releases = join(root, "state", "releases");
