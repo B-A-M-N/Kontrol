@@ -360,7 +360,11 @@ try {
     assert.equal(fbResult.workerHandoff?.status, "requested");
 
     // Wait for ContinuationDispatcher (triggered synchronously by continuation.created) to finish draining.
-    const deadline = Date.now() + 5_000;
+    // The dispatcher drain spans multiple async hops (continuation.created publish → drainOnce →
+    // claimNext → claim CAS → lease acquire → probeAgent (3s timeout) → HTTP POST). Under heavy
+    // machine load a single drain can exceed a fixed 5s window, so wait on the DURABLE attempt row
+    // with a deadline that bounds the full dispatch path (probe 2×3s + HTTP + lease) before asserting.
+    const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       const att = db.sqlite
         .prepare("select status from acp_run_dispatch_attempts where run_id = ? and attempt_number = 2")
