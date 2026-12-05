@@ -84,11 +84,22 @@ const soakWindowValid = Boolean(
   && soakFinishedAtMs >= soakStartedAtMs,
 );
 const uptimeChecks = deploymentUptime?.checks;
+// K-REV-030: the gate enforces that the uptime receipt describes the SAME
+// declared deployment subject (service + state directory) and the SAME
+// runtime generation/instance that endured the continuity workload — not
+// merely the same build ID. Without this wiring, two deployments of one
+// build could pool evidence from different instances.
 const deploymentUptimeCheck = validateBetaDeploymentUptimeReceipt(deploymentUptime, {
   candidateBuildId,
   sourceSha: codeStart?.gitSha,
   contentSha256: candidateMetadata?.contentSha256,
   minimumCheckedAt: soak?.finishedAt,
+  // A release soak must DECLARE its deployment subject; an undeclared subject
+  // cannot be bound to the uptime receipt and must not silently match one.
+  expectedServiceName: soak?.deploymentSubject?.serviceName ?? "__undeclared__",
+  expectedStateDirectory: soak?.deploymentSubject?.stateDirectory ?? "__undeclared__",
+  expectedGenerationId: soakFinish?.generationId,
+  expectedInstanceId: soakFinish?.instanceId,
 });
 const deploymentUptimeQualified = deploymentUptimeCheck.valid;
 

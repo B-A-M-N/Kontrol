@@ -328,9 +328,12 @@ const soak = {
   monitoring: { diagnosticsRequired: true, tunnelRequired: true },
   // K-REV-029: a release soak records its exact-build admission decision.
   soakAdmission: { admitted: true, mode: "release", releaseIneligible: false, reason: "exact-build mission prerequisite satisfied" },
+  // K-REV-030: the soak declares its deployment subject; the gate requires the
+  // uptime receipt to name the same subject and generation.
+  deploymentSubject: { serviceName: "kontrol-core.service", stateDirectory: "/home/bamn/.local/share/kontrol" },
   snapshots: {
-    started: { buildId, gitSha: sha, gitDirty: 0, generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
-    finished: { buildId, gitSha: sha, gitDirty: 0, generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
+    started: { buildId, gitSha: sha, gitDirty: 0, generationId: "generation-fixture", instanceId: "instance-fixture", generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
+    finished: { buildId, gitSha: sha, gitDirty: 0, generationId: "generation-fixture", instanceId: "instance-fixture", generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
   },
   assertions,
   targetUrl: "https://kontrol.example.trycloudflare.com",
@@ -351,7 +354,10 @@ const deploymentUptime = {
     contentSha256,
     sourceSha: sha,
     generationId: "generation-fixture",
+    instanceId: "instance-fixture",
   },
+  // K-REV-030: the receipt's subject must equal the soak's declared subject.
+  subject: { serviceName: "kontrol-core.service", stateDirectory: "/home/bamn/.local/share/kontrol" },
   checks: {
     serviceActive: true,
     runtimeIdentityMatchesLock: true,
@@ -933,6 +939,44 @@ try {
   assert.notEqual(tooShortDeployment.status, 0, "the final gate must reject a deployment below 12 hours");
   assert.equal(JSON.parse(readFileSync(receiptPath, "utf8")).checks.deploymentUptimeQualified, false);
   writeFileSync(deploymentUptimeReceiptPath, JSON.stringify(deploymentUptime));
+
+  // K-REV-030: the gate enforces subject and generation equality between the
+  // soak and the uptime receipt — two deployments of one build can never pool
+  // evidence into a single uninterrupted qualification.
+  const uptimeSubjectCase = (receiptPatch, soakPatch, label) => {
+    writeFileSync(deploymentUptimeReceiptPath, JSON.stringify({ ...deploymentUptime, ...receiptPatch }));
+    writeFileSync(soakReportPath, JSON.stringify({ ...soak, ...soakPatch }));
+    const run = runFinal();
+    assert.notEqual(run.status, 0, label);
+    assert.equal(JSON.parse(readFileSync(receiptPath, "utf8")).checks.deploymentUptimeQualified, false, label);
+  };
+  uptimeSubjectCase(
+    { subject: { serviceName: "kontrol-other.service", stateDirectory: "/home/bamn/.local/share/kontrol" } },
+    {},
+    "an uptime receipt naming a different service must not qualify",
+  );
+  uptimeSubjectCase(
+    { subject: { serviceName: "kontrol-core.service", stateDirectory: "/home/other/state" } },
+    {},
+    "an uptime receipt from a different state directory must not qualify",
+  );
+  uptimeSubjectCase(
+    { deployment: { ...deploymentUptime.deployment, generationId: "another-generation" } },
+    {},
+    "an uptime receipt from a different runtime generation must not qualify",
+  );
+  uptimeSubjectCase(
+    { deployment: { ...deploymentUptime.deployment, instanceId: "another-instance" } },
+    {},
+    "an uptime receipt from a different deployment instance must not qualify",
+  );
+  uptimeSubjectCase(
+    {},
+    { deploymentSubject: { serviceName: "kontrol-core.service", stateDirectory: undefined } },
+    "a soak without a declared state directory must not silently match any uptime subject",
+  );
+  writeFileSync(deploymentUptimeReceiptPath, JSON.stringify(deploymentUptime));
+  writeFileSync(soakReportPath, JSON.stringify(soak));
 
   writeFileSync(soakReportPath, JSON.stringify({
     ...soak,
