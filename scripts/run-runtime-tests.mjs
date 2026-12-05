@@ -18,7 +18,16 @@ if (!npmExecPath) {
 }
 
 const env = {
-  ...process.env,
+  // Test isolation: the runtime chain must be hermetic. Ambient KONTROL_*
+  // variables (a session inside a qualification deployment leaks
+  // KONTROL_ARTIFACT_PATH, KONTROL_LAUNCHER, KONTROL_TUNNEL_REVIEWER_SECRET,
+  // KONTROL_CONFIG_DIR, ...) change path/identity resolution inside fixtures
+  // that spread process.env. Scrub them at the runner; suites and fixtures
+  // re-add exactly the variables they need (adapter steps below re-set
+  // KONTROL_ARTIFACT_PATH to the compiled artifact).
+  ...Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("KONTROL_")),
+  ),
   KONTROL_BUILD_OUTPUT_DIR: artifactDirectory,
   KONTROL_WORKSPACE_APP_HTML_PATH: join(artifactDirectory, "ui", "workspace-app.html"),
 };

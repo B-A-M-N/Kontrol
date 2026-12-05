@@ -53,7 +53,14 @@ const config = {
   expectedBuildId: "testbuild01234567",
 };
 
-const instance = createServer(config);
+const instance = createServer(config, {
+  // Test isolation: resolveDeploymentContext() would inherit ambient
+  // KONTROL_ARTIFACT_PATH (any qualification-deployment session), mounting
+  // that release's build ID for BOTH instances and defeating the
+  // different-build invalidation fixture below. Pin an empty context so the
+  // mounted build ID comes from the fixture's expectedBuildId only.
+  artifactPath: undefined,
+});
 const server = instance.app.listen(0, "127.0.0.1");
 await new Promise<void>((resolve) => server.once("listening", resolve));
 const address = server.address();
@@ -254,7 +261,7 @@ try {
   //    recorded chatgpt receipt) from durable discovery without needing a new live
   //    tools/list call, while keeping `toolCatalogAccepted: false`, leaving Gemini
   //    at `unknown`, and invalidating back to `unknown` on a different buildId.
-  const sameBuildInstance = createServer({ ...config, expectedBuildId: "testbuild01234567" });
+  const sameBuildInstance = createServer({ ...config, expectedBuildId: "testbuild01234567" }, { artifactPath: undefined });
   const sameBuildServer = sameBuildInstance.app.listen(0, "127.0.0.1");
   await new Promise<void>((resolve) => sameBuildServer.once("listening", resolve));
   try {
@@ -279,7 +286,7 @@ try {
     await new Promise<void>((resolve) => sameBuildServer.close(() => resolve()));
   }
 
-  const newBuildInstance = createServer({ ...config, expectedBuildId: "differentbuild999" });
+  const newBuildInstance = createServer({ ...config, expectedBuildId: "differentbuild999" }, { artifactPath: undefined });
   const newBuildServer = newBuildInstance.app.listen(0, "127.0.0.1");
   await new Promise<void>((resolve) => newBuildServer.once("listening", resolve));
   try {
