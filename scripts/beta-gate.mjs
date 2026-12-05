@@ -469,8 +469,8 @@ if (!codeOnly) {
     // K-REV-030: subject + generation equality. The soak's declared
     // deployment subject (service, state directory) and the runtime
     // generation it observed must equal the uptime receipt's.
-    expectedServiceName: soak?.deploymentSubject?.serviceName,
-    expectedStateDirectory: soak?.deploymentSubject?.stateDirectory,
+    expectedServiceName: soak?.deploymentSubject?.serviceName ?? "__undeclared__",
+    expectedStateDirectory: soak?.deploymentSubject?.stateDirectory ?? "__undeclared__",
     expectedGenerationId: soak?.snapshots?.finished?.generationId,
     expectedInstanceId: soak?.snapshots?.finished?.instanceId,
   });
