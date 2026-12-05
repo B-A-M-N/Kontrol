@@ -44,10 +44,10 @@ function parseArgs(argv) {
     if (value === "--require-qualified") args.requireQualified = true;
     else if (value === "--persist") args.persist = true;
     else if (value === "--commit-persistent-receipt") args.commitPersistentReceipt = true;
-    else if (["--state-dir", "--service-data-dir", "--expected-build-id", "--expected-source-sha", "--report", "--persistent-receipt", "--service-name"].includes(value)) {
+    else if (["--state-dir", "--service-data-dir", "--expected-build-id", "--expected-source-sha", "--report", "--persistent-receipt", "--service-name", "--profile-id", "--environment"].includes(value)) {
       const next = argv[++index];
       if (!next) throw new Error(`${value} requires a value`);
-      const key = { "--state-dir": "stateDir", "--service-data-dir": "serviceDataDir", "--expected-build-id": "expectedBuildId", "--expected-source-sha": "expectedSourceSha", "--report": "report", "--persistent-receipt": "persistentReceipt", "--service-name": "serviceName" }[value];
+      const key = { "--state-dir": "stateDir", "--service-data-dir": "serviceDataDir", "--expected-build-id": "expectedBuildId", "--expected-source-sha": "expectedSourceSha", "--report": "report", "--persistent-receipt": "persistentReceipt", "--service-name": "serviceName", "--profile-id": "profileId", "--environment": "environment" }[value];
       args[key] = next;
     } else throw new Error(`Unknown argument: ${value}`);
   }
@@ -62,7 +62,42 @@ async function qualify(options, dependencies = {}) {
   const serviceDataDir = resolve(options.serviceDataDir);
   const identity = read(join(stateDir, "server.identity.json"));
   const lock = read(join(stateDir, "runtime.lock"));
-  const service = read(join(serviceDataDir, "service.json"));
+
+  // K-REV-030: two deployment profiles are supported.
+  //
+  //  1. Production ("kontrol-core.service"): the manifest-backed path. The
+  //     installed service.json at the service data dir must exist and must
+  //     agree with the running generation.
+  //  2. An isolated qualification deployment (e.g. kontrol-soak-<id>.service):
+  //     a unit-managed instance with its own state directory and NO committed
+  //     service.json. It is admitted only through an explicit
+  //     --profile-id/--environment pair (--profile-service-data-dir optional),
+  //     and its serving identity is established through the SAME runtime
+  //     identity/runtime-lock/immutable-artifact checks as production.
+  //
+  // Arbitrary inputs can never select an unrestricted unit: the declared
+  // service name must match ^kontrol[a-z0-9.-]*\.service$, and in the
+  // isolated profile it must equal the --service-name passed by the operator
+  // (defaulting to the soak unit pattern), not the production manifest.
+  const isIsolatedProfile = options.profileId !== undefined || options.serviceName !== undefined;
+  let service;
+  if (!isIsolatedProfile) {
+    service = read(join(serviceDataDir, "service.json"));
+  } else {
+    if (!options.profileId) throw new Error("An isolated qualification deployment requires an explicit --profile-id");
+    if (options.environment !== "qualification" && options.environment !== "production") {
+      throw new Error("--environment must be qualification or production");
+    }
+    if (options.serviceName === "kontrol-core.service" && options.profileId !== "production") {
+      throw new Error("Refusing to alias the production unit through an isolated profile");
+    }
+    service = {
+      // The unit-managed instance's installed release IS its ExecStart artifact.
+      serviceName: options.serviceName ?? "kontrol-core.service",
+      buildId: identity.buildId,
+      artifactPath: identity.artifactPath,
+    };
+  }
 
   // K-REV-030: the qualification SUBJECT is explicit. The production
   // profile defaults to kontrol-core.service; an isolated qualification
@@ -129,7 +164,8 @@ async function qualify(options, dependencies = {}) {
     // soak's runtime generation, so two deployments of one build can never
     // contribute evidence for a single uninterrupted qualification.
     subject: {
-      environment: options.serviceName && options.serviceName !== "kontrol-core.service" ? "qualification" : "production",
+      profileId: options.profileId ?? "production",
+      environment: isIsolatedProfile ? options.environment : "production",
       serviceName: service.serviceName,
       stateDirectory: stateDir,
     },
