@@ -15,18 +15,34 @@ import { fileURLToPath } from "node:url";
 import { runQualificationProcess } from "./lib/qualification-process.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const manifestPath = process.env.KONTROL_TEST_MANIFEST ?? join(root, "scripts", "test-suites.json");
-const onlyId = process.env.KONTROL_TEST_ONLY_ID ?? null;
-const runId = process.env.KONTROL_BETA_RUN_ID ?? `integration-${Date.now().toString(36)}`;
+
+// Test isolation: suites must be hermetic. Ambient KONTROL_* variables (a
+// session inside a qualification deployment leaks KONTROL_ARTIFACT_PATH,
+// KONTROL_LAUNCHER, KONTROL_TUNNEL_REVIEWER_SECRET, KONTROL_CONFIG_DIR, ...)
+// change identity/path resolution inside fixtures that inherit process.env.
+// Scrub them once here, but KEEP the runner's own KONTROL_TEST_* /
+// KONTROL_UI_* / KONTROL_BETA_RUN_ID control surface — those select what
+// runs, never what a fixture resolves. Every suite passes its own explicit
+// environment.
+const runnerControlKeys = /^(KONTROL_TEST_|KONTROL_UI_|KONTROL_BETA_RUN_ID)/;
+const isolatedEnv = Object.fromEntries(
+  Object.entries(process.env).filter(
+    ([key]) => !key.startsWith("KONTROL_") || runnerControlKeys.test(key),
+  ),
+);
+
+const manifestPath = isolatedEnv.KONTROL_TEST_MANIFEST ?? join(root, "scripts", "test-suites.json");
+const onlyId = isolatedEnv.KONTROL_TEST_ONLY_ID ?? null;
+const runId = isolatedEnv.KONTROL_BETA_RUN_ID ?? `integration-${Date.now().toString(36)}`;
 // Each runner owns its suite slice of the manifest; the UI runner consumes
 // suite "ui" the same way. Running another suite's entries here would
 // duplicate coverage and misattribute the failure domain.
-const suiteFilter = process.env.KONTROL_TEST_SUITE ?? "integration";
+const suiteFilter = isolatedEnv.KONTROL_TEST_SUITE ?? "integration";
 // UI entries are only meaningful with a freshly built candidate, which is
 // the UI runner's setup (KONTROL_UI_TEST_CANDIDATE_DIR). Without it the
 // browser/contract tests silently fall back to a stale dist/ projection and
 // misattribute the failure domain — refuse instead of running them wrong.
-if (suiteFilter === "ui" && !process.env.KONTROL_UI_TEST_CANDIDATE_DIR) {
+if (suiteFilter === "ui" && !isolatedEnv.KONTROL_UI_TEST_CANDIDATE_DIR) {
   throw new Error(
     'suite "ui" entries require KONTROL_UI_TEST_CANDIDATE_DIR (a freshly built candidate); ' +
     "run them via npm run test:ui, not through the integration runner",
@@ -78,6 +94,7 @@ for (const entry of entries) {
     command,
     args,
     cwd: root,
+    env: isolatedEnv,
     deadlineMs: entry.timeoutMs,
   });
   results.push({ id: entry.id, receipt });
