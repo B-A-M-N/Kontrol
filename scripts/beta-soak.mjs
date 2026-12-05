@@ -417,7 +417,12 @@ async function rpc(method, params, sessionId, opts = {}) {
       // identity degrades to client_info_fallback exactly like tunnel
       // connector traffic. K-REV-031D: a caller MAY present a stable
       // x-kontrol-client-instance continuity subject via opts.clientInstance.
-      ...(opts.reviewer ? { "x-kontrol-reviewer-token": reviewerSecret } : {}),
+      // The server's session-authority gate for this secret is auth-mode
+      // specific: tunnel deployments verify x-kontrol-tunnel-reviewer against
+      // tunnelReviewerSecret; other deployments verify x-kontrol-reviewer
+      // against acpReviewerSecret. Sending the wrong header silently degrades
+      // the reviewer session to "client" and every reviewer tool 403s.
+      ...(opts.reviewer ? { [process.env.KONTROL_AUTH_MODE === "tunnel" ? "x-kontrol-tunnel-reviewer" : "x-kontrol-reviewer-token"]: reviewerSecret } : {}),
       ...(opts.clientInstance ? { "x-kontrol-client-instance": opts.clientInstance } : {}),
       // P1 fix (conversation continuity): the continuity workload previously
       // DECLARED a conversationId but never sent it, so the reconnect drill
