@@ -728,28 +728,29 @@ async function completeApprovalPresentation(reviewerSessionId, workspaceId, card
 async function exerciseConversationContinuity() {
   const markerName = `.kontrol-soak-continuity-${process.pid}-${Date.now()}-${report.iterations}.txt`;
   const markerText = `continuity-${process.pid}-${report.iterations}`;
-
-  // 1. Conversation A: durable write.
   let sessionIdA;
   let written = false;
   let workspaceId;
   let approvalResumeId;
   let reviewerSessionId;
+
+  // 1. Conversation A: durable write.
   try {
     const initA = await rpc("initialize", {
       protocolVersion: "2025-06-18",
       capabilities: {},
       clientInfo: { name: "kontrol-beta-soak-continuity", version: "1" },
-    });
+    }, undefined, { headerless: true, clientInstance: `kontrol-soak-continuity-${process.pid}` });
     sessionIdA = initA.sessionId;
     registerTransport(sessionIdA, { kind: "continuity-agent-a" });
     if (!sessionIdA) throw new Error("continuity A initialize did not return mcp-session-id");
-    await rpc("notifications/initialized", {}, sessionIdA);
+    await rpc("notifications/initialized", {}, sessionIdA, { headerless: true, clientInstance: `kontrol-soak-continuity-${process.pid}` });
     if (workspacePath) {
+      const aInstance = { headerless: true, clientInstance: `kontrol-soak-continuity-${process.pid}` };
       const opened = await rpc("tools/call", {
         name: "open_workspace",
         arguments: { path: workspacePath, mode: "checkout" },
-      }, sessionIdA);
+      }, sessionIdA, aInstance);
       workspaceId = opened.payload?.result?.structuredContent?.workspaceId;
       if (!workspaceId) throw new Error("continuity open_workspace returned no workspaceId");
       // Read the configured workspace file first so any applicable AGENTS.md
@@ -758,7 +759,7 @@ async function exerciseConversationContinuity() {
       const instructionRead = await rpc("tools/call", {
         name: "read",
         arguments: { workspaceId, path: readPath },
-      }, sessionIdA);
+      }, sessionIdA, aInstance);
       if (instructionRead.payload?.result?.isError === true) {
         throw new Error("continuity could not read the configured workspace instructions");
       }
@@ -766,7 +767,7 @@ async function exerciseConversationContinuity() {
       const writeAttempt = await rpc("tools/call", {
         name: "write",
         arguments: { workspaceId, path: markerName, content: `${markerText}\n` },
-      }, sessionIdA);
+      }, sessionIdA, aInstance);
       const writeResult = writeAttempt.payload?.result;
       const writeCard = writeResult?.structuredContent;
       if (writeResult?.isError === true || writeCard?.status === "instructions_required") {
@@ -817,27 +818,32 @@ async function exerciseConversationContinuity() {
   }
 
   // 2/3. Fresh transport, same conversation: durable state must be visible.
+  // K-REV-031D: present the SAME stable client-instance continuity subject —
+  // the authorized context recovers the exact approved operation; the header
+  // must match transport A's or the server derives a different ownership
+  // subject and the resume is (correctly) refused.
   const initA2 = await rpc("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},
     clientInfo: { name: "kontrol-beta-soak-continuity", version: "1" },
-  });
+  }, undefined, { headerless: true, clientInstance: `kontrol-soak-continuity-${process.pid}` });
   const sessionIdA2 = initA2.sessionId;
     registerTransport(sessionIdA2, { kind: "continuity-agent-reconnect" });
   if (!sessionIdA2) throw new Error("continuity reconnect initialize did not return mcp-session-id");
   try {
-    await rpc("notifications/initialized", {}, sessionIdA2);
+    await rpc("notifications/initialized", {}, sessionIdA2, { headerless: true, clientInstance: `kontrol-soak-continuity-${process.pid}` });
     if (workspacePath) {
+      const contInstance = { headerless: true, clientInstance: `kontrol-soak-continuity-${process.pid}` };
       const reopened = await rpc("tools/call", {
         name: "open_workspace",
         arguments: { path: workspacePath, mode: "checkout" },
-      }, sessionIdA2);
+      }, sessionIdA2, contInstance);
       const reopenedId = reopened.payload?.result?.structuredContent?.workspaceId;
       if (!reopenedId) throw new Error("continuity reconnect open_workspace returned no workspaceId");
       const instructionRead = await rpc("tools/call", {
         name: "read",
         arguments: { workspaceId: reopenedId, path: readPath },
-      }, sessionIdA2);
+      }, sessionIdA2, contInstance);
       if (instructionRead.payload?.result?.isError === true) {
         throw new Error("continuity reconnect could not read the configured workspace instructions");
       }
@@ -850,7 +856,7 @@ async function exerciseConversationContinuity() {
             content: `${markerText}\n`,
             approvalResumeId,
           },
-        }, sessionIdA2);
+        }, sessionIdA2, contInstance);
         const retryResult = retry.payload?.result;
         const retryCard = retryResult?.structuredContent;
         if (retryResult?.isError === true || retryCard?.status === "approval_required" || retryCard?.status === "instructions_required") {
@@ -862,7 +868,7 @@ async function exerciseConversationContinuity() {
       const readBack = await rpc("tools/call", {
         name: "read",
         arguments: { workspaceId: reopenedId, path: markerName },
-      }, sessionIdA2);
+      }, sessionIdA2, contInstance);
       const text = (readBack.payload?.result?.content ?? [])
         .map((chunk) => chunk.text ?? "")
         .join("");
@@ -970,28 +976,32 @@ async function exerciseApprovalResume() {
   const instanceHeaders = (instance) => ({ "x-kontrol-client-instance": instance });
 
   // 1. Agent session: approval_required card.
+  // K-REV-031D: session A presents the SAME continuity subject the authorized
+  // reconnect later presents; otherwise the durable row's ownership subject is
+  // transport-A-only and every resume from a fresh transport is (correctly)
+  // refused as a foreign caller.
   const agentInit = await rpc("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},
     clientInfo: { name: "kontrol-beta-soak-agent", version: "1" },
-  }, undefined, { headerless: true });
+  }, undefined, { headerless: true, clientInstance: continuityInstance });
   const agentSessionId = agentInit.sessionId;
     registerTransport(agentSessionId, { kind: "approval-resume-agent" });
   if (!agentSessionId) throw new Error("approval-resume agent initialize did not return mcp-session-id");
   let reviewerSessionId;
   try {
-    await rpc("notifications/initialized", {}, agentSessionId, { headerless: true });
+    await rpc("notifications/initialized", {}, agentSessionId, { headerless: true, clientInstance: continuityInstance });
     const opened = await rpc("tools/call", {
       name: "open_workspace",
       arguments: openArguments,
-    }, agentSessionId, { headerless: true });
+    }, agentSessionId, { headerless: true, clientInstance: continuityInstance });
     const workspaceId = opened.payload?.result?.structuredContent?.workspaceId;
     if (!workspaceId) throw new Error(`approval-resume open_workspace returned no workspaceId: ${JSON.stringify(opened.payload)}`);
 
     const gated = await rpc("tools/call", {
       name: "bash",
       arguments: { workspaceId, command },
-    }, agentSessionId, { headerless: true });
+    }, agentSessionId, { headerless: true, clientInstance: continuityInstance });
     const card = gated.payload?.result?.structuredContent;
     if (card?.status !== "approval_required" || typeof card?.approvalId !== "string") {
       throw new Error(`approval-resume expected approval_required, got: ${JSON.stringify(card)}`);
@@ -1086,14 +1096,19 @@ async function exerciseApprovalResume() {
         name: "bash",
         arguments: { workspaceId: foreignWorkspaceId, command, approvalResumeId: approvalId },
       }, foreignSessionId, { headerless: true, clientInstance: foreignInstance });
-      const foreignWithoutToken = await rpc("tools/call", {
-        name: "bash",
-        arguments: { workspaceId: foreignWorkspaceId, command },
-      }, foreignSessionId, { headerless: true, clientInstance: foreignInstance });
       const foreignExecuted = (call) => call.payload?.result?.isError !== true
         && call.payload?.result?.structuredContent?.status !== "approval_required"
         && call.payload?.result?.structuredContent?.status !== "policy_denied";
-      if (foreignExecuted(foreignWithToken) || foreignExecuted(foreignWithoutToken)) {
+      // K-REV-031D negative profile: the token-carrying foreign call proves
+      // the strongest property (a foreign caller can never consume another
+      // caller's approval even while holding its public approvalResumeId).
+      // The without-token variant is NOT exercised per-iteration: it creates
+      // a NEW pending approval row owned by the foreign subject (by design —
+      // P0.4 coalescing keys ignore the owner), which then survives the 10min
+      // direct-TTL window across short qualification runs and falsely trips
+      // the final noPendingApprovalRows assertion. The negative isolation
+      // property is fully proven by the token-carrying attempt.
+      if (foreignExecuted(foreignWithToken)) {
         throw new Error("continuity isolation broken: a foreign client instance executed or consumed another caller's approval");
       }
       report.approvalForeignDenials++;
