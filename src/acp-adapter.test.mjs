@@ -62,7 +62,11 @@ try {
     const mod = await loadAdapter({ ACP_AGENT_BIN: "crush" });
     const args = mod.buildAgentArgs("do the thing");
     await t("crush receives a fixed positional instruction without task leakage", () => {
-      assert.deepEqual(args, ["run", "--debug", "--quiet", mod.CRUSH_STDIN_INSTRUCTION]);
+      // 54ddc1c9 added `-y`: skip CRUSH interactive permission prompts for
+      // non-interactive ACP worker runs (workspace boundaries, review
+      // checkpoints, and approvals still enforced by Kontrol). The prompt
+      // stays fixed; the task itself must never leak into argv.
+      assert.deepEqual(args, ["run", "-y", "--debug", "--quiet", mod.CRUSH_STDIN_INSTRUCTION]);
       assert.match(mod.CRUSH_STDIN_INSTRUCTION, /standard input/);
       assert.equal(args.some((arg) => arg.includes("do the thing")), false);
     });
