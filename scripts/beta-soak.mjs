@@ -520,12 +520,18 @@ async function checkTunnel() {
   report.tunnelChecks += 2;
   try {
     await requestAt(tunnelUrl, "/healthz");
-    // K-REV-036: /readyz carries its readiness in the BODY (ok:true) and the
-    // HTTP status (200 vs 503). A 200 with ok:false must count as NOT ready.
+    // K-REV-036: Kontrol's /readyz carries its readiness in the BODY (ok:true)
+    // and the HTTP status (200 vs 503). A 200 with ok:false must count as NOT
+    // ready. This body contract is Kontrol's, though: intermediary admin
+    // surfaces (tunnel-client's local admin endpoint) legitimately answer
+    // /readyz with their own plain-text readiness, so only an origin serving
+    // Kontrol's JSON contract is body-validated.
     const readyzResponse = await requestAt(tunnelUrl, "/readyz");
-    const readyzBody = await readyzResponse.json().catch(() => undefined);
-    if (readyzBody?.ok !== true) {
-      throw new Error(`/readyz reported not ready: HTTP ${readyzResponse.status} body ${JSON.stringify(readyzBody) ?? "unparsable"}`);
+    if (transportMode === "public_https") {
+      const readyzBody = await readyzResponse.json().catch(() => undefined);
+      if (readyzBody?.ok !== true) {
+        throw new Error(`/readyz reported not ready: HTTP ${readyzResponse.status} body ${JSON.stringify(readyzBody) ?? "unparsable"}`);
+      }
     }
     if (transportMode === "secure_mcp_tunnel") {
       const statusResponse = await fetch(`${tunnelUrl}/api/status`, { signal: AbortSignal.timeout(5_000) });
