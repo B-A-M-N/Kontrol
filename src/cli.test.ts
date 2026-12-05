@@ -8,6 +8,17 @@ import { completePtyReviewMutationId, getOrCreatePtyReviewMutationId, readPtyMes
 
 const repositoryRoot = fileURLToPath(new URL("..", import.meta.url));
 
+// Test isolation: CLI child processes must resolve config/state from the
+// fixture's explicit env only. Ambient KONTROL_* variables (e.g. a session
+// inside a qualification deployment: KONTROL_LAUNCHER=systemd forces the
+// production state profile; KONTROL_CONFIG_DIR redirects config resolution)
+// override fixture values through the {...process.env} spreads below and
+// break otherwise-valid fixtures. Scrub them once; each fixture then re-adds
+// exactly the variables it needs.
+const ambientEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !key.startsWith("KONTROL_")),
+);
+
 const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
   version: string;
 };
@@ -155,7 +166,7 @@ assert.match(
 for (const flag of ["-v", "--version"]) {
   const output = execFileSync("node", ["--import", "tsx", "src/cli.ts", flag], {
     encoding: "utf8",
-    env: { ...process.env, KONTROL_CONFIG_DIR: "/tmp/kontrol-cli-version-test" },
+    env: { ...ambientEnv, KONTROL_CONFIG_DIR: "/tmp/kontrol-cli-version-test" },
   }).trim();
 
   assert.equal(output, packageJson.version);
@@ -172,7 +183,7 @@ for (const flag of ["-v", "--version"]) {
       cwd: repositoryRoot,
       encoding: "utf8",
       env: {
-        ...process.env,
+        ...ambientEnv,
         KONTROL_CONFIG_DIR: "/tmp/kontrol-cli-doctor-test",
         // Force a deterministic FAIL: missing required owner token under the
         // default oauth mode (no config file in the temp dir).
@@ -358,7 +369,7 @@ for (const flag of ["-v", "--version"]) {
     cwd: repositoryRoot,
     encoding: "utf8",
     env: {
-      ...process.env,
+      ...ambientEnv,
       KONTROL_CONFIG_DIR: "/tmp/kontrol-cli-gc-config",
       KONTROL_STATE_DIR: stateDir,
       KONTROL_OAUTH_OWNER_TOKEN: "cli-gc-test-owner-token-that-is-long-enough",
@@ -410,7 +421,7 @@ for (const flag of ["-v", "--version"]) {
   const seed = spawnSync(process.execPath, ["--import", "tsx", "--eval", dbScript, "dbseed"], { cwd: repositoryRoot, encoding: "utf8" });
   assert.equal(seed.status, 0, `review-loop db seed must succeed; stderr: ${seed.stderr}`);
   const cliEnv = {
-    ...process.env,
+    ...ambientEnv,
     KONTROL_CONFIG_DIR: join(stateDir, "config"),
     KONTROL_STATE_DIR: stateDir,
     KONTROL_OAUTH_OWNER_TOKEN: "cli-review-loop-owner-token-long-enough",
@@ -527,7 +538,7 @@ for (const flag of ["-v", "--version"]) {
   const { join } = await import("node:path");
   const { createServer } = await import("node:http");
   const configDir = mkdtempSync(join(tmpdir(), "kontrol-cli-agent-"));
-  const cliEnv = { ...process.env, KONTROL_CONFIG_DIR: configDir };
+  const cliEnv = { ...ambientEnv, KONTROL_CONFIG_DIR: configDir };
   const runCli = (...args: string[]) => spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", ...args], { cwd: repositoryRoot, encoding: "utf8", env: cliEnv });
 
   const empty = runCli("agent", "list");
@@ -629,7 +640,7 @@ for (const flag of ["-v", "--version"]) {
       cwd: repositoryRoot,
       encoding: "utf8",
       env: {
-        ...process.env,
+        ...ambientEnv,
         KONTROL_CONFIG_DIR: "/tmp/kontrol-cli-ingress-test",
         KONTROL_OAUTH_OWNER_TOKEN: "cli-ingress-owner-token-that-is-long-enough",
         KONTROL_ALLOWED_ROOTS: process.cwd(),
@@ -745,7 +756,7 @@ for (const flag of ["-v", "--version"]) {
         cwd: process.cwd(),
         encoding: "utf8",
         env: {
-          ...process.env,
+          ...ambientEnv,
           KONTROL_AUTH_MODE: "oauth",
           KONTROL_OAUTH_OWNER_TOKEN: "test-owner-token-0123456789abcdef",
           KONTROL_PUBLIC_BASE_URL: "https://example.test",
