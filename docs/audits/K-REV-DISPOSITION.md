@@ -25,11 +25,26 @@ Round 4 directive findings and dispositions. Prior rounds' tables below.
    receipt could not be paired with a qualifying deployment-uptime subject, and
    its source SHA was superseded by the Round 4 gate fixes. Preserved
    (pre-stop copy + post-stop receipt) as diagnostic evidence only.
-2. Two fresh corrective commits this round:
-   `e76147f7` (gate: bind uptime receipt to soak subject/generation/instance),
-   `d8d8db74` (beta-gate: require declared subject), `8948c4ac` (qualifier:
-   isolated deployment profiles).
-3. Production remains HOLD; no promotion, restart, or production credential
+2. Corrective commits this round: subject/generation binding in
+   `beta-gate-final.mjs` + `beta-gate.mjs`; isolated deployment profiles in the
+   uptime qualifier; and a **test-isolation defect class** found and fixed at
+   four levels — `scripts/failure-injection-qualification.test.mjs`,
+   `src/cli.test.ts`, `src/service.test.ts` (ambient `KONTROL_*` scrubbing) and
+   `scripts/run-runtime-tests.mjs` + `src/webui-catalog-discovery.test.ts`
+   (hermetic runner; pinned deployment context). Ambient variables leaked from
+   a qualification-deployment session (`KONTROL_ARTIFACT_PATH`,
+   `KONTROL_LAUNCHER=systemd`, `KONTROL_TUNNEL_REVIEWER_SECRET`,
+   `KONTROL_CONFIG_DIR`) were changing fixture path/identity resolution.
+3. **Branch-topology incident (disclosed, recovered):** an earlier detached-HEAD
+   gate commit and the soak's eight-commit line (`8a678d2f` policy
+   ownership-gate subject comparison … `fe3e1cb4`) were not ancestors of the
+   working branch after a branch-recreation error. Detection: the
+   native-surface round-trip fixture failed at HEAD and passed at `fe3e1cb4`
+   with identical `src/` — the checkout was silently missing the
+   ownership-gate fix. Recovery: `git rebase --onto fe3e1cb4 e40f289a` plus
+   cherry-pick of the orphaned gate commit (`3df1c084`). Full runtime chain
+   re-run on the restored line.
+4. Production remains HOLD; no promotion, restart, or production credential
    operation performed.
 
 ### Round 4 residual risks / outstanding
