@@ -14,6 +14,16 @@ import { LATEST_SCHEMA_VERSION } from "./db/migrations.js";
 import { probeTunnelChannel, readServiceBuild, recoverTunnel, renderKontrolTargetUnit, renderServiceComponentUnit, renderUserServiceUnit, requireTunnelReviewerWiring, runServiceCommand, servicePaths, waitForCoreReady, withTunnelReviewerAuth } from "./service.js";
 import { writeKontrolAuth, writeKontrolConfig } from "./user-config.js";
 
+// Test isolation: fixtures must resolve credentials/config from the values
+// they set explicitly. Ambient KONTROL_* variables (e.g. a session inside a
+// qualification deployment leaks KONTROL_TUNNEL_REVIEWER_SECRET, which
+// resolveTunnelReviewerCredential prefers over the fixture's legacy
+// credential) would override fixture values through the {...process.env}
+// spreads. Scrub them once.
+const ambientEnv: NodeJS.ProcessEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !key.startsWith("KONTROL_")),
+);
+
 // Seal a fixture artifact with its real content identity (tree hash over
 // every file except build-meta.json) so install-time verification passes.
 function sealFixtureArtifact(path: string, buildId: string, schemaVersion: number, extra: Record<string, unknown> = {}): void {
@@ -93,7 +103,7 @@ try {
   writeArtifact(artifactB, "build-b", "bbbbbbbbbbbbbbbb", LATEST_SCHEMA_VERSION + 1);
 
   const env = {
-    ...process.env,
+    ...ambientEnv,
     XDG_CONFIG_HOME: join(lifecycleRoot, "config home"),
     KONTROL_SERVICE_DATA_DIR: join(lifecycleRoot, "service data"),
     KONTROL_STATE_DIR: join(lifecycleRoot, "database state"),
@@ -222,7 +232,7 @@ try {
   try {
     const configHome = join(componentRoot, "config home");
     const env = {
-      ...process.env,
+      ...ambientEnv,
       XDG_CONFIG_HOME: configHome,
       KONTROL_SERVICE_DATA_DIR: join(componentRoot, "service data"),
       KONTROL_STATE_DIR: join(componentRoot, "database state"),
@@ -371,7 +381,7 @@ try {
   const wiringRoot = mkdtempSync(join(tmpdir(), "kontrol-service-wiring-"));
   try {
     const baseEnv = {
-      ...process.env,
+      ...ambientEnv,
       XDG_CONFIG_HOME: join(wiringRoot, "config home"),
       KONTROL_SERVICE_DATA_DIR: join(wiringRoot, "service data"),
       KONTROL_STATE_DIR: join(wiringRoot, "database state"),
@@ -466,7 +476,7 @@ try {
       }
     };
     const gateEnv = (tag: string): NodeJS.ProcessEnv => ({
-      ...process.env,
+      ...ambientEnv,
       XDG_CONFIG_HOME: join(gateRoot, tag, "config home"),
       KONTROL_SERVICE_DATA_DIR: join(gateRoot, tag, "service data"),
       KONTROL_STATE_DIR: join(gateRoot, tag, "database state"),
