@@ -36,6 +36,8 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateCombinedQualificationReceipt } from "./lib/release-evidence-contract.mjs";
+import { verifyReleaseArtifact } from "./lib/release-retention.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const fail = (message) => {
@@ -90,19 +92,26 @@ if (command === "create") {
   } catch (error) {
     fail(`receipt unreadable: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (receipt.qualified !== true || receipt.stage !== "combined") {
-    fail(`receipt is not a qualified combined qualification (qualified=${receipt.qualified}, stage=${receipt.stage ?? "missing"})`);
+  const receiptCheck = validateCombinedQualificationReceipt(receipt);
+  if (!receiptCheck.valid) {
+    fail(`receipt is not a valid qualified combined qualification: ${receiptCheck.reasons.join("; ")}`);
   }
-  const buildId = receipt.candidate?.buildId;
+  const buildId = receipt.candidate.buildId;
   const artifactPath = receipt.candidate?.artifactPath ? resolve(root, receipt.candidate.artifactPath) : undefined;
-  if (!buildId || !/^[A-Za-z0-9._-]+$/.test(buildId)) fail(`receipt candidate has no usable buildId: ${String(buildId)}`);
   if (!artifactPath || !existsSync(join(artifactPath, "build-meta.json"))) {
     fail(`receipt names candidate ${buildId} at ${artifactPath ?? "nowhere"}, which does not exist. The soak-qualified artifact must be bundled unmodified.`);
   }
   const metadata = JSON.parse(readFileSync(join(artifactPath, "build-meta.json"), "utf8"));
   if (metadata.buildId !== buildId) fail(`candidate build-meta buildId ${metadata.buildId} != receipt buildId ${buildId}`);
-  if (receipt.candidate?.metadata?.contentSha256 && metadata.contentSha256 !== receipt.candidate.metadata.contentSha256) {
-    fail("candidate contentSha256 changed since qualification");
+  if (!metadata.contentSha256 || metadata.contentSha256 !== receipt.candidate.metadata.contentSha256) {
+    fail("candidate contentSha256 is missing or changed since qualification");
+  }
+  if (!metadata.gitSha || metadata.gitSha !== receipt.candidate.sourceGitSha) {
+    fail("candidate gitSha is missing or does not match receipt sourceGitSha");
+  }
+  const artifactVerify = verifyReleaseArtifact(artifactPath);
+  if (!artifactVerify.ok || artifactVerify.contentSha256 !== metadata.contentSha256) {
+    fail(`candidate artifact bytes failed verification: ${artifactVerify.reason ?? "contentSha256 mismatch"}`);
   }
 
   mkdirSync(outDir, { recursive: true });
@@ -115,10 +124,11 @@ if (command === "create") {
 
   const manifest = {
     kind: "kontrol-qualification-bundle",
-    bundleVersion: 1,
+    bundleVersion: 2,
     buildId,
-    sourceGitSha: metadata.gitSha ?? receipt.candidate?.sourceGitSha,
+    sourceGitSha: metadata.gitSha,
     candidateContentSha256: metadata.contentSha256,
+    operationalReceiptsSha256: receipt.operationalReceipts.contentSha256,
     files: digestTree(bundleDir),
   };
   writeFileSync(join(bundleDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
@@ -181,24 +191,41 @@ if (command === "verify") {
   if (changed.length > 0) fail(`bundle contents modified after signing: ${changed.join(", ")}`);
   if (unexpected.length > 0) fail(`bundle contains unplanted files: ${unexpected.join(", ")}`);
 
-  // Receipt identity inside the bundle.
+  // Receipt identity and full release evidence contract inside the bundle.
   const receiptPath = join(bundleDir, "beta-qualification.json");
   const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
-  if (receipt.qualified !== true || receipt.stage !== "combined") {
-    fail(`bundled receipt is not a qualified combined qualification (qualified=${receipt.qualified}, stage=${receipt.stage ?? "missing"})`);
+  const receiptCheck = validateCombinedQualificationReceipt(receipt, {
+    ...(expectBuildId ? { expectedBuildId: expectBuildId } : {}),
+    ...(expectSourceSha ? { expectedSourceSha: expectSourceSha } : {}),
+  });
+  if (!receiptCheck.valid) {
+    fail(`bundled receipt failed release evidence contract: ${receiptCheck.reasons.join("; ")}`);
   }
-  const receiptBuildId = receipt.candidate?.buildId;
+  const receiptBuildId = receipt.candidate.buildId;
   if (manifest.buildId !== receiptBuildId) fail(`manifest buildId ${manifest.buildId} != receipt buildId ${receiptBuildId}`);
   if (expectBuildId && receiptBuildId !== expectBuildId) {
     fail(`bundled qualification is for ${receiptBuildId}, not the requested ${expectBuildId}`);
   }
+  if (!manifest.sourceGitSha || manifest.sourceGitSha !== receipt.candidate.sourceGitSha) {
+    fail("bundle manifest sourceGitSha is missing or does not match receipt sourceGitSha");
+  }
+  if (!manifest.candidateContentSha256 || manifest.candidateContentSha256 !== receipt.candidate.metadata.contentSha256) {
+    fail("bundle manifest candidateContentSha256 is missing or does not match receipt metadata");
+  }
   const metadata = JSON.parse(readFileSync(join(bundleDir, "candidate", "build-meta.json"), "utf8"));
   if (metadata.buildId !== receiptBuildId) fail(`candidate buildId ${metadata.buildId} != receipt ${receiptBuildId}`);
-  if (manifest.candidateContentSha256 && metadata.contentSha256 !== manifest.candidateContentSha256) {
-    fail("candidate contentSha256 does not match the bundle manifest");
+  if (!metadata.contentSha256 || metadata.contentSha256 !== manifest.candidateContentSha256) {
+    fail("candidate contentSha256 is missing or does not match the bundle manifest");
   }
-  if (expectSourceSha && manifest.sourceGitSha && manifest.sourceGitSha !== expectSourceSha) {
+  if (!metadata.gitSha || metadata.gitSha !== manifest.sourceGitSha) {
+    fail("candidate gitSha is missing or does not match the bundle manifest");
+  }
+  if (expectSourceSha && manifest.sourceGitSha !== expectSourceSha) {
     fail(`bundle candidate was built from ${String(manifest.sourceGitSha).slice(0, 12)}, expected ${expectSourceSha.slice(0, 12)}`);
+  }
+  const artifactVerify = verifyReleaseArtifact(join(bundleDir, "candidate"));
+  if (!artifactVerify.ok || artifactVerify.contentSha256 !== metadata.contentSha256) {
+    fail(`bundled candidate bytes failed verification: ${artifactVerify.reason ?? "contentSha256 mismatch"}`);
   }
 
   // Full release-local validation of the bundled candidate tree.

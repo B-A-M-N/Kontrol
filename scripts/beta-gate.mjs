@@ -11,6 +11,8 @@ import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { MINIMUM_DEPLOYMENT_UPTIME_MS, validateBetaDeploymentUptimeReceipt, validateBetaFaultMatrix } from "./beta-soak-contract.mjs";
 import { validateBetaExternalCatalogReceipt } from "./beta-external-catalog-contract.mjs";
+import { validateOperationalReceiptReport } from "./lib/operational-receipt-contract.mjs";
+import { RELEASE_RECEIPT_VERSION } from "./lib/release-evidence-contract.mjs";
 import { testHarnessEnvironment } from "./lib/tool-environment.mjs";
 import { runQualificationProcess } from "./lib/qualification-process.mjs";
 import { evaluateCandidateIdentity, evaluateGateVerdict, evaluateSoakEvidence } from "./lib/qualification-evaluator.mjs";
@@ -32,14 +34,20 @@ const minimumDeploymentUptimeHours = MINIMUM_DEPLOYMENT_UPTIME_MS / 3_600_000;
 const startedAt = new Date().toISOString();
 const receipt = {
   kind: "kontrol-beta-qualification",
+  receiptVersion: RELEASE_RECEIPT_VERSION,
   stage: codeOnly ? "code" : "combined",
   status: "running",
   qualified: false,
+  codeQualified: false,
+  releaseQualified: false,
+  deploymentQualified: false,
+  promotionEligible: false,
   policy: {
     cleanCheckoutRequired: true,
     allowDirtyRequested: allowDirty,
     minimumDeploymentUptimeHours,
     matchingDeploymentUptimeReceiptRequired: !codeOnly,
+    operationalReceiptsRequired: !codeOnly,
   },
   startedAt,
   phases: [],
@@ -300,8 +308,14 @@ await runEvidencePhase(
 
 // Later phases remain independent so the receipt identifies whether a failure
 // is runtime, packaging, candidate boot, or recovery behavior.
-await runPhase("runtime-suite", "npm", ["run", "test:runtime"]);
-await runPhase("package-install", "npm", ["run", "test:package"]);
+// K-REV-044: enforce canonical suite selection under the release gate so
+// diagnostic filters (KONTROL_TEST_ONLY_ID / substituted manifest) are refused.
+await runPhase("runtime-suite", "npm", ["run", "test:runtime"], {
+  KONTROL_CANONICAL_QUALIFICATION: "1",
+});
+await runPhase("package-install", "npm", ["run", "test:package"], {
+  KONTROL_CANONICAL_QUALIFICATION: "1",
+});
 // P1-D: installed-product-uat runs after the immutable candidate build and
 // exercises that exact artifact via --candidate. See below.
 
@@ -368,15 +382,36 @@ if (!codeOnly) {
   try {
     operationalReport = JSON.parse(readFileSync(operationalReceiptReportPath, "utf8"));
   } catch {
-    operationalReport = { status: "missing" };
+    operationalReport = undefined;
   }
-  receipt.operationalReceipts = operationalReport;
+  const operationalCheck = validateOperationalReceiptReport(operationalReport, {
+    candidateBuildId: receipt.candidate?.buildId,
+    expectedToolSurfaceVersion: expectedToolSurface,
+    expectedWorkspaceAppBuildId: receipt.candidate?.metadata?.workspaceAppBuildId,
+    expectedDeploymentProfile: process.env.KONTROL_DEPLOYMENT_PROFILE || undefined,
+    expectedRequiredCapabilities: process.env.KONTROL_REQUIRED_CAPABILITIES
+      ? process.env.KONTROL_REQUIRED_CAPABILITIES.split(",").map((k) => k.trim()).filter(Boolean)
+      : undefined,
+    requireAgentMessageReceipt: process.env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
+  });
+  const operationalQualified = operationalPass && operationalCheck.valid;
+  receipt.operationalReceipts = operationalReport
+    ? {
+      path: operationalReceiptReportPath,
+      ...operationalReport,
+      ...operationalCheck,
+      valid: operationalQualified,
+    }
+    : { path: operationalReceiptReportPath, status: "missing", valid: false, reasons: operationalCheck.reasons };
   receipt.phases.push({
     id: "operational-receipts-evidence",
     command: `read ${operationalReceiptReportPath}`,
-    status: operationalPass && operationalReport.qualified === true ? "passed" : "failed",
-    qualified: operationalPass && operationalReport.qualified === true,
-    results: operationalReport.results,
+    status: operationalQualified ? "passed" : "failed",
+    qualified: operationalQualified,
+    valid: operationalQualified,
+    reasons: operationalCheck.reasons,
+    contentSha256: operationalCheck.contentSha256,
+    results: operationalReport?.results,
     finishedAt: new Date().toISOString(),
   });
   persist();
@@ -466,6 +501,7 @@ if (!codeOnly) {
     sourceSha: receipt.source.started.gitSha,
     contentSha256: receipt.candidate?.metadata?.contentSha256,
     minimumCheckedAt: soak?.finishedAt,
+    requireSubjectBinding: true,
     // K-REV-030: subject + generation equality. The soak's declared
     // deployment subject (service, state directory) and the runtime
     // generation it observed must equal the uptime receipt's.
@@ -543,25 +579,27 @@ const verdict = evaluateGateVerdict({
   cleanAtEnd: receipt.source.cleanAtEnd,
 });
 receipt.codeQualified = verdict.codeQualified;
+receipt.releaseQualified = verdict.releaseQualified;
+receipt.deploymentQualified = verdict.deploymentQualified;
+receipt.promotionEligible = verdict.promotionEligible;
 receipt.qualified = verdict.qualified;
 receipt.status = verdict.status;
 if (!codeOnly) {
   receipt.checks = {
     ...(receipt.checks ?? {}),
     externalCatalogFresh: receipt.externalCatalog?.valid === true,
+    operationalReceiptsQualified: receipt.operationalReceipts?.valid === true,
   };
 }
 receipt.policy.cleanCheckout = cleanPass && receipt.source.cleanAtEnd;
 receipt.policy.continuitySoakRequired = !codeOnly;
 receipt.policy.deploymentUptimeRequired = !codeOnly;
 receipt.policy.externalCatalogRequired = !codeOnly;
+receipt.policy.operationalReceiptsRequired = !codeOnly;
 persist();
-const resultLabel = receipt.qualified
-  ? "QUALIFIED"
-  : receipt.codeQualified
-    ? (codeOnly ? "CODE QUALIFIED; DEPLOYMENT EVIDENCE REQUIRED" : "CODE QUALIFIED; UPTIME, CONTINUITY, OR EXTERNAL CATALOG EVIDENCE REQUIRED")
-    : "NOT QUALIFIED";
+const resultLabel = verdict.resultLabel;
 console.log(`\n[beta-gate] ${resultLabel}`);
 console.log(`[beta-gate] receipt=${receiptPath}`);
 releaseControllerLease({ leasePath, runId: gateRunId, readFileSync, rmSync });
-if (!receipt.qualified) process.exitCode = 1;
+const gateSucceeded = codeOnly ? receipt.codeQualified : receipt.releaseQualified;
+if (!gateSucceeded) process.exitCode = 1;

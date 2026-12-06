@@ -36,21 +36,35 @@ const passPhases = [
   { id: "continuity-soak-evidence", status: "passed" },
   { id: "deployment-uptime-evidence", status: "passed" },
   { id: "external-host-catalog-evidence", status: "passed" },
+  { id: "operational-receipts-evidence", status: "passed" },
 ];
 
 function passingSoak(buildId = "b1") {
   const assertions = Object.fromEntries(REQUIRED_BETA_SOAK_ASSERTIONS.map((key) => [key, true]));
+  const supervisor = {
+    coreRestarts: 0,
+    totalRestartCount: 0,
+    tunnelRestarts: 0,
+    adapterRestarts: 0,
+    totalRestartFailures: 0,
+  };
   return {
     status: "passed",
     startedAt: "2026-10-31T00:00:00.000Z",
     finishedAt: "2026-10-31T01:00:00.000Z",
+    requestedHours: 1,
+    iterations: 100,
+    successes: 100,
+    failures: 0,
     expectedBuildId: buildId,
     // K-REV-029: a release soak records its exact-build admission decision.
     soakAdmission: { admitted: true, mode: "release", releaseIneligible: false, reason: "exact-build mission prerequisite satisfied" },
     snapshots: {
-      started: { buildId, gitSha: "sha" },
-      finished: { buildId, gitSha: "sha", gitDirty: 0 },
+      started: { buildId, gitSha: "sha", generationId: "gen-1", instanceId: "srv-1", supervisor },
+      finished: { buildId, gitSha: "sha", gitDirty: 0, generationId: "gen-1", instanceId: "srv-1", supervisor },
     },
+    observedGenerationIds: ["gen-1"],
+    observedInstanceIds: ["srv-1"],
     assertions,
   };
 }
@@ -148,16 +162,36 @@ function passingSoak(buildId = "b1") {
   console.log("qualification-evaluator.test: code/soak verdicts stay distinct — ok");
 }
 
-// 7. codeOnly gate: soak is vacuously satisfied but code rules still apply.
+// 7. K-REV-042: codeOnly gate produces code_qualified with releaseQualified=false,
+// deploymentQualified=false, promotionEligible=false, qualified=false.
 {
   const verdict = evaluateGateVerdict({
     phases: [{ id: "runtime-suite", status: "passed" }], codeOnly: true, cleanPass: true,
     candidateIdentityPass: true, identityStable: true, dirtySetStable: true, cleanAtEnd: true,
   });
-  assert.equal(verdict.soakQualified, true);
-  assert.equal(verdict.qualified, true);
-  assert.equal(verdict.status, "qualified");
-  console.log("qualification-evaluator.test: code-only gate — ok");
+  assert.equal(verdict.stage, "code");
+  assert.equal(verdict.status, "code_qualified");
+  assert.equal(verdict.codeQualified, true);
+  assert.equal(verdict.releaseQualified, false);
+  assert.equal(verdict.deploymentQualified, false);
+  assert.equal(verdict.promotionEligible, false);
+  assert.equal(verdict.qualified, false);
+  console.log("qualification-evaluator.test: code-only gate semantics (K-REV-042) — ok");
+}
+
+// 8. K-REV-038: missing or failing operational-receipts-evidence blocks combined qualification.
+{
+  const phases = passPhases.map((phase) => (
+    phase.id === "operational-receipts-evidence" ? { ...phase, status: "failed" } : phase
+  ));
+  const verdict = evaluateGateVerdict({
+    phases, codeOnly: false, cleanPass: true,
+    candidateIdentityPass: true, identityStable: true, dirtySetStable: true, cleanAtEnd: true,
+  });
+  assert.equal(verdict.codeQualified, true);
+  assert.equal(verdict.releaseQualified, false);
+  assert.equal(verdict.qualified, false);
+  console.log("qualification-evaluator.test: operational receipts required for combined verdict — ok");
 }
 
 console.log("qualification-evaluator.test: ALL CHECKS PASSED");

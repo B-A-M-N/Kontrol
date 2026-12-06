@@ -13,27 +13,37 @@ import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runQualificationProcess } from "./lib/qualification-process.mjs";
+import { assertCanonicalTestSelection, buildTestRunnerEnvironment } from "./lib/tool-environment.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const defaultManifestPath = join(root, "scripts", "test-suites.json");
 
-// Test isolation: suites must be hermetic. Ambient KONTROL_* variables (a
-// session inside a qualification deployment leaks KONTROL_ARTIFACT_PATH,
-// KONTROL_LAUNCHER, KONTROL_TUNNEL_REVIEWER_SECRET, KONTROL_CONFIG_DIR, ...)
-// change identity/path resolution inside fixtures that inherit process.env.
-// Scrub them once here, but KEEP the runner's own KONTROL_TEST_* /
-// KONTROL_UI_* / KONTROL_BETA_RUN_ID control surface — those select what
-// runs, never what a fixture resolves. Every suite passes its own explicit
-// environment.
-const runnerControlKeys = /^(KONTROL_TEST_|KONTROL_UI_|KONTROL_BETA_RUN_ID)/;
-const isolatedEnv = Object.fromEntries(
-  Object.entries(process.env).filter(
-    ([key]) => !key.startsWith("KONTROL_") || runnerControlKeys.test(key),
-  ),
-);
+// K-REV-044: consolidated hermetic test-runner environment via the explicit
+// allowlist authority. Broad KONTROL_TEST_* / KONTROL_UI_* prefixes are no
+// longer forwarded blindly.
+const isolatedEnv = buildTestRunnerEnvironment(process.env, {
+  controlKeys: [
+    "npm_execpath",
+    "KONTROL_BETA_RUN_ID",
+    "KONTROL_CANONICAL_QUALIFICATION",
+    "KONTROL_TEST_MANIFEST",
+    "KONTROL_TEST_ONLY_ID",
+    "KONTROL_TEST_SUITE",
+    "KONTROL_UI_TEST_CANDIDATE_DIR",
+    "KONTROL_UI_SCREENSHOT_DIR",
+    "KONTROL_UI_SCREENSHOT_LABEL",
+  ],
+});
 
-const manifestPath = isolatedEnv.KONTROL_TEST_MANIFEST ?? join(root, "scripts", "test-suites.json");
+const manifestPath = isolatedEnv.KONTROL_TEST_MANIFEST ? resolve(isolatedEnv.KONTROL_TEST_MANIFEST) : defaultManifestPath;
 const onlyId = isolatedEnv.KONTROL_TEST_ONLY_ID ?? null;
 const runId = isolatedEnv.KONTROL_BETA_RUN_ID ?? `integration-${Date.now().toString(36)}`;
+assertCanonicalTestSelection({
+  env: isolatedEnv,
+  manifestPath,
+  defaultManifestPath,
+  onlyId,
+});
 // Each runner owns its suite slice of the manifest; the UI runner consumes
 // suite "ui" the same way. Running another suite's entries here would
 // duplicate coverage and misattribute the failure domain.

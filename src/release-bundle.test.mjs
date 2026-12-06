@@ -112,26 +112,96 @@ const receiptDir = join(tmp, "receipt");
 mkdirSync(receiptDir, { recursive: true });
 const receiptPath = join(receiptDir, "beta-qualification.json");
 const metadata = JSON.parse(readFileSync(join(candidateSource, "build-meta.json"), "utf8"));
+const fullCombinedChecks = {
+  codeReceiptPresent: true,
+  codeQualified: true,
+  faultMatrixQualified: true,
+  supervisedMissionLoopQualified: true,
+  candidateIdentity: true,
+  artifactBytesVerified: true,
+  sourceUnchanged: true,
+  soakWindowValid: true,
+  soakIdentity: true,
+  soakAssertionsPass: true,
+  deploymentUptimeQualified: true,
+  externalCatalogFresh: true,
+  operationalReceiptsQualified: true,
+};
 writeFileSync(receiptPath, `${JSON.stringify({
   kind: "kontrol-beta-qualification",
+  receiptVersion: 2,
   stage: "combined",
   status: "qualified",
   qualified: true,
+  codeQualified: true,
+  deploymentQualified: true,
+  releaseQualified: true,
+  promotionEligible: true,
   createdAt: new Date().toISOString(),
   candidate: {
     buildId,
+    sourceGitSha: metadata.gitSha,
+    contentSha256: metadata.contentSha256,
     artifactPath: relative(root, candidateSource),
-    metadata,
+    metadata: { ...metadata, gitDirty: 0 },
   },
+  source: {
+    unchanged: true,
+    final: { gitSha: metadata.gitSha, dirtyPaths: [] },
+  },
+  soak: {
+    status: "passed",
+    expectedBuildId: buildId,
+    windowValid: true,
+    identity: true,
+    assertionsPass: true,
+    started: { generationId: "gen-bundle-1", instanceId: "srv-bundle-1" },
+    finished: { generationId: "gen-bundle-1", instanceId: "srv-bundle-1" },
+  },
+  deploymentUptime: {
+    valid: true,
+    qualified: true,
+    deployment: {
+      buildId,
+      sourceSha: metadata.gitSha,
+      contentSha256: metadata.contentSha256,
+      generationId: "gen-bundle-1",
+      instanceId: "srv-bundle-1",
+    },
+  },
+  externalCatalog: {
+    freshForDeployedCandidate: true,
+    expectedBuildId: buildId,
+  },
+  operationalReceipts: {
+    valid: true,
+    qualified: true,
+    buildId,
+    contentSha256: "a".repeat(64),
+  },
+  checks: fullCombinedChecks,
 }, null, 2)}\n`);
 
-// ── 1. create refuses an unqualified receipt ──
+// ── 1. create refuses an unqualified or incomplete receipt (K-REV-039) ──
 {
   const badReceipt = join(tmp, "bad-receipt.json");
   writeFileSync(badReceipt, JSON.stringify({ qualified: false, stage: "combined" }));
   const refused = runScript("release-bundle.mjs", ["create", "--receipt", badReceipt, "--out", join(tmp, "out1")]);
   assert.equal(refused.status, 1, "create must refuse an unqualified receipt");
-  assert.match(refused.stderr, /not a qualified combined qualification/);
+  assert.match(refused.stderr, /not a valid qualified combined qualification/);
+
+  // Self-declared qualified: true without full evidence contract must be refused.
+  const selfDeclared = join(tmp, "self-declared-receipt.json");
+  writeFileSync(selfDeclared, JSON.stringify({
+    kind: "kontrol-beta-qualification",
+    stage: "combined",
+    status: "qualified",
+    qualified: true,
+    candidate: { buildId, artifactPath: relative(root, candidateSource), metadata },
+  }));
+  const refusedSelf = runScript("release-bundle.mjs", ["create", "--receipt", selfDeclared, "--out", join(tmp, "out2")]);
+  assert.equal(refusedSelf.status, 1, "create must refuse self-declared qualified=true without v2 evidence contract");
+  assert.match(refusedSelf.stderr, /unsupported receiptVersion|checks object is missing/);
 }
 
 // ── 2. create + verify round-trip ──
@@ -187,7 +257,7 @@ const outDir = join(tmp, "out");
   // (c) wrong expected buildId
   const wrongId = runScript("release-bundle.mjs", ["verify", "--bundle", tarball, "--expect-build-id", "notthebuildid"]);
   assert.equal(wrongId.status, 1, "verify must reject a wrong expected buildId");
-  assert.match(wrongId.stderr, /not the requested/);
+  assert.match(wrongId.stderr, /not the requested|does not match expected notthebuildid/);
 
   // (d) wrong expected source SHA
   const wrongSha = runScript("release-bundle.mjs", [
@@ -195,7 +265,7 @@ const outDir = join(tmp, "out");
     "--expect-source-sha", "0000000000000000000000000000000000000000",
   ]);
   assert.equal(wrongSha.status, 1, "verify must reject a wrong expected source SHA");
-  assert.match(wrongSha.stderr, /expected 0{12}/);
+  assert.match(wrongSha.stderr, /expected 0{12}|does not match expected 0{40}/);
 
   // (e) missing manifest
   const strippedDir = join(tmp, "stripped");

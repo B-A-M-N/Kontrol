@@ -2,35 +2,39 @@
 // Run the runtime test chain with a temporary built Workspace App. Several
 // server tests load the app during module initialization, but test setup must
 // not create an incomplete dist/ projection in the user's checkout.
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runQualificationProcess } from "./lib/qualification-process.mjs";
+import { buildTestRunnerEnvironment } from "./lib/tool-environment.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const artifactDirectory = mkdtempSync(join(tmpdir(), "kontrol-runtime-ui-"));
 const npmExecPath = process.env.npm_execpath;
+const runId = process.env.KONTROL_BETA_RUN_ID ?? `runtime-${Date.now().toString(36)}`;
 
 if (!npmExecPath) {
   rmSync(artifactDirectory, { recursive: true, force: true });
   throw new Error("test:runtime must be invoked through npm");
 }
 
-const env = {
-  // Test isolation: the runtime chain must be hermetic. Ambient KONTROL_*
-  // variables (a session inside a qualification deployment leaks
-  // KONTROL_ARTIFACT_PATH, KONTROL_LAUNCHER, KONTROL_TUNNEL_REVIEWER_SECRET,
-  // KONTROL_CONFIG_DIR, ...) change path/identity resolution inside fixtures
-  // that spread process.env. Scrub them at the runner; suites and fixtures
-  // re-add exactly the variables they need (adapter steps below re-set
-  // KONTROL_ARTIFACT_PATH to the compiled artifact).
-  ...Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !key.startsWith("KONTROL_")),
-  ),
-  KONTROL_BUILD_OUTPUT_DIR: artifactDirectory,
-  KONTROL_WORKSPACE_APP_HTML_PATH: join(artifactDirectory, "ui", "workspace-app.html"),
-};
+// K-REV-044: consolidated hermetic test-runner environment via the shared
+// allowlist authority in scripts/lib/tool-environment.mjs.
+const env = buildTestRunnerEnvironment(process.env, {
+  controlKeys: [
+    "npm_execpath",
+    "KONTROL_BETA_RUN_ID",
+    "KONTROL_CANONICAL_QUALIFICATION",
+    "KONTROL_UI_SCREENSHOT_DIR",
+    "KONTROL_UI_SCREENSHOT_LABEL",
+  ],
+  overrides: {
+    KONTROL_BUILD_OUTPUT_DIR: artifactDirectory,
+    KONTROL_WORKSPACE_APP_HTML_PATH: join(artifactDirectory, "ui", "workspace-app.html"),
+  },
+});
 
 function compileRuntimeArtifact() {
   const result = spawnSync(process.execPath, [
@@ -101,69 +105,35 @@ function suiteTimeoutMs(script) {
   return suiteTimeoutsMs[script] ?? 30 * 60_000;
 }
 
-function killProcessGroup(child, signal) {
-  // The child is spawned detached, so negative-pid signaling reaches the npm
-  // wrapper and every descendant it spawned — not just the wrapper alone.
-  try {
-    process.kill(-child.pid, signal);
-  } catch (error) {
-    if (error?.code !== "ESRCH") throw error;
-  }
-}
-
 async function run(script) {
-  // This runner invokes only the repository's fixed npm test scripts.
+  // This runner invokes only the repository's fixed npm test scripts through
+  // the shared cleanup-verifying qualification executor (K-REV-044).
   if (artifactSteps.has(script) && !artifactCompiled) {
     compileRuntimeArtifact();
     artifactCompiled = true;
   }
   const timeoutMs = suiteTimeoutMs(script);
-  const startedAt = Date.now();
-  const elapsedMs = () => Date.now() - startedAt;
   const childEnv = artifactSteps.has(script)
     ? { ...env, KONTROL_ARTIFACT_PATH: artifactDirectory }
     : env;
-  const child = spawn(process.execPath, [npmExecPath, "run", script], {
+  const receipt = await runQualificationProcess({
+    runId,
+    phaseId: script,
+    command: process.execPath,
+    args: [npmExecPath, "run", script],
     cwd: root,
     env: childEnv,
-    stdio: "inherit",
-    detached: true,
+    deadlineMs: timeoutMs,
+    streamOutput: true,
   });
-  const outcome = await new Promise((resolve) => {
-    const timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
-    timer.unref?.();
-    child.once("error", (error) => {
-      clearTimeout(timer);
-      resolve({ spawnError: error });
-    });
-    child.once("close", (code, signal) => {
-      clearTimeout(timer);
-      resolve({ code, signal });
-    });
-  });
-  if (outcome.spawnError) throw outcome.spawnError;
-  if (outcome.timedOut) {
-    killProcessGroup(child, "SIGTERM");
-    const exited = await new Promise((resolve) => {
-      const grace = setTimeout(() => resolve(false), TERMINATE_GRACE_MS);
-      grace.unref?.();
-      child.once("close", () => {
-        clearTimeout(grace);
-        resolve(true);
-      });
-    });
-    if (!exited) killProcessGroup(child, "SIGKILL");
+  const cleanup = receipt.cleanupVerified
+    ? "cleanup verified"
+    : `cleanup FAILED: ${receipt.cleanupFailures.join("; ")}`;
+  console.log(`[runtime] ${script}: ${receipt.status} in ${receipt.durationMs}ms (exit ${receipt.exitCode ?? "n/a"}${receipt.signal ? `/${receipt.signal}` : ""}, ${cleanup})`);
+  if (receipt.status !== "PASSED") {
     throw new Error(
-      `npm run ${script} timed out after ${timeoutMs}ms (elapsed ${elapsedMs()}ms): ` +
-      `sent SIGTERM to the process group, then ${exited ? "it exited during" : "SIGKILL after"} ` +
-      `a ${TERMINATE_GRACE_MS}ms grace period. Timeout and abnormal termination are failures ` +
-      `regardless of any assertion output above.`,
-    );
-  }
-  if (outcome.code !== 0) {
-    throw new Error(
-      `npm run ${script} failed after ${elapsedMs()}ms with ` +
-      `${outcome.signal ? `signal ${outcome.signal}` : `status ${outcome.code ?? "unknown"}`}`,
+      `npm run ${script} ${receipt.status} after ${receipt.durationMs}ms ` +
+      `(exit ${receipt.exitCode ?? "n/a"}${receipt.signal ? `/${receipt.signal}` : ""}, ${cleanup})`,
     );
   }
 }

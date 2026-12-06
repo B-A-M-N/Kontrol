@@ -117,7 +117,7 @@ function makeCheckout(name) {
   }
   // package-stage.mjs runs under the shared qualification executor; its lib
   // dependency must travel with the fixture just like the other lib modules.
-  for (const script of ["release-verify.mjs", "tool-environment.mjs", "validate-release.mjs", "qualification-process.mjs", "release-retention.mjs", "release-hash-v5.mjs"]) {
+  for (const script of ["release-verify.mjs", "release-evidence-contract.mjs", "tool-environment.mjs", "validate-release.mjs", "qualification-process.mjs", "release-retention.mjs", "release-hash-v5.mjs"]) {
     copyFileSync(join(repoRoot, "scripts", "lib", script), join(root, "scripts", "lib", script));
   }
   const packageJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
@@ -160,20 +160,86 @@ function makeCheckout(name) {
 }
 
 function receipt(head, overrides = {}) {
-  return {
+  const candidateMetaPath = overrides._candidateMetaPath;
+  const meta = candidateMetaPath && existsSync(candidateMetaPath)
+    ? JSON.parse(readFileSync(candidateMetaPath, "utf8"))
+    : { buildId: BUILD_ID, gitSha: head, contentSha256: "a".repeat(16), gitDirty: 0 };
+  const base = {
     kind: "kontrol-beta-qualification",
+    receiptVersion: 2,
     stage: "combined",
     status: "qualified",
     qualified: true,
-    checks: { externalCatalogFresh: true },
+    codeQualified: true,
+    deploymentQualified: true,
+    releaseQualified: true,
+    promotionEligible: true,
+    checks: {
+      codeReceiptPresent: true,
+      codeQualified: true,
+      faultMatrixQualified: true,
+      supervisedMissionLoopQualified: true,
+      candidateIdentity: true,
+      artifactBytesVerified: true,
+      sourceUnchanged: true,
+      soakWindowValid: true,
+      soakIdentity: true,
+      soakAssertionsPass: true,
+      deploymentUptimeQualified: true,
+      externalCatalogFresh: true,
+      operationalReceiptsQualified: true,
+    },
     createdAt: new Date().toISOString(),
     candidate: {
       buildId: BUILD_ID,
       artifactPath: join("releases", BUILD_ID),
       sourceGitSha: head,
+      contentSha256: meta.contentSha256,
+      metadata: {
+        buildId: BUILD_ID,
+        gitSha: head,
+        contentSha256: meta.contentSha256,
+        gitDirty: 0,
+      },
+    },
+    source: {
+      unchanged: true,
+      final: { gitSha: head, dirtyPaths: [] },
+    },
+    soak: {
+      status: "passed",
+      expectedBuildId: BUILD_ID,
+      windowValid: true,
+      identity: true,
+      assertionsPass: true,
+      started: { generationId: "gen-pub-1", instanceId: "srv-pub-1" },
+      finished: { generationId: "gen-pub-1", instanceId: "srv-pub-1" },
+    },
+    deploymentUptime: {
+      valid: true,
+      qualified: true,
+      deployment: {
+        buildId: BUILD_ID,
+        sourceSha: head,
+        contentSha256: meta.contentSha256,
+        generationId: "gen-pub-1",
+        instanceId: "srv-pub-1",
+      },
+    },
+    externalCatalog: {
+      freshForDeployedCandidate: true,
+      expectedBuildId: BUILD_ID,
+    },
+    operationalReceipts: {
+      valid: true,
+      qualified: true,
+      buildId: BUILD_ID,
+      contentSha256: "b".repeat(64),
     },
     ...overrides,
   };
+  delete base._candidateMetaPath;
+  return base;
 }
 
 function publishRun(checkout, args, env = {}) {
@@ -205,8 +271,9 @@ function assertRefused(result, label, pattern = /REFUSED|publication never build
 // ── fixture: qualified candidate + receipt in a clean synthetic checkout ──
 const clean = makeCheckout("clean");
 const HEAD = clean.head;
-writeCandidate(clean.root, BUILD_ID, HEAD);
-writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD))}\n`);
+const cleanCandidateDir = writeCandidate(clean.root, BUILD_ID, HEAD);
+const cleanMetaPath = join(cleanCandidateDir, "build-meta.json");
+writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { _candidateMetaPath: cleanMetaPath }))}\n`);
 
 // ── positive control: fully qualified candidate passes the gate ──
 {
@@ -230,23 +297,62 @@ writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(rec
 {
   const { root } = makeCheckout("unqualified");
   writeCandidate(root, BUILD_ID, HEAD);
-  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { qualified: false, status: "running" }))}\n`);
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { _candidateMetaPath: cleanMetaPath, qualified: false, status: "running" }))}\n`);
   assertRefused(
     publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
     "unqualified receipt",
-    /not qualified/,
+    /qualified flag is not true|receipt status is running/,
   );
 }
 
-// ── 2b. legacy or stale host-catalog receipt ──
+// ── 2b. omitted or false checks (K-REV-039) ──
 {
   const { root } = makeCheckout("missing-external-catalog");
   writeCandidate(root, BUILD_ID, HEAD);
-  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { checks: {} }))}\n`);
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { _candidateMetaPath: cleanMetaPath, checks: {} }))}\n`);
   assertRefused(
     publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
-    "missing external catalog evidence",
-    /fresh external-host catalog parity/,
+    "omitted checks",
+    /required qualification check did not pass: .*externalCatalogFresh/,
+  );
+
+  // False operationalReceiptsQualified check
+  const falseCheck = receipt(HEAD, { _candidateMetaPath: cleanMetaPath });
+  falseCheck.checks.operationalReceiptsQualified = false;
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(falseCheck)}\n`);
+  assertRefused(
+    publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
+    "false operationalReceiptsQualified check",
+    /required qualification check did not pass: operationalReceiptsQualified/,
+  );
+
+  // Unsupported receiptVersion
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { _candidateMetaPath: cleanMetaPath, receiptVersion: 1 }))}\n`);
+  assertRefused(
+    publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
+    "unsupported receiptVersion",
+    /unsupported receiptVersion: 1/,
+  );
+
+  // Missing contentSha256
+  const noDigest = receipt(HEAD, { _candidateMetaPath: cleanMetaPath });
+  delete noDigest.candidate.contentSha256;
+  delete noDigest.candidate.metadata.contentSha256;
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(noDigest)}\n`);
+  assertRefused(
+    publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
+    "missing contentSha256",
+    /contentSha256 is missing/,
+  );
+
+  // Missing sourceGitSha
+  const noSource = receipt(HEAD, { _candidateMetaPath: cleanMetaPath });
+  delete noSource.candidate.sourceGitSha;
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(noSource)}\n`);
+  assertRefused(
+    publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
+    "missing sourceGitSha",
+    /sourceGitSha is missing/,
   );
 }
 
@@ -254,11 +360,11 @@ writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(rec
 {
   const { root } = makeCheckout("code-only");
   writeCandidate(root, BUILD_ID, HEAD);
-  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { stage: "code" }))}\n`);
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { _candidateMetaPath: cleanMetaPath, stage: "code" }))}\n`);
   assertRefused(
     publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
     "code-only receipt",
-    /code-only receipt never authorizes/,
+    /receipt stage is code, expected "combined"/,
   );
 }
 
@@ -266,11 +372,11 @@ writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(rec
 {
   const { root } = makeCheckout("interrupted");
   writeCandidate(root, BUILD_ID, HEAD);
-  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { qualified: false, status: "interrupted" }))}\n`);
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { _candidateMetaPath: cleanMetaPath, qualified: false, status: "interrupted" }))}\n`);
   assertRefused(
     publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
     "interrupted soak",
-    /not qualified/,
+    /qualified flag is not true|receipt status is interrupted/,
   );
 }
 
@@ -278,7 +384,14 @@ writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(rec
 {
   const { root } = makeCheckout("wrong-build");
   writeCandidate(root, BUILD_ID, HEAD);
-  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { candidate: { buildId: "bbbbbbbbbbbbbbbb", artifactPath: join("releases", "bbbbbbbbbbbbbbbb"), sourceGitSha: HEAD } }))}\n`);
+  const wrongRec = receipt(HEAD, { _candidateMetaPath: cleanMetaPath });
+  wrongRec.candidate.buildId = "bbbbbbbbbbbbbbbb";
+  wrongRec.candidate.metadata.buildId = "bbbbbbbbbbbbbbbb";
+  wrongRec.soak.expectedBuildId = "bbbbbbbbbbbbbbbb";
+  wrongRec.deploymentUptime.deployment.buildId = "bbbbbbbbbbbbbbbb";
+  wrongRec.externalCatalog.expectedBuildId = "bbbbbbbbbbbbbbbb";
+  wrongRec.operationalReceipts.buildId = "bbbbbbbbbbbbbbbb";
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(wrongRec)}\n`);
   assertRefused(
     publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
     "receipt buildId mismatch",
@@ -290,7 +403,7 @@ writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(rec
 {
   const { root } = makeCheckout("wrong-sha");
   writeCandidate(root, BUILD_ID, HEAD);
-  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(OTHER_SHA))}\n`);
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(OTHER_SHA, { _candidateMetaPath: cleanMetaPath }))}\n`);
   assertRefused(
     publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
     "receipt SHA mismatch",
@@ -301,7 +414,7 @@ writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(rec
 // ── 7. missing candidate artifact ──
 {
   const { root } = makeCheckout("missing-candidate");
-  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD))}\n`);
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { _candidateMetaPath: cleanMetaPath }))}\n`);
   assertRefused(
     publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
     "missing candidate",
@@ -313,7 +426,7 @@ writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(rec
 {
   const { root } = makeCheckout("candidate-wrong-sha");
   writeCandidate(root, BUILD_ID, OTHER_SHA);
-  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD))}\n`);
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { _candidateMetaPath: cleanMetaPath }))}\n`);
   assertRefused(
     publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),
     "candidate SHA mismatch",
@@ -325,7 +438,7 @@ writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(rec
 {
   const { root } = makeCheckout("dirty");
   const candidate = writeCandidate(root, BUILD_ID, HEAD);
-  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD))}\n`);
+  writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(receipt(HEAD, { _candidateMetaPath: cleanMetaPath }))}\n`);
   // A tracked file edited after the fixture commit dirties the tree. (The
   // candidate itself is git-excluded, so edit something tracked instead.)
   writeFileSync(join(root, "package.json"), `${readFileSync(join(root, "package.json"), "utf8")}\n`);

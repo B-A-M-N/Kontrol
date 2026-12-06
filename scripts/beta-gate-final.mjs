@@ -9,8 +9,15 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MINIMUM_DEPLOYMENT_UPTIME_MS, validateBetaDeploymentUptimeReceipt, validateBetaFaultMatrix, validateBetaSoakAssertions } from "./beta-soak-contract.mjs";
+import {
+  MINIMUM_DEPLOYMENT_UPTIME_MS,
+  validateBetaDeploymentUptimeReceipt,
+  validateBetaFaultMatrix,
+  validateBetaSoakEvidence,
+} from "./beta-soak-contract.mjs";
 import { validateBetaExternalCatalogReceipt } from "./beta-external-catalog-contract.mjs";
+import { validateOperationalReceiptReport } from "./lib/operational-receipt-contract.mjs";
+import { RELEASE_RECEIPT_VERSION, validateCombinedQualificationReceipt } from "./lib/release-evidence-contract.mjs";
 // The trusted, format-aware release verifier. Reused here rather than
 // re-implemented: a combined qualification receipt must not carry its own
 // integrity algorithm.
@@ -21,6 +28,11 @@ const codeReceiptPath = resolve(process.env.KONTROL_BETA_CODE_RECEIPT ?? join(ro
 const soakReportPath = resolve(process.env.KONTROL_BETA_SOAK_REPORT ?? join(root, "beta-soak.json"));
 const deploymentUptimeReceiptPath = resolve(process.env.KONTROL_BETA_DEPLOYMENT_UPTIME_RECEIPT ?? join(root, "deployment-uptime-qualification.json"));
 const externalCatalogReceiptPath = resolve(process.env.KONTROL_BETA_EXTERNAL_CATALOG_RECEIPT ?? join(root, "beta-external-catalog.json"));
+const operationalReceiptPath = resolve(
+  process.env.KONTROL_BETA_OPERATIONAL_RECEIPT
+    ?? process.env.KONTROL_OPERATIONAL_RECEIPT_REPORT
+    ?? join(root, "beta-operational-receipts.json"),
+);
 const receiptPath = resolve(process.env.KONTROL_BETA_RECEIPT ?? join(root, "beta-qualification.json"));
 const MINIMUM_DEPLOYMENT_UPTIME_HOURS = MINIMUM_DEPLOYMENT_UPTIME_MS / 3_600_000;
 
@@ -60,10 +72,12 @@ const codeResult = readJson(codeReceiptPath);
 const soakResult = readJson(soakReportPath);
 const deploymentUptimeResult = readJson(deploymentUptimeReceiptPath);
 const externalCatalogResult = readJson(externalCatalogReceiptPath);
+const operationalResult = readJson(operationalReceiptPath);
 const code = codeResult.value;
 const soak = soakResult.value;
 const deploymentUptime = deploymentUptimeResult.value;
 const externalCatalog = externalCatalogResult.value;
+const operationalReport = operationalResult.value;
 const finalGitSha = gitSha();
 const finalDirtyPaths = gitStatus();
 const candidate = code?.candidate;
@@ -74,28 +88,24 @@ const codeFinish = code?.source?.finished;
 const soakStart = soak?.snapshots?.started;
 const soakFinish = soak?.snapshots?.finished;
 const soakAssertions = soak?.assertions;
-const soakAssertionCheck = validateBetaSoakAssertions(soakAssertions);
+const soakEvidenceCheck = validateBetaSoakEvidence(soak, {
+  candidateBuildId,
+  sourceSha: codeStart?.gitSha,
+});
 const faultMatrixCheck = validateBetaFaultMatrix(code?.faultMatrix, { candidateBuildId });
-const soakStartedAtMs = Date.parse(soak?.startedAt ?? "");
-const soakFinishedAtMs = Date.parse(soak?.finishedAt ?? "");
-const soakWindowValid = Boolean(
-  Number.isFinite(soakStartedAtMs)
-  && Number.isFinite(soakFinishedAtMs)
-  && soakFinishedAtMs >= soakStartedAtMs,
-);
+const soakWindowValid = soakEvidenceCheck.timestampsValid && soakEvidenceCheck.durationValid;
 const uptimeChecks = deploymentUptime?.checks;
-// K-REV-030: the gate enforces that the uptime receipt describes the SAME
-// declared deployment subject (service + state directory) and the SAME
-// runtime generation/instance that endured the continuity workload — not
-// merely the same build ID. Without this wiring, two deployments of one
-// build could pool evidence from different instances.
+// K-REV-030 / K-REV-043: the gate enforces that the uptime receipt describes
+// the SAME declared deployment subject (service + state directory) and the
+// SAME runtime generation/instance that endured the continuity workload — not
+// merely the same build ID. requireSubjectBinding fails closed if any expected
+// subject/generation/instance identity is missing.
 const deploymentUptimeCheck = validateBetaDeploymentUptimeReceipt(deploymentUptime, {
   candidateBuildId,
   sourceSha: codeStart?.gitSha,
   contentSha256: candidateMetadata?.contentSha256,
   minimumCheckedAt: soak?.finishedAt,
-  // A release soak must DECLARE its deployment subject; an undeclared subject
-  // cannot be bound to the uptime receipt and must not silently match one.
+  requireSubjectBinding: true,
   expectedServiceName: soak?.deploymentSubject?.serviceName ?? "__undeclared__",
   expectedStateDirectory: soak?.deploymentSubject?.stateDirectory ?? "__undeclared__",
   expectedGenerationId: soakFinish?.generationId,
@@ -141,36 +151,19 @@ if (candidate?.artifactPath) {
   artifactHashError = "candidate receipt names no artifact path";
 }
 const soakIdentity = Boolean(
-  soak?.status === "passed"
-  && soak?.monitoring?.diagnosticsRequired !== false
-  && soak?.monitoring?.tunnelRequired !== false
-  // K-REV-029: a diagnostic-only soak (admitted without the exact-build
-  // mission prerequisite) is permanently ineligible; a receipt with no
-  // admission decision is equally unacceptable.
-  && soak?.soakAdmission?.admitted === true
-  && soak?.soakAdmission?.releaseIneligible !== true
-  && soak?.soakAdmission?.mode !== "diagnostic"
-  && candidateBuildId
-  && soak?.expectedBuildId === candidateBuildId
-  && soakStart?.buildId === candidateBuildId
-  && soakFinish?.buildId === candidateBuildId
-  // The active generation must be the candidate, derived from the live
-  // deployment authority (runtime lock → server identity → committed service
-  // manifest). A persisted tmux generation record is compared only when it
-  // belongs to the SAME deployment track; a record from another track is
-  // historical and is never live authority for the running service.
+  soakEvidenceCheck.valid
   && soakStart?.generationAuthority?.activeBuildId === candidateBuildId
   && soakFinish?.generationAuthority?.activeBuildId === candidateBuildId
   && (soakStart?.generationAuthority?.generationRecordSameTrack !== true
     || soakStart?.generationAuthority?.generationRecordActiveBuildId === candidateBuildId)
   && (soakFinish?.generationAuthority?.generationRecordSameTrack !== true
-    || soakFinish?.generationAuthority?.generationRecordActiveBuildId === candidateBuildId)
-  && soakStart?.gitSha === codeStart?.gitSha
-  && soakFinish?.gitSha === codeStart?.gitSha
-  && (soakFinish?.gitDirty === undefined || Number(soakFinish.gitDirty) === 0),
+    || soakFinish?.generationAuthority?.generationRecordActiveBuildId === candidateBuildId),
 );
 const soakAssertionsPass = Boolean(
-  soakAssertionCheck.valid,
+  soakEvidenceCheck.assertionsValid
+  && soakEvidenceCheck.generationConsistent
+  && soakEvidenceCheck.supervisorCountersValid
+  && soakEvidenceCheck.durationValid,
 );
 const expectedMcpVersion = typeof candidateMetadata?.version === "string"
   && typeof candidateMetadata?.contentSha256 === "string"
@@ -183,16 +176,45 @@ const externalCatalogCheck = validateBetaExternalCatalogReceipt(externalCatalog,
 });
 const externalCatalogFresh = externalCatalogCheck.valid;
 
+// K-REV-038: operational receipts are mandatory in the split final gate just
+// as in the combined beta gate, validated through the shared authority.
+const expectedSubjectFingerprints = {};
+for (const [key, value] of Object.entries(process.env)) {
+  if (key.startsWith("KONTROL_EXPECTED_SUBJECT_") && value) {
+    expectedSubjectFingerprints[key.slice("KONTROL_EXPECTED_SUBJECT_".length).toLowerCase()] = value;
+  }
+}
+const operationalCheck = validateOperationalReceiptReport(operationalReport, {
+  candidateBuildId,
+  expectedToolSurfaceVersion: candidateMetadata?.toolSurfaceVersion
+    || process.env.KONTROL_EXPECTED_TOOL_SURFACE_VERSION
+    || undefined,
+  expectedWorkspaceAppBuildId: candidateMetadata?.workspaceAppBuildId || undefined,
+  expectedDeploymentProfile: process.env.KONTROL_DEPLOYMENT_PROFILE || undefined,
+  expectedRequiredCapabilities: process.env.KONTROL_REQUIRED_CAPABILITIES
+    ? process.env.KONTROL_REQUIRED_CAPABILITIES.split(",").map((k) => k.trim()).filter(Boolean)
+    : undefined,
+  requireAgentMessageReceipt: process.env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
+  expectedSubjectFingerprints,
+});
+const operationalReceiptsQualified = operationalCheck.valid;
+
 const receipt = {
   kind: "kontrol-beta-qualification",
+  receiptVersion: RELEASE_RECEIPT_VERSION,
   stage: "combined",
   status: "failed",
   qualified: false,
+  codeQualified: false,
+  deploymentQualified: false,
+  releaseQualified: false,
+  promotionEligible: false,
   createdAt: new Date().toISOString(),
   policy: {
     cleanCheckoutRequired: true,
     matchingCodeReceiptRequired: true,
     matchingDeploymentUptimeReceiptRequired: true,
+    operationalReceiptsRequired: true,
     minimumDeploymentUptimeHours: MINIMUM_DEPLOYMENT_UPTIME_HOURS,
     soakContinuityWorkloadRequired: true,
     diagnosticsRequired: true,
@@ -203,9 +225,12 @@ const receipt = {
     soakReportPath,
     deploymentUptimeReceiptPath,
     externalCatalogReceiptPath,
+    operationalReceiptPath,
   },
   candidate: candidate ? {
     buildId: candidateBuildId,
+    sourceGitSha: codeStart?.gitSha ?? candidateMetadata?.gitSha,
+    contentSha256: candidateMetadata?.contentSha256,
     artifactPath: candidate.artifactPath,
     metadata: candidateMetadata,
   } : undefined,
@@ -217,6 +242,7 @@ const receipt = {
   },
   soak: soak ? {
     status: soak.status,
+    verdict: soakEvidenceCheck.verdict,
     expectedBuildId: soak.expectedBuildId,
     transport: soak.transport,
     sseProbeRuns: soak.sseProbeRuns,
@@ -225,12 +251,13 @@ const receipt = {
     started: soakStart,
     finished: soakFinish,
     assertions: soakAssertions,
-    missingAssertions: soakAssertionCheck.missing,
-    invalidAssertions: soakAssertionCheck.invalid,
+    missingAssertions: soakEvidenceCheck.missingAssertions,
+    invalidAssertions: soakEvidenceCheck.invalidAssertions,
+    reasons: soakEvidenceCheck.reasons,
     windowValid: soakWindowValid,
     identity: soakIdentity,
     assertionsPass: soakAssertionsPass,
-  } : { error: soakResult.error, identity: false, assertionsPass: false },
+  } : { error: soakResult.error, verdict: "failed", identity: false, assertionsPass: false },
   deploymentUptime: deploymentUptime ? {
     status: deploymentUptime.status,
     qualified: deploymentUptime.qualified === true,
@@ -238,6 +265,7 @@ const receipt = {
     startedAt: deploymentUptime.startedAt,
     checkedAt: deploymentUptime.checkedAt,
     uptimeMs: deploymentUptime.uptimeMs,
+    subject: deploymentUptime.subject,
     deployment: deploymentUptime.deployment,
     checks: uptimeChecks,
     invalidReasons: deploymentUptimeCheck.reasons,
@@ -273,6 +301,26 @@ const receipt = {
     ...externalCatalogCheck,
     freshForDeployedCandidate: externalCatalogFresh,
   } : { path: externalCatalogReceiptPath, error: externalCatalogResult.error, freshForDeployedCandidate: false },
+  operationalReceipts: operationalReport ? {
+    path: operationalReceiptPath,
+    kind: operationalReport.kind,
+    schemaVersion: operationalReport.schemaVersion,
+    createdAt: operationalReport.createdAt,
+    expiresAt: operationalReport.expiresAt,
+    buildId: operationalReport.buildId,
+    workspaceAppBuildId: operationalReport.workspaceAppBuildId,
+    toolSurfaceVersion: operationalReport.toolSurfaceVersion,
+    deploymentProfile: operationalReport.deploymentProfile,
+    requiredCapabilities: operationalReport.requiredCapabilities,
+    requiredKinds: operationalCheck.requiredKinds,
+    missingKinds: operationalCheck.missingKinds,
+    failedKinds: operationalCheck.failedKinds,
+    contentSha256: operationalCheck.contentSha256,
+    qualified: operationalReport.qualified === true,
+    valid: operationalReceiptsQualified,
+    reasons: operationalCheck.reasons,
+    results: operationalReport.results,
+  } : { path: operationalReceiptPath, error: operationalResult.error, valid: false, qualified: false, reasons: operationalCheck.reasons },
   checks: {
     codeReceiptPresent: Boolean(code),
     codeQualified: code?.codeQualified === true,
@@ -286,24 +334,49 @@ const receipt = {
     soakAssertionsPass,
     deploymentUptimeQualified,
     externalCatalogFresh,
+    operationalReceiptsQualified,
   },
 };
-receipt.qualified = Object.values(receipt.checks).every(Boolean);
-receipt.status = receipt.qualified ? "qualified" : "failed";
-
-// Diagnostic qualification tiers: a view over the evidence above, never a
-// qualification authority. Code-qualified means the committed tree builds
-// and tests; artifact-qualified additionally re-hashes the candidate bytes
-// against its metadata; deployment-qualified additionally requires observed
-// soak, real deployment uptime, and a verified external transport. A passing
-// test suite is never presented as an operationally qualified deployment.
+const allChecksPassed = Object.values(receipt.checks).every(Boolean);
 const codeTierQualified = Boolean(code?.codeQualified === true && candidateIdentity && sourceUnchanged);
 const artifactTierQualified = Boolean(codeTierQualified && artifactContentVerified);
 const deploymentTierQualified = Boolean(
   artifactTierQualified
   && soakIdentity && soakAssertionsPass && deploymentUptimeQualified
+  && operationalReceiptsQualified
   && (externalCatalogCheck.externalTransportVerified === true || externalCatalogCheck.serverCorrelatedSecureTunnel === true || externalCatalogCheck.transportQualified === true),
 );
+receipt.codeQualified = codeTierQualified;
+receipt.deploymentQualified = deploymentTierQualified;
+receipt.releaseQualified = allChecksPassed;
+receipt.promotionEligible = allChecksPassed;
+receipt.qualified = allChecksPassed;
+receipt.status = allChecksPassed ? "qualified" : "failed";
+
+// K-REV-039: self-verify the produced combined receipt through the shared
+// release evidence contract before writing it as qualified.
+if (receipt.qualified) {
+  const contractCheck = validateCombinedQualificationReceipt(receipt, {
+    expectedBuildId: candidateBuildId,
+    expectedSourceSha: codeStart?.gitSha,
+    expectedContentSha256: candidateMetadata?.contentSha256,
+  });
+  if (!contractCheck.valid) {
+    receipt.qualified = false;
+    receipt.releaseQualified = false;
+    receipt.promotionEligible = false;
+    receipt.status = "failed";
+    receipt.contractValidationReasons = contractCheck.reasons;
+  }
+}
+
+// Diagnostic qualification tiers: a view over the evidence above, never a
+// qualification authority. Code-qualified means the committed tree builds
+// and tests; artifact-qualified additionally re-hashes the candidate bytes
+// against its metadata; deployment-qualified additionally requires observed
+// soak, real deployment uptime, operational receipts, and a verified external
+// transport. A passing test suite is never presented as an operationally
+// qualified deployment.
 receipt.qualificationTiers = {
   codeQualified: {
     status: codeTierQualified ? "qualified" : "blocked",
@@ -319,6 +392,7 @@ receipt.qualificationTiers = {
       soakIdentity,
       soakAssertionsPass,
       deploymentUptimeQualified,
+      operationalReceiptsQualified,
       externalTransportVerified: Boolean(externalCatalogCheck.externalTransportVerified || externalCatalogCheck.serverCorrelatedSecureTunnel),
       transportQualification: externalCatalogCheck.transportQualification,
       hostQualification: externalCatalogCheck.hostQualification,

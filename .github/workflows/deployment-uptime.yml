@@ -9,6 +9,13 @@ on:
         description: "Optional immutable buildId to qualify (defaults to the active deployment)"
         required: false
         type: string
+      profile:
+        description: "Declared deployment profile from deploy/qualification/deployment-profiles.json"
+        required: false
+        type: choice
+        options:
+          - production
+          - qualification-isolated
 
 permissions:
   contents: read
@@ -28,8 +35,7 @@ jobs:
       attestations: write
       id-token: write
     env:
-      KONTROL_STATE_DIR: ${{ vars.KONTROL_STATE_DIR }}
-      KONTROL_SERVICE_DATA_DIR: ${{ vars.KONTROL_SERVICE_DATA_DIR }}
+      KONTROL_QUALIFY_PROFILE_ID: ${{ inputs.profile || vars.KONTROL_QUALIFY_PROFILE_ID || 'production' }}
       KONTROL_QUALIFY_EXPECTED_BUILD_ID: ${{ inputs.buildId }}
       KONTROL_QUALIFY_REPORT: ${{ runner.temp }}/deployment-uptime-qualification.json
     steps:
@@ -47,9 +53,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
-            node scripts/qualify-deployment-uptime.mjs --persist
+            node scripts/qualify-deployment-uptime.mjs --profile "$KONTROL_QUALIFY_PROFILE_ID" --persist
           else
-            node scripts/qualify-deployment-uptime.mjs
+            node scripts/qualify-deployment-uptime.mjs --profile "$KONTROL_QUALIFY_PROFILE_ID"
           fi
 
       - name: Sign the qualified uptime receipt
@@ -69,4 +75,4 @@ jobs:
 
       - name: Persist this generation's completed qualification
         if: steps.qualify.outputs.newlyQualified == 'true'
-        run: node scripts/qualify-deployment-uptime.mjs --commit-persistent-receipt
+        run: node scripts/qualify-deployment-uptime.mjs --profile "$KONTROL_QUALIFY_PROFILE_ID" --commit-persistent-receipt

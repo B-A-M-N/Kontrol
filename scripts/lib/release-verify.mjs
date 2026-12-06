@@ -20,6 +20,7 @@ import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { validateRelease } from "./validate-release.mjs";
 import { verifyReleaseArtifact } from "./release-retention.mjs";
+import { validateCombinedQualificationReceipt } from "./release-evidence-contract.mjs";
 
 export class ReleaseVerificationError extends Error {
   constructor(message) {
@@ -40,9 +41,9 @@ export function normalizeBuildId(value) {
   return requested;
 }
 
-export function readReceipt(receiptPath) {
+export function readReceipt(receiptPath, options = {}) {
   if (!existsSync(receiptPath)) {
-    fail(`no final qualification receipt at ${receiptPath}. Publication requires the qualified deployment uptime and continuity evidence from gate:beta:final.`);
+    fail(`no final qualification receipt at ${receiptPath}. Publication requires the qualified deployment uptime, continuity, operational, and external-catalog evidence from gate:beta:final.`);
   }
   let receipt;
   try {
@@ -50,14 +51,9 @@ export function readReceipt(receiptPath) {
   } catch (error) {
     fail(`qualification receipt is unreadable: ${error instanceof Error ? error.message : String(error)}`);
   }
-  if (receipt.qualified !== true) {
-    fail(`qualification receipt is not qualified (status=${receipt.status ?? "unknown"}). Only qualified=true receipts may publish.`);
-  }
-  if (receipt.stage !== "combined") {
-    fail(`qualification receipt stage is ${receipt.stage ?? "missing"}, expected "combined" (a code-only receipt never authorizes publication)`);
-  }
-  if (receipt.checks?.externalCatalogFresh !== true) {
-    fail("qualification receipt has no fresh external-host catalog parity for the deployed candidate");
+  const validation = validateCombinedQualificationReceipt(receipt, options);
+  if (!validation.valid) {
+    fail(`qualification receipt failed release evidence contract: ${validation.reasons.join("; ")}`);
   }
   return receipt;
 }
@@ -73,8 +69,11 @@ export function gitHead(root) {
 export function verifyCheckoutIdentity(root, receipt) {
   const head = gitHead(root);
   if (!head) fail("not a git checkout; refusing to publish without source provenance");
-  const receiptSha = receipt.candidate?.sourceGitSha;
-  if (receiptSha && receiptSha !== head) {
+  const receiptSha = receipt.candidate?.sourceGitSha ?? receipt.candidate?.metadata?.gitSha;
+  if (!receiptSha || typeof receiptSha !== "string") {
+    fail("qualification receipt is missing mandatory candidate sourceGitSha provenance");
+  }
+  if (receiptSha !== head) {
     fail(`qualification candidate was built from ${String(receiptSha).slice(0, 12)} but this checkout is at ${head.slice(0, 12)}. Dispatch the release from the exact qualified commit.`);
   }
   return head;
@@ -96,7 +95,10 @@ export function verifyCandidateArtifact(root, requestedBuildId, head, expectedCo
   if (metadata.buildId !== requestedBuildId) {
     fail(`candidate artifact buildId ${metadata.buildId ?? "missing"} does not match the requested ${requestedBuildId}`);
   }
-  if (metadata.gitSha && metadata.gitSha !== head) {
+  if (!metadata.gitSha || typeof metadata.gitSha !== "string") {
+    fail("candidate artifact build-meta.json is missing mandatory gitSha provenance");
+  }
+  if (metadata.gitSha !== head) {
     fail(`candidate artifact was built from ${String(metadata.gitSha).slice(0, 12)}, not this checkout (${head.slice(0, 12)})`);
   }
   // Bind the receipt to the artifact's actual bytes, not just its metadata:
@@ -106,10 +108,16 @@ export function verifyCandidateArtifact(root, requestedBuildId, head, expectedCo
   if (!verification.ok) {
     fail(`candidate artifact content does not verify: ${verification.reason}`);
   }
-  if (metadata.contentSha256 && verification.contentSha256 !== metadata.contentSha256) {
+  if (!metadata.contentSha256 || typeof metadata.contentSha256 !== "string") {
+    fail("candidate artifact build-meta.json is missing mandatory contentSha256");
+  }
+  if (verification.contentSha256 !== metadata.contentSha256) {
     fail(`candidate artifact content identity ${verification.contentSha256} does not match its metadata ${metadata.contentSha256}`);
   }
-  if (expectedContentSha256 && verification.contentSha256 !== expectedContentSha256) {
+  if (!expectedContentSha256 || typeof expectedContentSha256 !== "string") {
+    fail("qualification receipt is missing mandatory candidate contentSha256");
+  }
+  if (verification.contentSha256 !== expectedContentSha256) {
     fail(`candidate artifact content identity ${verification.contentSha256} does not match the qualification receipt ${expectedContentSha256}`);
   }
   return candidatePath;

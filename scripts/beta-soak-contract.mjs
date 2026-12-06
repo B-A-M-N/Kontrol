@@ -45,6 +45,231 @@ export const REQUIRED_BETA_FAULT_CASES = Object.freeze([
 
 export const MINIMUM_DEPLOYMENT_UPTIME_MS = 12 * 60 * 60_000;
 
+export const REQUIRED_SUPERVISOR_COUNTERS = Object.freeze([
+  "coreRestarts",
+  "totalRestartCount",
+  "tunnelRestarts",
+  "adapterRestarts",
+  "totalRestartFailures",
+]);
+
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * K-REV-043: independently derive soak qualification from raw recorded
+ * observations rather than trusting self-reported booleans alone. Missing
+ * required observations produce a non-passing ("inconclusive" or "failed")
+ * result and can never pass by defaulting to zero or being omitted.
+ */
+export function validateBetaSoakEvidence(soak, options = {}) {
+  const reasons = [];
+  let inconclusive = false;
+
+  if (!soak || typeof soak !== "object" || Array.isArray(soak)) {
+    return {
+      valid: false,
+      verdict: "failed",
+      timestampsValid: false,
+      buildMatches: false,
+      sourceMatches: false,
+      generationConsistent: false,
+      supervisorCountersValid: false,
+      durationValid: false,
+      assertionsValid: false,
+      missingAssertions: [...REQUIRED_BETA_SOAK_ASSERTIONS],
+      invalidAssertions: [],
+      reasons: ["missing or unreadable soak report"],
+    };
+  }
+
+  if (soak.status !== "passed") {
+    reasons.push(`soak terminal status is ${String(soak.status ?? "missing")}, expected "passed"`);
+  }
+  if (soak.monitoring?.diagnosticsRequired === false || soak.monitoring?.tunnelRequired === false) {
+    reasons.push("soak skipped required diagnostics or tunnel monitoring");
+  }
+  if (soak.soakAdmission?.releaseIneligible === true || soak.soakAdmission?.mode === "diagnostic") {
+    reasons.push("soak was admitted as diagnostic-only and is permanently ineligible for release promotion");
+  }
+  if (soak.soakAdmission?.admitted !== true) {
+    reasons.push("soak receipt carries no valid admission decision");
+  }
+
+  // Timestamps and measured duration.
+  const startedAtMs = Date.parse(soak.startedAt ?? "");
+  const finishedAtMs = Date.parse(soak.finishedAt ?? "");
+  const timestampsValid = Number.isFinite(startedAtMs)
+    && Number.isFinite(finishedAtMs)
+    && finishedAtMs >= startedAtMs;
+  if (!timestampsValid) {
+    reasons.push("soak startedAt/finishedAt timestamps are missing or invalid");
+  }
+
+  let durationValid = false;
+  const requestedHours = Number(soak.requestedHours);
+  if (!Number.isFinite(requestedHours) || requestedHours <= 0) {
+    inconclusive = true;
+    reasons.push("soak requestedHours is missing or non-positive");
+  } else if (timestampsValid) {
+    const elapsedMs = finishedAtMs - startedAtMs;
+    const requiredMs = requestedHours * 60 * 60_000 * 0.99;
+    durationValid = elapsedMs >= requiredMs;
+    if (!durationValid) {
+      reasons.push(`soak measured duration ${elapsedMs}ms is below required ${Math.round(requiredMs)}ms`);
+    }
+  }
+
+  // Iteration & failure counters.
+  if (!isFiniteNumber(soak.iterations) || soak.iterations <= 0) {
+    inconclusive = true;
+    reasons.push("soak recorded zero or missing iterations");
+  }
+  if (!isFiniteNumber(soak.successes) || soak.successes <= 0) {
+    inconclusive = true;
+    reasons.push("soak recorded zero or missing successes");
+  }
+  if (!isFiniteNumber(soak.failures) || soak.failures !== 0) {
+    reasons.push(`soak recorded non-zero or missing failures (${String(soak.failures)})`);
+  }
+  if (Number(soak.failureClasses?.unclassified ?? 0) !== 0) {
+    reasons.push("soak recorded unclassified failures");
+  }
+
+  // Snapshots: exact nonempty start/end build, source, generation, and instance.
+  const started = soak.snapshots?.started;
+  const finished = soak.snapshots?.finished;
+  if (!started || !finished) {
+    inconclusive = true;
+    reasons.push("soak started or finished diagnostic snapshot is missing");
+  }
+
+  const candidateBuildId = options.candidateBuildId;
+  const buildMatches = Boolean(
+    candidateBuildId
+    && soak.expectedBuildId === candidateBuildId
+    && started?.buildId === candidateBuildId
+    && finished?.buildId === candidateBuildId,
+  );
+  if (candidateBuildId && !buildMatches) {
+    reasons.push("soak build identity does not match candidate buildId");
+  }
+
+  const sourceSha = options.sourceSha;
+  const sourceMatches = Boolean(
+    isNonEmptyString(started?.gitSha)
+    && isNonEmptyString(finished?.gitSha)
+    && started.gitSha === finished.gitSha
+    && (!sourceSha || started.gitSha === sourceSha)
+    && Number(finished?.gitDirty ?? 0) === 0,
+  );
+  if (!sourceMatches) {
+    reasons.push("soak source gitSha is missing, mismatched, or dirty");
+  }
+
+  // Generation and instance identity: must be nonempty at start AND finish,
+  // equal to each other, and unchanged across any intermediate observations.
+  let generationConsistent = true;
+  if (!isNonEmptyString(started?.generationId)) {
+    generationConsistent = false;
+    inconclusive = true;
+    reasons.push("soak starting generationId is missing");
+  }
+  if (!isNonEmptyString(finished?.generationId)) {
+    generationConsistent = false;
+    inconclusive = true;
+    reasons.push("soak ending generationId is missing");
+  }
+  if (isNonEmptyString(started?.generationId) && isNonEmptyString(finished?.generationId)
+      && started.generationId !== finished.generationId) {
+    generationConsistent = false;
+    reasons.push(`soak generationId changed mid-soak (${started.generationId} -> ${finished.generationId})`);
+  }
+  if (!isNonEmptyString(started?.instanceId)) {
+    generationConsistent = false;
+    inconclusive = true;
+    reasons.push("soak starting instanceId is missing");
+  }
+  if (!isNonEmptyString(finished?.instanceId)) {
+    generationConsistent = false;
+    inconclusive = true;
+    reasons.push("soak ending instanceId is missing");
+  }
+  if (isNonEmptyString(started?.instanceId) && isNonEmptyString(finished?.instanceId)
+      && started.instanceId !== finished.instanceId) {
+    generationConsistent = false;
+    reasons.push(`soak instanceId changed mid-soak (${started.instanceId} -> ${finished.instanceId})`);
+  }
+  if (Array.isArray(soak.observedGenerationIds)) {
+    const distinct = [...new Set(soak.observedGenerationIds.filter(isNonEmptyString))];
+    if (distinct.length > 1 || (distinct.length === 1 && isNonEmptyString(started?.generationId) && distinct[0] !== started.generationId)) {
+      generationConsistent = false;
+      reasons.push(`soak observed multiple or mismatched generationIds: ${distinct.join(", ")}`);
+    }
+  }
+  if (Array.isArray(soak.observedInstanceIds)) {
+    const distinct = [...new Set(soak.observedInstanceIds.filter(isNonEmptyString))];
+    if (distinct.length > 1 || (distinct.length === 1 && isNonEmptyString(started?.instanceId) && distinct[0] !== started.instanceId)) {
+      generationConsistent = false;
+      reasons.push(`soak observed multiple or mismatched instanceIds: ${distinct.join(", ")}`);
+    }
+  }
+
+  // Required supervisor restart counters: missing observations MUST NOT default
+  // to zero and pass.
+  let supervisorCountersValid = true;
+  if (!started?.supervisor || !finished?.supervisor) {
+    supervisorCountersValid = false;
+    inconclusive = true;
+    reasons.push("required supervisor diagnostic counters are missing from soak snapshots");
+  } else {
+    for (const key of REQUIRED_SUPERVISOR_COUNTERS) {
+      const startVal = started.supervisor[key];
+      const finishVal = finished.supervisor[key];
+      if (!isFiniteNumber(startVal) || !isFiniteNumber(finishVal)) {
+        supervisorCountersValid = false;
+        inconclusive = true;
+        reasons.push(`required supervisor counter ${key} is missing or non-numeric`);
+      } else if (finishVal - startVal !== 0) {
+        supervisorCountersValid = false;
+        reasons.push(`supervisor counter ${key} incremented during soak (${startVal} -> ${finishVal})`);
+      }
+    }
+  }
+
+  // Assertions object: must be present, non-empty, and all required assertions true.
+  const assertionCheck = validateBetaSoakAssertions(soak.assertions);
+  if (!assertionCheck.valid) {
+    if (assertionCheck.missing.length > 0) {
+      reasons.push(`missing or false soak assertions: ${assertionCheck.missing.join(", ")}`);
+    }
+    if (assertionCheck.invalid.length > 0) {
+      reasons.push(`invalid non-boolean soak assertions: ${assertionCheck.invalid.join(", ")}`);
+    }
+  }
+
+  const valid = reasons.length === 0;
+  return {
+    valid,
+    verdict: valid ? "passed" : (inconclusive ? "inconclusive" : "failed"),
+    timestampsValid,
+    buildMatches: candidateBuildId ? buildMatches : true,
+    sourceMatches,
+    generationConsistent,
+    supervisorCountersValid,
+    durationValid,
+    assertionsValid: assertionCheck.valid,
+    missingAssertions: assertionCheck.missing,
+    invalidAssertions: assertionCheck.invalid,
+    reasons,
+  };
+}
+
 export function validateBetaDeploymentUptimeReceipt(receipt, options = {}) {
   const checkedAtMs = Date.parse(receipt?.checkedAt ?? "");
   const startedAtMs = Date.parse(receipt?.startedAt ?? "");
@@ -67,17 +292,23 @@ export function validateBetaDeploymentUptimeReceipt(receipt, options = {}) {
   if (options.sourceSha && receipt?.deployment?.sourceSha !== options.sourceSha) reasons.push("source SHA mismatch");
   if (options.contentSha256 && receipt?.deployment?.contentSha256 !== options.contentSha256) reasons.push("artifact content identity mismatch");
   if (typeof receipt?.deployment?.generationId !== "string" || receipt.deployment.generationId.length === 0) reasons.push("generation identity is missing");
+  if (typeof receipt?.deployment?.instanceId !== "string" || receipt.deployment.instanceId.length === 0) reasons.push("deployment instance identity is missing");
   for (const key of ["serviceActive", "runtimeIdentityMatchesLock", "installedReleaseMatchesRuntime", "serverProcessLive", "launcherProcessLive", "coreReady", "operationalReady"]) {
     if (checks?.[key] !== true) reasons.push(`required live check failed: ${key}`);
   }
   if (typeof receipt?.workflow?.repository !== "string" || !receipt.workflow.repository) reasons.push("GitHub workflow identity is missing");
   if (typeof receipt?.workflow?.runId !== "string" || !receipt.workflow.runId) reasons.push("GitHub workflow run identity is missing");
-  // K-REV-030: the uptime receipt must describe the SAME deployment subject
-  // (service + state directory) and the SAME runtime generation that endured
-  // the continuity workload. Two deployments of one build can never pool
-  // their evidence into a single uninterrupted qualification; if separate
-  // instances are intentionally used for separate evidence classes, that is
-  // a DECLARED multi-instance contract, not an implied continuity.
+  // K-REV-030 / K-REV-043: the uptime receipt must describe the SAME
+  // deployment subject (service + state directory) and the SAME runtime
+  // generation/instance that endured the continuity workload. When
+  // requireSubjectBinding is set, missing expected values fail closed instead
+  // of being skipped.
+  if (options.requireSubjectBinding) {
+    if (!isNonEmptyString(options.expectedServiceName)) reasons.push("expected deployment serviceName is missing");
+    if (!isNonEmptyString(options.expectedStateDirectory)) reasons.push("expected deployment stateDirectory is missing");
+    if (!isNonEmptyString(options.expectedGenerationId)) reasons.push("expected deployment generationId is missing");
+    if (!isNonEmptyString(options.expectedInstanceId)) reasons.push("expected deployment instanceId is missing");
+  }
   if (options.expectedServiceName && receipt?.subject?.serviceName !== options.expectedServiceName) {
     reasons.push(`deployment subject mismatch: uptime receipt names ${receipt?.subject?.serviceName ?? "(none)"}, soak declares ${options.expectedServiceName}`);
   }
@@ -89,6 +320,9 @@ export function validateBetaDeploymentUptimeReceipt(receipt, options = {}) {
   }
   if (options.expectedInstanceId && receipt?.deployment?.instanceId !== options.expectedInstanceId) {
     reasons.push("uptime deployment instance differs from the soak's deployment instance");
+  }
+  if (options.expectedEnvironment && receipt?.subject?.environment !== options.expectedEnvironment) {
+    reasons.push(`deployment environment mismatch: uptime receipt is ${receipt?.subject?.environment ?? "(none)"}, expected ${options.expectedEnvironment}`);
   }
   return { valid: reasons.length === 0, reasons, startedAtMs, checkedAtMs, uptimeMs };
 }

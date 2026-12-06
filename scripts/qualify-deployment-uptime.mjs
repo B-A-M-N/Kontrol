@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { resolveDeploymentProfile } from "./lib/deployment-profiles.mjs";
 
 const MIN_UPTIME_MS = 12 * 60 * 60 * 1_000;
 
@@ -32,6 +33,8 @@ function requireLiveProcess(pid, expectedToken, label) {
 function parseArgs(argv) {
   const args = { stateDir: process.env.KONTROL_STATE_DIR || join(homedir(), ".local/share/kontrol"),
     serviceDataDir: process.env.KONTROL_SERVICE_DATA_DIR || join(process.env.XDG_DATA_HOME || join(homedir(), ".local/share"), "kontrol"),
+    profile: process.env.KONTROL_QUALIFY_PROFILE_ID || undefined,
+    profilesManifest: process.env.KONTROL_DEPLOYMENT_PROFILES_MANIFEST || undefined,
     expectedBuildId: process.env.KONTROL_QUALIFY_EXPECTED_BUILD_ID || undefined,
     expectedSourceSha: process.env.KONTROL_QUALIFY_EXPECTED_SOURCE_SHA || undefined,
     report: process.env.KONTROL_QUALIFY_REPORT || join(process.cwd(), "deployment-uptime-qualification.json"),
@@ -44,12 +47,24 @@ function parseArgs(argv) {
     if (value === "--require-qualified") args.requireQualified = true;
     else if (value === "--persist") args.persist = true;
     else if (value === "--commit-persistent-receipt") args.commitPersistentReceipt = true;
-    else if (["--state-dir", "--service-data-dir", "--expected-build-id", "--expected-source-sha", "--report", "--persistent-receipt", "--service-name", "--profile-id", "--environment"].includes(value)) {
+    else if (["--state-dir", "--service-data-dir", "--expected-build-id", "--expected-source-sha", "--report", "--persistent-receipt", "--service-name", "--profile-id", "--environment", "--profile", "--profiles-manifest"].includes(value)) {
       const next = argv[++index];
       if (!next) throw new Error(`${value} requires a value`);
-      const key = { "--state-dir": "stateDir", "--service-data-dir": "serviceDataDir", "--expected-build-id": "expectedBuildId", "--expected-source-sha": "expectedSourceSha", "--report": "report", "--persistent-receipt": "persistentReceipt", "--service-name": "serviceName", "--profile-id": "profileId", "--environment": "environment" }[value];
+      const key = { "--state-dir": "stateDir", "--service-data-dir": "serviceDataDir", "--expected-build-id": "expectedBuildId", "--expected-source-sha": "expectedSourceSha", "--report": "report", "--persistent-receipt": "persistentReceipt", "--service-name": "serviceName", "--profile-id": "profileId", "--environment": "environment", "--profile": "profile", "--profiles-manifest": "profilesManifest" }[value];
       args[key] = next;
     } else throw new Error(`Unknown argument: ${value}`);
+  }
+  // K-REV-041: when --profile (or KONTROL_QUALIFY_PROFILE_ID) is provided,
+  // resolve the exact subject strictly from the operator-controlled manifest.
+  if (args.profile) {
+    const declared = resolveDeploymentProfile(args.profile, {
+      ...(args.profilesManifest ? { manifestPath: args.profilesManifest } : {}),
+    });
+    args.profileId = declared.profileId;
+    args.environment = declared.environment;
+    args.serviceName = declared.serviceName;
+    args.stateDir = declared.stateDirectory;
+    args.serviceDataDir = declared.serviceDataDirectory;
   }
   return args;
 }
@@ -79,7 +94,8 @@ async function qualify(options, dependencies = {}) {
   // service name must match ^kontrol[a-z0-9.-]*\.service$, and in the
   // isolated profile it must equal the --service-name passed by the operator
   // (defaulting to the soak unit pattern), not the production manifest.
-  const isIsolatedProfile = options.profileId !== undefined || options.serviceName !== undefined;
+  const isIsolatedProfile = (options.profileId !== undefined && options.profileId !== "production")
+    || (options.serviceName !== undefined && options.serviceName !== "kontrol-core.service");
   let service;
   if (!isIsolatedProfile) {
     service = read(join(serviceDataDir, "service.json"));

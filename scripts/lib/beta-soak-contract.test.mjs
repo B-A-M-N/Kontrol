@@ -2,7 +2,12 @@
 // reject cross-generation, cross-instance, and cross-subject evidence pooling.
 // Run: node scripts/lib/beta-soak-contract.test.mjs
 import assert from "node:assert/strict";
-import { MINIMUM_DEPLOYMENT_UPTIME_MS, validateBetaDeploymentUptimeReceipt } from "../beta-soak-contract.mjs";
+import {
+  MINIMUM_DEPLOYMENT_UPTIME_MS,
+  REQUIRED_BETA_SOAK_ASSERTIONS,
+  validateBetaDeploymentUptimeReceipt,
+  validateBetaSoakEvidence,
+} from "../beta-soak-contract.mjs";
 
 const now = Date.now();
 const startedAt = new Date(now - MINIMUM_DEPLOYMENT_UPTIME_MS - 30 * 60_000).toISOString();
@@ -93,5 +98,125 @@ assert.equal(legacy.valid, false, "subject-less receipt cannot match a declared 
 // No expected values (code-only gate): no subject enforcement, still valid.
 const unenforced = validateBetaDeploymentUptimeReceipt(baseReceipt(), { candidateBuildId: "build-aaa" });
 assert.equal(unenforced.valid, true, "without expected values no subject comparison is applied");
+
+// K-REV-043: requireSubjectBinding=true fails closed when expected subject/gen/instance are omitted.
+const missingBinding = validateBetaDeploymentUptimeReceipt(baseReceipt(), {
+  candidateBuildId: "build-aaa",
+  requireSubjectBinding: true,
+});
+assert.equal(missingBinding.valid, false, "requireSubjectBinding must fail when expected values are missing");
+
+// K-REV-043: missing instanceId on uptime receipt fails closed.
+const missingUptimeInstance = validateBetaDeploymentUptimeReceipt(
+  baseReceipt({ deployment: { ...baseReceipt().deployment, instanceId: undefined } }),
+  { candidateBuildId: "build-aaa" },
+);
+assert.equal(missingUptimeInstance.valid, false, "uptime receipt without instanceId must be rejected");
+
+// ── K-REV-043: independent soak evidence validation ──────────────────────────
+function baseSoak(overrides = {}) {
+  const assertions = Object.fromEntries(REQUIRED_BETA_SOAK_ASSERTIONS.map((k) => [k, true]));
+  const supervisor = {
+    coreRestarts: 0,
+    totalRestartCount: 0,
+    tunnelRestarts: 0,
+    adapterRestarts: 0,
+    totalRestartFailures: 0,
+  };
+  return {
+    status: "passed",
+    startedAt: "2026-12-05T00:00:00.000Z",
+    finishedAt: "2026-12-05T12:00:00.000Z",
+    requestedHours: 12,
+    iterations: 3700,
+    successes: 3700,
+    failures: 0,
+    expectedBuildId: "build-aaa",
+    soakAdmission: { admitted: true, mode: "release", releaseIneligible: false },
+    snapshots: {
+      started: {
+        buildId: "build-aaa",
+        gitSha: "b".repeat(40),
+        generationId: "gen-1",
+        instanceId: "srv-1",
+        supervisor,
+      },
+      finished: {
+        buildId: "build-aaa",
+        gitSha: "b".repeat(40),
+        gitDirty: 0,
+        generationId: "gen-1",
+        instanceId: "srv-1",
+        supervisor,
+      },
+    },
+    observedGenerationIds: ["gen-1"],
+    observedInstanceIds: ["srv-1"],
+    assertions,
+    ...overrides,
+  };
+}
+
+assert.equal(
+  validateBetaSoakEvidence(baseSoak(), { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) }).valid,
+  true,
+  "complete soak evidence must pass",
+);
+
+// 1. missing starting generation
+{
+  const s = baseSoak();
+  delete s.snapshots.started.generationId;
+  const r = validateBetaSoakEvidence(s, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
+  assert.equal(r.valid, false, "missing starting generationId must fail");
+  assert.equal(r.verdict, "inconclusive");
+}
+
+// 2. missing ending instance
+{
+  const s = baseSoak();
+  delete s.snapshots.finished.instanceId;
+  const r = validateBetaSoakEvidence(s, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
+  assert.equal(r.valid, false, "missing ending instanceId must fail");
+  assert.equal(r.verdict, "inconclusive");
+}
+
+// 3. generation replacement mid-soak
+{
+  const s = baseSoak({ observedGenerationIds: ["gen-1", "gen-2"] });
+  const r = validateBetaSoakEvidence(s, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
+  assert.equal(r.valid, false, "generation replacement mid-soak must fail");
+}
+
+// 4. missing supervisor counters (must NOT default to 0)
+{
+  const s = baseSoak();
+  delete s.snapshots.started.supervisor;
+  const r = validateBetaSoakEvidence(s, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
+  assert.equal(r.valid, false, "missing supervisor counters must fail");
+  assert.equal(r.verdict, "inconclusive");
+}
+
+// 5. inconsistent elapsed duration
+{
+  const s = baseSoak({ finishedAt: "2026-12-05T05:40:00.000Z" });
+  const r = validateBetaSoakEvidence(s, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
+  assert.equal(r.valid, false, "inconsistent elapsed duration must fail");
+  assert.equal(r.durationValid, false);
+}
+
+// 6. empty assertion object
+{
+  const s = baseSoak({ assertions: {} });
+  const r = validateBetaSoakEvidence(s, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
+  assert.equal(r.valid, false, "empty assertion object must fail");
+}
+
+// 7. incomplete terminal receipt (status: running)
+{
+  const s = baseSoak({ status: "running", assertions: {} });
+  const r = validateBetaSoakEvidence(s, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
+  assert.equal(r.valid, false, "running terminal receipt must fail");
+}
 
 console.log("beta-soak-contract.test.mjs: all assertions passed");

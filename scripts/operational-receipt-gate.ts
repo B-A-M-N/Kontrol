@@ -4,7 +4,13 @@ import { loadConfig } from "../src/config.js";
 import { openDatabase } from "../src/db/client.js";
 import { readMcpToolSurface } from "../src/mcp/tool-names.js";
 import { QUALIFICATION_KINDS, type QualificationKind } from "../src/qualification/runtime-receipts.js";
-import { evaluateOperationalQualification } from "../src/qualification/operational-status.js";
+import { evaluateOperationalQualification, resolveRequiredQualificationKinds } from "../src/qualification/operational-status.js";
+import {
+  OPERATIONAL_RECEIPT_KIND,
+  OPERATIONAL_RECEIPT_SCHEMA_VERSION,
+  DEFAULT_OPERATIONAL_RECEIPT_MAX_AGE_MS,
+  computeOperationalReportDigest,
+} from "./lib/operational-receipt-contract.mjs";
 
 const buildId = process.env.KONTROL_EXPECTED_BUILD_ID;
 const reportPath = process.env.KONTROL_OPERATIONAL_RECEIPT_REPORT;
@@ -38,19 +44,30 @@ for (const kind of QUALIFICATION_KINDS) {
   if (override) subjectOverrides[kind] = override;
 }
 
+const deploymentProfile = process.env.KONTROL_DEPLOYMENT_PROFILE || undefined;
+const requiredCapabilities = process.env.KONTROL_REQUIRED_CAPABILITIES
+  ? process.env.KONTROL_REQUIRED_CAPABILITIES.split(",").map((k) => k.trim()).filter(Boolean)
+  : undefined;
+const requireAgentMessageReceipt = process.env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1";
+
 const db = openDatabase(config.stateDir);
 let status;
+let contractRequiredKinds: QualificationKind[] = [];
 try {
+  contractRequiredKinds = [...resolveRequiredQualificationKinds({
+    db,
+    deploymentProfile,
+    requiredCapabilities,
+    requireAgentMessageReceipt,
+  })].sort();
   status = evaluateOperationalQualification({
     db,
     buildIdentity: { buildId, workspaceAppBuildId },
     toolSurfaceVersion,
-    deploymentProfile: process.env.KONTROL_DEPLOYMENT_PROFILE || undefined,
+    deploymentProfile,
     requiredKinds: explicitRequired,
-    requiredCapabilities: process.env.KONTROL_REQUIRED_CAPABILITIES
-      ? process.env.KONTROL_REQUIRED_CAPABILITIES.split(",").map((k) => k.trim()).filter(Boolean)
-      : undefined,
-    requireAgentMessageReceipt: process.env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
+    requiredCapabilities,
+    requireAgentMessageReceipt,
     configuredProfileId: config.webuiBrowserProfileId,
     workspaceSessionId: process.env.KONTROL_QUALIFY_WORKSPACE_SESSION_ID || undefined,
     targetAgentName: process.env.KONTROL_QUALIFY_AGENT || undefined,
@@ -61,6 +78,11 @@ try {
 } finally {
   db.close();
 }
+
+const diagnosticSubset = Boolean(
+  explicitRequired
+  && contractRequiredKinds.some((kind) => !explicitRequired.includes(kind)),
+);
 
 const results = status.items
   .filter((item) => item.required)
@@ -73,12 +95,27 @@ const results = status.items
     ...(item.reason ? { reason: item.reason } : {}),
   }));
 
-const report = {
+const now = new Date();
+const reportPayload = {
+  kind: OPERATIONAL_RECEIPT_KIND,
+  schemaVersion: OPERATIONAL_RECEIPT_SCHEMA_VERSION,
+  createdAt: now.toISOString(),
+  expiresAt: new Date(now.getTime() + DEFAULT_OPERATIONAL_RECEIPT_MAX_AGE_MS).toISOString(),
   buildId: status.buildId,
+  ...(workspaceAppBuildId ? { workspaceAppBuildId } : {}),
   toolSurfaceVersion: status.toolSurfaceVersion,
-  qualified: status.qualified,
+  ...(deploymentProfile ? { deploymentProfile } : {}),
+  requiredCapabilities: requiredCapabilities ?? [],
+  requiredKinds: status.items.filter((item) => item.required).map((item) => item.kind).sort(),
+  requireAgentMessageReceipt,
+  diagnosticSubset,
+  qualified: status.qualified && !diagnosticSubset,
   results,
   items: status.items,
+};
+const report = {
+  ...reportPayload,
+  contentSha256: computeOperationalReportDigest(reportPayload),
 };
 if (reportPath) {
   mkdirSync(dirname(reportPath), { recursive: true, mode: 0o700 });

@@ -14,24 +14,33 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runQualificationProcess } from "./lib/qualification-process.mjs";
-import { testHarnessEnvironment } from "../src/process-environment.ts";
+import { assertCanonicalTestSelection, buildTestRunnerEnvironment } from "./lib/tool-environment.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const defaultManifestPath = join(root, "scripts", "test-suites.json");
 const candidateDir = mkdtempSync(join(tmpdir(), "kontrol-ui-candidate-"));
-const childEnvironment = testHarnessEnvironment();
-childEnvironment.KONTROL_UI_TEST_CANDIDATE_DIR = candidateDir;
-for (const key of [
-  "npm_execpath",
-  "KONTROL_UI_SCREENSHOT_DIR",
-  "KONTROL_UI_SCREENSHOT_LABEL",
-  "KONTROL_BROWSER_PATH",
-  "KONTROL_BROWSER_NO_SANDBOX",
-]) {
-  if (process.env[key] !== undefined) childEnvironment[key] = process.env[key];
-}
+const childEnvironment = buildTestRunnerEnvironment(process.env, {
+  controlKeys: [
+    "npm_execpath",
+    "KONTROL_BETA_RUN_ID",
+    "KONTROL_CANONICAL_QUALIFICATION",
+    "KONTROL_UI_SCREENSHOT_DIR",
+    "KONTROL_UI_SCREENSHOT_LABEL",
+  ],
+  overrides: {
+    KONTROL_UI_TEST_CANDIDATE_DIR: candidateDir,
+  },
+});
 
-const RUN_ID = `ui-tests-${Date.now().toString(36)}`;
-const manifestPath = process.env.KONTROL_TEST_MANIFEST ?? join(root, "scripts", "test-suites.json");
+const RUN_ID = process.env.KONTROL_BETA_RUN_ID ?? `ui-tests-${Date.now().toString(36)}`;
+const manifestPath = process.env.KONTROL_TEST_MANIFEST ? resolve(process.env.KONTROL_TEST_MANIFEST) : defaultManifestPath;
+const onlyId = process.env.KONTROL_TEST_ONLY_ID ?? null;
+assertCanonicalTestSelection({
+  env: childEnvironment,
+  manifestPath,
+  defaultManifestPath,
+  onlyId,
+});
 
 function loadUiEntries() {
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));

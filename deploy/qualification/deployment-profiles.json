@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "kind": "kontrol-deployment-profiles",
+  "profiles": {
+    "production": {
+      "profileId": "production",
+      "environment": "production",
+      "serviceName": "kontrol-core.service",
+      "stateDirectory": "${XDG_DATA_HOME:-${HOME}/.local/share}/kontrol",
+      "serviceDataDirectory": "${XDG_DATA_HOME:-${HOME}/.local/share}/kontrol",
+      "authorizedRunnerLabels": [
+        "self-hosted",
+        "linux",
+        "kontrol-deployment"
+      ]
+    },
+    "qualification-isolated": {
+      "profileId": "qualification-isolated",
+      "environment": "qualification",
+      "serviceName": "kontrol-qualification.service",
+      "stateDirectory": "${HOME}/.kontrol-qualification/state",
+      "serviceDataDirectory": "${HOME}/.kontrol-qualification",
+      "authorizedRunnerLabels": [
+        "self-hosted",
+        "linux",
+        "kontrol-deployment"
+      ]
+    }
+  }
+}

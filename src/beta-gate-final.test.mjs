@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateBetaExternalCatalogReceipt } from "../scripts/beta-external-catalog-contract.mjs";
+import { computeOperationalReportDigest, OPERATIONAL_RECEIPT_KIND, OPERATIONAL_RECEIPT_SCHEMA_VERSION } from "../scripts/lib/operational-receipt-contract.mjs";
 import { releaseContentHashV5 } from "../scripts/lib/release-hash-v5.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -16,15 +17,16 @@ const codeReceiptPath = join(fixture, "beta-code.json");
 const soakReportPath = join(fixture, "beta-soak.json");
 const deploymentUptimeReceiptPath = join(fixture, "deployment-uptime.json");
 const externalCatalogReceiptPath = join(fixture, "beta-external-catalog.json");
+const operationalReceiptPath = join(fixture, "beta-operational-receipts.json");
 const receiptPath = join(fixture, "beta-final.json");
 mkdirSync(fixtureScripts, { recursive: true });
 mkdirSync(join(fixtureScripts, "lib"), { recursive: true });
 for (const script of ["beta-gate-final.mjs", "beta-soak-contract.mjs", "beta-external-catalog-contract.mjs"]) {
   copyFileSync(join(root, "scripts", script), join(fixtureScripts, script));
 }
-// The final gate reuses the trusted release verifier, so the fixture must
-// stage it and its hash helper too.
-for (const script of ["release-retention.mjs", "release-hash-v5.mjs"]) {
+// The final gate reuses the trusted release verifier and shared evidence
+// contracts, so the fixture must stage them too.
+for (const script of ["release-retention.mjs", "release-hash-v5.mjs", "operational-receipt-contract.mjs", "release-evidence-contract.mjs"]) {
   copyFileSync(join(root, "scripts", "lib", script), join(fixtureScripts, "lib", script));
 }
 execFileSync("git", ["init", "--quiet"], { cwd: checkout });
@@ -319,9 +321,19 @@ const generationAuthority = (activeBuildId, sameTrack, recordActiveBuildId) => (
   generationRecordActiveBuildId: recordActiveBuildId,
   generationRecordStatus: sameTrack ? "live" : "historical",
 });
+const zeroSupervisorCounters = {
+  coreRestarts: 0,
+  totalRestartCount: 0,
+  tunnelRestarts: 0,
+  adapterRestarts: 0,
+  totalRestartFailures: 0,
+};
 const soak = {
   status: "passed",
   requestedHours: 12,
+  iterations: 3700,
+  successes: 3700,
+  failures: 0,
   startedAt: "2026-08-27T00:00:00.000Z",
   finishedAt: "2026-08-27T12:00:00.000Z",
   expectedBuildId: buildId,
@@ -332,12 +344,43 @@ const soak = {
   // uptime receipt to name the same subject and generation.
   deploymentSubject: { serviceName: "kontrol-core.service", stateDirectory: "/home/bamn/.local/share/kontrol" },
   snapshots: {
-    started: { buildId, gitSha: sha, gitDirty: 0, generationId: "generation-fixture", instanceId: "instance-fixture", generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
-    finished: { buildId, gitSha: sha, gitDirty: 0, generationId: "generation-fixture", instanceId: "instance-fixture", generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
+    started: { buildId, gitSha: sha, gitDirty: 0, generationId: "generation-fixture", instanceId: "instance-fixture", supervisor: zeroSupervisorCounters, generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
+    finished: { buildId, gitSha: sha, gitDirty: 0, generationId: "generation-fixture", instanceId: "instance-fixture", supervisor: zeroSupervisorCounters, generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
   },
+  observedGenerationIds: ["generation-fixture"],
+  observedInstanceIds: ["instance-fixture"],
   assertions,
   targetUrl: "https://kontrol.example.trycloudflare.com",
 };
+function makeOperationalReceipt(overrides = {}) {
+  const nowMs = Date.now();
+  const payload = {
+    kind: OPERATIONAL_RECEIPT_KIND,
+    schemaVersion: OPERATIONAL_RECEIPT_SCHEMA_VERSION,
+    createdAt: new Date(nowMs - 60_000).toISOString(),
+    expiresAt: new Date(nowMs + 23 * 60 * 60_000).toISOString(),
+    buildId,
+    toolSurfaceVersion: "2026-12-05",
+    requiredCapabilities: [],
+    requiredKinds: ["reviewed_task_real_agent", "worker_cancellation"],
+    diagnosticSubset: false,
+    qualified: true,
+    results: [
+      { kind: "reviewed_task_real_agent", status: "PASS", availableToExecute: true, receiptId: "op-rec-1", expectedSubjectFingerprint: "subj-fp-1" },
+      { kind: "worker_cancellation", status: "PASS", availableToExecute: true, receiptId: "op-rec-2", expectedSubjectFingerprint: "subj-fp-2" },
+    ],
+    items: [
+      { kind: "reviewed_task_real_agent", required: true, state: "qualified", availableToExecute: true, receiptId: "op-rec-1", expectedSubjectFingerprint: "subj-fp-1" },
+      { kind: "worker_cancellation", required: true, state: "qualified", availableToExecute: true, receiptId: "op-rec-2", expectedSubjectFingerprint: "subj-fp-2" },
+    ],
+    ...overrides,
+  };
+  return {
+    ...payload,
+    contentSha256: overrides.contentSha256 ?? computeOperationalReportDigest(payload),
+  };
+}
+const operationalReceipt = makeOperationalReceipt();
 const uptimeCheckedAt = Date.now() - 5 * 60 * 1000;
 const uptimeStartedAt = uptimeCheckedAt - (12 * 60 * 60 * 1000 + 21 * 60 * 1000);
 const deploymentUptime = {
@@ -798,6 +841,7 @@ function runFinal(extraEnv = {}) {
       KONTROL_BETA_SOAK_REPORT: soakReportPath,
       KONTROL_BETA_DEPLOYMENT_UPTIME_RECEIPT: deploymentUptimeReceiptPath,
       KONTROL_BETA_EXTERNAL_CATALOG_RECEIPT: externalCatalogReceiptPath,
+      KONTROL_BETA_OPERATIONAL_RECEIPT: operationalReceiptPath,
       KONTROL_BETA_RECEIPT: receiptPath,
       ...extraEnv,
     },
@@ -809,6 +853,7 @@ try {
   writeFileSync(soakReportPath, JSON.stringify(soak));
   writeFileSync(deploymentUptimeReceiptPath, JSON.stringify(deploymentUptime));
   writeFileSync(externalCatalogReceiptPath, JSON.stringify(externalCatalog));
+  writeFileSync(operationalReceiptPath, JSON.stringify(operationalReceipt));
   const passed = runFinal();
   assert.notEqual(passed.status, 0,
     `the final gate must stay unqualified without genuine host registry evidence\n${passed.stdout}\n${passed.stderr}`);
@@ -996,6 +1041,9 @@ try {
   };
   const snapshot = (authority) => ({
     buildId, gitSha: sha, gitDirty: 0,
+    generationId: "generation-fixture",
+    instanceId: "instance-fixture",
+    supervisor: zeroSupervisorCounters,
     generation: { activeBuildId: buildId },
     generationAuthority: authority,
   });
@@ -1025,7 +1073,59 @@ try {
     "an active generation that is not the candidate must fail the soak identity");
   writeFileSync(soakReportPath, JSON.stringify(soak));
 
-  console.log("beta-gate-final.test.mjs: host registration provenance blocks final qualification as intended");
+  // ── K-REV-038: operational receipt enforcement in final gate ──
+  assert.equal(qualifiedReceipt.checks.operationalReceiptsQualified, true,
+    "valid operational receipt must satisfy operationalReceiptsQualified");
+  assert.equal(qualifiedReceipt.operationalReceipts.contentSha256, operationalReceipt.contentSha256);
+
+  const opNegativeCase = (label, opOverride, extraEnv = {}) => {
+    if (opOverride === null) {
+      rmSync(operationalReceiptPath, { force: true });
+    } else {
+      writeFileSync(operationalReceiptPath, JSON.stringify(opOverride));
+    }
+    const res = runFinal(extraEnv);
+    assert.notEqual(res.status, 0, `${label}: must not qualify`);
+    const rec = JSON.parse(readFileSync(receiptPath, "utf8"));
+    assert.equal(rec.checks.operationalReceiptsQualified, false, `${label}: operationalReceiptsQualified must be false`);
+    assert.equal(rec.qualificationTiers.deploymentQualified.status, "degraded", `${label}: deployment tier must not be qualified`);
+  };
+  opNegativeCase("missing operational receipt", null);
+  opNegativeCase("wrong-build operational receipt", makeOperationalReceipt({ buildId: "other-build" }));
+  opNegativeCase("stale operational receipt item", makeOperationalReceipt({
+    results: [
+      { kind: "reviewed_task_real_agent", status: "STALE", availableToExecute: true, receiptId: "op-rec-1", expectedSubjectFingerprint: "subj-fp-1" },
+      { kind: "worker_cancellation", status: "PASS", availableToExecute: true, receiptId: "op-rec-2", expectedSubjectFingerprint: "subj-fp-2" },
+    ],
+    items: [
+      { kind: "reviewed_task_real_agent", required: true, state: "stale", availableToExecute: true, receiptId: "op-rec-1", expectedSubjectFingerprint: "subj-fp-1" },
+      { kind: "worker_cancellation", required: true, state: "qualified", availableToExecute: true, receiptId: "op-rec-2", expectedSubjectFingerprint: "subj-fp-2" },
+    ],
+  }));
+  opNegativeCase("wrong-subject operational receipt", operationalReceipt, {
+    KONTROL_EXPECTED_SUBJECT_REVIEWED_TASK_REAL_AGENT: "different-subject-fp",
+  });
+  opNegativeCase("incomplete operational receipt (missing worker_cancellation)", makeOperationalReceipt({
+    requiredKinds: ["reviewed_task_real_agent"],
+    results: [
+      { kind: "reviewed_task_real_agent", status: "PASS", availableToExecute: true, receiptId: "op-rec-1", expectedSubjectFingerprint: "subj-fp-1" },
+    ],
+    items: [
+      { kind: "reviewed_task_real_agent", required: true, state: "qualified", availableToExecute: true, receiptId: "op-rec-1", expectedSubjectFingerprint: "subj-fp-1" },
+    ],
+  }));
+  opNegativeCase("expired operational receipt", makeOperationalReceipt({
+    createdAt: new Date(Date.now() - 48 * 60 * 60_000).toISOString(),
+    expiresAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+  }));
+  opNegativeCase("substituted/tampered operational receipt digest", {
+    ...operationalReceipt,
+    contentSha256: "0".repeat(64),
+  });
+  opNegativeCase("diagnostic-subset operational receipt", makeOperationalReceipt({ diagnosticSubset: true }));
+  writeFileSync(operationalReceiptPath, JSON.stringify(operationalReceipt));
+
+  console.log("beta-gate-final.test.mjs: host registration provenance and operational receipt contract verified");
 } finally {
   rmSync(fixture, { recursive: true, force: true });
 }

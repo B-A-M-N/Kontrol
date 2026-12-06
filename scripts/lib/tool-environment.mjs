@@ -118,3 +118,71 @@ export function testHarnessEnvironment(source = process.env, options = {}) {
 export function releaseProbeEnvironment(source = process.env, options = {}) {
   return buildToolEnvironment(source, options);
 }
+
+// K-REV-044: explicit test-runner control-key allowlist. Broad prefix matches
+// (such as KONTROL_TEST_* or KONTROL_UI_*) are forbidden so ambient variables
+// cannot smuggle undeclared behavior into test fixtures.
+export const TEST_RUNNER_CONTROL_KEYS = Object.freeze([
+  "npm_execpath",
+  "KONTROL_BETA_RUN_ID",
+  "KONTROL_CANONICAL_QUALIFICATION",
+  "KONTROL_TEST_MANIFEST",
+  "KONTROL_TEST_ONLY_ID",
+  "KONTROL_TEST_SUITE",
+  "KONTROL_UI_TEST_CANDIDATE_DIR",
+  "KONTROL_UI_SCREENSHOT_DIR",
+  "KONTROL_UI_SCREENSHOT_LABEL",
+]);
+
+/**
+ * Build an isolated environment for a test runner child. Strips all ambient
+ * KONTROL_* / control-plane keys, then explicitly re-attaches only allowlisted
+ * runner control keys (if requested) and caller-declared overrides.
+ */
+export function buildTestRunnerEnvironment(source = process.env, {
+  controlKeys = [],
+  overrides = {},
+  platform = process.platform,
+} = {}) {
+  const env = buildToolEnvironment(source, { platform });
+  for (const key of controlKeys) {
+    if (!TEST_RUNNER_CONTROL_KEYS.includes(key)) {
+      throw new Error(`Refusing non-allowlisted test runner control key: ${key}`);
+    }
+    if (source[key] !== undefined) {
+      env[key] = source[key];
+    }
+  }
+  Object.assign(env, overrides);
+  return env;
+}
+
+/**
+ * K-REV-044: distinguish diagnostic test selection from canonical
+ * qualification coverage. When KONTROL_CANONICAL_QUALIFICATION=1 is active,
+ * any single-entry filter (KONTROL_TEST_ONLY_ID) or substituted test manifest
+ * (KONTROL_TEST_MANIFEST != defaultManifestPath) is refused so an incomplete
+ * suite selection can never satisfy the full qualification contract.
+ */
+export function assertCanonicalTestSelection({
+  env = process.env,
+  manifestPath,
+  defaultManifestPath,
+  onlyId,
+  canonicalMode = env.KONTROL_CANONICAL_QUALIFICATION === "1",
+} = {}) {
+  const reasons = [];
+  if (onlyId) {
+    reasons.push(`diagnostic filter KONTROL_TEST_ONLY_ID=${JSON.stringify(onlyId)} is active`);
+  }
+  if (manifestPath && defaultManifestPath && manifestPath !== defaultManifestPath) {
+    reasons.push(`substituted test manifest ${manifestPath} differs from canonical ${defaultManifestPath}`);
+  }
+  const canonical = reasons.length === 0;
+  if (canonicalMode && !canonical) {
+    throw new Error(
+      `REFUSED under canonical qualification (KONTROL_CANONICAL_QUALIFICATION=1): ${reasons.join("; ")}`,
+    );
+  }
+  return { canonical, reasons };
+}

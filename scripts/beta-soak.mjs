@@ -12,6 +12,13 @@ import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { validateBetaFaultMatrix } from "./beta-soak-contract.mjs";
+import {
+  atomicWriteJson,
+  createSoakOwnerLease,
+  defaultLeasePathForReport,
+  inspectOwnerLiveness,
+  readJsonSafe,
+} from "./lib/soak-ownership.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const execFileAsync = promisify(execFile);
@@ -189,11 +196,38 @@ const report = {
   lastError: undefined,
 };
 
+// K-REV-040: durable soak workload ownership. Refuse to collide with a live
+// soak owning the same report path, and never accumulate interrupted runs into
+// a single qualification window.
+const ownerLeasePath = defaultLeasePathForReport(reportPath);
+const existingLeaseRead = readJsonSafe(ownerLeasePath);
+if (existingLeaseRead.valid && existingLeaseRead.value?.status === "running") {
+  const existingLiveness = inspectOwnerLiveness(existingLeaseRead.value);
+  if (existingLiveness.alive) {
+    throw new Error(
+      `[beta-soak] REFUSED: live soak run ${existingLeaseRead.value.runId} (pid=${existingLeaseRead.value.pid}) already owns ${reportPath}`,
+    );
+  }
+}
+const ownerLease = createSoakOwnerLease({
+  pid: process.pid,
+  candidateBuildId: expectedBuildId,
+  targetUrl: baseUrl,
+  deploymentSubject: report.deploymentSubject,
+  startedAt: report.startedAt,
+  requestedDeadlineAt: new Date(deadline).toISOString(),
+  reportPath,
+});
+report.ownership = { ...ownerLease };
+
 function persist() {
-  mkdirSync(dirname(reportPath), { recursive: true, mode: 0o700 });
-  const temporary = `${reportPath}.tmp-${process.pid}`;
-  writeFileSync(temporary, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
-  renameSync(temporary, reportPath);
+  const heartbeatAt = new Date().toISOString();
+  ownerLease.lastHeartbeatAt = heartbeatAt;
+  ownerLease.lastCompletedIteration = report.iterations;
+  ownerLease.status = report.status;
+  report.ownership = { ...ownerLease };
+  atomicWriteJson(reportPath, report);
+  atomicWriteJson(ownerLeasePath, ownerLease);
 }
 
 // K-REV-029: FAIL CLOSED before the 12-hour workload when the exact-build
@@ -374,6 +408,14 @@ async function collectSnapshot() {
   const summary = summarizeDiagnostics(value);
   if (summary) {
     report.snapshots.last = summary;
+    report.observedGenerationIds = report.observedGenerationIds ?? [];
+    report.observedInstanceIds = report.observedInstanceIds ?? [];
+    if (typeof summary.generationId === "string" && summary.generationId.length > 0 && !report.observedGenerationIds.includes(summary.generationId)) {
+      report.observedGenerationIds.push(summary.generationId);
+    }
+    if (typeof summary.instanceId === "string" && summary.instanceId.length > 0 && !report.observedInstanceIds.includes(summary.instanceId)) {
+      report.observedInstanceIds.push(summary.instanceId);
+    }
     report.monitoring.max = report.monitoring.max ?? {};
     for (const key of ["current", "logicalContinuity", "activePolicyWaiters", "pendingApprovalRows", "orphanedPendingApprovals"]) {
       report.monitoring.max[`sessions.${key}`] = Math.max(report.monitoring.max[`sessions.${key}`] ?? 0, summary.sessions[key]);
@@ -1268,15 +1310,34 @@ try {
 const startedSnapshot = report.snapshots.started;
 const finishedSnapshot = report.snapshots.finished;
 if (startedSnapshot && finishedSnapshot) {
-  const startSupervisor = startedSnapshot.supervisor ?? {};
-  const finishSupervisor = finishedSnapshot.supervisor ?? {};
-  const delta = (key) => Number(finishSupervisor[key] ?? 0) - Number(startSupervisor[key] ?? 0);
+  const startSupervisor = startedSnapshot.supervisor;
+  const finishSupervisor = finishedSnapshot.supervisor;
+  const zeroSupervisorDelta = (key) => {
+    if (!startSupervisor || !finishSupervisor) return false;
+    const s = startSupervisor[key];
+    const f = finishSupervisor[key];
+    return typeof s === "number" && Number.isFinite(s)
+      && typeof f === "number" && Number.isFinite(f)
+      && (f - s) === 0;
+  };
+  const generationConsistent = typeof startedSnapshot.generationId === "string"
+    && startedSnapshot.generationId.length > 0
+    && typeof finishedSnapshot.generationId === "string"
+    && finishedSnapshot.generationId.length > 0
+    && startedSnapshot.generationId === finishedSnapshot.generationId
+    && typeof startedSnapshot.instanceId === "string"
+    && startedSnapshot.instanceId.length > 0
+    && typeof finishedSnapshot.instanceId === "string"
+    && finishedSnapshot.instanceId.length > 0
+    && startedSnapshot.instanceId === finishedSnapshot.instanceId
+    && (!Array.isArray(report.observedGenerationIds) || (report.observedGenerationIds.length === 1 && report.observedGenerationIds[0] === startedSnapshot.generationId))
+    && (!Array.isArray(report.observedInstanceIds) || (report.observedInstanceIds.length === 1 && report.observedInstanceIds[0] === startedSnapshot.instanceId));
   report.assertions = {
-    noUnexpectedCoreRestarts: delta("coreRestarts") === 0,
-    noUnexpectedSupervisorRestarts: delta("totalRestartCount") === 0,
-    noUnexpectedTunnelRestarts: delta("tunnelRestarts") === 0,
-    noUnexpectedAdapterRestarts: delta("adapterRestarts") === 0,
-    noRestartFailures: delta("totalRestartFailures") === 0,
+    noUnexpectedCoreRestarts: zeroSupervisorDelta("coreRestarts"),
+    noUnexpectedSupervisorRestarts: zeroSupervisorDelta("totalRestartCount"),
+    noUnexpectedTunnelRestarts: zeroSupervisorDelta("tunnelRestarts"),
+    noUnexpectedAdapterRestarts: zeroSupervisorDelta("adapterRestarts"),
+    noRestartFailures: zeroSupervisorDelta("totalRestartFailures"),
     noOrphanedApprovals: finishedSnapshot.sessions.orphanedPendingApprovals === 0,
     noPendingApprovalRows: finishedSnapshot.sessions.pendingApprovalRows === 0,
     noLivePolicyWaiters: finishedSnapshot.sessions.activePolicyWaiters === 0,
@@ -1358,8 +1419,7 @@ if (startedSnapshot && finishedSnapshot) {
     transportsReclaimed: outstandingTransportCount() === 0
       && ownedTransports.size > 0
       && [...ownedTransports.values()].every((record) => record.closedAt !== undefined),
-    generationIdentityPresent: Boolean(finishedSnapshot.generationId)
-      && (!startedSnapshot.generationId || startedSnapshot.generationId === finishedSnapshot.generationId),
+    generationIdentityPresent: generationConsistent,
     noUnclassifiedFailures: (report.failureClasses?.unclassified ?? 0) === 0,
     measuredDurationMeetsPolicy: Boolean(report.finishedAt)
       && (Date.parse(report.finishedAt) - Date.parse(report.startedAt)) >= report.requestedHours * 60 * 60_000 * 0.99,

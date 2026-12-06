@@ -9,16 +9,18 @@
 // the verdict. The reviewer/operator approves promotion but cannot forge test
 // results or bypass required evidence: a non-passing verdict is the only
 // output this module can produce for failing evidence.
-import { validateBetaSoakAssertions } from "../beta-soak-contract.mjs";
+import { validateBetaSoakEvidence } from "../beta-soak-contract.mjs";
 
-// Evidence classes that belong to deployment/continuity qualification, not to
-// code qualification. A code-phase failure and a soak-phase failure are
-// different verdicts; diagnostic continuation runs both, the verdict keeps
-// them distinct.
+// Evidence classes that belong to deployment/continuity/operational
+// qualification, not to code qualification. A code-phase failure and a
+// deployment-phase failure are different verdicts; diagnostic continuation
+// runs both, the verdict keeps them distinct.
 export const NON_CODE_EVIDENCE_PHASES = [
   "continuity-soak-evidence",
   "deployment-uptime-evidence",
   "external-host-catalog-evidence",
+  "operational-receipts",
+  "operational-receipts-evidence",
 ];
 
 // Every executor outcome other than an explicit pass blocks qualification.
@@ -56,52 +58,34 @@ export function evaluateCandidateIdentity({ candidate, sourceStarted, endingGitS
 }
 
 export function evaluateSoakEvidence(soak, { candidateBuildId, sourceStartedGitSha }) {
-  if (!soak || soak.status !== "passed") return { passed: false, reason: "missing or non-passing soak report" };
-  if (soak.monitoring?.diagnosticsRequired === false || soak.monitoring?.tunnelRequired === false) {
-    return { passed: false, reason: "soak skipped required diagnostics or tunnel monitoring" };
-  }
-  // K-REV-029: a diagnostic soak (admitted without the exact-build mission
-  // prerequisite) is permanently ineligible — it can never satisfy the
-  // release gate regardless of its assertions.
-  if (soak.soakAdmission?.releaseIneligible === true || soak.soakAdmission?.mode === "diagnostic") {
-    return { passed: false, reason: "soak was admitted as diagnostic-only and is permanently ineligible for release promotion" };
-  }
-  if (soak.soakAdmission?.admitted !== true) {
-    return { passed: false, reason: "soak receipt carries no valid admission decision" };
-  }
-  const started = soak.snapshots?.started;
-  const finished = soak.snapshots?.finished;
-  const startedAtMs = Date.parse(soak.startedAt ?? "");
-  const finishedAtMs = Date.parse(soak.finishedAt ?? "");
-  const timestampsValid = Number.isFinite(startedAtMs)
-    && Number.isFinite(finishedAtMs)
-    && finishedAtMs >= startedAtMs;
-  const buildMatches = Boolean(
-    candidateBuildId
-    && soak.expectedBuildId === candidateBuildId
-    && started?.buildId === candidateBuildId
-    && finished?.buildId === candidateBuildId,
-  );
-  const sourceMatches = Boolean(
-    started?.gitSha === sourceStartedGitSha
-    && finished?.gitSha === sourceStartedGitSha
-    && (finished?.gitDirty === undefined || Number(finished.gitDirty) === 0),
-  );
-  const assertionCheck = validateBetaSoakAssertions(soak.assertions);
+  const check = validateBetaSoakEvidence(soak, {
+    candidateBuildId,
+    sourceSha: sourceStartedGitSha,
+  });
   return {
-    passed: timestampsValid && buildMatches && sourceMatches && assertionCheck.valid,
-    timestampsValid,
-    buildMatches,
-    sourceMatches,
-    assertions: assertionCheck.valid,
-    missingAssertions: assertionCheck.missing,
-    invalidAssertions: assertionCheck.invalid,
-    reason: timestampsValid && buildMatches && sourceMatches && assertionCheck.valid ? undefined : "soak timestamps, identity, or required assertions did not match the candidate",
+    passed: check.valid,
+    verdict: check.verdict,
+    timestampsValid: check.timestampsValid,
+    buildMatches: check.buildMatches,
+    sourceMatches: check.sourceMatches,
+    generationConsistent: check.generationConsistent,
+    supervisorCountersValid: check.supervisorCountersValid,
+    durationValid: check.durationValid,
+    assertions: check.assertionsValid,
+    missingAssertions: check.missingAssertions,
+    invalidAssertions: check.invalidAssertions,
+    reasons: check.reasons,
+    reason: check.valid ? undefined : check.reasons.join("; "),
   };
 }
 
 // Pure verdict over assembled evidence. `phases` are the controller's
 // recorded executor outcomes; this function never re-runs them.
+//
+// K-REV-042: code-only success produces `status: "code_qualified"`,
+// `codeQualified: true`, `releaseQualified: false`, `deploymentQualified: false`,
+// `promotionEligible: false`, and `qualified: false` so downstream consumers
+// can never confuse code qualification with overall release qualification.
 export function evaluateGateVerdict({
   phases = [],
   codeOnly = false,
@@ -119,21 +103,44 @@ export function evaluateGateVerdict({
     && identityStable
     && dirtySetStable
     && cleanAtEnd;
-  const soakQualified = codeOnly
-    ? true
-    : phases.find((phase) => phase.id === "continuity-soak-evidence")?.status === "passed"
-      && phases.find((phase) => phase.id === "deployment-uptime-evidence")?.status === "passed"
-      && phases.find((phase) => phase.id === "external-host-catalog-evidence")?.status === "passed";
-  const qualified = codeQualified && soakQualified;
+
+  if (codeOnly) {
+    return {
+      stage: "code",
+      codeQualified,
+      soakQualified: false,
+      operationalQualified: false,
+      deploymentQualified: false,
+      releaseQualified: false,
+      promotionEligible: false,
+      qualified: false,
+      status: codeQualified ? "code_qualified" : "code_failed",
+      resultLabel: codeQualified ? "CODE QUALIFIED; DEPLOYMENT EVIDENCE REQUIRED" : "NOT QUALIFIED",
+    };
+  }
+
+  const soakPassed = phases.find((phase) => phase.id === "continuity-soak-evidence")?.status === "passed";
+  const uptimePassed = phases.find((phase) => phase.id === "deployment-uptime-evidence")?.status === "passed";
+  const externalCatalogPassed = phases.find((phase) => phase.id === "external-host-catalog-evidence")?.status === "passed";
+  const operationalPassed = phases.find((phase) => phase.id === "operational-receipts-evidence")?.status === "passed";
+
+  const soakQualified = soakPassed && uptimePassed && externalCatalogPassed;
+  const deploymentQualified = codeQualified && soakPassed && uptimePassed && operationalPassed;
+  const releaseQualified = codeQualified && soakPassed && uptimePassed && externalCatalogPassed && operationalPassed;
   return {
+    stage: "combined",
     codeQualified,
     soakQualified,
-    qualified,
-    status: qualified ? "qualified" : (codeOnly ? "code_failed" : "failed"),
-    resultLabel: qualified
+    operationalQualified: operationalPassed,
+    deploymentQualified,
+    releaseQualified,
+    promotionEligible: releaseQualified,
+    qualified: releaseQualified,
+    status: releaseQualified ? "qualified" : "failed",
+    resultLabel: releaseQualified
       ? "QUALIFIED"
       : codeQualified
-        ? (codeOnly ? "CODE QUALIFIED; DEPLOYMENT EVIDENCE REQUIRED" : "CODE QUALIFIED; UPTIME, CONTINUITY, OR EXTERNAL CATALOG EVIDENCE REQUIRED")
+        ? "CODE QUALIFIED; UPTIME, CONTINUITY, OPERATIONAL RECEIPTS, OR EXTERNAL CATALOG EVIDENCE REQUIRED"
         : "NOT QUALIFIED",
   };
 }

@@ -32,6 +32,14 @@ on:
       buildId:
         description: "Immutable candidate buildId (releases/<buildId>) from the qualified beta-qualification.json"
         required: true
+      profile:
+        description: "Declared deployment profile from deploy/qualification/deployment-profiles.json"
+        required: false
+        type: choice
+        default: production
+        options:
+          - production
+          - qualification-isolated
       dry-run:
         description: "Stage and verify the package without publishing"
         type: boolean
@@ -51,8 +59,7 @@ jobs:
       attestations: write
       id-token: write
     env:
-      KONTROL_STATE_DIR: ${{ vars.KONTROL_STATE_DIR }}
-      KONTROL_SERVICE_DATA_DIR: ${{ vars.KONTROL_SERVICE_DATA_DIR }}
+      KONTROL_QUALIFY_PROFILE_ID: ${{ inputs.profile || vars.KONTROL_QUALIFY_PROFILE_ID || 'production' }}
       KONTROL_QUALIFY_EXPECTED_BUILD_ID: ${{ inputs.buildId }}
       KONTROL_QUALIFY_EXPECTED_SOURCE_SHA: ${{ github.sha }}
       KONTROL_QUALIFY_REPORT: ${{ runner.temp }}/deployment-uptime-qualification.json
@@ -66,7 +73,7 @@ jobs:
           node-version: 22.19.0
 
       - name: Verify deployment has earned stable status
-        run: node scripts/qualify-deployment-uptime.mjs --require-qualified
+        run: node scripts/qualify-deployment-uptime.mjs --profile "$KONTROL_QUALIFY_PROFILE_ID" --require-qualified
 
       - name: Sign the qualified uptime receipt
         uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
@@ -106,24 +113,6 @@ jobs:
           name: deployment-uptime-${{ inputs.buildId }}
           path: .kontrol-qualification/uptime
 
-      - name: Re-verify deployment uptime receipt
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KONTROL_RELEASE_BUILD_ID: ${{ inputs.buildId }}
-          KONTROL_RELEASE_SOURCE_SHA: ${{ github.sha }}
-        run: |
-          gh attestation verify .kontrol-qualification/uptime/deployment-uptime-qualification.json \
-            --repo "$GITHUB_REPOSITORY" \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
-          node --input-type=module -e '
-            import { readFileSync } from "node:fs";
-            const receipt = JSON.parse(readFileSync(".kontrol-qualification/uptime/deployment-uptime-qualification.json", "utf8"));
-            if (receipt.kind !== "kontrol-deployment-uptime-qualification" || receipt.qualified !== true || receipt.status !== "qualified") throw new Error("Deployment uptime receipt is not qualified");
-            if (receipt.deployment?.buildId !== process.env.KONTROL_RELEASE_BUILD_ID) throw new Error("Deployment uptime receipt buildId mismatch");
-            if (receipt.deployment?.sourceSha !== process.env.KONTROL_RELEASE_SOURCE_SHA) throw new Error("Deployment uptime receipt source SHA mismatch");
-            if (receipt.uptimeMs < 12 * 60 * 60 * 1000) throw new Error("Deployment uptime receipt is below 12 hours");
-          '
-
       - name: Download the qualification bundle
         env:
           GH_TOKEN: ${{ github.token }}
@@ -156,6 +145,37 @@ jobs:
             --out .kontrol-qualification
           echo "buildId=${KONTROL_RELEASE_BUILD_ID}" >> "$GITHUB_OUTPUT"
           echo "candidate=$(pwd)/.kontrol-qualification/bundle/kontrol-qualification-${KONTROL_RELEASE_BUILD_ID}/candidate" >> "$GITHUB_OUTPUT"
+
+      - name: Re-verify deployment uptime receipt against attested bundle subject
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KONTROL_RELEASE_BUILD_ID: ${{ inputs.buildId }}
+          KONTROL_RELEASE_SOURCE_SHA: ${{ github.sha }}
+          KONTROL_QUALIFY_PROFILE_ID: ${{ inputs.profile || vars.KONTROL_QUALIFY_PROFILE_ID || 'production' }}
+        run: |
+          gh attestation verify .kontrol-qualification/uptime/deployment-uptime-qualification.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { validateBetaDeploymentUptimeReceipt } from "./scripts/beta-soak-contract.mjs";
+            import { resolveDeploymentProfile } from "./scripts/lib/deployment-profiles.mjs";
+            const uptime = JSON.parse(readFileSync(".kontrol-qualification/uptime/deployment-uptime-qualification.json", "utf8"));
+            const bundled = JSON.parse(readFileSync(`.kontrol-qualification/bundle/kontrol-qualification-${process.env.KONTROL_RELEASE_BUILD_ID}/beta-qualification.json`, "utf8"));
+            const declared = resolveDeploymentProfile(process.env.KONTROL_QUALIFY_PROFILE_ID);
+            const check = validateBetaDeploymentUptimeReceipt(uptime, {
+              candidateBuildId: process.env.KONTROL_RELEASE_BUILD_ID,
+              sourceSha: process.env.KONTROL_RELEASE_SOURCE_SHA,
+              contentSha256: bundled.candidate?.metadata?.contentSha256,
+              requireSubjectBinding: true,
+              expectedEnvironment: declared.environment,
+              expectedServiceName: bundled.deploymentUptime?.subject?.serviceName ?? declared.serviceName,
+              expectedStateDirectory: bundled.deploymentUptime?.subject?.stateDirectory ?? declared.stateDirectory,
+              expectedGenerationId: bundled.soak?.finished?.generationId,
+              expectedInstanceId: bundled.soak?.finished?.instanceId,
+            });
+            if (!check.valid) throw new Error(`Attested uptime receipt failed subject/generation verification: ${check.reasons.join("; ")}`);
+          '
 
       - name: Upload the verified candidate for the publish job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
