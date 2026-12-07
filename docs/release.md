@@ -17,6 +17,23 @@ below is the product-level meaning those gates enforce.
 The project version (`package.json`) makes no maturity claim by itself; the
 qualification receipts and the published artifact identity are the claim.
 
+## Policy tracks (K-REV-047 Option A + private vs. public separation)
+
+Kontrol builds **one immutable product artifact** per source commit, but
+separates **private operational deployment** from **public stable-release
+publication** and **provider-specific host integration acceptance** in the v3
+release evidence contract (`scripts/lib/release-evidence-contract.mjs`):
+
+| Policy Track | Required Underlying Evidence | Public npm Eligible? | Explicit Non-Claims |
+|---|---|---|---|
+| `private_operational_deployment` | Clean checkout + `codeQualified` + `artifactBytesVerified` + `faultMatrix` + continuity `soak` + build/subject-bound `operationalReceipts` | **No** (refused by `release-verify.mjs`) | `public_stable_release`, `chatgpt_host_catalog_registry` |
+| `public_general_mcp` | All `private_operational_deployment` evidence + CI-attested 12h `deploymentUptime` (same subject/generation/instance) + verified external transport | **Yes** (explicit `KONTROL_RELEASE_TRACK=public_general_mcp`) | `chatgpt_host_catalog_registry` (unless independently verified) |
+| `public_chatgpt_qualified` *(default strict track)* | All `public_general_mcp` evidence + `externalCatalogFresh` (`hostRegistrationVerified`) | **Yes** (default) | None |
+
+Private operational deployments never masquerade as public stable releases, and
+`public_general_mcp` never claims verified ChatGPT host-registry support
+without genuine host-integration evidence.
+
 ## Support contract (production)
 
 - **Supported platform:** Linux with systemd. The systemd core unit is the

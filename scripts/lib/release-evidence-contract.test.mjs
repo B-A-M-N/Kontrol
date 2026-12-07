@@ -13,12 +13,15 @@ import {
   resolveRequiredOperationalKindsFromContract,
 } from "./operational-receipt-contract.mjs";
 import {
+  RELEASE_POLICY_TRACKS,
   RELEASE_RECEIPT_VERSION,
   REQUIRED_COMBINED_CHECKS,
   assembleCombinedQualificationReceipt,
   computeEvidenceDigest,
   validateCombinedQualificationReceipt,
+  validateQualificationForTrack,
 } from "./release-evidence-contract.mjs";
+import { buildQualifiedV3ReceiptFixture } from "./test-qualified-receipt-fixture.mjs";
 import { MINIMUM_DEPLOYMENT_UPTIME_MS, REQUIRED_BETA_SOAK_ASSERTIONS } from "../beta-soak-contract.mjs";
 
 // ── K-REV-048: zero drift between capability contract and gate validator ─────
@@ -246,7 +249,52 @@ function validFaultMatrix() {
   assert.equal(assembled.qualified, false, "unverified external catalog blocks combined qualification");
   assert.equal(typeof assembled.evidenceDigests.soak, "string");
   assert.equal(assembled.evidenceDigests.soak.length, 64);
-  console.log("release-evidence-contract.test: K-REV-050 unified v3 receipt assembly — ok");
+
+  // K-REV-047 Option A + Private vs. Public policy tracks:
+  // 1. Private operational deployment qualifies with code + artifact + soak +
+  //    operational receipts (without requiring CI uptime or ChatGPT host
+  //    registry), while remaining explicitly publicReleaseEligible=false.
+  assert.equal(assembled.policyTracks[RELEASE_POLICY_TRACKS.PRIVATE_OPERATIONAL_DEPLOYMENT].eligible, true);
+  assert.equal(assembled.policyTracks[RELEASE_POLICY_TRACKS.PRIVATE_OPERATIONAL_DEPLOYMENT].publicReleaseEligible, false);
+  const privCheck = validateQualificationForTrack(assembled, RELEASE_POLICY_TRACKS.PRIVATE_OPERATIONAL_DEPLOYMENT);
+  assert.equal(privCheck.valid, true, `private operational track must validate: ${privCheck.reasons.join("; ")}`);
+  assert.equal(privCheck.publicReleaseEligible, false);
+  assert.ok(privCheck.unsupportedClaims.includes("public_stable_release"));
+
+  // 2. public_general_mcp fails when external transport is unverified.
+  const genFail = validateQualificationForTrack(assembled, RELEASE_POLICY_TRACKS.PUBLIC_GENERAL_MCP);
+  assert.equal(genFail.valid, false, "public_general_mcp must fail without verified external transport");
+
+  // 3. public_general_mcp passes with verified external transport + 12h CI
+  //    uptime even when ChatGPT host registration is unverified, while
+  //    public_chatgpt_qualified stays strictly blocked!
+  const fullFixture = buildQualifiedV3ReceiptFixture({
+    buildId,
+    gitSha,
+    contentSha256,
+    artifactPath: `releases/${buildId}`,
+  });
+  const unverifiedHostCatalog = { ...fullFixture.underlyingEvidence.externalCatalog, status: "unverified" };
+  const generalOnlyReceipt = assembleCombinedQualificationReceipt({
+    inputs: fullFixture.inputs,
+    codeReceiptPresent: true,
+    codeQualified: true,
+    candidate: fullFixture.candidate,
+    source: fullFixture.source,
+    faultMatrix: fullFixture.underlyingEvidence.faultMatrix,
+    soak: fullFixture.underlyingEvidence.soak,
+    deploymentUptime: fullFixture.underlyingEvidence.deploymentUptime,
+    externalCatalog: unverifiedHostCatalog,
+    operationalReport: fullFixture.underlyingEvidence.operationalReceipts,
+    artifactContentVerified: true,
+    expectedToolSurfaceVersion: fullFixture.candidate.metadata.toolSurfaceVersion ?? "2026-12-07",
+  });
+  assert.equal(generalOnlyReceipt.policyTracks[RELEASE_POLICY_TRACKS.PUBLIC_GENERAL_MCP].eligible, true);
+  assert.equal(generalOnlyReceipt.policyTracks[RELEASE_POLICY_TRACKS.PUBLIC_CHATGPT_QUALIFIED].eligible, false);
+  assert.equal(generalOnlyReceipt.hostIntegrations.chatgpt_mcp_host.qualified, false);
+  assert.equal(validateQualificationForTrack(generalOnlyReceipt, RELEASE_POLICY_TRACKS.PUBLIC_GENERAL_MCP).valid, true);
+  assert.equal(validateQualificationForTrack(generalOnlyReceipt, RELEASE_POLICY_TRACKS.PUBLIC_CHATGPT_QUALIFIED).valid, false);
+  console.log("release-evidence-contract.test: K-REV-050 unified v3 assembly + K-REV-047 policy tracks — ok");
 }
 
 console.log("release-evidence-contract.test.mjs: ALL CHECKS PASSED");

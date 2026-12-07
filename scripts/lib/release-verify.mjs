@@ -20,7 +20,11 @@ import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { validateRelease } from "./validate-release.mjs";
 import { verifyReleaseArtifact } from "./release-retention.mjs";
-import { validateCombinedQualificationReceipt } from "./release-evidence-contract.mjs";
+import {
+  PUBLIC_RELEASE_TRACKS,
+  RELEASE_POLICY_TRACKS,
+  validateQualificationForTrack,
+} from "./release-evidence-contract.mjs";
 
 export class ReleaseVerificationError extends Error {
   constructor(message) {
@@ -51,7 +55,13 @@ export function readReceipt(receiptPath, options = {}) {
   } catch (error) {
     fail(`qualification receipt is unreadable: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const validation = validateCombinedQualificationReceipt(receipt, options);
+  const track = options.releaseTrack
+    ?? process.env.KONTROL_RELEASE_TRACK
+    ?? RELEASE_POLICY_TRACKS.PUBLIC_CHATGPT_QUALIFIED;
+  if (!PUBLIC_RELEASE_TRACKS.includes(track)) {
+    fail(`release track "${track}" is not eligible for public publication (allowed: ${PUBLIC_RELEASE_TRACKS.join(", ")})`);
+  }
+  const validation = validateQualificationForTrack(receipt, track, options);
   if (!validation.valid) {
     fail(`qualification receipt failed release evidence contract: ${validation.reasons.join("; ")}`);
   }

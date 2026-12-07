@@ -1,7 +1,7 @@
-# K-REV-047 — Release Capability Contract Proposal
+# K-REV-047 — Release Capability Contract (Option A Adopted)
 
-**Status:** PROPOSED — requires explicit operator authorization before changing the binding release gate.
-**Current binding policy:** UNCHANGED. `externalCatalogFresh` (`hostRegistrationVerified === true`) remains mandatory for `stage: "combined"` stable-beta publication until explicitly amended by operator decision.
+**Status:** **ADOPTED & IMPLEMENTED** (2026-12-07) per explicit operator authorization, separating **private operational deployment** (`private_operational_deployment`), **general-purpose public release** (`public_general_mcp`), and **provider-qualified ChatGPT release** (`public_chatgpt_qualified`, retained as the default strict track).
+**Implementation:** `scripts/lib/release-evidence-contract.mjs` (`RELEASE_POLICY_TRACKS`, `validateQualificationForTrack`, `policyTracks`, `hostIntegrations`), `scripts/lib/release-verify.mjs` (refuses `private_operational_deployment` for npm publication; defaults to `public_chatgpt_qualified`), and `docs/release.md`.
 
 ---
 
