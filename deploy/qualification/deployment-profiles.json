@@ -27,7 +27,7 @@
       "stateDirectory": "${HOME}/.kontrol-qualification/state",
       "serviceDataDirectory": "${HOME}/.kontrol-qualification",
       "operationalContract": {
-        "deploymentProfile": "isolated_qualification",
+        "deploymentProfile": "workspace_only",
         "requiredCapabilities": [],
         "requireAgentMessageReceipt": false,
         "requirePersistentReviewLoop": false
