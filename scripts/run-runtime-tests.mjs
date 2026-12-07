@@ -63,6 +63,9 @@ function compileRuntimeArtifact() {
   const boundedFileWrite = join(artifactDirectory, "bounded-file-write.mjs");
   copyFileSync(join(root, "scripts", "lib", "bounded-file-write.mjs"), boundedFileWrite);
   if (!existsSync(boundedFileWrite)) throw new Error("temporary runtime artifact is missing bounded-file-write.mjs");
+  const operationalCapabilityContract = join(artifactDirectory, "operational-capability-contract.mjs");
+  copyFileSync(join(root, "scripts", "lib", "operational-capability-contract.mjs"), operationalCapabilityContract);
+  if (!existsSync(operationalCapabilityContract)) throw new Error("temporary runtime artifact is missing operational-capability-contract.mjs");
 }
 
 // A suite that spawns a bundled adapter child needs the compiled runtime

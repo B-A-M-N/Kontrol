@@ -11,10 +11,133 @@
 // its last valid checkpoint and distinguishing workload death from candidate
 // server failure.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 export const SOAK_OWNER_SCHEMA_VERSION = 1;
+
+export class StaleSoakOwnerError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "StaleSoakOwnerError";
+  }
+}
+
+export function defaultLockPathForReport(reportPath) {
+  return `${reportPath}.owner.lock`;
+}
+
+function sleepSync(ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // bounded short spin for lock contention (<20ms)
+  }
+}
+
+/**
+ * K-REV-053: atomic O_CREAT|O_EXCL exclusive lock serializing soak lease
+ * acquisition, checkpoint writes, and controller reconciliation.
+ */
+export function withSoakLock(lockPath, fn, { maxWaitMs = 5_000, deps = {} } = {}) {
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + maxWaitMs;
+  let fd;
+  while (true) {
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+      const holder = {
+        pid: process.pid,
+        processStartToken: getProcessStartToken(process.pid, deps.readFile),
+        bootId: deps.currentBootId ?? getHostBootId(deps.readFile),
+        acquiredAt: new Date().toISOString(),
+      };
+      writeFileSync(fd, `${JSON.stringify(holder)}\n`);
+      closeSync(fd);
+      fd = undefined;
+      break;
+    } catch (error) {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* ignore */ }
+        fd = undefined;
+      }
+      if (error?.code !== "EEXIST") throw error;
+      // Check if existing lock holder is dead; if so, reap stale lock atomically.
+      const existing = readJsonSafe(lockPath);
+      if (existing.valid && !inspectOwnerLiveness(existing.value, deps).alive) {
+        try { unlinkSync(lockPath); } catch { /* raced with another reaper */ }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for exclusive soak ownership lock at ${lockPath}`);
+      }
+      sleepSync(15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { unlinkSync(lockPath); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * K-REV-053: atomically acquire soak ownership under the exclusive lock.
+ * Eliminates TOCTOU races between concurrent soak launches.
+ */
+export function acquireSoakOwnership({
+  reportPath,
+  leasePath = defaultLeasePathForReport(reportPath),
+  lockPath = defaultLockPathForReport(reportPath),
+  lease,
+} = {}, deps = {}) {
+  return withSoakLock(lockPath, () => {
+    const existingRead = readJsonSafe(leasePath);
+    if (existingRead.valid && existingRead.value?.status === "running") {
+      const liveness = inspectOwnerLiveness(existingRead.value, deps);
+      if (liveness.alive) {
+        throw new Error(
+          `[beta-soak] REFUSED: live soak run ${existingRead.value.runId} (pid=${existingRead.value.pid}) already owns ${reportPath}`,
+        );
+      }
+    }
+    atomicWriteJson(leasePath, lease);
+    return lease;
+  }, { deps });
+}
+
+/**
+ * K-REV-053: fenced checkpoint writer. Verifies under the exclusive lock that
+ * `runId` is still the active running owner of `leasePath` before writing
+ * `reportPath` or `leasePath`. A stale, reconciled, or superseded writer is
+ * fenced with `StaleSoakOwnerError` and cannot clobber newer or terminal state.
+ */
+export function writeOwnedSoakCheckpoint({
+  reportPath,
+  leasePath = defaultLeasePathForReport(reportPath),
+  lockPath = defaultLockPathForReport(reportPath),
+  runId,
+  report,
+  lease,
+} = {}, deps = {}) {
+  return withSoakLock(lockPath, () => {
+    const currentRead = readJsonSafe(leasePath);
+    if (!currentRead.valid || !currentRead.value) {
+      throw new StaleSoakOwnerError(`Soak ownership lease missing or unreadable at ${leasePath}; refusing write for run ${runId}`);
+    }
+    if (currentRead.value.runId !== runId) {
+      throw new StaleSoakOwnerError(
+        `Stale soak writer fenced: lease owned by ${currentRead.value.runId}, refusing write from ${runId}`,
+      );
+    }
+    if (currentRead.value.status !== "running") {
+      throw new StaleSoakOwnerError(
+        `Stale soak writer fenced: lease ${runId} is already terminal (${currentRead.value.status})`,
+      );
+    }
+    atomicWriteJson(reportPath, report);
+    atomicWriteJson(leasePath, lease);
+  }, { deps });
+}
 
 export function getHostBootId(readFile = readFileSync) {
   try {
@@ -158,49 +281,52 @@ export function createSoakOwnerLease({
 export async function reconcileSoakOwnership({
   reportPath,
   leasePath = defaultLeasePathForReport(reportPath),
+  lockPath = defaultLockPathForReport(reportPath),
   now = new Date(),
   probeCandidateServer,
 } = {}, deps = {}) {
   const nowIso = now instanceof Date ? now.toISOString() : new Date(now).toISOString();
-  const leaseRead = readJsonSafe(leasePath);
-  const reportRead = readJsonSafe(reportPath);
 
-  if (!leaseRead.exists && !reportRead.exists) {
-    return { reconciled: false, alive: false, status: "missing", reason: "no_lease_or_report" };
-  }
-
-  const lease = leaseRead.valid ? leaseRead.value : undefined;
-  const report = reportRead.valid ? reportRead.value : undefined;
-
-  // Already terminal and valid JSON: never retroactively rewrite a terminal receipt.
-  const terminalStatuses = new Set(["passed", "failed", "interrupted", "terminated_abnormally"]);
-  if (report && terminalStatuses.has(report.status)) {
-    if (lease && lease.status === "running") {
-      atomicWriteJson(leasePath, {
-        ...lease,
-        status: report.status,
-        reconciledAt: nowIso,
-      });
+  // First check under the lock whether reconciliation is needed and gather the
+  // targetUrl without holding the lock across network I/O.
+  const preCheck = withSoakLock(lockPath, () => {
+    const leaseRead = readJsonSafe(leasePath);
+    const reportRead = readJsonSafe(reportPath);
+    if (!leaseRead.exists && !reportRead.exists) {
+      return { done: true, result: { reconciled: false, alive: false, status: "missing", reason: "no_lease_or_report" } };
     }
-    return { reconciled: false, alive: false, status: report.status, reason: "already_terminal" };
-  }
+    const lease = leaseRead.valid ? leaseRead.value : undefined;
+    const report = reportRead.valid ? reportRead.value : undefined;
+    const terminalStatuses = new Set(["passed", "failed", "interrupted", "terminated_abnormally"]);
+    if (report && terminalStatuses.has(report.status)) {
+      if (lease && lease.status === "running") {
+        atomicWriteJson(leasePath, { ...lease, status: report.status, reconciledAt: nowIso });
+      }
+      return { done: true, result: { reconciled: false, alive: false, status: report.status, reason: "already_terminal" } };
+    }
+    const liveness = inspectOwnerLiveness(lease, deps);
+    if (liveness.alive) {
+      return {
+        done: true,
+        result: {
+          reconciled: false,
+          alive: true,
+          status: report?.status ?? "running",
+          reason: "owner_alive",
+          runId: lease.runId,
+          lastHeartbeatAt: lease.lastHeartbeatAt,
+          lastCompletedIteration: lease.lastCompletedIteration,
+        },
+      };
+    }
+    return { done: false, targetUrl: report?.targetUrl ?? lease?.targetUrl };
+  }, { deps });
 
-  const liveness = inspectOwnerLiveness(lease, deps);
-  if (liveness.alive) {
-    return {
-      reconciled: false,
-      alive: true,
-      status: report?.status ?? "running",
-      reason: "owner_alive",
-      runId: lease.runId,
-      lastHeartbeatAt: lease.lastHeartbeatAt,
-      lastCompletedIteration: lease.lastCompletedIteration,
-    };
-  }
+  if (preCheck.done) return preCheck.result;
 
-  // Distinguish workload death from candidate-server failure when possible.
+  // Probe candidate server outside the filesystem lock.
   let candidateServerAlive = null;
-  const targetUrl = report?.targetUrl ?? lease?.targetUrl;
+  const targetUrl = preCheck.targetUrl;
   if (typeof probeCandidateServer === "function") {
     try {
       candidateServerAlive = Boolean(await probeCandidateServer(targetUrl));
@@ -218,79 +344,104 @@ export async function reconcileSoakOwnership({
     }
   }
 
-  const receiptCorrupted = reportRead.exists && !reportRead.valid;
-  const terminationReason = receiptCorrupted ? "receipt_write_interrupted" : liveness.reason;
-  const terminationDiagnostics = {
-    reason: terminationReason,
-    livenessReason: liveness.reason,
-    detectedAt: nowIso,
-    bootIdChanged: liveness.bootIdChanged,
-    pidReused: liveness.pidReused,
-    receiptCorrupted,
-    ...(reportRead.error ? { receiptParseError: reportRead.error } : {}),
-    lastHeartbeatAt: lease?.lastHeartbeatAt ?? report?.ownership?.lastHeartbeatAt ?? null,
-    lastCompletedIteration: lease?.lastCompletedIteration ?? report?.iterations ?? 0,
-    ownerPid: lease?.pid ?? null,
-    ownerProcessStartToken: lease?.processStartToken ?? null,
-    ownerBootId: lease?.bootId ?? null,
-    supervisorOwnership: lease?.supervisorOwnership ?? null,
-    candidateServerAlive,
-    failureDomain: candidateServerAlive === true
-      ? "workload_interrupted_candidate_alive"
-      : candidateServerAlive === false
-        ? "workload_interrupted_candidate_unreachable"
-        : "workload_interrupted_candidate_unknown",
-  };
-
-  const reconciledReport = report
-    ? {
-      ...report,
-      status: "terminated_abnormally",
-      finishedAt: nowIso,
-      soakAdmission: {
-        ...(report.soakAdmission ?? {}),
-        releaseIneligible: true,
-        ineligibleReason: `workload terminated abnormally (${terminationReason})`,
-      },
-      terminationDiagnostics,
-      reconciledByControllerAt: nowIso,
+  // Re-verify under the exclusive lock before committing terminal reconciliation
+  // so we can never race with a concurrent fresh acquisition or heartbeat.
+  return withSoakLock(lockPath, () => {
+    const leaseRead = readJsonSafe(leasePath);
+    const reportRead = readJsonSafe(reportPath);
+    const lease = leaseRead.valid ? leaseRead.value : undefined;
+    const report = reportRead.valid ? reportRead.value : undefined;
+    const terminalStatuses = new Set(["passed", "failed", "interrupted", "terminated_abnormally"]);
+    if (report && terminalStatuses.has(report.status)) {
+      return { reconciled: false, alive: false, status: report.status, reason: "already_terminal" };
     }
-    : {
-      kind: "kontrol-beta-wall-clock-soak",
-      status: "terminated_abnormally",
-      startedAt: lease?.startedAt ?? nowIso,
-      finishedAt: nowIso,
-      expectedBuildId: lease?.candidateBuildId,
-      targetUrl: lease?.targetUrl,
-      deploymentSubject: lease?.deploymentSubject,
-      iterations: lease?.lastCompletedIteration ?? 0,
-      soakAdmission: {
-        admitted: false,
-        mode: "interrupted",
-        releaseIneligible: true,
-        ineligibleReason: `workload terminated abnormally (${terminationReason})`,
-      },
-      ownership: lease,
-      assertions: {},
-      terminationDiagnostics,
-      reconciledByControllerAt: nowIso,
+    const liveness = inspectOwnerLiveness(lease, deps);
+    if (liveness.alive) {
+      return {
+        reconciled: false,
+        alive: true,
+        status: report?.status ?? "running",
+        reason: "owner_alive",
+        runId: lease.runId,
+        lastHeartbeatAt: lease.lastHeartbeatAt,
+        lastCompletedIteration: lease.lastCompletedIteration,
+      };
+    }
+
+    const receiptCorrupted = reportRead.exists && !reportRead.valid;
+    const terminationReason = receiptCorrupted ? "receipt_write_interrupted" : liveness.reason;
+    const terminationDiagnostics = {
+      reason: terminationReason,
+      livenessReason: liveness.reason,
+      detectedAt: nowIso,
+      bootIdChanged: liveness.bootIdChanged,
+      pidReused: liveness.pidReused,
+      receiptCorrupted,
+      ...(reportRead.error ? { receiptParseError: reportRead.error } : {}),
+      lastHeartbeatAt: lease?.lastHeartbeatAt ?? report?.ownership?.lastHeartbeatAt ?? null,
+      lastCompletedIteration: lease?.lastCompletedIteration ?? report?.iterations ?? 0,
+      ownerPid: lease?.pid ?? null,
+      ownerProcessStartToken: lease?.processStartToken ?? null,
+      ownerBootId: lease?.bootId ?? null,
+      supervisorOwnership: lease?.supervisorOwnership ?? null,
+      candidateServerAlive,
+      failureDomain: candidateServerAlive === true
+        ? "workload_interrupted_candidate_alive"
+        : candidateServerAlive === false
+          ? "workload_interrupted_candidate_unreachable"
+          : "workload_interrupted_candidate_unknown",
     };
 
-  atomicWriteJson(reportPath, reconciledReport);
-  if (lease) {
-    atomicWriteJson(leasePath, {
-      ...lease,
-      status: "terminated_abnormally",
-      reconciledAt: nowIso,
-      terminationDiagnostics,
-    });
-  }
+    const reconciledReport = report
+      ? {
+        ...report,
+        status: "terminated_abnormally",
+        finishedAt: nowIso,
+        soakAdmission: {
+          ...(report.soakAdmission ?? {}),
+          releaseIneligible: true,
+          ineligibleReason: `workload terminated abnormally (${terminationReason})`,
+        },
+        terminationDiagnostics,
+        reconciledByControllerAt: nowIso,
+      }
+      : {
+        kind: "kontrol-beta-wall-clock-soak",
+        status: "terminated_abnormally",
+        startedAt: lease?.startedAt ?? nowIso,
+        finishedAt: nowIso,
+        expectedBuildId: lease?.candidateBuildId,
+        targetUrl: lease?.targetUrl,
+        deploymentSubject: lease?.deploymentSubject,
+        iterations: lease?.lastCompletedIteration ?? 0,
+        soakAdmission: {
+          admitted: false,
+          mode: "interrupted",
+          releaseIneligible: true,
+          ineligibleReason: `workload terminated abnormally (${terminationReason})`,
+        },
+        ownership: lease,
+        assertions: {},
+        terminationDiagnostics,
+        reconciledByControllerAt: nowIso,
+      };
 
-  return {
-    reconciled: true,
-    alive: false,
-    status: "terminated_abnormally",
-    reason: terminationReason,
-    terminationDiagnostics,
-  };
+    atomicWriteJson(reportPath, reconciledReport);
+    if (lease) {
+      atomicWriteJson(leasePath, {
+        ...lease,
+        status: "terminated_abnormally",
+        reconciledAt: nowIso,
+        terminationDiagnostics,
+      });
+    }
+
+    return {
+      reconciled: true,
+      alive: false,
+      status: "terminated_abnormally",
+      reason: terminationReason,
+      terminationDiagnostics,
+    };
+  }, { deps });
 }

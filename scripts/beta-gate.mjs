@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { MINIMUM_DEPLOYMENT_UPTIME_MS, validateBetaDeploymentUptimeReceipt, validateBetaFaultMatrix } from "./beta-soak-contract.mjs";
 import { validateBetaExternalCatalogReceipt } from "./beta-external-catalog-contract.mjs";
 import { validateOperationalReceiptReport } from "./lib/operational-receipt-contract.mjs";
-import { RELEASE_RECEIPT_VERSION } from "./lib/release-evidence-contract.mjs";
+import { assembleCombinedQualificationReceipt, RELEASE_RECEIPT_VERSION } from "./lib/release-evidence-contract.mjs";
+import { verifyReleaseArtifact } from "./lib/release-retention.mjs";
 import { testHarnessEnvironment } from "./lib/tool-environment.mjs";
 import { runQualificationProcess } from "./lib/qualification-process.mjs";
 import { evaluateCandidateIdentity, evaluateGateVerdict, evaluateSoakEvidence } from "./lib/qualification-evaluator.mjs";
@@ -353,6 +354,10 @@ try {
 // Combined gates require live operational evidence bound to the exact
 // immutable candidate build. A missing or stale receipt is a failure, not a
 // warning: local tests never substitute for a real WebUI/human/worker round trip.
+let combinedRawOperational;
+let combinedRawSoak;
+let combinedRawDeploymentUptime;
+let combinedRawExternalCatalog;
 if (!codeOnly) {
   const expectedToolSurface = receipt.candidate?.metadata?.toolSurfaceVersion
     || process.env.KONTROL_EXPECTED_TOOL_SURFACE_VERSION
@@ -384,6 +389,7 @@ if (!codeOnly) {
   } catch {
     operationalReport = undefined;
   }
+  combinedRawOperational = operationalReport;
   const operationalCheck = validateOperationalReceiptReport(operationalReport, {
     candidateBuildId: receipt.candidate?.buildId,
     expectedToolSurfaceVersion: expectedToolSurface,
@@ -467,6 +473,7 @@ if (!codeOnly) {
     soak = undefined;
     receipt.soak = { path: soakReportPath, error: error instanceof Error ? error.message : String(error) };
   }
+  combinedRawSoak = soak;
   const soakCheck = evaluateSoakEvidence(soak, {
     candidateBuildId: receipt.candidate?.buildId,
     sourceStartedGitSha: receipt.source.started.gitSha,
@@ -496,6 +503,7 @@ if (!codeOnly) {
   } catch (error) {
     receipt.deploymentUptime = { path: deploymentUptimeReceiptPath, error: error instanceof Error ? error.message : String(error) };
   }
+  combinedRawDeploymentUptime = deploymentUptime;
   const deploymentUptimeCheck = validateBetaDeploymentUptimeReceipt(deploymentUptime, {
     candidateBuildId: receipt.candidate?.buildId,
     sourceSha: receipt.source.started.gitSha,
@@ -537,6 +545,7 @@ if (!codeOnly) {
       error: error instanceof Error ? error.message : String(error),
     };
   }
+  combinedRawExternalCatalog = externalCatalog;
   const candidateMetadata = receipt.candidate?.metadata;
   const expectedMcpVersion = typeof candidateMetadata?.version === "string"
     && typeof candidateMetadata?.contentSha256 === "string"
@@ -584,18 +593,68 @@ receipt.deploymentQualified = verdict.deploymentQualified;
 receipt.promotionEligible = verdict.promotionEligible;
 receipt.qualified = verdict.qualified;
 receipt.status = verdict.status;
-if (!codeOnly) {
-  receipt.checks = {
-    ...(receipt.checks ?? {}),
-    externalCatalogFresh: receipt.externalCatalog?.valid === true,
-    operationalReceiptsQualified: receipt.operationalReceipts?.valid === true,
-  };
-}
 receipt.policy.cleanCheckout = cleanPass && receipt.source.cleanAtEnd;
 receipt.policy.continuitySoakRequired = !codeOnly;
 receipt.policy.deploymentUptimeRequired = !codeOnly;
 receipt.policy.externalCatalogRequired = !codeOnly;
 receipt.policy.operationalReceiptsRequired = !codeOnly;
+if (!codeOnly) {
+  // K-REV-050: assemble the combined receipt through the EXACT same canonical
+  // v3 assembler as beta-gate-final.mjs so combined and split gate receipts
+  // have identical schema, provenance, underlying evidence, and verification.
+  let artifactContentVerified = false;
+  let artifactHashError;
+  if (receipt.candidate?.artifactPath) {
+    const verification = verifyReleaseArtifact(resolve(root, receipt.candidate.artifactPath));
+    artifactContentVerified = verification.ok
+      && verification.buildId === receipt.candidate.buildId
+      && verification.contentSha256 === receipt.candidate.metadata?.contentSha256;
+    if (!verification.ok) artifactHashError = verification.reason;
+  } else {
+    artifactHashError = "candidate receipt names no artifact path";
+  }
+  const unified = assembleCombinedQualificationReceipt({
+    inputs: {
+      codeReceiptPath: receiptPath,
+      soakReportPath,
+      deploymentUptimeReceiptPath,
+      externalCatalogReceiptPath,
+      operationalReceiptPath: operationalReceiptReportPath,
+    },
+    codeReceiptPresent: true,
+    codeQualified: verdict.codeQualified,
+    candidate: receipt.candidate,
+    source: {
+      codeStarted: receipt.source.started,
+      codeFinished: receipt.source.finished,
+      final: receipt.source.finished,
+    },
+    faultMatrix: receipt.faultMatrix,
+    soak: combinedRawSoak,
+    deploymentUptime: combinedRawDeploymentUptime,
+    externalCatalog: combinedRawExternalCatalog,
+    operationalReport: combinedRawOperational,
+    artifactContentVerified,
+    artifactHashError,
+    expectedToolSurfaceVersion: receipt.candidate?.metadata?.toolSurfaceVersion
+      || process.env.KONTROL_EXPECTED_TOOL_SURFACE_VERSION
+      || undefined,
+    expectedDeploymentProfile: process.env.KONTROL_DEPLOYMENT_PROFILE || undefined,
+    expectedRequiredCapabilities: process.env.KONTROL_REQUIRED_CAPABILITIES
+      ? process.env.KONTROL_REQUIRED_CAPABILITIES.split(",").map((k) => k.trim()).filter(Boolean)
+      : undefined,
+    requireAgentMessageReceipt: process.env.KONTROL_REQUIRE_AGENT_MESSAGE_RECEIPT === "1",
+    extraFields: {
+      startedAt: receipt.startedAt,
+      phases: receipt.phases,
+      policy: receipt.policy,
+      candidateIdentity: receipt.candidateIdentity,
+      faultMatrix: receipt.faultMatrix,
+      faultMatrixCheck: receipt.faultMatrixCheck,
+    },
+  });
+  Object.assign(receipt, unified);
+}
 persist();
 const resultLabel = verdict.resultLabel;
 console.log(`\n[beta-gate] ${resultLabel}`);

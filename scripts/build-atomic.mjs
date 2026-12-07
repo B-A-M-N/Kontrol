@@ -184,6 +184,8 @@ try {
   if (existsSync(readOnlyExecution)) copyFileSync(readOnlyExecution, join(tempDist, "read-only-execution.mjs"));
   const boundedFileWrite = join(root, "scripts/lib/bounded-file-write.mjs");
   if (existsSync(boundedFileWrite)) copyFileSync(boundedFileWrite, join(tempDist, "bounded-file-write.mjs"));
+  const operationalCapabilityContract = join(root, "scripts/lib/operational-capability-contract.mjs");
+  if (existsSync(operationalCapabilityContract)) copyFileSync(operationalCapabilityContract, join(tempDist, "operational-capability-contract.mjs"));
   const bundledSkills = join(root, "skills");
   if (existsSync(bundledSkills)) cpSync(bundledSkills, join(tempDist, "skills"), { recursive: true });
 

@@ -113,7 +113,7 @@ const missingUptimeInstance = validateBetaDeploymentUptimeReceipt(
 );
 assert.equal(missingUptimeInstance.valid, false, "uptime receipt without instanceId must be rejected");
 
-// ── K-REV-043: independent soak evidence validation ──────────────────────────
+// ── K-REV-043 / K-REV-051 / K-REV-052: independent soak evidence validation ──
 function baseSoak(overrides = {}) {
   const assertions = Object.fromEntries(REQUIRED_BETA_SOAK_ASSERTIONS.map((k) => [k, true]));
   const supervisor = {
@@ -123,6 +123,13 @@ function baseSoak(overrides = {}) {
     adapterRestarts: 0,
     totalRestartFailures: 0,
   };
+  const sessions = {
+    current: 1,
+    logicalContinuity: 1,
+    activePolicyWaiters: 0,
+    pendingApprovalRows: 0,
+    orphanedPendingApprovals: 0,
+  };
   return {
     status: "passed",
     startedAt: "2026-12-05T00:00:00.000Z",
@@ -131,6 +138,17 @@ function baseSoak(overrides = {}) {
     iterations: 3700,
     successes: 3700,
     failures: 0,
+    reconnects: 20,
+    conversationContinuityRuns: 20,
+    conversationContinuitySuccesses: 20,
+    approvalResumes: 10,
+    approvalResumeFailures: 0,
+    approvalForeignDenials: 10,
+    tunnelChecks: 20,
+    tunnelFailures: 0,
+    sseProbeRuns: 5,
+    sseProbeFailures: 0,
+    workspaceAppResourceReads: 12,
     expectedBuildId: "build-aaa",
     soakAdmission: { admitted: true, mode: "release", releaseIneligible: false },
     snapshots: {
@@ -140,6 +158,13 @@ function baseSoak(overrides = {}) {
         generationId: "gen-1",
         instanceId: "srv-1",
         supervisor,
+        diagnosticsContract: true,
+        schema: 163,
+        schemaExpected: 163,
+        databaseIntegrity: { ok: true, status: "healthy", timedOut: false },
+        sessions: { ...sessions },
+        processSessions: { running: 0, total: 0 },
+        maintenance: { backlog: false },
       },
       finished: {
         buildId: "build-aaa",
@@ -148,6 +173,13 @@ function baseSoak(overrides = {}) {
         generationId: "gen-1",
         instanceId: "srv-1",
         supervisor,
+        diagnosticsContract: true,
+        schema: 163,
+        schemaExpected: 163,
+        databaseIntegrity: { ok: true, status: "healthy", timedOut: false },
+        sessions: { ...sessions },
+        processSessions: { running: 0, total: 0 },
+        maintenance: { backlog: false },
       },
     },
     observedGenerationIds: ["gen-1"],
@@ -217,6 +249,49 @@ assert.equal(
   const s = baseSoak({ status: "running", assertions: {} });
   const r = validateBetaSoakEvidence(s, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
   assert.equal(r.valid, false, "running terminal receipt must fail");
+}
+
+// 8. K-REV-051: missing diagnostic counters must NOT normalize to zero
+{
+  const s = baseSoak();
+  delete s.snapshots.finished.sessions.pendingApprovalRows;
+  const r = validateBetaSoakEvidence(s, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
+  assert.equal(r.valid, false, "missing pendingApprovalRows must fail");
+  assert.equal(r.verdict, "inconclusive");
+
+  const s2 = baseSoak();
+  delete s2.snapshots.finished.processSessions.running;
+  const r2 = validateBetaSoakEvidence(s2, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
+  assert.equal(r2.valid, false, "missing processSessions.running must fail");
+  assert.equal(r2.verdict, "inconclusive");
+
+  const s3 = baseSoak();
+  delete s3.snapshots.finished.schema;
+  const r3 = validateBetaSoakEvidence(s3, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
+  assert.equal(r3.valid, false, "missing schema must fail");
+  assert.equal(r3.verdict, "inconclusive");
+}
+
+// 9. K-REV-052: continuity policy enforcement (sub-1h window, zero reconnects,
+// zero foreign denials, zero SSE probes, zero resource reads)
+{
+  const shortSoak = baseSoak({ requestedHours: 0.1, finishedAt: "2026-12-05T00:06:00.000Z" });
+  assert.equal(
+    validateBetaSoakEvidence(shortSoak, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) }).valid,
+    false,
+    "sub-1h soak must fail continuity workload duration policy",
+  );
+  for (const [label, override] of [
+    ["zero reconnects", { reconnects: 0 }],
+    ["zero foreign denials", { approvalForeignDenials: 0 }],
+    ["zero sseProbeRuns", { sseProbeRuns: 0 }],
+    ["zero workspaceAppResourceReads", { workspaceAppResourceReads: 0 }],
+    ["non-zero approvalResumeFailures", { approvalResumeFailures: 1 }],
+  ]) {
+    const r = validateBetaSoakEvidence(baseSoak(override), { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) });
+    assert.equal(r.valid, false, `${label} must fail continuity policy`);
+    assert.equal(r.continuityPolicyValid, false, `${label} must mark continuityPolicyValid=false`);
+  }
 }
 
 console.log("beta-soak-contract.test.mjs: all assertions passed");

@@ -13,11 +13,10 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { validateBetaFaultMatrix } from "./beta-soak-contract.mjs";
 import {
-  atomicWriteJson,
+  acquireSoakOwnership,
   createSoakOwnerLease,
   defaultLeasePathForReport,
-  inspectOwnerLiveness,
-  readJsonSafe,
+  writeOwnedSoakCheckpoint,
 } from "./lib/soak-ownership.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -196,19 +195,9 @@ const report = {
   lastError: undefined,
 };
 
-// K-REV-040: durable soak workload ownership. Refuse to collide with a live
-// soak owning the same report path, and never accumulate interrupted runs into
-// a single qualification window.
+// K-REV-040 / K-REV-053: atomic exclusive soak ownership acquisition and
+// fenced checkpoint writes (eliminates TOCTOU and stale-writer races).
 const ownerLeasePath = defaultLeasePathForReport(reportPath);
-const existingLeaseRead = readJsonSafe(ownerLeasePath);
-if (existingLeaseRead.valid && existingLeaseRead.value?.status === "running") {
-  const existingLiveness = inspectOwnerLiveness(existingLeaseRead.value);
-  if (existingLiveness.alive) {
-    throw new Error(
-      `[beta-soak] REFUSED: live soak run ${existingLeaseRead.value.runId} (pid=${existingLeaseRead.value.pid}) already owns ${reportPath}`,
-    );
-  }
-}
 const ownerLease = createSoakOwnerLease({
   pid: process.pid,
   candidateBuildId: expectedBuildId,
@@ -218,6 +207,7 @@ const ownerLease = createSoakOwnerLease({
   requestedDeadlineAt: new Date(deadline).toISOString(),
   reportPath,
 });
+acquireSoakOwnership({ reportPath, leasePath: ownerLeasePath, lease: ownerLease });
 report.ownership = { ...ownerLease };
 
 function persist() {
@@ -226,8 +216,13 @@ function persist() {
   ownerLease.lastCompletedIteration = report.iterations;
   ownerLease.status = report.status;
   report.ownership = { ...ownerLease };
-  atomicWriteJson(reportPath, report);
-  atomicWriteJson(ownerLeasePath, ownerLease);
+  writeOwnedSoakCheckpoint({
+    reportPath,
+    leasePath: ownerLeasePath,
+    runId: ownerLease.runId,
+    report,
+    lease: ownerLease,
+  });
 }
 
 // K-REV-029: FAIL CLOSED before the 12-hour workload when the exact-build
@@ -307,11 +302,21 @@ async function diagnostics() {
   return await response.json();
 }
 
+function finiteOrUndefined(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
 function summarizeDiagnostics(value) {
   if (!value) return undefined;
   const supervisor = value.supervisor;
   const components = supervisor?.components ?? {};
-  const componentRestartCount = (name) => Number(components[name]?.totalRestartCount ?? components[name]?.restartCount ?? 0);
+  // K-REV-051: never normalize missing diagnostic counters to zero. Preserve
+  // undefined so absent telemetry produces an inconclusive/failed assertion.
+  const componentRestartCount = (name) => finiteOrUndefined(
+    components[name]?.totalRestartCount ?? components[name]?.restartCount,
+  );
+  const crushRestarts = componentRestartCount("crush");
+  const hermesRestarts = componentRestartCount("hermes");
   return {
     diagnosticsContract: Boolean(
       value.buildMeta
@@ -329,8 +334,8 @@ function summarizeDiagnostics(value) {
     instanceId: value.generationAuthority?.instanceId,
     gitSha: value.buildMeta?.gitSha,
     gitDirty: value.buildMeta?.gitDirty,
-    schema: value.schema,
-    schemaExpected: value.schemaExpected,
+    schema: finiteOrUndefined(value.schema),
+    schemaExpected: finiteOrUndefined(value.schemaExpected),
     databaseIntegrity: value.databaseIntegrity ? {
       ok: value.databaseIntegrity.ok,
       status: value.databaseIntegrity.status,
@@ -338,18 +343,20 @@ function summarizeDiagnostics(value) {
     } : undefined,
     supervisor: supervisor ? {
       state: supervisor.state,
-      totalRestartCount: Number(supervisor.totalRestartCount ?? supervisor.restartCount ?? 0),
-      totalRestartFailures: Number(supervisor.totalRestartFailures ?? 0),
+      totalRestartCount: finiteOrUndefined(supervisor.totalRestartCount ?? supervisor.restartCount),
+      totalRestartFailures: finiteOrUndefined(supervisor.totalRestartFailures),
       coreRestarts: componentRestartCount("kontrol"),
       tunnelRestarts: componentRestartCount("tunnel"),
-      adapterRestarts: componentRestartCount("crush") + componentRestartCount("hermes"),
+      adapterRestarts: crushRestarts !== undefined && hermesRestarts !== undefined
+        ? crushRestarts + hermesRestarts
+        : undefined,
     } : undefined,
     sessions: {
-      current: Number(value.mcpSessionMetrics?.current ?? value.totalMcpSessions ?? 0),
-      logicalContinuity: Number(value.mcpSessionMetrics?.logicalContinuity?.count ?? 0),
-      activePolicyWaiters: Number(value.mcpSessionMetrics?.policyWaiters?.activePolicyWaiters ?? 0),
-      pendingApprovalRows: Number(value.mcpSessionMetrics?.policyWaiters?.pendingApprovalRows ?? 0),
-      orphanedPendingApprovals: Number(value.mcpSessionMetrics?.policyWaiters?.orphanedPendingApprovals ?? 0),
+      current: finiteOrUndefined(value.mcpSessionMetrics?.current ?? value.totalMcpSessions),
+      logicalContinuity: finiteOrUndefined(value.mcpSessionMetrics?.logicalContinuity?.count),
+      activePolicyWaiters: finiteOrUndefined(value.mcpSessionMetrics?.policyWaiters?.activePolicyWaiters),
+      pendingApprovalRows: finiteOrUndefined(value.mcpSessionMetrics?.policyWaiters?.pendingApprovalRows),
+      orphanedPendingApprovals: finiteOrUndefined(value.mcpSessionMetrics?.policyWaiters?.orphanedPendingApprovals),
       // P1: approval continuity qualification. A session whose identity
       // degrades to client_info_fallback cannot reattach a one-shot approval
       // retry after a transport replacement, so the soak must record what the
@@ -357,19 +364,19 @@ function summarizeDiagnostics(value) {
       identitySources: value.mcpSessionMetrics?.identitySources ?? {},
     },
     resourceAdmission: value.mcpSessionMetrics?.admission?.resource ? {
-      active: Number(value.mcpSessionMetrics.admission.resource.active ?? 0),
-      queued: Number(value.mcpSessionMetrics.admission.resource.queued ?? 0),
-      maxInflight: Number(value.mcpSessionMetrics.admission.resource.maxInflight ?? 0),
-      availableWeight: Number(value.mcpSessionMetrics.admission.resource.availableWeight ?? 0),
+      active: finiteOrUndefined(value.mcpSessionMetrics.admission.resource.active),
+      queued: finiteOrUndefined(value.mcpSessionMetrics.admission.resource.queued),
+      maxInflight: finiteOrUndefined(value.mcpSessionMetrics.admission.resource.maxInflight),
+      availableWeight: finiteOrUndefined(value.mcpSessionMetrics.admission.resource.availableWeight),
     } : undefined,
     workspaceAppResources: value.mcpSessionMetrics?.workspaceAppResources ? {
-      active: Number(value.mcpSessionMetrics.workspaceAppResources.active ?? 0),
-      maxActive: Number(value.mcpSessionMetrics.workspaceAppResources.maxActive ?? 0),
-      servedTotal: Number(value.mcpSessionMetrics.workspaceAppResources.servedTotal ?? 0),
-      admissionRejections: Number(value.mcpSessionMetrics.workspaceAppResources.admissionRejections ?? 0),
-      serializationFailures: Number(value.mcpSessionMetrics.workspaceAppResources.serializationFailures ?? 0),
-      compressionFailures: Number(value.mcpSessionMetrics.workspaceAppResources.compressionFailures ?? 0),
-      transmissionFailures: Number(value.mcpSessionMetrics.workspaceAppResources.transmissionFailures ?? 0),
+      active: finiteOrUndefined(value.mcpSessionMetrics.workspaceAppResources.active),
+      maxActive: finiteOrUndefined(value.mcpSessionMetrics.workspaceAppResources.maxActive),
+      servedTotal: finiteOrUndefined(value.mcpSessionMetrics.workspaceAppResources.servedTotal),
+      admissionRejections: finiteOrUndefined(value.mcpSessionMetrics.workspaceAppResources.admissionRejections),
+      serializationFailures: finiteOrUndefined(value.mcpSessionMetrics.workspaceAppResources.serializationFailures),
+      compressionFailures: finiteOrUndefined(value.mcpSessionMetrics.workspaceAppResources.compressionFailures),
+      transmissionFailures: finiteOrUndefined(value.mcpSessionMetrics.workspaceAppResources.transmissionFailures),
     } : undefined,
     expiredHandlers: value.mcpSessionMetrics?.executionAdmission?.expiredOperations,
     processSessions: value.processSessions ? {
@@ -418,14 +425,18 @@ async function collectSnapshot() {
     }
     report.monitoring.max = report.monitoring.max ?? {};
     for (const key of ["current", "logicalContinuity", "activePolicyWaiters", "pendingApprovalRows", "orphanedPendingApprovals"]) {
-      report.monitoring.max[`sessions.${key}`] = Math.max(report.monitoring.max[`sessions.${key}`] ?? 0, summary.sessions[key]);
-    }
-    for (const key of ["active", "queued", "maxInflight"]) {
-      if (summary.resourceAdmission) {
-        report.monitoring.max[`resourceAdmission.${key}`] = Math.max(report.monitoring.max[`resourceAdmission.${key}`] ?? 0, summary.resourceAdmission[key]);
+      const val = summary.sessions?.[key];
+      if (typeof val === "number" && Number.isFinite(val)) {
+        report.monitoring.max[`sessions.${key}`] = Math.max(report.monitoring.max[`sessions.${key}`] ?? 0, val);
       }
     }
-    if (summary.workspaceAppResources) {
+    for (const key of ["active", "queued", "maxInflight"]) {
+      const val = summary.resourceAdmission?.[key];
+      if (typeof val === "number" && Number.isFinite(val)) {
+        report.monitoring.max[`resourceAdmission.${key}`] = Math.max(report.monitoring.max[`resourceAdmission.${key}`] ?? 0, val);
+      }
+    }
+    if (typeof summary.workspaceAppResources?.maxActive === "number" && Number.isFinite(summary.workspaceAppResources.maxActive)) {
       report.monitoring.max["workspaceAppResources.maxActive"] = Math.max(
         report.monitoring.max["workspaceAppResources.maxActive"] ?? 0,
         summary.workspaceAppResources.maxActive,
@@ -433,7 +444,10 @@ async function collectSnapshot() {
     }
     if (summary.supervisor) {
       for (const key of ["totalRestartCount", "totalRestartFailures", "coreRestarts", "tunnelRestarts", "adapterRestarts"]) {
-        report.monitoring.max[`supervisor.${key}`] = Math.max(report.monitoring.max[`supervisor.${key}`] ?? 0, summary.supervisor[key]);
+        const val = summary.supervisor[key];
+        if (typeof val === "number" && Number.isFinite(val)) {
+          report.monitoring.max[`supervisor.${key}`] = Math.max(report.monitoring.max[`supervisor.${key}`] ?? 0, val);
+        }
       }
     }
   }
@@ -1338,10 +1352,10 @@ if (startedSnapshot && finishedSnapshot) {
     noUnexpectedTunnelRestarts: zeroSupervisorDelta("tunnelRestarts"),
     noUnexpectedAdapterRestarts: zeroSupervisorDelta("adapterRestarts"),
     noRestartFailures: zeroSupervisorDelta("totalRestartFailures"),
-    noOrphanedApprovals: finishedSnapshot.sessions.orphanedPendingApprovals === 0,
-    noPendingApprovalRows: finishedSnapshot.sessions.pendingApprovalRows === 0,
-    noLivePolicyWaiters: finishedSnapshot.sessions.activePolicyWaiters === 0,
-    noLeakedProcessSessions: (finishedSnapshot.processSessions?.running ?? 0) === 0,
+    noOrphanedApprovals: finishedSnapshot.sessions?.orphanedPendingApprovals === 0,
+    noPendingApprovalRows: finishedSnapshot.sessions?.pendingApprovalRows === 0,
+    noLivePolicyWaiters: finishedSnapshot.sessions?.activePolicyWaiters === 0,
+    noLeakedProcessSessions: finishedSnapshot.processSessions?.running === 0,
     diagnosticsContract: finishedSnapshot.diagnosticsContract === true,
     tunnelEndpointsHealthy: report.tunnelFailures === 0
       && report.tunnelChecks > 0
@@ -1351,14 +1365,17 @@ if (startedSnapshot && finishedSnapshot) {
       && finishedSnapshot.databaseIntegrity?.status === "healthy"
       && finishedSnapshot.databaseIntegrity?.timedOut !== true,
     noMaintenanceError: !finishedSnapshot.maintenance?.lastError,
-    schemaConsistent: finishedSnapshot.schema === finishedSnapshot.schemaExpected,
+    schemaConsistent: typeof finishedSnapshot.schema === "number"
+      && typeof finishedSnapshot.schemaExpected === "number"
+      && finishedSnapshot.schema === finishedSnapshot.schemaExpected,
     buildIdentityConsistent: Boolean(finishedSnapshot.buildId)
       && (!report.expectedBuildId || finishedSnapshot.buildId === report.expectedBuildId)
       && (!startedSnapshot.buildId || startedSnapshot.buildId === finishedSnapshot.buildId),
-    sourceIdentityConsistent: (!startedSnapshot.gitSha || !finishedSnapshot.gitSha || startedSnapshot.gitSha === finishedSnapshot.gitSha)
+    sourceIdentityConsistent: Boolean(startedSnapshot.gitSha && finishedSnapshot.gitSha && startedSnapshot.gitSha === finishedSnapshot.gitSha)
       && (finishedSnapshot.gitDirty === undefined || Number(finishedSnapshot.gitDirty) === 0),
-    continuityBounded: finishedSnapshot.sessions.logicalContinuity
-      <= startedSnapshot.sessions.logicalContinuity + 1,
+    continuityBounded: typeof startedSnapshot.sessions?.logicalContinuity === "number"
+      && typeof finishedSnapshot.sessions?.logicalContinuity === "number"
+      && finishedSnapshot.sessions.logicalContinuity <= startedSnapshot.sessions.logicalContinuity + 1,
     resourceAdmissionRecovered: Boolean(
       report.workspaceAppResourceReads > 0
       && finishedSnapshot.resourceAdmission

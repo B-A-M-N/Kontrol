@@ -25,6 +25,7 @@ import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { validateRelease } from "../scripts/validate-release.mjs";
+import { buildQualifiedV3ReceiptFixture } from "../scripts/lib/test-qualified-receipt-fixture.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const tmp = mkdtempSync(join(tmpdir(), "kontrol-release-bundle-"));
@@ -112,75 +113,17 @@ const receiptDir = join(tmp, "receipt");
 mkdirSync(receiptDir, { recursive: true });
 const receiptPath = join(receiptDir, "beta-qualification.json");
 const metadata = JSON.parse(readFileSync(join(candidateSource, "build-meta.json"), "utf8"));
-const fullCombinedChecks = {
-  codeReceiptPresent: true,
-  codeQualified: true,
-  faultMatrixQualified: true,
-  supervisedMissionLoopQualified: true,
-  candidateIdentity: true,
-  artifactBytesVerified: true,
-  sourceUnchanged: true,
-  soakWindowValid: true,
-  soakIdentity: true,
-  soakAssertionsPass: true,
-  deploymentUptimeQualified: true,
-  externalCatalogFresh: true,
-  operationalReceiptsQualified: true,
-};
-writeFileSync(receiptPath, `${JSON.stringify({
-  kind: "kontrol-beta-qualification",
-  receiptVersion: 2,
-  stage: "combined",
-  status: "qualified",
-  qualified: true,
-  codeQualified: true,
-  deploymentQualified: true,
-  releaseQualified: true,
-  promotionEligible: true,
-  createdAt: new Date().toISOString(),
-  candidate: {
-    buildId,
-    sourceGitSha: metadata.gitSha,
-    contentSha256: metadata.contentSha256,
-    artifactPath: relative(root, candidateSource),
-    metadata: { ...metadata, gitDirty: 0 },
-  },
-  source: {
-    unchanged: true,
-    final: { gitSha: metadata.gitSha, dirtyPaths: [] },
-  },
-  soak: {
-    status: "passed",
-    expectedBuildId: buildId,
-    windowValid: true,
-    identity: true,
-    assertionsPass: true,
-    started: { generationId: "gen-bundle-1", instanceId: "srv-bundle-1" },
-    finished: { generationId: "gen-bundle-1", instanceId: "srv-bundle-1" },
-  },
-  deploymentUptime: {
-    valid: true,
-    qualified: true,
-    deployment: {
-      buildId,
-      sourceSha: metadata.gitSha,
-      contentSha256: metadata.contentSha256,
-      generationId: "gen-bundle-1",
-      instanceId: "srv-bundle-1",
-    },
-  },
-  externalCatalog: {
-    freshForDeployedCandidate: true,
-    expectedBuildId: buildId,
-  },
-  operationalReceipts: {
-    valid: true,
-    qualified: true,
-    buildId,
-    contentSha256: "a".repeat(64),
-  },
-  checks: fullCombinedChecks,
-}, null, 2)}\n`);
+const fullReceipt = buildQualifiedV3ReceiptFixture({
+  buildId,
+  gitSha: metadata.gitSha,
+  contentSha256: metadata.contentSha256,
+  artifactPath: relative(root, candidateSource),
+  version: metadata.version ?? "1.0.4",
+  workspaceAppBuildId: metadata.workspaceAppBuildId,
+  metadata,
+});
+assert.equal(fullReceipt.qualified, true, `fixture receipt must be qualified: ${JSON.stringify(fullReceipt.checks)} ${JSON.stringify(fullReceipt.contractValidationReasons)}`);
+writeFileSync(receiptPath, `${JSON.stringify(fullReceipt, null, 2)}\n`);
 
 // ── 1. create refuses an unqualified or incomplete receipt (K-REV-039) ──
 {

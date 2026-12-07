@@ -6,28 +6,18 @@
 // candidate build ID, tool-surface version, Workspace App identity, declared
 // deployment profile/capabilities, freshness window, and content digest.
 import { createHash } from "node:crypto";
+import {
+  ALWAYS_REQUIRED_QUALIFICATION_KINDS,
+  CAPABILITY_TO_QUALIFICATION_KIND,
+  resolveContractRequiredQualificationKinds,
+} from "./operational-capability-contract.mjs";
 
 export const OPERATIONAL_RECEIPT_KIND = "kontrol-operational-qualification";
 export const OPERATIONAL_RECEIPT_SCHEMA_VERSION = 2;
 export const DEFAULT_OPERATIONAL_RECEIPT_MAX_AGE_MS = 24 * 60 * 60_000;
 
-export const ALWAYS_REQUIRED_OPERATIONAL_KINDS = Object.freeze([
-  "reviewed_task_real_agent",
-  "worker_cancellation",
-]);
-
-export const CAPABILITY_TO_OPERATIONAL_KIND = Object.freeze([
-  [["persistent-review", "persistent_review_loop"], "persistent_review_loop"],
-  [["participant-federation", "multi_participant_federation"], "multi_participant_federation"],
-  [["agent-message-round-trip", "agent_message_round_trip"], "agent_message_round_trip"],
-  [["worker-handoff", "worker_handoff"], "worker_handoff"],
-  [["human-control", "workspace_app_human_control", "workspace-app"], "workspace_app_human_control"],
-  [["webui-supervised-execution", "webui_round_trip"], "webui_round_trip"],
-  [["native-surface", "native_surface_round_trip"], "native_surface_round_trip"],
-  [["external-reviewer", "external_reviewer_round_trip"], "external_reviewer_round_trip"],
-  [["mcp-events", "event-driven-review", "event_driven_review"], "external_reviewer_round_trip"],
-  [["provider-interchangeability", "cross-provider-continuation", "cross_provider_continuation"], "external_reviewer_round_trip"],
-]);
+export const ALWAYS_REQUIRED_OPERATIONAL_KINDS = ALWAYS_REQUIRED_QUALIFICATION_KINDS;
+export const CAPABILITY_TO_OPERATIONAL_KIND = CAPABILITY_TO_QUALIFICATION_KIND;
 
 function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
@@ -53,43 +43,8 @@ export function computeOperationalReportDigest(report) {
  * deployment profile and capability contract — never from caller-selected
  * subsets or runtime health.
  */
-export function resolveRequiredOperationalKindsFromContract({
-  deploymentProfile,
-  requiredCapabilities = [],
-  requireAgentMessageReceipt = false,
-  requirePersistentReviewLoop = false,
-} = {}) {
-  const required = new Set(ALWAYS_REQUIRED_OPERATIONAL_KINDS);
-  const capSet = new Set(
-    (Array.isArray(requiredCapabilities) ? requiredCapabilities : [])
-      .filter((cap) => typeof cap === "string")
-      .map((cap) => cap.trim().toLowerCase())
-      .filter(Boolean),
-  );
-  for (const [tokens, kind] of CAPABILITY_TO_OPERATIONAL_KIND) {
-    if (tokens.some((token) => capSet.has(token))) {
-      required.add(kind);
-    }
-  }
-  if (requirePersistentReviewLoop) {
-    required.add("persistent_review_loop");
-  }
-  if (requireAgentMessageReceipt) {
-    required.add("agent_message_round_trip");
-  }
-  if (deploymentProfile === "webui_supervised") {
-    required.add("webui_round_trip");
-    required.add("workspace_app_human_control");
-    required.add("persistent_review_loop");
-  } else if (
-    deploymentProfile === "unattended_orchestration"
-    || deploymentProfile === "external_reviewer"
-    || deploymentProfile === "isolated_qualification"
-  ) {
-    required.add("external_reviewer_round_trip");
-    required.add("persistent_review_loop");
-  }
-  return [...required].sort();
+export function resolveRequiredOperationalKindsFromContract(options = {}) {
+  return resolveContractRequiredQualificationKinds(options);
 }
 
 function isNonEmptyString(value) {

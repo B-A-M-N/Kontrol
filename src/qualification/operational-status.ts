@@ -23,53 +23,20 @@ import {
   diagnoseReceiptMismatch,
   type QualificationFieldMismatch,
 } from "./receipt-matcher.js";
+import {
+  ALWAYS_REQUIRED_QUALIFICATION_KINDS,
+  CAPABILITY_TO_QUALIFICATION_KIND,
+  resolveContractRequiredQualificationKinds,
+} from "../operational-capability-contract.mjs";
 
 /**
- * K17/transport-independent correction: the default required set contains
- * ONLY capability-independent qualifications. WebUI round trip, WebUI
- * human control, and native surface round trip are OPTIONAL legacy-compatible
- * transports — required only when the deployment contract explicitly declares
- * those capabilities. This is the architectural point of K-WAKE: durable
- * external reviewer invocation removes the mandatory WebUI/browser dependency,
- * so a browser-free deployment must be able to become operationally qualified
- * without WebUI round-trip evidence.
- *
- * Mandatory in every profile: reviewed_task_real_agent, worker_cancellation
- * (controlled workers), worker_handoff when handoff is supported. Optional
- * (capability-dependent): webui_round_trip, workspace_app_human_control,
- * native_surface_round_trip, persistent_review_loop,
- * multi_participant_federation, agent_message_round_trip,
- * external_reviewer_round_trip (required for external-orchestration
- * deployments via the capability contract — never "qualified because
- * optional").
+ * K17/transport-independent correction & K-REV-048 single authority:
+ * Required capability rules live in operational-capability-contract.mjs and
+ * are shared directly by both runtime evaluation and release-gate validators.
  */
-export const DEFAULT_REQUIRED_QUALIFICATION_KINDS: readonly QualificationKind[] = [
-  "reviewed_task_real_agent",
-  "worker_cancellation",
-] as const;
-
-/** Capability tokens that make a transport-qualification kind REQUIRED. */
-const CAPABILITY_TO_KIND: ReadonlyArray<readonly [readonly string[], QualificationKind]> = [
-  [["persistent-review", "persistent_review_loop"], "persistent_review_loop"],
-  [["participant-federation", "multi_participant_federation"], "multi_participant_federation"],
-  [["agent-message-round-trip", "agent_message_round_trip"], "agent_message_round_trip"],
-  [["worker-handoff", "worker_handoff"], "worker_handoff"],
-  // K18-019: the human authorization LIFECYCLE is a core capability — the
-  // Workspace App is one presentation path, the owner CLI fallback and
-  // native approval interfaces are others. Declaring the specific surface
-  // requires that surface's own qualification; `human-control` alone
-  // requires the generic authorization lifecycle evidence.
-  [["human-control", "workspace_app_human_control", "workspace-app"], "workspace_app_human_control"],
-  [["webui-supervised-execution", "webui_round_trip"], "webui_round_trip"],
-  [["native-surface", "native_surface_round_trip"], "native_surface_round_trip"],
-  // K18-018: event-driven and interchangeability capabilities.
-  [["external-reviewer", "external_reviewer_round_trip"], "external_reviewer_round_trip"],
-  [["mcp-events", "event-driven-review", "event_driven_review"], "external_reviewer_round_trip"],
-  [["provider-interchangeability", "cross-provider-continuation", "cross_provider_continuation"], "external_reviewer_round_trip"],
-];
-
-/** Qualification kinds that always stay required (capability-independent). */
-const ALWAYS_REQUIRED_KINDS: readonly QualificationKind[] = ["reviewed_task_real_agent", "worker_cancellation"];
+export const DEFAULT_REQUIRED_QUALIFICATION_KINDS: readonly QualificationKind[] = ALWAYS_REQUIRED_QUALIFICATION_KINDS;
+const CAPABILITY_TO_KIND: ReadonlyArray<readonly [readonly string[], QualificationKind]> = CAPABILITY_TO_QUALIFICATION_KIND;
+const ALWAYS_REQUIRED_KINDS: readonly QualificationKind[] = ALWAYS_REQUIRED_QUALIFICATION_KINDS;
 
 /**
  * K17: an enabled browser transport that FAILS qualification must never be
@@ -211,65 +178,19 @@ export function resolveRequiredQualificationKinds(options: {
     return new Set(options.requiredKinds);
   }
 
-  const required = new Set<QualificationKind>(DEFAULT_REQUIRED_QUALIFICATION_KINDS);
-  // Section 12 / K17: map explicit deployment capability declarations to
-  // required qualification gates through ONE matrix. Missing/unavailable
-  // capabilities NEVER silently downgrade to optional, and an OPTIONAL
-  // transport (WebUI, native surface) is required only when the operator
-  // explicitly declares it in the deployment contract.
-  const capSet = new Set((options.requiredCapabilities ?? []).map((c) => c.trim().toLowerCase()));
-  for (const [tokens, kind] of CAPABILITY_TO_KIND) {
-    if (tokens.some((token) => capSet.has(token))) required.add(kind);
-  }
-  // K17/Q-001: a deployment that declares durable external orchestration
-  // (explicit env/config flag or an actual external-invocation target) MUST
-  // qualify the external reviewer round trip — never "qualified because
-  // optional".
-  if ((options as { requireExternalReviewerRoundTrip?: boolean }).requireExternalReviewerRoundTrip === true) {
-    required.add("external_reviewer_round_trip");
-  }
-  // Q-001: declaring the external-reviewer capability in the deployment
-  // capability contract makes the external_reviewer_round_trip qualification
-  // REQUIRED — the route is never "qualified because optional". Enable it via
-  // KONTROL_REQUIRED_CAPABILITIES=external-reviewer (or config.json).
-  if (options.defaultConversationMode === "persistent_project_thread"
-    || options.defaultConversationMode === "persistent_session_thread"
-    || options.requirePersistentReviewLoop === true) {
-    required.add("persistent_review_loop");
-  }
   const configuredDeclaresReplyResume = (options.configuredAgents ?? []).some(
     (agent) => Array.isArray(agent.capabilities) && agent.capabilities.includes("native-reply-resume"),
   );
-  const contractDeclaresReplyResume = (options.requiredCapabilities ?? []).includes("native-reply-resume");
   const persistedDeclaresReplyResume = persistedAgentsDeclaringCapability(options.db, "native-reply-resume");
-  const webuiSupervised = options.deploymentProfile === "webui_supervised";
-  const unattendedExternal = options.deploymentProfile === "unattended_orchestration"
-    || options.deploymentProfile === "external_reviewer"
-    || options.deploymentProfile === "isolated_qualification";
-  // K17 & K-O28-008: a WebUI-supervised or unattended-orchestration deployment
-  // profile EXPLICITLY declares its orchestration contract, so its persistent
-  // review-loop or external-reviewer round-trip qualification is REQUIRED —
-  // never "qualified because optional". `workspace_only` stays valid for direct
-  // workspace access only.
-  if (webuiSupervised) {
-    required.add("webui_round_trip");
-    required.add("workspace_app_human_control");
-    required.add("native_surface_round_trip");
-    required.add("persistent_review_loop");
-  }
-  if (unattendedExternal) {
-    required.add("external_reviewer_round_trip");
-  }
-  if (
-    webuiSupervised
-    || options.requireAgentMessageReceipt === true
-    || configuredDeclaresReplyResume
-    || contractDeclaresReplyResume
-    || persistedDeclaresReplyResume
-  ) {
-    required.add("agent_message_round_trip");
-  }
-  return required;
+  return new Set(resolveContractRequiredQualificationKinds({
+    deploymentProfile: options.deploymentProfile,
+    defaultConversationMode: options.defaultConversationMode,
+    requiredCapabilities: options.requiredCapabilities,
+    requireAgentMessageReceipt: options.requireAgentMessageReceipt,
+    requirePersistentReviewLoop: options.requirePersistentReviewLoop,
+    requireExternalReviewerRoundTrip: (options as { requireExternalReviewerRoundTrip?: boolean }).requireExternalReviewerRoundTrip === true,
+    agentDeclaresReplyResume: configuredDeclaresReplyResume || persistedDeclaresReplyResume,
+  }));
 }
 
 /**

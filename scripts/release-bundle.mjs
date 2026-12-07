@@ -124,11 +124,12 @@ if (command === "create") {
 
   const manifest = {
     kind: "kontrol-qualification-bundle",
-    bundleVersion: 2,
+    bundleVersion: 3,
     buildId,
     sourceGitSha: metadata.gitSha,
     candidateContentSha256: metadata.contentSha256,
     operationalReceiptsSha256: receipt.operationalReceipts.contentSha256,
+    evidenceDigests: receipt.evidenceDigests,
     files: digestTree(bundleDir),
   };
   writeFileSync(join(bundleDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
@@ -211,6 +212,9 @@ if (command === "verify") {
   }
   if (!manifest.candidateContentSha256 || manifest.candidateContentSha256 !== receipt.candidate.metadata.contentSha256) {
     fail("bundle manifest candidateContentSha256 is missing or does not match receipt metadata");
+  }
+  if (!manifest.evidenceDigests || JSON.stringify(manifest.evidenceDigests) !== JSON.stringify(receipt.evidenceDigests)) {
+    fail("bundle manifest evidenceDigests is missing or does not match receipt underlying evidence digests");
   }
   const metadata = JSON.parse(readFileSync(join(bundleDir, "candidate", "build-meta.json"), "utf8"));
   if (metadata.buildId !== receiptBuildId) fail(`candidate buildId ${metadata.buildId} != receipt ${receiptBuildId}`);

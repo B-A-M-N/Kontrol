@@ -1,0 +1,96 @@
+// K-REV-048: single canonical operational-capability contract shared by both
+// runtime qualification (src/qualification/operational-status.ts) and release
+// gate validation (scripts/lib/operational-receipt-contract.mjs).
+//
+// Zero duplication: changing a deployment profile or capability requirement
+// here immediately governs both the runtime evaluator and every release gate.
+
+export const ALWAYS_REQUIRED_QUALIFICATION_KINDS = Object.freeze([
+  "reviewed_task_real_agent",
+  "worker_cancellation",
+]);
+
+/** Capability tokens that make an operational qualification kind REQUIRED. */
+export const CAPABILITY_TO_QUALIFICATION_KIND = Object.freeze([
+  [["persistent-review", "persistent_review_loop"], "persistent_review_loop"],
+  [["participant-federation", "multi_participant_federation"], "multi_participant_federation"],
+  [["agent-message-round-trip", "agent_message_round_trip"], "agent_message_round_trip"],
+  [["worker-handoff", "worker_handoff"], "worker_handoff"],
+  [["human-control", "workspace_app_human_control", "workspace-app"], "workspace_app_human_control"],
+  [["webui-supervised-execution", "webui_round_trip"], "webui_round_trip"],
+  [["native-surface", "native_surface_round_trip"], "native_surface_round_trip"],
+  [["external-reviewer", "external_reviewer_round_trip"], "external_reviewer_round_trip"],
+  [["mcp-events", "event-driven-review", "event_driven_review"], "external_reviewer_round_trip"],
+  [["provider-interchangeability", "cross-provider-continuation", "cross_provider_continuation"], "external_reviewer_round_trip"],
+]);
+
+export const WEBUI_SUPERVISED_REQUIRED_KINDS = Object.freeze([
+  "webui_round_trip",
+  "workspace_app_human_control",
+  "native_surface_round_trip",
+  "persistent_review_loop",
+  "agent_message_round_trip",
+]);
+
+export const UNATTENDED_EXTERNAL_PROFILES = Object.freeze([
+  "unattended_orchestration",
+  "external_reviewer",
+  "isolated_qualification",
+]);
+
+/**
+ * Derive required operational qualification kinds strictly from the declared
+ * deployment profile and capability contract — never from runtime health or
+ * caller-selected subsets.
+ */
+export function resolveContractRequiredQualificationKinds({
+  deploymentProfile,
+  defaultConversationMode,
+  requiredCapabilities = [],
+  requireAgentMessageReceipt = false,
+  requirePersistentReviewLoop = false,
+  requireExternalReviewerRoundTrip = false,
+  agentDeclaresReplyResume = false,
+} = {}) {
+  const required = new Set(ALWAYS_REQUIRED_QUALIFICATION_KINDS);
+  const capList = Array.isArray(requiredCapabilities)
+    ? requiredCapabilities.filter((c) => typeof c === "string")
+    : [];
+  const capSet = new Set(capList.map((c) => c.trim().toLowerCase()).filter(Boolean));
+
+  for (const [tokens, kind] of CAPABILITY_TO_QUALIFICATION_KIND) {
+    if (tokens.some((token) => capSet.has(token))) {
+      required.add(kind);
+    }
+  }
+  if (requireExternalReviewerRoundTrip === true) {
+    required.add("external_reviewer_round_trip");
+  }
+  if (
+    defaultConversationMode === "persistent_project_thread"
+    || defaultConversationMode === "persistent_session_thread"
+    || requirePersistentReviewLoop === true
+  ) {
+    required.add("persistent_review_loop");
+  }
+
+  const webuiSupervised = deploymentProfile === "webui_supervised";
+  const unattendedExternal = UNATTENDED_EXTERNAL_PROFILES.includes(deploymentProfile);
+
+  if (webuiSupervised) {
+    for (const kind of WEBUI_SUPERVISED_REQUIRED_KINDS) {
+      required.add(kind);
+    }
+  }
+  if (unattendedExternal) {
+    required.add("external_reviewer_round_trip");
+  }
+  if (
+    requireAgentMessageReceipt === true
+    || agentDeclaresReplyResume === true
+    || capSet.has("native-reply-resume")
+  ) {
+    required.add("agent_message_round_trip");
+  }
+  return [...required].sort();
+}

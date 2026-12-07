@@ -36,6 +36,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildQualifiedV3ReceiptFixture } from "../scripts/lib/test-qualified-receipt-fixture.mjs";
 
 const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const tmp = mkdtempSync(join(tmpdir(), "kontrol-release-publish-"));
@@ -112,12 +113,12 @@ function writeCandidate(root, buildId, gitSha) {
 function makeCheckout(name) {
   const root = join(tmp, name);
   mkdirSync(join(root, "scripts", "lib"), { recursive: true });
-  for (const script of ["package-stage.mjs", "validate-release.mjs"]) {
+  for (const script of ["package-stage.mjs", "validate-release.mjs", "beta-soak-contract.mjs", "beta-external-catalog-contract.mjs"]) {
     copyFileSync(join(repoRoot, "scripts", script), join(root, "scripts", script));
   }
   // package-stage.mjs runs under the shared qualification executor; its lib
   // dependency must travel with the fixture just like the other lib modules.
-  for (const script of ["release-verify.mjs", "release-evidence-contract.mjs", "tool-environment.mjs", "validate-release.mjs", "qualification-process.mjs", "release-retention.mjs", "release-hash-v5.mjs"]) {
+  for (const script of ["release-verify.mjs", "release-evidence-contract.mjs", "operational-capability-contract.mjs", "operational-receipt-contract.mjs", "tool-environment.mjs", "validate-release.mjs", "qualification-process.mjs", "release-retention.mjs", "release-hash-v5.mjs"]) {
     copyFileSync(join(repoRoot, "scripts", "lib", script), join(root, "scripts", "lib", script));
   }
   const packageJson = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
@@ -163,83 +164,20 @@ function receipt(head, overrides = {}) {
   const candidateMetaPath = overrides._candidateMetaPath;
   const meta = candidateMetaPath && existsSync(candidateMetaPath)
     ? JSON.parse(readFileSync(candidateMetaPath, "utf8"))
-    : { buildId: BUILD_ID, gitSha: head, contentSha256: "a".repeat(16), gitDirty: 0 };
-  const base = {
-    kind: "kontrol-beta-qualification",
-    receiptVersion: 2,
-    stage: "combined",
-    status: "qualified",
-    qualified: true,
-    codeQualified: true,
-    deploymentQualified: true,
-    releaseQualified: true,
-    promotionEligible: true,
-    checks: {
-      codeReceiptPresent: true,
-      codeQualified: true,
-      faultMatrixQualified: true,
-      supervisedMissionLoopQualified: true,
-      candidateIdentity: true,
-      artifactBytesVerified: true,
-      sourceUnchanged: true,
-      soakWindowValid: true,
-      soakIdentity: true,
-      soakAssertionsPass: true,
-      deploymentUptimeQualified: true,
-      externalCatalogFresh: true,
-      operationalReceiptsQualified: true,
-    },
-    createdAt: new Date().toISOString(),
-    candidate: {
-      buildId: BUILD_ID,
-      artifactPath: join("releases", BUILD_ID),
-      sourceGitSha: head,
-      contentSha256: meta.contentSha256,
-      metadata: {
-        buildId: BUILD_ID,
-        gitSha: head,
-        contentSha256: meta.contentSha256,
-        gitDirty: 0,
-      },
-    },
-    source: {
-      unchanged: true,
-      final: { gitSha: head, dirtyPaths: [] },
-    },
-    soak: {
-      status: "passed",
-      expectedBuildId: BUILD_ID,
-      windowValid: true,
-      identity: true,
-      assertionsPass: true,
-      started: { generationId: "gen-pub-1", instanceId: "srv-pub-1" },
-      finished: { generationId: "gen-pub-1", instanceId: "srv-pub-1" },
-    },
-    deploymentUptime: {
-      valid: true,
-      qualified: true,
-      deployment: {
-        buildId: BUILD_ID,
-        sourceSha: head,
-        contentSha256: meta.contentSha256,
-        generationId: "gen-pub-1",
-        instanceId: "srv-pub-1",
-      },
-    },
-    externalCatalog: {
-      freshForDeployedCandidate: true,
-      expectedBuildId: BUILD_ID,
-    },
-    operationalReceipts: {
-      valid: true,
-      qualified: true,
-      buildId: BUILD_ID,
-      contentSha256: "b".repeat(64),
-    },
-    ...overrides,
-  };
-  delete base._candidateMetaPath;
-  return base;
+    : { buildId: BUILD_ID, gitSha: head, contentSha256: "a".repeat(16), gitDirty: 0, version: "1.0.4" };
+  const base = buildQualifiedV3ReceiptFixture({
+    buildId: overrides._buildId ?? BUILD_ID,
+    gitSha: head,
+    contentSha256: meta.contentSha256,
+    artifactPath: join("releases", overrides._buildId ?? BUILD_ID),
+    version: meta.version ?? "1.0.4",
+    workspaceAppBuildId: meta.workspaceAppBuildId,
+    metadata: meta,
+  });
+  const cleaned = { ...overrides };
+  delete cleaned._candidateMetaPath;
+  delete cleaned._buildId;
+  return { ...base, ...cleaned };
 }
 
 function publishRun(checkout, args, env = {}) {
@@ -384,13 +322,7 @@ writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(rec
 {
   const { root } = makeCheckout("wrong-build");
   writeCandidate(root, BUILD_ID, HEAD);
-  const wrongRec = receipt(HEAD, { _candidateMetaPath: cleanMetaPath });
-  wrongRec.candidate.buildId = "bbbbbbbbbbbbbbbb";
-  wrongRec.candidate.metadata.buildId = "bbbbbbbbbbbbbbbb";
-  wrongRec.soak.expectedBuildId = "bbbbbbbbbbbbbbbb";
-  wrongRec.deploymentUptime.deployment.buildId = "bbbbbbbbbbbbbbbb";
-  wrongRec.externalCatalog.expectedBuildId = "bbbbbbbbbbbbbbbb";
-  wrongRec.operationalReceipts.buildId = "bbbbbbbbbbbbbbbb";
+  const wrongRec = receipt(HEAD, { _candidateMetaPath: cleanMetaPath, _buildId: "bbbbbbbbbbbbbbbb" });
   writeFileSync(join(root, "beta-qualification.json"), `${JSON.stringify(wrongRec)}\n`);
   assertRefused(
     publishRun(root, ["--publish", "--skip-build", "--candidate", join("releases", BUILD_ID)]),

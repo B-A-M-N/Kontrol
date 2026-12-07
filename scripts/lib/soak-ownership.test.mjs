@@ -9,11 +9,15 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  StaleSoakOwnerError,
+  acquireSoakOwnership,
   atomicWriteJson,
   createSoakOwnerLease,
   defaultLeasePathForReport,
+  defaultLockPathForReport,
   inspectOwnerLiveness,
   reconcileSoakOwnership,
+  writeOwnedSoakCheckpoint,
 } from "./soak-ownership.mjs";
 
 const tmp = mkdtempSync(join(tmpdir(), "kontrol-soak-ownership-"));
@@ -156,6 +160,82 @@ try {
     assert.equal(recovered.iterations, 123, "checkpoint recovered from owner lease");
     assert.equal(recovered.soakAdmission.releaseIneligible, true);
     console.log("soak-ownership.test: receipt-write interruption recovery — ok");
+  }
+
+  // 5. K-REV-053: atomic ownership acquisition rejects concurrent live owner,
+  // and stale-writer checkpoint is fenced after reconciliation or takeover.
+  {
+    const reportPath = join(tmp, "fenced-soak.json");
+    const leasePath = defaultLeasePathForReport(reportPath);
+    const lockPath = defaultLockPathForReport(reportPath);
+    const lease1 = createSoakOwnerLease({ pid: process.pid, candidateBuildId: "cand-5", reportPath });
+    acquireSoakOwnership({ reportPath, leasePath, lockPath, lease: lease1 });
+
+    // Second live acquisition on the same reportPath must be refused.
+    const lease2 = createSoakOwnerLease({ pid: process.pid, candidateBuildId: "cand-5", reportPath });
+    assert.throws(
+      () => acquireSoakOwnership({ reportPath, leasePath, lockPath, lease: lease2 }),
+      /REFUSED: live soak run/,
+      "concurrent live owner must be refused atomically",
+    );
+
+    // Owner 1 can write while lease1 is active.
+    writeOwnedSoakCheckpoint({
+      reportPath,
+      leasePath,
+      lockPath,
+      runId: lease1.runId,
+      report: { status: "running", iterations: 5 },
+      lease: { ...lease1, lastCompletedIteration: 5 },
+    });
+    assert.equal(JSON.parse(readFileSync(reportPath, "utf8")).iterations, 5);
+
+    // Simulate controller reconciling lease1 to terminal state.
+    atomicWriteJson(leasePath, { ...lease1, status: "terminated_abnormally" });
+    atomicWriteJson(reportPath, { status: "terminated_abnormally", iterations: 5 });
+
+    // Stale writer from run1 must be fenced and must NOT overwrite terminal report.
+    assert.throws(
+      () => writeOwnedSoakCheckpoint({
+        reportPath,
+        leasePath,
+        lockPath,
+        runId: lease1.runId,
+        report: { status: "running", iterations: 6 },
+        lease: { ...lease1, lastCompletedIteration: 6 },
+      }),
+      StaleSoakOwnerError,
+      "stale writer must be fenced after terminal reconciliation",
+    );
+    assert.equal(JSON.parse(readFileSync(reportPath, "utf8")).status, "terminated_abnormally");
+
+    // Stale writer from wrong runId must also be fenced.
+    atomicWriteJson(leasePath, { ...lease2, status: "running" });
+    assert.throws(
+      () => writeOwnedSoakCheckpoint({
+        reportPath,
+        leasePath,
+        lockPath,
+        runId: lease1.runId,
+        report: { status: "running", iterations: 7 },
+        lease: lease1,
+      }),
+      StaleSoakOwnerError,
+      "superseded runId must be fenced from writing",
+    );
+
+    // Dead lock file left behind by crashed process is reaped cleanly.
+    atomicWriteJson(lockPath, { pid: 9999999, processStartToken: "proc:0", bootId: "dead-boot" });
+    writeOwnedSoakCheckpoint({
+      reportPath,
+      leasePath,
+      lockPath,
+      runId: lease2.runId,
+      report: { status: "running", iterations: 1 },
+      lease: { ...lease2, lastCompletedIteration: 1 },
+    });
+    assert.equal(JSON.parse(readFileSync(reportPath, "utf8")).iterations, 1);
+    console.log("soak-ownership.test: atomic acquisition + stale-writer fencing + dead-lock reap (K-REV-053) — ok");
   }
 
   console.log("soak-ownership.test.mjs: ALL CHECKS PASSED");

@@ -112,17 +112,61 @@ export function validateBetaSoakEvidence(soak, options = {}) {
   }
 
   let durationValid = false;
+  const minimumDurationMs = Number.isFinite(options.minimumDurationMs)
+    ? options.minimumDurationMs
+    : 60 * 60_000;
   const requestedHours = Number(soak.requestedHours);
   if (!Number.isFinite(requestedHours) || requestedHours <= 0) {
     inconclusive = true;
     reasons.push("soak requestedHours is missing or non-positive");
+  } else if (requestedHours * 60 * 60_000 < minimumDurationMs) {
+    reasons.push(`soak requestedHours (${requestedHours}h) is below minimum continuity workload policy duration (${minimumDurationMs / 3_600_000}h)`);
   } else if (timestampsValid) {
     const elapsedMs = finishedAtMs - startedAtMs;
-    const requiredMs = requestedHours * 60 * 60_000 * 0.99;
+    const requiredMs = Math.max(requestedHours * 60 * 60_000, minimumDurationMs) * 0.99;
     durationValid = elapsedMs >= requiredMs;
     if (!durationValid) {
       reasons.push(`soak measured duration ${elapsedMs}ms is below required ${Math.round(requiredMs)}ms`);
     }
+  }
+
+  // K-REV-052: independently enforce continuity workload policy from raw
+  // counters (never trusting assertions.* booleans alone).
+  let continuityPolicyValid = true;
+  if (!isFiniteNumber(soak.reconnects) || soak.reconnects <= 0) {
+    continuityPolicyValid = false;
+    reasons.push("continuity policy violated: soak recorded zero or missing transport reconnects");
+  }
+  if (!isFiniteNumber(soak.conversationContinuityRuns) || soak.conversationContinuityRuns <= 0) {
+    continuityPolicyValid = false;
+    reasons.push("continuity policy violated: soak recorded zero or missing conversationContinuityRuns");
+  } else if (!isFiniteNumber(soak.conversationContinuitySuccesses) || soak.conversationContinuitySuccesses !== soak.conversationContinuityRuns) {
+    continuityPolicyValid = false;
+    reasons.push("continuity policy violated: conversationContinuitySuccesses did not match conversationContinuityRuns");
+  }
+  if (!isFiniteNumber(soak.approvalResumes) || soak.approvalResumes <= 0) {
+    continuityPolicyValid = false;
+    reasons.push("continuity policy violated: soak recorded zero or missing approvalResumes");
+  }
+  if (!isFiniteNumber(soak.approvalResumeFailures) || soak.approvalResumeFailures !== 0) {
+    continuityPolicyValid = false;
+    reasons.push(`continuity policy violated: approvalResumeFailures is missing or non-zero (${String(soak.approvalResumeFailures)})`);
+  }
+  if (!isFiniteNumber(soak.approvalForeignDenials) || soak.approvalForeignDenials <= 0) {
+    continuityPolicyValid = false;
+    reasons.push("continuity policy violated: soak recorded zero or missing approvalForeignDenials (negative isolation unproven)");
+  }
+  if (!isFiniteNumber(soak.tunnelChecks) || soak.tunnelChecks <= 0 || !isFiniteNumber(soak.tunnelFailures) || soak.tunnelFailures !== 0) {
+    continuityPolicyValid = false;
+    reasons.push("continuity policy violated: tunnelChecks/tunnelFailures did not prove healthy tunnel");
+  }
+  if (!isFiniteNumber(soak.sseProbeRuns) || soak.sseProbeRuns <= 0 || !isFiniteNumber(soak.sseProbeFailures) || soak.sseProbeFailures !== 0) {
+    continuityPolicyValid = false;
+    reasons.push("continuity policy violated: sseProbeRuns/sseProbeFailures did not prove healthy SSE probes");
+  }
+  if (!isFiniteNumber(soak.workspaceAppResourceReads) || soak.workspaceAppResourceReads <= 0) {
+    continuityPolicyValid = false;
+    reasons.push("continuity policy violated: soak recorded zero or missing workspaceAppResourceReads");
   }
 
   // Iteration & failure counters.
@@ -242,6 +286,46 @@ export function validateBetaSoakEvidence(soak, options = {}) {
     }
   }
 
+  // K-REV-051 / K-REV-052: independently validate finished snapshot health
+  // diagnostics without zero-normalizing absent counters.
+  if (finished) {
+    if (finished.diagnosticsContract !== true) {
+      inconclusive = true;
+      reasons.push("finished soak snapshot diagnosticsContract is not true");
+    }
+    if (finished.databaseIntegrity?.ok !== true || finished.databaseIntegrity?.status !== "healthy" || finished.databaseIntegrity?.timedOut === true) {
+      reasons.push("finished soak snapshot databaseIntegrity is not healthy");
+    }
+    if (!isFiniteNumber(finished.schema) || !isFiniteNumber(finished.schemaExpected) || finished.schema !== finished.schemaExpected) {
+      inconclusive = true;
+      reasons.push("finished soak snapshot schema/schemaExpected is missing or mismatched");
+    }
+    for (const key of ["orphanedPendingApprovals", "pendingApprovalRows", "activePolicyWaiters"]) {
+      const val = finished.sessions?.[key];
+      if (!isFiniteNumber(val)) {
+        inconclusive = true;
+        reasons.push(`finished soak snapshot sessions.${key} is missing`);
+      } else if (val !== 0) {
+        reasons.push(`finished soak snapshot sessions.${key} is non-zero (${val})`);
+      }
+    }
+    if (!isFiniteNumber(started?.sessions?.logicalContinuity) || !isFiniteNumber(finished.sessions?.logicalContinuity)) {
+      inconclusive = true;
+      reasons.push("soak snapshot sessions.logicalContinuity is missing");
+    } else if (finished.sessions.logicalContinuity > started.sessions.logicalContinuity + 1) {
+      reasons.push(`logicalContinuity grew unbounded (${started.sessions.logicalContinuity} -> ${finished.sessions.logicalContinuity})`);
+    }
+    if (!isFiniteNumber(finished.processSessions?.running)) {
+      inconclusive = true;
+      reasons.push("finished soak snapshot processSessions.running is missing");
+    } else if (finished.processSessions.running !== 0) {
+      reasons.push(`finished soak snapshot has leaked processSessions (${finished.processSessions.running})`);
+    }
+    if (finished.maintenance?.lastError) {
+      reasons.push(`finished soak snapshot recorded maintenance error: ${String(finished.maintenance.lastError)}`);
+    }
+  }
+
   // Assertions object: must be present, non-empty, and all required assertions true.
   const assertionCheck = validateBetaSoakAssertions(soak.assertions);
   if (!assertionCheck.valid) {
@@ -262,6 +346,7 @@ export function validateBetaSoakEvidence(soak, options = {}) {
     sourceMatches,
     generationConsistent,
     supervisorCountersValid,
+    continuityPolicyValid,
     durationValid,
     assertionsValid: assertionCheck.valid,
     missingAssertions: assertionCheck.missing,

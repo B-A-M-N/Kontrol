@@ -26,7 +26,7 @@ for (const script of ["beta-gate-final.mjs", "beta-soak-contract.mjs", "beta-ext
 }
 // The final gate reuses the trusted release verifier and shared evidence
 // contracts, so the fixture must stage them too.
-for (const script of ["release-retention.mjs", "release-hash-v5.mjs", "operational-receipt-contract.mjs", "release-evidence-contract.mjs"]) {
+for (const script of ["release-retention.mjs", "release-hash-v5.mjs", "operational-capability-contract.mjs", "operational-receipt-contract.mjs", "release-evidence-contract.mjs"]) {
   copyFileSync(join(root, "scripts", "lib", script), join(fixtureScripts, "lib", script));
 }
 execFileSync("git", ["init", "--quiet"], { cwd: checkout });
@@ -328,12 +328,30 @@ const zeroSupervisorCounters = {
   adapterRestarts: 0,
   totalRestartFailures: 0,
 };
+const healthySessions = {
+  current: 1,
+  logicalContinuity: 1,
+  activePolicyWaiters: 0,
+  pendingApprovalRows: 0,
+  orphanedPendingApprovals: 0,
+};
 const soak = {
   status: "passed",
   requestedHours: 12,
   iterations: 3700,
   successes: 3700,
   failures: 0,
+  reconnects: 20,
+  conversationContinuityRuns: 20,
+  conversationContinuitySuccesses: 20,
+  approvalResumes: 10,
+  approvalResumeFailures: 0,
+  approvalForeignDenials: 10,
+  tunnelChecks: 20,
+  tunnelFailures: 0,
+  sseProbeRuns: 5,
+  sseProbeFailures: 0,
+  workspaceAppResourceReads: 12,
   startedAt: "2026-08-27T00:00:00.000Z",
   finishedAt: "2026-08-27T12:00:00.000Z",
   expectedBuildId: buildId,
@@ -344,8 +362,20 @@ const soak = {
   // uptime receipt to name the same subject and generation.
   deploymentSubject: { serviceName: "kontrol-core.service", stateDirectory: "/home/bamn/.local/share/kontrol" },
   snapshots: {
-    started: { buildId, gitSha: sha, gitDirty: 0, generationId: "generation-fixture", instanceId: "instance-fixture", supervisor: zeroSupervisorCounters, generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
-    finished: { buildId, gitSha: sha, gitDirty: 0, generationId: "generation-fixture", instanceId: "instance-fixture", supervisor: zeroSupervisorCounters, generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId) },
+    started: {
+      buildId, gitSha: sha, gitDirty: 0, generationId: "generation-fixture", instanceId: "instance-fixture",
+      supervisor: zeroSupervisorCounters, diagnosticsContract: true, schema: 163, schemaExpected: 163,
+      databaseIntegrity: { ok: true, status: "healthy", timedOut: false },
+      sessions: healthySessions, processSessions: { running: 0, total: 0 }, maintenance: { backlog: false },
+      generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId),
+    },
+    finished: {
+      buildId, gitSha: sha, gitDirty: 0, generationId: "generation-fixture", instanceId: "instance-fixture",
+      supervisor: zeroSupervisorCounters, diagnosticsContract: true, schema: 163, schemaExpected: 163,
+      databaseIntegrity: { ok: true, status: "healthy", timedOut: false },
+      sessions: healthySessions, processSessions: { running: 0, total: 0 }, maintenance: { backlog: false },
+      generation: { activeBuildId: buildId }, generationAuthority: generationAuthority(buildId, true, buildId),
+    },
   },
   observedGenerationIds: ["generation-fixture"],
   observedInstanceIds: ["instance-fixture"],
@@ -1044,6 +1074,13 @@ try {
     generationId: "generation-fixture",
     instanceId: "instance-fixture",
     supervisor: zeroSupervisorCounters,
+    diagnosticsContract: true,
+    schema: 163,
+    schemaExpected: 163,
+    databaseIntegrity: { ok: true, status: "healthy", timedOut: false },
+    sessions: healthySessions,
+    processSessions: { running: 0, total: 0 },
+    maintenance: { backlog: false },
     generation: { activeBuildId: buildId },
     generationAuthority: authority,
   });
