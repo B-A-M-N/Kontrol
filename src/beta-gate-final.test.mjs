@@ -26,11 +26,16 @@ for (const script of ["beta-gate-final.mjs", "beta-soak-contract.mjs", "beta-ext
 }
 // The final gate reuses the trusted release verifier and shared evidence
 // contracts, so the fixture must stage them too.
-for (const script of ["release-retention.mjs", "release-hash-v5.mjs", "operational-capability-contract.mjs", "operational-receipt-contract.mjs", "release-evidence-contract.mjs"]) {
+for (const script of ["release-retention.mjs", "release-hash-v5.mjs", "operational-capability-contract.mjs", "operational-receipt-contract.mjs", "deployment-profiles.mjs", "release-evidence-contract.mjs"]) {
   copyFileSync(join(root, "scripts", "lib", script), join(fixtureScripts, "lib", script));
 }
+mkdirSync(join(checkout, "deploy", "qualification"), { recursive: true });
+copyFileSync(
+  join(root, "deploy", "qualification", "deployment-profiles.json"),
+  join(checkout, "deploy", "qualification", "deployment-profiles.json"),
+);
 execFileSync("git", ["init", "--quiet"], { cwd: checkout });
-execFileSync("git", ["add", "scripts"], { cwd: checkout });
+execFileSync("git", ["add", "scripts", "deploy"], { cwd: checkout });
 const fixtureTree = execFileSync("git", ["write-tree"], { cwd: checkout, encoding: "utf8" }).trim();
 const sha = execFileSync("git", ["commit-tree", fixtureTree, "-m", "beta gate fixture"], {
   cwd: checkout,
@@ -379,6 +384,7 @@ const soak = {
   },
   observedGenerationIds: ["generation-fixture"],
   observedInstanceIds: ["instance-fixture"],
+  observationSamples: 2,
   assertions,
   targetUrl: "https://kontrol.example.trycloudflare.com",
 };
@@ -391,6 +397,7 @@ function makeOperationalReceipt(overrides = {}) {
     expiresAt: new Date(nowMs + 23 * 60 * 60_000).toISOString(),
     buildId,
     toolSurfaceVersion: "2026-12-05",
+    deploymentProfile: "workspace_only",
     requiredCapabilities: [],
     requiredKinds: ["reviewed_task_real_agent", "worker_cancellation"],
     diagnosticSubset: false,

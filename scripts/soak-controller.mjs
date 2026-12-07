@@ -9,6 +9,7 @@
 //   node scripts/soak-controller.mjs status --report <path> [--lease <path>]
 //   node scripts/soak-controller.mjs reconcile --report <path> [--lease <path>] [--no-probe]
 //   node scripts/soak-controller.mjs start-unit --unit <name> --report <path> -- <beta-soak args...>
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -59,14 +60,15 @@ if (command === "status") {
 if (command === "reconcile") {
   const reportArg = option(args, "--report");
   if (!reportArg) {
-    console.error("Usage: soak-controller.mjs reconcile --report <path> [--lease <path>] [--no-probe]");
+    console.error("Usage: soak-controller.mjs reconcile --report <path> [--lease <path>] [--run-id <id>] [--no-probe]");
     process.exit(2);
   }
   const reportPath = resolve(reportArg);
   const leasePath = option(args, "--lease") ? resolve(option(args, "--lease")) : defaultLeasePathForReport(reportPath);
+  const expectedRunId = option(args, "--run-id") || undefined;
   const noProbe = args.includes("--no-probe");
   const result = await reconcileSoakOwnership(
-    { reportPath, leasePath },
+    { reportPath, leasePath, expectedRunId },
     { probeDefault: !noProbe },
   );
   console.log(JSON.stringify(result, null, 2));
@@ -94,7 +96,10 @@ if (command === "start-unit") {
     console.error(`[soak-controller] REFUSED: live soak run ${pre.runId} already owns ${reportPath}`);
     process.exit(1);
   }
-  const reconcileCmd = `${process.execPath} ${resolve(root, "scripts", "soak-controller.mjs")} reconcile --report ${reportPath}`;
+  // K-REV-056: bind ExecStopPost reconciliation strictly to this runId so an
+  // older unit's teardown can never reconcile a newer run's ownership lease.
+  const runId = option(args, "--run-id") || randomUUID();
+  const reconcileCmd = `${process.execPath} ${resolve(root, "scripts", "soak-controller.mjs")} reconcile --report ${reportPath} --run-id ${runId}`;
   const runResult = spawnSync("systemd-run", [
     "--user",
     `--unit=${unitName}`,
@@ -102,6 +107,7 @@ if (command === "start-unit") {
     "--property=Type=simple",
     `--property=WorkingDirectory=${root}`,
     `--property=Environment=KONTROL_SOAK_SYSTEMD_UNIT=${unitName}.service`,
+    `--property=Environment=KONTROL_SOAK_RUN_ID=${runId}`,
     `--property=ExecStopPost=-${reconcileCmd}`,
     process.execPath,
     resolve(root, "scripts", "beta-soak.mjs"),

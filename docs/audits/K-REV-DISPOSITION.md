@@ -1,5 +1,18 @@
 # K-REV Disposition Ledger — Authorization Lifetime & Transport Lifecycle
 
+## Round 7 — pipeline closure & isolated operational acceptance (2026-12-07, K-REV-054 through K-REV-057)
+
+Baseline at start of Round 7: branch `fix/workspace-approval-visibility`, HEAD `18e21ff40aad88134e60116401f7a496fca11f2d`, candidate `ba662cbbd7ac8954` (schema 163), serving production `1100686036a57420` (schema 153). Production promotion remains **HOLD**.
+
+| Finding | Disposition | Evidence |
+|---|---|---|
+| K-REV-054 (P0) — Release tracks not wired end to end | FIXED | Propagated explicit `releaseTrack` (`--track` / `--expect-track` / `KONTROL_RELEASE_TRACK`) across `scripts/beta-gate-final.mjs` (track-specific exit code and `trackQualification`), `scripts/release-bundle.mjs` (`create` binds `releaseTrack` + `unsupportedClaims` into `manifest.json`; `verify` requires track agreement; both refuse `private_operational_deployment`), `scripts/package-stage.mjs` (carries `kontrolReleaseTrack` + `kontrolUnsupportedIntegrations` into staged `package.json`), and `.github/workflows/release.yml` (`track` choice input). End-to-end regression in `src/release-bundle.test.mjs` proves `public_general_mcp` completes bundle create → verify without ChatGPT host registry verification while `private_operational_deployment` is refused. |
+| K-REV-055 (P0) — Operational qualification lacked independently bound deployment contract | FIXED | Added canonical `operationalContract` (profile, capabilities, requiredKinds, SHA-256 `contractDigest`) to `deploy/qualification/deployment-profiles.json` and `resolveOperationalContract()` in `scripts/lib/deployment-profiles.mjs`. Added `strictContractBinding: true` to `validateOperationalReceiptReport()` in `scripts/lib/operational-receipt-contract.mjs` (refusing fallback to report-declared profile/capabilities) and wired independent contract resolution into `scripts/lib/release-evidence-contract.mjs`. Regression in `scripts/lib/release-evidence-contract.test.mjs` proves a minimal `workspace_only` report cannot qualify a `webui_supervised` / federation deployment contract. |
+| K-REV-056 (P1) — Soak lock recovery had unlink race & untied ExecStopPost | FIXED | Replaced `O_CREAT\|O_EXCL` + stale-lock unlink recovery in `scripts/lib/soak-ownership.mjs` with OS-managed kernel `flock(2)` (`flock -x` holding an open FD on a persistent inode that is never unlinked; kernel auto-releases on SIGKILL). Bound `scripts/soak-controller.mjs` `ExecStopPost` reconciliation to `--run-id <runId>` (`KONTROL_SOAK_RUN_ID`) so stale teardowns cannot touch newer runs. Verified with 4-way concurrent subprocess contention test in `scripts/lib/soak-ownership.test.mjs`. |
+| K-REV-057 (P1) — Intermediate observation coverage & accounting optional | FIXED | Hardened `validateBetaSoakEvidence()` in `scripts/beta-soak-contract.mjs` and `scripts/beta-soak.mjs` to require nonempty `observedGenerationIds` and `observedInstanceIds`, `observationSamples >= 2`, `iterations >= 2`, and internally consistent `successes + failures === iterations` (plus `transientFailures <= failures`, `staleRouteFailures <= failures`). Regressions in `scripts/lib/beta-soak-contract.test.mjs`. |
+
+---
+
 ## Round 6 — corrective release-closure round (2026-12-07, K-REV-048 through K-REV-053)
 
 Baseline at start of Round 6: branch `fix/workspace-approval-visibility`, HEAD `2b97de99aba2ba637a9e792f969b1f5de1cbecec`, serving connector `1100686036a57420` (schema 153), prior candidate `ad24d5ab1bbf32c7` (schema 163). Production promotion remains **HOLD**.

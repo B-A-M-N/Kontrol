@@ -195,10 +195,11 @@ const report = {
   lastError: undefined,
 };
 
-// K-REV-040 / K-REV-053: atomic exclusive soak ownership acquisition and
+// K-REV-040 / K-REV-053 / K-REV-056: OS-managed flock soak ownership and
 // fenced checkpoint writes (eliminates TOCTOU and stale-writer races).
 const ownerLeasePath = defaultLeasePathForReport(reportPath);
 const ownerLease = createSoakOwnerLease({
+  ...(process.env.KONTROL_SOAK_RUN_ID ? { runId: process.env.KONTROL_SOAK_RUN_ID } : {}),
   pid: process.pid,
   candidateBuildId: expectedBuildId,
   targetUrl: baseUrl,
@@ -207,16 +208,16 @@ const ownerLease = createSoakOwnerLease({
   requestedDeadlineAt: new Date(deadline).toISOString(),
   reportPath,
 });
-acquireSoakOwnership({ reportPath, leasePath: ownerLeasePath, lease: ownerLease });
+await acquireSoakOwnership({ reportPath, leasePath: ownerLeasePath, lease: ownerLease });
 report.ownership = { ...ownerLease };
 
-function persist() {
+async function persist() {
   const heartbeatAt = new Date().toISOString();
   ownerLease.lastHeartbeatAt = heartbeatAt;
   ownerLease.lastCompletedIteration = report.iterations;
   ownerLease.status = report.status;
   report.ownership = { ...ownerLease };
-  writeOwnedSoakCheckpoint({
+  await writeOwnedSoakCheckpoint({
     reportPath,
     leasePath: ownerLeasePath,
     runId: ownerLease.runId,
@@ -229,7 +230,7 @@ function persist() {
 // supervised-mission prerequisite is unsatisfied and the run was not
 // explicitly designated diagnostic.
 if (report.soakAdmission.admitted !== true) {
-  persist();
+  await persist();
   throw new Error(`[beta-soak] ADMISSION REFUSED (release soak): ${report.soakAdmission.reason}`);
 }
 if (report.soakAdmission.releaseIneligible === true) {
@@ -415,6 +416,7 @@ async function collectSnapshot() {
   const summary = summarizeDiagnostics(value);
   if (summary) {
     report.snapshots.last = summary;
+    report.observationSamples = (report.observationSamples ?? 0) + 1;
     report.observedGenerationIds = report.observedGenerationIds ?? [];
     report.observedInstanceIds = report.observedInstanceIds ?? [];
     if (typeof summary.generationId === "string" && summary.generationId.length > 0 && !report.observedGenerationIds.includes(summary.generationId)) {
@@ -1284,7 +1286,7 @@ async function iteration() {
   report.iterations++;
   report.latencyMs.push(Date.now() - started);
   if (report.latencyMs.length > 10_000) report.latencyMs.shift();
-  persist();
+  await persist();
 }
 
 function stop() {
@@ -1300,12 +1302,12 @@ if (!skipDiagnostics) {
     report.status = "failed";
     report.lastError = `initial diagnostics: ${error instanceof Error ? error.message : String(error)}`;
     report.finishedAt = new Date().toISOString();
-    persist();
+    await persist();
     console.error(`[beta-soak] FAILED before first iteration: ${report.lastError}`);
     process.exit(1);
   }
 }
-persist();
+await persist();
 console.log(`[beta-soak] running for ${hours}h against ${baseUrl} (transport=${transportMode}, SSE probe every ${sseProbeCadence} iterations); report=${reportPath}`);
 while (!stopping && Date.now() < deadline) {
   await iteration();
@@ -1447,6 +1449,6 @@ if (Object.keys(report.assertions).length > 0 && !Object.values(report.assertion
 report.p95LatencyMs = report.latencyMs.length > 0
   ? [...report.latencyMs].sort((a, b) => a - b)[Math.min(report.latencyMs.length - 1, Math.floor(report.latencyMs.length * 0.95))]
   : null;
-persist();
+await persist();
 console.log(`[beta-soak] ${report.status.toUpperCase()} iterations=${report.iterations} successes=${report.successes} failures=${report.failures}`);
 if (report.status !== "passed") process.exitCode = 1;

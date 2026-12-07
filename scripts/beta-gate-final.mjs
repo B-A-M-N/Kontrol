@@ -13,8 +13,21 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { assembleCombinedQualificationReceipt } from "./lib/release-evidence-contract.mjs";
+import {
+  RELEASE_POLICY_TRACKS,
+  assembleCombinedQualificationReceipt,
+  validateQualificationForTrack,
+} from "./lib/release-evidence-contract.mjs";
 import { verifyReleaseArtifact } from "./lib/release-retention.mjs";
+
+function option(name) {
+  const index = process.argv.indexOf(name);
+  return index >= 0 ? process.argv[index + 1] : undefined;
+}
+
+const selectedTrack = option("--track")
+  ?? process.env.KONTROL_RELEASE_TRACK
+  ?? RELEASE_POLICY_TRACKS.PUBLIC_CHATGPT_QUALIFIED;
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const codeReceiptPath = resolve(process.env.KONTROL_BETA_CODE_RECEIPT ?? join(root, "beta-code-qualification.json"));
@@ -133,7 +146,22 @@ const receipt = assembleCombinedQualificationReceipt({
   expectedSubjectFingerprints,
 });
 
+const trackQualification = validateQualificationForTrack(receipt, selectedTrack, {
+  expectedBuildId: candidateBuildId,
+  expectedSourceSha: code?.source?.started?.gitSha,
+  expectedContentSha256: candidateMetadata?.contentSha256,
+  expectedSubjectFingerprints,
+});
+receipt.selectedTrack = selectedTrack;
+receipt.trackQualification = {
+  track: selectedTrack,
+  valid: trackQualification.valid,
+  publicReleaseEligible: trackQualification.publicReleaseEligible,
+  unsupportedClaims: trackQualification.unsupportedClaims ?? [],
+  reasons: trackQualification.reasons,
+};
+
 writeReceipt(receipt);
-console.log(`[beta-gate-final] ${receipt.qualified ? "QUALIFIED" : "NOT QUALIFIED"}`);
+console.log(`[beta-gate-final] track=${selectedTrack} ${trackQualification.valid ? "QUALIFIED" : "NOT QUALIFIED"} (universal_combined=${receipt.qualified})`);
 console.log(`[beta-gate-final] receipt=${receiptPath}`);
-if (!receipt.qualified) process.exitCode = 1;
+if (!trackQualification.valid) process.exitCode = 1;

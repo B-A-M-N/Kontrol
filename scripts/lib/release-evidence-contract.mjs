@@ -22,6 +22,8 @@ import {
 } from "../beta-soak-contract.mjs";
 import { validateBetaExternalCatalogReceipt } from "../beta-external-catalog-contract.mjs";
 import { validateOperationalReceiptReport } from "./operational-receipt-contract.mjs";
+import { resolveOperationalContract } from "./deployment-profiles.mjs";
+import { resolveContractRequiredQualificationKinds } from "./operational-capability-contract.mjs";
 
 export const RELEASE_RECEIPT_KIND = "kontrol-beta-qualification";
 export const RELEASE_RECEIPT_VERSION = 3;
@@ -101,6 +103,23 @@ export function computeEvidenceDigest(value) {
  * (split mode). Produces identical v3 receipts with digest-bound underlying
  * evidence and self-verifies through `validateCombinedQualificationReceipt`.
  */
+function resolveIndependentOperationalContract(receipt, options = {}) {
+  if (options.expectedOperationalContract && typeof options.expectedOperationalContract === "object") {
+    return options.expectedOperationalContract;
+  }
+  const declaredProfileId = options.expectedDeploymentProfileId
+    ?? receipt?.deploymentUptime?.subject?.profileId
+    ?? receipt?.underlyingEvidence?.deploymentUptime?.subject?.profileId
+    ?? "production";
+  try {
+    return resolveOperationalContract(declaredProfileId);
+  } catch {
+    // Fallback to production canonical profile contract when a synthetic
+    // profileId is not in the manifest, never to report-declared capabilities.
+    return resolveOperationalContract("production");
+  }
+}
+
 export function assembleCombinedQualificationReceipt({
   inputs = {},
   codeReceiptPresent = true,
@@ -199,14 +218,29 @@ export function assembleCombinedQualificationReceipt({
   });
   const externalCatalogFresh = externalCatalogCheck.valid;
 
+  const resolvedOpContract = expectedDeploymentProfile
+    ? {
+      deploymentProfile: expectedDeploymentProfile,
+      requiredCapabilities: Array.isArray(expectedRequiredCapabilities) ? [...expectedRequiredCapabilities].sort() : [],
+      requireAgentMessageReceipt: requireAgentMessageReceipt === true,
+      requirePersistentReviewLoop: false,
+      requiredKinds: resolveContractRequiredQualificationKinds({
+        deploymentProfile: expectedDeploymentProfile,
+        requiredCapabilities: expectedRequiredCapabilities,
+        requireAgentMessageReceipt,
+      }),
+    }
+    : resolveIndependentOperationalContract({ deploymentUptime }, {});
   const operationalCheck = validateOperationalReceiptReport(operationalReport, {
     candidateBuildId,
     expectedToolSurfaceVersion: expectedToolSurfaceVersion ?? candidateMetadata?.toolSurfaceVersion,
     expectedWorkspaceAppBuildId: candidateMetadata?.workspaceAppBuildId || undefined,
-    expectedDeploymentProfile,
-    expectedRequiredCapabilities,
-    requireAgentMessageReceipt,
+    expectedDeploymentProfile: resolvedOpContract.deploymentProfile,
+    expectedRequiredCapabilities: resolvedOpContract.requiredCapabilities,
+    requireAgentMessageReceipt: resolvedOpContract.requireAgentMessageReceipt === true,
+    requirePersistentReviewLoop: resolvedOpContract.requirePersistentReviewLoop === true,
     expectedSubjectFingerprints,
+    strictContractBinding: true,
     nowMs,
   });
   const operationalReceiptsQualified = operationalCheck.valid;
@@ -629,10 +663,17 @@ export function validateQualificationForTrack(receipt, track = RELEASE_POLICY_TR
       if (!sk.valid) reasons.push(`underlying soak failed validation: ${sk.reasons.join("; ")}`);
     }
     if (raw.operationalReceipts && typeof raw.operationalReceipts === "object") {
+      const expectedContract = resolveIndependentOperationalContract(receipt, options);
       const op = validateOperationalReceiptReport(raw.operationalReceipts, {
         candidateBuildId: buildId,
         expectedToolSurfaceVersion: metadata?.toolSurfaceVersion,
         expectedWorkspaceAppBuildId: metadata?.workspaceAppBuildId || undefined,
+        expectedDeploymentProfile: expectedContract.deploymentProfile,
+        expectedRequiredCapabilities: expectedContract.requiredCapabilities,
+        requireAgentMessageReceipt: expectedContract.requireAgentMessageReceipt === true,
+        requirePersistentReviewLoop: expectedContract.requirePersistentReviewLoop === true,
+        expectedSubjectFingerprints: options.expectedSubjectFingerprints,
+        strictContractBinding: true,
         nowMs: options.nowMs,
       });
       if (!op.valid) reasons.push(`underlying operationalReceipts failed validation: ${op.reasons.join("; ")}`);
@@ -864,12 +905,19 @@ export function validateCombinedQualificationReceipt(receipt, options = {}) {
       }
     }
 
-    // 5. Re-validate underlying operational receipts report.
+    // 5. Re-validate underlying operational receipts report (K-REV-055 strict contract binding).
     if (raw.operationalReceipts && typeof raw.operationalReceipts === "object") {
+      const expectedContract = resolveIndependentOperationalContract(receipt, options);
       const op = validateOperationalReceiptReport(raw.operationalReceipts, {
         candidateBuildId: buildId,
         expectedToolSurfaceVersion: metadata?.toolSurfaceVersion,
         expectedWorkspaceAppBuildId: metadata?.workspaceAppBuildId || undefined,
+        expectedDeploymentProfile: expectedContract.deploymentProfile,
+        expectedRequiredCapabilities: expectedContract.requiredCapabilities,
+        requireAgentMessageReceipt: expectedContract.requireAgentMessageReceipt === true,
+        requirePersistentReviewLoop: expectedContract.requirePersistentReviewLoop === true,
+        expectedSubjectFingerprints: options.expectedSubjectFingerprints,
+        strictContractBinding: true,
         nowMs: options.nowMs,
       });
       if (!op.valid) {

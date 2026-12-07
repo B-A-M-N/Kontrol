@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { validateRelease } from "../scripts/validate-release.mjs";
 import { buildQualifiedV3ReceiptFixture } from "../scripts/lib/test-qualified-receipt-fixture.mjs";
+import { assembleCombinedQualificationReceipt } from "../scripts/lib/release-evidence-contract.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const tmp = mkdtempSync(join(tmpdir(), "kontrol-release-bundle-"));
@@ -228,6 +229,55 @@ const outDir = join(tmp, "out");
   writeFileSync(`${substituted}.sha256`, `${sha256(tarball)}  ${substituted}\n`);
   const substitutedRun = runScript("release-bundle.mjs", ["verify", "--bundle", substituted, "--expect-build-id", buildId]);
   assert.equal(substitutedRun.status, 1, "verify must reject a substituted tarball with a valid sidecar");
+
+  // ── 3b. K-REV-054: end-to-end public_general_mcp track WITHOUT ChatGPT
+  // host registry verification, while private_operational_deployment is REFUSED ──
+  {
+    const generalReceipt = assembleCombinedQualificationReceipt({
+      inputs: fullReceipt.inputs,
+      codeReceiptPresent: true,
+      codeQualified: true,
+      candidate: fullReceipt.candidate,
+      source: fullReceipt.source,
+      faultMatrix: fullReceipt.underlyingEvidence.faultMatrix,
+      soak: fullReceipt.underlyingEvidence.soak,
+      deploymentUptime: fullReceipt.underlyingEvidence.deploymentUptime,
+      externalCatalog: { ...fullReceipt.underlyingEvidence.externalCatalog, status: "unverified" },
+      operationalReport: fullReceipt.underlyingEvidence.operationalReceipts,
+      artifactContentVerified: true,
+      expectedToolSurfaceVersion: fullReceipt.candidate.metadata.toolSurfaceVersion ?? "2026-12-07",
+    });
+    assert.equal(generalReceipt.qualified, false, "unverified ChatGPT host catalog must keep universal qualified=false");
+    const generalReceiptPath = join(tmp, "general-mcp-receipt.json");
+    writeFileSync(generalReceiptPath, `${JSON.stringify(generalReceipt, null, 2)}\n`);
+
+    const refusedPrivate = runScript("release-bundle.mjs", [
+      "create", "--receipt", generalReceiptPath, "--track", "private_operational_deployment", "--out", join(tmp, "out-priv"),
+    ]);
+    assert.equal(refusedPrivate.status, 1, "private_operational_deployment must be refused for public bundle creation");
+    assert.match(refusedPrivate.stderr, /not eligible for public bundle creation/);
+
+    const generalOutDir = join(tmp, "out-general");
+    const createdGeneral = runScript("release-bundle.mjs", [
+      "create", "--receipt", generalReceiptPath, "--track", "public_general_mcp", "--out", generalOutDir,
+    ]);
+    assert.equal(createdGeneral.status, 0, `public_general_mcp bundle create must pass: ${createdGeneral.stderr}`);
+    const generalTarball = join(generalOutDir, `kontrol-qualification-${buildId}.tgz`);
+
+    const wrongTrackVerify = runScript("release-bundle.mjs", [
+      "verify", "--bundle", generalTarball, "--expect-build-id", buildId, "--expect-track", "public_chatgpt_qualified",
+    ]);
+    assert.equal(wrongTrackVerify.status, 1, "public_general_mcp bundle must not verify as public_chatgpt_qualified");
+    assert.match(wrongTrackVerify.stderr, /does not match expected track/);
+
+    const verifiedGeneral = runScript("release-bundle.mjs", [
+      "verify", "--bundle", generalTarball, "--expect-build-id", buildId,
+      "--expect-source-sha", metadata.gitSha ?? buildResult.sourceGitSha,
+      "--expect-track", "public_general_mcp",
+      "--out", join(tmp, "verify-general-out"),
+    ]);
+    assert.equal(verifiedGeneral.status, 0, `public_general_mcp bundle verify must pass: ${verifiedGeneral.stderr}`);
+  }
   assert.match(substitutedRun.stderr, /digest mismatch/);
 }
 

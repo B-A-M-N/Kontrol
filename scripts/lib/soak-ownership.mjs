@@ -11,7 +11,8 @@
 // its last valid checkpoint and distinguishing workload death from candidate
 // server failure.
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 export const SOAK_OWNER_SCHEMA_VERSION = 1;
@@ -27,70 +28,96 @@ export function defaultLockPathForReport(reportPath) {
   return `${reportPath}.owner.lock`;
 }
 
-function sleepSync(ms) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    // bounded short spin for lock contention (<20ms)
-  }
-}
-
 /**
- * K-REV-053: atomic O_CREAT|O_EXCL exclusive lock serializing soak lease
- * acquisition, checkpoint writes, and controller reconciliation.
+ * K-REV-056: OS-managed kernel advisory lock (`flock(2)` via util-linux
+ * `flock`). The lock inode is NEVER unlinked during release or recovery,
+ * eliminating stale-lock unlink races and partial-write lock corruption.
+ * If the holder is SIGKILLed at any point, the OS immediately closes the FD
+ * and releases LOCK_EX atomically.
  */
-export function withSoakLock(lockPath, fn, { maxWaitMs = 5_000, deps = {} } = {}) {
+export async function withSoakLock(lockPath, fn, { timeoutSeconds = 10 } = {}) {
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + maxWaitMs;
-  let fd;
-  while (true) {
-    try {
-      fd = openSync(lockPath, "wx", 0o600);
-      const holder = {
-        pid: process.pid,
-        processStartToken: getProcessStartToken(process.pid, deps.readFile),
-        bootId: deps.currentBootId ?? getHostBootId(deps.readFile),
-        acquiredAt: new Date().toISOString(),
+  const child = spawn("flock", [
+    "-x",
+    "-w",
+    String(timeoutSeconds),
+    lockPath,
+    "/bin/sh",
+    "-c",
+    "printf 'LOCKED\\n'; read _ || true",
+  ], { stdio: ["pipe", "pipe", "pipe"] });
+
+  let acquired = false;
+  try {
+    await new Promise((resolvePromise, rejectPromise) => {
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      const onData = (chunk) => {
+        stdoutBuf += chunk;
+        if (stdoutBuf.includes("LOCKED")) {
+          cleanup();
+          acquired = true;
+          resolvePromise();
+        }
       };
-      writeFileSync(fd, `${JSON.stringify(holder)}\n`);
-      closeSync(fd);
-      fd = undefined;
-      break;
-    } catch (error) {
-      if (fd !== undefined) {
-        try { closeSync(fd); } catch { /* ignore */ }
-        fd = undefined;
-      }
-      if (error?.code !== "EEXIST") throw error;
-      // Check if existing lock holder is dead; if so, reap stale lock atomically.
-      const existing = readJsonSafe(lockPath);
-      if (existing.valid && !inspectOwnerLiveness(existing.value, deps).alive) {
-        try { unlinkSync(lockPath); } catch { /* raced with another reaper */ }
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for exclusive soak ownership lock at ${lockPath}`);
-      }
-      sleepSync(15);
+      const onErrData = (chunk) => {
+        stderrBuf += chunk;
+      };
+      const onError = (err) => {
+        cleanup();
+        rejectPromise(new Error(`flock spawn failed for ${lockPath}: ${err.message}`));
+      };
+      const onExit = (code, signal) => {
+        cleanup();
+        rejectPromise(new Error(
+          `flock failed to acquire ${lockPath} within ${timeoutSeconds}s (code=${code}, signal=${signal}): ${stderrBuf.trim()}`,
+        ));
+      };
+      const cleanup = () => {
+        child.stdout.off("data", onData);
+        child.stderr.off("data", onErrData);
+        child.off("error", onError);
+        child.off("exit", onExit);
+      };
+      child.stdout.on("data", onData);
+      child.stderr.on("data", onErrData);
+      child.once("error", onError);
+      child.once("exit", onExit);
+    });
+    return await fn();
+  } finally {
+    if (acquired) {
+      await new Promise((resolvePromise) => {
+        const done = () => resolvePromise();
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolvePromise();
+          return;
+        }
+        child.once("exit", done);
+        try { child.stdin.end("\n"); } catch { /* ignore */ }
+        setTimeout(() => {
+          try { child.kill("SIGKILL"); } catch { /* ignore */ }
+          resolvePromise();
+        }, 1_000).unref?.();
+      });
+    } else if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
     }
   }
-  try {
-    return fn();
-  } finally {
-    try { unlinkSync(lockPath); } catch { /* ignore */ }
-  }
 }
 
 /**
- * K-REV-053: atomically acquire soak ownership under the exclusive lock.
- * Eliminates TOCTOU races between concurrent soak launches.
+ * K-REV-053 / K-REV-056: atomically acquire soak ownership under kernel flock.
  */
-export function acquireSoakOwnership({
+export async function acquireSoakOwnership({
   reportPath,
   leasePath = defaultLeasePathForReport(reportPath),
   lockPath = defaultLockPathForReport(reportPath),
   lease,
 } = {}, deps = {}) {
-  return withSoakLock(lockPath, () => {
+  return await withSoakLock(lockPath, () => {
     const existingRead = readJsonSafe(leasePath);
     if (existingRead.valid && existingRead.value?.status === "running") {
       const liveness = inspectOwnerLiveness(existingRead.value, deps);
@@ -102,24 +129,21 @@ export function acquireSoakOwnership({
     }
     atomicWriteJson(leasePath, lease);
     return lease;
-  }, { deps });
+  });
 }
 
 /**
- * K-REV-053: fenced checkpoint writer. Verifies under the exclusive lock that
- * `runId` is still the active running owner of `leasePath` before writing
- * `reportPath` or `leasePath`. A stale, reconciled, or superseded writer is
- * fenced with `StaleSoakOwnerError` and cannot clobber newer or terminal state.
+ * K-REV-053 / K-REV-056: fenced checkpoint writer under kernel flock.
  */
-export function writeOwnedSoakCheckpoint({
+export async function writeOwnedSoakCheckpoint({
   reportPath,
   leasePath = defaultLeasePathForReport(reportPath),
   lockPath = defaultLockPathForReport(reportPath),
   runId,
   report,
   lease,
-} = {}, deps = {}) {
-  return withSoakLock(lockPath, () => {
+} = {}) {
+  return await withSoakLock(lockPath, () => {
     const currentRead = readJsonSafe(leasePath);
     if (!currentRead.valid || !currentRead.value) {
       throw new StaleSoakOwnerError(`Soak ownership lease missing or unreadable at ${leasePath}; refusing write for run ${runId}`);
@@ -136,7 +160,7 @@ export function writeOwnedSoakCheckpoint({
     }
     atomicWriteJson(reportPath, report);
     atomicWriteJson(leasePath, lease);
-  }, { deps });
+  });
 }
 
 export function getHostBootId(readFile = readFileSync) {
@@ -282,14 +306,15 @@ export async function reconcileSoakOwnership({
   reportPath,
   leasePath = defaultLeasePathForReport(reportPath),
   lockPath = defaultLockPathForReport(reportPath),
+  expectedRunId,
   now = new Date(),
   probeCandidateServer,
 } = {}, deps = {}) {
   const nowIso = now instanceof Date ? now.toISOString() : new Date(now).toISOString();
 
-  // First check under the lock whether reconciliation is needed and gather the
-  // targetUrl without holding the lock across network I/O.
-  const preCheck = withSoakLock(lockPath, () => {
+  // First check under kernel flock whether reconciliation is needed without
+  // holding the lock across network I/O.
+  const preCheck = await withSoakLock(lockPath, () => {
     const leaseRead = readJsonSafe(leasePath);
     const reportRead = readJsonSafe(reportPath);
     if (!leaseRead.exists && !reportRead.exists) {
@@ -297,6 +322,20 @@ export async function reconcileSoakOwnership({
     }
     const lease = leaseRead.valid ? leaseRead.value : undefined;
     const report = reportRead.valid ? reportRead.value : undefined;
+    // K-REV-056: bind ExecStopPost reconciliation strictly to the originating runId.
+    if (expectedRunId && lease?.runId && lease.runId !== expectedRunId) {
+      return {
+        done: true,
+        result: {
+          reconciled: false,
+          alive: inspectOwnerLiveness(lease, deps).alive,
+          status: report?.status ?? lease.status,
+          reason: "run_id_mismatch",
+          leaseRunId: lease.runId,
+          expectedRunId,
+        },
+      };
+    }
     const terminalStatuses = new Set(["passed", "failed", "interrupted", "terminated_abnormally"]);
     if (report && terminalStatuses.has(report.status)) {
       if (lease && lease.status === "running") {
@@ -320,7 +359,7 @@ export async function reconcileSoakOwnership({
       };
     }
     return { done: false, targetUrl: report?.targetUrl ?? lease?.targetUrl };
-  }, { deps });
+  });
 
   if (preCheck.done) return preCheck.result;
 
@@ -344,13 +383,22 @@ export async function reconcileSoakOwnership({
     }
   }
 
-  // Re-verify under the exclusive lock before committing terminal reconciliation
-  // so we can never race with a concurrent fresh acquisition or heartbeat.
-  return withSoakLock(lockPath, () => {
+  // Re-verify under kernel flock before committing terminal reconciliation.
+  return await withSoakLock(lockPath, () => {
     const leaseRead = readJsonSafe(leasePath);
     const reportRead = readJsonSafe(reportPath);
     const lease = leaseRead.valid ? leaseRead.value : undefined;
     const report = reportRead.valid ? reportRead.value : undefined;
+    if (expectedRunId && lease?.runId && lease.runId !== expectedRunId) {
+      return {
+        reconciled: false,
+        alive: inspectOwnerLiveness(lease, deps).alive,
+        status: report?.status ?? lease.status,
+        reason: "run_id_mismatch",
+        leaseRunId: lease.runId,
+        expectedRunId,
+      };
+    }
     const terminalStatuses = new Set(["passed", "failed", "interrupted", "terminated_abnormally"]);
     if (report && terminalStatuses.has(report.status)) {
       return { reconciled: false, alive: false, status: report.status, reason: "already_terminal" };
@@ -443,5 +491,5 @@ export async function reconcileSoakOwnership({
       reason: terminationReason,
       terminationDiagnostics,
     };
-  }, { deps });
+  });
 }

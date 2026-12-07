@@ -184,6 +184,7 @@ function baseSoak(overrides = {}) {
     },
     observedGenerationIds: ["gen-1"],
     observedInstanceIds: ["srv-1"],
+    observationSamples: 2,
     assertions,
     ...overrides,
   };
@@ -292,6 +293,35 @@ assert.equal(
     assert.equal(r.valid, false, `${label} must fail continuity policy`);
     assert.equal(r.continuityPolicyValid, false, `${label} must mark continuityPolicyValid=false`);
   }
+}
+
+// 10. K-REV-057: mandatory intermediate identity observations, sampling coverage,
+// and internally consistent iteration accounting
+{
+  const missingObsGen = baseSoak({ observedGenerationIds: undefined });
+  assert.equal(
+    validateBetaSoakEvidence(missingObsGen, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) }).valid,
+    false,
+    "missing observedGenerationIds must fail",
+  );
+  const emptyObsInst = baseSoak({ observedInstanceIds: [] });
+  assert.equal(
+    validateBetaSoakEvidence(emptyObsInst, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) }).valid,
+    false,
+    "empty observedInstanceIds must fail",
+  );
+  const lowSamples = baseSoak({ observationSamples: 1 });
+  assert.equal(
+    validateBetaSoakEvidence(lowSamples, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) }).valid,
+    false,
+    "insufficient observationSamples (<2) must fail",
+  );
+  const badAccounting = baseSoak({ iterations: 3700, successes: 3699, failures: 0 });
+  assert.equal(
+    validateBetaSoakEvidence(badAccounting, { candidateBuildId: "build-aaa", sourceSha: "b".repeat(40) }).valid,
+    false,
+    "successes + failures !== iterations must fail",
+  );
 }
 
 console.log("beta-soak-contract.test.mjs: all assertions passed");

@@ -162,25 +162,26 @@ try {
     console.log("soak-ownership.test: receipt-write interruption recovery — ok");
   }
 
-  // 5. K-REV-053: atomic ownership acquisition rejects concurrent live owner,
-  // and stale-writer checkpoint is fenced after reconciliation or takeover.
+  // 5. K-REV-053 / K-REV-056: OS flock atomic acquisition rejects concurrent
+  // live owner, stale-writer checkpoint is fenced, and ExecStopPost runId
+  // mismatch refuses to touch a newer run.
   {
     const reportPath = join(tmp, "fenced-soak.json");
     const leasePath = defaultLeasePathForReport(reportPath);
     const lockPath = defaultLockPathForReport(reportPath);
     const lease1 = createSoakOwnerLease({ pid: process.pid, candidateBuildId: "cand-5", reportPath });
-    acquireSoakOwnership({ reportPath, leasePath, lockPath, lease: lease1 });
+    await acquireSoakOwnership({ reportPath, leasePath, lockPath, lease: lease1 });
 
     // Second live acquisition on the same reportPath must be refused.
     const lease2 = createSoakOwnerLease({ pid: process.pid, candidateBuildId: "cand-5", reportPath });
-    assert.throws(
+    await assert.rejects(
       () => acquireSoakOwnership({ reportPath, leasePath, lockPath, lease: lease2 }),
       /REFUSED: live soak run/,
       "concurrent live owner must be refused atomically",
     );
 
     // Owner 1 can write while lease1 is active.
-    writeOwnedSoakCheckpoint({
+    await writeOwnedSoakCheckpoint({
       reportPath,
       leasePath,
       lockPath,
@@ -190,12 +191,23 @@ try {
     });
     assert.equal(JSON.parse(readFileSync(reportPath, "utf8")).iterations, 5);
 
+    // K-REV-056: reconcile with wrong expectedRunId must not touch lease1.
+    const wrongRunRec = await reconcileSoakOwnership({
+      reportPath,
+      leasePath,
+      lockPath,
+      expectedRunId: "some-older-run-id",
+      probeCandidateServer: async () => true,
+    });
+    assert.equal(wrongRunRec.reconciled, false);
+    assert.equal(wrongRunRec.reason, "run_id_mismatch");
+
     // Simulate controller reconciling lease1 to terminal state.
     atomicWriteJson(leasePath, { ...lease1, status: "terminated_abnormally" });
     atomicWriteJson(reportPath, { status: "terminated_abnormally", iterations: 5 });
 
     // Stale writer from run1 must be fenced and must NOT overwrite terminal report.
-    assert.throws(
+    await assert.rejects(
       () => writeOwnedSoakCheckpoint({
         reportPath,
         leasePath,
@@ -211,7 +223,7 @@ try {
 
     // Stale writer from wrong runId must also be fenced.
     atomicWriteJson(leasePath, { ...lease2, status: "running" });
-    assert.throws(
+    await assert.rejects(
       () => writeOwnedSoakCheckpoint({
         reportPath,
         leasePath,
@@ -224,18 +236,41 @@ try {
       "superseded runId must be fenced from writing",
     );
 
-    // Dead lock file left behind by crashed process is reaped cleanly.
-    atomicWriteJson(lockPath, { pid: 9999999, processStartToken: "proc:0", bootId: "dead-boot" });
-    writeOwnedSoakCheckpoint({
-      reportPath,
-      leasePath,
-      lockPath,
-      runId: lease2.runId,
-      report: { status: "running", iterations: 1 },
-      lease: { ...lease2, lastCompletedIteration: 1 },
-    });
-    assert.equal(JSON.parse(readFileSync(reportPath, "utf8")).iterations, 1);
-    console.log("soak-ownership.test: atomic acquisition + stale-writer fencing + dead-lock reap (K-REV-053) — ok");
+    console.log("soak-ownership.test: kernel flock acquisition + stale-writer fencing + runId binding — ok");
+  }
+
+  // 6. K-REV-056: real concurrent subprocess contention on kernel flock.
+  // Spawn 4 concurrent child processes racing to acquire the same reportPath:
+  // exactly 1 must win and hold the lease, and 3 must be refused cleanly.
+  {
+    const reportPath = join(tmp, "concurrent-race-soak.json");
+    const moduleUrl = new URL("./soak-ownership.mjs", import.meta.url).href;
+    const workerCode = `
+      import { acquireSoakOwnership, createSoakOwnerLease, defaultLeasePathForReport } from ${JSON.stringify(moduleUrl)};
+      const reportPath = process.argv[1];
+      const lease = createSoakOwnerLease({ pid: process.pid, candidateBuildId: "cand-race", reportPath });
+      try {
+        await acquireSoakOwnership({ reportPath, leasePath: defaultLeasePathForReport(reportPath), lease });
+        console.log("WON:" + process.pid);
+        await new Promise((r) => setTimeout(r, 400));
+      } catch (e) {
+        console.log("REFUSED:" + process.pid);
+        process.exit(2);
+      }
+    `;
+    const children = Array.from({ length: 4 }, () => spawn(process.execPath, ["--input-type=module", "-e", workerCode, reportPath], {
+      stdio: ["ignore", "pipe", "pipe"],
+    }));
+    const results = await Promise.all(children.map((c) => new Promise((resolvePromise) => {
+      let out = "";
+      c.stdout.on("data", (d) => { out += d.toString(); });
+      c.once("exit", (code) => resolvePromise({ code, out: out.trim() }));
+    })));
+    const winners = results.filter((r) => r.code === 0 && r.out.startsWith("WON:"));
+    const refused = results.filter((r) => r.code === 2 && r.out.startsWith("REFUSED:"));
+    assert.equal(winners.length, 1, `expected exactly 1 concurrent winner, got ${JSON.stringify(results)}`);
+    assert.equal(refused.length, 3, `expected 3 concurrent refusals, got ${JSON.stringify(results)}`);
+    console.log("soak-ownership.test: 4-way concurrent subprocess flock contention (K-REV-056) — ok");
   }
 
   console.log("soak-ownership.test.mjs: ALL CHECKS PASSED");

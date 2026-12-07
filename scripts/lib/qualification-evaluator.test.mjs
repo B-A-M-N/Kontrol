@@ -93,6 +93,7 @@ function passingSoak(buildId = "b1") {
     },
     observedGenerationIds: ["gen-1"],
     observedInstanceIds: ["srv-1"],
+    observationSamples: 2,
     assertions,
   };
 }

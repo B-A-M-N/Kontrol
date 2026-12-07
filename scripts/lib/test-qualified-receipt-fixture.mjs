@@ -92,6 +92,7 @@ export function buildQualifiedV3ReceiptFixture({
     snapshots: { started: snap, finished: snap },
     observedGenerationIds: ["gen-fixture-1"],
     observedInstanceIds: ["srv-fixture-1"],
+    observationSamples: 2,
     assertions: Object.fromEntries(REQUIRED_BETA_SOAK_ASSERTIONS.map((k) => [k, true])),
     targetUrl: targetOrigin,
   };
@@ -482,6 +483,7 @@ export function buildQualifiedV3ReceiptFixture({
     buildId,
     ...(effectiveMeta.workspaceAppBuildId ? { workspaceAppBuildId: effectiveMeta.workspaceAppBuildId } : {}),
     toolSurfaceVersion: effectiveMeta.toolSurfaceVersion ?? "2026-12-07",
+    deploymentProfile: "workspace_only",
     requiredCapabilities: [],
     requiredKinds: ["reviewed_task_real_agent", "worker_cancellation"],
     diagnosticSubset: false,

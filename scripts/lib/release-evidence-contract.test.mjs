@@ -96,6 +96,7 @@ function validSoak() {
     },
     observedGenerationIds: ["gen-1"],
     observedInstanceIds: ["srv-1"],
+    observationSamples: 2,
     assertions: Object.fromEntries(REQUIRED_BETA_SOAK_ASSERTIONS.map((k) => [k, true])),
   };
 }
@@ -127,6 +128,7 @@ function validOperational() {
     expiresAt: new Date(nowMs + 23 * 60 * 60_000).toISOString(),
     buildId,
     toolSurfaceVersion: "2026-12-07",
+    deploymentProfile: "workspace_only",
     requiredCapabilities: [],
     requiredKinds: ["reviewed_task_real_agent", "worker_cancellation"],
     diagnosticSubset: false,
@@ -294,7 +296,27 @@ function validFaultMatrix() {
   assert.equal(generalOnlyReceipt.hostIntegrations.chatgpt_mcp_host.qualified, false);
   assert.equal(validateQualificationForTrack(generalOnlyReceipt, RELEASE_POLICY_TRACKS.PUBLIC_GENERAL_MCP).valid, true);
   assert.equal(validateQualificationForTrack(generalOnlyReceipt, RELEASE_POLICY_TRACKS.PUBLIC_CHATGPT_QUALIFIED).valid, false);
-  console.log("release-evidence-contract.test: K-REV-050 unified v3 assembly + K-REV-047 policy tracks — ok");
+
+  // K-REV-055: a minimal workspace_only operational report MUST NOT qualify a
+  // deployment whose authorized operational contract declares webui_supervised
+  // or additional capabilities (e.g. participant-federation, persistent-review).
+  const strictWebuiContract = {
+    deploymentProfile: "webui_supervised",
+    requiredCapabilities: ["participant-federation", "persistent-review"],
+    requireAgentMessageReceipt: true,
+    requirePersistentReviewLoop: true,
+  };
+  const reducedReportCheck = validateQualificationForTrack(
+    generalOnlyReceipt,
+    RELEASE_POLICY_TRACKS.PUBLIC_GENERAL_MCP,
+    { expectedOperationalContract: strictWebuiContract },
+  );
+  assert.equal(reducedReportCheck.valid, false, "minimal workspace_only report must NOT qualify webui_supervised/federation contract");
+  assert.ok(
+    reducedReportCheck.reasons.some((r) => r.includes("operationalReceipts failed validation")),
+    `expected operationalReceipts failure, got: ${reducedReportCheck.reasons.join("; ")}`,
+  );
+  console.log("release-evidence-contract.test: K-REV-050 + K-REV-047 tracks + K-REV-055 strict operational contract — ok");
 }
 
 console.log("release-evidence-contract.test.mjs: ALL CHECKS PASSED");

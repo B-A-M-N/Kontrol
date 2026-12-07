@@ -248,6 +248,12 @@ const stagedPackageJson = { ...packageJson };
 delete stagedPackageJson.scripts.prepack;
 delete stagedPackageJson.scripts.postpack;
 delete stagedPackageJson.scripts.prepublishOnly;
+if (process.env.KONTROL_RELEASE_TRACK) {
+  stagedPackageJson.kontrolReleaseTrack = process.env.KONTROL_RELEASE_TRACK;
+  if (process.env.KONTROL_RELEASE_TRACK === "public_general_mcp") {
+    stagedPackageJson.kontrolUnsupportedIntegrations = ["chatgpt_host_catalog_registry"];
+  }
+}
 
 // P0 (published dependency closure): pin the published dependencies to the
 // EXACT versions recorded in the candidate's build identity — the dependency

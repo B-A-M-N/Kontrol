@@ -40,6 +40,14 @@ on:
         options:
           - production
           - qualification-isolated
+      track:
+        description: "Authorized public release track (K-REV-047 Option A)"
+        required: false
+        type: choice
+        default: public_chatgpt_qualified
+        options:
+          - public_chatgpt_qualified
+          - public_general_mcp
       dry-run:
         description: "Stage and verify the package without publishing"
         type: boolean
@@ -137,11 +145,13 @@ jobs:
           KONTROL_RELEASE_BUILD_ID: ${{ inputs.buildId }}
           # Source-SHA pin: the dispatch must happen from the qualified commit.
           KONTROL_RELEASE_EXPECT_SOURCE_SHA: ${{ github.sha }}
+          KONTROL_RELEASE_TRACK: ${{ inputs.track || 'public_chatgpt_qualified' }}
         run: |
           set -euo pipefail
           node scripts/release-bundle.mjs verify \
             --bundle ".kontrol-qualification/kontrol-qualification-${KONTROL_RELEASE_BUILD_ID}.tgz" \
             --expect-build-id "${KONTROL_RELEASE_BUILD_ID}" \
+            --expect-track "${KONTROL_RELEASE_TRACK}" \
             --out .kontrol-qualification
           echo "buildId=${KONTROL_RELEASE_BUILD_ID}" >> "$GITHUB_OUTPUT"
           echo "candidate=$(pwd)/.kontrol-qualification/bundle/kontrol-qualification-${KONTROL_RELEASE_BUILD_ID}/candidate" >> "$GITHUB_OUTPUT"
@@ -219,6 +229,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KONTROL_RELEASE_BUILD_ID: ${{ inputs.buildId }}
           KONTROL_RELEASE_EXPECT_SOURCE_SHA: ${{ github.sha }}
+          KONTROL_RELEASE_TRACK: ${{ inputs.track || 'public_chatgpt_qualified' }}
         run: |
           set -euo pipefail
           tag="qualification-${KONTROL_RELEASE_BUILD_ID}"
@@ -229,11 +240,13 @@ jobs:
           node scripts/release-bundle.mjs verify \
             --bundle ".kontrol-qualification/kontrol-qualification-${KONTROL_RELEASE_BUILD_ID}.tgz" \
             --expect-build-id "${KONTROL_RELEASE_BUILD_ID}" \
+            --expect-track "${KONTROL_RELEASE_TRACK}" \
             --out .kontrol-qualification
 
       - name: Stage package from the verified immutable candidate
         env:
           KONTROL_RELEASE_BUILD_ID: ${{ inputs.buildId }}
+          KONTROL_RELEASE_TRACK: ${{ inputs.track || 'public_chatgpt_qualified' }}
         run: node scripts/package-stage.mjs --skip-build --candidate "$GITHUB_WORKSPACE/candidate" --publish-verify-only
 
       - name: Publish
@@ -241,4 +254,5 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           KONTROL_RELEASE_BUILD_ID: ${{ inputs.buildId }}
+          KONTROL_RELEASE_TRACK: ${{ inputs.track || 'public_chatgpt_qualified' }}
         run: node scripts/package-stage.mjs --skip-build --candidate "$GITHUB_WORKSPACE/candidate" --publish

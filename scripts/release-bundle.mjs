@@ -36,7 +36,11 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { validateCombinedQualificationReceipt } from "./lib/release-evidence-contract.mjs";
+import {
+  PUBLIC_RELEASE_TRACKS,
+  RELEASE_POLICY_TRACKS,
+  validateQualificationForTrack,
+} from "./lib/release-evidence-contract.mjs";
 import { verifyReleaseArtifact } from "./lib/release-retention.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -92,9 +96,16 @@ if (command === "create") {
   } catch (error) {
     fail(`receipt unreadable: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const receiptCheck = validateCombinedQualificationReceipt(receipt);
+  const releaseTrack = option("--track")
+    ?? process.env.KONTROL_RELEASE_TRACK
+    ?? receipt.selectedTrack
+    ?? RELEASE_POLICY_TRACKS.PUBLIC_CHATGPT_QUALIFIED;
+  if (!PUBLIC_RELEASE_TRACKS.includes(releaseTrack)) {
+    fail(`release track "${releaseTrack}" is not eligible for public bundle creation (allowed: ${PUBLIC_RELEASE_TRACKS.join(", ")})`);
+  }
+  const receiptCheck = validateQualificationForTrack(receipt, releaseTrack);
   if (!receiptCheck.valid) {
-    fail(`receipt is not a valid qualified combined qualification: ${receiptCheck.reasons.join("; ")}`);
+    fail(`receipt is not a valid qualified combined qualification for track "${releaseTrack}": ${receiptCheck.reasons.join("; ")}`);
   }
   const buildId = receipt.candidate.buildId;
   const artifactPath = receipt.candidate?.artifactPath ? resolve(root, receipt.candidate.artifactPath) : undefined;
@@ -125,6 +136,8 @@ if (command === "create") {
   const manifest = {
     kind: "kontrol-qualification-bundle",
     bundleVersion: 3,
+    releaseTrack,
+    unsupportedClaims: receiptCheck.unsupportedClaims ?? [],
     buildId,
     sourceGitSha: metadata.gitSha,
     candidateContentSha256: metadata.contentSha256,
@@ -195,12 +208,22 @@ if (command === "verify") {
   // Receipt identity and full release evidence contract inside the bundle.
   const receiptPath = join(bundleDir, "beta-qualification.json");
   const receipt = JSON.parse(readFileSync(receiptPath, "utf8"));
-  const receiptCheck = validateCombinedQualificationReceipt(receipt, {
+  const expectTrack = option("--expect-track")
+    ?? process.env.KONTROL_RELEASE_TRACK
+    ?? manifest.releaseTrack
+    ?? RELEASE_POLICY_TRACKS.PUBLIC_CHATGPT_QUALIFIED;
+  if (!PUBLIC_RELEASE_TRACKS.includes(expectTrack)) {
+    fail(`release track "${expectTrack}" is not eligible for public bundle verification (allowed: ${PUBLIC_RELEASE_TRACKS.join(", ")})`);
+  }
+  if (!manifest.releaseTrack || manifest.releaseTrack !== expectTrack) {
+    fail(`bundle manifest releaseTrack ${String(manifest.releaseTrack ?? "missing")} does not match expected track ${expectTrack}`);
+  }
+  const receiptCheck = validateQualificationForTrack(receipt, expectTrack, {
     ...(expectBuildId ? { expectedBuildId: expectBuildId } : {}),
     ...(expectSourceSha ? { expectedSourceSha: expectSourceSha } : {}),
   });
   if (!receiptCheck.valid) {
-    fail(`bundled receipt failed release evidence contract: ${receiptCheck.reasons.join("; ")}`);
+    fail(`bundled receipt failed release evidence contract for track "${expectTrack}": ${receiptCheck.reasons.join("; ")}`);
   }
   const receiptBuildId = receipt.candidate.buildId;
   if (manifest.buildId !== receiptBuildId) fail(`manifest buildId ${manifest.buildId} != receipt buildId ${receiptBuildId}`);

@@ -3,10 +3,12 @@
 // Both scheduled and manually dispatched CI qualification workflows resolve
 // their deployment subject strictly through this manifest. Arbitrary service
 // names or host paths cannot be injected via workflow inputs.
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveContractRequiredQualificationKinds } from "./operational-capability-contract.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 export const DEFAULT_PROFILES_MANIFEST_PATH = join(root, "deploy", "qualification", "deployment-profiles.json");
@@ -71,6 +73,35 @@ export function resolveDeploymentProfile(profileId, {
   if (!Array.isArray(entry.authorizedRunnerLabels) || entry.authorizedRunnerLabels.length === 0) {
     throw new Error(`Deployment profile "${normalized}" must declare authorizedRunnerLabels`);
   }
+  const opRaw = entry.operationalContract ?? {
+    deploymentProfile: entry.environment === "qualification" ? "isolated_qualification" : "workspace_only",
+    requiredCapabilities: [],
+    requireAgentMessageReceipt: false,
+    requirePersistentReviewLoop: false,
+  };
+  const normalizedCapabilities = [...new Set(
+    (Array.isArray(opRaw.requiredCapabilities) ? opRaw.requiredCapabilities : [])
+      .filter((c) => typeof c === "string" && c.trim().length > 0)
+      .map((c) => c.trim().toLowerCase()),
+  )].sort();
+  const requiredKinds = resolveContractRequiredQualificationKinds({
+    deploymentProfile: opRaw.deploymentProfile,
+    requiredCapabilities: normalizedCapabilities,
+    requireAgentMessageReceipt: opRaw.requireAgentMessageReceipt === true,
+    requirePersistentReviewLoop: opRaw.requirePersistentReviewLoop === true,
+  });
+  const operationalContractPayload = {
+    profileId: entry.profileId,
+    environment: entry.environment,
+    deploymentProfile: opRaw.deploymentProfile,
+    requiredCapabilities: normalizedCapabilities,
+    requireAgentMessageReceipt: opRaw.requireAgentMessageReceipt === true,
+    requirePersistentReviewLoop: opRaw.requirePersistentReviewLoop === true,
+    requiredKinds,
+  };
+  const contractDigest = createHash("sha256")
+    .update(JSON.stringify(operationalContractPayload))
+    .digest("hex");
   return {
     profileId: entry.profileId,
     environment: entry.environment,
@@ -78,5 +109,13 @@ export function resolveDeploymentProfile(profileId, {
     stateDirectory: expandDeclaredPath(entry.stateDirectory, env),
     serviceDataDirectory: expandDeclaredPath(entry.serviceDataDirectory, env),
     authorizedRunnerLabels: [...entry.authorizedRunnerLabels],
+    operationalContract: {
+      ...operationalContractPayload,
+      contractDigest,
+    },
   };
+}
+
+export function resolveOperationalContract(profileId, options = {}) {
+  return resolveDeploymentProfile(profileId, options).operationalContract;
 }

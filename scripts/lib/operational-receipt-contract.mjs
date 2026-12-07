@@ -138,22 +138,50 @@ export function validateOperationalReceiptReport(report, options = {}) {
     }
   }
 
-  const effectiveProfile = options.expectedDeploymentProfile ?? report.deploymentProfile;
+  // K-REV-055: when strictContractBinding is enabled (all release/track
+  // validations), never fall back to the evidence document's own declared
+  // profile or capabilities — require independently supplied expectations
+  // from the authorized deployment contract.
+  const strictBinding = options.strictContractBinding === true;
+  if (strictBinding) {
+    if (!isNonEmptyString(options.expectedDeploymentProfile)) {
+      reasons.push("strict operational contract binding requires expectedDeploymentProfile");
+    }
+    if (!Array.isArray(options.expectedRequiredCapabilities)) {
+      reasons.push("strict operational contract binding requires expectedRequiredCapabilities array");
+    }
+  }
+  const effectiveProfile = strictBinding
+    ? options.expectedDeploymentProfile
+    : (options.expectedDeploymentProfile ?? report.deploymentProfile);
   if (options.expectedDeploymentProfile && report.deploymentProfile !== options.expectedDeploymentProfile) {
     reasons.push(
       `operational receipt deploymentProfile ${String(report.deploymentProfile ?? "missing")} does not match expected ${options.expectedDeploymentProfile}`,
     );
   }
+  if (options.expectedContractDigest) {
+    if (!isNonEmptyString(report.operationalContractDigest)) {
+      reasons.push("operational receipt operationalContractDigest is missing");
+    } else if (report.operationalContractDigest !== options.expectedContractDigest) {
+      reasons.push("operational receipt operationalContractDigest does not match authorized deployment contract");
+    }
+  }
 
-  const effectiveCapabilities = Array.isArray(options.expectedRequiredCapabilities)
-    ? options.expectedRequiredCapabilities
-    : (Array.isArray(report.requiredCapabilities) ? report.requiredCapabilities : []);
+  const effectiveCapabilities = strictBinding
+    ? (Array.isArray(options.expectedRequiredCapabilities) ? options.expectedRequiredCapabilities : [])
+    : (Array.isArray(options.expectedRequiredCapabilities)
+      ? options.expectedRequiredCapabilities
+      : (Array.isArray(report.requiredCapabilities) ? report.requiredCapabilities : []));
 
   const contractRequiredKinds = resolveRequiredOperationalKindsFromContract({
     deploymentProfile: effectiveProfile,
     requiredCapabilities: effectiveCapabilities,
-    requireAgentMessageReceipt: options.requireAgentMessageReceipt === true || report.requireAgentMessageReceipt === true,
-    requirePersistentReviewLoop: options.requirePersistentReviewLoop === true || report.requirePersistentReviewLoop === true,
+    requireAgentMessageReceipt: strictBinding
+      ? options.requireAgentMessageReceipt === true
+      : (options.requireAgentMessageReceipt === true || report.requireAgentMessageReceipt === true),
+    requirePersistentReviewLoop: strictBinding
+      ? options.requirePersistentReviewLoop === true
+      : (options.requirePersistentReviewLoop === true || report.requirePersistentReviewLoop === true),
   });
 
   // Also include any additional kinds declared required inside the report itself

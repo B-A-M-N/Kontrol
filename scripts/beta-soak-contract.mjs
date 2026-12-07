@@ -169,10 +169,10 @@ export function validateBetaSoakEvidence(soak, options = {}) {
     reasons.push("continuity policy violated: soak recorded zero or missing workspaceAppResourceReads");
   }
 
-  // Iteration & failure counters.
-  if (!isFiniteNumber(soak.iterations) || soak.iterations <= 0) {
+  // Iteration & failure counters (K-REV-057: internally consistent accounting).
+  if (!isFiniteNumber(soak.iterations) || soak.iterations < 2) {
     inconclusive = true;
-    reasons.push("soak recorded zero or missing iterations");
+    reasons.push(`soak recorded insufficient or missing iterations (${String(soak.iterations)}, minimum 2)`);
   }
   if (!isFiniteNumber(soak.successes) || soak.successes <= 0) {
     inconclusive = true;
@@ -180,6 +180,16 @@ export function validateBetaSoakEvidence(soak, options = {}) {
   }
   if (!isFiniteNumber(soak.failures) || soak.failures !== 0) {
     reasons.push(`soak recorded non-zero or missing failures (${String(soak.failures)})`);
+  }
+  if (isFiniteNumber(soak.iterations) && isFiniteNumber(soak.successes) && isFiniteNumber(soak.failures)
+      && (soak.successes + soak.failures !== soak.iterations)) {
+    reasons.push(`soak accounting mismatch: successes (${soak.successes}) + failures (${soak.failures}) !== iterations (${soak.iterations})`);
+  }
+  if (isFiniteNumber(soak.transientFailures) && isFiniteNumber(soak.failures) && soak.transientFailures > soak.failures) {
+    reasons.push(`soak accounting mismatch: transientFailures (${soak.transientFailures}) > failures (${soak.failures})`);
+  }
+  if (isFiniteNumber(soak.staleRouteFailures) && isFiniteNumber(soak.failures) && soak.staleRouteFailures > soak.failures) {
+    reasons.push(`soak accounting mismatch: staleRouteFailures (${soak.staleRouteFailures}) > failures (${soak.failures})`);
   }
   if (Number(soak.failureClasses?.unclassified ?? 0) !== 0) {
     reasons.push("soak recorded unclassified failures");
@@ -249,19 +259,33 @@ export function validateBetaSoakEvidence(soak, options = {}) {
     generationConsistent = false;
     reasons.push(`soak instanceId changed mid-soak (${started.instanceId} -> ${finished.instanceId})`);
   }
-  if (Array.isArray(soak.observedGenerationIds)) {
+  // K-REV-057: intermediate generation/instance observation arrays and
+  // sampling coverage are mandatory (no longer optional).
+  if (!Array.isArray(soak.observedGenerationIds) || soak.observedGenerationIds.filter(isNonEmptyString).length === 0) {
+    generationConsistent = false;
+    inconclusive = true;
+    reasons.push("soak observedGenerationIds is missing or empty");
+  } else {
     const distinct = [...new Set(soak.observedGenerationIds.filter(isNonEmptyString))];
     if (distinct.length > 1 || (distinct.length === 1 && isNonEmptyString(started?.generationId) && distinct[0] !== started.generationId)) {
       generationConsistent = false;
       reasons.push(`soak observed multiple or mismatched generationIds: ${distinct.join(", ")}`);
     }
   }
-  if (Array.isArray(soak.observedInstanceIds)) {
+  if (!Array.isArray(soak.observedInstanceIds) || soak.observedInstanceIds.filter(isNonEmptyString).length === 0) {
+    generationConsistent = false;
+    inconclusive = true;
+    reasons.push("soak observedInstanceIds is missing or empty");
+  } else {
     const distinct = [...new Set(soak.observedInstanceIds.filter(isNonEmptyString))];
     if (distinct.length > 1 || (distinct.length === 1 && isNonEmptyString(started?.instanceId) && distinct[0] !== started.instanceId)) {
       generationConsistent = false;
       reasons.push(`soak observed multiple or mismatched instanceIds: ${distinct.join(", ")}`);
     }
+  }
+  if (!isFiniteNumber(soak.observationSamples) || soak.observationSamples < 2) {
+    inconclusive = true;
+    reasons.push(`soak observationSamples is missing or insufficient (${String(soak.observationSamples)}, minimum 2)`);
   }
 
   // Required supervisor restart counters: missing observations MUST NOT default
