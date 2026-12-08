@@ -688,11 +688,13 @@ async function checkSseStreaming() {
       : {}),
     ...((process.env.KONTROL_MCP_TUNNEL_REVIEWER
       || process.env.KONTROL_TUNNEL_REVIEWER_SECRET
-      || process.env.KONTROL_ACP_REVIEWER_SECRET)
+      || process.env.KONTROL_ACP_REVIEWER_SECRET
+      || reviewerSecret)
       ? {
         KONTROL_MCP_TUNNEL_REVIEWER: process.env.KONTROL_MCP_TUNNEL_REVIEWER
           || process.env.KONTROL_TUNNEL_REVIEWER_SECRET
-          || process.env.KONTROL_ACP_REVIEWER_SECRET,
+          || process.env.KONTROL_ACP_REVIEWER_SECRET
+          || reviewerSecret,
       }
       : {}),
     ...(process.env.KONTROL_MCP_SSE_HEARTBEAT_MS
@@ -700,7 +702,7 @@ async function checkSseStreaming() {
       : {}),
   };
   report.sseProbeRuns++;
-  persist();
+  await persist();
   try {
     const { stdout } = await execFileAsync(process.execPath, args, {
       cwd: root,

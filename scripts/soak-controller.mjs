@@ -99,6 +99,7 @@ if (command === "start-unit") {
   // K-REV-056: bind ExecStopPost reconciliation strictly to this runId so an
   // older unit's teardown can never reconcile a newer run's ownership lease.
   const runId = option(args, "--run-id") || randomUUID();
+  const envFile = option(args, "--env-file") ? resolve(option(args, "--env-file")) : undefined;
   const reconcileCmd = `${process.execPath} ${resolve(root, "scripts", "soak-controller.mjs")} reconcile --report ${reportPath} --run-id ${runId}`;
   const runResult = spawnSync("systemd-run", [
     "--user",
@@ -106,6 +107,7 @@ if (command === "start-unit") {
     "--collect",
     "--property=Type=simple",
     `--property=WorkingDirectory=${root}`,
+    ...(envFile ? [`--property=EnvironmentFile=${envFile}`] : []),
     `--property=Environment=KONTROL_SOAK_SYSTEMD_UNIT=${unitName}.service`,
     `--property=Environment=KONTROL_SOAK_RUN_ID=${runId}`,
     `--property=ExecStopPost=-${reconcileCmd}`,

@@ -3,6 +3,7 @@
  * telemetry. Extracted verbatim from src/server.ts (P1.2); the createServer
  * closures become an explicit dependency object.
  */
+import { execFileSync } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { readFileSync, statSync } from "node:fs";
@@ -199,7 +200,50 @@ export async function handleDiagnostics(deps: DiagnosticsDeps, req: Request, res
       try {
         return JSON.parse(readFileSync(join(config.stateDir, "supervisor-status.json"), "utf8")) as Record<string, unknown>;
       } catch {
-        return undefined;
+        // Under Linux systemd (no kontrol-supervisor.mjs), query the real
+        // systemd unit NRestarts counter rather than returning undefined or
+        // fabricating zero. Fails closed (returns undefined) if systemd
+        // telemetry is unavailable or non-numeric.
+        if (process.platform !== "linux") return undefined;
+        const unitName = (process.env.KONTROL_SYSTEMD_UNIT || "").trim()
+          || (() => {
+            try {
+              const svc = JSON.parse(readFileSync(join(config.stateDir, "service.json"), "utf8")) as { serviceName?: string };
+              return typeof svc.serviceName === "string" ? svc.serviceName.trim() : "";
+            } catch {
+              return "";
+            }
+          })();
+        if (!unitName || !/^kontrol[a-z0-9.-]*\.service$/.test(unitName)) return undefined;
+        try {
+          const raw = execFileSync("systemctl", ["--user", "show", unitName, "-p", "NRestarts", "--value"], {
+            encoding: "utf8",
+            timeout: 1_000,
+            stdio: ["ignore", "pipe", "ignore"],
+            env: {
+              PATH: process.env.PATH ?? "/usr/bin:/bin",
+              ...(process.env.DBUS_SESSION_BUS_ADDRESS ? { DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS } : {}),
+              ...(process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {}),
+            },
+          }).trim();
+          if (!/^\d+$/.test(raw)) return undefined;
+          const nRestarts = Number(raw);
+          return {
+            mode: "systemd",
+            unitName,
+            state: "healthy",
+            totalRestartCount: nRestarts,
+            totalRestartFailures: 0,
+            components: {
+              kontrol: { totalRestartCount: nRestarts },
+              tunnel: { totalRestartCount: 0, managedByUnit: false },
+              crush: { totalRestartCount: 0, managedByUnit: false },
+              hermes: { totalRestartCount: 0, managedByUnit: false },
+            },
+          };
+        } catch {
+          return undefined;
+        }
       }
     })();
     const generationRecord = (() => {
