@@ -70,7 +70,7 @@ export function classifyStaleCancellationProbeOutcome(input: {
   if (/(worker_token_revoked|revoked)/i.test(combined)) {
     return { accepted: true, rejectionCode: "worker_token_revoked" };
   }
-  if (/(stale_worker_attempt|stale.*attempt|stale_execution_generation|superseded.*attempt|attempt.*no longer active)/i.test(combined)) {
+  if (/(stale_worker_attempt|stale.*attempt|stale_execution_generation|worker_attempt_superseded|superseded.*attempt|attempt.*superseded|attempt.*no longer active)/i.test(combined)) {
     return { accepted: true, rejectionCode: "stale_worker_attempt" };
   }
   if (/(work_session_terminal|terminal.*state|not active|worker.*not authorized for session)/i.test(combined)) {
@@ -85,9 +85,10 @@ export function classifyStaleCancellationProbeOutcome(input: {
  */
 export function observeServerFenceEvent(input: { workSessionId: string; runId: string; attemptNumber: number; sinceIso: string }): boolean {
   try {
+    const unitName = (process.env.KONTROL_SYSTEMD_UNIT || "").trim() || "kontrol-core.service";
     const out = execFileSync(
       "journalctl",
-      ["--user", "-u", "kontrol-core.service", "--since", input.sinceIso, // `@<epoch seconds>` is timezone-unambiguous
+      ["--user", "-u", unitName, "--since", input.sinceIso, // `@<epoch seconds>` is timezone-unambiguous
       "-o", "cat", "--no-pager"],
       { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024 * 1024 },
     );

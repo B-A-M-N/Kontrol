@@ -493,6 +493,13 @@ try {
   assert.equal(fenced.accepted, true);
   if (fenced.accepted) assert.equal(fenced.rejectionCode, "worker_attempt_token_fenced");
   if (specificOk.accepted) assert.equal(specificOk.rejectionCode, "worker_session_cancelled");
+  const supersededOk = classifyStaleCancellationProbeOutcome({
+    isError: true,
+    text: 'Error POSTing to endpoint: {"jsonrpc":"2.0","error":{"code":-32001,"message":"Unauthorized: worker credential rejected (worker_attempt_superseded)."},"id":0}',
+    httpStatus: 401,
+  });
+  assert.equal(supersededOk.accepted, true, "server worker_attempt_superseded rejection must classify as stale_worker_attempt");
+  if (supersededOk.accepted) assert.equal(supersededOk.rejectionCode, "stale_worker_attempt");
 } finally {
   db.close();
   rmSync(dir, { recursive: true, force: true });
