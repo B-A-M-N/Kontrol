@@ -9,16 +9,17 @@
  * expired state.
  */
 import { createHash } from "node:crypto";
+import Database from "better-sqlite3";
 import {
   chmodSync,
   closeSync,
   existsSync,
+  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
-  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -26,6 +27,7 @@ import type { ServerConfig } from "../config.js";
 import type { DatabaseHandle } from "../db/client.js";
 import { readProductionAcceptanceEvidence, providerPreflightEvidencePath } from "../release-evidence.js";
 import { readEvidenceEnvelope, verifyEvidence } from "../evidence-envelope.js";
+import { assertArtifactContent } from "../release-integrity.js";
 import { readBuildIdentity } from "../runtime-identity.js";
 import type { ProviderPreflightEvidence } from "../release-states.js";
 import {
@@ -83,54 +85,62 @@ export function qualificationWindowPath(stateDir: string): string {
   return join(stateDir, "qualification-window.json");
 }
 
-function qualificationWindowLockPath(stateDir: string): string {
-  return join(stateDir, ".qualification-window.lock");
+export function qualificationWindowArchiveDir(stateDir: string): string {
+  return join(stateDir, "qualification-window-archive");
 }
 
+function qualificationWindowLockPath(stateDir: string): string {
+  return join(stateDir, ".qualification-window.lock.sqlite");
+}
+
+/**
+ * K-REV-060: Kernel-managed POSIX advisory locking (`fcntl(F_SETLK)` via
+ * SQLite `BEGIN EXCLUSIVE` on a persistent lock database). The lock inode is
+ * NEVER unlinked on release or recovery, eliminating stale-lock unlink races
+ * and 30s mtime heuristics. If a holder is SIGKILLed at any point, the OS
+ * kernel immediately closes its FD and releases the exclusive lock atomically.
+ */
 function withQualificationWindowLock<T>(stateDir: string, fn: () => T): T {
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const lockPath = qualificationWindowLockPath(stateDir);
-  let fd: number | undefined;
-  for (let attempt = 0; attempt < 20; attempt++) {
-    try {
-      fd = openSync(lockPath, "wx", 0o600);
-      break;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      if (code !== "EEXIST") throw error;
-      // Check for stale lock (> 30s old)
-      try {
-        const stat = lstatSync(lockPath);
-        if (Date.now() - stat.mtimeMs > 30_000) {
-          unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        // Lock was released concurrently; retry
-        continue;
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-    }
-  }
-  if (fd === undefined) {
-    throw new Error("Timed out acquiring qualification window lock.");
-  }
+  const lockDb = new Database(lockPath, { timeout: 10_000 });
   try {
-    writeFileSync(fd, `${process.pid}\n`);
-    return fn();
+    try { chmodSync(lockPath, 0o600); } catch { /* best-effort */ }
+    lockDb.pragma("busy_timeout = 10000");
+    lockDb.pragma("journal_mode = DELETE");
+    lockDb.exec("BEGIN EXCLUSIVE");
+    try {
+      const result = fn();
+      lockDb.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try { lockDb.exec("ROLLBACK"); } catch { /* ignore */ }
+      throw error;
+    }
   } finally {
-    try { closeSync(fd); } catch { /* ignore */ }
-    try { unlinkSync(lockPath); } catch { /* ignore */ }
+    try { lockDb.close(); } catch { /* ignore */ }
   }
 }
 
-function writeWindowAtomic(path: string, record: QualificationWindowRecord): void {
+function writeJsonAtomicFsync(path: string, payload: unknown): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const suffix = createHash("sha256").update(`${process.pid}:${Date.now()}:${Math.random()}`).digest("hex").slice(0, 10);
   const tempPath = `${path}.${process.pid}.${suffix}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(record, null, 2), { mode: 0o600 });
+  const data = `${JSON.stringify(payload, null, 2)}\n`;
+  const fd = openSync(tempPath, "wx", 0o600);
+  try {
+    writeFileSync(fd, data, "utf8");
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  chmodSync(tempPath, 0o600);
   renameSync(tempPath, path);
   chmodSync(path, 0o600);
+}
+
+function writeWindowAtomic(path: string, record: QualificationWindowRecord): void {
+  writeJsonAtomicFsync(path, record);
 }
 
 function normalizeRequiredKinds(kinds: readonly QualificationKind[]): QualificationKind[] {
@@ -271,6 +281,228 @@ export function openQualificationWindow(input: {
     };
     writeWindowAtomic(qualificationWindowPath(input.stateDir), record);
     return record;
+  });
+}
+
+export interface ReconcileQualificationWindowInput {
+  stateDir: string;
+  policy: QualificationWindowPolicy;
+  authorization: { operatorConfirmed: boolean; confirmationId?: string };
+  reason: string;
+  /**
+   * When true (default), verifies committed `deployment.<deploymentId>.json`,
+   * live `server.identity.json`, and installed artifact byte integrity
+   * (`assertArtifactContent` + `build-meta.json`) before atomic replacement.
+   * Only internal upgrade commit (`src/service.ts`), which has already proven
+   * those exact invariants in the same transaction, may pass `false`.
+   */
+  verifyLiveBinding?: boolean;
+  now?: Date;
+}
+
+export interface ReconcileQualificationWindowResult {
+  record: QualificationWindowRecord;
+  supersededPrevious: boolean;
+  archivedPreviousPath?: string;
+  previousRecord?: QualificationWindowRecord;
+}
+
+function verifyLiveDeploymentBinding(input: {
+  stateDir: string;
+  deploymentId: string;
+  candidateBuildId: string;
+  candidateContentSha256: string;
+}): void {
+  const safeDeploymentId = input.deploymentId.trim();
+  if (!/^[A-Za-z0-9._-]+$/.test(safeDeploymentId)) {
+    throw new Error(`Invalid deploymentId format: ${safeDeploymentId}`);
+  }
+  const txPath = join(input.stateDir, `deployment.${safeDeploymentId}.json`);
+  if (!existsSync(txPath)) {
+    throw new Error(`Deployment transaction record not found: ${txPath}`);
+  }
+  let tx: Record<string, unknown>;
+  try {
+    tx = JSON.parse(readFileSync(txPath, "utf8")) as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(`Unreadable deployment transaction ${txPath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (tx.stage !== "commit") {
+    throw new Error(`Deployment transaction ${safeDeploymentId} is in stage "${String(tx.stage)}", expected "commit".`);
+  }
+  if (tx.outcome === "rolled_back") {
+    throw new Error(`Deployment transaction ${safeDeploymentId} was rolled back and cannot anchor an active qualification window.`);
+  }
+  const txCandidate = (tx.candidate ?? {}) as Record<string, unknown>;
+  if (txCandidate.buildId !== input.candidateBuildId) {
+    throw new Error(
+      `Deployment transaction ${safeDeploymentId} candidate buildId (${String(txCandidate.buildId)}) does not match requested ${input.candidateBuildId}.`,
+    );
+  }
+  if (txCandidate.contentSha256 !== input.candidateContentSha256) {
+    throw new Error(
+      `Deployment transaction ${safeDeploymentId} candidate contentSha256 (${String(txCandidate.contentSha256)}) does not match requested ${input.candidateContentSha256}.`,
+    );
+  }
+
+  const identityPath = join(input.stateDir, "server.identity.json");
+  if (!existsSync(identityPath)) {
+    throw new Error(`Live server identity not found: ${identityPath}`);
+  }
+  let identity: Record<string, unknown>;
+  try {
+    identity = JSON.parse(readFileSync(identityPath, "utf8")) as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(`Unreadable server identity ${identityPath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (identity.buildId !== input.candidateBuildId) {
+    throw new Error(
+      `Live server buildId (${String(identity.buildId)}) does not match requested ${input.candidateBuildId}.`,
+    );
+  }
+  const artifactPath = typeof identity.artifactPath === "string" ? identity.artifactPath.trim() : "";
+  if (!artifactPath || !existsSync(artifactPath)) {
+    throw new Error(`Live server artifactPath is missing or unreadable: ${artifactPath || "<empty>"}`);
+  }
+  assertArtifactContent(artifactPath);
+  const artifactMeta = readBuildIdentity(join(artifactPath, "build-meta.json"));
+  if (artifactMeta.buildId !== input.candidateBuildId) {
+    throw new Error(
+      `Verified artifact buildId (${artifactMeta.buildId}) does not match requested ${input.candidateBuildId}.`,
+    );
+  }
+  if (artifactMeta.contentSha256 !== input.candidateContentSha256) {
+    throw new Error(
+      `Verified artifact contentSha256 (${String(artifactMeta.contentSha256)}) does not match requested ${input.candidateContentSha256}.`,
+    );
+  }
+}
+
+/**
+ * K-REV-058 / K-REV-059: Operator-authorized atomic qualification-window
+ * reconciliation. Atomically replaces a superseded or expired window with a
+ * new `status: "active"` v1-compatible window bound to the verified committed
+ * deployment, build, content digest, and live artifact — durably archiving the
+ * superseded window first with ZERO intermediate closed/absent/fail-open state.
+ */
+export function reconcileQualificationWindow(
+  input: ReconcileQualificationWindowInput,
+): ReconcileQualificationWindowResult {
+  const confirmationId = input.authorization.confirmationId?.trim() ?? "";
+  if (!input.authorization.operatorConfirmed || !confirmationId) {
+    throw new Error("Qualification window reconciliation requires explicit operator confirmation with a confirmationId.");
+  }
+  if (!/^[A-Za-z0-9._:/-]{4,128}$/.test(confirmationId)) {
+    throw new Error("Qualification window reconciliation confirmationId is invalid.");
+  }
+  const reason = input.reason?.trim() ?? "";
+  if (!reason) {
+    throw new Error("Qualification window reconciliation requires a non-empty audit reason.");
+  }
+  if (!input.policy.candidateBuildId?.trim()) {
+    throw new Error("Qualification window reconciliation requires candidateBuildId.");
+  }
+  if (!input.policy.candidateContentSha256 || !HEX_DIGEST_RE.test(input.policy.candidateContentSha256)) {
+    throw new Error("Qualification window reconciliation requires a valid candidateContentSha256 digest.");
+  }
+  if (!input.policy.deploymentId?.trim()) {
+    throw new Error("Qualification window reconciliation requires deploymentId.");
+  }
+  const now = input.now ?? new Date();
+  const nowMs = now.getTime();
+  const expiresAtMs = Date.parse(input.policy.expiresAt);
+  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
+    throw new Error("Qualification window reconciliation expiresAt must be a valid future timestamp.");
+  }
+  const normalizedKinds = normalizeRequiredKinds(input.policy.requiredQualificationKinds);
+
+  if (input.verifyLiveBinding !== false) {
+    verifyLiveDeploymentBinding({
+      stateDir: input.stateDir,
+      deploymentId: input.policy.deploymentId,
+      candidateBuildId: input.policy.candidateBuildId.trim(),
+      candidateContentSha256: input.policy.candidateContentSha256,
+    });
+  }
+
+  return withQualificationWindowLock(input.stateDir, () => {
+    const existing = readQualificationWindowState(input.stateDir);
+    if (existing.status === "invalid") {
+      throw new Error(
+        `Refusing to reconcile invalid/corrupt qualification window (${existing.reason}); inspect it first.`,
+      );
+    }
+
+    let archivedPreviousPath: string | undefined;
+    let previousRecord: QualificationWindowRecord | undefined;
+    let supersededPrevious = false;
+
+    if (existing.status === "valid") {
+      const prev = existing.record;
+      const sameBinding = prev.deploymentId === input.policy.deploymentId.trim()
+        && prev.candidateBuildId === input.policy.candidateBuildId.trim()
+        && prev.candidateContentSha256 === input.policy.candidateContentSha256;
+      const prevExpired = nowMs >= Date.parse(prev.expiresAt);
+
+      if (prev.status === "active" && sameBinding && !prevExpired) {
+        throw new Error(
+          `Refusing to overwrite active, non-expired qualification window for current deployment ${prev.deploymentId} (expires ${prev.expiresAt}).`,
+        );
+      }
+      if (prev.status === "accepted" && sameBinding) {
+        throw new Error(
+          `Refusing to reopen qualification window for already-accepted deployment ${prev.deploymentId}.`,
+        );
+      }
+
+      // Durably archive the superseded/expired/closed prior window BEFORE atomic replacement.
+      previousRecord = prev;
+      supersededPrevious = true;
+      const rawPrevBytes = readFileSync(qualificationWindowPath(input.stateDir));
+      const originalSha256 = createHash("sha256").update(rawPrevBytes).digest("hex");
+      const safeTs = now.toISOString().replace(/[:.]/g, "-");
+      const safePrevDep = prev.deploymentId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 80);
+      archivedPreviousPath = join(
+        qualificationWindowArchiveDir(input.stateDir),
+        `superseded-${safeTs}-${safePrevDep}.json`,
+      );
+      writeJsonAtomicFsync(archivedPreviousPath, {
+        archiveVersion: 1,
+        archivedAt: now.toISOString(),
+        reason,
+        supersededByDeploymentId: input.policy.deploymentId.trim(),
+        supersededByBuildId: input.policy.candidateBuildId.trim(),
+        supersededByContentSha256: input.policy.candidateContentSha256,
+        supersededByConfirmationId: confirmationId,
+        originalSha256,
+        record: prev,
+      });
+    }
+
+    const record: QualificationWindowRecord = {
+      version: 1,
+      status: "active",
+      candidateBuildId: input.policy.candidateBuildId.trim(),
+      candidateContentSha256: input.policy.candidateContentSha256,
+      deploymentId: input.policy.deploymentId.trim(),
+      requiredQualificationKinds: normalizedKinds,
+      expiresAt: input.policy.expiresAt,
+      failureDisposition: input.policy.failureDisposition,
+      openedAt: now.toISOString(),
+      authorization: {
+        operatorConfirmed: true,
+        confirmationId,
+      },
+    };
+    // Atomic POSIX rename directly over qualification-window.json:
+    // ZERO intermediate closed, absent, or unrestricted dispatch state.
+    writeWindowAtomic(qualificationWindowPath(input.stateDir), record);
+    return {
+      record,
+      supersededPrevious,
+      ...(archivedPreviousPath ? { archivedPreviousPath } : {}),
+      ...(previousRecord ? { previousRecord } : {}),
+    };
   });
 }
 

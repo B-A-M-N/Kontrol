@@ -20,6 +20,7 @@ import { isSameArtifactTrack } from "./deployment/active-generation.js";
 import {
   closeQualificationWindow,
   openQualificationWindow,
+  reconcileQualificationWindow,
   type QualificationWindowPolicy,
 } from "./deployment/qualification-window.js";
 import { DEFAULT_REQUIRED_QUALIFICATION_KINDS } from "./qualification/operational-status.js";
@@ -2270,7 +2271,7 @@ async function upgrade(
             : undefined
         );
         if (windowOpt) {
-          openQualificationWindow({
+          reconcileQualificationWindow({
             stateDir: paths.stateDir,
             policy: {
               candidateBuildId: candidate.buildId,
@@ -2284,6 +2285,8 @@ async function upgrade(
               operatorConfirmed: true,
               confirmationId: windowOpt.confirmationId,
             },
+            reason: `upgrade commit ${deploymentId}`,
+            verifyLiveBinding: false,
           });
         }
       }

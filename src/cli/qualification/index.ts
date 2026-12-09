@@ -23,6 +23,7 @@ import { runQualifyHumanControls } from "./workflows/human-controls.js";
 import { runQualifyNativeSurface } from "./workflows/native-surface.js";
 import { runQualifyPersistentReviewLoop } from "./workflows/persistent-review.js";
 import { runQualifyReviewedTask } from "./workflows/reviewed-task.js";
+import { runQualifyWindowCommand } from "./window.js";
 
 function usage(): never {
   console.error([
@@ -31,6 +32,8 @@ function usage(): never {
     "  kontrol qualify release-status [--artifact <path>] [--json]",
     "  kontrol qualify provider-preflight [--artifact <path>] [--state-dir <path>] [--json]",
     "  kontrol qualify verify-candidate [--artifact <path>] [--state-dir <path>] [--json]",
+    "  kontrol qualify window status [--state-dir <path>] [--json]",
+    "  kontrol qualify window reconcile --deployment-id <id> --confirmation-id <id> --expires-at <iso> [--build-id <id>] [--content-sha256 <sha>] [--profile <name>] [--required-kinds <csv>] [--reason <text>] [--state-dir <path>] [--json]",
     "  kontrol qualify accept --confirmation-id <id> [--deployment-id <id>] [--profile <name>] [--provider <chatgpt|gemini|claude>] [--json]",
     "  kontrol qualify inspect <workSessionId|routeId> [--json]",
     "  kontrol qualify resolve-draft <workSessionId|routeId> [--attempt <id>] [--draft-sha256 <sha>] [--action <confirmed_draft_removed|confirmed_current_draft_retained>] --evidence <note> [--resume] [--json]",
@@ -82,6 +85,10 @@ export async function runQualificationCommand(args: string[]): Promise<void> {
       console.log(`  reviewed_task (direct_reviewer)  ${status.reviewedTaskModes.directReviewer.state.toUpperCase()}`);
       console.log(`  reviewed_task (webui_supervised) ${status.reviewedTaskModes.webuiSupervised.state.toUpperCase()}`);
     }
+    return;
+  }
+  if (sub === "window") {
+    await runQualifyWindowCommand(args.slice(1), process.env);
     return;
   }
   if (sub === "accept") {
