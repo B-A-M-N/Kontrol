@@ -85,6 +85,13 @@ try {
   assert.equal(blocked.inferenceVerified, false);
   const ok = buildWorkerReadiness({ transportReady: true, runtimeReady: true, credential: inspectProviderCredential({ provider: "opencode-go", source: fileSource }) });
   assert.equal(ok.dispatchable, true);
+  const openrouterSource = createProviderCredentialSource({ env: { OPENROUTER_API_KEY: "sk-or-test-123" }, operatorHermesHome: dir });
+  const openrouterOk = buildWorkerReadiness({
+    transportReady: true,
+    runtimeReady: true,
+    credential: inspectProviderCredential({ provider: "openrouter", source: openrouterSource }),
+  });
+  assert.equal(openrouterOk.dispatchable, true, "openrouter provider with OPENROUTER_API_KEY must be dispatchable");
   assert.equal(buildWorkerReadiness({ transportReady: false, runtimeReady: true, credential: missing }).blockerCode, "transport_not_ready");
   console.log("hermes-provider-credentials.test.mjs: all assertions passed");
 } finally {

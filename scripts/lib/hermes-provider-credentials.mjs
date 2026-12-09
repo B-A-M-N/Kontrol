@@ -27,6 +27,7 @@ export class ProviderCredentialUnavailableError extends Error {
 /** Providers whose inference requires one explicit credential variable. */
 export const PROVIDER_CREDENTIAL_CONTRACTS = Object.freeze({
   "opencode-go": Object.freeze({ envVar: "OPENCODE_GO_API_KEY" }),
+  "openrouter": Object.freeze({ envVar: "OPENROUTER_API_KEY" }),
 });
 
 /** Providers whose authentication is delegated and require no environment credential. */
