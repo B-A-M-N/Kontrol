@@ -13,6 +13,8 @@ import { acceptProductionRelease } from "../qualification/production-acceptance.
 import {
   evaluateQualificationWindow,
   readQualificationWindowState,
+  readVerifiedPreflightProviderFingerprint,
+  verifyProductionAcceptanceForWindow,
 } from "../deployment/qualification-window.js";
 
 const CONVERSATION_MODE_ENUM = z.enum([
@@ -77,19 +79,37 @@ export function registerQualificationGovernanceTools(
       if (!config.db) {
         return { content: [{ type: "text" as const, text: "Database unavailable for operational qualification projection." }], isError: true };
       }
+      const stateDir = config.serverConfig?.stateDir;
+      const windowState = stateDir ? readQualificationWindowState(stateDir) : { status: "none" as const };
+      const providerConfigFingerprint = stateDir && windowState.status === "valid"
+        ? readVerifiedPreflightProviderFingerprint(
+            stateDir,
+            windowState.record.candidateBuildId,
+            windowState.record.candidateContentSha256,
+          )
+        : undefined;
       const projection = projectLiveOperationalQualification({
         db: config.db,
         serverConfig: config.serverConfig,
         buildMetaPath,
+        providerConfigFingerprint,
         query: args,
       });
-      const stateDir = config.serverConfig?.stateDir;
-      const windowState = stateDir ? readQualificationWindowState(stateDir) : { status: "none" as const };
+      const acceptanceVerified = stateDir && windowState.status === "valid"
+        ? verifyProductionAcceptanceForWindow({
+            stateDir,
+            record: windowState.record,
+            activeBuildId: projection.buildId,
+            activeContentSha256: projection.contentSha256,
+            runtimeConfigFingerprint: projection.runtimeConfigFingerprint,
+          })
+        : false;
       const windowEval = evaluateQualificationWindow({
         windowState,
         activeBuildId: projection.buildId,
         activeContentSha256: projection.contentSha256,
         operationalStatus: projection,
+        acceptanceVerified,
       });
       const payload = {
         ...projection,

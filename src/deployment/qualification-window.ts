@@ -735,6 +735,63 @@ export interface DispatchWindowAdmissionResult {
  * - Releases restriction on acceptance ONLY when signed acceptance evidence is
  *   authentic and matches the active build, digest, and runtime configuration.
  */
+/**
+ * K-REV-063: Canonical signed-acceptance verification predicate shared by
+ * both `checkQualificationWindowDispatchAdmission()` and read-only status
+ * projections (`get_operational_qualification_status`).
+ */
+export function verifyProductionAcceptanceForWindow(input: {
+  stateDir: string;
+  record: QualificationWindowRecord;
+  activeBuildId?: string;
+  activeContentSha256?: string;
+  runtimeConfigFingerprint?: string;
+}): boolean {
+  if (input.record.status !== "accepted") return false;
+  const acceptanceEnvelope = readProductionAcceptanceEvidence(
+    input.stateDir,
+    input.record.candidateBuildId,
+    input.record.candidateContentSha256,
+  );
+  const acceptance = acceptanceEnvelope?.payload;
+  const runtimeFingerprintMatches =
+    !input.runtimeConfigFingerprint
+    || !input.record.acceptedRuntimeConfigFingerprint
+    || (
+      acceptance?.runtimeConfigFingerprint === input.runtimeConfigFingerprint
+      && input.record.acceptedRuntimeConfigFingerprint === input.runtimeConfigFingerprint
+    );
+  return Boolean(
+    acceptance
+    && acceptance.decision === "accepted"
+    && acceptance.operatorAuthenticated === true
+    && input.activeBuildId === input.record.candidateBuildId
+    && (!input.activeContentSha256 || input.activeContentSha256 === input.record.candidateContentSha256)
+    && (!acceptance.deploymentId || acceptance.deploymentId === input.record.deploymentId)
+    && runtimeFingerprintMatches,
+  );
+}
+
+/**
+ * Resolve the verified providerConfigFingerprint from an authentic candidate-bound
+ * Hermes provider-preflight envelope when present.
+ */
+export function readVerifiedPreflightProviderFingerprint(
+  stateDir: string,
+  candidateBuildId: string,
+  candidateContentSha256: string,
+): string | undefined {
+  const preflightEnv = readEvidenceEnvelope<ProviderPreflightEvidence>(
+    providerPreflightEvidencePath(stateDir, candidateBuildId),
+  );
+  const preflightPayload = preflightEnv && preflightEnv.producer === "hermes-provider-preflight"
+    && preflightEnv.candidateBuildId === candidateBuildId
+    && preflightEnv.contentSha256 === candidateContentSha256
+    ? verifyEvidence(stateDir, preflightEnv)
+    : undefined;
+  return preflightPayload?.providerConfigFingerprint;
+}
+
 export function checkQualificationWindowDispatchAdmission(input: {
   stateDir?: string;
   db?: DatabaseHandle;
@@ -766,14 +823,11 @@ export function checkQualificationWindowDispatchAdmission(input: {
     return { allowed: true, posture: "closed" };
   }
 
-  const preflightEnv = readEvidenceEnvelope<ProviderPreflightEvidence>(
-    providerPreflightEvidencePath(input.stateDir, record.candidateBuildId),
+  const providerConfigFingerprint = readVerifiedPreflightProviderFingerprint(
+    input.stateDir,
+    record.candidateBuildId,
+    record.candidateContentSha256,
   );
-  const preflightPayload = preflightEnv && preflightEnv.producer === "hermes-provider-preflight"
-    && preflightEnv.candidateBuildId === record.candidateBuildId
-    && preflightEnv.contentSha256 === record.candidateContentSha256
-    ? verifyEvidence(input.stateDir, preflightEnv)
-    : undefined;
 
   const projection = input.db
     ? projectLiveOperationalQualification({
@@ -783,7 +837,7 @@ export function checkQualificationWindowDispatchAdmission(input: {
         buildIdOverride: input.activeBuildId,
         contentSha256Override: input.activeContentSha256,
         toolSurfaceVersionOverride: input.toolSurfaceVersion,
-        providerConfigFingerprint: preflightPayload?.providerConfigFingerprint,
+        providerConfigFingerprint,
       })
     : undefined;
 
@@ -792,28 +846,13 @@ export function checkQualificationWindowDispatchAdmission(input: {
   const activeContentSha256 = input.activeContentSha256 ?? projection?.contentSha256 ?? buildMetaFallback?.contentSha256;
 
   if (record.status === "accepted") {
-    const acceptanceEnvelope = readProductionAcceptanceEvidence(
-      input.stateDir,
-      record.candidateBuildId,
-      record.candidateContentSha256,
-    );
-    const acceptance = acceptanceEnvelope?.payload;
-    const runtimeFingerprintMatches =
-      !projection
-      || !record.acceptedRuntimeConfigFingerprint
-      || (
-        acceptance?.runtimeConfigFingerprint === projection.runtimeConfigFingerprint
-        && record.acceptedRuntimeConfigFingerprint === projection.runtimeConfigFingerprint
-      );
-    const acceptanceVerified = Boolean(
-      acceptance
-      && acceptance.decision === "accepted"
-      && acceptance.operatorAuthenticated === true
-      && activeBuildId === record.candidateBuildId
-      && (!activeContentSha256 || activeContentSha256 === record.candidateContentSha256)
-      && (!acceptance.deploymentId || acceptance.deploymentId === record.deploymentId)
-      && runtimeFingerprintMatches,
-    );
+    const acceptanceVerified = verifyProductionAcceptanceForWindow({
+      stateDir: input.stateDir,
+      record,
+      activeBuildId,
+      activeContentSha256,
+      runtimeConfigFingerprint: projection?.runtimeConfigFingerprint,
+    });
     const evaluated = evaluateQualificationWindow({
       windowState,
       activeBuildId,

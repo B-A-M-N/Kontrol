@@ -15,7 +15,7 @@ import {
 import { hermesAcpCandidates, selectHermesAcpEntry } from "./lib/hermes-acp-entry.mjs";
 import { parseHermesModelConfig, projectHermesProfile } from "./lib/hermes-profile-projection.mjs";
 import { readOnlyWorkerEnvironment } from "./lib/read-only-execution.mjs";
-import { classifyHermesStopReason } from "./lib/hermes-stop-reason.mjs";
+import { runHermesPreflightRunner } from "./lib/hermes-preflight-runner.mjs";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const args = process.argv.slice(2);
@@ -112,8 +112,8 @@ function finish(outcome, blockerCode) {
     });
     envelopes.writeEvidenceAtomic(path, envelope);
   }
-  rmSync(isolatedHome, { recursive: true, force: true });
-  rmSync(isolatedWorkspace, { recursive: true, force: true });
+  try { rmSync(isolatedHome, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
+  try { rmSync(isolatedWorkspace, { recursive: true, force: true }); } catch { /* best-effort cleanup */ }
   console.log(JSON.stringify({ ...evidence, evidencePath: path }, null, 2));
   process.exit(outcome === "passed" ? 0 : 3);
 }
@@ -176,24 +176,15 @@ const inferenceEnv = {
   KONTROL_MCP_URL: childEnv.KONTROL_MCP_URL ?? "http://127.0.0.1:1/mcp",
   KONTROL_HERMES_NATIVE_INPUT: JSON.stringify(spec),
 };
-const child = spawnSync(process.env.HERMES_NATIVE_PYTHON || "python3", [runner], {
-  encoding: "utf8",
-  timeout: 120_000,
+const outcome = await runHermesPreflightRunner({
+  pythonBin: process.env.HERMES_NATIVE_PYTHON || "python3",
+  runnerPath: runner,
   env: inferenceEnv,
-  stdio: ["ignore", "pipe", "pipe"],
+  spec,
+  challenge,
+  timeoutMs: 120_000,
 });
-let completed;
-let failed = false;
-for (const line of `${child.stdout ?? ""}\n${child.stderr ?? ""}`.split("\n").filter(Boolean)) {
-  try {
-    const event = JSON.parse(line);
-    if (event.type === "error") failed = true;
-    if (event.type === "complete") completed = event;
-  } catch { /* non-JSON diagnostics are ignored */ }
-}
-const stopReason = classifyHermesStopReason(completed?.stopReason);
-const response = typeof completed?.responseText === "string" ? completed.responseText : "";
-if (completed && !failed && stopReason.status === "completed" && response.includes(challenge) && child.status === 0) {
+if (outcome.passed) {
   finish("passed");
 }
-finish("blocked", failed ? "inference_failed" : "inference_unverified");
+finish("blocked", outcome.blockerCode ?? "inference_unverified");

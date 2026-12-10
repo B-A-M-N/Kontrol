@@ -16,13 +16,16 @@ import Database from "better-sqlite3";
 import {
   checkQualificationWindowDispatchAdmission,
   closeQualificationWindow,
+  evaluateQualificationWindow,
   openQualificationWindow,
   qualificationWindowArchiveDir,
   qualificationWindowPath,
   readQualificationWindowState,
   reconcileQualificationWindow,
   transitionQualificationWindowOnAcceptance,
+  verifyProductionAcceptanceForWindow,
 } from "./qualification-window.js";
+import { productionAcceptanceEvidencePath, writeProductionAcceptanceEvidence } from "../release-evidence.js";
 import { treeContentSha256 } from "../release-integrity.js";
 
 function createVerifiedArtifact(root: string, buildId: string): { artifactPath: string; contentSha256: string } {
@@ -388,6 +391,106 @@ async function runTests(): Promise<void> {
       reason: "should fail closed",
       now,
     }), /invalid\/corrupt qualification window/i);
+
+    // 8. K-REV-063: Canonical acceptance verification predicate shared by status & admission
+    const accState = join(root, "acc-state");
+    mkdirSync(accState, { recursive: true, mode: 0o700 });
+    openQualificationWindow({
+      stateDir: accState,
+      policy: {
+        candidateBuildId: "e36350dacbe79991",
+        candidateContentSha256: newArt.contentSha256,
+        deploymentId: newDepId,
+        requiredQualificationKinds: ["reviewed_task_real_agent", "worker_cancellation"],
+        expiresAt: futureExpires,
+        failureDisposition: "retain_restricted_pending_operator",
+      },
+      authorization: { operatorConfirmed: true, confirmationId: "op-acc-1" },
+      now,
+    });
+    const runtimeFp = "a".repeat(64);
+    transitionQualificationWindowOnAcceptance({
+      stateDir: accState,
+      candidateBuildId: "e36350dacbe79991",
+      candidateContentSha256: newArt.contentSha256,
+      deploymentId: newDepId,
+      acceptanceExecutionId: "accept-krev063",
+      runtimeConfigFingerprint: runtimeFp,
+      now,
+    });
+    writeProductionAcceptanceEvidence({
+      stateDir: accState,
+      buildId: "e36350dacbe79991",
+      contentSha256: newArt.contentSha256,
+      executionId: "accept-krev063",
+      evidence: {
+        candidateBuildId: "e36350dacbe79991",
+        contentSha256: newArt.contentSha256,
+        decision: "accepted",
+        operatorAuthenticated: true,
+        operatorPrincipalId: "reviewer-token",
+        confirmationId: "op-acc-1",
+        deploymentId: newDepId,
+        runtimeConfigFingerprint: runtimeFp,
+        toolSurfaceVersion: "1.0.4",
+        observedAt: now.toISOString(),
+      },
+    });
+    const accWinState = readQualificationWindowState(accState);
+    assert.equal(accWinState.status, "valid");
+    if (accWinState.status === "valid") {
+      // Valid acceptance -> true & posture "accepted"
+      const okVerified = verifyProductionAcceptanceForWindow({
+        stateDir: accState,
+        record: accWinState.record,
+        activeBuildId: "e36350dacbe79991",
+        activeContentSha256: newArt.contentSha256,
+        runtimeConfigFingerprint: runtimeFp,
+      });
+      assert.equal(okVerified, true);
+      const okEval = evaluateQualificationWindow({
+        windowState: accWinState,
+        activeBuildId: "e36350dacbe79991",
+        activeContentSha256: newArt.contentSha256,
+        acceptanceVerified: okVerified,
+      });
+      assert.equal(okEval.posture, "accepted");
+      assert.equal(okEval.restrictsDispatch, false);
+
+      // Stale runtime fingerprint -> false & posture "pending_operator"
+      const staleFp = verifyProductionAcceptanceForWindow({
+        stateDir: accState,
+        record: accWinState.record,
+        activeBuildId: "e36350dacbe79991",
+        activeContentSha256: newArt.contentSha256,
+        runtimeConfigFingerprint: "b".repeat(64),
+      });
+      assert.equal(staleFp, false);
+
+      // Changed deploymentId -> false
+      const changedDep = verifyProductionAcceptanceForWindow({
+        stateDir: accState,
+        record: { ...accWinState.record, deploymentId: "different-deployment" },
+        activeBuildId: "e36350dacbe79991",
+        activeContentSha256: newArt.contentSha256,
+        runtimeConfigFingerprint: runtimeFp,
+      });
+      assert.equal(changedDep, false);
+
+      // Tampered acceptance signature -> false
+      const envPath = productionAcceptanceEvidencePath(accState, "e36350dacbe79991");
+      const envJson = JSON.parse(readFileSync(envPath, "utf8")) as Record<string, unknown>;
+      envJson.signature = "0".repeat(64);
+      writeFileSync(envPath, JSON.stringify(envJson, null, 2), "utf8");
+      const badSig = verifyProductionAcceptanceForWindow({
+        stateDir: accState,
+        record: accWinState.record,
+        activeBuildId: "e36350dacbe79991",
+        activeContentSha256: newArt.contentSha256,
+        runtimeConfigFingerprint: runtimeFp,
+      });
+      assert.equal(badSig, false);
+    }
 
     // Ensure lock DB can still be opened cleanly after all operations
     const checkLockDb = new Database(lockDbPath, { readonly: true });
