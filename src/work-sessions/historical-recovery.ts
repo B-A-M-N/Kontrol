@@ -174,3 +174,113 @@ export function classifyHistoricalWorkSessionRecovery(
     details,
   };
 }
+
+export interface ReconcileDeadHistoricalExecutionResult {
+  ok: boolean;
+  reason?: string;
+  reconciledRunIds: string[];
+  previousDisposition?: HistoricalWorkSessionDisposition;
+}
+
+/**
+ * K-REV-065: Operator-confirmed reconciliation for historical `running`,
+ * `cancelling`, or `dispatch_uncertain` ACP runs whose exact agent identity is
+ * deregistered/unbound and whose worker lease is expired.
+ *
+ * Fail-closed invariants:
+ * - Requires explicit `confirmNoLiveExecution: true` and audit `reason`.
+ * - Refuses if ANY non-terminal run belongs to a currently alive registered agent.
+ * - Refuses if ANY non-terminal run holds an unexpired `workerLeaseUntil`.
+ * - Never replays or dispatches uncertain work; transitions correlated non-terminal
+ *   `acp_runs` rows to `"cancelled"` with an audit trail while preserving all
+ *   historical records.
+ */
+export function reconcileDeadHistoricalExecution(input: {
+  database: DatabaseHandle;
+  workSessionId: string;
+  aliveAgentIds: ReadonlySet<string>;
+  confirmNoLiveExecution: boolean;
+  reason: string;
+  now?: Date;
+}): ReconcileDeadHistoricalExecutionResult {
+  const report = classifyHistoricalWorkSessionRecovery(input.database, input.workSessionId);
+  if (!report) {
+    return { ok: false, reason: `Work session ${input.workSessionId} not found.`, reconciledRunIds: [] };
+  }
+  if (report.disposition !== "recover_execution_ownership" && report.disposition !== "preserve_fence_requires_resolution") {
+    return {
+      ok: false,
+      reason: `Work session ${input.workSessionId} has disposition "${report.disposition}"; reconcile_dead_execution applies only to recover_execution_ownership or preserve_fence_requires_resolution.`,
+      reconciledRunIds: [],
+      previousDisposition: report.disposition,
+    };
+  }
+  if (!input.confirmNoLiveExecution) {
+    return {
+      ok: false,
+      reason: "Operator must explicitly set confirmNoLiveExecution=true after verifying no live process remains.",
+      reconciledRunIds: [],
+      previousDisposition: report.disposition,
+    };
+  }
+  const reason = input.reason.trim();
+  if (reason.length < 4) {
+    return {
+      ok: false,
+      reason: "A non-empty operator audit reason (at least 4 characters) is required.",
+      reconciledRunIds: [],
+      previousDisposition: report.disposition,
+    };
+  }
+
+  const now = input.now ?? new Date();
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+
+  const runs = input.database.db.select().from(acpRuns)
+    .where(eq(acpRuns.workSessionId, input.workSessionId))
+    .all();
+  const activeRuns = runs.filter((r) => ACTIVE_RUN_STATUSES.has(r.status));
+
+  for (const run of activeRuns) {
+    if (run.agentId && input.aliveAgentIds.has(run.agentId)) {
+      return {
+        ok: false,
+        reason: `Refused: run ${run.runId} belongs to live registered agent ${run.agentId}; cancel through the live adapter instead.`,
+        reconciledRunIds: [],
+        previousDisposition: report.disposition,
+      };
+    }
+    if (run.workerLeaseUntil) {
+      const leaseMs = Date.parse(run.workerLeaseUntil);
+      if (Number.isFinite(leaseMs) && leaseMs > nowMs) {
+        return {
+          ok: false,
+          reason: `Refused: run ${run.runId} still has an active worker lease until ${run.workerLeaseUntil}.`,
+          reconciledRunIds: [],
+          previousDisposition: report.disposition,
+        };
+      }
+    }
+  }
+
+  const auditMessage = `operator_reconciled_dead_execution: ${reason}`;
+  const reconciledRunIds: string[] = [];
+  for (const run of activeRuns) {
+    input.database.db.update(acpRuns)
+      .set({
+        status: "cancelled",
+        errorMessage: auditMessage,
+        finishedAt: nowIso,
+      })
+      .where(eq(acpRuns.runId, run.runId))
+      .run();
+    reconciledRunIds.push(run.runId);
+  }
+
+  return {
+    ok: true,
+    reconciledRunIds,
+    previousDisposition: report.disposition,
+  };
+}

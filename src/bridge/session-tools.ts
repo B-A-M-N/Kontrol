@@ -23,7 +23,10 @@ import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completenes
 import { resolveWorkerExecutionIdentity } from "../review-thread/worker-execution-identity.js";
 import { evaluateOperationalQualification } from "../qualification/operational-status.js";
 import { resolveQualificationContext } from "../qualification/qualification-context.js";
-import { classifyHistoricalWorkSessionRecovery } from "../work-sessions/historical-recovery.js";
+import {
+  classifyHistoricalWorkSessionRecovery,
+  reconcileDeadHistoricalExecution,
+} from "../work-sessions/historical-recovery.js";
 import { readBuildIdentity } from "../runtime-identity.js";
 import { mcpServerVersionFromBuildMeta } from "../mcp/tool-logging.js";
 
@@ -1164,6 +1167,13 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         ? await cancelRemoteRun(config, run)
         : { acknowledged: false, error: "No correlated ACP run" };
       if (!run || (!remoteCancellation.acknowledged && (!run.remoteRunId || remoteCancellation.status === 404))) {
+        if (run && !["completed", "failed", "cancelled", "approved"].includes(run.status)) {
+          config.agentRegistry.updateRun(run.runId, {
+            status: "cancelled",
+            errorMessage: remoteCancellation.error ?? "no live worker remained",
+            finishedAt: new Date().toISOString(),
+          });
+        }
         config.reviewWorkflow.finalizeCancellation({ sessionId, reason: "no live worker remained" });
         remoteCancellation = { ...remoteCancellation, acknowledged: true };
       }
@@ -1221,29 +1231,59 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
     "resolve_historical_work_session",
     {
       title: "Resolve historical unrouted work session",
-      description: "Explicitly abandon/archive a stale unowned historical work session (or one whose checkpoint evidence is unavailable). Refuses mutation when execution ownership is ambiguous or fenced.",
+      description: "Explicitly abandon/archive a stale unowned historical work session, or reconcile dead historical execution ownership when the agent identity is gone and worker leases have expired. Never replays uncertain dispatches.",
       inputSchema: {
         sessionId: z.string().describe("Historical work session ID."),
-        action: z.enum(["abandon_archive"]).describe("Explicit operator disposition action."),
-        reason: z.string().min(4).max(500).describe("Operator audit reason for abandoning/archiving the historical session."),
+        action: z.enum(["abandon_archive", "reconcile_dead_execution"]).describe("Explicit operator disposition action."),
+        confirmNoLiveExecution: z.boolean().optional().describe("Required (true) for reconcile_dead_execution after verifying no live process remains."),
+        reason: z.string().min(4).max(500).describe("Operator audit reason for abandoning/archiving or reconciling the historical session."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: {
         workSessionId: z.string(),
         previousDisposition: z.string(),
         status: z.string(),
+        reconciledRunIds: z.array(z.string()).optional(),
       },
       _meta: {},
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, reason }) => {
+    async ({ sessionId, action, confirmNoLiveExecution, reason }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "resolve_historical_work_session");
       const access = requireWorkSessionMutation(config, sessionId);
       if (access) return access;
       if (!config.db) return { content: [{ type: "text" as const, text: "Database handle unavailable." }], isError: true };
       const report = classifyHistoricalWorkSessionRecovery(config.db, sessionId);
       if (!report) return { content: [{ type: "text" as const, text: `Work session ${sessionId} not found.` }], isError: true };
+      if (action === "reconcile_dead_execution") {
+        const aliveAgentIds = new Set(config.agentRegistry.listAlive().map((agent) => agent.id));
+        const reconciled = reconcileDeadHistoricalExecution({
+          database: config.db,
+          workSessionId: sessionId,
+          aliveAgentIds,
+          confirmNoLiveExecution: confirmNoLiveExecution === true,
+          reason,
+        });
+        if (!reconciled.ok) {
+          return {
+            content: [{ type: "text" as const, text: reconciled.reason ?? `Refused to reconcile work session ${sessionId}.` }],
+            isError: true,
+          };
+        }
+        config.reviewWorkflow.cancelSession({ sessionId, reason: `operator_reconciled_dead_execution: ${reason}` });
+        config.reviewWorkflow.finalizeCancellation({ sessionId, reason: `operator_reconciled_dead_execution: ${reason}` });
+        const finalStatus = config.workSessions.get(sessionId)?.status ?? "cancelled";
+        return {
+          content: [{ type: "text" as const, text: `Reconciled dead historical execution for ${sessionId} (${finalStatus}; ${reconciled.reconciledRunIds.length} run(s) marked cancelled).` }],
+          structuredContent: {
+            workSessionId: sessionId,
+            previousDisposition: report.disposition,
+            status: finalStatus,
+            reconciledRunIds: reconciled.reconciledRunIds,
+          },
+        };
+      }
       if (report.disposition === "preserve_fence_requires_resolution" || report.disposition === "recover_execution_ownership") {
         return {
           content: [{ type: "text" as const, text: `Refused: work session ${sessionId} has disposition "${report.disposition}". ${report.recommendedAction}` }],
