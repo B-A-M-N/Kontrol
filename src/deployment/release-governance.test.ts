@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -767,6 +768,8 @@ try {
   const acceptState = join(dir, "accept-state");
   mkdirSync(acceptState, { recursive: true });
   const acceptDb = openDatabase(acceptState);
+  const prevHermesHome = process.env.HERMES_HOME;
+  const prevKontrolHermesProfileHome = process.env.KONTROL_HERMES_PROFILE_HOME;
   try {
     const acceptBuildMeta = join(candidatePath, "build-meta.json");
     const toolSurface = "1.0.4";
@@ -893,6 +896,13 @@ try {
         testManifestSha256: "f".repeat(64),
       },
     });
+    const acceptHermesHome = join(acceptState, "hermes-home");
+    mkdirSync(acceptHermesHome, { recursive: true });
+    const acceptHermesConfigPath = join(acceptHermesHome, "config.yaml");
+    writeFileSync(acceptHermesConfigPath, "model:\n  provider: openai-codex\n  default: gpt-5.4\n", "utf8");
+    const acceptHermesConfigSha = createHash("sha256").update(readFileSync(acceptHermesConfigPath)).digest("hex");
+    process.env.HERMES_HOME = acceptHermesHome;
+    delete process.env.KONTROL_HERMES_PROFILE_HOME;
     writeInferenceEvidence({
       stateDir: acceptState,
       buildId: candidateId,
@@ -904,7 +914,7 @@ try {
         adapter: "hermes-agent",
         provider: "openai-codex",
         model: "gpt-5.4",
-        providerConfigFingerprint: "e".repeat(64),
+        providerConfigFingerprint: acceptHermesConfigSha,
         executionMode: "interactive_native",
         outcome: "passed",
         observedAt: new Date().toISOString(),
@@ -984,6 +994,61 @@ try {
     assert.equal(postAcceptConfigDrift.allowed, false);
     assert.equal(postAcceptConfigDrift.posture, "pending_operator");
 
+    // K-REV-064: Changing live Hermes config.yaml revokes dispatch release immediately
+    // until targeted provider preflight + acceptance refresh run without reopening the window.
+    writeFileSync(acceptHermesConfigPath, "model:\n  provider: openrouter\n  default: recursive/flint-v1.1:free\n", "utf8");
+    const driftedHermesConfigSha = createHash("sha256").update(readFileSync(acceptHermesConfigPath)).digest("hex");
+    const postAcceptProviderDrift = checkQualificationWindowDispatchAdmission({
+      stateDir: acceptState,
+      db: acceptDb,
+      buildMetaPath: acceptBuildMeta,
+      toolSurfaceVersion: toolSurface,
+      isAutonomous: false,
+    });
+    assert.equal(postAcceptProviderDrift.allowed, false);
+    assert.equal(postAcceptProviderDrift.posture, "pending_operator");
+
+    writeInferenceEvidence({
+      stateDir: acceptState,
+      buildId: candidateId,
+      contentSha256: candidateDigest,
+      executionId: "preflight-exec-2",
+      evidence: {
+        candidateBuildId: candidateId,
+        contentSha256: candidateDigest,
+        adapter: "hermes-agent",
+        provider: "openrouter",
+        model: "recursive/flint-v1.1:free",
+        providerConfigFingerprint: driftedHermesConfigSha,
+        executionMode: "interactive_native",
+        outcome: "passed",
+        observedAt: new Date().toISOString(),
+      },
+    });
+    const refreshedAcceptance = acceptProductionRelease({
+      db: acceptDb,
+      stateDir: acceptState,
+      buildMetaPath: acceptBuildMeta,
+      artifactPath: candidatePath,
+      toolSurfaceVersionOverride: toolSurface,
+      operatorPrincipalId: "operator-human-1",
+      confirmationId: "confirm-accept-2",
+      deploymentId: "dep-accept-1",
+    });
+    assert.equal(refreshedAcceptance.ok, true);
+    if (refreshedAcceptance.ok) {
+      assert.equal(refreshedAcceptance.windowTransitioned, true);
+    }
+    const postRefreshDispatch = checkQualificationWindowDispatchAdmission({
+      stateDir: acceptState,
+      db: acceptDb,
+      buildMetaPath: acceptBuildMeta,
+      toolSurfaceVersion: toolSurface,
+      isAutonomous: false,
+    });
+    assert.equal(postRefreshDispatch.allowed, true);
+    assert.equal(postRefreshDispatch.posture, "accepted");
+
     // Changing runtime config fingerprint invalidates production acceptance in release state!
     const changedConfigState = projectReleaseState({
       artifactPath: candidatePath,
@@ -1035,6 +1100,10 @@ try {
     assert.equal(readQualificationWindow(liveWindowState)?.status, "closed");
     assert.equal(checkQualificationWindowDispatchAdmission({ stateDir: liveWindowState }).allowed, true);
   } finally {
+    if (prevHermesHome === undefined) delete process.env.HERMES_HOME;
+    else process.env.HERMES_HOME = prevHermesHome;
+    if (prevKontrolHermesProfileHome === undefined) delete process.env.KONTROL_HERMES_PROFILE_HOME;
+    else process.env.KONTROL_HERMES_PROFILE_HOME = prevKontrolHermesProfileHome;
     acceptDb.close();
   }
 } finally {

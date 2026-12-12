@@ -432,6 +432,7 @@ async function runTests(): Promise<void> {
         confirmationId: "op-acc-1",
         deploymentId: newDepId,
         runtimeConfigFingerprint: runtimeFp,
+        providerConfigFingerprint: "c".repeat(64),
         toolSurfaceVersion: "1.0.4",
         observedAt: now.toISOString(),
       },
@@ -446,8 +447,19 @@ async function runTests(): Promise<void> {
         activeBuildId: "e36350dacbe79991",
         activeContentSha256: newArt.contentSha256,
         runtimeConfigFingerprint: runtimeFp,
+        effectiveProviderConfigFingerprint: "c".repeat(64),
       });
       assert.equal(okVerified, true);
+      // K-REV-064: Provider config drift detected independently of stored preflight
+      const driftedProvider = verifyProductionAcceptanceForWindow({
+        stateDir: accState,
+        record: accWinState.record,
+        activeBuildId: "e36350dacbe79991",
+        activeContentSha256: newArt.contentSha256,
+        runtimeConfigFingerprint: runtimeFp,
+        effectiveProviderConfigFingerprint: "d".repeat(64),
+      });
+      assert.equal(driftedProvider, false, "K-REV-064: live provider config drift must invalidate acceptance until refreshed");
       const okEval = evaluateQualificationWindow({
         windowState: accWinState,
         activeBuildId: "e36350dacbe79991",

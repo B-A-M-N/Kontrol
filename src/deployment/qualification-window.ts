@@ -22,7 +22,8 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { ServerConfig } from "../config.js";
 import type { DatabaseHandle } from "../db/client.js";
 import { readProductionAcceptanceEvidence, providerPreflightEvidencePath } from "../release-evidence.js";
@@ -535,7 +536,21 @@ export function transitionQualificationWindowOnAcceptance(input: {
       );
     }
     if (current.status === "accepted") {
-      return { transitioned: false, record: current };
+      const sameExecution = current.acceptanceExecutionId === input.acceptanceExecutionId;
+      const sameRuntimeConfig =
+        !input.runtimeConfigFingerprint
+        || current.acceptedRuntimeConfigFingerprint === input.runtimeConfigFingerprint;
+      if (sameExecution && sameRuntimeConfig) {
+        return { transitioned: false, record: current };
+      }
+      const refreshed: QualificationWindowRecord = {
+        ...current,
+        acceptedAt: (input.now ?? new Date()).toISOString(),
+        acceptanceExecutionId: input.acceptanceExecutionId,
+        ...(input.runtimeConfigFingerprint ? { acceptedRuntimeConfigFingerprint: input.runtimeConfigFingerprint } : {}),
+      };
+      writeWindowAtomic(qualificationWindowPath(input.stateDir), refreshed);
+      return { transitioned: true, record: refreshed };
     }
     const updated: QualificationWindowRecord = {
       ...current,
@@ -736,9 +751,31 @@ export interface DispatchWindowAdmissionResult {
  *   authentic and matches the active build, digest, and runtime configuration.
  */
 /**
- * K-REV-063: Canonical signed-acceptance verification predicate shared by
- * both `checkQualificationWindowDispatchAdmission()` and read-only status
- * projections (`get_operational_qualification_status`).
+ * K-REV-064: Compute the SHA-256 fingerprint of the live effective Hermes
+ * provider config (`<HERMES_HOME>/config.yaml`) independently of stored
+ * preflight evidence so config drift is detected immediately.
+ */
+export function readEffectiveHermesProviderConfigFingerprint(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const home = resolve(
+    env.KONTROL_HERMES_PROFILE_HOME?.trim()
+    || env.HERMES_HOME?.trim()
+    || join(homedir(), ".hermes"),
+  );
+  const configPath = join(home, "config.yaml");
+  if (!existsSync(configPath)) return undefined;
+  try {
+    return createHash("sha256").update(readFileSync(configPath)).digest("hex");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * K-REV-063 / K-REV-064: Canonical signed-acceptance verification predicate
+ * shared by both `checkQualificationWindowDispatchAdmission()` and read-only
+ * status projections (`get_operational_qualification_status`).
  */
 export function verifyProductionAcceptanceForWindow(input: {
   stateDir: string;
@@ -746,6 +783,7 @@ export function verifyProductionAcceptanceForWindow(input: {
   activeBuildId?: string;
   activeContentSha256?: string;
   runtimeConfigFingerprint?: string;
+  effectiveProviderConfigFingerprint?: string;
 }): boolean {
   if (input.record.status !== "accepted") return false;
   const acceptanceEnvelope = readProductionAcceptanceEvidence(
@@ -761,6 +799,10 @@ export function verifyProductionAcceptanceForWindow(input: {
       acceptance?.runtimeConfigFingerprint === input.runtimeConfigFingerprint
       && input.record.acceptedRuntimeConfigFingerprint === input.runtimeConfigFingerprint
     );
+  const providerConfigMatches =
+    !input.effectiveProviderConfigFingerprint
+    || !acceptance?.providerConfigFingerprint
+    || acceptance.providerConfigFingerprint === input.effectiveProviderConfigFingerprint;
   return Boolean(
     acceptance
     && acceptance.decision === "accepted"
@@ -768,7 +810,8 @@ export function verifyProductionAcceptanceForWindow(input: {
     && input.activeBuildId === input.record.candidateBuildId
     && (!input.activeContentSha256 || input.activeContentSha256 === input.record.candidateContentSha256)
     && (!acceptance.deploymentId || acceptance.deploymentId === input.record.deploymentId)
-    && runtimeFingerprintMatches,
+    && runtimeFingerprintMatches
+    && providerConfigMatches,
   );
 }
 
@@ -800,6 +843,7 @@ export function checkQualificationWindowDispatchAdmission(input: {
   activeBuildId?: string;
   activeContentSha256?: string;
   toolSurfaceVersion?: string;
+  effectiveProviderConfigFingerprint?: string;
   qualificationKind?: QualificationKind;
   isAutonomous?: boolean;
   now?: Date;
@@ -846,12 +890,15 @@ export function checkQualificationWindowDispatchAdmission(input: {
   const activeContentSha256 = input.activeContentSha256 ?? projection?.contentSha256 ?? buildMetaFallback?.contentSha256;
 
   if (record.status === "accepted") {
+    const effectiveProviderConfigFingerprint =
+      input.effectiveProviderConfigFingerprint ?? readEffectiveHermesProviderConfigFingerprint();
     const acceptanceVerified = verifyProductionAcceptanceForWindow({
       stateDir: input.stateDir,
       record,
       activeBuildId,
       activeContentSha256,
       runtimeConfigFingerprint: projection?.runtimeConfigFingerprint,
+      effectiveProviderConfigFingerprint,
     });
     const evaluated = evaluateQualificationWindow({
       windowState,

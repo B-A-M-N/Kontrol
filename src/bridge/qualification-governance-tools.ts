@@ -12,6 +12,7 @@ import { projectLiveOperationalQualification } from "../qualification/live-proje
 import { acceptProductionRelease } from "../qualification/production-acceptance.js";
 import {
   evaluateQualificationWindow,
+  readEffectiveHermesProviderConfigFingerprint,
   readQualificationWindowState,
   readVerifiedPreflightProviderFingerprint,
   verifyProductionAcceptanceForWindow,
@@ -102,6 +103,7 @@ export function registerQualificationGovernanceTools(
             activeBuildId: projection.buildId,
             activeContentSha256: projection.contentSha256,
             runtimeConfigFingerprint: projection.runtimeConfigFingerprint,
+            effectiveProviderConfigFingerprint: readEffectiveHermesProviderConfigFingerprint(),
           })
         : false;
       const windowEval = evaluateQualificationWindow({

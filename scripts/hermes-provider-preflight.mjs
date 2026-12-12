@@ -41,12 +41,16 @@ if (!candidateBuildId || !/^[a-f0-9]{16,64}$/.test(recordedDigest)) {
 let integrity;
 let envelopes;
 try {
-  const integrityPath = existsSync(join(root, "release-integrity.js"))
-    ? join(root, "release-integrity.js")
-    : join(root, "dist", "release-integrity.js");
-  const envelopesPath = existsSync(join(root, "evidence-envelope.js"))
-    ? join(root, "evidence-envelope.js")
-    : join(root, "dist", "evidence-envelope.js");
+  const integrityPath = existsSync(join(artifactPath, "release-integrity.js"))
+    ? join(artifactPath, "release-integrity.js")
+    : existsSync(join(root, "release-integrity.js"))
+      ? join(root, "release-integrity.js")
+      : join(root, "dist", "release-integrity.js");
+  const envelopesPath = existsSync(join(artifactPath, "evidence-envelope.js"))
+    ? join(artifactPath, "evidence-envelope.js")
+    : existsSync(join(root, "evidence-envelope.js"))
+      ? join(root, "evidence-envelope.js")
+      : join(root, "dist", "evidence-envelope.js");
   integrity = await import(pathToFileURL(integrityPath).href);
   envelopes = await import(pathToFileURL(envelopesPath).href);
 } catch {
