@@ -9,7 +9,7 @@
       "stateDirectory": "${XDG_DATA_HOME:-${HOME}/.local/share}/kontrol",
       "serviceDataDirectory": "${XDG_DATA_HOME:-${HOME}/.local/share}/kontrol",
       "operationalContract": {
-        "deploymentProfile": "workspace_only",
+        "deploymentProfile": "native_orchestration",
         "requiredCapabilities": [],
         "requireAgentMessageReceipt": false,
         "requirePersistentReviewLoop": false
@@ -27,7 +27,7 @@
       "stateDirectory": "${HOME}/.kontrol-qualification/state",
       "serviceDataDirectory": "${HOME}/.kontrol-qualification",
       "operationalContract": {
-        "deploymentProfile": "workspace_only",
+        "deploymentProfile": "native_orchestration",
         "requiredCapabilities": [],
         "requireAgentMessageReceipt": false,
         "requirePersistentReviewLoop": false

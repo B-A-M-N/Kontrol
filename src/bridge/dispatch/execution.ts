@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { callRemoteAgent } from "../../acp-gateway.js";
 import { checkQualificationWindowDispatchAdmission } from "../../deployment/qualification-window.js";
+import { requiresReviewerApproval } from "../../work-sessions/types.js";
 import type { BridgeConfig } from "../context.js";
 import { deriveStableDispatchKey } from "../dispatch-identity.js";
 import {
@@ -80,16 +81,16 @@ export async function dispatchToRegisteredAgent(
   const selectedAgentName = peer.name;
 
   const effectiveCompletionPolicy = input.mission
-    ? "webui_approval_required"
-    : input.completionPolicy ?? "webui_approval_required";
+    ? "reviewer_approval_required"
+    : input.completionPolicy ?? "reviewer_approval_required";
   const effectiveWorkflowMode: "direct" | "kontrol_enforced" | undefined =
     input.workflowMode
     ?? input.mission?.workflowMode
-    ?? (effectiveCompletionPolicy === "webui_approval_required" ? "kontrol_enforced" : undefined);
+    ?? (requiresReviewerApproval(effectiveCompletionPolicy) ? "kontrol_enforced" : undefined);
 
   if (
     effectiveWorkflowMode === "kontrol_enforced"
-    && effectiveCompletionPolicy === "webui_approval_required"
+    && requiresReviewerApproval(effectiveCompletionPolicy)
     && usesProxyManagedTransport(peer)
     && !supportsProxyReviewBarrier(peer)
   ) {
@@ -99,7 +100,7 @@ export async function dispatchToRegisteredAgent(
 
   const reviewRouteRequired =
     !input.mission
-    && effectiveCompletionPolicy === "webui_approval_required"
+    && requiresReviewerApproval(effectiveCompletionPolicy)
     && effectiveWorkflowMode === "kontrol_enforced";
   const preparedReviewRoute = await prepareReviewRoute(config, {
     workspaceSessionId,

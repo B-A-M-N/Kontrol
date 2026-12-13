@@ -160,7 +160,9 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           projectId,
           workspaceSessionId: input.workspaceSessionId,
           status: "in_progress",
-          completionPolicy: input.workflowMode === "kontrol_enforced" ? "webui_approval_required" : (input.completionPolicy ?? "agent_completion"),
+          completionPolicy: input.workflowMode === "kontrol_enforced"
+            ? (input.completionPolicy === "webui_approval_required" ? "webui_approval_required" : "reviewer_approval_required")
+            : (input.completionPolicy ?? "agent_completion"),
           workflowMode: input.workflowMode ?? "direct",
           reviewEpoch: 0,
           submittedBy: input.submittedBy,

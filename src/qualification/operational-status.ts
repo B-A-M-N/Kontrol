@@ -585,10 +585,19 @@ export function evaluateOperationalQualification(
       };
     };
 
+    const isLegacyWebUiPersistent =
+      input.deploymentProfile === "webui_supervised"
+      || input.defaultConversationMode === "persistent_project_thread"
+      || input.defaultConversationMode === "persistent_session_thread";
+
     const isAvailableToExecute = (kind: QualificationKind): boolean => {
       if (kind === "workspace_app_human_control") return true;
       if (kind === "webui_round_trip") return Boolean(defaultWebuiSubject.browserProfileId);
-      if (kind === "persistent_review_loop") return Boolean(defaultWebuiSubject.browserProfileId) && aliveWorkers.length > 0;
+      if (kind === "persistent_review_loop") {
+        return isLegacyWebUiPersistent
+          ? Boolean(defaultWebuiSubject.browserProfileId) && aliveWorkers.length > 0
+          : aliveWorkers.length > 0;
+      }
       if (kind === "external_reviewer_round_trip") {
         // K-WAKE-R8-012, R10-007 & R12-009: Separate installation/transport readiness from
         // compatible worker availability and continuation proof!
@@ -621,7 +630,11 @@ export function evaluateOperationalQualification(
     };
 
     const crossGenerationDriftFor = (kind: QualificationKind, latestReceipt?: QualificationReceipt): string | undefined => {
-      if (kind === "webui_round_trip" || kind === "persistent_review_loop" || kind === "workspace_app_human_control") {
+      if (
+        kind === "webui_round_trip"
+        || kind === "workspace_app_human_control"
+        || (kind === "persistent_review_loop" && isLegacyWebUiPersistent)
+      ) {
         return undefined;
       }
       const workersToCheck = (() => {
@@ -660,10 +673,13 @@ export function evaluateOperationalQualification(
         ? Boolean(externalReadiness?.installationReady && externalReadiness?.compatibleWorkerAvailable)
         : isAvailableToExecute(kind);
       const requestedWebUiProvider = input.webuiProvider?.trim().toLowerCase();
-      const allPrior = (kind === "webui_round_trip" || kind === "persistent_review_loop") && requestedWebUiProvider
+      const filterByWebUiProvider =
+        Boolean(requestedWebUiProvider)
+        && (kind === "webui_round_trip" || (kind === "persistent_review_loop" && isLegacyWebUiPersistent));
+      const allPrior = filterByWebUiProvider
         ? store.list(kind, 20)
         : store.list(kind, 1);
-      const prior = (kind === "webui_round_trip" || kind === "persistent_review_loop") && requestedWebUiProvider
+      const prior = filterByWebUiProvider
         ? allPrior.filter((r) => (r.provider ?? "chatgpt").trim().toLowerCase() === requestedWebUiProvider)
         : allPrior;
       const priorAnyProvider = allPrior;

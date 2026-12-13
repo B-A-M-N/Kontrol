@@ -128,7 +128,7 @@ export function projectScheduledJobLifecycleEvent(
         : {}),
     };
   }
-  const terminal = workSessionTerminalOutcome(event.type, "webui_approval_required");
+  const terminal = workSessionTerminalOutcome(event.type, "reviewer_approval_required");
 
   if (terminal?.status === "approved") {
     return currentStatus === "awaiting_approval" || currentStatus === "operator_intervention"

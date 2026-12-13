@@ -271,7 +271,7 @@ try {
     webuiReviewBootstrap,
     knownAgents: [],
     adapterSecret: "test-secret",
-    serverConfig,
+    serverConfig: { ...serverConfig, deploymentProfile: "webui_supervised" },
     principalId: "owner-1",
     connectionContext: {
       authenticatedPrincipalId: "owner-1",

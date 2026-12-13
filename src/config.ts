@@ -83,7 +83,7 @@ export interface ServerConfig {
   /** Additional operator-configured cloud-protected path globs (KONTROL_WEBUI_EXTRA_PROTECTED_PATHS). */
   webuiExtraProtectedPaths?: string[];
   /** Deployment profile parsed once at the config boundary. */
-  deploymentProfile: "workspace_only" | "acp_enabled" | "webui_supervised";
+  deploymentProfile: "workspace_only" | "acp_enabled" | "native_orchestration" | "webui_supervised";
   /** Explicit deployment capability requirements (Section 12; KONTROL_REQUIRED_CAPABILITIES). */
   requiredCapabilities?: string[];
   /** Optional explicit Chromium executable for private reviewer browser profiles. */
@@ -1027,13 +1027,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     deploymentProfile: (() => {
       const raw = (env.KONTROL_DEPLOYMENT_PROFILE ?? "").trim().toLowerCase();
       if (!raw) {
-        const decisionRaw = (env.KONTROL_SUPERVISOR_DECISION_MODE ?? files.config.supervisorDecisionMode ?? "deterministic").trim().toLowerCase();
-        if (decisionRaw === "webui_guarded" || decisionRaw === "cloud_guarded") return "webui_supervised";
         const agents = parseAcpKnownAgents(env.KONTROL_ACP_AGENTS ?? files.config.acpKnownAgents);
-        return agents.length > 0 ? "acp_enabled" : "workspace_only";
+        return agents.length > 0 ? "native_orchestration" : "workspace_only";
       }
-      if (raw === "workspace_only" || raw === "acp_enabled" || raw === "webui_supervised") return raw;
-      throw new Error(`Invalid KONTROL_DEPLOYMENT_PROFILE "${env.KONTROL_DEPLOYMENT_PROFILE}": expected "workspace_only", "acp_enabled", or "webui_supervised".`);
+      if (raw === "workspace_only" || raw === "acp_enabled" || raw === "native_orchestration" || raw === "webui_supervised") return raw;
+      throw new Error(`Invalid KONTROL_DEPLOYMENT_PROFILE "${env.KONTROL_DEPLOYMENT_PROFILE}": expected "workspace_only", "acp_enabled", "native_orchestration", or "webui_supervised".`);
     })(),
     requiredCapabilities: (() => {
       const fromEnv = env.KONTROL_REQUIRED_CAPABILITIES?.trim();

@@ -18,6 +18,7 @@ import type { makeAuth } from "./auth.js";
 import type { makeReviewBarrier } from "./review-barrier.js";
 import { acpRunEventSchema } from "./schemas.js";
 import { redactString } from "../../redaction.js";
+import { requiresReviewerApproval } from "../../work-sessions/types.js";
 
 function boundedDiagnosticTail(value: unknown, maxBytes = 4_000): string | undefined {
   if (typeof value !== "string" || value.length === 0) return undefined;
@@ -511,7 +512,7 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
     const session = sessionId ? workSessions.get(sessionId) : undefined;
     const gatedCompletedTurn =
       body.type === "completed" &&
-      session?.completionPolicy === "webui_approval_required";
+      requiresReviewerApproval(session?.completionPolicy);
 
     agentRegistry.updateRun(run.runId, {
       status: body.type === "started" ? "running" : run.status,

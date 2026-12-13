@@ -1021,9 +1021,9 @@ function validatePersistedExternalRouteAndSession(
   if (!ws?.id) {
     throw new Error(`Work session "${input.workSessionId}" was not found in durable state.`);
   }
-  if (ws.completionPolicy !== "webui_approval_required") {
+  if (ws.completionPolicy !== "reviewer_approval_required" && ws.completionPolicy !== "webui_approval_required") {
     throw new Error(
-      `Work session "${input.workSessionId}" has completionPolicy "${String(ws.completionPolicy)}", expected "webui_approval_required".`,
+      `Work session "${input.workSessionId}" has completionPolicy "${String(ws.completionPolicy)}", expected "reviewer_approval_required".`,
     );
   }
   if (ws.workflowMode !== "kontrol_enforced") {

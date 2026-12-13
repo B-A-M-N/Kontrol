@@ -31,6 +31,7 @@ import {
   isRecoverableQualificationBlockerError,
 } from "../lifecycle.js";
 import { importQualificationReceipt } from "../receipt-import.js";
+import { deriveNativePersistentReviewSubjectFingerprint } from "../../../qualification/runtime-qualification.js";
 import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 
 export {
@@ -142,7 +143,11 @@ export async function runQualifyPersistentReviewLoop(args: string[]): Promise<Re
         buildId: serverId.buildId,
         serverVersion: serverId.serverVersion,
         toolSurfaceVersion: serverId.toolSurfaceVersion,
-        subjectFingerprint: serverId.webuiSubjectFingerprint,
+        subjectFingerprint: deriveNativePersistentReviewSubjectFingerprint({
+          buildId: serverId.buildId,
+          toolSurfaceVersion: serverId.toolSurfaceVersion,
+          transport: "native_mcp_acp",
+        }),
         status: "passed",
         evidence: {
           transport: "native_mcp_acp",

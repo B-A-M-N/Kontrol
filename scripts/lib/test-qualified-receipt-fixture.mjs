@@ -475,6 +475,15 @@ export function buildQualifiedV3ReceiptFixture({
     cycles: 1,
   };
 
+  const nativeKinds = [
+    "agent_message_round_trip",
+    "multi_participant_federation",
+    "native_surface_round_trip",
+    "persistent_review_loop",
+    "reviewed_task_real_agent",
+    "worker_cancellation",
+    "worker_handoff",
+  ];
   const opPayload = {
     kind: OPERATIONAL_RECEIPT_KIND,
     schemaVersion: OPERATIONAL_RECEIPT_SCHEMA_VERSION,
@@ -483,19 +492,26 @@ export function buildQualifiedV3ReceiptFixture({
     buildId,
     ...(effectiveMeta.workspaceAppBuildId ? { workspaceAppBuildId: effectiveMeta.workspaceAppBuildId } : {}),
     toolSurfaceVersion: effectiveMeta.toolSurfaceVersion ?? "2026-12-07",
-    deploymentProfile: "workspace_only",
+    deploymentProfile: "native_orchestration",
     requiredCapabilities: [],
-    requiredKinds: ["reviewed_task_real_agent", "worker_cancellation"],
+    requiredKinds: nativeKinds,
     diagnosticSubset: false,
     qualified: true,
-    results: [
-      { kind: "reviewed_task_real_agent", status: "PASS", availableToExecute: true, receiptId: "op-1", expectedSubjectFingerprint: "fp-1" },
-      { kind: "worker_cancellation", status: "PASS", availableToExecute: true, receiptId: "op-2", expectedSubjectFingerprint: "fp-2" },
-    ],
-    items: [
-      { kind: "reviewed_task_real_agent", required: true, state: "qualified", availableToExecute: true, receiptId: "op-1", expectedSubjectFingerprint: "fp-1" },
-      { kind: "worker_cancellation", required: true, state: "qualified", availableToExecute: true, receiptId: "op-2", expectedSubjectFingerprint: "fp-2" },
-    ],
+    results: nativeKinds.map((kind, i) => ({
+      kind,
+      status: "PASS",
+      availableToExecute: true,
+      receiptId: `op-${i + 1}`,
+      expectedSubjectFingerprint: `fp-${i + 1}`,
+    })),
+    items: nativeKinds.map((kind, i) => ({
+      kind,
+      required: true,
+      state: "qualified",
+      availableToExecute: true,
+      receiptId: `op-${i + 1}`,
+      expectedSubjectFingerprint: `fp-${i + 1}`,
+    })),
   };
   const operationalReport = { ...opPayload, contentSha256: computeOperationalReportDigest(opPayload) };
   const faultMatrix = { qualified: true, buildId, cases: [{ id: "supervised-mission-loop", passed: true }] };

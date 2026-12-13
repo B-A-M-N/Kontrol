@@ -3,6 +3,7 @@
  * pull-transport participant execution binding helpers (R-007 / F-001).
  */
 import { createParticipantStore } from "../../participants/store.js";
+import { requiresReviewerApproval } from "../../work-sessions/types.js";
 import type { SupervisorStatus } from "../../supervisor-runs.js";
 import type { BridgeConfig } from "../context.js";
 import { checkDispatchReplay } from "../dispatch-identity.js";
@@ -26,12 +27,12 @@ export async function dispatchToPullParticipant(
 ): Promise<DurableDispatchResult> {
   const { task, workspaceSessionId } = input;
   const effectiveCompletionPolicy = input.mission
-    ? "webui_approval_required"
-    : input.completionPolicy ?? "webui_approval_required";
+    ? "reviewer_approval_required"
+    : input.completionPolicy ?? "reviewer_approval_required";
   const effectiveWorkflowMode: "direct" | "kontrol_enforced" | undefined =
     input.workflowMode
     ?? input.mission?.workflowMode
-    ?? (effectiveCompletionPolicy === "webui_approval_required" ? "kontrol_enforced" : undefined);
+    ?? (requiresReviewerApproval(effectiveCompletionPolicy) ? "kontrol_enforced" : undefined);
   const { intentFingerprint } = canonicalIntentFingerprint({
     task,
     agentName: participant.displayName,

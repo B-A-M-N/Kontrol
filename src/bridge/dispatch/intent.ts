@@ -7,7 +7,7 @@ import type { MissionCriterionInput, WorkOrderInput } from "../../mission-ledger
 import type { QualificationKind } from "../../qualification/runtime-receipts.js";
 import type { ApprovalMode, AutonomyMode, SupervisorDecisionMode } from "../../supervisor-runs.js";
 import type { DispatchReviewOptions } from "./review-route-planner.js";
-import type { CompletionPolicy } from "../../work-sessions/types.js";
+import { requiresReviewerApproval, type CompletionPolicy } from "../../work-sessions/types.js";
 
 function canonicalJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -101,13 +101,16 @@ export function canonicalIntentFingerprint(input: {
   };
   missionBaseline?: { baselineKind: string; baselineRef: string; baselineCommit: string };
 }): { canonicalIntent: string; intentFingerprint: string; intent: CanonicalDispatchIntentV2 } {
-  const effectiveCompletionPolicy: CompletionPolicy = input.mission
+  const rawCompletionPolicy: CompletionPolicy = input.mission
     ? "reviewer_approval_required"
     : input.completionPolicy ?? "reviewer_approval_required";
+  const effectiveCompletionPolicy: CompletionPolicy = requiresReviewerApproval(rawCompletionPolicy)
+    ? "reviewer_approval_required"
+    : "agent_completion";
   const effectiveWorkflowMode: "direct" | "kontrol_enforced" | null =
     input.workflowMode
     ?? input.mission?.workflowMode
-    ?? (effectiveCompletionPolicy === "webui_approval_required" ? "kontrol_enforced" : null);
+    ?? (requiresReviewerApproval(effectiveCompletionPolicy) ? "kontrol_enforced" : null);
 
   const normalizedReview = input.review
     ? {

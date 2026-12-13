@@ -156,9 +156,9 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
       }
       const created = workSessions.create({
         workspaceSessionId: input.workspaceSessionId,
-        submittedBy: "webui",
+        submittedBy: caller.principalId ?? "reviewer",
         title: input.objective.slice(0, 80),
-        completionPolicy: "webui_approval_required",
+        completionPolicy: "reviewer_approval_required",
         workflowMode: input.workflowMode ?? "kontrol_enforced",
         ownerContextId: caller.ownerContextId ?? caller.principalId,
         principalId: caller.principalId,

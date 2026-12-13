@@ -8,6 +8,7 @@
  */
 import { createHash } from "node:crypto";
 import type { AcpContext } from "./context.js";
+import { requiresReviewerApproval } from "../../work-sessions/types.js";
 
 export function makeReviewBarrier(ctx: AcpContext) {
   const { workspaces, workSessions, agentRegistry, eventStore, reviewCheckpoints, reviewWorkflow } = ctx;
@@ -116,7 +117,7 @@ export function makeReviewBarrier(ctx: AcpContext) {
   async function evaluateCompletion(runId: string, workSessionId: string): Promise<void> {
     const session = workSessions.get(workSessionId);
     if (!session) return;
-    if (session.completionPolicy !== "webui_approval_required") {
+    if (!requiresReviewerApproval(session.completionPolicy)) {
       agentRegistry.updateRun(runId, {
         status: "completed",
         finishedAt: new Date().toISOString(),

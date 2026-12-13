@@ -13,6 +13,7 @@ import {
   deriveAgentSubjectFingerprint,
   deriveApprovalSubjectFingerprint,
   deriveHandoffSubjectFingerprint,
+  deriveNativePersistentReviewSubjectFingerprint,
   deriveNativeSurfaceSubjectFingerprint,
   deriveWebUiSubjectFingerprint,
   normalizeWebUiSubjectMaterial,
@@ -280,6 +281,24 @@ export function resolveQualificationSubject(input: {
       expectedSubjectFingerprint: input.subjectOverride,
       subjectMaterial: { override: input.subjectOverride },
     };
+  }
+
+  if (kind === "persistent_review_loop") {
+    const isLegacyWebUiPersistent =
+      context.deploymentProfile === "webui_supervised"
+      || context.defaultConversationMode === "persistent_project_thread"
+      || context.defaultConversationMode === "persistent_session_thread";
+    if (!isLegacyWebUiPersistent) {
+      const material = {
+        buildId,
+        toolSurfaceVersion,
+        transport: "native_mcp_acp",
+      };
+      return {
+        expectedSubjectFingerprint: deriveNativePersistentReviewSubjectFingerprint(material),
+        subjectMaterial: material,
+      };
+    }
   }
 
   if (kind === "webui_round_trip" || kind === "persistent_review_loop") {

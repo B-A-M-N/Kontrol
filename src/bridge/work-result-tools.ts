@@ -764,7 +764,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         workspaceSessionId: workspaceId,
         submittedBy: "direct-audit",
         title: title ?? task.slice(0, 80),
-        completionPolicy: "webui_approval_required",
+        completionPolicy: "reviewer_approval_required",
         ownerContextId: liveOwnerContextId(config) ?? config.principalId,
         principalId: livePrincipalId(config),
         taskKind,

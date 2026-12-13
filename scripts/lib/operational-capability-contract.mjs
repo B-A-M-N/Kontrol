@@ -84,8 +84,16 @@ export function resolveContractRequiredQualificationKinds({
     : [];
   const capSet = new Set(capList.map((c) => c.trim().toLowerCase()).filter(Boolean));
 
+  const webuiSupervised = deploymentProfile === "webui_supervised";
+  const nativeProfileDeclared = Boolean(deploymentProfile) && !webuiSupervised;
+  const nativeOrchestration = deploymentProfile === "native_orchestration";
+  const unattendedExternal = UNATTENDED_EXTERNAL_PROFILES.includes(deploymentProfile);
+
   for (const [tokens, kind] of CAPABILITY_TO_QUALIFICATION_KIND) {
     if (tokens.some((token) => capSet.has(token))) {
+      // K-REV-072: Legacy WebUI capability tokens MUST NOT silently inject
+      // mandatory WebUI qualifications into native deployment profiles.
+      if (nativeProfileDeclared && isLegacyWebUiQualificationKind(kind)) continue;
       required.add(kind);
     }
   }
@@ -99,10 +107,6 @@ export function resolveContractRequiredQualificationKinds({
   ) {
     required.add("persistent_review_loop");
   }
-
-  const nativeOrchestration = deploymentProfile === "native_orchestration";
-  const webuiSupervised = deploymentProfile === "webui_supervised";
-  const unattendedExternal = UNATTENDED_EXTERNAL_PROFILES.includes(deploymentProfile);
 
   if (nativeOrchestration) {
     for (const kind of NATIVE_ORCHESTRATION_REQUIRED_KINDS) {

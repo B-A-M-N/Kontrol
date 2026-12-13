@@ -139,6 +139,18 @@ export function deriveApprovalSubjectFingerprint(input: {
 /** Native-surface qualification binds to the server build, MCP tool surface,
  * and advertised protocol/schema versions so protocol or projector changes
  * invalidate prior receipts. */
+export function deriveNativePersistentReviewSubjectFingerprint(input: {
+  buildId: string;
+  toolSurfaceVersion: string;
+  transport?: string;
+}): string {
+  return subjectFingerprint("persistent_review_loop", {
+    buildId: input.buildId,
+    toolSurfaceVersion: input.toolSurfaceVersion,
+    transport: input.transport ?? "native_mcp_acp",
+  });
+}
+
 export function deriveNativeSurfaceSubjectFingerprint(input: {
   buildId: string;
   toolSurfaceVersion: string;

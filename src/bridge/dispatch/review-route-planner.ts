@@ -117,6 +117,7 @@ export type ReviewRoutePlanningDeps = Pick<
   | "connectionContext"
   | "connectionConversationId"
   | "connectionMcpSessionId"
+  | "serverConfig"
 >;
 
 export async function prepareReviewRoute(
@@ -356,10 +357,19 @@ export async function prepareReviewRoute(
     };
   }
 
-  // Implicit review route resolution (ordinary Kontrol delegation under
-  // kontrol_enforced + webui_approval_required): consult the canonical
-  // workspace -> WebUI Project resolver first (prefer-existing-binding).
-  if (config.db) {
+  // Implicit review route resolution:
+  // Only consult legacy browser-backed WebUI Project bindings when explicitly
+  // operating under the legacy `webui_supervised` profile or when the caller
+  // explicitly requested a WebUI provider / browser conversation mode.
+  // Under native MCP/ACP profiles (`native_orchestration`, `workspace_only`,
+  // `acp_enabled`), native authenticated reviewer routing is first-class and
+  // NEVER attempts browser provisioning.
+  const allowImplicitLegacyWebUiRoute =
+    config.serverConfig?.deploymentProfile === "webui_supervised"
+    || Boolean(input.review?.provider)
+    || webuiConversationMode === "persistent_project_thread"
+    || webuiConversationMode === "persistent_session_thread";
+  if (config.db && allowImplicitLegacyWebUiRoute) {
     const resolved = resolveReviewContextForWorkspace({
       database: config.db,
       workspaceSessionId: input.workspaceSessionId,

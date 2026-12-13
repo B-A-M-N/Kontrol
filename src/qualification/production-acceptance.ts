@@ -148,10 +148,12 @@ export function acceptProductionRelease(input: ProductionAcceptanceInput): Produ
     blockers.push(`operational qualification is incomplete (${missing.join(", ") || "unqualified"})`);
   }
 
-  // 4. Browser health integrity check
-  const browserHealth = initialProjection.browserHealth;
-  if (browserHealth && browserHealth.integrityOk === false) {
-    blockers.push("browser health reports an integrity failure");
+  // 4. Browser health integrity check (K-REV-072: legacy webui_supervised profile only)
+  if (initialProjection.deploymentProfile === "webui_supervised") {
+    const browserHealth = initialProjection.browserHealth;
+    if (browserHealth && browserHealth.integrityOk === false) {
+      blockers.push("browser health reports an integrity failure");
+    }
   }
 
   // 5. Authentic candidate-bound test report & Hermes provider preflight evidence
