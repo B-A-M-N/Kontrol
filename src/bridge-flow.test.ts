@@ -1432,7 +1432,7 @@ try {
     assert.ok(r.structuredContent.runId, "returns a Kontrol runId");
     assert.ok(r.structuredContent.workSessionId, "returns a workSessionId");
     assert.equal(agentRegistry.getRun(r.structuredContent.runId)!.agentName, "cli-coding-agent");
-    assert.equal(workSessions.get(r.structuredContent.workSessionId)!.completionPolicy, "webui_approval_required");
+    assert.equal(workSessions.get(r.structuredContent.workSessionId)!.completionPolicy, "reviewer_approval_required");
 
     const busy = await callReviewer("submit_to_coding_agent", { task: "second checkout worker", workspaceSessionId: WS });
     assert.ok(busy.isError, "second modifying dispatch in same checkout is rejected");
@@ -1568,7 +1568,7 @@ try {
     });
     const begunSupervisor = supervisorRuns.getByWorkSession(begunId)!;
     assert.equal(agentRegistry.getRun(begun.structuredContent.runId)?.agentName, "codex");
-    assert.equal(workSessions.get(begunId)?.completionPolicy, "webui_approval_required");
+    assert.equal(workSessions.get(begunId)?.completionPolicy, "reviewer_approval_required");
     assert.equal(begunSupervisor.maxCycles, 25, "mission correction rounds never replace the supervisor emergency cycle ceiling");
     assert.equal(begunSupervisor.autonomyMode, missionOptions.autonomyMode);
     assert.equal(begunSupervisor.approvalMode, missionOptions.approvalMode);
@@ -1644,7 +1644,7 @@ try {
     const delegatedPacket = missionLedger.getPacket(delegatedId);
     const delegatedSupervisor = supervisorRuns.getByWorkSession(delegatedId)!;
     assert.equal(agentRegistry.getRun(delegatedMission.structuredContent.runId)?.agentName, "codex");
-    assert.equal(workSessions.get(delegatedId)?.completionPolicy, "webui_approval_required", "mission-bearing delegation forces reviewer approval");
+    assert.equal(workSessions.get(delegatedId)?.completionPolicy, "reviewer_approval_required", "mission-bearing delegation forces reviewer approval");
     assert.equal(delegatedSupervisor.maxCycles, 25, "the delegation entry path preserves the separate emergency cycle ceiling");
     assert.equal(delegatedSupervisor.autonomyMode, begunSupervisor.autonomyMode);
     assert.equal(delegatedSupervisor.approvalMode, begunSupervisor.approvalMode);

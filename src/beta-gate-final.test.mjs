@@ -390,6 +390,15 @@ const soak = {
 };
 function makeOperationalReceipt(overrides = {}) {
   const nowMs = Date.now();
+  const nativeKinds = [
+    "agent_message_round_trip",
+    "multi_participant_federation",
+    "native_surface_round_trip",
+    "persistent_review_loop",
+    "reviewed_task_real_agent",
+    "worker_cancellation",
+    "worker_handoff",
+  ];
   const payload = {
     kind: OPERATIONAL_RECEIPT_KIND,
     schemaVersion: OPERATIONAL_RECEIPT_SCHEMA_VERSION,
@@ -397,19 +406,26 @@ function makeOperationalReceipt(overrides = {}) {
     expiresAt: new Date(nowMs + 23 * 60 * 60_000).toISOString(),
     buildId,
     toolSurfaceVersion: "2026-12-05",
-    deploymentProfile: "workspace_only",
+    deploymentProfile: "native_orchestration",
     requiredCapabilities: [],
-    requiredKinds: ["reviewed_task_real_agent", "worker_cancellation"],
+    requiredKinds: nativeKinds,
     diagnosticSubset: false,
     qualified: true,
-    results: [
-      { kind: "reviewed_task_real_agent", status: "PASS", availableToExecute: true, receiptId: "op-rec-1", expectedSubjectFingerprint: "subj-fp-1" },
-      { kind: "worker_cancellation", status: "PASS", availableToExecute: true, receiptId: "op-rec-2", expectedSubjectFingerprint: "subj-fp-2" },
-    ],
-    items: [
-      { kind: "reviewed_task_real_agent", required: true, state: "qualified", availableToExecute: true, receiptId: "op-rec-1", expectedSubjectFingerprint: "subj-fp-1" },
-      { kind: "worker_cancellation", required: true, state: "qualified", availableToExecute: true, receiptId: "op-rec-2", expectedSubjectFingerprint: "subj-fp-2" },
-    ],
+    results: nativeKinds.map((kind, i) => ({
+      kind,
+      status: "PASS",
+      availableToExecute: true,
+      receiptId: `op-rec-${i + 1}`,
+      expectedSubjectFingerprint: `subj-fp-${i + 1}`,
+    })),
+    items: nativeKinds.map((kind, i) => ({
+      kind,
+      required: true,
+      state: "qualified",
+      availableToExecute: true,
+      receiptId: `op-rec-${i + 1}`,
+      expectedSubjectFingerprint: `subj-fp-${i + 1}`,
+    })),
     ...overrides,
   };
   return {
