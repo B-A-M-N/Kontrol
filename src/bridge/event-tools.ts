@@ -12,6 +12,7 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { currentMcpRequestSignal } from "../mcp/request-context.js";
 import { workSessionTerminalOutcome } from "../work-session-lifecycle.js";
+import { requiresReviewerApproval } from "../work-sessions/types.js";
 import {
   nativeSurfaceActionSchema,
   parseNativeSurfaceCapability,
@@ -138,7 +139,7 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
       // For ordinary agent_completion sessions, success is agent.run.completed
       // (a zero exit code is NOT approval — P1 #6).
       const outcome = workSessionTerminalOutcome(event?.type, latest?.completionPolicy ?? session.completionPolicy);
-      const successful = latest?.completionPolicy === "webui_approval_required"
+      const successful = requiresReviewerApproval(latest?.completionPolicy)
         ? status === "approved" && outcome?.status === "approved"
         : outcome?.successful === true || status === "approved";
       return {

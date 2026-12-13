@@ -306,35 +306,53 @@ export function validateQualificationReceiptEvidence(
       throw new Error("webui_round_trip requires authenticatedSettlement=true");
     }
   } else if (kind === "persistent_review_loop") {
-    const isSessionThread = evidence.conversationMode === "persistent_session_thread";
-    const requiredFields = isSessionThread
-      ? ["workspaceProjectId", "reviewThreadId", "conversationKey"]
-      : ["workspaceProjectId", "webuiProjectBindingId", "reviewThreadId", "conversationKey"];
-    for (const field of requiredFields) {
-      if (typeof evidence[field] !== "string" || !(evidence[field] as string).trim()) {
-        throw new Error(`persistent_review_loop requires ${field}`);
+    const isNativeMcpAcp = evidence.conversationMode === "native_mcp_acp" || evidence.transport === "native_mcp_acp";
+    if (isNativeMcpAcp) {
+      for (const field of ["workSessionId", "firstSubmissionId", "secondSubmissionId", "firstFeedbackId", "secondFeedbackId"]) {
+        if (typeof evidence[field] !== "string" || !(evidence[field] as string).trim()) {
+          throw new Error(`persistent_review_loop (native_mcp_acp) requires ${field}`);
+        }
       }
-    }
-    if (typeof evidence.conversationFingerprint !== "string" || !HEX_SHA256_RE.test(evidence.conversationFingerprint)) {
-      throw new Error("persistent_review_loop requires a valid 64-char conversationFingerprint");
-    }
-    if (typeof evidence.routeEpoch !== "number" || !Number.isInteger(evidence.routeEpoch) || evidence.routeEpoch < 1) {
-      throw new Error("persistent_review_loop requires integer routeEpoch >= 1");
-    }
-    if (typeof evidence.firstSubmissionId !== "string" || typeof evidence.secondSubmissionId !== "string"
-      || evidence.firstSubmissionId === evidence.secondSubmissionId) {
-      throw new Error("persistent_review_loop requires two distinct submission IDs");
-    }
-    if (typeof evidence.firstAttemptId !== "string" || typeof evidence.secondAttemptId !== "string"
-      || evidence.firstAttemptId === evidence.secondAttemptId) {
-      throw new Error("persistent_review_loop requires two distinct browser attempt IDs");
-    }
-    if (typeof evidence.completedRounds !== "number" || !Number.isInteger(evidence.completedRounds) || evidence.completedRounds < 2) {
-      throw new Error("persistent_review_loop requires completedRounds >= 2");
-    }
-    const workers = evidence.workerExecutionIdentities;
-    if (!Array.isArray(workers) || workers.length === 0) {
-      throw new Error("persistent_review_loop requires workerExecutionIdentities");
+      if (evidence.firstSubmissionId === evidence.secondSubmissionId) {
+        throw new Error("persistent_review_loop requires two distinct submission IDs");
+      }
+      if (evidence.firstFeedbackId === evidence.secondFeedbackId) {
+        throw new Error("persistent_review_loop requires two distinct feedback IDs");
+      }
+      if (typeof evidence.completedRounds !== "number" || !Number.isInteger(evidence.completedRounds) || evidence.completedRounds < 2) {
+        throw new Error("persistent_review_loop requires completedRounds >= 2");
+      }
+    } else {
+      const isSessionThread = evidence.conversationMode === "persistent_session_thread";
+      const requiredFields = isSessionThread
+        ? ["workspaceProjectId", "reviewThreadId", "conversationKey"]
+        : ["workspaceProjectId", "webuiProjectBindingId", "reviewThreadId", "conversationKey"];
+      for (const field of requiredFields) {
+        if (typeof evidence[field] !== "string" || !(evidence[field] as string).trim()) {
+          throw new Error(`persistent_review_loop requires ${field}`);
+        }
+      }
+      if (typeof evidence.conversationFingerprint !== "string" || !HEX_SHA256_RE.test(evidence.conversationFingerprint)) {
+        throw new Error("persistent_review_loop requires a valid 64-char conversationFingerprint");
+      }
+      if (typeof evidence.routeEpoch !== "number" || !Number.isInteger(evidence.routeEpoch) || evidence.routeEpoch < 1) {
+        throw new Error("persistent_review_loop requires integer routeEpoch >= 1");
+      }
+      if (typeof evidence.firstSubmissionId !== "string" || typeof evidence.secondSubmissionId !== "string"
+        || evidence.firstSubmissionId === evidence.secondSubmissionId) {
+        throw new Error("persistent_review_loop requires two distinct submission IDs");
+      }
+      if (typeof evidence.firstAttemptId !== "string" || typeof evidence.secondAttemptId !== "string"
+        || evidence.firstAttemptId === evidence.secondAttemptId) {
+        throw new Error("persistent_review_loop requires two distinct browser attempt IDs");
+      }
+      if (typeof evidence.completedRounds !== "number" || !Number.isInteger(evidence.completedRounds) || evidence.completedRounds < 2) {
+        throw new Error("persistent_review_loop requires completedRounds >= 2");
+      }
+      const workers = evidence.workerExecutionIdentities;
+      if (!Array.isArray(workers) || workers.length === 0) {
+        throw new Error("persistent_review_loop requires workerExecutionIdentities");
+      }
     }
   } else if (kind === "external_reviewer_round_trip") {
     for (const field of [

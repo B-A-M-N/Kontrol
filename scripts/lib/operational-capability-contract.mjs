@@ -10,6 +10,31 @@ export const ALWAYS_REQUIRED_QUALIFICATION_KINDS = Object.freeze([
   "worker_cancellation",
 ]);
 
+/**
+ * Legacy WebUI/browser-coupled qualification kinds.
+ * Never required by canonical native MCP/ACP deployment profiles.
+ * Retained only for optional legacy diagnostics and historical receipt reading.
+ */
+export const LEGACY_OPTIONAL_WEBUI_KINDS = Object.freeze([
+  "webui_round_trip",
+  "workspace_app_human_control",
+]);
+
+/** Canonical native MCP/ACP orchestration qualification kinds (zero WebUI/browser dependencies). */
+export const NATIVE_ORCHESTRATION_REQUIRED_KINDS = Object.freeze([
+  "reviewed_task_real_agent",
+  "worker_cancellation",
+  "worker_handoff",
+  "agent_message_round_trip",
+  "native_surface_round_trip",
+  "persistent_review_loop",
+  "multi_participant_federation",
+]);
+
+export function isLegacyWebUiQualificationKind(kind) {
+  return LEGACY_OPTIONAL_WEBUI_KINDS.includes(kind);
+}
+
 /** Capability tokens that make an operational qualification kind REQUIRED. */
 export const CAPABILITY_TO_QUALIFICATION_KIND = Object.freeze([
   [["persistent-review", "persistent_review_loop"], "persistent_review_loop"],
@@ -24,6 +49,7 @@ export const CAPABILITY_TO_QUALIFICATION_KIND = Object.freeze([
   [["provider-interchangeability", "cross-provider-continuation", "cross_provider_continuation"], "external_reviewer_round_trip"],
 ]);
 
+/** @deprecated Legacy opt-in WebUI profile kinds; never used by native MCP/ACP profiles. */
 export const WEBUI_SUPERVISED_REQUIRED_KINDS = Object.freeze([
   "webui_round_trip",
   "workspace_app_human_control",
@@ -74,9 +100,15 @@ export function resolveContractRequiredQualificationKinds({
     required.add("persistent_review_loop");
   }
 
+  const nativeOrchestration = deploymentProfile === "native_orchestration";
   const webuiSupervised = deploymentProfile === "webui_supervised";
   const unattendedExternal = UNATTENDED_EXTERNAL_PROFILES.includes(deploymentProfile);
 
+  if (nativeOrchestration) {
+    for (const kind of NATIVE_ORCHESTRATION_REQUIRED_KINDS) {
+      required.add(kind);
+    }
+  }
   if (webuiSupervised) {
     for (const kind of WEBUI_SUPERVISED_REQUIRED_KINDS) {
       required.add(kind);

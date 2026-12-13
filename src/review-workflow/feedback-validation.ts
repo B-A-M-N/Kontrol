@@ -4,6 +4,7 @@
  * commit transaction without splitting durable writes.
  */
 import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
+import { requiresReviewerApproval } from "../work-sessions/types.js";
 import type { WorkspaceSnapshot } from "../review-checkpoints.js";
 import { reviewCoverageApprovalBlock } from "../review-coverage-policy.js";
 import { evaluateSupervisorMutationAuthority, type SupervisorActorKind } from "../supervisor/action-authority.js";
@@ -142,7 +143,7 @@ export async function validateFeedbackPreflight(
       409,
     );
   }
-  if (session.completionPolicy === "webui_approval_required") {
+  if (requiresReviewerApproval(session.completionPolicy)) {
     if (!input.diffSha256 || input.diffSha256 !== currentPending.diffSha256) {
       throw new WorkflowError(`Submission ${input.submissionId} diff hash is stale.`, "stale_submission", 409);
     }
@@ -197,7 +198,7 @@ export async function validateFeedbackPreflight(
     }
   }
 
-  if (session.completionPolicy === "webui_approval_required" && input.verdict === "approve") {
+  if (requiresReviewerApproval(session.completionPolicy) && input.verdict === "approve") {
     const pendingSnapshot: WorkspaceSnapshot | undefined = currentPending.snapshotKind && currentPending.snapshotRef
       ? { kind: currentPending.snapshotKind, ref: currentPending.snapshotRef, createdAt: currentPending.createdAt }
       : currentPending.snapshotCommit

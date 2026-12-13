@@ -7,6 +7,7 @@ import type { MissionCriterionInput, WorkOrderInput } from "../../mission-ledger
 import type { QualificationKind } from "../../qualification/runtime-receipts.js";
 import type { ApprovalMode, AutonomyMode, SupervisorDecisionMode } from "../../supervisor-runs.js";
 import type { DispatchReviewOptions } from "./review-route-planner.js";
+import type { CompletionPolicy } from "../../work-sessions/types.js";
 
 function canonicalJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -34,7 +35,7 @@ export interface CanonicalDispatchIntentV2 {
   version: 2;
   task: string;
   agentName: string | null;
-  completionPolicy: "agent_completion" | "webui_approval_required";
+  completionPolicy: CompletionPolicy;
   workflowMode: "direct" | "kontrol_enforced" | null;
   taskKind: "implementation" | "audit" | null;
   review: {
@@ -74,7 +75,7 @@ export interface CanonicalDispatchIntentV2 {
 export function canonicalIntentFingerprint(input: {
   task: string;
   agentName?: string;
-  completionPolicy?: "agent_completion" | "webui_approval_required";
+  completionPolicy?: CompletionPolicy;
   workflowMode?: "direct" | "kontrol_enforced";
   taskKind?: "implementation" | "audit";
   review?: DispatchReviewOptions;
@@ -100,9 +101,9 @@ export function canonicalIntentFingerprint(input: {
   };
   missionBaseline?: { baselineKind: string; baselineRef: string; baselineCommit: string };
 }): { canonicalIntent: string; intentFingerprint: string; intent: CanonicalDispatchIntentV2 } {
-  const effectiveCompletionPolicy: "agent_completion" | "webui_approval_required" = input.mission
-    ? "webui_approval_required"
-    : input.completionPolicy ?? "webui_approval_required";
+  const effectiveCompletionPolicy: CompletionPolicy = input.mission
+    ? "reviewer_approval_required"
+    : input.completionPolicy ?? "reviewer_approval_required";
   const effectiveWorkflowMode: "direct" | "kontrol_enforced" | null =
     input.workflowMode
     ?? input.mission?.workflowMode
@@ -195,7 +196,7 @@ export interface DurableDispatchInput {
   workSessionId?: string;
   agentName?: string;
   dispatchIntent?: "optional_assist" | "required_delegate";
-  completionPolicy?: "agent_completion" | "webui_approval_required";
+  completionPolicy?: CompletionPolicy;
   workflowMode?: "direct" | "kontrol_enforced";
   taskKind?: "implementation" | "audit";
   review?: DispatchReviewOptions;

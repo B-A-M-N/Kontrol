@@ -43,7 +43,7 @@ export interface DelegateSubtaskInput {
   delegatingParticipantCredential?: string;
   trustedTransportAuthenticated?: boolean;
   operatorReviewerPrincipalId?: string;
-  completionPolicy?: "agent_completion" | "webui_approval_required";
+  completionPolicy?: "agent_completion" | "reviewer_approval_required" | "webui_approval_required";
   baselineSnapshotKind?: string;
   baselineSnapshotRef?: string;
   clientMutationId?: string;
@@ -64,7 +64,7 @@ export interface DelegateSubtaskResult {
   runId?: string;
   dispatchAttemptId?: string;
   taskSha256: string;
-  completionPolicy: "agent_completion" | "webui_approval_required";
+  completionPolicy: "agent_completion" | "reviewer_approval_required" | "webui_approval_required";
   claimToken: string;
   rootDeadlineAt: string;
   deadlineAt: string;
@@ -286,7 +286,11 @@ export function createDelegationAuthority(deps: DelegationAuthorityDeps) {
             ...(existingClaim.runId ? { runId: String(existingClaim.runId) } : {}),
             ...(existingClaim.dispatchAttemptId ? { dispatchAttemptId: String(existingClaim.dispatchAttemptId) } : {}),
             taskSha256,
-            completionPolicy: (existingClaim.completionPolicy === "agent_completion" ? "agent_completion" : "webui_approval_required") as "agent_completion" | "webui_approval_required",
+            completionPolicy: (existingClaim.completionPolicy === "agent_completion"
+              ? "agent_completion"
+              : existingClaim.completionPolicy === "webui_approval_required"
+                ? "webui_approval_required"
+                : "reviewer_approval_required") as "agent_completion" | "reviewer_approval_required" | "webui_approval_required",
             claimToken: String(existingClaim.claimToken),
             rootDeadlineAt: String(existingClaim.rootDeadlineAt ?? resolvedDeadline),
             deadlineAt: resolvedDeadline,

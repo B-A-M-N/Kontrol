@@ -2015,6 +2015,14 @@ function safeEnv() {
   const allowed = ["HOME", "PATH", "SHELL", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "HERMES_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"];
   const env = {};
   for (const key of allowed) if (process.env[key] !== undefined) env[key] = process.env[key];
+  const localBin = join(homedir(), ".local", "bin");
+  const pathParts = (env.PATH || "/usr/local/bin:/usr/bin:/bin").split(":").filter(Boolean);
+  if (existsSync(localBin) && !pathParts.includes(localBin)) {
+    pathParts.unshift(localBin);
+  }
+  env.PATH = pathParts.join(":");
+  const kontrolCli = join(localBin, "kontrol");
+  if (existsSync(kontrolCli)) env.KONTROL_CLI_BIN = kontrolCli;
   return env;
 }
 

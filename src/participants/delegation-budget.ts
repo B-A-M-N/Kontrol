@@ -10,6 +10,7 @@
  * - Non-weakening `completionPolicy` (`webui_approval_required` parent cannot yield `agent_completion`)
  */
 import type { DatabaseHandle } from "../db/client.js";
+import { requiresReviewerApproval, type CompletionPolicy } from "../work-sessions/types.js";
 import {
   DEFAULT_DELEGATION_BUDGET,
   ParticipantError,
@@ -61,7 +62,7 @@ export interface EnforceDelegationBudgetInput {
   parentRuntimeBudgetMs?: number | null;
   parentRootDeadlineAt?: string | null;
   parentMaxConcurrentSubtasks?: number | null;
-  requestedCompletionPolicy?: "agent_completion" | "webui_approval_required";
+  requestedCompletionPolicy?: CompletionPolicy;
   requestedBudget?: Partial<DelegationBudget>;
   requestedRootDeadlineAt?: string;
   nowMs?: number;
@@ -69,7 +70,7 @@ export interface EnforceDelegationBudgetInput {
 
 export interface EnforcedDelegationBudget {
   nextDepth: number;
-  completionPolicy: "agent_completion" | "webui_approval_required";
+  completionPolicy: CompletionPolicy;
   childBudget: DelegationBudget;
   childRuntimeMs: number;
   rootDeadlineAt: string;
@@ -174,11 +175,11 @@ export function enforceDelegationBudgetTransactional(
   }
 
   // Non-weakening completionPolicy invariant.
-  const parentRequiresApproval = input.parentCompletionPolicy === "webui_approval_required";
-  const completionPolicy: "agent_completion" | "webui_approval_required" =
+  const parentRequiresApproval = requiresReviewerApproval(input.parentCompletionPolicy);
+  const completionPolicy: CompletionPolicy =
     parentRequiresApproval
-      ? "webui_approval_required"
-      : (input.requestedCompletionPolicy ?? "webui_approval_required");
+      ? (input.parentCompletionPolicy === "webui_approval_required" ? "webui_approval_required" : "reviewer_approval_required")
+      : (input.requestedCompletionPolicy ?? "reviewer_approval_required");
 
   // F-027: Root absolute deadline enforcement & clamping!
   const parentRuntimeMs = Math.min(

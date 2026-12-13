@@ -76,6 +76,12 @@ export function computeRuntimeConfigFingerprint(input: {
   browserAuthRevision?: string;
   providerConfigFingerprint?: string;
 }): string {
+  // Architectural correction: native MCP/ACP deployments bind deployment-level
+  // runtimeConfigFingerprint to the immutable artifact, schema, tool surface,
+  // deployment profile, and required qualification kinds. Ordinary model/provider
+  // config edits and absent/changed legacy WebUI browser auth MUST NOT invalidate
+  // deployment-level production acceptance.
+  const isLegacyWebUiProfile = input.deploymentProfile === "webui_supervised";
   const material = {
     buildId: input.buildId,
     contentSha256: input.contentSha256 ?? null,
@@ -83,13 +89,16 @@ export function computeRuntimeConfigFingerprint(input: {
     workspaceAppBuildId: input.workspaceAppBuildId ?? null,
     schemaVersion: input.schemaVersion,
     deploymentProfile: input.deploymentProfile ?? null,
-    webuiProvider: input.webuiProvider ?? null,
-    webuiSettlementMode: input.webuiSettlementMode ?? null,
-    defaultConversationMode: input.defaultConversationMode ?? null,
-    configuredProfileId: input.configuredProfileId ?? null,
     requiredKinds: [...input.requiredKinds].sort(),
-    browserAuthRevision: input.browserAuthRevision ?? null,
-    providerConfigFingerprint: input.providerConfigFingerprint ?? null,
+    ...(isLegacyWebUiProfile
+      ? {
+          webuiProvider: input.webuiProvider ?? null,
+          webuiSettlementMode: input.webuiSettlementMode ?? null,
+          defaultConversationMode: input.defaultConversationMode ?? null,
+          configuredProfileId: input.configuredProfileId ?? null,
+          browserAuthRevision: input.browserAuthRevision ?? null,
+        }
+      : {}),
   };
   return createHash("sha256").update(canonicalJson(material)).digest("hex");
 }

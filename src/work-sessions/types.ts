@@ -26,7 +26,17 @@ export type WorkSessionStatus =
   | "failed_protocol";
 
 export type SubmissionVerdict = "approve" | "changes_requested" | "reject";
-export type CompletionPolicy = "agent_completion" | "webui_approval_required";
+/**
+ * Transport-independent completion policy.
+ * - `reviewer_approval_required`: canonical policy requiring authenticated reviewer approval.
+ * - `webui_approval_required`: legacy alias with identical reviewer-approval semantics.
+ * - `agent_completion`: worker may complete without reviewer approval.
+ */
+export type CompletionPolicy = "agent_completion" | "reviewer_approval_required" | "webui_approval_required";
+
+export function requiresReviewerApproval(policy: string | null | undefined): boolean {
+  return policy === "reviewer_approval_required" || policy === "webui_approval_required";
+}
 export type WorkflowMode = "direct" | "kontrol_enforced";
 export type WorkSessionTaskKind = "audit" | "implementation" | "general";
 

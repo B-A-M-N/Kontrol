@@ -450,7 +450,8 @@ async function runTests(): Promise<void> {
         effectiveProviderConfigFingerprint: "c".repeat(64),
       });
       assert.equal(okVerified, true);
-      // K-REV-064: Provider config drift detected independently of stored preflight
+      // Architectural correction (Req 7): ordinary model/provider config changes
+      // MUST NOT revoke deployment-level production acceptance of the artifact.
       const driftedProvider = verifyProductionAcceptanceForWindow({
         stateDir: accState,
         record: accWinState.record,
@@ -459,7 +460,7 @@ async function runTests(): Promise<void> {
         runtimeConfigFingerprint: runtimeFp,
         effectiveProviderConfigFingerprint: "d".repeat(64),
       });
-      assert.equal(driftedProvider, false, "K-REV-064: live provider config drift must invalidate acceptance until refreshed");
+      assert.equal(driftedProvider, true, "ordinary model/provider config change must not revoke deployment acceptance");
       const okEval = evaluateQualificationWindow({
         windowState: accWinState,
         activeBuildId: "e36350dacbe79991",

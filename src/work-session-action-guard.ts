@@ -1,4 +1,5 @@
 import type { WorkSessionManager } from "./work-sessions.js";
+import { requiresReviewerApproval } from "./work-sessions/types.js";
 
 /**
  * Action classes map concrete tools onto coarse categories so a reviewer can
@@ -172,7 +173,7 @@ export function authorizeWorkSessionAction(
   if (!boundedWriteDecision.allowed) return boundedWriteDecision;
 
   if (!actionClass) {
-    if (session.completionPolicy === "webui_approval_required") {
+    if (requiresReviewerApproval(session.completionPolicy)) {
       return {
         allowed: false,
         reason: `Tool ${input.tool} has no work-session action classification.`,
@@ -202,7 +203,7 @@ export function authorizeWorkSessionAction(
 
   const latestFeedback = session.latestFeedback;
   if (!latestFeedback) {
-    return session.completionPolicy === "webui_approval_required"
+    return requiresReviewerApproval(session.completionPolicy)
       ? { allowed: false, reason: `Work session is ${session.status} but has no reviewer feedback to authorize actions.` }
       : { allowed: true };
   }

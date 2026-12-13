@@ -106,7 +106,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier from open_workspace."),
         title: z.string().optional().describe("Optional title for this session."),
-        completionPolicy: z.enum(["agent_completion", "webui_approval_required"]).optional().describe("Completion policy. Use webui_approval_required for Ralph/WebUI-reviewed work."),
+        completionPolicy: z.enum(["agent_completion", "reviewer_approval_required", "webui_approval_required"]).optional().describe("Completion policy. Use reviewer_approval_required for reviewer-gated work (webui_approval_required is accepted as a legacy alias)."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: { sessionId: z.string(), status: z.string() },

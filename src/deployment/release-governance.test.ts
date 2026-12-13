@@ -994,8 +994,8 @@ try {
     assert.equal(postAcceptConfigDrift.allowed, false);
     assert.equal(postAcceptConfigDrift.posture, "pending_operator");
 
-    // K-REV-064: Changing live Hermes config.yaml revokes dispatch release immediately
-    // until targeted provider preflight + acceptance refresh run without reopening the window.
+    // Architectural correction (Req 7): Changing live Hermes config.yaml model/provider
+    // MUST NOT revoke deployment-level production acceptance or block ordinary dispatch.
     writeFileSync(acceptHermesConfigPath, "model:\n  provider: openrouter\n  default: recursive/flint-v1.1:free\n", "utf8");
     const driftedHermesConfigSha = createHash("sha256").update(readFileSync(acceptHermesConfigPath)).digest("hex");
     const postAcceptProviderDrift = checkQualificationWindowDispatchAdmission({
@@ -1005,9 +1005,10 @@ try {
       toolSurfaceVersion: toolSurface,
       isAutonomous: false,
     });
-    assert.equal(postAcceptProviderDrift.allowed, false);
-    assert.equal(postAcceptProviderDrift.posture, "pending_operator");
+    assert.equal(postAcceptProviderDrift.allowed, true, "ordinary model/provider change must not block accepted deployment");
+    assert.equal(postAcceptProviderDrift.posture, "accepted");
 
+    // Optional targeted preflight + acceptance refresh still succeeds without reopening the window.
     writeInferenceEvidence({
       stateDir: acceptState,
       buildId: candidateId,

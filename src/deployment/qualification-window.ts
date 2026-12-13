@@ -799,10 +799,9 @@ export function verifyProductionAcceptanceForWindow(input: {
       acceptance?.runtimeConfigFingerprint === input.runtimeConfigFingerprint
       && input.record.acceptedRuntimeConfigFingerprint === input.runtimeConfigFingerprint
     );
-  const providerConfigMatches =
-    !input.effectiveProviderConfigFingerprint
-    || !acceptance?.providerConfigFingerprint
-    || acceptance.providerConfigFingerprint === input.effectiveProviderConfigFingerprint;
+  // Architectural correction: ordinary model/provider config changes do NOT
+  // invalidate deployment-level production acceptance; they are surfaced as
+  // adapter-level provider readiness without revoking deployment dispatch.
   return Boolean(
     acceptance
     && acceptance.decision === "accepted"
@@ -810,8 +809,7 @@ export function verifyProductionAcceptanceForWindow(input: {
     && input.activeBuildId === input.record.candidateBuildId
     && (!input.activeContentSha256 || input.activeContentSha256 === input.record.candidateContentSha256)
     && (!acceptance.deploymentId || acceptance.deploymentId === input.record.deploymentId)
-    && runtimeFingerprintMatches
-    && providerConfigMatches,
+    && runtimeFingerprintMatches,
   );
 }
 

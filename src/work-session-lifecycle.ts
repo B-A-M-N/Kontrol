@@ -1,4 +1,6 @@
-export type WorkSessionCompletionPolicy = "agent_completion" | "webui_approval_required";
+import { requiresReviewerApproval, type CompletionPolicy } from "./work-sessions/types.js";
+
+export type WorkSessionCompletionPolicy = CompletionPolicy;
 
 export interface WorkSessionTerminalOutcome {
   terminal: true;
@@ -38,7 +40,7 @@ export function workSessionTerminalOutcome(
 ): WorkSessionTerminalOutcome | undefined {
   if (!eventType) return undefined;
   if (eventType === "agent.run.completed" || eventType === "work_session.completed") {
-    return completionPolicy === "webui_approval_required"
+    return requiresReviewerApproval(completionPolicy)
       ? undefined
       : { terminal: true, successful: true, status: "completed" };
   }
@@ -76,7 +78,7 @@ export function workSessionTerminalOutcomeFromStatus(
   if (status === "failed_protocol") return { terminal: true, successful: false, status: "failed_protocol" };
   if (status === "failed") return { terminal: true, successful: false, status: "failed" };
   if (status === "completed") {
-    return completionPolicy === "webui_approval_required"
+    return requiresReviewerApproval(completionPolicy)
       ? undefined
       : { terminal: true, successful: true, status: "completed" };
   }

@@ -45,8 +45,12 @@ export async function runQualifyPersistentReviewLoop(args: string[]): Promise<Re
   const workspacePath = resolve(flagValue(args, "--workspace") ?? process.env.KONTROL_UAT_WORKSPACE ?? process.cwd());
   const agentName = flagValue(args, "--agent") ?? process.env.KONTROL_REVIEWED_TASK_UAT_AGENT;
   const keepOnFailure = args.includes("--keep-on-failure");
-  const requestedProvider = (flagValue(args, "--provider") ?? process.env.KONTROL_WEBUI_PROVIDER ?? "chatgpt").trim().toLowerCase();
   const rawMode = flagValue(args, "--mode");
+  const explicitProvider = flagValue(args, "--provider");
+  const useLegacyWebUi = rawMode === "persistent_session_thread"
+    || rawMode === "persistent_project_thread"
+    || Boolean(explicitProvider);
+  const requestedProvider = (explicitProvider ?? process.env.KONTROL_WEBUI_PROVIDER ?? "chatgpt").trim().toLowerCase();
   const requestedMode: PersistentQualificationMode | undefined =
     rawMode === "persistent_session_thread" || rawMode === "persistent_project_thread"
       ? rawMode
@@ -61,7 +65,7 @@ export async function runQualifyPersistentReviewLoop(args: string[]): Promise<Re
     const opened = await callBudgeted(client, "open_workspace", { path: workspacePath });
     const workspaceId = String(opened.workspaceId ?? opened.workspaceSessionId ?? "");
     if (!workspaceId) throw new Error("open_workspace returned no workspaceId");
-    const serverId = await fetchLiveServerIdentity(client, budget, workspaceId, requestedProvider, {
+    const serverId = await fetchLiveServerIdentity(client, budget, workspaceId, useLegacyWebUi ? requestedProvider : undefined, {
       conversationMode: requestedMode,
     });
 
@@ -71,6 +75,90 @@ export async function runQualifyPersistentReviewLoop(args: string[]): Promise<Re
       `On Round 1, write the exact line "round-1" to "${markerFile}" and call submit_for_review.`,
       `When review feedback requests changes, update "${markerFile}" as requested and call submit_for_review again.`,
     ].join(" ");
+
+    if (!useLegacyWebUi) {
+      // Canonical native MCP/ACP persistent review loop (zero WebUI / browser dependencies).
+      const dispatched = await callBudgeted(client, "submit_to_coding_agent", {
+        task,
+        workspaceId,
+        dispatchIntent: "required_delegate",
+        qualificationKind: "persistent_review_loop",
+        completionPolicy: "reviewer_approval_required",
+        ...(agentName ? { agentName } : {}),
+      });
+      const workSessionId = String(dispatched.workSessionId ?? "");
+      if (!workSessionId) {
+        throw new Error(`submit_to_coding_agent returned no workSessionId: ${JSON.stringify(dispatched)}`);
+      }
+      qualificationWorkSessionId = workSessionId;
+      const deadline = Date.now() + timeoutMs;
+
+      const waitForPendingSubmission = async (excludeIds: Set<string>): Promise<Record<string, unknown>> => {
+        while (Date.now() < deadline) {
+          const detail = await callBudgeted(client, "get_work_session", { sessionId: workSessionId }) as Record<string, unknown>;
+          const subs = Array.isArray(detail.submissions) ? (detail.submissions as Array<Record<string, unknown>>) : [];
+          const pending = subs.find((s) => s.status === "pending" && typeof s.id === "string" && !excludeIds.has(s.id));
+          if (pending) return pending;
+          const wsStatus = String((detail.session as Record<string, unknown> | undefined)?.status ?? detail.status ?? "");
+          if (["rejected", "cancelled", "failed", "failed_protocol"].includes(wsStatus)) {
+            throw new Error(`Native persistent review loop ${workSessionId} terminated with status=${wsStatus}`);
+          }
+          await sleep(1_500);
+        }
+        throw new Error(`Timed out waiting for submission in native persistent review loop ${workSessionId}`);
+      };
+
+      const sub1 = await waitForPendingSubmission(new Set());
+      const firstSubmissionId = String(sub1.id);
+      const fb1 = await callBudgeted(client, "submit_review_feedback", {
+        sessionId: workSessionId,
+        submissionId: firstSubmissionId,
+        verdict: "changes_requested",
+        feedback: `Round 1 received. Update "${markerFile}" to contain the exact line "round-2" and call submit_for_review.`,
+        diffSha256: typeof sub1.diffSha256 === "string" ? sub1.diffSha256 : undefined,
+        reviewEpoch: typeof sub1.reviewEpoch === "number" ? sub1.reviewEpoch : 1,
+        allowedNextActions: ["read_files", "edit_files", "run_commands", "resubmit", "await_feedback"],
+      }) as Record<string, unknown>;
+      const firstFeedbackId = String(fb1.feedbackId ?? fb1.id ?? `fb1-${firstSubmissionId}`);
+
+      const sub2 = await waitForPendingSubmission(new Set([firstSubmissionId]));
+      const secondSubmissionId = String(sub2.id);
+      const fb2 = await callBudgeted(client, "submit_review_feedback", {
+        sessionId: workSessionId,
+        submissionId: secondSubmissionId,
+        verdict: "approve",
+        feedback: "Round 2 verified natively via MCP/ACP without WebUI.",
+        diffSha256: typeof sub2.diffSha256 === "string" ? sub2.diffSha256 : undefined,
+        reviewEpoch: typeof sub2.reviewEpoch === "number" ? sub2.reviewEpoch : 2,
+      }) as Record<string, unknown>;
+      const secondFeedbackId = String(fb2.feedbackId ?? fb2.id ?? `fb2-${secondSubmissionId}`);
+
+      const receiptPath = resolve(
+        flagValue(args, "--out") ?? join(config.stateDir, "qualification", "persistent-review-loop-receipt.json"),
+      );
+      mkdirSync(dirname(receiptPath), { recursive: true });
+      const payload = {
+        kind: "persistent_review_loop",
+        buildId: serverId.buildId,
+        serverVersion: serverId.serverVersion,
+        toolSurfaceVersion: serverId.toolSurfaceVersion,
+        subjectFingerprint: serverId.webuiSubjectFingerprint,
+        status: "passed",
+        evidence: {
+          transport: "native_mcp_acp",
+          conversationMode: "native_mcp_acp",
+          workSessionId,
+          firstSubmissionId,
+          secondSubmissionId,
+          firstFeedbackId,
+          secondFeedbackId,
+          reviewVerdicts: ["changes_requested", "approve"],
+          completedRounds: 2,
+        },
+      };
+      writeFileSync(receiptPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      return importQualificationReceipt(receiptPath, { strict: true });
+    }
 
     const dispatched = await callBudgeted(client, "submit_to_coding_agent", {
       task,

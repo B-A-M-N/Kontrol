@@ -12,6 +12,7 @@ import type { EventStore } from "../../event-log.js";
 import type { ParticipantStore } from "../../participants/store.js";
 import type { DelegationBudget, ParticipantRecord, ParticipantTaskClaim } from "../../participants/types.js";
 import type { WorkSessionManager } from "../../work-sessions.js";
+import { requiresReviewerApproval, type CompletionPolicy } from "../../work-sessions/types.js";
 import type { BridgeConfig } from "../context.js";
 import {
   buildWorkSessionTaskContract,
@@ -41,7 +42,7 @@ export async function admitWorkSessionForDispatch(
   params: {
     input: DurableDispatchInput;
     workspaceSessionId: string;
-    effectiveCompletionPolicy: "agent_completion" | "webui_approval_required";
+    effectiveCompletionPolicy: CompletionPolicy;
     effectiveWorkflowMode?: "direct" | "kontrol_enforced";
     intentFingerprint: string;
     reviewRoutePlan?: PreparedReviewRoutePlan;
@@ -165,7 +166,7 @@ export async function admitWorkSessionForDispatch(
         const text = `Work session ${wsId} is ${existing.status}; dispatch requires a fresh undispatched session or an explicit changes_requested/resuming handoff.`;
         return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
       }
-      if (existing.completionPolicy !== "webui_approval_required") {
+      if (!requiresReviewerApproval(existing.completionPolicy)) {
         const text = `Work session ${wsId} does not use webui_approval_required; WebUI dispatch requires review.`;
         return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
       }
@@ -209,7 +210,7 @@ export interface AdmitCanonicalDelegatedWorkSessionInput {
   targetParticipant: ParticipantRecord;
   task: string;
   taskSha256: string;
-  completionPolicy: "agent_completion" | "webui_approval_required";
+  completionPolicy: CompletionPolicy;
   budget: DelegationBudget;
   childRuntimeMs: number;
   rootDeadlineAt: string;

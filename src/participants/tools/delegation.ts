@@ -37,7 +37,7 @@ export function registerParticipantDelegationTools(
         task: z.string().min(1),
         targetParticipantId: z.string().min(1),
         delegatingParticipantId: z.string().min(1).optional(),
-        completionPolicy: z.enum(["agent_completion", "webui_approval_required"]).optional(),
+        completionPolicy: z.enum(["agent_completion", "reviewer_approval_required", "webui_approval_required"]).optional(),
         baselineSnapshotKind: z.string().min(1).optional(),
         baselineSnapshotRef: z.string().min(1).optional(),
         clientMutationId: z.string().min(1).max(128).optional(),

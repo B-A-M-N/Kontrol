@@ -24,7 +24,8 @@ import { readFile, realpath, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { createServer } from "node:http";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { signWorkerToken, TOKEN_TTL_MS } from "./lib/acp-worker-token.mjs";
 import { clearAgentIdentity, identityHeaders, loadAgentIdentity, saveAgentIdentity } from "./lib/acp-agent-identity.mjs";
@@ -612,6 +613,7 @@ async function handleRunRequest(req, res, body) {
       workspaceLeaseNonce: body.workspace_lease_nonce,
       exp: Date.now() + TOKEN_TTL_MS,
     }, AGENT_SECRET);
+    prepareWorkerControlCredential(run);
   }
 
   const agentLaunch = buildAgentLaunch(run);
@@ -1026,6 +1028,14 @@ export function workerEnvironment(run, source = process.env) {
   for (const key of allowed) {
     if (source[key] !== undefined) env[key] = source[key];
   }
+  const localBin = join(homedir(), ".local", "bin");
+  const pathParts = (env.PATH || "/usr/local/bin:/usr/bin:/bin").split(":").filter(Boolean);
+  if (existsSync(localBin) && !pathParts.includes(localBin)) {
+    pathParts.unshift(localBin);
+  }
+  env.PATH = pathParts.join(":");
+  const kontrolCli = join(localBin, "kontrol");
+  if (existsSync(kontrolCli)) env.KONTROL_CLI_BIN = kontrolCli;
   env.NO_COLOR = "1";
   env.TERM = "dumb";
   env.KONTROL_WORKSPACE_SESSION_ID = run.workspaceSessionId || "";
@@ -1034,7 +1044,50 @@ export function workerEnvironment(run, source = process.env) {
   if (run.continuationId) env.KONTROL_CONTINUATION_ID = run.continuationId;
   if (run.workspaceLeaseNonce) env.KONTROL_WORKSPACE_LEASE_NONCE = run.workspaceLeaseNonce;
   if (run.workerToken) env.KONTROL_WORKER_TOKEN = run.workerToken;
+  if (run.workerControlFile) {
+    env.KONTROL_WORKER_CONTROL_FILE = run.workerControlFile;
+    env.KONTROL_MCP_URL = process.env.KONTROL_MCP_URL || `${KONTROL_BASE_URL}/mcp`;
+  }
   return env;
+}
+
+function prepareWorkerControlCredential(run) {
+  if (!run?.workSessionId || !run.devRunId || !run.workspaceLeaseNonce || !run.agentId) return undefined;
+  const attemptNumber = Number.isSafeInteger(run.attemptNumber) && run.attemptNumber > 0 ? run.attemptNumber : 1;
+  const token = signWorkerToken({
+    role: "worker",
+    workSessionId: run.workSessionId,
+    workspaceSessionId: run.workspaceSessionId ?? "",
+    workspaceLeaseNonce: run.workspaceLeaseNonce,
+    runId: run.devRunId,
+    exp: Date.now() + TOKEN_TTL_MS,
+    workerControl: {
+      kind: "acp",
+      bindingId: `${run.devRunId}:${attemptNumber}`,
+      runId: run.devRunId,
+      attemptNumber,
+      agentId: run.agentId,
+    },
+  }, AGENT_SECRET);
+  const safeRunId = String(run.devRunId).replace(/[^A-Za-z0-9._-]/g, "_");
+  const nonce = randomUUID().replace(/-/g, "").slice(0, 12);
+  const stateRoot = resolve(process.env.KONTROL_STATE_DIR || join(homedir(), ".local", "state", "kontrol"));
+  const dir = join(stateRoot, "worker-control", safeRunId, `${attemptNumber}-${nonce}`);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const credPath = join(dir, "credential");
+  writeFileSync(credPath, token, { mode: 0o600 });
+  chmodSync(credPath, 0o600);
+  run.workerControlDir = dir;
+  run.workerControlFile = credPath;
+  return credPath;
+}
+
+function cleanupWorkerControlCredential(run) {
+  if (!run?.workerControlDir) return;
+  try { rmSync(run.workerControlDir, { recursive: true, force: true }); } catch {}
+  run.workerControlDir = undefined;
+  run.workerControlFile = undefined;
 }
 
 function writeJson(res, status, body) {
@@ -1168,6 +1221,7 @@ async function finalizeRun(run, status, error, details) {
   // by CRUSH, and bounds request pressure on Kontrol.
   await run.sendChain;
   await reportEvent(run, status, error, details);
+  cleanupWorkerControlCredential(run);
 }
 
 /**

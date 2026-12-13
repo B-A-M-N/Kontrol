@@ -190,7 +190,7 @@ export async function dispatchAgentTask(
     workspaceSessionId: string;
     workSessionId: string;
     agentName?: string;
-    completionPolicy?: "agent_completion" | "webui_approval_required";
+    completionPolicy?: "agent_completion" | "reviewer_approval_required" | "webui_approval_required";
     appendSessionInstructions?: boolean;
     clientMutationId?: string;
   },
