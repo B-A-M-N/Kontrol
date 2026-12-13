@@ -250,7 +250,7 @@ try {
   {
     const wsFresh = workSessions.create({ workspaceSessionId: "ws_qual", submittedBy: "webui", title: "fresh-messages", workflowMode: "kontrol_enforced" });
     assert.equal(wsFresh.workflowMode, "kontrol_enforced");
-    assert.equal(wsFresh.completionPolicy, "webui_approval_required", "kontrol_enforced forces webui_approval_required");
+    assert.equal(wsFresh.completionPolicy, "reviewer_approval_required", "kontrol_enforced forces reviewer_approval_required");
 
     const route = reviewRoutes.configure({
       workSessionId: wsFresh.id, ownerPrincipalId: "owner", ownerContextId: "ctx-owner",

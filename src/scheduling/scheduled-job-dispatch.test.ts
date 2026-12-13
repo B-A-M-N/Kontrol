@@ -165,7 +165,7 @@ try {
       const created = scheduledSessionCreateInputs[0];
       assert.ok(created, "the dispatch created its work session with a recorded input");
       assert.equal(created.taskKind, "audit");
-      assert.equal(created.completionPolicy, "webui_approval_required");
+      assert.equal(created.completionPolicy, "reviewer_approval_required");
       assert.equal(created.taskContract?.taskKind, "audit");
       assert.equal(created.taskContract?.requireCompleteReport, true);
       assert.ok((created.taskContract?.requiredComponents ?? []).length > 0, "the audit contract carries required areas");
