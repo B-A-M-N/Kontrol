@@ -13,7 +13,7 @@ export type ReadinessCheck = {
   ok: boolean;
   detail?: string;
   agents?: unknown[];
-  profile?: "workspace_only" | "acp_enabled" | "webui_supervised";
+  profile?: "workspace_only" | "acp_enabled" | "native_orchestration" | "webui_supervised";
   signals?: {
     coreReady: boolean;
     tunnelReady: boolean;
@@ -222,14 +222,20 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
       alive: Boolean(found?.alive),
     };
   }));
-  const deploymentProfile: "workspace_only" | "acp_enabled" | "webui_supervised" =
+  const deploymentProfile: "workspace_only" | "acp_enabled" | "native_orchestration" | "webui_supervised" =
     config.deploymentProfile === "webui_supervised"
       ? "webui_supervised"
-      : configuredAgents.length > 0 || config.deploymentProfile === "acp_enabled"
-        ? "acp_enabled"
-        : "workspace_only";
+      : config.deploymentProfile === "native_orchestration"
+        ? "native_orchestration"
+        : configuredAgents.length > 0 || config.deploymentProfile === "acp_enabled"
+          ? "acp_enabled"
+          : "workspace_only";
   const allAgentsHealthy = agentResults.every((agent) => agent.healthy);
-  const agentsOk = (deploymentProfile === "acp_enabled" || deploymentProfile === "webui_supervised")
+  const requiresWorkerAgents =
+    deploymentProfile === "native_orchestration"
+    || deploymentProfile === "acp_enabled"
+    || deploymentProfile === "webui_supervised";
+  const agentsOk = requiresWorkerAgents
     ? configuredAgents.length > 0 && allAgentsHealthy
     : allAgentsHealthy;
   const anyRegistered = registeredAgents.some((agent) => agent.role === "agent" && agent.alive);
@@ -309,7 +315,7 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
       ? (deploymentProfile === "webui_supervised" && !webuiSupervisorTransportReady
         ? "WebUI supervised transport not ready (requires authenticated browser profile, project adapter, and webui reviewer credential)"
         : "required agents checked")
-      : (deploymentProfile === "acp_enabled" || deploymentProfile === "webui_supervised")
+      : requiresWorkerAgents
         ? `ACP unavailable: ${deploymentProfile} profile has no workers configured`
         : "ACP unavailable: no workers configured",
     agents: agentResults,

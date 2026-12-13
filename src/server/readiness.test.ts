@@ -105,4 +105,51 @@ assert.equal(readinessStatus, 503);
 assert.deepEqual((readinessBody as { checks: { agents: unknown } }).checks.agents, { ok: false },
   "unauthenticated readiness remains boolean-only and withholds probe details");
 
+// K-REV-073: native_orchestration preserves its profile in readiness reporting,
+// requires healthy workers, fails closed when workers are missing or degraded,
+// and succeeds with zero browser/WebUI infrastructure.
+const nativeMissingWorkers = await readinessChecks({
+  ...deps,
+  config: { ...config, deploymentProfile: "native_orchestration", acpKnownAgents: [] } as unknown as ServerConfig,
+  listAgents: () => [],
+  inspectWebUiTransportReadiness: () => ({
+    browserControllerAvailable: false,
+    projectAdapterAvailable: false,
+    defaultBrowserProfileConfigured: false,
+    defaultBrowserProfileExists: false,
+    defaultBrowserProfileAuthState: undefined,
+    toolSurfaceAssurance: "unknown",
+  }),
+}, {} as Request, true);
+assert.equal(nativeMissingWorkers.agents?.profile, "native_orchestration", "native_orchestration profile must be preserved even with 0 workers");
+assert.equal(nativeMissingWorkers.agents?.ok, false, "native_orchestration must fail readiness when no workers are configured");
+assert.match(String(nativeMissingWorkers.agents?.detail ?? ""), /native_orchestration profile has no workers configured/);
+
+const nativeHealthyNoBrowser = await readinessChecks({
+  ...deps,
+  config: { ...config, deploymentProfile: "native_orchestration" } as unknown as ServerConfig,
+  probeAgentDispatchability: async () => ({
+    dispatchable: true,
+    checkedAt: "2026-12-13T00:00:00.000Z",
+  }),
+  inspectWebUiTransportReadiness: () => ({
+    browserControllerAvailable: false,
+    projectAdapterAvailable: false,
+    defaultBrowserProfileConfigured: false,
+    defaultBrowserProfileExists: false,
+    defaultBrowserProfileAuthState: undefined,
+    toolSurfaceAssurance: "unknown",
+  }),
+}, {} as Request, true);
+assert.equal(nativeHealthyNoBrowser.agents?.profile, "native_orchestration");
+assert.equal(nativeHealthyNoBrowser.agents?.ok, true, "native_orchestration must be ready with healthy workers and absent browser infrastructure");
+
+const nativeDegradedWorker = await readinessChecks({
+  ...deps,
+  config: { ...config, deploymentProfile: "native_orchestration" } as unknown as ServerConfig,
+  probeAgentDispatchability: async () => failedProbe,
+}, {} as Request, true);
+assert.equal(nativeDegradedWorker.agents?.profile, "native_orchestration");
+assert.equal(nativeDegradedWorker.agents?.ok, false, "native_orchestration must fail readiness when a required worker is degraded");
+
 console.log("readiness.test.ts: all assertions passed");
