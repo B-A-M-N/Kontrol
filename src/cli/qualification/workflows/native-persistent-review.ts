@@ -7,12 +7,14 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Client } from "@modelcontextprotocol/client";
-import { flagValue, sleep, type createBudgetedMcpCaller } from "../context.js";
+import { claimPendingReviewHandoffIfPresent, flagValue, sleep, type createBudgetedMcpCaller } from "../context.js";
+import type { QualificationRunBudget } from "../deadline-policy.js";
 import { importQualificationReceipt } from "../receipt-import.js";
 import { deriveNativePersistentReviewSubjectFingerprint } from "../../../qualification/runtime-qualification.js";
 
 export interface NativePersistentReviewContext {
   client: Client;
+  budget: QualificationRunBudget;
   callBudgeted: ReturnType<typeof createBudgetedMcpCaller>;
   stateDir: string;
   workspaceId: string;
@@ -49,11 +51,17 @@ export async function runNativePersistentReviewLoop(
 
   const waitForPendingSubmission = async (excludeIds: Set<string>): Promise<Record<string, unknown>> => {
     while (Date.now() < deadline) {
-      const detail = await ctx.callBudgeted(ctx.client, "get_work_session", { sessionId: workSessionId }) as Record<string, unknown>;
-      const subs = Array.isArray(detail.submissions) ? (detail.submissions as Array<Record<string, unknown>>) : [];
-      const pending = subs.find((s) => s.status === "pending" && typeof s.id === "string" && !excludeIds.has(s.id));
-      if (pending) return pending;
-      const wsStatus = String((detail.session as Record<string, unknown> | undefined)?.status ?? detail.status ?? "");
+      const snap = await ctx.callBudgeted(ctx.client, "get_work_session_snapshot", { sessionId: workSessionId }) as Record<string, unknown>;
+      const latest = (snap.latestSubmission ?? snap.submission) as Record<string, unknown> | undefined;
+      const latestId = typeof latest?.submissionId === "string"
+        ? latest.submissionId
+        : typeof latest?.id === "string"
+          ? latest.id
+          : undefined;
+      if (latest && latest.status === "pending" && latestId && !excludeIds.has(latestId)) {
+        return { ...latest, id: latestId };
+      }
+      const wsStatus = String((snap.workSession as Record<string, unknown> | undefined)?.status ?? snap.status ?? "");
       if (["rejected", "cancelled", "failed", "failed_protocol"].includes(wsStatus)) {
         throw new Error(`Native persistent review loop ${workSessionId} terminated with status=${wsStatus}`);
       }
@@ -64,26 +72,30 @@ export async function runNativePersistentReviewLoop(
 
   const sub1 = await waitForPendingSubmission(new Set());
   const firstSubmissionId = String(sub1.id);
+  const firstEpoch = typeof sub1.reviewEpoch === "number" ? sub1.reviewEpoch : 1;
+  await claimPendingReviewHandoffIfPresent(ctx.client, ctx.stateDir, workSessionId, firstSubmissionId, firstEpoch, ctx.budget, undefined);
   const fb1 = await ctx.callBudgeted(ctx.client, "provide_review_feedback", {
     sessionId: workSessionId,
     submissionId: firstSubmissionId,
     verdict: "changes_requested",
     comments: `Round 1 received. Update "${ctx.markerFile}" to contain the exact line "round-2" and finish the turn so Kontrol captures submission #2.`,
     diffSha256: typeof sub1.diffSha256 === "string" ? sub1.diffSha256 : undefined,
-    reviewEpoch: typeof sub1.reviewEpoch === "number" ? sub1.reviewEpoch : 1,
+    reviewEpoch: firstEpoch,
     allowedNextActions: ["read_files", "edit_files", "run_commands", "resubmit", "await_feedback"],
   }) as Record<string, unknown>;
   const firstFeedbackId = String(fb1.feedbackId ?? fb1.id ?? `fb1-${firstSubmissionId}`);
 
   const sub2 = await waitForPendingSubmission(new Set([firstSubmissionId]));
   const secondSubmissionId = String(sub2.id);
+  const secondEpoch = typeof sub2.reviewEpoch === "number" ? sub2.reviewEpoch : 2;
+  await claimPendingReviewHandoffIfPresent(ctx.client, ctx.stateDir, workSessionId, secondSubmissionId, secondEpoch, ctx.budget, undefined);
   const fb2 = await ctx.callBudgeted(ctx.client, "provide_review_feedback", {
     sessionId: workSessionId,
     submissionId: secondSubmissionId,
     verdict: "approve",
     comments: "Round 2 verified natively via MCP/ACP without WebUI.",
     diffSha256: typeof sub2.diffSha256 === "string" ? sub2.diffSha256 : undefined,
-    reviewEpoch: typeof sub2.reviewEpoch === "number" ? sub2.reviewEpoch : 2,
+    reviewEpoch: secondEpoch,
   }) as Record<string, unknown>;
   const secondFeedbackId = String(fb2.feedbackId ?? fb2.id ?? `fb2-${secondSubmissionId}`);
 

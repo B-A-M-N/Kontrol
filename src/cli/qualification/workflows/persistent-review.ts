@@ -80,6 +80,7 @@ export async function runQualifyPersistentReviewLoop(args: string[]): Promise<Re
     if (!useLegacyWebUi) {
       return await runNativePersistentReviewLoop({
         client,
+        budget,
         callBudgeted,
         stateDir: config.stateDir,
         workspaceId,

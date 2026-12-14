@@ -17,7 +17,8 @@ import { createQualificationRunBudget } from "./qualification/deadline-policy.js
 import { observeDurableFenceEvent } from "./qualification/workflows/cancellation.js";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { deriveAgentSubjectFingerprint } from "../qualification/runtime-qualification.js";
+import { deriveAgentSubjectFingerprint, deriveNativePersistentReviewSubjectFingerprint } from "../qualification/runtime-qualification.js";
+import { runNativePersistentReviewLoop } from "./qualification/workflows/native-persistent-review.js";
 import { openDatabase } from "../db/client.js";
 import { createWorkSessionManager } from "../work-sessions.js";
 import { SqliteWorkspaceStore } from "../workspace-store.js";
@@ -426,6 +427,96 @@ try {
     "receipt matching must refuse an empty local-surface fallback",
   );
   db.close();
+}
+
+// K-REV-074: native persistent-review workflow must poll get_work_session_snapshot
+// with { sessionId } (never get_work_session or { workSessionId }), use canonical
+// reviewer_approval_required policy, and emit a receipt matching the canonical
+// native_mcp_acp subject fingerprint.
+{
+  const stateDir = mkdtempSync(join(tmpdir(), "krev074-native-prl-"));
+  const previousEnv = { ...process.env };
+  process.env.KONTROL_STATE_DIR = stateDir;
+  process.env.KONTROL_ALLOWED_ROOTS = stateDir;
+  process.env.KONTROL_AUTH_MODE = "tunnel";
+  process.env.KONTROL_POLICY_MODE = "allow";
+  try {
+    const db = openDatabase(stateDir);
+    db.close();
+    const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    let snapshotPollCount = 0;
+    const budget = createQualificationRunBudget({
+      admissionMs: 5_000, executionMs: 10_000, inactivityMs: 5_000,
+      reviewMs: 5_000, cancellationMs: 5_000, cleanupMs: 1_000, absoluteDeadlineMs: 10_000,
+    });
+    const callBudgeted = (async (_client: unknown, name: string, args: Record<string, unknown>) => {
+      calls.push({ name, args });
+      if (name === "submit_to_coding_agent") {
+        assert.equal(args.completionPolicy, "reviewer_approval_required");
+        assert.equal(args.qualificationKind, "persistent_review_loop");
+        return { workSessionId: "wsess_native_prl_1" };
+      }
+      if (name === "get_work_session_snapshot") {
+        assert.equal(args.sessionId, "wsess_native_prl_1", "must pass sessionId, not workSessionId");
+        assert.equal("workSessionId" in args, false);
+        snapshotPollCount += 1;
+        if (snapshotPollCount === 1) {
+          return {
+            workSession: { status: "awaiting_review" },
+            latestSubmission: { submissionId: "wssub_1", status: "pending", reviewEpoch: 1, diffSha256: "sha1" },
+          };
+        }
+        return {
+          workSession: { status: "awaiting_review" },
+          latestSubmission: { submissionId: "wssub_2", status: "pending", reviewEpoch: 2, diffSha256: "sha2" },
+        };
+      }
+      if (name === "provide_review_feedback") {
+        assert.equal(args.sessionId, "wsess_native_prl_1");
+        return { feedbackId: `fb_${String(args.submissionId)}` };
+      }
+      throw new Error(`Unexpected tool call: ${name}`);
+    }) as unknown as ReturnType<typeof createBudgetedMcpCaller>;
+    const mockClient = {
+      async callTool() {
+        return { content: [{ type: "text", text: JSON.stringify({ handoffs: [] }) }] };
+      },
+    } as never;
+    const created: string[] = [];
+    const receipt = await runNativePersistentReviewLoop({
+      client: mockClient,
+      budget,
+      callBudgeted,
+      stateDir,
+      workspaceId: "ws_test",
+      markerFile: ".kontrol-qualify-loop.txt",
+      task: "Write round-1",
+      agentName: "cli-coding-agent",
+      timeoutMs: 5_000,
+      args: [],
+      serverId: {
+        buildId: "build-krev074",
+        serverVersion: "1.0.4",
+        toolSurfaceVersion: "1.0.4+deadbeef",
+      },
+      onWorkSessionCreated: (id) => created.push(id),
+    });
+    assert.deepEqual(created, ["wsess_native_prl_1"]);
+    assert.equal(calls.some((c) => c.name === "get_work_session"), false, "must never call get_work_session");
+    assert.equal(calls.filter((c) => c.name === "get_work_session_snapshot").length, 2);
+    assert.equal(calls.filter((c) => c.name === "provide_review_feedback").length, 2);
+    assert.equal(
+      receipt.subjectFingerprint,
+      deriveNativePersistentReviewSubjectFingerprint({
+        buildId: "build-krev074",
+        toolSurfaceVersion: "1.0.4+deadbeef",
+        transport: "native_mcp_acp",
+      }),
+    );
+  } finally {
+    process.env = previousEnv;
+    rmSync(stateDir, { recursive: true, force: true });
+  }
 }
 
 console.log("qualification.test.ts: all assertions passed");

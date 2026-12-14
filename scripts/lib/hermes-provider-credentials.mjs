@@ -28,6 +28,9 @@ export class ProviderCredentialUnavailableError extends Error {
 export const PROVIDER_CREDENTIAL_CONTRACTS = Object.freeze({
   "opencode-go": Object.freeze({ envVar: "OPENCODE_GO_API_KEY" }),
   "openrouter": Object.freeze({ envVar: "OPENROUTER_API_KEY" }),
+  "openai": Object.freeze({ envVar: "OPENAI_API_KEY" }),
+  "custom": Object.freeze({ envVar: "OPENAI_API_KEY" }),
+  "nvidia": Object.freeze({ envVar: "NVIDIA_API_KEY" }),
 });
 
 /** Providers whose authentication is delegated and require no environment credential. */

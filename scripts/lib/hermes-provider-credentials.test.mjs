@@ -92,6 +92,43 @@ try {
     credential: inspectProviderCredential({ provider: "openrouter", source: openrouterSource }),
   });
   assert.equal(openrouterOk.dispatchable, true, "openrouter provider with OPENROUTER_API_KEY must be dispatchable");
+  const nvidiaSource = createProviderCredentialSource({ env: { NVIDIA_API_KEY: "nvapi-test-123" }, operatorHermesHome: dir });
+  assert.equal(
+    buildWorkerReadiness({
+      transportReady: true,
+      runtimeReady: true,
+      credential: inspectProviderCredential({ provider: "nvidia", source: nvidiaSource }),
+    }).dispatchable,
+    true,
+    "nvidia provider with NVIDIA_API_KEY must be dispatchable",
+  );
+  assert.deepEqual(
+    resolveProviderCredentialEnvironment({ provider: "nvidia", executionMode: "interactive_native", source: nvidiaSource }),
+    { NVIDIA_API_KEY: "nvapi-test-123" },
+  );
+  assert.deepEqual(
+    resolveProviderCredentialEnvironment({ provider: "nvidia", executionMode: "read_only_no_network", source: nvidiaSource }),
+    {},
+  );
+  const openaiSource = createProviderCredentialSource({ env: { OPENAI_API_KEY: "sk-openai-test-123" }, operatorHermesHome: dir });
+  assert.equal(
+    buildWorkerReadiness({
+      transportReady: true,
+      runtimeReady: true,
+      credential: inspectProviderCredential({ provider: "openai", source: openaiSource }),
+    }).dispatchable,
+    true,
+    "openai provider with OPENAI_API_KEY must be dispatchable",
+  );
+  assert.equal(
+    buildWorkerReadiness({
+      transportReady: true,
+      runtimeReady: true,
+      credential: inspectProviderCredential({ provider: "custom", source: openaiSource }),
+    }).dispatchable,
+    true,
+    "custom provider with OPENAI_API_KEY must be dispatchable",
+  );
   assert.equal(buildWorkerReadiness({ transportReady: false, runtimeReady: true, credential: missing }).blockerCode, "transport_not_ready");
   console.log("hermes-provider-credentials.test.mjs: all assertions passed");
 } finally {
