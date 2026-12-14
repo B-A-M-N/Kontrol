@@ -14,22 +14,11 @@ import { inspectDatabase } from "../../../db/client.js";
 import { subjectFingerprint } from "../../../qualification/runtime-qualification.js";
 import { QualificationProgressReporter } from "../../qualification-progress.js";
 import {
-  createBudgetedMcpCaller,
-  claimPendingReviewHandoffIfPresent,
-  connectParticipantMcp,
-  connectReviewerMcp,
-  fetchLiveServerIdentity,
-  flagValue,
-  sleep,
+  createBudgetedMcpCaller, claimPendingReviewHandoffIfPresent, connectParticipantMcp,
+  connectReviewerMcp, fetchLiveServerIdentity, flagValue, sleep,
 } from "../context.js";
-import {
-  createReviewedTaskFixturePermissionContract,
-  prepareQualificationWorkspace,
-} from "../fixture-workspace.js";
-import {
-  processMatchingFixturePermissions,
-  type FixtureApprovedPermissionRecord,
-} from "../fixture-permission-authority.js";
+import { createReviewedTaskFixturePermissionContract, prepareQualificationWorkspace } from "../fixture-workspace.js";
+import { processMatchingFixturePermissions, type FixtureApprovedPermissionRecord } from "../fixture-permission-authority.js";
 import { createQualificationRunBudget, resolveQualificationDeadlinePolicy } from "../deadline-policy.js";
 import { cleanupQualificationWorkSession } from "../lifecycle.js";
 import { importQualificationReceipt } from "../receipt-import.js";
