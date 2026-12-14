@@ -6,6 +6,7 @@
  * federation protocol contract without claiming autonomous execution.
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Client } from "@modelcontextprotocol/client";
@@ -416,6 +417,12 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       });
     }
 
+    // Renew worker & reviewer participant heartbeats after real multi-round agent execution
+    // so the subsequent parent-to-descendant cancellation propagation delegation never hits
+    // a stale heartbeat lease.
+    await callBudgeted(workerClient, "participant_heartbeat", {});
+    await callBudgeted(reviewerClient, "participant_heartbeat", {});
+
     // Real PARENT-to-DESCENDANT cancellation propagation proof (Section 10 & F-014)!
     const cancelParentStart = await callBudgeted(operatorClient, "start_work_session", {
       workspaceId,
@@ -499,11 +506,9 @@ export async function runQualifyFederation(args: string[]): Promise<Record<strin
       };
     }
 
-    const fp = subjectFingerprint("multi_participant_federation", {
-      buildId: serverId.buildId,
-      toolSurfaceVersion: serverId.toolSurfaceVersion,
-      transport: "mcp_streamable_http",
-    });
+    const fp = createHash("sha256")
+      .update(JSON.stringify({ kind: "multi_participant_federation", buildId: serverId.buildId, protocolVersion: 1 }))
+      .digest("hex");
     const receiptPath = join(config.stateDir, "qualification", "federation-uat-receipt.json");
     mkdirSync(dirname(receiptPath), { recursive: true, mode: 0o700 });
     writeFileSync(receiptPath, `${JSON.stringify({

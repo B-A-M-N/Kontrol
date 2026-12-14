@@ -64,11 +64,11 @@ export async function runNativePersistentReviewLoop(
 
   const sub1 = await waitForPendingSubmission(new Set());
   const firstSubmissionId = String(sub1.id);
-  const fb1 = await ctx.callBudgeted(ctx.client, "submit_review_feedback", {
+  const fb1 = await ctx.callBudgeted(ctx.client, "provide_review_feedback", {
     sessionId: workSessionId,
     submissionId: firstSubmissionId,
     verdict: "changes_requested",
-    feedback: `Round 1 received. Update "${ctx.markerFile}" to contain the exact line "round-2" and call submit_for_review.`,
+    comments: `Round 1 received. Update "${ctx.markerFile}" to contain the exact line "round-2" and finish the turn so Kontrol captures submission #2.`,
     diffSha256: typeof sub1.diffSha256 === "string" ? sub1.diffSha256 : undefined,
     reviewEpoch: typeof sub1.reviewEpoch === "number" ? sub1.reviewEpoch : 1,
     allowedNextActions: ["read_files", "edit_files", "run_commands", "resubmit", "await_feedback"],
@@ -77,11 +77,11 @@ export async function runNativePersistentReviewLoop(
 
   const sub2 = await waitForPendingSubmission(new Set([firstSubmissionId]));
   const secondSubmissionId = String(sub2.id);
-  const fb2 = await ctx.callBudgeted(ctx.client, "submit_review_feedback", {
+  const fb2 = await ctx.callBudgeted(ctx.client, "provide_review_feedback", {
     sessionId: workSessionId,
     submissionId: secondSubmissionId,
     verdict: "approve",
-    feedback: "Round 2 verified natively via MCP/ACP without WebUI.",
+    comments: "Round 2 verified natively via MCP/ACP without WebUI.",
     diffSha256: typeof sub2.diffSha256 === "string" ? sub2.diffSha256 : undefined,
     reviewEpoch: typeof sub2.reviewEpoch === "number" ? sub2.reviewEpoch : 2,
   }) as Record<string, unknown>;

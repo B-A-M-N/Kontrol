@@ -80,8 +80,8 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
   const deadlinePolicy = resolveQualificationDeadlinePolicy(args);
   const budget = createQualificationRunBudget(deadlinePolicy);
   const callBudgeted = createBudgetedMcpCaller(budget);
-  const submissionAllowance = () => Math.min(deadlinePolicy.executionMs, budget.callTimeoutMs());
-  const settlementAllowance = () => Math.min(deadlinePolicy.reviewMs, budget.callTimeoutMs());
+  const submissionAllowance = () => Math.min(deadlinePolicy.executionMs, budget.remainingMs());
+  const settlementAllowance = () => Math.min(deadlinePolicy.reviewMs, budget.remainingMs());
   const { client, config } = await connectReviewerMcp(budget);
   let qualificationWorkSessionId: string | undefined;
   let primaryError: unknown;
@@ -208,7 +208,13 @@ export async function runQualifyReviewedTask(args: string[]): Promise<Record<str
     });
     const submission1 = first.sub;
     const exec1 = first.snap.execution as Record<string, unknown> | undefined;
-    if (!exec1 || typeof exec1 !== "object" || typeof exec1.agentId !== "string" || !exec1.providerConfigSha256) {
+    const isHermesAdapter = exec1?.adapter === "hermes" || exec1?.adapter === "hermes-native";
+    if (
+      !exec1
+      || typeof exec1 !== "object"
+      || typeof exec1.agentId !== "string"
+      || (isHermesAdapter ? !exec1.providerConfigSha256 : (!exec1.providerConfigSha256 && !exec1.executionIdentitySha256))
+    ) {
       throw new Error(`get_work_session_snapshot must return trusted execution identity (got ${JSON.stringify(exec1)})`);
     }
     if (expectedProvider && exec1.provider !== expectedProvider) {
