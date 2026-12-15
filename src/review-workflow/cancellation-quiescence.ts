@@ -45,8 +45,13 @@ export function hasActiveExternalParticipantExecution(db: DatabaseHandle, sessio
     ).get(sessionId) as { status?: string; uncertain?: number } | undefined;
     if (!claim) return false;
     return claim.uncertain === 1 || ACTIVE_PARTICIPANT_CLAIM_STATUSES.has(claim.status ?? "");
-  } catch {
-    return false;
+  } catch (err) {
+    // K-REV-079: Only pre-v145 schemas lacking `participant_task_claims` may
+    // treat participant state as absent. Real DB/inspection failures MUST fail
+    // closed and never silently establish execution quiescence.
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/no such table:\s*participant_task_claims/i.test(msg)) return false;
+    return true;
   }
 }
 

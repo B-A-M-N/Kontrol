@@ -11,8 +11,19 @@ import { captureMigrationBackup } from "./db/deployment-backup.js";
 import { acquireDeploymentLock, releaseDeploymentLock } from "./deployment-lock.js";
 import { readInstalledPort } from "./service.js";
 import { LATEST_SCHEMA_VERSION } from "./db/migrations.js";
-import { probeTunnelChannel, readServiceBuild, recoverTunnel, renderKontrolTargetUnit, renderServiceComponentUnit, renderUserServiceUnit, requireTunnelReviewerWiring, resolveUpgradeQualificationWindowKinds, runServiceCommand, servicePaths, waitForCoreReady, withTunnelReviewerAuth } from "./service.js";
+import { probeTunnelChannel, readServiceBuild, recoverTunnel, renderKontrolTargetUnit, renderServiceComponentUnit, renderUserServiceUnit, requireTunnelReviewerWiring, resolveUpgradeQualificationWindowKinds, runServiceCommand as rawRunServiceCommand, servicePaths, waitForCoreReady, withTunnelReviewerAuth } from "./service.js";
+import { detectKontrolServiceCgroup } from "./deployment/worker-launcher.js";
 import { writeKontrolAuth, writeKontrolConfig } from "./user-config.js";
+
+// K-REV-081: Simulated deployment fixtures must never consult the host's live
+// /proc/self/cgroup (which breaks when tests run inside kontrol-core.service).
+// Inject a hermetic non-service cgroup by default while letting explicit
+// cgroup-guard regressions override `readSelfCgroup`.
+const runServiceCommand: typeof rawRunServiceCommand = (args, env, dependencies) =>
+  rawRunServiceCommand(args, env, {
+    readSelfCgroup: () => "0::/test-fixture.scope",
+    ...dependencies,
+  });
 
 // Test isolation: fixtures must resolve credentials/config from the values
 // they set explicitly. Ambient KONTROL_* variables (e.g. a session inside a
@@ -1753,54 +1764,167 @@ try {
   }
 }
 
-// K-REV-077: post-upgrade qualification-window requirements must derive from
-// the authoritative deployment capability contract (all 7 native kinds for
-// native_orchestration, zero WebUI kinds).
+// K-REV-077 / K-REV-078: post-upgrade qualification-window requirements must
+// derive from the exact same effective configuration authority (`loadConfig` +
+// `normalizeQualificationContext` + `resolveContractRequiredQualificationKinds`)
+// consumed by the serving Kontrol instance.
 {
-  const nativeKinds = resolveUpgradeQualificationWindowKinds({
-    KONTROL_DEPLOYMENT_PROFILE: "native_orchestration",
-  });
-  assert.deepEqual(
-    [...nativeKinds].sort(),
-    [
-      "agent_message_round_trip",
-      "multi_participant_federation",
-      "native_surface_round_trip",
-      "persistent_review_loop",
-      "reviewed_task_real_agent",
-      "worker_cancellation",
-      "worker_handoff",
-    ],
-    "native_orchestration must derive all 7 native qualification kinds",
-  );
-  assert.equal(nativeKinds.includes("webui_round_trip"), false, "native_orchestration must not require webui_round_trip");
-  assert.equal(nativeKinds.includes("workspace_app_human_control"), false, "native_orchestration must not require workspace_app_human_control");
-
-  const workspaceOnlyKinds = resolveUpgradeQualificationWindowKinds({
-    KONTROL_DEPLOYMENT_PROFILE: "workspace_only",
-  });
-  assert.deepEqual(
-    [...workspaceOnlyKinds].sort(),
-    ["reviewed_task_real_agent", "worker_cancellation"],
-    "workspace_only derives the two baseline kinds",
-  );
-
-  const envFileDir = mkdtempSync(join(tmpdir(), "kontrol-krev077-"));
+  const isolatedRoot = mkdtempSync(join(tmpdir(), "kontrol-krev078-"));
   try {
-    const envFilePath = join(envFileDir, "environment");
-    writeFileSync(envFilePath, "KONTROL_DEPLOYMENT_PROFILE=native_orchestration\n", "utf8");
-    const fromEnvFile = resolveUpgradeQualificationWindowKinds({}, undefined, envFilePath);
-    assert.equal(fromEnvFile.length, 7, "envFile fallback must derive all 7 native kinds");
-    assert.equal(fromEnvFile.includes("webui_round_trip"), false);
-  } finally {
-    rmSync(envFileDir, { recursive: true, force: true });
-  }
+    const emptyConfigHome = join(isolatedRoot, "empty-xdg");
+    mkdirSync(emptyConfigHome, { recursive: true });
+    const baseFixtureEnv = { XDG_CONFIG_HOME: emptyConfigHome, HOME: isolatedRoot };
 
-  const explicitOverride = resolveUpgradeQualificationWindowKinds(
-    { KONTROL_DEPLOYMENT_PROFILE: "native_orchestration" },
-    ["worker_cancellation"],
-  );
-  assert.deepEqual(explicitOverride, ["worker_cancellation"], "explicit override is preserved");
+    // 1. Explicit native_orchestration -> all 7 native kinds, zero WebUI kinds
+    const nativeKinds = resolveUpgradeQualificationWindowKinds({
+      ...baseFixtureEnv,
+      KONTROL_DEPLOYMENT_PROFILE: "native_orchestration",
+    });
+    assert.deepEqual(
+      [...nativeKinds].sort(),
+      [
+        "agent_message_round_trip",
+        "multi_participant_federation",
+        "native_surface_round_trip",
+        "persistent_review_loop",
+        "reviewed_task_real_agent",
+        "worker_cancellation",
+        "worker_handoff",
+      ],
+      "native_orchestration must derive all 7 native qualification kinds",
+    );
+    assert.equal(nativeKinds.includes("webui_round_trip"), false, "native_orchestration must not require webui_round_trip");
+    assert.equal(nativeKinds.includes("workspace_app_human_control"), false, "native_orchestration must not require workspace_app_human_control");
+
+    // 2. Implicit native_orchestration when ACP agents are configured without an explicit profile
+    const implicitNative = resolveUpgradeQualificationWindowKinds({
+      ...baseFixtureEnv,
+      KONTROL_ACP_AGENTS: "cli-coding-agent=http://127.0.0.1:9877",
+    });
+    assert.equal(implicitNative.length, 7, "configured ACP agents without explicit profile must derive native_orchestration (7 kinds)");
+    assert.equal(implicitNative.includes("webui_round_trip"), false);
+
+    // 3. Explicit workspace_only -> 2 baseline kinds
+    const workspaceOnlyKinds = resolveUpgradeQualificationWindowKinds({
+      ...baseFixtureEnv,
+      KONTROL_DEPLOYMENT_PROFILE: "workspace_only",
+    });
+    assert.deepEqual(
+      [...workspaceOnlyKinds].sort(),
+      ["reviewed_task_real_agent", "worker_cancellation"],
+      "workspace_only derives the two baseline kinds",
+    );
+
+    // 4. Config-file capabilities (XDG_CONFIG_HOME/kontrol/config.json) are honored
+    const configHome = join(isolatedRoot, "cfg-xdg");
+    mkdirSync(configHome, { recursive: true });
+    writeKontrolConfig({ requiredCapabilities: ["worker-handoff", "participant-federation"] }, { XDG_CONFIG_HOME: configHome, HOME: configHome });
+    const fromConfigFile = resolveUpgradeQualificationWindowKinds({
+      XDG_CONFIG_HOME: configHome,
+      HOME: configHome,
+      KONTROL_DEPLOYMENT_PROFILE: "workspace_only",
+    });
+    assert.ok(fromConfigFile.includes("worker_handoff"), "config-file handoff capability must be included");
+    assert.ok(fromConfigFile.includes("multi_participant_federation"), "config-file federation capability must be included");
+
+    // 5. External reviewer round trip requirement flag is honored
+    const withExternal = resolveUpgradeQualificationWindowKinds({
+      ...baseFixtureEnv,
+      KONTROL_DEPLOYMENT_PROFILE: "native_orchestration",
+      KONTROL_REQUIRE_EXTERNAL_REVIEWER_ROUND_TRIP: "1",
+    });
+    assert.ok(withExternal.includes("external_reviewer_round_trip"), "KONTROL_REQUIRE_EXTERNAL_REVIEWER_ROUND_TRIP=1 must add external_reviewer_round_trip");
+
+    // 6. Service environmentFile fallback and caller-env precedence
+    const envFilePath = join(isolatedRoot, "environment");
+    writeFileSync(
+      envFilePath,
+      "KONTROL_DEPLOYMENT_PROFILE=native_orchestration\nKONTROL_REQUIRE_EXTERNAL_REVIEWER_ROUND_TRIP=1\n",
+      "utf8",
+    );
+    const fromEnvFile = resolveUpgradeQualificationWindowKinds(baseFixtureEnv, undefined, envFilePath);
+    assert.equal(fromEnvFile.length, 8, "envFile fallback must derive 7 native kinds + external_reviewer_round_trip");
+    const overriddenByCallerEnv = resolveUpgradeQualificationWindowKinds(
+      { ...baseFixtureEnv, KONTROL_DEPLOYMENT_PROFILE: "workspace_only", KONTROL_REQUIRE_EXTERNAL_REVIEWER_ROUND_TRIP: "0" },
+      undefined,
+      envFilePath,
+    );
+    assert.deepEqual(
+      [...overriddenByCallerEnv].sort(),
+      ["reviewed_task_real_agent", "worker_cancellation"],
+      "explicit caller env takes precedence over environmentFile",
+    );
+
+    // 7. Invalid deployment profile is rejected (parity with loadConfig)
+    assert.throws(
+      () => resolveUpgradeQualificationWindowKinds({ ...baseFixtureEnv, KONTROL_DEPLOYMENT_PROFILE: "not_a_profile" }),
+      /Invalid KONTROL_DEPLOYMENT_PROFILE/,
+      "invalid deployment profile must fail closed",
+    );
+
+    // 8. Explicit override may NOT silently subtract mandatory deployment requirements
+    assert.throws(
+      () => resolveUpgradeQualificationWindowKinds(
+        { ...baseFixtureEnv, KONTROL_DEPLOYMENT_PROFILE: "native_orchestration" },
+        ["worker_cancellation"],
+      ),
+      /Refusing explicit requiredQualificationKinds override that omits mandatory/,
+      "explicit override omitting mandatory kinds must be rejected",
+    );
+
+    // 9. Explicit superset override is allowed
+    const superset = resolveUpgradeQualificationWindowKinds(
+      { ...baseFixtureEnv, KONTROL_DEPLOYMENT_PROFILE: "workspace_only" },
+      ["reviewed_task_real_agent", "worker_cancellation", "worker_handoff"],
+    );
+    assert.deepEqual(
+      [...superset].sort(),
+      ["reviewed_task_real_agent", "worker_cancellation", "worker_handoff"],
+      "explicit superset override is permitted",
+    );
+  } finally {
+    rmSync(isolatedRoot, { recursive: true, force: true });
+  }
+}
+
+// K-REV-081: Verify production service-cgroup guard rejects inside-cgroup
+// synchronous upgrade and allows outside-cgroup execution.
+{
+  const cgroupRoot = mkdtempSync(join(tmpdir(), "kontrol-krev081-"));
+  try {
+    const cgEnv = {
+      ...ambientEnv,
+      XDG_CONFIG_HOME: join(cgroupRoot, "cfg"),
+      XDG_DATA_HOME: join(cgroupRoot, "data"),
+      KONTROL_STATE_DIR: join(cgroupRoot, "state"),
+      KONTROL_USER_SERVICE_NAME: "kontrol-core.service",
+    };
+    const cgPaths = servicePaths(cgEnv);
+    assert.equal(
+      detectKontrolServiceCgroup(cgPaths, {
+        readSelfCgroup: () => "0::/user.slice/user-1000.slice/user@1000.service/app.slice/kontrol-core.service",
+      }),
+      "kontrol-core.service",
+      "detects execution inside Kontrol systemd service cgroup",
+    );
+    assert.equal(
+      detectKontrolServiceCgroup(cgPaths, {
+        readSelfCgroup: () => "0::/test-fixture.scope",
+      }),
+      undefined,
+      "outside-cgroup execution is not flagged as inside service cgroup",
+    );
+    await assert.rejects(
+      () => rawRunServiceCommand(["upgrade"], cgEnv, {
+        requireSystemd: () => undefined,
+        readSelfCgroup: () => "0::/user.slice/user-1000.slice/user@1000.service/app.slice/kontrol-core.service",
+      }),
+      /Refusing synchronous `kontrol service upgrade` inside Kontrol systemd service cgroup/,
+      "synchronous upgrade inside service cgroup must still fail closed",
+    );
+  } finally {
+    rmSync(cgroupRoot, { recursive: true, force: true });
+  }
 }
 
 console.log("service.test.ts: all assertions passed");

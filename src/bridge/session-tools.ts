@@ -26,6 +26,7 @@ import { resolveQualificationContext } from "../qualification/qualification-cont
 import {
   classifyHistoricalWorkSessionRecovery,
   reconcileDeadHistoricalExecution,
+  reconcileHistoricalParticipantFence,
 } from "../work-sessions/historical-recovery.js";
 import { readBuildIdentity } from "../runtime-identity.js";
 import { mcpServerVersionFromBuildMeta } from "../mcp/tool-logging.js";
@@ -1234,8 +1235,12 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       description: "Explicitly abandon/archive a stale unowned historical work session, or reconcile dead historical execution ownership when the agent identity is gone and worker leases have expired. Never replays uncertain dispatches.",
       inputSchema: {
         sessionId: z.string().describe("Historical work session ID."),
-        action: z.enum(["abandon_archive", "reconcile_dead_execution"]).describe("Explicit operator disposition action."),
+        action: z.enum(["abandon_archive", "reconcile_dead_execution", "reconcile_historical_participant"]).describe("Explicit operator disposition action."),
         confirmNoLiveExecution: z.boolean().optional().describe("Required (true) for reconcile_dead_execution after verifying no live process remains."),
+        participantId: z.string().min(1).optional().describe("Required for reconcile_historical_participant: exact bound participant_id."),
+        cancellationIntentId: z.string().min(1).optional().describe("Required for reconcile_historical_participant when a cancellation intent exists."),
+        confirmParticipantExecutionAbsent: z.boolean().optional().describe("Required (true) for reconcile_historical_participant after independently establishing remote participant execution absence."),
+        absenceEvidence: z.string().min(12).max(1000).optional().describe("Required for reconcile_historical_participant: independent evidence of participant execution absence."),
         reason: z.string().min(4).max(500).describe("Operator audit reason for abandoning/archiving or reconciling the historical session."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
@@ -1244,18 +1249,71 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         previousDisposition: z.string(),
         status: z.string(),
         reconciledRunIds: z.array(z.string()).optional(),
+        partialReconciliation: z.boolean().optional(),
+        terminationReceiptId: z.string().optional(),
+        alreadyReconciled: z.boolean().optional(),
       },
       _meta: {},
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, action, confirmNoLiveExecution, reason }) => {
+    async ({
+      sessionId,
+      action,
+      confirmNoLiveExecution,
+      participantId,
+      cancellationIntentId,
+      confirmParticipantExecutionAbsent,
+      absenceEvidence,
+      reason,
+    }) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "resolve_historical_work_session");
       const access = requireWorkSessionMutation(config, sessionId);
       if (access) return access;
       if (!config.db) return { content: [{ type: "text" as const, text: "Database handle unavailable." }], isError: true };
       const report = classifyHistoricalWorkSessionRecovery(config.db, sessionId);
       if (!report) return { content: [{ type: "text" as const, text: `Work session ${sessionId} not found.` }], isError: true };
+      if (action === "reconcile_historical_participant") {
+        if (!participantId || !absenceEvidence) {
+          return {
+            content: [{ type: "text" as const, text: "reconcile_historical_participant requires participantId and absenceEvidence." }],
+            isError: true,
+          };
+        }
+        const reconciled = reconcileHistoricalParticipantFence({
+          database: config.db,
+          workSessionId: sessionId,
+          participantId,
+          cancellationIntentId,
+          confirmParticipantExecutionAbsent: confirmParticipantExecutionAbsent === true,
+          absenceEvidence,
+          reason,
+          operatorPrincipalId: config.principalId ?? "reviewer",
+        });
+        if (!reconciled.ok) {
+          return {
+            content: [{ type: "text" as const, text: reconciled.reason ?? `Refused to reconcile historical participant fence for ${sessionId}.` }],
+            isError: true,
+          };
+        }
+        config.reviewWorkflow.cancelSession({ sessionId, reason: `operator_reconciled_historical_participant: ${reason}` });
+        config.reviewWorkflow.finalizeCancellation({ sessionId, reason: `operator_reconciled_historical_participant: ${reason}` });
+        const finalStatus = config.workSessions.get(sessionId)?.status ?? "cancelled";
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Reconciled historical participant fence for ${sessionId} (status=${finalStatus}, receipt=${reconciled.terminationReceiptId ?? "n/a"}${reconciled.alreadyReconciled ? ", idempotent" : ""}).`,
+          }],
+          structuredContent: {
+            workSessionId: sessionId,
+            previousDisposition: report.disposition,
+            status: finalStatus,
+            partialReconciliation: finalStatus !== "cancelled",
+            ...(reconciled.terminationReceiptId ? { terminationReceiptId: reconciled.terminationReceiptId } : {}),
+            alreadyReconciled: Boolean(reconciled.alreadyReconciled),
+          },
+        };
+      }
       if (action === "reconcile_dead_execution") {
         const aliveAgentIds = new Set(config.agentRegistry.listAlive().map((agent) => agent.id));
         const reconciled = reconcileDeadHistoricalExecution({
@@ -1274,13 +1332,20 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         config.reviewWorkflow.cancelSession({ sessionId, reason: `operator_reconciled_dead_execution: ${reason}` });
         config.reviewWorkflow.finalizeCancellation({ sessionId, reason: `operator_reconciled_dead_execution: ${reason}` });
         const finalStatus = config.workSessions.get(sessionId)?.status ?? "cancelled";
+        const partial = Boolean(reconciled.partialReconciliation || finalStatus !== "cancelled");
         return {
-          content: [{ type: "text" as const, text: `Reconciled dead historical execution for ${sessionId} (${finalStatus}; ${reconciled.reconciledRunIds.length} run(s) marked cancelled).` }],
+          content: [{
+            type: "text" as const,
+            text: partial
+              ? `Partially reconciled dead ACP execution for ${sessionId} (${reconciled.reconciledRunIds.length} run(s) marked cancelled; session remains ${finalStatus} due to unresolved external participant fence).`
+              : `Reconciled dead historical execution for ${sessionId} (${finalStatus}; ${reconciled.reconciledRunIds.length} run(s) marked cancelled).`,
+          }],
           structuredContent: {
             workSessionId: sessionId,
             previousDisposition: report.disposition,
             status: finalStatus,
             reconciledRunIds: reconciled.reconciledRunIds,
+            partialReconciliation: partial,
           },
         };
       }

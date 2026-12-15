@@ -11,6 +11,7 @@
  *   - `abandon_or_archive`             : stale unowned non-terminal session safe to abandon/archive
  *   - `preserve_fence_requires_resolution`: ambiguous execution ownership / active lease fence
  */
+import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import {
@@ -21,6 +22,7 @@ import {
   workspaceLeases,
 } from "../db/schema.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
+import { ACTIVE_PARTICIPANT_CLAIM_STATUSES } from "../review-workflow/cancellation-quiescence.js";
 
 export type HistoricalWorkSessionDisposition =
   | "not_applicable"
@@ -29,6 +31,22 @@ export type HistoricalWorkSessionDisposition =
   | "checkpoint_evidence_unavailable"
   | "abandon_or_archive"
   | "preserve_fence_requires_resolution";
+
+export interface ParticipantFenceInspection {
+  present: boolean;
+  active: boolean;
+  inspectionError?: string;
+  participantId?: string;
+  claimStatus?: string;
+  uncertainTermination?: boolean;
+  leaseExpiresAt?: string | null;
+  assignmentId?: string | null;
+  executionGeneration?: number | null;
+  terminationReceiptId?: string | null;
+  cancellationIntentId?: string;
+  cancellationIntentStatus?: string;
+  legacyMissingAssignmentId?: boolean;
+}
 
 export interface HistoricalWorkSessionRecoveryReport {
   workSessionId: string;
@@ -45,7 +63,90 @@ export interface HistoricalWorkSessionRecoveryReport {
     latestRunId?: string;
     latestRunStatus?: string;
     activeLeaseOwnerWorkSessionId?: string;
+    participantFenceActive: boolean;
+    participantId?: string;
+    participantClaimStatus?: string;
+    participantUncertainTermination?: boolean;
+    participantLeaseExpiresAt?: string | null;
+    cancellationIntentId?: string;
+    cancellationIntentStatus?: string;
+    legacyMissingAssignmentId?: boolean;
+    participantInspectionError?: string;
   };
+}
+
+function inspectParticipantFence(
+  database: DatabaseHandle,
+  workSessionId: string,
+): ParticipantFenceInspection {
+  try {
+    const claim = database.sqlite.prepare(`
+      select participant_id as participantId,
+             status,
+             uncertain_termination as uncertainTermination,
+             lease_expires_at as leaseExpiresAt,
+             assignment_id as assignmentId,
+             execution_generation as executionGeneration,
+             termination_receipt_id as terminationReceiptId
+        from participant_task_claims
+       where work_session_id = ?
+       limit 1
+    `).get(workSessionId) as {
+      participantId: string;
+      status: string;
+      uncertainTermination: number;
+      leaseExpiresAt: string | null;
+      assignmentId: string | null;
+      executionGeneration: number | null;
+      terminationReceiptId: string | null;
+    } | undefined;
+
+    let intent: { id: string; status: string; assignmentId: string | null } | undefined;
+    try {
+      intent = database.sqlite.prepare(`
+        select id, status, assignment_id as assignmentId
+          from work_session_cancellation_intents
+         where target_work_session_id = ?
+         order by created_at desc
+         limit 1
+      `).get(workSessionId) as { id: string; status: string; assignmentId: string | null } | undefined;
+    } catch (intentErr) {
+      const msg = intentErr instanceof Error ? intentErr.message : String(intentErr);
+      if (!/no such table:\s*work_session_cancellation_intents/i.test(msg)) {
+        return { present: true, active: true, inspectionError: `cancellation intent inspection failed: ${msg}` };
+      }
+    }
+
+    if (!claim) {
+      return {
+        present: false,
+        active: false,
+        ...(intent ? { cancellationIntentId: intent.id, cancellationIntentStatus: intent.status } : {}),
+      };
+    }
+
+    const active = claim.uncertainTermination === 1 || ACTIVE_PARTICIPANT_CLAIM_STATUSES.has(claim.status);
+    return {
+      present: true,
+      active,
+      participantId: claim.participantId,
+      claimStatus: claim.status,
+      uncertainTermination: claim.uncertainTermination === 1,
+      leaseExpiresAt: claim.leaseExpiresAt,
+      assignmentId: claim.assignmentId,
+      executionGeneration: claim.executionGeneration,
+      terminationReceiptId: claim.terminationReceiptId,
+      ...(intent ? { cancellationIntentId: intent.id, cancellationIntentStatus: intent.status } : {}),
+      legacyMissingAssignmentId: !claim.assignmentId || Boolean(intent && !intent.assignmentId),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/no such table:\s*participant_task_claims/i.test(msg)) {
+      return { present: false, active: false };
+    }
+    // Fail closed: DB/inspection failure must never silently establish quiescence.
+    return { present: true, active: true, inspectionError: `participant claim inspection failed: ${msg}` };
+  }
 }
 
 const ACTIVE_RUN_STATUSES = new Set(["created", "running", "resuming", "dispatch_uncertain", "cancelling"]);
@@ -76,6 +177,7 @@ export function classifyHistoricalWorkSessionRecovery(
   const lease = database.db.select().from(workspaceLeases)
     .where(eq(workspaceLeases.workspaceSessionId, session.workspaceSessionId))
     .get();
+  const participantFence = inspectParticipantFence(database, workSessionId);
 
   const hasValidImmutableSnapshot = Boolean(
     latestSubmission
@@ -92,6 +194,15 @@ export function classifyHistoricalWorkSessionRecovery(
     activeRunCount: activeRuns.length,
     ...(latestRun ? { latestRunId: latestRun.runId, latestRunStatus: latestRun.status } : {}),
     ...(lease ? { activeLeaseOwnerWorkSessionId: lease.workSessionId } : {}),
+    participantFenceActive: participantFence.active,
+    ...(participantFence.participantId ? { participantId: participantFence.participantId } : {}),
+    ...(participantFence.claimStatus ? { participantClaimStatus: participantFence.claimStatus } : {}),
+    ...(participantFence.uncertainTermination !== undefined ? { participantUncertainTermination: participantFence.uncertainTermination } : {}),
+    ...(participantFence.leaseExpiresAt !== undefined ? { participantLeaseExpiresAt: participantFence.leaseExpiresAt } : {}),
+    ...(participantFence.cancellationIntentId ? { cancellationIntentId: participantFence.cancellationIntentId } : {}),
+    ...(participantFence.cancellationIntentStatus ? { cancellationIntentStatus: participantFence.cancellationIntentStatus } : {}),
+    ...(participantFence.legacyMissingAssignmentId !== undefined ? { legacyMissingAssignmentId: participantFence.legacyMissingAssignmentId } : {}),
+    ...(participantFence.inspectionError ? { participantInspectionError: participantFence.inspectionError } : {}),
   };
 
   if (TERMINAL_STATUSES.has(session.status) || hasActiveReviewRoute) {
@@ -108,19 +219,22 @@ export function classifyHistoricalWorkSessionRecovery(
     };
   }
 
-  // 1. Ambiguous execution ownership / cancelling / uncertain dispatch -> preserve fence!
+  // 1. Ambiguous execution ownership / cancelling / uncertain dispatch / active participant fence -> preserve fence!
   const leaseConflict = Boolean(lease && lease.workSessionId !== workSessionId);
   const ambiguousRunState =
     activeRuns.length > 1
     || session.status === "cancelling"
-    || activeRuns.some((r) => r.status === "dispatch_uncertain" || r.status === "cancelling");
+    || activeRuns.some((r) => r.status === "dispatch_uncertain" || r.status === "cancelling")
+    || participantFence.active;
   if (ambiguousRunState || leaseConflict) {
     return {
       workSessionId,
       sessionStatus: session.status,
       hasActiveReviewRoute: false,
       disposition: "preserve_fence_requires_resolution",
-      recommendedAction: "Preserve workspace lease fence and resolve ambiguous or uncertain execution ownership before modifying or attaching a route.",
+      recommendedAction: participantFence.active
+        ? "Preserve workspace lease fence and resolve unresolved external participant execution via reconcile_historical_participant with independent absence evidence."
+        : "Preserve workspace lease fence and resolve ambiguous or uncertain execution ownership before modifying or attaching a route.",
       fencePreserved: true,
       details,
     };
@@ -180,6 +294,8 @@ export interface ReconcileDeadHistoricalExecutionResult {
   reason?: string;
   reconciledRunIds: string[];
   previousDisposition?: HistoricalWorkSessionDisposition;
+  partialReconciliation?: boolean;
+  unresolvedParticipantFence?: ParticipantFenceInspection;
 }
 
 /**
@@ -266,21 +382,263 @@ export function reconcileDeadHistoricalExecution(input: {
 
   const auditMessage = `operator_reconciled_dead_execution: ${reason}`;
   const reconciledRunIds: string[] = [];
-  for (const run of activeRuns) {
-    input.database.db.update(acpRuns)
-      .set({
-        status: "cancelled",
-        errorMessage: auditMessage,
-        finishedAt: nowIso,
-      })
-      .where(eq(acpRuns.runId, run.runId))
-      .run();
-    reconciledRunIds.push(run.runId);
-  }
+  input.database.sqlite.transaction(() => {
+    for (const run of activeRuns) {
+      input.database.db.update(acpRuns)
+        .set({
+          status: "cancelled",
+          errorMessage: auditMessage,
+          finishedAt: nowIso,
+        })
+        .where(eq(acpRuns.runId, run.runId))
+        .run();
+      reconciledRunIds.push(run.runId);
+    }
+  })();
 
+  const participantFence = inspectParticipantFence(input.database, input.workSessionId);
   return {
     ok: true,
     reconciledRunIds,
+    previousDisposition: report.disposition,
+    partialReconciliation: participantFence.active,
+    ...(participantFence.active ? { unresolvedParticipantFence: participantFence } : {}),
+  };
+}
+
+export interface ReconcileHistoricalParticipantFenceResult {
+  ok: boolean;
+  reason?: string;
+  alreadyReconciled?: boolean;
+  workSessionId: string;
+  participantId?: string;
+  cancellationIntentId?: string;
+  terminationReceiptId?: string;
+  evidenceSha256?: string;
+  previousDisposition?: HistoricalWorkSessionDisposition;
+}
+
+const PARTICIPANT_LIVE_HEARTBEAT_WINDOW_MS = 10 * 60_000;
+
+/**
+ * K-REV-079: Authenticated operator recovery for historical external
+ * participant claims (including legacy records lacking `assignment_id` or
+ * `execution_generation`).
+ *
+ * Fail-closed invariants:
+ * - Requires exact identity binding (`workSessionId`, `participantId`, and
+ *   `cancellationIntentId` when a cancellation intent exists).
+ * - Refuses foreign participants, unexpired participant leases, or currently
+ *   live/recently-seen active participants.
+ * - Requires explicit `confirmParticipantExecutionAbsent: true` and independent
+ *   non-empty `absenceEvidence` (local-adapter-process-only claims are refused).
+ * - Atomically updates the participant claim and bound cancellation intent
+ *   inside one SQLite transaction so canonical `finalizeCancellation()` can
+ *   safely transition the work session to `cancelled`.
+ * - Idempotent when the bound participant claim was already operator-reconciled.
+ */
+export function reconcileHistoricalParticipantFence(input: {
+  database: DatabaseHandle;
+  workSessionId: string;
+  participantId: string;
+  cancellationIntentId?: string;
+  confirmParticipantExecutionAbsent: boolean;
+  absenceEvidence: string;
+  reason: string;
+  operatorPrincipalId?: string;
+  now?: Date;
+}): ReconcileHistoricalParticipantFenceResult {
+  const report = classifyHistoricalWorkSessionRecovery(input.database, input.workSessionId);
+  if (!report) {
+    return { ok: false, workSessionId: input.workSessionId, reason: `Work session ${input.workSessionId} not found.` };
+  }
+  const fence = inspectParticipantFence(input.database, input.workSessionId);
+  if (fence.inspectionError) {
+    return {
+      ok: false,
+      workSessionId: input.workSessionId,
+      previousDisposition: report.disposition,
+      reason: `Refused: participant state inspection failed (${fence.inspectionError}); cannot establish quiescence.`,
+    };
+  }
+  if (!fence.present) {
+    return {
+      ok: false,
+      workSessionId: input.workSessionId,
+      previousDisposition: report.disposition,
+      reason: `No participant task claim exists for work session ${input.workSessionId}.`,
+    };
+  }
+  const expectedParticipantId = fence.participantId ?? "";
+  if (input.participantId.trim() !== expectedParticipantId) {
+    return {
+      ok: false,
+      workSessionId: input.workSessionId,
+      previousDisposition: report.disposition,
+      reason: `Refused: foreign participant "${input.participantId}" does not match bound claim participant "${expectedParticipantId}".`,
+    };
+  }
+  if (fence.cancellationIntentId) {
+    const providedIntent = input.cancellationIntentId?.trim() ?? "";
+    if (!providedIntent || providedIntent !== fence.cancellationIntentId) {
+      return {
+        ok: false,
+        workSessionId: input.workSessionId,
+        participantId: expectedParticipantId,
+        previousDisposition: report.disposition,
+        reason: `Refused: cancellationIntentId "${providedIntent || "missing"}" does not match bound intent "${fence.cancellationIntentId}".`,
+      };
+    }
+  }
+
+  // Idempotent return if already reconciled by an operator.
+  if (
+    !fence.active
+    && fence.claimStatus === "cancelled"
+    && typeof fence.terminationReceiptId === "string"
+    && fence.terminationReceiptId.startsWith("operator_reconciled:")
+  ) {
+    return {
+      ok: true,
+      alreadyReconciled: true,
+      workSessionId: input.workSessionId,
+      participantId: expectedParticipantId,
+      ...(fence.cancellationIntentId ? { cancellationIntentId: fence.cancellationIntentId } : {}),
+      terminationReceiptId: fence.terminationReceiptId,
+      previousDisposition: report.disposition,
+    };
+  }
+
+  if (!input.confirmParticipantExecutionAbsent) {
+    return {
+      ok: false,
+      workSessionId: input.workSessionId,
+      participantId: expectedParticipantId,
+      previousDisposition: report.disposition,
+      reason: "Operator must explicitly set confirmParticipantExecutionAbsent=true after independently establishing participant execution absence.",
+    };
+  }
+  const reason = input.reason.trim();
+  if (reason.length < 4) {
+    return {
+      ok: false,
+      workSessionId: input.workSessionId,
+      participantId: expectedParticipantId,
+      previousDisposition: report.disposition,
+      reason: "A non-empty operator audit reason (at least 4 characters) is required.",
+    };
+  }
+  const absenceEvidence = input.absenceEvidence.trim();
+  if (absenceEvidence.length < 12) {
+    return {
+      ok: false,
+      workSessionId: input.workSessionId,
+      participantId: expectedParticipantId,
+      previousDisposition: report.disposition,
+      reason: "Independent absenceEvidence (at least 12 characters describing remote participant/enrollment verification) is required.",
+    };
+  }
+
+  const now = input.now ?? new Date();
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+
+  // Fail closed on unexpired participant claim lease.
+  if (fence.leaseExpiresAt) {
+    const leaseMs = Date.parse(fence.leaseExpiresAt);
+    if (Number.isFinite(leaseMs) && leaseMs > nowMs) {
+      return {
+        ok: false,
+        workSessionId: input.workSessionId,
+        participantId: expectedParticipantId,
+        previousDisposition: report.disposition,
+        reason: `Refused: participant claim still has an active lease until ${fence.leaseExpiresAt}.`,
+      };
+    }
+  }
+
+  // Fail closed if the bound participant is currently enrolled & recently active.
+  try {
+    const participantRow = input.database.sqlite.prepare(
+      "select enrollment_status as enrollmentStatus, last_heartbeat_at as lastHeartbeatAt from participants where participant_id = ? limit 1",
+    ).get(expectedParticipantId) as { enrollmentStatus?: string; lastHeartbeatAt?: string | null } | undefined;
+    if (participantRow && participantRow.enrollmentStatus === "approved" && participantRow.lastHeartbeatAt) {
+      const seenMs = Date.parse(participantRow.lastHeartbeatAt);
+      if (Number.isFinite(seenMs) && (nowMs - seenMs) <= PARTICIPANT_LIVE_HEARTBEAT_WINDOW_MS) {
+        return {
+          ok: false,
+          workSessionId: input.workSessionId,
+          participantId: expectedParticipantId,
+          previousDisposition: report.disposition,
+          reason: `Refused: participant ${expectedParticipantId} is currently active (last heartbeat ${participantRow.lastHeartbeatAt}); obtain direct termination acknowledgement instead.`,
+        };
+      }
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/no such table:\s*participants/i.test(msg)) {
+      return {
+        ok: false,
+        workSessionId: input.workSessionId,
+        participantId: expectedParticipantId,
+        previousDisposition: report.disposition,
+        reason: `Refused: participant registry inspection failed (${msg}); cannot establish participant absence.`,
+      };
+    }
+  }
+
+  const evidenceSha256 = createHash("sha256")
+    .update(JSON.stringify({
+      workSessionId: input.workSessionId,
+      participantId: expectedParticipantId,
+      cancellationIntentId: fence.cancellationIntentId ?? null,
+      absenceEvidence,
+      reason,
+      operatorPrincipalId: input.operatorPrincipalId ?? "operator",
+    }))
+    .digest("hex");
+  const terminationReceiptId = `operator_reconciled:${evidenceSha256.slice(0, 16)}`;
+
+  input.database.sqlite.transaction(() => {
+    input.database.sqlite.prepare(`
+      update participant_task_claims
+         set status = 'cancelled',
+             uncertain_termination = 0,
+             termination_receipt_id = ?,
+             updated_at = ?
+       where work_session_id = ?
+         and participant_id = ?
+    `).run(terminationReceiptId, nowIso, input.workSessionId, expectedParticipantId);
+
+    if (fence.cancellationIntentId) {
+      input.database.sqlite.prepare(`
+        update work_session_cancellation_intents
+           set status = 'completed',
+               completed_at = coalesce(completed_at, ?),
+               termination_receipt_id = coalesce(termination_receipt_id, ?),
+               acknowledged_by_participant_id = coalesce(acknowledged_by_participant_id, ?),
+               acknowledged_at = coalesce(acknowledged_at, ?)
+         where id = ?
+           and target_work_session_id = ?
+      `).run(
+        nowIso,
+        terminationReceiptId,
+        `operator:${input.operatorPrincipalId ?? "reviewer"}`,
+        nowIso,
+        fence.cancellationIntentId,
+        input.workSessionId,
+      );
+    }
+  })();
+
+  return {
+    ok: true,
+    alreadyReconciled: false,
+    workSessionId: input.workSessionId,
+    participantId: expectedParticipantId,
+    ...(fence.cancellationIntentId ? { cancellationIntentId: fence.cancellationIntentId } : {}),
+    terminationReceiptId,
+    evidenceSha256,
     previousDisposition: report.disposition,
   };
 }

@@ -8,7 +8,9 @@ import { eq } from "drizzle-orm";
 import {
   classifyHistoricalWorkSessionRecovery,
   reconcileDeadHistoricalExecution,
+  reconcileHistoricalParticipantFence,
 } from "./historical-recovery.js";
+import { hasActiveExternalParticipantExecution } from "../review-workflow/cancellation-quiescence.js";
 
 const dir = mkdtempSync(join(tmpdir(), "kontrol-k-rev-065-"));
 const handle = openDatabase(dir);
@@ -183,6 +185,172 @@ try {
   assert.equal(cancellingRes.ok, true);
   assert.deepEqual(cancellingRes.reconciledRunIds, ["acp_run_cancelling_1"]);
   assert.equal(handle.db.select().from(acpRuns).where(eq(acpRuns.runId, "acp_run_cancelling_1")).get()?.status, "cancelled");
+
+  // K-REV-079: Legacy participant claim (NULL assignment_id) + uncertain_termination + cancellation intent
+  seedSession("wsess_legacy_participant", "cancelling");
+  handle.sqlite.prepare(`
+    insert into participants (participant_id, display_name, principal_id, transport_type, enrollment_status, created_at, updated_at, last_heartbeat_at)
+    values (?, ?, 'principal_legacy', 'http_pull', 'revoked', ?, ?, ?)
+  `).run("part_dead_legacy", "Qualify Worker legacy", "2026-11-24T22:00:00.000Z", "2026-11-24T22:26:00.000Z", "2026-11-24T22:26:00.000Z");
+  handle.sqlite.prepare(`
+    insert into participant_task_claims (
+      work_session_id, participant_id, claim_token, status, claimed_at, lease_expires_at,
+      created_at, updated_at, assignment_id, execution_generation, uncertain_termination
+    ) values (?, ?, ?, 'uncertain', ?, ?, ?, ?, NULL, 1, 1)
+  `).run(
+    "wsess_legacy_participant",
+    "part_dead_legacy",
+    "tok_legacy_1",
+    "2026-11-24T22:26:17.000Z",
+    "2026-11-24T22:36:17.000Z",
+    "2026-11-24T22:26:17.000Z",
+    "2026-11-24T22:26:17.000Z",
+  );
+  handle.sqlite.prepare(`
+    insert into work_session_cancellation_intents (
+      id, parent_work_session_id, target_work_session_id, participant_id, reason, status, created_at, assignment_id, execution_generation
+    ) values (?, ?, ?, ?, ?, 'dispatched', ?, NULL, NULL)
+  `).run(
+    "wscancel_legacy_1",
+    "wsess_legacy_participant",
+    "wsess_legacy_participant",
+    "part_dead_legacy",
+    "historical cancel",
+    "2026-11-24T22:26:20.000Z",
+  );
+  handle.db.insert(acpRuns).values({
+    runId: "acp_run_legacy_part_1",
+    agentId: "part_dead_legacy",
+    agentName: "Qualify Worker legacy",
+    workspaceSessionId: wsId,
+    workSessionId: "wsess_legacy_participant",
+    status: "cancelling",
+    createdAt: "2026-11-24T22:26:17.000Z",
+  }).run();
+
+  const partReport = classifyHistoricalWorkSessionRecovery(handle, "wsess_legacy_participant");
+  assert.equal(partReport?.disposition, "preserve_fence_requires_resolution");
+  assert.equal(partReport?.details.participantFenceActive, true);
+  assert.equal(partReport?.details.legacyMissingAssignmentId, true);
+  assert.equal(partReport?.details.cancellationIntentId, "wscancel_legacy_1");
+
+  // Reconciling ACP run alone must explicitly report partialReconciliation=true
+  const partialRes = reconcileDeadHistoricalExecution({
+    database: handle,
+    workSessionId: "wsess_legacy_participant",
+    aliveAgentIds: alive,
+    confirmNoLiveExecution: true,
+    reason: "K-REV-079 partial ACP run cleanup",
+    now,
+  });
+  assert.equal(partialRes.ok, true);
+  assert.equal(partialRes.partialReconciliation, true, "must explicitly report partial reconciliation while participant fence remains");
+  assert.equal(hasActiveExternalParticipantExecution(handle, "wsess_legacy_participant"), true);
+
+  // Foreign participant refused
+  const foreignRes = reconcileHistoricalParticipantFence({
+    database: handle,
+    workSessionId: "wsess_legacy_participant",
+    participantId: "part_foreign",
+    cancellationIntentId: "wscancel_legacy_1",
+    confirmParticipantExecutionAbsent: true,
+    absenceEvidence: "Confirmed revoked participant has zero remote tasks or active sessions",
+    reason: "foreign test",
+    now,
+  });
+  assert.equal(foreignRes.ok, false);
+  assert.match(foreignRes.reason ?? "", /foreign participant/i);
+
+  // Mismatched cancellation intent refused
+  const badIntentRes = reconcileHistoricalParticipantFence({
+    database: handle,
+    workSessionId: "wsess_legacy_participant",
+    participantId: "part_dead_legacy",
+    cancellationIntentId: "wscancel_wrong",
+    confirmParticipantExecutionAbsent: true,
+    absenceEvidence: "Confirmed revoked participant has zero remote tasks or active sessions",
+    reason: "bad intent test",
+    now,
+  });
+  assert.equal(badIntentRes.ok, false);
+  assert.match(badIntentRes.reason ?? "", /cancellationIntentId/i);
+
+  // Missing confirmation / weak evidence refused
+  const noEvidenceRes = reconcileHistoricalParticipantFence({
+    database: handle,
+    workSessionId: "wsess_legacy_participant",
+    participantId: "part_dead_legacy",
+    cancellationIntentId: "wscancel_legacy_1",
+    confirmParticipantExecutionAbsent: true,
+    absenceEvidence: "gone",
+    reason: "weak evidence",
+    now,
+  });
+  assert.equal(noEvidenceRes.ok, false);
+  assert.match(noEvidenceRes.reason ?? "", /absenceEvidence/i);
+
+  // Valid legacy participant reconciliation succeeds atomically
+  const okPartRes = reconcileHistoricalParticipantFence({
+    database: handle,
+    workSessionId: "wsess_legacy_participant",
+    participantId: "part_dead_legacy",
+    cancellationIntentId: "wscancel_legacy_1",
+    confirmParticipantExecutionAbsent: true,
+    absenceEvidence: "Verified participant part_dead_legacy is revoked since 2026-11-24 with no remote host or active enrollment",
+    reason: "K-REV-079 legacy federation participant reconciled",
+    operatorPrincipalId: "op-reviewer",
+    now,
+  });
+  assert.equal(okPartRes.ok, true);
+  assert.equal(okPartRes.alreadyReconciled, false);
+  assert.match(okPartRes.terminationReceiptId ?? "", /^operator_reconciled:/);
+  assert.equal(hasActiveExternalParticipantExecution(handle, "wsess_legacy_participant"), false);
+
+  // Repeated recovery request is idempotent
+  const repeatPartRes = reconcileHistoricalParticipantFence({
+    database: handle,
+    workSessionId: "wsess_legacy_participant",
+    participantId: "part_dead_legacy",
+    cancellationIntentId: "wscancel_legacy_1",
+    confirmParticipantExecutionAbsent: true,
+    absenceEvidence: "Verified participant part_dead_legacy is revoked since 2026-11-24 with no remote host or active enrollment",
+    reason: "K-REV-079 repeat check",
+    now,
+  });
+  assert.equal(repeatPartRes.ok, true);
+  assert.equal(repeatPartRes.alreadyReconciled, true);
+
+  // Live active participant claim with unexpired lease MUST be refused
+  seedSession("wsess_live_participant", "cancelling");
+  handle.sqlite.prepare(`
+    insert into participants (participant_id, display_name, principal_id, transport_type, enrollment_status, created_at, updated_at, last_heartbeat_at)
+    values (?, ?, 'principal_live', 'http_pull', 'approved', ?, ?, ?)
+  `).run("part_live_1", "Live Worker", "2026-12-12T01:55:00.000Z", "2026-12-12T01:59:00.000Z", "2026-12-12T01:59:00.000Z");
+  handle.sqlite.prepare(`
+    insert into participant_task_claims (
+      work_session_id, participant_id, claim_token, status, claimed_at, lease_expires_at,
+      created_at, updated_at, assignment_id, execution_generation, uncertain_termination
+    ) values (?, ?, ?, 'executing', ?, ?, ?, ?, 'asgn_live_1', 1, 0)
+  `).run(
+    "wsess_live_participant",
+    "part_live_1",
+    "tok_live_1",
+    "2026-12-12T01:55:00.000Z",
+    "2026-12-12T03:00:00.000Z",
+    "2026-12-12T01:55:00.000Z",
+    "2026-12-12T01:55:00.000Z",
+  );
+  const livePartRefused = reconcileHistoricalParticipantFence({
+    database: handle,
+    workSessionId: "wsess_live_participant",
+    participantId: "part_live_1",
+    confirmParticipantExecutionAbsent: true,
+    absenceEvidence: "Attempted reconciliation against active lease must be rejected",
+    reason: "should refuse live lease",
+    now,
+  });
+  assert.equal(livePartRefused.ok, false);
+  assert.match(livePartRefused.reason ?? "", /active lease/i);
 
   console.log("historical-reconciliation.test.ts: all assertions passed");
 } finally {

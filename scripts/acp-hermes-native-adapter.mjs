@@ -427,7 +427,7 @@ async function registerAgent() {
       url: `http://${ADAPTER_HOST}:${ADAPTER_PORT}`,
       description: "Native Hermes ACP stdio bridge with HTTP approval bridge",
       role: "agent",
-      capabilities: ["native-acp", "streaming", "tool-events", "http-approval-bridge", "review-barrier", "scheduled:read_only_audit", "scheduled:bounded_file_write"],
+      capabilities: ["native-acp", "streaming", "tool-events", "http-approval-bridge", "review-barrier", "worker-messaging", "sync-reply", "scheduled:read_only_audit", "scheduled:bounded_file_write"],
       ttlSeconds: 90,
       runtimeMetadata,
     }),

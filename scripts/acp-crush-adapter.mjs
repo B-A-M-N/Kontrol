@@ -48,53 +48,97 @@ const {
 const KONTROL_ACP_URL = process.env.KONTROL_ACP_URL || "http://127.0.0.1:7676/acp";
 
 /**
- * K-REV-076: Resolve and validate the Kontrol MCP endpoint for CRUSH worker
- * control shells. Prefers an explicit `KONTROL_MCP_URL`, otherwise derives
- * `/mcp` canonically from `KONTROL_ACP_URL`, and fails closed when neither is
- * a valid http(s) URL.
+ * K-REV-076 / K-REV-080: Resolve and validate the Kontrol MCP endpoint for
+ * CRUSH worker control shells. Prefers an explicit `KONTROL_MCP_URL`, otherwise
+ * derives `/mcp` canonically from an explicit `KONTROL_ACP_URL`, rejects
+ * embedded credentials, fragments, query strings, and unsupported paths, and
+ * never silently defaults an unconfigured isolated instance to production.
  */
 export function resolveCrushMcpUrl({
   mcpUrl = process.env.KONTROL_MCP_URL,
-  acpUrl = process.env.KONTROL_ACP_URL ?? KONTROL_ACP_URL,
+  acpUrl = process.env.KONTROL_ACP_URL,
 } = {}) {
-  const explicit = typeof mcpUrl === "string" ? mcpUrl.trim() : "";
-  if (explicit) {
+  const validateSafeUrl = (raw, label) => {
     let parsed;
     try {
-      parsed = new URL(explicit);
+      parsed = new URL(raw);
     } catch {
-      throw new Error(`Invalid KONTROL_MCP_URL: "${explicit}" is not a valid URL.`);
+      throw new Error(`Invalid ${label}: value is not a valid URL.`);
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`Invalid KONTROL_MCP_URL protocol "${parsed.protocol}"; expected http: or https:.`);
+      throw new Error(`Invalid ${label} protocol "${parsed.protocol}"; expected http: or https:.`);
     }
+    if (parsed.username || parsed.password) {
+      throw new Error(`Invalid ${label}: embedded URL credentials are forbidden.`);
+    }
+    if (parsed.hash) {
+      throw new Error(`Invalid ${label}: URL fragments are forbidden.`);
+    }
+    if (parsed.search) {
+      throw new Error(`Invalid ${label}: URL query parameters are forbidden.`);
+    }
+    return parsed;
+  };
+
+  const explicit = typeof mcpUrl === "string" ? mcpUrl.trim() : "";
+  if (explicit) {
+    const parsed = validateSafeUrl(explicit, "KONTROL_MCP_URL");
+    const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+    if (!normalizedPath.endsWith("/mcp")) {
+      throw new Error(`Invalid KONTROL_MCP_URL path "${parsed.pathname}"; expected a path ending in /mcp.`);
+    }
+    parsed.pathname = normalizedPath;
     return parsed.toString().replace(/\/$/, "");
   }
 
   const fallbackAcp = typeof acpUrl === "string" ? acpUrl.trim() : "";
   if (!fallbackAcp) {
-    throw new Error("Missing Kontrol MCP endpoint: configure KONTROL_MCP_URL or a valid KONTROL_ACP_URL.");
+    throw new Error("Missing Kontrol MCP endpoint: configure KONTROL_MCP_URL or KONTROL_ACP_URL explicitly.");
   }
-  let parsedAcp;
-  try {
-    parsedAcp = new URL(fallbackAcp);
-  } catch {
-    throw new Error(`Invalid KONTROL_ACP_URL for MCP fallback: "${fallbackAcp}" is not a valid URL.`);
-  }
-  if (parsedAcp.protocol !== "http:" && parsedAcp.protocol !== "https:") {
-    throw new Error(`Invalid KONTROL_ACP_URL protocol "${parsedAcp.protocol}"; expected http: or https:.`);
-  }
+  const parsedAcp = validateSafeUrl(fallbackAcp, "KONTROL_ACP_URL");
   const normalizedPath = parsedAcp.pathname.replace(/\/+$/, "");
   if (normalizedPath.endsWith("/acp")) {
     parsedAcp.pathname = `${normalizedPath.slice(0, -4)}/mcp`;
   } else if (normalizedPath === "" || normalizedPath === "/") {
     parsedAcp.pathname = "/mcp";
   } else {
-    parsedAcp.pathname = `${normalizedPath}/mcp`;
+    throw new Error(`Invalid KONTROL_ACP_URL path "${parsedAcp.pathname}"; expected a path ending in /acp or /.`);
   }
-  parsedAcp.search = "";
-  parsedAcp.hash = "";
   return parsedAcp.toString().replace(/\/$/, "");
+}
+
+/**
+ * K-REV-080: Guarded pre-spawn launch preparation lifecycle.
+ * Validates the MCP endpoint BEFORE issuing any worker-control credential, and
+ * guarantees temporary credential cleanup on any launch-prep or receipt-write
+ * failure before child process ownership is established.
+ */
+export async function prepareGuardedCrushLaunch({
+  run,
+  env = process.env,
+  needsWorkerControl = Boolean(run?.workSessionId),
+  prepareCredential = () => prepareWorkerControlCredential(run),
+  buildLaunch = () => buildAgentLaunch(run),
+  persistReceipt = async () => undefined,
+  cleanupCredential = () => cleanupWorkerControlCredential(run),
+}) {
+  if (needsWorkerControl) {
+    run.resolvedMcpUrl = resolveCrushMcpUrl({
+      mcpUrl: env.KONTROL_MCP_URL,
+      acpUrl: env.KONTROL_ACP_URL,
+    });
+  }
+  try {
+    if (needsWorkerControl) {
+      prepareCredential();
+    }
+    const agentLaunch = buildLaunch();
+    await persistReceipt(agentLaunch);
+    return agentLaunch;
+  } catch (error) {
+    cleanupCredential();
+    throw error;
+  }
 }
 const AGENT_SECRET = process.env.KONTROL_ACP_AGENT_SECRET;
 const ADAPTER_SECRET = process.env.KONTROL_ACP_ADAPTER_SECRET;
@@ -278,7 +322,7 @@ async function registerAgent() {
           url: `http://${ADAPTER_HOST}:${ADAPTER_PORT}`,
           description: `ACP adapter wrapping the ${AGENT_BIN} coding agent`,
           role: "agent",
-          capabilities: ["file-read", "file-write", "shell", "submit-review", "completion:server_managed", "scheduled:read_only_audit", `agent:${AGENT_BIN}`],
+          capabilities: ["file-read", "file-write", "shell", "submit-review", "worker-messaging", "sync-reply", "completion:server_managed", "scheduled:read_only_audit", `agent:${AGENT_BIN}`],
           ttlSeconds: Math.max(60, Math.floor(HEARTBEAT_INTERVAL_MS / 1000) + 30),
           runtimeMetadata: {
             adapter: "crush",
@@ -649,64 +693,80 @@ async function handleRunRequest(req, res, body) {
   // Issue a signed worker token so Kontrol can authenticate this worker's role
   // + bound session WITHOUT trusting client-supplied attribution headers. A worker
   // that omits/forges this token is treated as a (reviewer-role) client instead.
-  if (workSessionId) {
-    run.workerToken = signWorkerToken({
-      tokenVersion: 2,
-      role: "worker",
-      workSessionId,
-      workspaceSessionId: workspaceSessionId ?? "",
-      runId: devRunId,
-      attemptNumber: run.attemptNumber,
-      agentId: run.agentId,
-      ...(dispatchKey ? { dispatchIdempotencyKey: dispatchKey } : {}),
-      continuationId,
-      workspaceLeaseNonce: body.workspace_lease_nonce,
-      exp: Date.now() + TOKEN_TTL_MS,
-    }, AGENT_SECRET);
-    prepareWorkerControlCredential(run);
-  }
-
-  const agentLaunch = buildAgentLaunch(run);
-
-  if (dispatchKey) {
-    replayByDispatchKey.set(dispatchKey, {
-      response: {
-        run_id: run.remoteRunId,
-        remote_run_id: run.remoteRunId,
-        accepted: false,
-        status: "dispatching",
-        dispatch_idempotency_key: dispatchKey,
+  let agentLaunch;
+  try {
+    agentLaunch = await prepareGuardedCrushLaunch({
+      run,
+      env: process.env,
+      needsWorkerControl: Boolean(workSessionId),
+      prepareCredential: () => {
+        run.workerToken = signWorkerToken({
+          tokenVersion: 2,
+          role: "worker",
+          workSessionId,
+          workspaceSessionId: workspaceSessionId ?? "",
+          runId: devRunId,
+          attemptNumber: run.attemptNumber,
+          agentId: run.agentId,
+          ...(dispatchKey ? { dispatchIdempotencyKey: dispatchKey } : {}),
+          continuationId,
+          workspaceLeaseNonce: body.workspace_lease_nonce,
+          exp: Date.now() + TOKEN_TTL_MS,
+        }, AGENT_SECRET);
+        prepareWorkerControlCredential(run);
       },
-      status: "dispatching",
-      createdAt: Date.now(),
-      requestFingerprint,
-      workspaceRoot: run.workspaceRoot,
-      workSessionId: run.workSessionId,
-      workspaceSessionId: run.workspaceSessionId,
-      agentId: run.agentId,
-      attemptNumber: run.attemptNumber,
+      buildLaunch: () => buildAgentLaunch(run),
+      persistReceipt: async (launch) => {
+        if (!dispatchKey) return;
+        replayByDispatchKey.set(dispatchKey, {
+          response: {
+            run_id: run.remoteRunId,
+            remote_run_id: run.remoteRunId,
+            accepted: false,
+            status: "dispatching",
+            dispatch_idempotency_key: dispatchKey,
+          },
+          status: "dispatching",
+          createdAt: Date.now(),
+          requestFingerprint,
+          workspaceRoot: run.workspaceRoot,
+          workSessionId: run.workSessionId,
+          workspaceSessionId: run.workspaceSessionId,
+          agentId: run.agentId,
+          attemptNumber: run.attemptNumber,
+        });
+        try {
+          await recordAdapterDispatchReceipt(DISPATCH_RECEIPTS_PATH, dispatchReceipts, dispatchKey, run.remoteRunId, "dispatching", {
+            launchGateVersion: 1,
+            parentRunId: run.devRunId,
+            requestFingerprint,
+            workspaceRoot: run.workspaceRoot,
+            workSessionId: run.workSessionId,
+            workspaceSessionId: run.workspaceSessionId,
+            agentId: run.agentId,
+            attemptNumber: run.attemptNumber,
+            executionReceipt: run.readOnlyExecutionReceipt,
+            intendedChild: {
+              command: launch.command,
+              cwd: run.workspaceRoot,
+              argsSha256: createHash("sha256").update(JSON.stringify(launch.args)).digest("hex"),
+            },
+          });
+          await saveReplayStore();
+        } catch (persistErr) {
+          replayByDispatchKey.delete(dispatchKey);
+          throw Object.assign(persistErr instanceof Error ? persistErr : new Error(String(persistErr)), {
+            launchErrorCode: "receipt_persistence_failed",
+          });
+        }
+      },
+      cleanupCredential: () => cleanupWorkerControlCredential(run),
     });
-    try {
-      await recordAdapterDispatchReceipt(DISPATCH_RECEIPTS_PATH, dispatchReceipts, dispatchKey, run.remoteRunId, "dispatching", {
-        launchGateVersion: 1,
-        parentRunId: run.devRunId,
-        requestFingerprint,
-        workspaceRoot: run.workspaceRoot,
-        workSessionId: run.workSessionId,
-        workspaceSessionId: run.workspaceSessionId,
-        agentId: run.agentId,
-        attemptNumber: run.attemptNumber,
-        executionReceipt: run.readOnlyExecutionReceipt,
-        intendedChild: {
-          command: agentLaunch.command,
-          cwd: run.workspaceRoot,
-          argsSha256: createHash("sha256").update(JSON.stringify(agentLaunch.args)).digest("hex"),
-        },
-      });
-      await saveReplayStore();
-    } catch (error) {
-      return writeJson(res, 500, { error: { code: "receipt_persistence_failed", message: error instanceof Error ? error.message : String(error) } });
-    }
+  } catch (error) {
+    const code = error && typeof error === "object" && "launchErrorCode" in error && typeof error.launchErrorCode === "string"
+      ? error.launchErrorCode
+      : "launch_preparation_failed";
+    return writeJson(res, 500, { error: { code, message: error instanceof Error ? error.message : String(error) } });
   }
 
   try {
@@ -1096,9 +1156,9 @@ export function workerEnvironment(run, source = process.env) {
   if (run.workerToken) env.KONTROL_WORKER_TOKEN = run.workerToken;
   if (run.workerControlFile) {
     env.KONTROL_WORKER_CONTROL_FILE = run.workerControlFile;
-    env.KONTROL_MCP_URL = resolveCrushMcpUrl({
+    env.KONTROL_MCP_URL = run.resolvedMcpUrl || resolveCrushMcpUrl({
       mcpUrl: source.KONTROL_MCP_URL,
-      acpUrl: source.KONTROL_ACP_URL ?? KONTROL_ACP_URL,
+      acpUrl: source.KONTROL_ACP_URL,
     });
   }
   return env;

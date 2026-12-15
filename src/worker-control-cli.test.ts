@@ -368,7 +368,7 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
-// K-REV-076: CRUSH adapter MCP endpoint resolution (explicit, canonical /acp -> /mcp fallback, fail-closed missing/invalid).
+// K-REV-076 / K-REV-080: CRUSH adapter MCP endpoint resolution & guarded pre-spawn credential lifecycle.
 {
   const crushMod = await import("../scripts/acp-crush-adapter.mjs");
   assert.equal(
@@ -377,9 +377,9 @@ try {
     "explicit KONTROL_MCP_URL takes precedence",
   );
   assert.equal(
-    crushMod.resolveCrushMcpUrl({ mcpUrl: "", acpUrl: "http://127.0.0.1:7676/acp" }),
-    "http://127.0.0.1:7676/mcp",
-    "canonical fallback replaces trailing /acp with /mcp",
+    crushMod.resolveCrushMcpUrl({ mcpUrl: "", acpUrl: "http://127.0.0.1:18705/acp" }),
+    "http://127.0.0.1:18705/mcp",
+    "canonical fallback replaces trailing /acp with /mcp without routing to production",
   );
   assert.equal(
     crushMod.resolveCrushMcpUrl({ mcpUrl: undefined, acpUrl: "https://kontrol.example.com/base/acp/" }),
@@ -387,47 +387,106 @@ try {
     "canonical fallback preserves base path prefix",
   );
   assert.equal(
-    crushMod.resolveCrushMcpUrl({ mcpUrl: undefined, acpUrl: "http://127.0.0.1:7676" }),
-    "http://127.0.0.1:7676/mcp",
+    crushMod.resolveCrushMcpUrl({ mcpUrl: undefined, acpUrl: "http://127.0.0.1:18705" }),
+    "http://127.0.0.1:18705/mcp",
     "canonical fallback appends /mcp to origin-only URL",
   );
   assert.throws(
     () => crushMod.resolveCrushMcpUrl({ mcpUrl: "", acpUrl: "" }),
     /Missing Kontrol MCP endpoint/,
-    "missing both endpoints must fail closed",
+    "missing both endpoints must fail closed rather than defaulting to production",
   );
   assert.throws(
-    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "not-a-url", acpUrl: "http://127.0.0.1:7676/acp" }),
+    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "not-a-url", acpUrl: "http://127.0.0.1:18705/acp" }),
     /Invalid KONTROL_MCP_URL/,
     "invalid explicit KONTROL_MCP_URL must fail closed",
   );
   assert.throws(
-    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "file:///etc/passwd", acpUrl: "http://127.0.0.1:7676/acp" }),
+    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "http://user:supersecret@127.0.0.1:18705/mcp", acpUrl: "" }),
+    (err: unknown) => err instanceof Error && /embedded URL credentials/.test(err.message) && !err.message.includes("supersecret"),
+    "embedded URL credentials must be rejected without echoing secrets",
+  );
+  assert.throws(
+    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "http://127.0.0.1:18705/mcp#frag", acpUrl: "" }),
+    /URL fragments are forbidden/,
+    "URL fragments must be rejected",
+  );
+  assert.throws(
+    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "http://127.0.0.1:18705/wrong", acpUrl: "" }),
+    /expected a path ending in \/mcp/,
+    "unsupported MCP path must be rejected",
+  );
+  assert.throws(
+    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "file:///etc/passwd", acpUrl: "http://127.0.0.1:18705/acp" }),
     /Invalid KONTROL_MCP_URL protocol/,
     "non-http(s) KONTROL_MCP_URL must fail closed",
   );
   assert.throws(
-    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "", acpUrl: "ftp://127.0.0.1:7676/acp" }),
+    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "", acpUrl: "ftp://127.0.0.1:18705/acp" }),
     /Invalid KONTROL_ACP_URL protocol/,
     "non-http(s) KONTROL_ACP_URL fallback must fail closed",
   );
-  const prevMcpUrl = process.env.KONTROL_MCP_URL;
-  delete process.env.KONTROL_MCP_URL;
-  try {
-    const workerEnv = crushMod.workerEnvironment({
+
+  // workerEnvironment resolves canonically from explicit source KONTROL_ACP_URL when KONTROL_MCP_URL is unset
+  const workerEnv = crushMod.workerEnvironment(
+    {
       workspaceSessionId: "ws-krev076",
       workSessionId: "wsess-krev076",
       workerControlFile: "/tmp/kontrol-worker-control.json",
-    });
-    assert.equal(
-      workerEnv.KONTROL_MCP_URL,
-      "http://127.0.0.1:7676/mcp",
-      "workerEnvironment must resolve KONTROL_MCP_URL canonically without ReferenceError when KONTROL_MCP_URL is unset",
-    );
-  } finally {
-    if (prevMcpUrl === undefined) delete process.env.KONTROL_MCP_URL;
-    else process.env.KONTROL_MCP_URL = prevMcpUrl;
-  }
+    },
+    { KONTROL_ACP_URL: "http://127.0.0.1:18705/acp" },
+  );
+  assert.equal(workerEnv.KONTROL_MCP_URL, "http://127.0.0.1:18705/mcp");
+
+  // Guarded launch: invalid endpoint fails BEFORE credential creation
+  let credCreated = 0;
+  let credCleaned = 0;
+  await assert.rejects(
+    () => crushMod.prepareGuardedCrushLaunch({
+      run: { workSessionId: "wsess-bad-ep" },
+      env: { KONTROL_MCP_URL: "http://user:pw@127.0.0.1:18705/mcp" },
+      prepareCredential: () => { credCreated += 1; },
+      buildLaunch: () => ({ command: "crush", args: [], env: {} }),
+      persistReceipt: async () => undefined,
+      cleanupCredential: () => { credCleaned += 1; },
+    }),
+    /embedded URL credentials/,
+  );
+  assert.equal(credCreated, 0, "credential must NOT be issued before endpoint validation");
+
+  // Guarded launch: buildLaunch failure cleans up temporary credential
+  credCreated = 0;
+  credCleaned = 0;
+  await assert.rejects(
+    () => crushMod.prepareGuardedCrushLaunch({
+      run: { workSessionId: "wsess-build-fail" },
+      env: { KONTROL_ACP_URL: "http://127.0.0.1:18705/acp" },
+      prepareCredential: () => { credCreated += 1; },
+      buildLaunch: () => { throw new Error("simulated launch prep failure"); },
+      persistReceipt: async () => undefined,
+      cleanupCredential: () => { credCleaned += 1; },
+    }),
+    /simulated launch prep failure/,
+  );
+  assert.equal(credCreated, 1);
+  assert.equal(credCleaned, 1, "temporary credential must be cleaned up on launch prep failure");
+
+  // Guarded launch: receipt persistence failure cleans up temporary credential
+  credCreated = 0;
+  credCleaned = 0;
+  await assert.rejects(
+    () => crushMod.prepareGuardedCrushLaunch({
+      run: { workSessionId: "wsess-receipt-fail" },
+      env: { KONTROL_ACP_URL: "http://127.0.0.1:18705/acp" },
+      prepareCredential: () => { credCreated += 1; },
+      buildLaunch: () => ({ command: "crush", args: [], env: {} }),
+      persistReceipt: async () => { throw new Error("disk full"); },
+      cleanupCredential: () => { credCleaned += 1; },
+    }),
+    /disk full/,
+  );
+  assert.equal(credCreated, 1);
+  assert.equal(credCleaned, 1, "temporary credential must be cleaned up on receipt persistence failure");
 }
 
 console.log("worker-control-cli.test.ts: all assertions passed");

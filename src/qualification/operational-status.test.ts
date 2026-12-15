@@ -500,6 +500,68 @@ try {
   });
   assert.equal(supersededOk.accepted, true, "server worker_attempt_superseded rejection must classify as stale_worker_attempt");
   if (supersededOk.accepted) assert.equal(supersededOk.rejectionCode, "stale_worker_attempt");
+
+  // 10. K-REV-082: Separate ordinary worker messaging/sync-reply availability from sleeping-worker reply resumption.
+  const msgDir = mkdtempSync(join(tmpdir(), "kontrol-krev082-"));
+  const msgDb = openDatabase(msgDir);
+  const msgReg = createAgentRegistryManager(msgDb);
+  try {
+    // Worker with only read-only capability is NOT available for agent_message_round_trip
+    msgReg.register({
+      name: "readonly-worker",
+      url: "http://127.0.0.1:4901",
+      role: "agent",
+      capabilities: ["file-read"],
+    });
+    const readonlyEval = evaluateOperationalQualification({
+      db: msgDb,
+      buildIdentity: "build-krev082",
+      toolSurfaceVersion: "1.0.4+test",
+      deploymentProfile: "native_orchestration",
+    });
+    assert.equal(
+      readonlyEval.items.find((i) => i.kind === "agent_message_round_trip")?.availableToExecute,
+      false,
+      "read-only worker without messaging capability must not be marked availableToExecute",
+    );
+
+    // Worker with worker-messaging + sync-reply (NO native-reply-resume) IS available for ordinary messaging
+    msgReg.register({
+      name: "sync-msg-worker",
+      url: "http://127.0.0.1:4902",
+      role: "agent",
+      capabilities: ["worker-messaging", "sync-reply"],
+    });
+    const ordinaryEval = evaluateOperationalQualification({
+      db: msgDb,
+      buildIdentity: "build-krev082",
+      toolSurfaceVersion: "1.0.4+test",
+      deploymentProfile: "native_orchestration",
+    });
+    assert.equal(
+      ordinaryEval.items.find((i) => i.kind === "agent_message_round_trip")?.availableToExecute,
+      true,
+      "worker advertising worker-messaging + sync-reply must be availableToExecute for ordinary agent_message_round_trip",
+    );
+
+    // When sleeping-worker resumption (native-reply-resume) IS explicitly required, sync-only worker is NOT sufficient
+    const sleepingEval = evaluateOperationalQualification({
+      db: msgDb,
+      buildIdentity: "build-krev082",
+      toolSurfaceVersion: "1.0.4+test",
+      deploymentProfile: "native_orchestration",
+      requiredCapabilities: ["native-reply-resume"],
+    });
+    assert.equal(
+      sleepingEval.items.find((i) => i.kind === "agent_message_round_trip")?.availableToExecute,
+      false,
+      "when native-reply-resume is explicitly required, a sync-only worker must not satisfy availability",
+    );
+  } finally {
+    msgReg.close();
+    msgDb.close();
+    rmSync(msgDir, { recursive: true, force: true });
+  }
 } finally {
   db.close();
   rmSync(dir, { recursive: true, force: true });

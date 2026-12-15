@@ -621,7 +621,22 @@ export function evaluateOperationalQualification(
         return aliveWorkers.length >= 2;
       }
       if (kind === "agent_message_round_trip") {
-        return aliveWorkers.some((a) => Array.isArray(a.capabilities) && a.capabilities.includes("native-reply-resume"));
+        const requiresSleepingResume = Boolean(
+          input.requiredCapabilities?.some((c) => c.trim().toLowerCase() === "native-reply-resume"),
+        );
+        const candidates = input.targetAgentName
+          ? aliveWorkers.filter((a) => a.name === input.targetAgentName || a.id === input.targetAgentName)
+          : aliveWorkers;
+        return candidates.some((a) => {
+          const caps = Array.isArray(a.capabilities) ? a.capabilities : [];
+          if (requiresSleepingResume) return caps.includes("native-reply-resume");
+          return (
+            (caps.includes("worker-messaging") && caps.includes("sync-reply"))
+            || caps.includes("native-reply-resume")
+            || caps.includes("review-barrier")
+            || caps.includes("submit-review")
+          );
+        });
       }
       if (kind === "multi_participant_federation") {
         return aliveWorkers.length > 0;

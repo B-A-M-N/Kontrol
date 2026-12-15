@@ -23,8 +23,10 @@ import {
   reconcileQualificationWindow,
   type QualificationWindowPolicy,
 } from "./deployment/qualification-window.js";
+import { loadConfig } from "./config.js";
 import { resolveContractRequiredQualificationKinds } from "./operational-capability-contract.mjs";
-import type { QualificationKind } from "./qualification/runtime-receipts.js";
+import { resolveQualificationContext } from "./qualification/qualification-context.js";
+import { QUALIFICATION_KINDS, type QualificationKind } from "./qualification/runtime-receipts.js";
 import { writeDeploymentAdmissionEvidence } from "./release-evidence.js";
 import {
   loadRollbackCapsule,
@@ -2139,50 +2141,87 @@ async function executeLegacyRollbackWithoutCapsule(input: {
 }
 
 /**
- * K-REV-077: Derive post-upgrade qualification-window required kinds from the
- * authoritative deployment capability contract rather than hardcoding a
- * two-kind default. Falls back to the service environment file when the
- * caller's process environment does not set `KONTROL_DEPLOYMENT_PROFILE`.
+ * Parse a systemd-style EnvironmentFile into a plain key-value map.
+ * Used so upgrade-time contract resolution evaluates the target service's
+ * effective configuration rather than assuming the caller's shell matches it.
+ */
+function parseServiceEnvironmentFile(envFilePath?: string): Record<string, string> {
+  if (!envFilePath || !existsSync(envFilePath)) return {};
+  const result: Record<string, string> = {};
+  const lines = readFileSync(envFilePath, "utf8").split(/\r?\n/);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const stripped = line.startsWith("export ") ? line.slice(7).trim() : line;
+    const idx = stripped.indexOf("=");
+    if (idx <= 0) continue;
+    const key = stripped.slice(0, idx).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    let value = stripped.slice(idx + 1).trim();
+    if ((value.startsWith("\"") && value.endsWith("\"")) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
+/**
+ * K-REV-077 / K-REV-078: Derive post-upgrade qualification-window required
+ * kinds from the exact same effective configuration authority (`loadConfig` +
+ * `normalizeQualificationContext` + `resolveContractRequiredQualificationKinds`)
+ * consumed by the serving Kontrol instance.
+ *
+ * Explicit overrides may add requirements but may never silently subtract
+ * mandatory requirements from the authorized deployment contract.
  */
 export function resolveUpgradeQualificationWindowKinds(
   env: NodeJS.ProcessEnv,
   explicitKinds?: readonly QualificationKind[],
   envFilePath?: string,
 ): QualificationKind[] {
-  if (explicitKinds && explicitKinds.length > 0) {
-    return [...explicitKinds];
-  }
-  const readEnvFileKey = (key: string): string | undefined => {
-    if (!envFilePath || !existsSync(envFilePath)) return undefined;
-    try {
-      const lines = readFileSync(envFilePath, "utf8").split(/\r?\n/);
-      for (const raw of lines) {
-        const line = raw.trim();
-        if (!line || line.startsWith("#")) continue;
-        const idx = line.indexOf("=");
-        if (idx <= 0) continue;
-        if (line.slice(0, idx).trim() !== key) continue;
-        return line.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
-      }
-    } catch {
-      return undefined;
-    }
-    return undefined;
+  const fileEnv = parseServiceEnvironmentFile(envFilePath);
+  const mergedEnv: NodeJS.ProcessEnv = { ...fileEnv, ...env };
+  // Supply minimal non-contract defaults only when the caller invokes this
+  // resolver without filesystem/policy bootstrap env (e.g. unit fixtures);
+  // never override deployment profile, agents, capabilities, or requirement flags.
+  const effectiveEnv: NodeJS.ProcessEnv = {
+    ...mergedEnv,
+    ...(mergedEnv.KONTROL_ALLOWED_ROOTS ? {} : { KONTROL_ALLOWED_ROOTS: "/tmp" }),
+    ...(mergedEnv.KONTROL_AUTH_MODE
+      ? {}
+      : { KONTROL_AUTH_MODE: "tunnel", ...(mergedEnv.KONTROL_POLICY_MODE ? {} : { KONTROL_POLICY_MODE: "allow" }) }),
   };
-  const deploymentProfile = (env.KONTROL_DEPLOYMENT_PROFILE ?? readEnvFileKey("KONTROL_DEPLOYMENT_PROFILE") ?? "")
-    .trim()
-    .toLowerCase() || undefined;
-  const requiredCapabilities = (env.KONTROL_REQUIRED_CAPABILITIES ?? readEnvFileKey("KONTROL_REQUIRED_CAPABILITIES") ?? "")
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-  const defaultConversationMode = (env.KONTROL_DEFAULT_CONVERSATION_MODE ?? readEnvFileKey("KONTROL_DEFAULT_CONVERSATION_MODE") ?? "")
-    .trim() || undefined;
-  return resolveContractRequiredQualificationKinds({
-    deploymentProfile,
-    requiredCapabilities,
-    defaultConversationMode,
+  const effectiveConfig = loadConfig(effectiveEnv);
+  const context = resolveQualificationContext({
+    serverConfig: effectiveConfig,
+    env: effectiveEnv,
+  });
+  const canonicalKinds = resolveContractRequiredQualificationKinds({
+    deploymentProfile: context.deploymentProfile,
+    defaultConversationMode: context.defaultConversationMode,
+    requiredCapabilities: context.requiredCapabilities,
+    requireAgentMessageReceipt: context.requireAgentMessageReceipt,
+    requirePersistentReviewLoop: context.requirePersistentReviewLoop,
+    requireExternalReviewerRoundTrip: context.requireExternalReviewerRoundTrip,
   }) as QualificationKind[];
+
+  if (!explicitKinds || explicitKinds.length === 0) {
+    return canonicalKinds;
+  }
+  for (const kind of explicitKinds) {
+    if (!QUALIFICATION_KINDS.includes(kind)) {
+      throw new Error(`Invalid explicit requiredQualificationKinds entry: "${String(kind)}".`);
+    }
+  }
+  const explicitSet = new Set(explicitKinds);
+  const omitted = canonicalKinds.filter((kind) => !explicitSet.has(kind));
+  if (omitted.length > 0) {
+    throw new Error(
+      `Refusing explicit requiredQualificationKinds override that omits mandatory deployment contract requirement(s) for profile "${effectiveConfig.deploymentProfile}": ${omitted.join(", ")}.`,
+    );
+  }
+  return [...new Set([...canonicalKinds, ...explicitKinds])];
 }
 
 async function upgrade(
