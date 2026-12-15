@@ -2167,31 +2167,55 @@ function parseServiceEnvironmentFile(envFilePath?: string): Record<string, strin
 }
 
 /**
- * K-REV-077 / K-REV-078: Derive post-upgrade qualification-window required
- * kinds from the exact same effective configuration authority (`loadConfig` +
- * `normalizeQualificationContext` + `resolveContractRequiredQualificationKinds`)
- * consumed by the serving Kontrol instance.
+ * K-REV-077 / K-REV-078 / K-REV-083: Derive post-upgrade qualification-window
+ * required kinds from the target service's effective configuration using the
+ * exact same authority chain (`loadConfig` -> `resolveQualificationContext` ->
+ * `resolveContractRequiredQualificationKinds`) consumed by the serving Kontrol
+ * instance.
  *
- * Explicit overrides may add requirements but may never silently subtract
- * mandatory requirements from the authorized deployment contract.
+ * Precedence matches the generated systemd unit (`EnvironmentFile=...`):
+ * - When `envFilePath` exists (real deployment), the target service's
+ *   EnvironmentFile is authoritative. Ambient caller `KONTROL_*` variables are
+ *   excluded so the upgrade caller's shell cannot silently alter or downgrade
+ *   the deployment contract, and no synthetic defaults are substituted for
+ *   missing/malformed service configuration.
+ * - Explicit `authorizedEnvOverrides` (when provided) overlay the target
+ *   service environment intentionally.
+ * - Explicit `explicitKinds` may add requirements but may never silently
+ *   subtract mandatory requirements from the authorized deployment contract.
  */
 export function resolveUpgradeQualificationWindowKinds(
   env: NodeJS.ProcessEnv,
   explicitKinds?: readonly QualificationKind[],
   envFilePath?: string,
+  authorizedEnvOverrides?: Record<string, string>,
 ): QualificationKind[] {
-  const fileEnv = parseServiceEnvironmentFile(envFilePath);
-  const mergedEnv: NodeJS.ProcessEnv = { ...fileEnv, ...env };
-  // Supply minimal non-contract defaults only when the caller invokes this
-  // resolver without filesystem/policy bootstrap env (e.g. unit fixtures);
-  // never override deployment profile, agents, capabilities, or requirement flags.
-  const effectiveEnv: NodeJS.ProcessEnv = {
-    ...mergedEnv,
-    ...(mergedEnv.KONTROL_ALLOWED_ROOTS ? {} : { KONTROL_ALLOWED_ROOTS: "/tmp" }),
-    ...(mergedEnv.KONTROL_AUTH_MODE
-      ? {}
-      : { KONTROL_AUTH_MODE: "tunnel", ...(mergedEnv.KONTROL_POLICY_MODE ? {} : { KONTROL_POLICY_MODE: "allow" }) }),
-  };
+  const hasServiceEnvFile = Boolean(envFilePath && existsSync(envFilePath));
+  let effectiveEnv: NodeJS.ProcessEnv;
+  if (hasServiceEnvFile) {
+    const fileEnv = parseServiceEnvironmentFile(envFilePath);
+    // Preserve only non-KONTROL user-session paths (HOME/XDG_*/PATH) from the
+    // systemd manager environment when absent in the EnvironmentFile; never
+    // let ambient caller KONTROL_* variables alter the target service contract.
+    const managerBase: NodeJS.ProcessEnv = {};
+    for (const key of ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "PATH"] as const) {
+      if (env[key] !== undefined) managerBase[key] = env[key];
+    }
+    effectiveEnv = {
+      ...managerBase,
+      ...fileEnv,
+      ...(authorizedEnvOverrides ?? {}),
+    };
+  } else {
+    const mergedEnv: NodeJS.ProcessEnv = { ...env, ...(authorizedEnvOverrides ?? {}) };
+    effectiveEnv = {
+      ...mergedEnv,
+      ...(mergedEnv.KONTROL_ALLOWED_ROOTS ? {} : { KONTROL_ALLOWED_ROOTS: "/tmp" }),
+      ...(mergedEnv.KONTROL_AUTH_MODE
+        ? {}
+        : { KONTROL_AUTH_MODE: "tunnel", ...(mergedEnv.KONTROL_POLICY_MODE ? {} : { KONTROL_POLICY_MODE: "allow" }) }),
+    };
+  }
   const effectiveConfig = loadConfig(effectiveEnv);
   const context = resolveQualificationContext({
     serverConfig: effectiveConfig,

@@ -1239,8 +1239,13 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         confirmNoLiveExecution: z.boolean().optional().describe("Required (true) for reconcile_dead_execution after verifying no live process remains."),
         participantId: z.string().min(1).optional().describe("Required for reconcile_historical_participant: exact bound participant_id."),
         cancellationIntentId: z.string().min(1).optional().describe("Required for reconcile_historical_participant when a cancellation intent exists."),
+        assignmentId: z.string().min(1).optional().describe("Required for reconcile_historical_participant when the claim has a non-null assignment_id."),
+        executionGeneration: z.number().int().positive().optional().describe("Optional exact execution_generation binding for reconcile_historical_participant."),
+        evidenceClass: z.enum(["observed_remote_termination", "operator_attestation"]).optional().describe("Required for reconcile_historical_participant: distinguishes independently observed termination evidence from operator attestation."),
+        observedEvidenceRef: z.string().min(4).max(500).optional().describe("Required when evidenceClass=observed_remote_termination."),
+        authorizationConfirmationId: z.string().min(4).max(200).optional().describe("Required for reconcile_historical_participant: explicit authenticated operator authorization confirmation ID."),
         confirmParticipantExecutionAbsent: z.boolean().optional().describe("Required (true) for reconcile_historical_participant after independently establishing remote participant execution absence."),
-        absenceEvidence: z.string().min(12).max(1000).optional().describe("Required for reconcile_historical_participant: independent evidence of participant execution absence."),
+        absenceEvidence: z.string().min(12).max(2000).optional().describe("Required for reconcile_historical_participant: complete evidence of participant execution absence."),
         reason: z.string().min(4).max(500).describe("Operator audit reason for abandoning/archiving or reconciling the historical session."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
@@ -1250,7 +1255,9 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         status: z.string(),
         reconciledRunIds: z.array(z.string()).optional(),
         partialReconciliation: z.boolean().optional(),
-        terminationReceiptId: z.string().optional(),
+        evidenceClass: z.enum(["observed_remote_termination", "operator_attestation"]).optional(),
+        recoveryEventId: z.string().optional(),
+        evidenceSha256: z.string().optional(),
         alreadyReconciled: z.boolean().optional(),
       },
       _meta: {},
@@ -1263,6 +1270,11 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       confirmNoLiveExecution,
       participantId,
       cancellationIntentId,
+      assignmentId,
+      executionGeneration,
+      evidenceClass,
+      observedEvidenceRef,
+      authorizationConfirmationId,
       confirmParticipantExecutionAbsent,
       absenceEvidence,
       reason,
@@ -1274,9 +1286,12 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       const report = classifyHistoricalWorkSessionRecovery(config.db, sessionId);
       if (!report) return { content: [{ type: "text" as const, text: `Work session ${sessionId} not found.` }], isError: true };
       if (action === "reconcile_historical_participant") {
-        if (!participantId || !absenceEvidence) {
+        if (!participantId || !absenceEvidence || !evidenceClass || !authorizationConfirmationId) {
           return {
-            content: [{ type: "text" as const, text: "reconcile_historical_participant requires participantId and absenceEvidence." }],
+            content: [{
+              type: "text" as const,
+              text: "reconcile_historical_participant requires participantId, evidenceClass, authorizationConfirmationId, and absenceEvidence.",
+            }],
             isError: true,
           };
         }
@@ -1285,6 +1300,11 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           workSessionId: sessionId,
           participantId,
           cancellationIntentId,
+          assignmentId,
+          executionGeneration,
+          evidenceClass,
+          observedEvidenceRef,
+          authorizationConfirmationId,
           confirmParticipantExecutionAbsent: confirmParticipantExecutionAbsent === true,
           absenceEvidence,
           reason,
@@ -1302,14 +1322,16 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         return {
           content: [{
             type: "text" as const,
-            text: `Reconciled historical participant fence for ${sessionId} (status=${finalStatus}, receipt=${reconciled.terminationReceiptId ?? "n/a"}${reconciled.alreadyReconciled ? ", idempotent" : ""}).`,
+            text: `Reconciled historical participant fence for ${sessionId} (status=${finalStatus}, evidenceClass=${reconciled.evidenceClass ?? evidenceClass}, event=${reconciled.recoveryEventId ?? "n/a"}${reconciled.alreadyReconciled ? ", idempotent" : ""}).`,
           }],
           structuredContent: {
             workSessionId: sessionId,
             previousDisposition: report.disposition,
             status: finalStatus,
             partialReconciliation: finalStatus !== "cancelled",
-            ...(reconciled.terminationReceiptId ? { terminationReceiptId: reconciled.terminationReceiptId } : {}),
+            ...(reconciled.evidenceClass ? { evidenceClass: reconciled.evidenceClass } : {}),
+            ...(reconciled.recoveryEventId ? { recoveryEventId: reconciled.recoveryEventId } : {}),
+            ...(reconciled.evidenceSha256 ? { evidenceSha256: reconciled.evidenceSha256 } : {}),
             alreadyReconciled: Boolean(reconciled.alreadyReconciled),
           },
         };

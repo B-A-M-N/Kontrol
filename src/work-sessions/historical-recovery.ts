@@ -11,7 +11,7 @@
  *   - `abandon_or_archive`             : stale unowned non-terminal session safe to abandon/archive
  *   - `preserve_fence_requires_resolution`: ambiguous execution ownership / active lease fence
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import {
@@ -406,6 +406,10 @@ export function reconcileDeadHistoricalExecution(input: {
   };
 }
 
+export type ParticipantRecoveryEvidenceClass =
+  | "observed_remote_termination"
+  | "operator_attestation";
+
 export interface ReconcileHistoricalParticipantFenceResult {
   ok: boolean;
   reason?: string;
@@ -413,35 +417,44 @@ export interface ReconcileHistoricalParticipantFenceResult {
   workSessionId: string;
   participantId?: string;
   cancellationIntentId?: string;
-  terminationReceiptId?: string;
+  evidenceClass?: ParticipantRecoveryEvidenceClass;
+  recoveryEventId?: string;
   evidenceSha256?: string;
   previousDisposition?: HistoricalWorkSessionDisposition;
 }
 
 const PARTICIPANT_LIVE_HEARTBEAT_WINDOW_MS = 10 * 60_000;
+const PARTICIPANT_RECOVERY_EVENT_TYPE = "work_session.historical_participant_reconciled";
 
 /**
- * K-REV-079: Authenticated operator recovery for historical external
- * participant claims (including legacy records lacking `assignment_id` or
- * `execution_generation`).
+ * K-REV-079 / K-REV-084: Authenticated operator recovery for historical
+ * external participant claims (including legacy records lacking `assignment_id`
+ * or `execution_generation`).
  *
  * Fail-closed invariants:
- * - Requires exact identity binding (`workSessionId`, `participantId`, and
- *   `cancellationIntentId` when a cancellation intent exists).
- * - Refuses foreign participants, unexpired participant leases, or currently
- *   live/recently-seen active participants.
- * - Requires explicit `confirmParticipantExecutionAbsent: true` and independent
- *   non-empty `absenceEvidence` (local-adapter-process-only claims are refused).
- * - Atomically updates the participant claim and bound cancellation intent
- *   inside one SQLite transaction so canonical `finalizeCancellation()` can
- *   safely transition the work session to `cancelled`.
- * - Idempotent when the bound participant claim was already operator-reconciled.
+ * - Requires exact identity binding (`workSessionId`, `participantId`,
+ *   `cancellationIntentId` when an intent exists, `assignmentId` when present
+ *   on the claim/intent, and `executionGeneration` when provided/non-legacy).
+ * - Distinguishes `observed_remote_termination` (requires `observedEvidenceRef`)
+ *   from `operator_attestation` (never represented as a participant-issued
+ *   termination receipt or participant acknowledgement).
+ * - Requires explicit `authorizationConfirmationId`, `confirmParticipantExecutionAbsent: true`,
+ *   complete `absenceEvidence` (min 12 chars), and audit `reason`.
+ * - Persists the COMPLETE recovery evidence record durably in `event_log` inside
+ *   the same SQLite transaction that clears the stale claim and completes the
+ *   cancellation intent.
+ * - Idempotent on repeated requests without fabricating acknowledgements.
  */
 export function reconcileHistoricalParticipantFence(input: {
   database: DatabaseHandle;
   workSessionId: string;
   participantId: string;
   cancellationIntentId?: string;
+  assignmentId?: string;
+  executionGeneration?: number;
+  evidenceClass: ParticipantRecoveryEvidenceClass;
+  observedEvidenceRef?: string;
+  authorizationConfirmationId: string;
   confirmParticipantExecutionAbsent: boolean;
   absenceEvidence: string;
   reason: string;
@@ -490,25 +503,88 @@ export function reconcileHistoricalParticipantFence(input: {
       };
     }
   }
-
-  // Idempotent return if already reconciled by an operator.
+  if (fence.assignmentId) {
+    const providedAssignment = input.assignmentId?.trim() ?? "";
+    if (!providedAssignment || providedAssignment !== fence.assignmentId) {
+      return {
+        ok: false,
+        workSessionId: input.workSessionId,
+        participantId: expectedParticipantId,
+        previousDisposition: report.disposition,
+        reason: `Refused: assignmentId "${providedAssignment || "missing"}" does not match bound claim assignment "${fence.assignmentId}".`,
+      };
+    }
+  }
   if (
-    !fence.active
-    && fence.claimStatus === "cancelled"
-    && typeof fence.terminationReceiptId === "string"
-    && fence.terminationReceiptId.startsWith("operator_reconciled:")
+    input.executionGeneration !== undefined
+    && fence.executionGeneration !== null
+    && fence.executionGeneration !== undefined
+    && input.executionGeneration !== fence.executionGeneration
   ) {
     return {
-      ok: true,
-      alreadyReconciled: true,
+      ok: false,
       workSessionId: input.workSessionId,
       participantId: expectedParticipantId,
-      ...(fence.cancellationIntentId ? { cancellationIntentId: fence.cancellationIntentId } : {}),
-      terminationReceiptId: fence.terminationReceiptId,
       previousDisposition: report.disposition,
+      reason: `Refused: executionGeneration ${input.executionGeneration} does not match bound claim generation ${fence.executionGeneration}.`,
     };
   }
 
+  // Idempotent return if a durable operator recovery event already committed for this claim.
+  if (!fence.active && fence.claimStatus === "cancelled") {
+    try {
+      const prior = input.database.sqlite.prepare(`
+        select id, payload
+          from event_log
+         where session_id = ?
+           and type = ?
+         order by seq desc
+         limit 1
+      `).get(input.workSessionId, PARTICIPANT_RECOVERY_EVENT_TYPE) as { id?: string; payload?: string } | undefined;
+      if (prior?.id && prior.payload) {
+        const parsed = JSON.parse(prior.payload) as {
+          participantId?: string;
+          evidenceClass?: ParticipantRecoveryEvidenceClass;
+          evidenceSha256?: string;
+        };
+        if (parsed.participantId === expectedParticipantId) {
+          return {
+            ok: true,
+            alreadyReconciled: true,
+            workSessionId: input.workSessionId,
+            participantId: expectedParticipantId,
+            ...(fence.cancellationIntentId ? { cancellationIntentId: fence.cancellationIntentId } : {}),
+            ...(parsed.evidenceClass ? { evidenceClass: parsed.evidenceClass } : {}),
+            recoveryEventId: prior.id,
+            ...(parsed.evidenceSha256 ? { evidenceSha256: parsed.evidenceSha256 } : {}),
+            previousDisposition: report.disposition,
+          };
+        }
+      }
+    } catch {
+      // Fall through to normal validation if event_log lookup cannot confirm prior recovery.
+    }
+  }
+
+  if (input.evidenceClass !== "observed_remote_termination" && input.evidenceClass !== "operator_attestation") {
+    return {
+      ok: false,
+      workSessionId: input.workSessionId,
+      participantId: expectedParticipantId,
+      previousDisposition: report.disposition,
+      reason: `Refused: invalid evidenceClass "${String(input.evidenceClass)}"; expected "observed_remote_termination" or "operator_attestation".`,
+    };
+  }
+  const authorizationConfirmationId = input.authorizationConfirmationId.trim();
+  if (authorizationConfirmationId.length < 4) {
+    return {
+      ok: false,
+      workSessionId: input.workSessionId,
+      participantId: expectedParticipantId,
+      previousDisposition: report.disposition,
+      reason: "Explicit authenticated operator authorizationConfirmationId (at least 4 characters) is required.",
+    };
+  }
   if (!input.confirmParticipantExecutionAbsent) {
     return {
       ok: false,
@@ -535,7 +611,17 @@ export function reconcileHistoricalParticipantFence(input: {
       workSessionId: input.workSessionId,
       participantId: expectedParticipantId,
       previousDisposition: report.disposition,
-      reason: "Independent absenceEvidence (at least 12 characters describing remote participant/enrollment verification) is required.",
+      reason: "Complete absenceEvidence (at least 12 characters describing remote participant/enrollment verification) is required.",
+    };
+  }
+  const observedEvidenceRef = input.observedEvidenceRef?.trim() || undefined;
+  if (input.evidenceClass === "observed_remote_termination" && (!observedEvidenceRef || observedEvidenceRef.length < 4)) {
+    return {
+      ok: false,
+      workSessionId: input.workSessionId,
+      participantId: expectedParticipantId,
+      previousDisposition: report.disposition,
+      reason: "evidenceClass=observed_remote_termination requires a non-empty observedEvidenceRef identifying the external termination observation.",
     };
   }
 
@@ -587,44 +673,76 @@ export function reconcileHistoricalParticipantFence(input: {
     }
   }
 
-  const evidenceSha256 = createHash("sha256")
-    .update(JSON.stringify({
-      workSessionId: input.workSessionId,
-      participantId: expectedParticipantId,
-      cancellationIntentId: fence.cancellationIntentId ?? null,
-      absenceEvidence,
-      reason,
-      operatorPrincipalId: input.operatorPrincipalId ?? "operator",
-    }))
-    .digest("hex");
-  const terminationReceiptId = `operator_reconciled:${evidenceSha256.slice(0, 16)}`;
+  const recoveryEventId = `evt_part_recovery_${randomUUID()}`;
+  const fullEvidenceRecord = {
+    schemaVersion: 1,
+    recoveryEventId,
+    workSessionId: input.workSessionId,
+    participantId: expectedParticipantId,
+    assignmentId: fence.assignmentId ?? null,
+    executionGeneration: fence.executionGeneration ?? null,
+    legacyMissingAssignmentId: Boolean(fence.legacyMissingAssignmentId),
+    cancellationIntentId: fence.cancellationIntentId ?? null,
+    evidenceClass: input.evidenceClass,
+    ...(observedEvidenceRef ? { observedEvidenceRef } : {}),
+    absenceEvidence,
+    reason,
+    authorizationConfirmationId,
+    operatorPrincipalId: input.operatorPrincipalId ?? "operator",
+    participantIssuedReceipt: false,
+    reconciledAt: nowIso,
+  };
+  const evidenceSha256 = createHash("sha256").update(JSON.stringify(fullEvidenceRecord)).digest("hex");
+  const persistedPayload = JSON.stringify({ ...fullEvidenceRecord, evidenceSha256 });
+  // K-REV-084: Never fabricate a participant-issued termination receipt for an
+  // operator attestation; only record an explicit observed-termination marker
+  // when external termination was independently observed.
+  const observedReceiptMarker = input.evidenceClass === "observed_remote_termination"
+    ? `observed_termination:${evidenceSha256.slice(0, 16)}`
+    : null;
+
+  const sessionRow = input.database.db.select({ workspaceSessionId: workSessions.workspaceSessionId })
+    .from(workSessions)
+    .where(eq(workSessions.id, input.workSessionId))
+    .get();
 
   input.database.sqlite.transaction(() => {
+    input.database.sqlite.prepare(`
+      insert into event_log (id, type, session_id, payload, created_at, workspace_session_id)
+      values (?, ?, ?, ?, ?, ?)
+    `).run(
+      recoveryEventId,
+      PARTICIPANT_RECOVERY_EVENT_TYPE,
+      input.workSessionId,
+      persistedPayload,
+      nowIso,
+      sessionRow?.workspaceSessionId ?? null,
+    );
+
     input.database.sqlite.prepare(`
       update participant_task_claims
          set status = 'cancelled',
              uncertain_termination = 0,
-             termination_receipt_id = ?,
+             termination_receipt_id = coalesce(termination_receipt_id, ?),
              updated_at = ?
        where work_session_id = ?
          and participant_id = ?
-    `).run(terminationReceiptId, nowIso, input.workSessionId, expectedParticipantId);
+    `).run(observedReceiptMarker, nowIso, input.workSessionId, expectedParticipantId);
 
     if (fence.cancellationIntentId) {
+      // Never populate acknowledged_by_participant_id / acknowledged_at for
+      // operator-reconciled records so operator attestations are never
+      // confused with participant-issued acknowledgements.
       input.database.sqlite.prepare(`
         update work_session_cancellation_intents
            set status = 'completed',
                completed_at = coalesce(completed_at, ?),
-               termination_receipt_id = coalesce(termination_receipt_id, ?),
-               acknowledged_by_participant_id = coalesce(acknowledged_by_participant_id, ?),
-               acknowledged_at = coalesce(acknowledged_at, ?)
+               termination_receipt_id = coalesce(termination_receipt_id, ?)
          where id = ?
            and target_work_session_id = ?
       `).run(
         nowIso,
-        terminationReceiptId,
-        `operator:${input.operatorPrincipalId ?? "reviewer"}`,
-        nowIso,
+        observedReceiptMarker,
         fence.cancellationIntentId,
         input.workSessionId,
       );
@@ -637,7 +755,8 @@ export function reconcileHistoricalParticipantFence(input: {
     workSessionId: input.workSessionId,
     participantId: expectedParticipantId,
     ...(fence.cancellationIntentId ? { cancellationIntentId: fence.cancellationIntentId } : {}),
-    terminationReceiptId,
+    evidenceClass: input.evidenceClass,
+    recoveryEventId,
     evidenceSha256,
     previousDisposition: report.disposition,
   };

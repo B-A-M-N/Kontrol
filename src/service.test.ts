@@ -1835,24 +1835,59 @@ try {
     });
     assert.ok(withExternal.includes("external_reviewer_round_trip"), "KONTROL_REQUIRE_EXTERNAL_REVIEWER_ROUND_TRIP=1 must add external_reviewer_round_trip");
 
-    // 6. Service environmentFile fallback and caller-env precedence
+    // 6. K-REV-083: Service environmentFile is authoritative over ambient caller KONTROL_* env
     const envFilePath = join(isolatedRoot, "environment");
     writeFileSync(
       envFilePath,
-      "KONTROL_DEPLOYMENT_PROFILE=native_orchestration\nKONTROL_REQUIRE_EXTERNAL_REVIEWER_ROUND_TRIP=1\n",
+      [
+        "KONTROL_AUTH_MODE=tunnel",
+        "KONTROL_POLICY_MODE=allow",
+        `KONTROL_ALLOWED_ROOTS=${isolatedRoot}`,
+        "KONTROL_DEPLOYMENT_PROFILE=native_orchestration",
+        "KONTROL_REQUIRE_EXTERNAL_REVIEWER_ROUND_TRIP=1",
+      ].join("\n") + "\n",
       "utf8",
     );
     const fromEnvFile = resolveUpgradeQualificationWindowKinds(baseFixtureEnv, undefined, envFilePath);
-    assert.equal(fromEnvFile.length, 8, "envFile fallback must derive 7 native kinds + external_reviewer_round_trip");
-    const overriddenByCallerEnv = resolveUpgradeQualificationWindowKinds(
+    assert.equal(fromEnvFile.length, 8, "envFile must derive 7 native kinds + external_reviewer_round_trip");
+    assert.equal(fromEnvFile.includes("webui_round_trip"), false, "native_orchestration must never acquire WebUI requirements");
+
+    // Ambient caller KONTROL_DEPLOYMENT_PROFILE=workspace_only MUST NOT downgrade the target service!
+    const shieldedFromCallerEnv = resolveUpgradeQualificationWindowKinds(
       { ...baseFixtureEnv, KONTROL_DEPLOYMENT_PROFILE: "workspace_only", KONTROL_REQUIRE_EXTERNAL_REVIEWER_ROUND_TRIP: "0" },
       undefined,
       envFilePath,
     );
+    assert.equal(
+      shieldedFromCallerEnv.length,
+      8,
+      "ambient caller KONTROL_* env must NOT override target service environmentFile",
+    );
+
+    // Explicit authorized override DOES apply intentionally
+    const explicitAuthorizedOverride = resolveUpgradeQualificationWindowKinds(
+      baseFixtureEnv,
+      undefined,
+      envFilePath,
+      { KONTROL_DEPLOYMENT_PROFILE: "workspace_only", KONTROL_REQUIRE_EXTERNAL_REVIEWER_ROUND_TRIP: "0" },
+    );
     assert.deepEqual(
-      [...overriddenByCallerEnv].sort(),
+      [...explicitAuthorizedOverride].sort(),
       ["reviewed_task_real_agent", "worker_cancellation"],
-      "explicit caller env takes precedence over environmentFile",
+      "explicit authorizedEnvOverrides may intentionally override service envFile",
+    );
+
+    // Real service envFile missing required KONTROL_ALLOWED_ROOTS must FAIL CLOSED (no synthetic default!)
+    const malformedEnvFile = join(isolatedRoot, "malformed-env");
+    writeFileSync(
+      malformedEnvFile,
+      "KONTROL_AUTH_MODE=tunnel\nKONTROL_POLICY_MODE=allow\nKONTROL_DEPLOYMENT_PROFILE=native_orchestration\n",
+      "utf8",
+    );
+    assert.throws(
+      () => resolveUpgradeQualificationWindowKinds(baseFixtureEnv, undefined, malformedEnvFile),
+      /KONTROL_ALLOWED_ROOTS/,
+      "real service envFile missing required config must fail closed without synthetic defaults",
     );
 
     // 7. Invalid deployment profile is rejected (parity with loadConfig)

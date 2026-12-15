@@ -253,6 +253,8 @@ try {
     workSessionId: "wsess_legacy_participant",
     participantId: "part_foreign",
     cancellationIntentId: "wscancel_legacy_1",
+    evidenceClass: "operator_attestation",
+    authorizationConfirmationId: "op-auth-foreign",
     confirmParticipantExecutionAbsent: true,
     absenceEvidence: "Confirmed revoked participant has zero remote tasks or active sessions",
     reason: "foreign test",
@@ -267,6 +269,8 @@ try {
     workSessionId: "wsess_legacy_participant",
     participantId: "part_dead_legacy",
     cancellationIntentId: "wscancel_wrong",
+    evidenceClass: "operator_attestation",
+    authorizationConfirmationId: "op-auth-bad-intent",
     confirmParticipantExecutionAbsent: true,
     absenceEvidence: "Confirmed revoked participant has zero remote tasks or active sessions",
     reason: "bad intent test",
@@ -275,12 +279,46 @@ try {
   assert.equal(badIntentRes.ok, false);
   assert.match(badIntentRes.reason ?? "", /cancellationIntentId/i);
 
+  // Contradictory observed_remote_termination without observedEvidenceRef refused (K-REV-084)
+  const missingRefRes = reconcileHistoricalParticipantFence({
+    database: handle,
+    workSessionId: "wsess_legacy_participant",
+    participantId: "part_dead_legacy",
+    cancellationIntentId: "wscancel_legacy_1",
+    evidenceClass: "observed_remote_termination",
+    authorizationConfirmationId: "op-auth-no-ref",
+    confirmParticipantExecutionAbsent: true,
+    absenceEvidence: "Claimed observed termination without providing an external observation reference",
+    reason: "contradictory evidence test",
+    now,
+  });
+  assert.equal(missingRefRes.ok, false);
+  assert.match(missingRefRes.reason ?? "", /observedEvidenceRef/i);
+
+  // Missing authorizationConfirmationId refused (K-REV-084)
+  const missingAuthRes = reconcileHistoricalParticipantFence({
+    database: handle,
+    workSessionId: "wsess_legacy_participant",
+    participantId: "part_dead_legacy",
+    cancellationIntentId: "wscancel_legacy_1",
+    evidenceClass: "operator_attestation",
+    authorizationConfirmationId: "",
+    confirmParticipantExecutionAbsent: true,
+    absenceEvidence: "Verified participant part_dead_legacy is revoked since 2026-11-24 with no remote host",
+    reason: "missing auth test",
+    now,
+  });
+  assert.equal(missingAuthRes.ok, false);
+  assert.match(missingAuthRes.reason ?? "", /authorizationConfirmationId/i);
+
   // Missing confirmation / weak evidence refused
   const noEvidenceRes = reconcileHistoricalParticipantFence({
     database: handle,
     workSessionId: "wsess_legacy_participant",
     participantId: "part_dead_legacy",
     cancellationIntentId: "wscancel_legacy_1",
+    evidenceClass: "operator_attestation",
+    authorizationConfirmationId: "op-auth-weak",
     confirmParticipantExecutionAbsent: true,
     absenceEvidence: "gone",
     reason: "weak evidence",
@@ -289,38 +327,66 @@ try {
   assert.equal(noEvidenceRes.ok, false);
   assert.match(noEvidenceRes.reason ?? "", /absenceEvidence/i);
 
-  // Valid legacy participant reconciliation succeeds atomically
+  // Valid legacy participant reconciliation via operator_attestation succeeds atomically
+  // and persists COMPLETE recovery evidence in event_log WITHOUT fabricating participant receipts.
+  const fullAbsenceEvidence = "Verified participant part_dead_legacy is revoked since 2026-11-24 with no remote host or active enrollment";
   const okPartRes = reconcileHistoricalParticipantFence({
     database: handle,
     workSessionId: "wsess_legacy_participant",
     participantId: "part_dead_legacy",
     cancellationIntentId: "wscancel_legacy_1",
+    evidenceClass: "operator_attestation",
+    authorizationConfirmationId: "op-auth-legacy-001",
     confirmParticipantExecutionAbsent: true,
-    absenceEvidence: "Verified participant part_dead_legacy is revoked since 2026-11-24 with no remote host or active enrollment",
-    reason: "K-REV-079 legacy federation participant reconciled",
+    absenceEvidence: fullAbsenceEvidence,
+    reason: "K-REV-084 legacy federation participant reconciled",
     operatorPrincipalId: "op-reviewer",
     now,
   });
   assert.equal(okPartRes.ok, true);
   assert.equal(okPartRes.alreadyReconciled, false);
-  assert.match(okPartRes.terminationReceiptId ?? "", /^operator_reconciled:/);
+  assert.equal(okPartRes.evidenceClass, "operator_attestation");
+  assert.match(okPartRes.recoveryEventId ?? "", /^evt_part_recovery_/);
   assert.equal(hasActiveExternalParticipantExecution(handle, "wsess_legacy_participant"), false);
 
-  // Repeated recovery request is idempotent
+  // K-REV-084: Verify complete evidence persisted in event_log and NO fabricated participant receipt/ack
+  const persistedEvent = handle.sqlite.prepare(
+    "select id, payload from event_log where id = ?",
+  ).get(okPartRes.recoveryEventId) as { id: string; payload: string } | undefined;
+  assert.ok(persistedEvent, "complete recovery record must be persisted in event_log");
+  const parsedEvent = JSON.parse(persistedEvent.payload) as Record<string, unknown>;
+  assert.equal(parsedEvent.absenceEvidence, fullAbsenceEvidence, "full absenceEvidence must be persisted verbatim");
+  assert.equal(parsedEvent.evidenceClass, "operator_attestation");
+  assert.equal(parsedEvent.participantIssuedReceipt, false);
+  assert.equal(parsedEvent.authorizationConfirmationId, "op-auth-legacy-001");
+  assert.equal(parsedEvent.legacyMissingAssignmentId, true);
+
+  const intentAfter = handle.sqlite.prepare(
+    "select status, termination_receipt_id as receiptId, acknowledged_by_participant_id as ackBy from work_session_cancellation_intents where id = ?",
+  ).get("wscancel_legacy_1") as { status: string; receiptId: string | null; ackBy: string | null };
+  assert.equal(intentAfter.status, "completed");
+  assert.equal(intentAfter.ackBy, null, "operator attestation must NEVER fabricate acknowledged_by_participant_id");
+  assert.equal(intentAfter.receiptId, null, "operator attestation must NEVER fabricate participant termination_receipt_id");
+
+  // Repeated recovery request is idempotent and returns the same persisted recoveryEventId
   const repeatPartRes = reconcileHistoricalParticipantFence({
     database: handle,
     workSessionId: "wsess_legacy_participant",
     participantId: "part_dead_legacy",
     cancellationIntentId: "wscancel_legacy_1",
+    evidenceClass: "operator_attestation",
+    authorizationConfirmationId: "op-auth-legacy-001",
     confirmParticipantExecutionAbsent: true,
-    absenceEvidence: "Verified participant part_dead_legacy is revoked since 2026-11-24 with no remote host or active enrollment",
-    reason: "K-REV-079 repeat check",
+    absenceEvidence: fullAbsenceEvidence,
+    reason: "K-REV-084 repeat check",
     now,
   });
   assert.equal(repeatPartRes.ok, true);
   assert.equal(repeatPartRes.alreadyReconciled, true);
+  assert.equal(repeatPartRes.recoveryEventId, okPartRes.recoveryEventId);
 
-  // Live active participant claim with unexpired lease MUST be refused
+  // Live active participant claim with unexpired lease MUST be refused;
+  // mismatched assignmentId on modern non-legacy claim MUST also be refused!
   seedSession("wsess_live_participant", "cancelling");
   handle.sqlite.prepare(`
     insert into participants (participant_id, display_name, principal_id, transport_type, enrollment_status, created_at, updated_at, last_heartbeat_at)
@@ -340,10 +406,29 @@ try {
     "2026-12-12T01:55:00.000Z",
     "2026-12-12T01:55:00.000Z",
   );
+  const wrongAssignmentRefused = reconcileHistoricalParticipantFence({
+    database: handle,
+    workSessionId: "wsess_live_participant",
+    participantId: "part_live_1",
+    assignmentId: "asgn_wrong",
+    evidenceClass: "operator_attestation",
+    authorizationConfirmationId: "op-auth-asgn",
+    confirmParticipantExecutionAbsent: true,
+    absenceEvidence: "Attempted reconciliation with wrong assignmentId must be rejected",
+    reason: "wrong assignment",
+    now,
+  });
+  assert.equal(wrongAssignmentRefused.ok, false);
+  assert.match(wrongAssignmentRefused.reason ?? "", /assignmentId/i);
+
   const livePartRefused = reconcileHistoricalParticipantFence({
     database: handle,
     workSessionId: "wsess_live_participant",
     participantId: "part_live_1",
+    assignmentId: "asgn_live_1",
+    executionGeneration: 1,
+    evidenceClass: "operator_attestation",
+    authorizationConfirmationId: "op-auth-live",
     confirmParticipantExecutionAbsent: true,
     absenceEvidence: "Attempted reconciliation against active lease must be rejected",
     reason: "should refuse live lease",
