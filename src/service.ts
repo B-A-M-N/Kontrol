@@ -23,7 +23,8 @@ import {
   reconcileQualificationWindow,
   type QualificationWindowPolicy,
 } from "./deployment/qualification-window.js";
-import { DEFAULT_REQUIRED_QUALIFICATION_KINDS } from "./qualification/operational-status.js";
+import { resolveContractRequiredQualificationKinds } from "./operational-capability-contract.mjs";
+import type { QualificationKind } from "./qualification/runtime-receipts.js";
 import { writeDeploymentAdmissionEvidence } from "./release-evidence.js";
 import {
   loadRollbackCapsule,
@@ -2137,6 +2138,53 @@ async function executeLegacyRollbackWithoutCapsule(input: {
   }
 }
 
+/**
+ * K-REV-077: Derive post-upgrade qualification-window required kinds from the
+ * authoritative deployment capability contract rather than hardcoding a
+ * two-kind default. Falls back to the service environment file when the
+ * caller's process environment does not set `KONTROL_DEPLOYMENT_PROFILE`.
+ */
+export function resolveUpgradeQualificationWindowKinds(
+  env: NodeJS.ProcessEnv,
+  explicitKinds?: readonly QualificationKind[],
+  envFilePath?: string,
+): QualificationKind[] {
+  if (explicitKinds && explicitKinds.length > 0) {
+    return [...explicitKinds];
+  }
+  const readEnvFileKey = (key: string): string | undefined => {
+    if (!envFilePath || !existsSync(envFilePath)) return undefined;
+    try {
+      const lines = readFileSync(envFilePath, "utf8").split(/\r?\n/);
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line || line.startsWith("#")) continue;
+        const idx = line.indexOf("=");
+        if (idx <= 0) continue;
+        if (line.slice(0, idx).trim() !== key) continue;
+        return line.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  };
+  const deploymentProfile = (env.KONTROL_DEPLOYMENT_PROFILE ?? readEnvFileKey("KONTROL_DEPLOYMENT_PROFILE") ?? "")
+    .trim()
+    .toLowerCase() || undefined;
+  const requiredCapabilities = (env.KONTROL_REQUIRED_CAPABILITIES ?? readEnvFileKey("KONTROL_REQUIRED_CAPABILITIES") ?? "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  const defaultConversationMode = (env.KONTROL_DEFAULT_CONVERSATION_MODE ?? readEnvFileKey("KONTROL_DEFAULT_CONVERSATION_MODE") ?? "")
+    .trim() || undefined;
+  return resolveContractRequiredQualificationKinds({
+    deploymentProfile,
+    requiredCapabilities,
+    defaultConversationMode,
+  }) as QualificationKind[];
+}
+
 async function upgrade(
   paths: ServicePaths,
   dependencies: ServiceCommandDependencies,
@@ -2277,7 +2325,11 @@ async function upgrade(
               candidateBuildId: candidate.buildId,
               candidateContentSha256: candidate.contentSha256,
               deploymentId,
-              requiredQualificationKinds: windowOpt.requiredQualificationKinds ?? [...DEFAULT_REQUIRED_QUALIFICATION_KINDS],
+              requiredQualificationKinds: resolveUpgradeQualificationWindowKinds(
+                env,
+                windowOpt.requiredQualificationKinds,
+                paths.environmentFile,
+              ),
               expiresAt: windowOpt.expiresAt,
               failureDisposition: windowOpt.failureDisposition ?? "retain_restricted_pending_operator",
             },

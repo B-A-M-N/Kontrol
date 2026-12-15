@@ -11,7 +11,7 @@ import { captureMigrationBackup } from "./db/deployment-backup.js";
 import { acquireDeploymentLock, releaseDeploymentLock } from "./deployment-lock.js";
 import { readInstalledPort } from "./service.js";
 import { LATEST_SCHEMA_VERSION } from "./db/migrations.js";
-import { probeTunnelChannel, readServiceBuild, recoverTunnel, renderKontrolTargetUnit, renderServiceComponentUnit, renderUserServiceUnit, requireTunnelReviewerWiring, runServiceCommand, servicePaths, waitForCoreReady, withTunnelReviewerAuth } from "./service.js";
+import { probeTunnelChannel, readServiceBuild, recoverTunnel, renderKontrolTargetUnit, renderServiceComponentUnit, renderUserServiceUnit, requireTunnelReviewerWiring, resolveUpgradeQualificationWindowKinds, runServiceCommand, servicePaths, waitForCoreReady, withTunnelReviewerAuth } from "./service.js";
 import { writeKontrolAuth, writeKontrolConfig } from "./user-config.js";
 
 // Test isolation: fixtures must resolve credentials/config from the values
@@ -1751,6 +1751,56 @@ try {
   } finally {
     rmSync(gateRoot, { recursive: true, force: true });
   }
+}
+
+// K-REV-077: post-upgrade qualification-window requirements must derive from
+// the authoritative deployment capability contract (all 7 native kinds for
+// native_orchestration, zero WebUI kinds).
+{
+  const nativeKinds = resolveUpgradeQualificationWindowKinds({
+    KONTROL_DEPLOYMENT_PROFILE: "native_orchestration",
+  });
+  assert.deepEqual(
+    [...nativeKinds].sort(),
+    [
+      "agent_message_round_trip",
+      "multi_participant_federation",
+      "native_surface_round_trip",
+      "persistent_review_loop",
+      "reviewed_task_real_agent",
+      "worker_cancellation",
+      "worker_handoff",
+    ],
+    "native_orchestration must derive all 7 native qualification kinds",
+  );
+  assert.equal(nativeKinds.includes("webui_round_trip"), false, "native_orchestration must not require webui_round_trip");
+  assert.equal(nativeKinds.includes("workspace_app_human_control"), false, "native_orchestration must not require workspace_app_human_control");
+
+  const workspaceOnlyKinds = resolveUpgradeQualificationWindowKinds({
+    KONTROL_DEPLOYMENT_PROFILE: "workspace_only",
+  });
+  assert.deepEqual(
+    [...workspaceOnlyKinds].sort(),
+    ["reviewed_task_real_agent", "worker_cancellation"],
+    "workspace_only derives the two baseline kinds",
+  );
+
+  const envFileDir = mkdtempSync(join(tmpdir(), "kontrol-krev077-"));
+  try {
+    const envFilePath = join(envFileDir, "environment");
+    writeFileSync(envFilePath, "KONTROL_DEPLOYMENT_PROFILE=native_orchestration\n", "utf8");
+    const fromEnvFile = resolveUpgradeQualificationWindowKinds({}, undefined, envFilePath);
+    assert.equal(fromEnvFile.length, 7, "envFile fallback must derive all 7 native kinds");
+    assert.equal(fromEnvFile.includes("webui_round_trip"), false);
+  } finally {
+    rmSync(envFileDir, { recursive: true, force: true });
+  }
+
+  const explicitOverride = resolveUpgradeQualificationWindowKinds(
+    { KONTROL_DEPLOYMENT_PROFILE: "native_orchestration" },
+    ["worker_cancellation"],
+  );
+  assert.deepEqual(explicitOverride, ["worker_cancellation"], "explicit override is preserved");
 }
 
 console.log("service.test.ts: all assertions passed");

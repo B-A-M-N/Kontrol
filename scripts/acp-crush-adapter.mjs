@@ -46,6 +46,56 @@ const {
 } = readOnlyExecutionModule;
 
 const KONTROL_ACP_URL = process.env.KONTROL_ACP_URL || "http://127.0.0.1:7676/acp";
+
+/**
+ * K-REV-076: Resolve and validate the Kontrol MCP endpoint for CRUSH worker
+ * control shells. Prefers an explicit `KONTROL_MCP_URL`, otherwise derives
+ * `/mcp` canonically from `KONTROL_ACP_URL`, and fails closed when neither is
+ * a valid http(s) URL.
+ */
+export function resolveCrushMcpUrl({
+  mcpUrl = process.env.KONTROL_MCP_URL,
+  acpUrl = process.env.KONTROL_ACP_URL ?? KONTROL_ACP_URL,
+} = {}) {
+  const explicit = typeof mcpUrl === "string" ? mcpUrl.trim() : "";
+  if (explicit) {
+    let parsed;
+    try {
+      parsed = new URL(explicit);
+    } catch {
+      throw new Error(`Invalid KONTROL_MCP_URL: "${explicit}" is not a valid URL.`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`Invalid KONTROL_MCP_URL protocol "${parsed.protocol}"; expected http: or https:.`);
+    }
+    return parsed.toString().replace(/\/$/, "");
+  }
+
+  const fallbackAcp = typeof acpUrl === "string" ? acpUrl.trim() : "";
+  if (!fallbackAcp) {
+    throw new Error("Missing Kontrol MCP endpoint: configure KONTROL_MCP_URL or a valid KONTROL_ACP_URL.");
+  }
+  let parsedAcp;
+  try {
+    parsedAcp = new URL(fallbackAcp);
+  } catch {
+    throw new Error(`Invalid KONTROL_ACP_URL for MCP fallback: "${fallbackAcp}" is not a valid URL.`);
+  }
+  if (parsedAcp.protocol !== "http:" && parsedAcp.protocol !== "https:") {
+    throw new Error(`Invalid KONTROL_ACP_URL protocol "${parsedAcp.protocol}"; expected http: or https:.`);
+  }
+  const normalizedPath = parsedAcp.pathname.replace(/\/+$/, "");
+  if (normalizedPath.endsWith("/acp")) {
+    parsedAcp.pathname = `${normalizedPath.slice(0, -4)}/mcp`;
+  } else if (normalizedPath === "" || normalizedPath === "/") {
+    parsedAcp.pathname = "/mcp";
+  } else {
+    parsedAcp.pathname = `${normalizedPath}/mcp`;
+  }
+  parsedAcp.search = "";
+  parsedAcp.hash = "";
+  return parsedAcp.toString().replace(/\/$/, "");
+}
 const AGENT_SECRET = process.env.KONTROL_ACP_AGENT_SECRET;
 const ADAPTER_SECRET = process.env.KONTROL_ACP_ADAPTER_SECRET;
 const AGENT_BIN = (process.env.ACP_AGENT_BIN || "crush").toLowerCase();
@@ -1046,7 +1096,10 @@ export function workerEnvironment(run, source = process.env) {
   if (run.workerToken) env.KONTROL_WORKER_TOKEN = run.workerToken;
   if (run.workerControlFile) {
     env.KONTROL_WORKER_CONTROL_FILE = run.workerControlFile;
-    env.KONTROL_MCP_URL = process.env.KONTROL_MCP_URL || `${KONTROL_BASE_URL}/mcp`;
+    env.KONTROL_MCP_URL = resolveCrushMcpUrl({
+      mcpUrl: source.KONTROL_MCP_URL,
+      acpUrl: source.KONTROL_ACP_URL ?? KONTROL_ACP_URL,
+    });
   }
   return env;
 }

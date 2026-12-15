@@ -368,4 +368,66 @@ try {
   rmSync(root, { recursive: true, force: true });
 }
 
+// K-REV-076: CRUSH adapter MCP endpoint resolution (explicit, canonical /acp -> /mcp fallback, fail-closed missing/invalid).
+{
+  const crushMod = await import("../scripts/acp-crush-adapter.mjs");
+  assert.equal(
+    crushMod.resolveCrushMcpUrl({ mcpUrl: "http://127.0.0.1:18705/mcp/", acpUrl: "http://127.0.0.1:7676/acp" }),
+    "http://127.0.0.1:18705/mcp",
+    "explicit KONTROL_MCP_URL takes precedence",
+  );
+  assert.equal(
+    crushMod.resolveCrushMcpUrl({ mcpUrl: "", acpUrl: "http://127.0.0.1:7676/acp" }),
+    "http://127.0.0.1:7676/mcp",
+    "canonical fallback replaces trailing /acp with /mcp",
+  );
+  assert.equal(
+    crushMod.resolveCrushMcpUrl({ mcpUrl: undefined, acpUrl: "https://kontrol.example.com/base/acp/" }),
+    "https://kontrol.example.com/base/mcp",
+    "canonical fallback preserves base path prefix",
+  );
+  assert.equal(
+    crushMod.resolveCrushMcpUrl({ mcpUrl: undefined, acpUrl: "http://127.0.0.1:7676" }),
+    "http://127.0.0.1:7676/mcp",
+    "canonical fallback appends /mcp to origin-only URL",
+  );
+  assert.throws(
+    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "", acpUrl: "" }),
+    /Missing Kontrol MCP endpoint/,
+    "missing both endpoints must fail closed",
+  );
+  assert.throws(
+    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "not-a-url", acpUrl: "http://127.0.0.1:7676/acp" }),
+    /Invalid KONTROL_MCP_URL/,
+    "invalid explicit KONTROL_MCP_URL must fail closed",
+  );
+  assert.throws(
+    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "file:///etc/passwd", acpUrl: "http://127.0.0.1:7676/acp" }),
+    /Invalid KONTROL_MCP_URL protocol/,
+    "non-http(s) KONTROL_MCP_URL must fail closed",
+  );
+  assert.throws(
+    () => crushMod.resolveCrushMcpUrl({ mcpUrl: "", acpUrl: "ftp://127.0.0.1:7676/acp" }),
+    /Invalid KONTROL_ACP_URL protocol/,
+    "non-http(s) KONTROL_ACP_URL fallback must fail closed",
+  );
+  const prevMcpUrl = process.env.KONTROL_MCP_URL;
+  delete process.env.KONTROL_MCP_URL;
+  try {
+    const workerEnv = crushMod.workerEnvironment({
+      workspaceSessionId: "ws-krev076",
+      workSessionId: "wsess-krev076",
+      workerControlFile: "/tmp/kontrol-worker-control.json",
+    });
+    assert.equal(
+      workerEnv.KONTROL_MCP_URL,
+      "http://127.0.0.1:7676/mcp",
+      "workerEnvironment must resolve KONTROL_MCP_URL canonically without ReferenceError when KONTROL_MCP_URL is unset",
+    );
+  } finally {
+    if (prevMcpUrl === undefined) delete process.env.KONTROL_MCP_URL;
+    else process.env.KONTROL_MCP_URL = prevMcpUrl;
+  }
+}
+
 console.log("worker-control-cli.test.ts: all assertions passed");
