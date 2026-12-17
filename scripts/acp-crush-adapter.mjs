@@ -115,7 +115,7 @@ export function resolveCrushMcpUrl({
  */
 export async function prepareGuardedCrushLaunch({
   run,
-  env = process.env,
+  endpointEnv = process.env,
   needsWorkerControl = Boolean(run?.workSessionId),
   prepareCredential = () => prepareWorkerControlCredential(run),
   buildLaunch = () => buildAgentLaunch(run),
@@ -124,8 +124,8 @@ export async function prepareGuardedCrushLaunch({
 }) {
   if (needsWorkerControl) {
     run.resolvedMcpUrl = resolveCrushMcpUrl({
-      mcpUrl: env.KONTROL_MCP_URL,
-      acpUrl: env.KONTROL_ACP_URL,
+      mcpUrl: endpointEnv.KONTROL_MCP_URL,
+      acpUrl: endpointEnv.KONTROL_ACP_URL,
     });
   }
   try {
@@ -697,7 +697,10 @@ async function handleRunRequest(req, res, body) {
   try {
     agentLaunch = await prepareGuardedCrushLaunch({
       run,
-      env: process.env,
+      endpointEnv: {
+        KONTROL_MCP_URL: process.env.KONTROL_MCP_URL,
+        KONTROL_ACP_URL: process.env.KONTROL_ACP_URL,
+      },
       needsWorkerControl: Boolean(workSessionId),
       prepareCredential: () => {
         run.workerToken = signWorkerToken({

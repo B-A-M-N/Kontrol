@@ -444,7 +444,7 @@ try {
   await assert.rejects(
     () => crushMod.prepareGuardedCrushLaunch({
       run: { workSessionId: "wsess-bad-ep" },
-      env: { KONTROL_MCP_URL: "http://user:pw@127.0.0.1:18705/mcp" },
+      endpointEnv: { KONTROL_MCP_URL: "http://user:pw@127.0.0.1:18705/mcp" },
       prepareCredential: () => { credCreated += 1; },
       buildLaunch: () => ({ command: "crush", args: [], env: {} }),
       persistReceipt: async () => undefined,
@@ -460,7 +460,7 @@ try {
   await assert.rejects(
     () => crushMod.prepareGuardedCrushLaunch({
       run: { workSessionId: "wsess-build-fail" },
-      env: { KONTROL_ACP_URL: "http://127.0.0.1:18705/acp" },
+      endpointEnv: { KONTROL_ACP_URL: "http://127.0.0.1:18705/acp" },
       prepareCredential: () => { credCreated += 1; },
       buildLaunch: () => { throw new Error("simulated launch prep failure"); },
       persistReceipt: async () => undefined,
@@ -477,7 +477,7 @@ try {
   await assert.rejects(
     () => crushMod.prepareGuardedCrushLaunch({
       run: { workSessionId: "wsess-receipt-fail" },
-      env: { KONTROL_ACP_URL: "http://127.0.0.1:18705/acp" },
+      endpointEnv: { KONTROL_ACP_URL: "http://127.0.0.1:18705/acp" },
       prepareCredential: () => { credCreated += 1; },
       buildLaunch: () => ({ command: "crush", args: [], env: {} }),
       persistReceipt: async () => { throw new Error("disk full"); },
