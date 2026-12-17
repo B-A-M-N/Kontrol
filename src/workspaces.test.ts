@@ -162,7 +162,7 @@ try {
     const processNode = JSON.stringify(process.execPath);
     const running = await processes.start({
       workspaceId: persistentWorktree.workspace.id,
-      
+
       ownerId: "transport-test",cwd: persistentWorktree.workspace.root,
       command: `${processNode} -e "setTimeout(() => {}, 30000)"`,
       yieldTimeMs: 10,

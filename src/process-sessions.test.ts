@@ -51,7 +51,7 @@ const node = process.platform === "win32"
 
 const foreground = await manager.start({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "console.log('foreground')"`,
   // Same tsx-runner spawn overhead as the crash-fenced launches below: allow
@@ -96,7 +96,7 @@ await assert.rejects(
 
 const environment = await manager.start({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "console.log([process.env.NO_COLOR, process.env.TERM, process.env.PAGER, process.env.GIT_PAGER, process.env.GH_PAGER, process.env.CODEX_CI].join(','))"`,
   // Same tsx-runner spawn overhead as the fixtures above: allow enough yield
@@ -111,7 +111,7 @@ process.env.KONTROL_ACP_WORKER_SECRET = "must-not-cross-process-boundary";
 try {
   const stripped = await manager.start({
     workspaceId: "workspace-a",
-    
+
     ownerId: "transport-test",cwd: process.cwd(),
     command: `${node} -e "console.log(process.env.KONTROL_ACP_WORKER_SECRET ?? 'missing')"`,
     // Same tsx-runner spawn overhead as the fixtures above.
@@ -125,7 +125,7 @@ try {
 
 const background = await manager.start({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "setTimeout(() => console.log('finished'), 100)"`,
   yieldTimeMs: 5,
@@ -195,7 +195,7 @@ try {
 
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-recovery",
-    
+
     ownerId: "transport-test",sessionId: recoverable.sessionId!,
     principalId: "principal-B",
     recoveryCapability: recoverable.recoveryCapability,
@@ -204,7 +204,7 @@ try {
   }), /another principal/);
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-other",
-    
+
     ownerId: "transport-test",sessionId: recoverable.sessionId!,
     principalId: "principal-A",
     recoveryCapability: recoverable.recoveryCapability,
@@ -213,7 +213,7 @@ try {
   }), /another workspace/);
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-recovery",
-    
+
     ownerId: "transport-test",sessionId: "proc_wrong_process",
     principalId: "principal-A",
     recoveryCapability: recoverable.recoveryCapability,
@@ -222,7 +222,7 @@ try {
   }), /another process/);
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-recovery",
-    
+
     ownerId: "transport-test",sessionId: recoverable.sessionId!,
     recoveryCapability: recoverable.recoveryCapability,
     afterCursor: 0,
@@ -230,7 +230,7 @@ try {
   }), /authenticated principal/);
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-recovery",
-    
+
     ownerId: "transport-test",sessionId: recoverable.sessionId!,
     principalId: "principal-A",
     recoveryCapability: recoverable.recoveryCapability,
@@ -242,7 +242,7 @@ try {
   record.expiresAt = Date.now() - 1;
   await assert.rejects(recoveryManager.write({
     workspaceId: "workspace-recovery",
-    
+
     ownerId: "transport-test",sessionId: recoverable.sessionId!,
     principalId: "principal-A",
     recoveryCapability: recoverable.recoveryCapability,
@@ -281,7 +281,7 @@ try {
 await assert.rejects(
   manager.write({
     workspaceId: "workspace-b",
-    
+
     ownerId: "transport-test",sessionId: background.sessionId,
     yieldTimeMs: 1,
   }),
@@ -290,7 +290,7 @@ await assert.rejects(
 
 const completedWrite = await manager.write({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",sessionId: background.sessionId,
   yieldTimeMs: 2_000,
 });
@@ -312,7 +312,7 @@ while (completed.running && Date.now() < completedDeadline) {
   await new Promise((resolve) => setTimeout(resolve, 250));
   completed = await manager.write({
     workspaceId: "workspace-a",
-    
+
     ownerId: "transport-test",sessionId: background.sessionId,
   });
   completedStream += completed.output;
@@ -323,7 +323,7 @@ assert.match(completedStream, /finished/);
 
 const interactive = await manager.start({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "process.stdin.once('data', data => { console.log('input:' + data.toString().trim()); process.exit(0); })"`,
   yieldTimeMs: 5,
@@ -334,7 +334,7 @@ assert.equal(typeof interactive.sessionId, "string");
 
 let inputResult = await manager.write({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",sessionId: interactive.sessionId,
   chars: "hello\n",
   yieldTimeMs: 2_000,
@@ -350,7 +350,7 @@ while (inputResult.running && Date.now() < inputDeadline) {
   await new Promise((resolve) => setTimeout(resolve, 250));
   inputResult = await manager.write({
     workspaceId: "workspace-a",
-    
+
     ownerId: "transport-test",sessionId: interactive.sessionId,
   });
   inputStream += inputResult.output;
@@ -360,7 +360,7 @@ assert.match(inputStream, /input:hello/);
 
 const defaultInteractive = await manager.start({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "process.stdin.once('data', data => setTimeout(() => { console.log('default-input:' + data.toString().trim()); process.exit(0); }, 100))"`,
   yieldTimeMs: 5,
@@ -370,7 +370,7 @@ assert.ok(defaultInteractive.sessionId);
 
 let defaultInputResult = await manager.write({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",sessionId: defaultInteractive.sessionId,
   chars: "hello\n",
 });
@@ -383,7 +383,7 @@ while (defaultInputResult.running && Date.now() < defaultInputDeadline) {
   await new Promise((resolve) => setTimeout(resolve, 250));
   defaultInputResult = await manager.write({
     workspaceId: "workspace-a",
-    
+
     ownerId: "transport-test",sessionId: defaultInteractive.sessionId,
   });
   defaultStream += defaultInputResult.output;
@@ -393,7 +393,7 @@ assert.match(defaultStream, /default-input:hello/);
 
 const noisyInteractive = await manager.start({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "setInterval(() => console.log('tick'), 10); process.stdin.once('data', data => { console.log('input:' + data.toString().trim()); process.exit(0); })"`,
   yieldTimeMs: 100,
@@ -408,7 +408,7 @@ await new Promise((resolve) => setTimeout(resolve, 50));
 // shape is load-tolerant.
 let noisyInputResult = await manager.write({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",sessionId: noisyInteractive.sessionId,
   chars: "hello\n",
   yieldTimeMs: 2_000,
@@ -419,7 +419,7 @@ while (noisyInputResult.running && Date.now() < noisyDeadline) {
   await new Promise((resolve) => setTimeout(resolve, 200));
   noisyInputResult = await manager.write({
     workspaceId: "workspace-a",
-    
+
     ownerId: "transport-test",sessionId: noisyInteractive.sessionId,
     chars: "",
     yieldTimeMs: 1_000,
@@ -431,7 +431,7 @@ assert.match(noisyStream, /input:hello/);
 
 const interruptible = await manager.start({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "setInterval(() => console.log('tick'), 10)"`,
   yieldTimeMs: 100,
@@ -442,7 +442,7 @@ assert.ok(interruptible.sessionId);
 await new Promise((resolve) => setTimeout(resolve, 50));
 const interrupted = await manager.write({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",sessionId: interruptible.sessionId,
   chars: "\u0003",
   yieldTimeMs: 2_000,
@@ -452,7 +452,7 @@ if (process.platform !== "win32") assert.equal(interrupted.signal, "SIGINT");
 
 let buffered = await manager.start({
   workspaceId: "workspace-a",
-  
+
   ownerId: "transport-test",cwd: process.cwd(),
   command: `${node} -e "console.log('x'.repeat(5000)); setTimeout(() => {}, 100)"`,
   yieldTimeMs: 50,
@@ -466,7 +466,7 @@ while (!buffered.outputTruncated && buffered.sessionId && Date.now() < bufferedD
   await new Promise((resolve) => setTimeout(resolve, 250));
   buffered = await manager.write({
     workspaceId: "workspace-a",
-    
+
     ownerId: "transport-test",sessionId: buffered.sessionId,
     yieldTimeMs: 2_000,
     maxOutputTokens: 100,
@@ -479,7 +479,7 @@ try {
   if (process.platform === "win32") {
     const pty = await manager.start({
       workspaceId: "workspace-a",
-      
+
       ownerId: "transport-test",cwd: process.cwd(),
       command: "echo pty-ok",
       tty: true,
@@ -490,7 +490,7 @@ try {
   } else {
     const pty = await manager.start({
       workspaceId: "workspace-a",
-      
+
       ownerId: "transport-test",cwd: process.cwd(),
       command: `${node} -e "setTimeout(() => console.log('columns:' + process.stdout.columns), 250)"`,
       tty: true,
@@ -503,7 +503,7 @@ try {
 
     const resizedPty = await manager.write({
       workspaceId: "workspace-a",
-      
+
       ownerId: "transport-test",sessionId: pty.sessionId,
       columns: 120,
       rows: 30,
@@ -560,7 +560,7 @@ if (process.platform !== "win32") {
   try {
     const pendingWrite = await terminalProcesses.start({
       workspaceId: "workspace-terminal",
-      
+
       ownerId: "transport-test",workSessionId: "work-session-terminal",
       cwd: terminalRoot,
       command: `sleep 1; printf late > ${JSON.stringify(lateWritePath)}`,
@@ -571,7 +571,7 @@ if (process.platform !== "win32") {
     assert.equal(terminalProcesses.getMetrics().running, 0, "terminal cleanup confirms the owned child stopped");
     await assert.rejects(terminalProcesses.start({
       workspaceId: "workspace-terminal",
-      
+
       ownerId: "transport-test",workSessionId: "work-session-terminal",
       cwd: terminalRoot,
       command: "printf should-not-run",

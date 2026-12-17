@@ -18,8 +18,8 @@ const base = {
 };
 
 {
-  const ok = validateAuditReport({ 
-    findings: [base], 
+  const ok = validateAuditReport({
+    findings: [base],
     requiredAreas: ["src/auth/"],
     observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }],
   });
@@ -66,8 +66,8 @@ const base = {
 }
 
 {
-  const wrongArea = validateAuditReport({ 
-    findings: [base], 
+  const wrongArea = validateAuditReport({
+    findings: [base],
     requiredAreas: ["src/billing/"],
     observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }],
   });
@@ -86,8 +86,8 @@ const base = {
 }
 
 {
-  const duplicate = validateAuditReport({ 
-    findings: [base, { ...base }], 
+  const duplicate = validateAuditReport({
+    findings: [base, { ...base }],
     requiredAreas: ["src/auth/"],
     observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }],
   });

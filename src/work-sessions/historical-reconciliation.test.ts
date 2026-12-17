@@ -437,6 +437,204 @@ try {
   assert.equal(livePartRefused.ok, false);
   assert.match(livePartRefused.reason ?? "", /active lease/i);
 
+  // K-REV-084: Intent-vs-claim mismatches (participant, assignment, generation) MUST fail closed
+  // and leave claim, cancellation intent, and event_log completely untouched!
+  const seedMismatchCase = (
+    suffix: string,
+    claim: { participantId: string; assignmentId: string | null; gen: number },
+    intent: { participantId: string | null; assignmentId: string | null; gen: number | null },
+  ) => {
+    const sid = `wsess_mismatch_${suffix}`;
+    const intentId = `wscancel_mismatch_${suffix}`;
+    seedSession(sid, "cancelling");
+    handle.sqlite.prepare(`
+      insert or ignore into participants (participant_id, display_name, principal_id, transport_type, enrollment_status, created_at, updated_at, last_heartbeat_at)
+      values (?, ?, 'principal_mm', 'http_pull', 'revoked', ?, ?, ?)
+    `).run(claim.participantId, `Worker ${suffix}`, "2026-11-24T22:00:00.000Z", "2026-11-24T22:26:00.000Z", "2026-11-24T22:26:00.000Z");
+    handle.sqlite.prepare(`
+      insert into participant_task_claims (
+        work_session_id, participant_id, claim_token, status, claimed_at, lease_expires_at,
+        created_at, updated_at, assignment_id, execution_generation, uncertain_termination
+      ) values (?, ?, ?, 'uncertain', ?, ?, ?, ?, ?, ?, 1)
+    `).run(
+      sid, claim.participantId, `tok_${suffix}`,
+      "2026-11-24T22:26:17.000Z", "2026-11-24T22:36:17.000Z",
+      "2026-11-24T22:26:17.000Z", "2026-11-24T22:26:17.000Z",
+      claim.assignmentId, claim.gen,
+    );
+    handle.sqlite.prepare(`
+      insert into work_session_cancellation_intents (
+        id, parent_work_session_id, target_work_session_id, participant_id, reason, status, created_at, assignment_id, execution_generation
+      ) values (?, ?, ?, ?, 'mismatch cancel', 'dispatched', ?, ?, ?)
+    `).run(intentId, sid, sid, intent.participantId, "2026-11-24T22:26:20.000Z", intent.assignmentId, intent.gen);
+    return { sid, intentId };
+  };
+
+  const assertUntouched = (sid: string, intentId: string) => {
+    const c = handle.sqlite.prepare("select status, uncertain_termination as u from participant_task_claims where work_session_id = ?").get(sid) as { status: string; u: number };
+    const i = handle.sqlite.prepare("select status from work_session_cancellation_intents where id = ?").get(intentId) as { status: string };
+    const e = handle.sqlite.prepare("select count(*) as cnt from event_log where session_id = ?").get(sid) as { cnt: number };
+    assert.equal(c.status, "uncertain");
+    assert.equal(c.u, 1);
+    assert.equal(i.status, "dispatched");
+    assert.equal(e.cnt, 0);
+  };
+
+  // 1) Intent participant differs from claim participant
+  {
+    const { sid, intentId } = seedMismatchCase(
+      "part",
+      { participantId: "part_claim_mm", assignmentId: "asgn_mm_1", gen: 2 },
+      { participantId: "part_other_mm", assignmentId: "asgn_mm_1", gen: 2 },
+    );
+    const res = reconcileHistoricalParticipantFence({
+      database: handle,
+      workSessionId: sid,
+      participantId: "part_claim_mm",
+      assignmentId: "asgn_mm_1",
+      executionGeneration: 2,
+      cancellationIntentId: intentId,
+      evidenceClass: "operator_attestation",
+      authorizationConfirmationId: "op-auth-mm-1",
+      confirmParticipantExecutionAbsent: true,
+      absenceEvidence: "Independent verification for mismatched participant intent test",
+      reason: "mismatch test",
+      now,
+    });
+    assert.equal(res.ok, false);
+    assert.match(res.reason ?? "", /does not match claim participant/i);
+    assertUntouched(sid, intentId);
+  }
+
+  // 2) Intent assignment differs from claim assignment
+  {
+    const { sid, intentId } = seedMismatchCase(
+      "asgn",
+      { participantId: "part_claim_mm", assignmentId: "asgn_claim_mm", gen: 2 },
+      { participantId: "part_claim_mm", assignmentId: "asgn_other_mm", gen: 2 },
+    );
+    const res = reconcileHistoricalParticipantFence({
+      database: handle,
+      workSessionId: sid,
+      participantId: "part_claim_mm",
+      assignmentId: "asgn_claim_mm",
+      executionGeneration: 2,
+      cancellationIntentId: intentId,
+      evidenceClass: "operator_attestation",
+      authorizationConfirmationId: "op-auth-mm-2",
+      confirmParticipantExecutionAbsent: true,
+      absenceEvidence: "Independent verification for mismatched assignment intent test",
+      reason: "mismatch test",
+      now,
+    });
+    assert.equal(res.ok, false);
+    assert.match(res.reason ?? "", /does not match claim assignment/i);
+    assertUntouched(sid, intentId);
+  }
+
+  // 3) Intent generation differs from claim generation
+  {
+    const { sid, intentId } = seedMismatchCase(
+      "gen",
+      { participantId: "part_claim_mm", assignmentId: "asgn_gen_mm", gen: 2 },
+      { participantId: "part_claim_mm", assignmentId: "asgn_gen_mm", gen: 1 },
+    );
+    const res = reconcileHistoricalParticipantFence({
+      database: handle,
+      workSessionId: sid,
+      participantId: "part_claim_mm",
+      assignmentId: "asgn_gen_mm",
+      executionGeneration: 2,
+      cancellationIntentId: intentId,
+      evidenceClass: "operator_attestation",
+      authorizationConfirmationId: "op-auth-mm-3",
+      confirmParticipantExecutionAbsent: true,
+      absenceEvidence: "Independent verification for mismatched generation intent test",
+      reason: "mismatch test",
+      now,
+    });
+    assert.equal(res.ok, false);
+    assert.match(res.reason ?? "", /does not match claim generation/i);
+    assertUntouched(sid, intentId);
+  }
+
+  // 4) Missing caller executionGeneration for a modern claim (non-null assignment_id) refused
+  {
+    const { sid, intentId } = seedMismatchCase(
+      "nogen",
+      { participantId: "part_claim_mm", assignmentId: "asgn_nogen_mm", gen: 2 },
+      { participantId: "part_claim_mm", assignmentId: "asgn_nogen_mm", gen: 2 },
+    );
+    const res = reconcileHistoricalParticipantFence({
+      database: handle,
+      workSessionId: sid,
+      participantId: "part_claim_mm",
+      assignmentId: "asgn_nogen_mm",
+      cancellationIntentId: intentId,
+      evidenceClass: "operator_attestation",
+      authorizationConfirmationId: "op-auth-mm-4",
+      confirmParticipantExecutionAbsent: true,
+      absenceEvidence: "Independent verification omitting executionGeneration on modern claim",
+      reason: "missing gen test",
+      now,
+    });
+    assert.equal(res.ok, false);
+    assert.match(res.reason ?? "", /requires explicit executionGeneration/i);
+    assertUntouched(sid, intentId);
+  }
+
+  // 5) Replay from earlier assignment generation cannot satisfy a newer reconciliation
+  {
+    const { sid, intentId } = seedMismatchCase(
+      "genreplay",
+      { participantId: "part_claim_mm", assignmentId: "asgn_gen1", gen: 1 },
+      { participantId: "part_claim_mm", assignmentId: "asgn_gen1", gen: 1 },
+    );
+    const first = reconcileHistoricalParticipantFence({
+      database: handle,
+      workSessionId: sid,
+      participantId: "part_claim_mm",
+      assignmentId: "asgn_gen1",
+      executionGeneration: 1,
+      cancellationIntentId: intentId,
+      evidenceClass: "operator_attestation",
+      authorizationConfirmationId: "op-auth-gen1",
+      confirmParticipantExecutionAbsent: true,
+      absenceEvidence: "Verified gen-1 participant execution absent",
+      reason: "gen-1 recovery",
+      now,
+    });
+    assert.equal(first.ok, true);
+    // Simulate a newer assignment generation on the same session & participant (already cancelled without its own event)
+    handle.sqlite.prepare(`
+      update participant_task_claims
+         set assignment_id = 'asgn_gen2', execution_generation = 2, status = 'cancelled', uncertain_termination = 0
+       where work_session_id = ?
+    `).run(sid);
+    handle.sqlite.prepare(`
+      update work_session_cancellation_intents
+         set assignment_id = 'asgn_gen2', execution_generation = 2
+       where id = ?
+    `).run(intentId);
+    const gen2 = reconcileHistoricalParticipantFence({
+      database: handle,
+      workSessionId: sid,
+      participantId: "part_claim_mm",
+      assignmentId: "asgn_gen2",
+      executionGeneration: 2,
+      cancellationIntentId: intentId,
+      evidenceClass: "operator_attestation",
+      authorizationConfirmationId: "op-auth-gen2",
+      confirmParticipantExecutionAbsent: true,
+      absenceEvidence: "Verified gen-2 participant execution absent",
+      reason: "gen-2 recovery",
+      now,
+    });
+    assert.equal(gen2.ok, true);
+    assert.equal(gen2.alreadyReconciled, false, "gen-1 recovery event must NOT satisfy gen-2 idempotency check");
+    assert.notEqual(gen2.recoveryEventId, first.recoveryEventId);
+  }
+
   console.log("historical-reconciliation.test.ts: all assertions passed");
 } finally {
   handle.close();

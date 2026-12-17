@@ -2190,9 +2190,12 @@ export function resolveUpgradeQualificationWindowKinds(
   envFilePath?: string,
   authorizedEnvOverrides?: Record<string, string>,
 ): QualificationKind[] {
-  const hasServiceEnvFile = Boolean(envFilePath && existsSync(envFilePath));
+  const serviceEnvFileConfigured = envFilePath !== undefined;
   let effectiveEnv: NodeJS.ProcessEnv;
-  if (hasServiceEnvFile) {
+  if (serviceEnvFileConfigured) {
+    if (!envFilePath.trim() || !existsSync(envFilePath)) {
+      throw new Error(`Configured service EnvironmentFile is missing: "${envFilePath}".`);
+    }
     const fileEnv = parseServiceEnvironmentFile(envFilePath);
     // Preserve only non-KONTROL user-session paths (HOME/XDG_*/PATH) from the
     // systemd manager environment when absent in the EnvironmentFile; never

@@ -45,6 +45,9 @@ export interface ParticipantFenceInspection {
   terminationReceiptId?: string | null;
   cancellationIntentId?: string;
   cancellationIntentStatus?: string;
+  cancellationIntentParticipantId?: string | null;
+  cancellationIntentAssignmentId?: string | null;
+  cancellationIntentExecutionGeneration?: number | null;
   legacyMissingAssignmentId?: boolean;
 }
 
@@ -101,15 +104,31 @@ function inspectParticipantFence(
       terminationReceiptId: string | null;
     } | undefined;
 
-    let intent: { id: string; status: string; assignmentId: string | null } | undefined;
+    let intent: {
+      id: string;
+      status: string;
+      participantId: string | null;
+      assignmentId: string | null;
+      executionGeneration: number | null;
+    } | undefined;
     try {
       intent = database.sqlite.prepare(`
-        select id, status, assignment_id as assignmentId
+        select id,
+               status,
+               participant_id as participantId,
+               assignment_id as assignmentId,
+               execution_generation as executionGeneration
           from work_session_cancellation_intents
          where target_work_session_id = ?
          order by created_at desc
          limit 1
-      `).get(workSessionId) as { id: string; status: string; assignmentId: string | null } | undefined;
+      `).get(workSessionId) as {
+        id: string;
+        status: string;
+        participantId: string | null;
+        assignmentId: string | null;
+        executionGeneration: number | null;
+      } | undefined;
     } catch (intentErr) {
       const msg = intentErr instanceof Error ? intentErr.message : String(intentErr);
       if (!/no such table:\s*work_session_cancellation_intents/i.test(msg)) {
@@ -121,7 +140,13 @@ function inspectParticipantFence(
       return {
         present: false,
         active: false,
-        ...(intent ? { cancellationIntentId: intent.id, cancellationIntentStatus: intent.status } : {}),
+        ...(intent ? {
+          cancellationIntentId: intent.id,
+          cancellationIntentStatus: intent.status,
+          cancellationIntentParticipantId: intent.participantId,
+          cancellationIntentAssignmentId: intent.assignmentId,
+          cancellationIntentExecutionGeneration: intent.executionGeneration,
+        } : {}),
       };
     }
 
@@ -136,7 +161,13 @@ function inspectParticipantFence(
       assignmentId: claim.assignmentId,
       executionGeneration: claim.executionGeneration,
       terminationReceiptId: claim.terminationReceiptId,
-      ...(intent ? { cancellationIntentId: intent.id, cancellationIntentStatus: intent.status } : {}),
+      ...(intent ? {
+        cancellationIntentId: intent.id,
+        cancellationIntentStatus: intent.status,
+        cancellationIntentParticipantId: intent.participantId,
+        cancellationIntentAssignmentId: intent.assignmentId,
+        cancellationIntentExecutionGeneration: intent.executionGeneration,
+      } : {}),
       legacyMissingAssignmentId: !claim.assignmentId || Boolean(intent && !intent.assignmentId),
     };
   } catch (err) {
@@ -502,6 +533,46 @@ export function reconcileHistoricalParticipantFence(input: {
         reason: `Refused: cancellationIntentId "${providedIntent || "missing"}" does not match bound intent "${fence.cancellationIntentId}".`,
       };
     }
+    // K-REV-084: Validate cancellation intent identity against the authoritative claim.
+    if (
+      fence.cancellationIntentParticipantId
+      && fence.cancellationIntentParticipantId !== expectedParticipantId
+    ) {
+      return {
+        ok: false,
+        workSessionId: input.workSessionId,
+        participantId: expectedParticipantId,
+        previousDisposition: report.disposition,
+        reason: `Refused: cancellation intent "${fence.cancellationIntentId}" belongs to participant "${fence.cancellationIntentParticipantId}", which does not match claim participant "${expectedParticipantId}".`,
+      };
+    }
+    if (
+      fence.cancellationIntentAssignmentId
+      && fence.cancellationIntentAssignmentId !== (fence.assignmentId ?? "")
+    ) {
+      return {
+        ok: false,
+        workSessionId: input.workSessionId,
+        participantId: expectedParticipantId,
+        previousDisposition: report.disposition,
+        reason: `Refused: cancellation intent "${fence.cancellationIntentId}" assignment "${fence.cancellationIntentAssignmentId}" does not match claim assignment "${fence.assignmentId ?? "null"}".`,
+      };
+    }
+    if (
+      fence.cancellationIntentExecutionGeneration !== null
+      && fence.cancellationIntentExecutionGeneration !== undefined
+      && fence.executionGeneration !== null
+      && fence.executionGeneration !== undefined
+      && fence.cancellationIntentExecutionGeneration !== fence.executionGeneration
+    ) {
+      return {
+        ok: false,
+        workSessionId: input.workSessionId,
+        participantId: expectedParticipantId,
+        previousDisposition: report.disposition,
+        reason: `Refused: cancellation intent "${fence.cancellationIntentId}" generation ${fence.cancellationIntentExecutionGeneration} does not match claim generation ${fence.executionGeneration}.`,
+      };
+    }
   }
   if (fence.assignmentId) {
     const providedAssignment = input.assignmentId?.trim() ?? "";
@@ -512,6 +583,20 @@ export function reconcileHistoricalParticipantFence(input: {
         participantId: expectedParticipantId,
         previousDisposition: report.disposition,
         reason: `Refused: assignmentId "${providedAssignment || "missing"}" does not match bound claim assignment "${fence.assignmentId}".`,
+      };
+    }
+    // Modern claims with non-null assignment_id MUST explicitly bind executionGeneration.
+    if (
+      fence.executionGeneration !== null
+      && fence.executionGeneration !== undefined
+      && input.executionGeneration === undefined
+    ) {
+      return {
+        ok: false,
+        workSessionId: input.workSessionId,
+        participantId: expectedParticipantId,
+        previousDisposition: report.disposition,
+        reason: `Refused: modern claim "${fence.assignmentId}" requires explicit executionGeneration (${fence.executionGeneration}).`,
       };
     }
   }
@@ -530,7 +615,8 @@ export function reconcileHistoricalParticipantFence(input: {
     };
   }
 
-  // Idempotent return if a durable operator recovery event already committed for this claim.
+  // Idempotent return ONLY if a durable operator recovery event already committed
+  // for this exact (participantId, assignmentId, executionGeneration, cancellationIntentId).
   if (!fence.active && fence.claimStatus === "cancelled") {
     try {
       const prior = input.database.sqlite.prepare(`
@@ -544,10 +630,18 @@ export function reconcileHistoricalParticipantFence(input: {
       if (prior?.id && prior.payload) {
         const parsed = JSON.parse(prior.payload) as {
           participantId?: string;
+          assignmentId?: string | null;
+          executionGeneration?: number | null;
+          cancellationIntentId?: string | null;
           evidenceClass?: ParticipantRecoveryEvidenceClass;
           evidenceSha256?: string;
         };
-        if (parsed.participantId === expectedParticipantId) {
+        const fullIdentityMatch =
+          parsed.participantId === expectedParticipantId
+          && (parsed.assignmentId ?? null) === (fence.assignmentId ?? null)
+          && (parsed.executionGeneration ?? null) === (fence.executionGeneration ?? null)
+          && (parsed.cancellationIntentId ?? null) === (fence.cancellationIntentId ?? null);
+        if (fullIdentityMatch) {
           return {
             ok: true,
             alreadyReconciled: true,
@@ -707,6 +801,56 @@ export function reconcileHistoricalParticipantFence(input: {
     .get();
 
   input.database.sqlite.transaction(() => {
+    const claimUpdate = input.database.sqlite.prepare(`
+      update participant_task_claims
+         set status = 'cancelled',
+             uncertain_termination = 0,
+             termination_receipt_id = coalesce(termination_receipt_id, ?),
+             updated_at = ?
+       where work_session_id = ?
+         and participant_id = ?
+         and coalesce(assignment_id, '') = coalesce(?, '')
+         and coalesce(execution_generation, -1) = coalesce(?, -1)
+    `).run(
+      observedReceiptMarker,
+      nowIso,
+      input.workSessionId,
+      expectedParticipantId,
+      fence.assignmentId ?? null,
+      fence.executionGeneration ?? null,
+    );
+    if (claimUpdate.changes !== 1) {
+      throw new Error(`Participant claim identity changed concurrently for ${input.workSessionId}; rolling back recovery.`);
+    }
+
+    if (fence.cancellationIntentId) {
+      // Never populate acknowledged_by_participant_id / acknowledged_at for
+      // operator-reconciled records so operator attestations are never
+      // confused with participant-issued acknowledgements.
+      const intentUpdate = input.database.sqlite.prepare(`
+        update work_session_cancellation_intents
+           set status = 'completed',
+               completed_at = coalesce(completed_at, ?),
+               termination_receipt_id = coalesce(termination_receipt_id, ?)
+         where id = ?
+           and target_work_session_id = ?
+           and (participant_id is null or participant_id = ?)
+           and (assignment_id is null or assignment_id = ?)
+           and (execution_generation is null or execution_generation = ?)
+      `).run(
+        nowIso,
+        observedReceiptMarker,
+        fence.cancellationIntentId,
+        input.workSessionId,
+        expectedParticipantId,
+        fence.assignmentId ?? null,
+        fence.executionGeneration ?? null,
+      );
+      if (intentUpdate.changes !== 1) {
+        throw new Error(`Cancellation intent identity mismatch during commit for ${fence.cancellationIntentId}; rolling back recovery.`);
+      }
+    }
+
     input.database.sqlite.prepare(`
       insert into event_log (id, type, session_id, payload, created_at, workspace_session_id)
       values (?, ?, ?, ?, ?, ?)
@@ -718,35 +862,6 @@ export function reconcileHistoricalParticipantFence(input: {
       nowIso,
       sessionRow?.workspaceSessionId ?? null,
     );
-
-    input.database.sqlite.prepare(`
-      update participant_task_claims
-         set status = 'cancelled',
-             uncertain_termination = 0,
-             termination_receipt_id = coalesce(termination_receipt_id, ?),
-             updated_at = ?
-       where work_session_id = ?
-         and participant_id = ?
-    `).run(observedReceiptMarker, nowIso, input.workSessionId, expectedParticipantId);
-
-    if (fence.cancellationIntentId) {
-      // Never populate acknowledged_by_participant_id / acknowledged_at for
-      // operator-reconciled records so operator attestations are never
-      // confused with participant-issued acknowledgements.
-      input.database.sqlite.prepare(`
-        update work_session_cancellation_intents
-           set status = 'completed',
-               completed_at = coalesce(completed_at, ?),
-               termination_receipt_id = coalesce(termination_receipt_id, ?)
-         where id = ?
-           and target_work_session_id = ?
-      `).run(
-        nowIso,
-        observedReceiptMarker,
-        fence.cancellationIntentId,
-        input.workSessionId,
-      );
-    }
   })();
 
   return {

@@ -1890,6 +1890,18 @@ try {
       "real service envFile missing required config must fail closed without synthetic defaults",
     );
 
+    // Configured service EnvironmentFile that does not exist must FAIL CLOSED even when ambient env sets workspace_only
+    const missingEnvFile = join(isolatedRoot, "does-not-exist.env");
+    assert.throws(
+      () => resolveUpgradeQualificationWindowKinds(
+        { ...baseFixtureEnv, KONTROL_DEPLOYMENT_PROFILE: "workspace_only" },
+        undefined,
+        missingEnvFile,
+      ),
+      /Configured service EnvironmentFile is missing/,
+      "missing configured EnvironmentFile must fail closed instead of falling back to ambient caller env",
+    );
+
     // 7. Invalid deployment profile is rejected (parity with loadConfig)
     assert.throws(
       () => resolveUpgradeQualificationWindowKinds({ ...baseFixtureEnv, KONTROL_DEPLOYMENT_PROFILE: "not_a_profile" }),
