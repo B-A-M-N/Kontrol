@@ -762,7 +762,7 @@ db.close();
   });
   assert.equal(r3.allowed, false, "one-shot approval must not be reusable across resumed retries");
   assert.equal(r3.approvalRequired, undefined, "consumed resume must not create a fresh approval request");
-  assert.match(r3.decision.reason, /approval_already_consumed/);
+  assert.match(r3.decision.reason ?? "", /approval_already_consumed/);
 
   // Step 5: content verification — the SAME valid id presented with
   // different content is rejected without creating a new approval or leaking
@@ -775,7 +775,7 @@ db.close();
   });
   assert.equal(tampered.allowed, false, "resume with different command must never adopt the original identity");
   assert.equal(tampered.approvalRequired, undefined, "tampered explicit resume must be rejected without creating a new approval");
-  assert.match(tampered.decision.reason, /approval_resume_rejected/);
+  assert.match(tampered.decision.reason ?? "", /approval_resume_rejected/);
 
   // Step 6: a resumed operation with an unknown id is rejected cleanly without
   // creating a new approval request.
@@ -786,7 +786,7 @@ db.close();
   });
   assert.equal(unknown.allowed, false);
   assert.equal(unknown.approvalRequired, undefined);
-  assert.match(unknown.decision.reason, /approval_resume_rejected/);
+  assert.match(unknown.decision.reason ?? "", /approval_resume_rejected/);
 
   // Step 7: a PENDING row is resumable pre-approval — a reconnecting host
   // reattaches to the original card instead of creating a duplicate.
@@ -831,7 +831,7 @@ db.close();
   });
   assert.equal(expiredRetry.allowed, false, "an expired one-shot approval cannot authorize a retry");
   assert.equal(expiredRetry.approvalRequired, undefined, "K-O28-006: explicit expired resume must return approval_expired without creating a new approval");
-  assert.match(expiredRetry.decision.reason, /approval_expired/);
+  assert.match(expiredRetry.decision.reason ?? "", /approval_expired/);
   for (let index = 0; index < 100; index += 1) {
     resumeApprovals.create({
       kind: "tool",

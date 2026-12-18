@@ -1291,9 +1291,31 @@ const stateDir = process.env.KONTROL_STATE_DIR?.trim() ? resolve(process.env.KON
 function readJson(file) {
   try { return JSON.parse(readFileSync(file, "utf8")); } catch { return undefined; }
 }
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch { return false; }
+function processStartToken(pid) {
+  try {
+    const stat = readFileSync(\`/proc/\${pid}/stat\`, "utf8");
+    const closingParen = stat.lastIndexOf(")");
+    if (closingParen >= 0) {
+      const fields = stat.slice(closingParen + 2).trim().split(/\\s+/);
+      const startTime = fields[19]; // Linux field 22; fields start at field 3.
+      if (startTime) return \`proc:\${startTime}\`;
+    }
+  } catch {
+    // Non-Linux or inaccessible /proc
+  }
+  return undefined;
+}
+function isRuntimeIdentityLive(identity) {
+  if (!identity || !Number.isInteger(identity.pid) || identity.pid <= 0) return false;
+  try { process.kill(identity.pid, 0); } catch { return false; }
+  const recordedStart = typeof identity.processStartTime === "string" ? identity.processStartTime.trim() : "";
+  if (recordedStart.startsWith("proc:")) {
+    return processStartToken(identity.pid) === recordedStart;
+  }
+  if (recordedStart.startsWith("started:")) {
+    return true;
+  }
+  return recordedStart.length === 0;
 }
 function normalizeArtifact(candidatePath, expectedBuildId) {
   if (typeof candidatePath !== "string" || !candidatePath.trim()) return undefined;
@@ -1308,7 +1330,7 @@ function normalizeArtifact(candidatePath, expectedBuildId) {
 
 const serviceManifest = readJson(join(stateDir, "service.json"));
 const runtimeIdentity = readJson(join(stateDir, "server.identity.json"));
-const liveIdentity = runtimeIdentity && isPidAlive(runtimeIdentity.pid) ? runtimeIdentity : undefined;
+const liveIdentity = isRuntimeIdentityLive(runtimeIdentity) ? runtimeIdentity : undefined;
 const liveArtifact = liveIdentity ? normalizeArtifact(liveIdentity.artifactPath, liveIdentity.buildId) : undefined;
 const serviceArtifact = serviceManifest ? normalizeArtifact(serviceManifest.artifactPath, serviceManifest.buildId) : undefined;
 

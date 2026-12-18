@@ -170,7 +170,6 @@ async function main() {
         workspaceSessionId: "ws-1",
         submittedBy: "owner",
         title: "O24-001 Atomic Resubmit",
-        prompt: "fix",
       });
       const agent = agentRegistry.register({ name: "crush-1", url: "http://127.0.0.1:49901", role: "agent" });
       const run = agentRegistry.createRun({
@@ -235,7 +234,7 @@ async function main() {
             producer: { runId: run.runId, attemptNumber: 1, agentId: agent.id, dispatchIdempotencyKey: dk1 },
             continuationBinding: {
               continuationId: cont.id,
-              feedbackId: fb1.feedbackId,
+              feedbackId: fb1.feedbackId!,
               workSessionId: ws.id,
               producerRunId: run.runId,
               producerAttemptNumber: 1,
@@ -268,7 +267,7 @@ async function main() {
         producer: { runId: run.runId, attemptNumber: 1, agentId: agent.id, dispatchIdempotencyKey: dk1 },
         continuationBinding: {
           continuationId: cont.id,
-          feedbackId: fb1.feedbackId,
+          feedbackId: fb1.feedbackId!,
           workSessionId: ws.id,
           producerRunId: run.runId,
           producerAttemptNumber: 1,
@@ -438,7 +437,7 @@ async function main() {
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       db.sqlite.prepare("insert into workspace_sessions (id, root, status, mode, created_at, last_used_at) values ('ws-3', ?, 'active', 'checkout', ?, ?)").run(stateDir, nowIso, nowIso);
-      const ws = workSessions.create({ workspaceSessionId: "ws-3", submittedBy: "owner", title: "O24-003", prompt: "test" });
+      const ws = workSessions.create({ workspaceSessionId: "ws-3", submittedBy: "owner", title: "O24-003" });
       const agent = agentRegistry.register({ name: "crush-3", url: "http://127.0.0.1:49903", role: "agent" });
       const run = agentRegistry.createRun({
         agentName: agent.name,
@@ -576,7 +575,7 @@ async function main() {
 
       const nowIso = new Date().toISOString();
       db.sqlite.prepare("insert into workspace_sessions (id, root, status, mode, created_at, last_used_at) values ('ws-4', ?, 'active', 'checkout', ?, ?)").run(stateDir, nowIso, nowIso);
-      const ws = workSessions.create({ workspaceSessionId: "ws-4", submittedBy: "owner", title: "O24-004", prompt: "test" });
+      const ws = workSessions.create({ workspaceSessionId: "ws-4", submittedBy: "owner", title: "O24-004" });
 
       // Minimal healthy agent stub matching probeAgent (/health -> 200, /runs/by-dispatch-id/* -> 404 unstarted)
       const server = http.createServer((req, res) => {

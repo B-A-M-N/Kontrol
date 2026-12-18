@@ -1134,7 +1134,7 @@ try {
     assert.equal(receivedRuns.length, before + 1, "destination dispatch begins after source quiescence is observed");
     assert.equal(receivedRuns.at(-1)?.agent_id, agentRegistry.listAlive().find((agent) => agent.name === "mimo-code")?.id);
     await callReviewer("cancel_work_session", { sessionId });
-    reviewWorkflow.finalizeCancellation({ sessionId, reason: "source quiescence fixture complete" });
+    reviewWorkflow.finalizeCancellation({ sessionId, reason: "source quiescence fixture complete", terminalProof: { kind: "remote_absent_confirmed" } });
   }
 
   // ── Scenario 2: dead agent (no live waiter) -> exactly one redispatch ──
@@ -1438,7 +1438,7 @@ try {
     assert.ok(busy.isError, "second modifying dispatch in same checkout is rejected");
     assert.match(String(busy.content[0]?.text ?? ""), /already controlled/i, "busy checkout message names the conflict");
     await callReviewer("cancel_work_session", { sessionId: r.structuredContent.workSessionId });
-    reviewWorkflow.finalizeCancellation({ sessionId: r.structuredContent.workSessionId, reason: "test adapter stopped" });
+    reviewWorkflow.finalizeCancellation({ sessionId: r.structuredContent.workSessionId, reason: "test adapter stopped", terminalProof: { kind: "remote_absent_confirmed" } });
 
     const legacySessionId = workSessions.create({
       workspaceSessionId: WS,
@@ -1450,13 +1450,13 @@ try {
     assert.equal(legacy.structuredContent.workSessionId, legacySessionId);
     assert.equal(receivedRuns.at(-1)?.workspace_root, "/tmp", "legacy alias dispatch still supplies workspace_root");
     await callReviewer("cancel_work_session", { sessionId: legacySessionId });
-    reviewWorkflow.finalizeCancellation({ sessionId: legacySessionId, reason: "test adapter stopped" });
+    reviewWorkflow.finalizeCancellation({ sessionId: legacySessionId, reason: "test adapter stopped", terminalProof: { kind: "remote_absent_confirmed" } });
 
     const publicAlias = await callReviewer("submit_to_coding_agent", { task: "public workspace alias", workspaceId: WS });
     assert.ok(!publicAlias.isError, "public workspaceId alias dispatches");
     assert.equal(publicAlias.structuredContent.workspaceSessionId, WS);
     await callReviewer("cancel_work_session", { sessionId: publicAlias.structuredContent.workSessionId });
-    reviewWorkflow.finalizeCancellation({ sessionId: publicAlias.structuredContent.workSessionId, reason: "test adapter stopped" });
+    reviewWorkflow.finalizeCancellation({ sessionId: publicAlias.structuredContent.workSessionId, reason: "test adapter stopped", terminalProof: { kind: "remote_absent_confirmed" } });
 
     const mimo = await callReviewer("submit_to_coding_agent", {
       task: "do a MIMO thing",
@@ -1467,7 +1467,7 @@ try {
     assert.equal(agentRegistry.getRun(mimo.structuredContent.runId)!.agentName, "mimo-code");
     assert.equal(receivedRuns.at(-1)?.agent_name, "mimo-code", "initial dispatch uses selected agent name");
     await callReviewer("cancel_work_session", { sessionId: mimo.structuredContent.workSessionId });
-    reviewWorkflow.finalizeCancellation({ sessionId: mimo.structuredContent.workSessionId, reason: "test adapter stopped" });
+    reviewWorkflow.finalizeCancellation({ sessionId: mimo.structuredContent.workSessionId, reason: "test adapter stopped", terminalProof: { kind: "remote_absent_confirmed" } });
 
     const genericHarness = await callOpenAIReviewer("submit_to_coding_agent", {
       task: "use the platform-native registered ACP harness",
@@ -1477,7 +1477,7 @@ try {
     assert.equal(agentRegistry.getRun(genericHarness.structuredContent.runId)!.agentName, "codex",
       "ChatGPT/OpenAI requests prefer the registered Codex harness");
     await callReviewer("cancel_work_session", { sessionId: genericHarness.structuredContent.workSessionId });
-    reviewWorkflow.finalizeCancellation({ sessionId: genericHarness.structuredContent.workSessionId, reason: "test adapter stopped" });
+    reviewWorkflow.finalizeCancellation({ sessionId: genericHarness.structuredContent.workSessionId, reason: "test adapter stopped", terminalProof: { kind: "remote_absent_confirmed" } });
 
     // Both public supervised entry points must apply the same mission and
     // supervisor policy. The platform-native choice is a routing preference;
@@ -1622,7 +1622,7 @@ try {
       assert.ok(correctionPrompt.includes(findingField), `correction prompt includes finding field ${findingField}`);
     }
     await callReviewer("cancel_work_session", { sessionId: begunId });
-    reviewWorkflow.finalizeCancellation({ sessionId: begunId, reason: "mission entry parity complete" });
+    reviewWorkflow.finalizeCancellation({ sessionId: begunId, reason: "mission entry parity complete", terminalProof: { kind: "remote_absent_confirmed" } });
 
     const delegatedMissionOptions = {
       ...missionOptions,
@@ -1663,7 +1663,7 @@ try {
     assert.equal(delegatedContract.baselineRef, begunMission.baselineRef);
     assert.deepEqual(delegatedPacket.workOrders[0]?.requiredVerification, begunPacket.workOrders[0]?.requiredVerification);
     await callReviewer("cancel_work_session", { sessionId: delegatedId });
-    reviewWorkflow.finalizeCancellation({ sessionId: delegatedId, reason: "mission entry parity complete" });
+    reviewWorkflow.finalizeCancellation({ sessionId: delegatedId, reason: "mission entry parity complete", terminalProof: { kind: "remote_absent_confirmed" } });
 
     const unsafeUrl = await callReviewer("call_acp_agent", {
       agentName: "cli-coding-agent",
@@ -1681,7 +1681,7 @@ try {
     assert.ok(!generic.isError, "call_acp_agent routes through registered agent with workspace");
     assert.equal(receivedRuns.at(-1)?.workspace_root, "/tmp", "call_acp_agent supplies workspace_root");
     await callReviewer("cancel_work_session", { sessionId: generic.structuredContent.workSessionId });
-    reviewWorkflow.finalizeCancellation({ sessionId: generic.structuredContent.workSessionId, reason: "test adapter stopped" });
+    reviewWorkflow.finalizeCancellation({ sessionId: generic.structuredContent.workSessionId, reason: "test adapter stopped", terminalProof: { kind: "remote_absent_confirmed" } });
   }
 
   // ── Conversation isolation: foreign sessions stay out of the WebUI surface and cursor ──
@@ -2012,7 +2012,7 @@ try {
     assert.match(String(changed.content[0]?.text ?? ""), /already used with different task content/);
 
     await callReviewer("cancel_work_session", { sessionId: wsId });
-    reviewWorkflow.finalizeCancellation({ sessionId: wsId, reason: "test adapter stopped" });
+    reviewWorkflow.finalizeCancellation({ sessionId: wsId, reason: "test adapter stopped", terminalProof: { kind: "remote_absent_confirmed" } });
   }
 
   // ── Scenario 5: continuation lease release / requeue ──

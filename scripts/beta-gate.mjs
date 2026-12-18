@@ -309,6 +309,9 @@ await runEvidencePhase(
 
 // Later phases remain independent so the receipt identifies whether a failure
 // is runtime, packaging, candidate boot, or recovery behavior.
+// K-REV-087: enforce strict repository-wide TypeScript checking (including tests)
+// as part of the release code gate so test fixtures cannot drift from production types.
+await runPhase("strict-typecheck", "npm", ["run", "typecheck"]);
 // K-REV-044: enforce canonical suite selection under the release gate so
 // diagnostic filters (KONTROL_TEST_ONLY_ID / substituted manifest) are refused.
 await runPhase("runtime-suite", "npm", ["run", "test:runtime"], {

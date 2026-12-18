@@ -982,7 +982,11 @@ export function registerScheduleTools(server: McpServer, config: BridgeConfig): 
                 const session = cancellation.workSessionId ? config.workSessions.get(cancellation.workSessionId) : undefined;
                 if (session && session.status !== "cancelled") {
                   config.reviewWorkflow.cancelSession({ sessionId: session.id, reason: "scheduled peer job cancelled before claim" });
-                  config.reviewWorkflow.finalizeCancellation({ sessionId: session.id, reason: "peer job was durably cancelled before claim" });
+                  config.reviewWorkflow.finalizeCancellation({
+                    sessionId: session.id,
+                    reason: "peer job was durably cancelled before claim",
+                    terminalProof: { kind: "peer_cancellation_receipt", peerJobId: peerJob.jobId },
+                  });
                 }
                 cancellation = jobs.recordCancellationEvidence({
                   jobId: cancellation.id,
@@ -1001,7 +1005,11 @@ export function registerScheduleTools(server: McpServer, config: BridgeConfig): 
                 config.reviewWorkflow.cancelSession({ sessionId: session.id, reason: "scheduled peer work cancelled after worker result" });
               }
               if (session && session.status !== "cancelled") {
-                config.reviewWorkflow.finalizeCancellation({ sessionId: session.id, reason: "peer worker has stopped; scheduled work cancelled" });
+                config.reviewWorkflow.finalizeCancellation({
+                  sessionId: session.id,
+                  reason: "peer worker has stopped; scheduled work cancelled",
+                  terminalProof: { kind: "peer_cancellation_receipt", peerJobId: peerJob.jobId },
+                });
               }
               cancellation = jobs.recordCancellationEvidence({
                 jobId: cancellation.id,
@@ -1059,7 +1067,11 @@ export function registerScheduleTools(server: McpServer, config: BridgeConfig): 
               });
             } else if (hasConfirmedWorkerAttemptExit(run, config.agentRegistry.getLatestDispatchAttemptForRun(run.runId))) {
               config.reviewWorkflow.cancelSession({ sessionId: session.id, reason: "scheduled job cancellation requested" });
-              config.reviewWorkflow.finalizeCancellation({ sessionId: session.id, reason: "the current worker attempt had already exited" });
+              config.reviewWorkflow.finalizeCancellation({
+                sessionId: session.id,
+                reason: "the current worker attempt had already exited",
+                terminalProof: { kind: "confirmed_worker_exit", runId: run.runId },
+              });
               cancellation = jobs.recordCancellationEvidence({
                 jobId: cancellation.id,
                 requestId,

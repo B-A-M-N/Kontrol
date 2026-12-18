@@ -1175,7 +1175,15 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
             finishedAt: new Date().toISOString(),
           });
         }
-        config.reviewWorkflow.finalizeCancellation({ sessionId, reason: "no live worker remained" });
+        config.reviewWorkflow.finalizeCancellation({
+          sessionId,
+          reason: "no live worker remained",
+          terminalProof: {
+            kind: "remote_absent_confirmed",
+            ...(run ? { runId: run.runId } : {}),
+            ...(typeof remoteCancellation.status === "number" ? { statusCode: remoteCancellation.status } : {}),
+          },
+        });
         remoteCancellation = { ...remoteCancellation, acknowledged: true };
       }
       return {
@@ -1352,7 +1360,14 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           };
         }
         config.reviewWorkflow.cancelSession({ sessionId, reason: `operator_reconciled_dead_execution: ${reason}` });
-        config.reviewWorkflow.finalizeCancellation({ sessionId, reason: `operator_reconciled_dead_execution: ${reason}` });
+        config.reviewWorkflow.finalizeCancellation({
+          sessionId,
+          reason: `operator_reconciled_dead_execution: ${reason}`,
+          terminalProof: {
+            kind: "operator_historical_recovery",
+            reason,
+          },
+        });
         const finalStatus = config.workSessions.get(sessionId)?.status ?? "cancelled";
         const partial = Boolean(reconciled.partialReconciliation || finalStatus !== "cancelled");
         return {
@@ -1384,7 +1399,14 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         };
       }
       config.reviewWorkflow.cancelSession({ sessionId, reason: `historical_abandon_archive: ${reason}` });
-      config.reviewWorkflow.finalizeCancellation({ sessionId, reason: `historical_abandon_archive: ${reason}` });
+      config.reviewWorkflow.finalizeCancellation({
+        sessionId,
+        reason: `historical_abandon_archive: ${reason}`,
+        terminalProof: {
+          kind: "operator_historical_recovery",
+          reason,
+        },
+      });
       const finalStatus = config.workSessions.get(sessionId)?.status ?? "cancelled";
       return {
         content: [{ type: "text" as const, text: `Historical work session ${sessionId} archived (${finalStatus}) from disposition "${report.disposition}".` }],

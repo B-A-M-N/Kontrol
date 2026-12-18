@@ -111,7 +111,6 @@ async function main() {
         workspaceSessionId: "ws-d1",
         submittedBy: "owner",
         title: "D1 Auth Test",
-        prompt: "test",
       });
       const lease = workSessions.acquireWorkspaceLease({
         workspaceSessionId: "ws-d1",
@@ -278,7 +277,6 @@ async function main() {
         workspaceSessionId: "ws-d15",
         submittedBy: "owner",
         title: "D1.5 Provenance",
-        prompt: "test",
       });
       const agent = agentRegistry.register({ name: "crush-d15", url: "http://127.0.0.1:49998", role: "agent" });
       const run = agentRegistry.createRun({
@@ -368,7 +366,6 @@ async function main() {
         workspaceSessionId: "ws-d2",
         submittedBy: "owner",
         title: "D2 Quiescence",
-        prompt: "test",
       });
       const lease = workSessions.acquireWorkspaceLease({
         workspaceSessionId: "ws-d2",
@@ -430,7 +427,19 @@ async function main() {
       });
 
       let resumeCalled = 0;
-      const liveWaiters = new Set<string>();
+      const waiterIds = new Set<string>();
+      const liveWaiters = {
+        add(id: string) {
+          waiterIds.add(id);
+          return id;
+        },
+        remove(id: string) {
+          return waiterIds.delete(id);
+        },
+        has(id: string) {
+          return waiterIds.has(id);
+        },
+      };
       const bridgeConfig = {
         workSessions,
         agentRegistry,
@@ -461,7 +470,7 @@ async function main() {
         agentRegistry.getRun(run.runId),
       );
       assert.equal(liveAdmission.kind, "deliver_to_live_worker");
-      liveWaiters.delete(ws.id);
+      liveWaiters.remove(ws.id);
 
       // Now source worker exits cleanly (`completed`) while session is `changes_requested`!
       // review-barrier must NOT auto-submit an unchanged submission #2; it must clear workerLeaseUntil
@@ -525,7 +534,6 @@ async function main() {
         workspaceSessionId: "ws-409",
         submittedBy: "owner",
         title: "D2.5 409",
-        prompt: "test",
       });
       const agent = agentRegistry.register({ name: "crush-409", url: `http://127.0.0.1:${port}`, role: "agent" });
       const run = agentRegistry.createRun({
@@ -622,7 +630,6 @@ async function main() {
         workspaceSessionId: "ws-unc",
         submittedBy: "owner",
         title: "D2.6 Uncertain",
-        prompt: "test",
       });
       const agent = agentRegistry.register({ name: "crush-unc", url: `http://127.0.0.1:${port}`, role: "agent" });
       const run = agentRegistry.createRun({

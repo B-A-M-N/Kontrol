@@ -17,6 +17,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { DatabaseHandle } from "../db/client.js";
+import { isMissingColumnError, isMissingTableError } from "./cancellation-proof.js";
 import { TERMINAL_STATUSES, WorkflowError } from "./types.js";
 
 export const ACTIVE_PARTICIPANT_CLAIM_STATUSES = new Set([
@@ -46,11 +47,7 @@ export function hasActiveExternalParticipantExecution(db: DatabaseHandle, sessio
     if (!claim) return false;
     return claim.uncertain === 1 || ACTIVE_PARTICIPANT_CLAIM_STATUSES.has(claim.status ?? "");
   } catch (err) {
-    // K-REV-079: Only pre-v145 schemas lacking `participant_task_claims` may
-    // treat participant state as absent. Real DB/inspection failures MUST fail
-    // closed and never silently establish execution quiescence.
-    const msg = err instanceof Error ? err.message : String(err);
-    if (/no such table:\s*participant_task_claims/i.test(msg)) return false;
+    if (isMissingTableError(err, "participant_task_claims")) return false;
     return true;
   }
 }
@@ -64,8 +61,9 @@ export function listNonTerminalDirectChildren(
       "select id, status, assigned_participant_id as assignedParticipantId from work_sessions where parent_work_session_id = ?",
     ).all(sessionId) as Array<{ id: string; status: string; assignedParticipantId?: string | null }>;
     return rows.filter((r) => !TERMINAL_STATUSES.has(r.status));
-  } catch {
-    return [];
+  } catch (err) {
+    if (isMissingColumnError(err, "parent_work_session_id")) return [];
+    throw new WorkflowError(`Failed to inspect non-terminal child sessions for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`, "server_error", 500);
   }
 }
 
@@ -173,8 +171,9 @@ export function listPendingCancellationIntentsForParticipant(
       status: String(row.status),
       createdAt: String(row.createdAt),
     }));
-  } catch {
-    return [];
+  } catch (err) {
+    if (isMissingTableError(err, "work_session_cancellation_intents")) return [];
+    throw new WorkflowError(`Failed to inspect pending cancellation intents for participant ${participantId}: ${err instanceof Error ? err.message : String(err)}`, "server_error", 500);
   }
 }
 

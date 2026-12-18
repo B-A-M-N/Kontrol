@@ -141,8 +141,8 @@ async function setupTargetedRetryHarness(
     transport: "mcp_events",
     allowedWorkspaceIds: [wsId],
     capabilities: ["claim_review", "inspect_snapshot", "submit_verdict", "subscribe_events"],
-    ttlSeconds: Math.max(60, Math.round(((opts?.enrollmentExpiresMs ?? (baseTimeMs + 3600_000)) - baseTimeMs) / 1000)),
-  }, baseNow);
+    expiresAt: new Date(opts?.enrollmentExpiresMs ?? (baseTimeMs + 3600_000)).toISOString(),
+  });
   if (opts?.enrollmentExpiresMs !== undefined) {
     db.sqlite.prepare("update external_reviewer_enrollments set expires_at = ? where id = ?")
       .run(new Date(opts.enrollmentExpiresMs).toISOString(), enrollment.id);
@@ -156,7 +156,7 @@ async function setupTargetedRetryHarness(
     connectorIdentity: `conn-${suffix}`,
     eventType: "review.requested",
     callbackUrl: "http://127.0.0.1:49999/hook",
-    filter: { workspaceId: wsId },
+    filter: { workspaceIds: [wsId] },
     ttlSeconds: Math.max(60, Math.round(((opts?.subscriptionExpiresMs ?? (baseTimeMs + 3600_000)) - baseTimeMs) / 1000)),
   });
   assert.equal(subRes.ok, true);
@@ -176,7 +176,9 @@ async function setupTargetedRetryHarness(
     reviewEpoch: 1,
     packetSha256: sha256(`pkt-${suffix}`),
     enrollmentId: enrollment.id,
+    invocationMode: "event_push",
     transport: "mcp_events",
+    contextPolicy: "isolated_invocation",
     pickupDeadlineAt: new Date(opts?.pickupDeadlineMs ?? (baseTimeMs + 3600_000)).toISOString(),
     maxLifetimeAt: new Date(baseTimeMs + 7200_000).toISOString(),
   }, baseNow);
@@ -301,7 +303,7 @@ async function main(): Promise<void> {
         transport: "mcp_events",
         allowedWorkspaceIds: ["ws-002"],
         capabilities: ["claim_review", "inspect_snapshot", "submit_verdict", "subscribe_events"],
-      }, new Date(nowMs));
+      });
       seedRoute(db, {
         workspaceId: "ws-002",
         workSessionId: "work-002",
@@ -316,7 +318,7 @@ async function main(): Promise<void> {
         connectorIdentity: "conn-002",
         eventType: "review.requested",
         callbackUrl: "http://127.0.0.1:49991/sub-a",
-        filter: { workspaceId: "ws-002" },
+        filter: { workspaceIds: ["ws-002"] },
         logicalKey: "sub-a",
       });
       const subBRes = await subs.subscribe({
@@ -325,7 +327,7 @@ async function main(): Promise<void> {
         connectorIdentity: "conn-002",
         eventType: "review.requested",
         callbackUrl: "http://127.0.0.1:49992/sub-b",
-        filter: { workspaceId: "ws-002" },
+        filter: { workspaceIds: ["ws-002"] },
         logicalKey: "sub-b",
       });
       assert.equal(subARes.ok, true, `subA failed: ${subARes.ok ? "" : subARes.error}`);
@@ -349,7 +351,9 @@ async function main(): Promise<void> {
         reviewEpoch: 1,
         packetSha256: sha256("pkt-002"),
         enrollmentId: enrollment.id,
+        invocationMode: "event_push",
         transport: "mcp_events",
+        contextPolicy: "isolated_invocation",
         pickupDeadlineAt: new Date(nowMs + 300_000).toISOString(),
         maxLifetimeAt: new Date(nowMs + 600_000).toISOString(),
       }, new Date(nowMs));
@@ -418,7 +422,9 @@ async function main(): Promise<void> {
         reviewEpoch: 2,
         packetSha256: sha256("pkt-002-cancel"),
         enrollmentId: enrollment.id,
+        invocationMode: "event_push",
         transport: "mcp_events",
+        contextPolicy: "isolated_invocation",
         pickupDeadlineAt: new Date(nowMs + 300_000).toISOString(),
       }, new Date(nowMs));
       const evt2 = `evt_${inv2.id}_e1`;
@@ -662,7 +668,7 @@ async function main(): Promise<void> {
         transport: "mcp_events",
         allowedWorkspaceIds: ["ws-005"],
         capabilities: ["claim_review", "inspect_snapshot", "submit_verdict", "subscribe_events"],
-      }, new Date(t0));
+      });
       seedRoute(db, {
         workspaceId: "ws-005",
         workSessionId: "work-005",
@@ -698,7 +704,7 @@ async function main(): Promise<void> {
         connectorIdentity: "conn-005",
         eventType: "review.requested",
         callbackUrl: "http://127.0.0.1:49993/hook",
-        filter: { workspaceId: "ws-005" },
+        filter: { workspaceIds: ["ws-005"] },
       });
       assert.equal(subRes.ok, true);
       const sub = subRes.subscription!;
@@ -744,7 +750,9 @@ async function main(): Promise<void> {
         reviewEpoch: 1,
         packetSha256: sha256("p1"),
         enrollmentId: enrollment.id,
+        invocationMode: "event_push",
         transport: "mcp_events",
+        contextPolicy: "isolated_invocation",
       }, new Date(t0 + 1500));
       const { invocation: inv2 } = invocations.createOrGet({
         routeId: "route-005",
@@ -756,7 +764,9 @@ async function main(): Promise<void> {
         reviewEpoch: 2,
         packetSha256: sha256("p2"),
         enrollmentId: enrollment.id,
+        invocationMode: "event_push",
         transport: "mcp_events",
+        contextPolicy: "isolated_invocation",
       }, new Date(t0 + 12500));
 
       const evt1 = `evt_${inv1.id}_e1`;

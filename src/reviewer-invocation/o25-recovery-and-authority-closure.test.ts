@@ -630,7 +630,7 @@ describe("O25 Recovery Correctness & Authority Closure", () => {
           producer: { runId: run.runId, attemptNumber: 1, agentId: "agent-sub", dispatchIdempotencyKey: "disp-sub-1" },
           continuationBinding: {
             continuationId: fb1.continuationId!,
-            feedbackId: fb1.feedbackId,
+            feedbackId: fb1.feedbackId!,
             workSessionId: session.id,
             producerRunId: run.runId,
             producerAttemptNumber: 99,
@@ -652,7 +652,7 @@ describe("O25 Recovery Correctness & Authority Closure", () => {
         producer: { runId: run.runId, attemptNumber: 1, agentId: "agent-sub", dispatchIdempotencyKey: "disp-sub-1" },
         continuationBinding: {
           continuationId: fb1.continuationId!,
-          feedbackId: fb1.feedbackId,
+          feedbackId: fb1.feedbackId!,
           workSessionId: session.id,
           producerRunId: run.runId,
           producerAttemptNumber: 1,

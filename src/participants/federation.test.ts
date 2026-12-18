@@ -520,7 +520,7 @@ try {
     snapshotCommit: snap2.snapshotRef,
     continuationBinding: {
       continuationId: fb1.continuationId!,
-      feedbackId: fb1.feedbackId,
+      feedbackId: fb1.feedbackId!,
       workSessionId: childSessionId,
       expectedClaimOwner: `participant:${partB.participantId}`,
       expectedStatus: ["dispatched"],

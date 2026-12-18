@@ -181,3 +181,58 @@ and their secrets deleted; TTLs bounded them anyway.
 3. **Relay candidate-relay endurance** — operator must provision a cand-tenant publisher and Pi-side soak hooks; isolated relay is now 1017.
 4. **ChatGPT official-client observation** — operator-only per contract.
 5. **Production remains HOLD.** No promotion, restart, or cutover performed.
+
+---
+
+## Native-Orchestration Architecture Transition & Production Acceptance (K-REV-066 – K-REV-084, 2026-12-12 – 2026-12-17)
+
+Following K-REV-038–065 (qualification authority consolidation, release-track separation, atomic qualification-window reconciliation, and Hermes provider-preflight hardening), Kontrol completed the architectural decoupling of native MCP/ACP orchestration from legacy WebUI/browser supervision and consolidated onto `main`.
+
+| Finding | Commit / Date | Disposition | Summary & Verification |
+|---|---|---|---|
+| K-REV-066 | `53fe0c2f` (2026-12-12) | CLOSED | Decoupled native MCP/ACP orchestration from legacy WebUI dependencies across CRUSH/Hermes adapters, capability contracts, dispatch admission, and persistent-review qualification. |
+| K-REV-068 – K-REV-072 | `a55e60b3` (2026-12-13) | CLOSED | Wired `native_orchestration` deployment profile, canonical `reviewer_approval_required` completion policy, native persistent-review identity, and browser-independent review routing end to end. |
+| K-REV-073 | `9d61b865` (2026-12-13) | CLOSED | Preserved `native_orchestration` in readiness projection (`src/server/readiness.ts`) and enforced required native worker availability. |
+| K-REV-074 – K-REV-075 | `dd8f3904`, `dff81884` (2026-12-13 – 2026-12-14) | CLOSED | Corrected native persistent-review qualification, snapshot/handoff identity, CRUSH reviewed-task identity, federation heartbeat binding, and Hermes NVIDIA/OpenAI/custom credential contracts (`97834322` accepted as `1728c6c186eb5057`). |
+| K-REV-076 – K-REV-077 | `78480b16` (2026-12-15) | CLOSED | Fixed CRUSH MCP endpoint fallback resolution and derived post-upgrade qualification-window kinds from the deployment capability contract. |
+| K-REV-078 – K-REV-082 | `36bfa442` (2026-12-15) | CLOSED | Unified upgrade qualification contract authority, added historical participant fence reconciliation (`hasActiveExternalParticipantExecution` fail-closed), guarded CRUSH launch credential cleanup, hermeticized `service.test.ts`, and corrected messaging capability availability. |
+| K-REV-083 – K-REV-084 | `8a27da39`, `2194f503`, `f955b350` (2026-12-15 – 2026-12-17) | CLOSED | Enforced fail-closed missing `EnvironmentFile` handling in `src/service.ts`, bound historical participant recovery to exact `(participantId, assignmentId, executionGeneration, cancellationIntentId)` with durable evidence and strict SQLite transitions, fixed `process-env-guard` compliance in `scripts/acp-crush-adapter.mjs`, and fast-forwarded `origin/main` to `f955b350ad94bf36cadbd42c916f7b69ff47fbe8`. |
+
+### Accepted Production Deployment (`main` baseline)
+
+| Attribute | Verified Value |
+|---|---|
+| Status | **`PRODUCTION_ACCEPTED`** |
+| Production Build | `203ab53c070ff6f8` (`/home/bamn/.local/share/kontrol/releases/203ab53c070ff6f8`) |
+| Source Commit | `f955b350ad94bf36cadbd42c916f7b69ff47fbe8` (`main`, `gitDirty: 0`) |
+| Content SHA-256 | `3435afb90585adca94e7bba01fd4b30fb4597186e9ea7872cd9f82aabafa5a8e` |
+| Deployment Transaction | `systemd-upgrade-1797548547559-1134963-f9eb08cd-d363-45f9-93e5-e66c0969711f` (`commit`) |
+| Schema / Profile | Schema `163` / `native_orchestration` |
+| Rollback Capsule | Preserved & valid: `1728c6c186eb5057` (`978343229937010f4550970508b847f3a756e2d6`) |
+| Authenticated Acceptance | `accept-cf445ca952e61a97` (`confirmationId: op-accept-main-203ab53c-20261217`) |
+| Hermes Provider Preflight | PASS — NVIDIA / `poolside/laguna-xs-2.1` |
+| Code Gate / Candidate Verify | 14/14 `beta-gate --code-only` PASS; `verify-candidate` PASS (`92276824e4aa42f4023337454ff68fe1cc8d49f1abbdab7da00f1e7bd3a831b4`) |
+| Historical Reconciliation | `wsess_2c70784c-b7bb-489e-8e21-d1edc766ec31` and parent `wsess_daef2e93-1f54-4944-ad78-d17adbaa0245` reconciled to `cancelled` (`evt_part_recovery_8cfe81a5-1765-45b3-915c-42aef56d047b`) |
+
+**7/7 Native Operational Capability Receipts (bound to `203ab53c070ff6f8`):**
+- `worker_cancellation` (CRUSH): `e8abf2a4-e3d2-4848-bba7-d0e030b65ec9`
+- `reviewed_task_real_agent` (Hermes): `a7201a67-3596-4b3f-a66e-127e5d069d4c`
+- `persistent_review_loop` (`native_mcp_acp`, CRUSH): `be4a3614-5009-480c-8001-363b50a0a775`
+- `native_surface_round_trip` (CRUSH): `0720d22f-4637-4185-a613-8c066912809a`
+- `multi_participant_federation` (Hermes): `7f639d1c-44ef-4c8f-9876-5dafedfcd032`
+- `agent_message_round_trip` (Hermes): `b8063084-a16c-470b-8e90-e347d4d7cca5`
+- `worker_handoff` (bidirectional): CRUSH→Hermes `ba7f88c7-55fc-4bc9-9e49-5c7f4a647b7e`, Hermes→CRUSH `dd4c1354-709b-49a9-bedc-78d3bf4e5af6`
+
+**Environment separation note:** The separate `o26-qual` isolated qualification runtime (`2146934883427bcc`, schema `162`, profile `workspace_only`, generation `4b8cea077f6e9d17`) is an independent historical qualification environment and must not be conflated with the accepted DevDesktop production runtime (`203ab53c070ff6f8`, schema `163`, `native_orchestration`).
+
+---
+
+## Post-Acceptance Hardening Pass (K-REV-085 – K-REV-087, 2026-12-18)
+
+Production build `203ab53c070ff6f8` remained untouched during this bounded source-hardening pass on `main`.
+
+| Finding | Priority | Disposition | Summary & Verification |
+|---|---|---|---|
+| K-REV-085 | P1 | FIXED (in `main`) | Eliminated fail-open cancellation DB catches in `src/review-workflow/cancellation-quiescence.ts` and `src/review-workflow/cancellation-service.ts`; enforced independent ACP run / attempt / participant / descendant quiescence verification and typed `terminalProof` inside `finalizeCancellation()`; added 10-scenario fault-injection regression suite (`src/review-workflow/cancellation-fault-injection.test.ts`). |
+| K-REV-086 | P2 | FIXED (in `main`) | Hardened the generated production CLI launcher in `src/service.ts` to validate Linux `/proc/<pid>/stat` process start tokens (`processStartTime`) against live PIDs before accepting `server.identity.json`, preventing PID-reuse misrouting; added PID-reuse regression test in `src/deployment/release-governance.test.ts`. |
+| K-REV-087 | P2 | FIXED (in `main`) | Restored repository-wide strict TypeScript (`npm run typecheck` exits 0 across production and test sources without weakening strictness or adding `any` casts), added `scripts/acp-crush-adapter.d.mts`, completed `src/operational-capability-contract.d.mts`, and wired `strict-typecheck` into `scripts/beta-gate.mjs`. |

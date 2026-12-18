@@ -109,6 +109,45 @@ try {
   assert.equal(resolvedJson.mode, "production_launcher");
   assert.equal(resolvedJson.source, "committed_service");
 
+  // ── 2b. K-REV-086: Production CLI launcher rejects PID-reused stale server.identity.json ──
+  const staleArtifactPath = join(releasesRoot, "stale999988887777");
+  mkdirSync(staleArtifactPath, { recursive: true });
+  writeFileSync(join(staleArtifactPath, "cli.js"), "// stale cli\n");
+  writeFileSync(join(staleArtifactPath, "build-meta.json"), JSON.stringify({
+    buildId: "stale999988887777",
+    contentSha256: "stale-sha",
+  }));
+  // Write a live PID (our own process.pid) paired with a mismatched Linux /proc start token
+  // to simulate PID reuse after an old Kontrol process exited.
+  writeFileSync(join(stateDir, "server.identity.json"), JSON.stringify({
+    buildId: "stale999988887777",
+    artifactPath: staleArtifactPath,
+    pid: process.pid,
+    processStartTime: "proc:999999999999999",
+  }));
+  const reusedPidOut = execFileSync(launcherPath, [], {
+    env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true", KONTROL_STATE_DIR: stateDir },
+    encoding: "utf8",
+  });
+  const reusedPidJson = JSON.parse(reusedPidOut) as { buildId?: string; source?: string };
+  assert.equal(reusedPidJson.buildId, buildId, "PID-reused stale identity must be ignored in favor of committed service.json");
+  assert.equal(reusedPidJson.source, "committed_service", "PID-reused stale identity must fall back to committed_service");
+
+  // Matching live PID + current processStartToken MUST resolve as live_systemd.
+  writeFileSync(join(stateDir, "server.identity.json"), JSON.stringify({
+    buildId,
+    artifactPath,
+    pid: process.pid,
+    processStartTime: processStartToken(process.pid),
+  }));
+  const matchingPidOut = execFileSync(launcherPath, [], {
+    env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true", KONTROL_STATE_DIR: stateDir },
+    encoding: "utf8",
+  });
+  const matchingPidJson = JSON.parse(matchingPidOut) as { buildId?: string; source?: string };
+  assert.equal(matchingPidJson.buildId, buildId);
+  assert.equal(matchingPidJson.source, "live_systemd", "matching PID + processStartTime must resolve as live_systemd");
+
   // ── 3. inspectDeploymentTransaction distinguishes commit, rollback, rollback_failed, failed, unknown ──
   writeFileSync(join(stateDir, "server.identity.json"), JSON.stringify({
     buildId,

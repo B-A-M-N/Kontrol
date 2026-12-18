@@ -329,7 +329,11 @@ export function registerPeerJobRoutes(app: Express, deps: PeerJobRouteDeps): Pee
         if (session.status !== "cancelling") {
           deps.reviewWorkflow.cancelSession({ sessionId: session.id, reason: reason ?? "peer worker reported cancellation" });
         }
-        deps.reviewWorkflow.finalizeCancellation({ sessionId: session.id, reason: reason ?? "peer worker cancellation confirmed" });
+        deps.reviewWorkflow.finalizeCancellation({
+          sessionId: session.id,
+          reason: reason ?? "peer worker cancellation confirmed",
+          terminalProof: { kind: "peer_cancellation_receipt", peerJobId: job.jobId },
+        });
       }
     }
     deps.eventStore?.appendEvent({

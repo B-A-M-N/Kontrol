@@ -20,6 +20,15 @@
 import type { EventStoreEvent } from "../event-log.js";
 import { enqueueExternalWorkflowEvent } from "../reviewer-invocation/external-events.js";
 import {
+  evaluateCorrelatedAcpRunQuiescence,
+  fenceParticipantClaimForCancellation,
+  isMissingTableError,
+  listPendingCancellationIntentsForReconciliation,
+  lookupParticipantBoundRunId,
+  persistDescendantCancellationIntents,
+  resolveParentAndCompleteChildIntent,
+} from "./cancellation-proof.js";
+import {
   ACTIVE_PARTICIPANT_CLAIM_STATUSES,
   hasActiveExternalParticipantExecution,
   listNonTerminalDirectChildren,
@@ -38,29 +47,26 @@ import {
 export function createCancellationService(deps: ReviewWorkflowDeps) {
   const { workSessions, eventStore, continuationManager, agentRegistry, db, dispatchOutbox, reviewRoutes } = deps;
 
-  function maybeFinalizeParentIfQuiesced(childSessionId: string, reason: string): void {
+  function maybeFinalizeParentIfQuiesced(childSessionId: string, reason: string, options?: { propagateErrors?: boolean }): void {
+    const parentId = resolveParentAndCompleteChildIntent(db, childSessionId, options);
+    if (!parentId) return;
+    const parent = workSessions.get(parentId);
+    if (!parent || parent.status !== "cancelling") return;
+    let remainingChildren: Array<{ id: string; status: string; assignedParticipantId?: string | null }>;
     try {
-      const row = db.sqlite.prepare(
-        "select parent_work_session_id as parentId from work_sessions where id = ? limit 1",
-      ).get(childSessionId) as { parentId?: string | null } | undefined;
-      if (!row?.parentId) return;
-      const now = new Date().toISOString();
-      db.sqlite.prepare(`
-        update work_session_cancellation_intents
-           set status = 'completed', completed_at = coalesce(completed_at, ?)
-         where parent_work_session_id = ? and target_work_session_id = ? and status != 'completed'
-      `).run(now, row.parentId, childSessionId);
-
-      const parent = workSessions.get(row.parentId);
-      if (!parent || parent.status !== "cancelling") return;
-      const remainingChildren = listNonTerminalDirectChildren(db, row.parentId);
-      const parentRun = agentRegistry.getRunByWorkSessionId(row.parentId);
-      const parentRunBusy = Boolean(parentRun && !["completed", "failed", "cancelled"].includes(parentRun.status) && parentRun.remoteRunId);
-      if (remainingChildren.length === 0 && !hasActiveExternalParticipantExecution(db, row.parentId) && !parentRunBusy) {
-        finalizeCancellation({ sessionId: row.parentId, reason });
-      }
-    } catch {
-      // Best-effort parent check if schema predates migration 146 in isolated tests
+      remainingChildren = listNonTerminalDirectChildren(db, parentId);
+    } catch (err) {
+      if (options?.propagateErrors) throw err;
+      return;
+    }
+    if (remainingChildren.length > 0 || hasActiveExternalParticipantExecution(db, parentId)) return;
+    const parentRun = agentRegistry.getRunByWorkSessionId(parentId);
+    const parentAttempt = parentRun ? agentRegistry.getLatestDispatchAttemptForRun?.(parentRun.runId) : undefined;
+    if (!evaluateCorrelatedAcpRunQuiescence({ sessionId: parentId, reason }, parentRun, parentAttempt).quiesced) return;
+    try {
+      finalizeCancellation({ sessionId: parentId, reason });
+    } catch (err) {
+      if (options?.propagateErrors) throw err;
     }
   }
 
@@ -68,13 +74,27 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
     const session = workSessions.get(input.sessionId);
     if (!session) throw new WorkflowError(`Session not found: ${input.sessionId}`, "not_found", 404);
     if (TERMINAL_STATUSES.has(session.status)) return { status: session.status };
-    // F-008: Never finalize while non-terminal children or unquiesced external participant claims remain active.
+
+    // F-008 / K-REV-085: Never finalize while non-terminal descendants, active
+    // external participant claims, or unquiesced correlated ACP runs remain.
+    // Any DB inspection failure in `listNonTerminalDirectChildren` propagates
+    // and prevents terminalization (never treated as an empty child list).
     if (
       listNonTerminalDirectChildren(db, input.sessionId).length > 0
       || hasActiveExternalParticipantExecution(db, input.sessionId)
     ) {
       return { status: session.status };
     }
+
+    const correlatedRun = agentRegistry.getRunByWorkSessionId(input.sessionId);
+    const latestAttempt = correlatedRun
+      ? agentRegistry.getLatestDispatchAttemptForRun?.(correlatedRun.runId)
+      : undefined;
+    const acpQuiescence = evaluateCorrelatedAcpRunQuiescence(input, correlatedRun, latestAttempt);
+    if (!acpQuiescence.quiesced) {
+      return { status: session.status };
+    }
+    const adapterEventMatches = acpQuiescence.adapterEventMatches;
 
     const publishQueue: EventStoreEvent[] = [];
     const appendWorkflowEvent = (event: Parameters<typeof eventStore.appendEvent>[0]) => {
@@ -84,6 +104,18 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
     };
     const nowIso = new Date().toISOString();
     db.sqlite.transaction(() => {
+      // Re-verify child quiescence inside the transaction boundary as well.
+      if (
+        listNonTerminalDirectChildren(db, input.sessionId).length > 0
+        || hasActiveExternalParticipantExecution(db, input.sessionId)
+      ) {
+        throw new WorkflowError(
+          `Cannot finalize cancellation for ${input.sessionId}: active descendant or participant execution detected inside transaction.`,
+          "conflict",
+          409,
+        );
+      }
+
       workSessions.updateStatus(input.sessionId, "cancelled");
       reviewRoutes?.closeThreadForSession(input.sessionId);
       try {
@@ -92,22 +124,12 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
              set status = 'cancelled', uncertain_termination = 0, lease_expires_at = ?, updated_at = ?
            where work_session_id = ? and status not in ('completed', 'cancelled')
         `).run(nowIso, nowIso, input.sessionId);
-      } catch { /* ignore on pre-v145 schemas */ }
+      } catch (err) {
+        // K-REV-085: Only pre-v145 isolated schemas lacking `participant_task_claims`
+        // may skip this update. Real DB errors MUST roll back terminalization.
+        if (!isMissingTableError(err, "participant_task_claims")) throw err;
+      }
 
-      const correlatedRun = agentRegistry.getRunByWorkSessionId(input.sessionId);
-      const latestAttempt = correlatedRun
-        ? agentRegistry.getLatestDispatchAttemptForRun(correlatedRun.runId)
-        : undefined;
-      const adapterEventMatches = Boolean(
-        input.adapterEvent
-        && correlatedRun
-        && latestAttempt
-        && correlatedRun.runId === input.adapterEvent.runId
-        && correlatedRun.remoteRunId === input.adapterEvent.remoteRunId
-        && latestAttempt.attemptNumber === input.adapterEvent.attemptNumber
-        && latestAttempt.remoteRunId === input.adapterEvent.remoteRunId
-        && latestAttempt.dispatchIdempotencyKey === input.adapterEvent.dispatchIdempotencyKey,
-      );
       if (correlatedRun) {
         agentRegistry.updateRun(correlatedRun.runId, { status: "cancelled", finishedAt: nowIso, workerLeaseUntil: null });
       }
@@ -191,75 +213,25 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
 
       // 1. Fence participant task claim atomically inside the cancellation transaction
       //    AND persist a durable intent binding `(assignmentId, executionGeneration)` (F-014).
-      let externalParticipantActive = false;
-      let participantCancellationIntentId: string | undefined;
-      try {
-        const claim = db.sqlite.prepare(`
-          select status,
-                 participant_id as participantId,
-                 assignment_id as assignmentId,
-                 execution_generation as executionGeneration,
-                 uncertain_termination as uncertain
-            from participant_task_claims
-           where work_session_id = ?
-           limit 1
-        `).get(input.sessionId) as {
-          status?: string;
-          participantId?: string;
-          assignmentId?: string;
-          executionGeneration?: number;
-          uncertain?: number;
-        } | undefined;
-        if (claim) {
-          if (claim.status === "assigned") {
-            // Never claimed / never started execution -> safe to cancel immediately.
-            db.sqlite.prepare(
-              "update participant_task_claims set status = 'cancelled', updated_at = ? where work_session_id = ? and status = 'assigned'",
-            ).run(nowIso, input.sessionId);
-          } else if (claim.uncertain === 1 || ACTIVE_PARTICIPANT_CLAIM_STATUSES.has(claim.status ?? "")) {
-            // Active or uncertain remote participant execution -> keep in `cancelling`
-            // until participant affirms termination with exact intent + receipt!
-            db.sqlite.prepare(
-              "update participant_task_claims set status = 'cancelling', updated_at = ? where work_session_id = ? and status in ('claimed', 'executing')",
-            ).run(nowIso, input.sessionId);
-            externalParticipantActive = true;
-
-            // Reuse existing parent->child intent if present, otherwise create a durable self-intent.
-            const parentRow = db.sqlite.prepare(
-              "select parent_work_session_id as parentId from work_sessions where id = ? limit 1",
-            ).get(input.sessionId) as { parentId?: string | null } | undefined;
-            const intentParentId = parentRow?.parentId ?? input.sessionId;
-            participantCancellationIntentId = persistCancellationIntent(db, {
-              parentWorkSessionId: intentParentId,
-              targetWorkSessionId: input.sessionId,
-              participantId: claim.participantId ?? null,
-              assignmentId: claim.assignmentId ?? null,
-              executionGeneration: claim.executionGeneration ?? 1,
-              reason,
-              nowIso,
-            });
-          }
-        }
-      } catch { /* ignore on pre-v145 schemas */ }
+      const participantFence = fenceParticipantClaimForCancellation(db, {
+        sessionId: input.sessionId,
+        reason,
+        nowIso,
+        activeClaimStatuses: ACTIVE_PARTICIPANT_CLAIM_STATUSES,
+        persistIntent: (params) => persistCancellationIntent(db, params),
+      });
+      const externalParticipantActive = participantFence.externalParticipantActive;
+      const participantCancellationIntentId = participantFence.cancellationIntentId;
 
       // 2. Atomically persist durable cancellation intents for ALL non-terminal children (F-008, F-014).
       directChildren = listNonTerminalDirectChildren(db, input.sessionId);
-      for (const child of directChildren) {
-        try {
-          const childClaim = db.sqlite.prepare(
-            "select participant_id as participantId, assignment_id as assignmentId, execution_generation as executionGeneration from participant_task_claims where work_session_id = ? limit 1",
-          ).get(child.id) as { participantId?: string; assignmentId?: string; executionGeneration?: number } | undefined;
-          persistCancellationIntent(db, {
-            parentWorkSessionId: input.sessionId,
-            targetWorkSessionId: child.id,
-            participantId: childClaim?.participantId ?? child.assignedParticipantId ?? null,
-            assignmentId: childClaim?.assignmentId ?? null,
-            executionGeneration: childClaim?.executionGeneration ?? null,
-            reason: `Parent work session ${input.sessionId} cancelled: ${reason}`,
-            nowIso,
-          });
-        } catch { /* ignore on pre-v146 schemas */ }
-      }
+      persistDescendantCancellationIntents(db, {
+        parentSessionId: input.sessionId,
+        children: directChildren,
+        reason,
+        nowIso,
+        persistIntent: (params) => persistCancellationIntent(db, params),
+      });
 
       const correlatedRun = agentRegistry.getRunByWorkSessionId(input.sessionId);
       let runCanFinalizeImmediately = true;
@@ -309,19 +281,18 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
 
   /**
    * Reconcile durable pending descendant cancellation intents (safe on startup/recovery).
+   * K-REV-085: Never silently swallow DB inspection/reconciliation errors. Preserves
+   * pending work for failed intents and throws a retryable WorkflowError detailing
+   * any partial failure after attempting independent intents.
    */
   function reconcileCancellationIntents(parentWorkSessionId?: string): number {
+    const intents = listPendingCancellationIntentsForReconciliation(db, parentWorkSessionId);
+
     let processed = 0;
-    try {
-      const rows = parentWorkSessionId
-        ? db.sqlite.prepare(
-            "select id, parent_work_session_id as parentId, target_work_session_id as targetId, reason from work_session_cancellation_intents where parent_work_session_id = ? and status in ('pending', 'dispatched')",
-          ).all(parentWorkSessionId)
-        : db.sqlite.prepare(
-            "select id, parent_work_session_id as parentId, target_work_session_id as targetId, reason from work_session_cancellation_intents where status in ('pending', 'dispatched')",
-          ).all();
-      const intents = rows as Array<{ id: string; parentId: string; targetId: string; reason: string }>;
-      for (const intent of intents) {
+    const failures: Array<{ intentId: string; targetId: string; message: string }> = [];
+
+    for (const intent of intents) {
+      try {
         if (intent.parentId === intent.targetId) {
           // Self-intent for an active participant waiting on participant ack; check if target already terminal.
           const selfTarget = workSessions.get(intent.targetId);
@@ -333,18 +304,35 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
           }
           continue;
         }
-        processed += 1;
         const target = workSessions.get(intent.targetId);
         if (!target || TERMINAL_STATUSES.has(target.status)) {
-          maybeFinalizeParentIfQuiesced(intent.targetId, intent.reason);
+          maybeFinalizeParentIfQuiesced(intent.targetId, intent.reason, { propagateErrors: true });
+          processed += 1;
           continue;
         }
-        db.sqlite.prepare("update work_session_cancellation_intents set status = 'dispatched' where id = ?").run(intent.id);
         cancelSession({ sessionId: intent.targetId, reason: intent.reason });
+        db.sqlite.prepare(
+          "update work_session_cancellation_intents set status = 'dispatched' where id = ? and status = 'pending'",
+        ).run(intent.id);
+        processed += 1;
+      } catch (err) {
+        failures.push({
+          intentId: intent.id,
+          targetId: intent.targetId,
+          message: err instanceof Error ? err.message : String(err),
+        });
       }
-    } catch {
-      return processed;
     }
+
+    if (failures.length > 0) {
+      const summary = failures.map((f) => `${f.intentId}(target=${f.targetId}): ${f.message}`).join("; ");
+      throw new WorkflowError(
+        `Cancellation intent reconciliation partially failed (processed=${processed}, failed=${failures.length}): ${summary}`,
+        "server_error",
+        500,
+      );
+    }
+
     return processed;
   }
 
@@ -393,9 +381,19 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
         executionGeneration: committed.executionGeneration,
       };
     }
+    const participantBoundRunId = lookupParticipantBoundRunId(db, input.sessionId, input.participantId);
     const finalized = finalizeCancellation({
       sessionId: input.sessionId,
       reason: input.reason ?? `Participant ${input.participantId} confirmed termination (receipt=${committed.terminationReceiptId})`,
+      ...(participantBoundRunId
+        ? {
+            terminalProof: {
+              kind: "participant_bound_run_terminated" as const,
+              runId: participantBoundRunId,
+              terminationReceiptId: committed.terminationReceiptId,
+            },
+          }
+        : {}),
     });
     return {
       status: finalized.status,

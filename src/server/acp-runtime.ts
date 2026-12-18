@@ -398,7 +398,11 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
           if (peerJob.status === "cancelled") {
             if (session && session.status !== "cancelled") {
               reviewWorkflow.cancelSession({ sessionId: session.id, reason: "scheduled peer job cancellation confirmed" });
-              reviewWorkflow.finalizeCancellation({ sessionId: session.id, reason: "peer confirmed scheduled job cancellation" });
+              reviewWorkflow.finalizeCancellation({
+                sessionId: session.id,
+                reason: "peer confirmed scheduled job cancellation",
+                terminalProof: { kind: "peer_cancellation_receipt", peerJobId: peerJob.jobId },
+              });
             }
             return { state: "worker_cancelled", reason: "The exact peer job is durably cancelled." };
           }
@@ -406,7 +410,11 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
             peerJobStore.cancelUnclaimedJob(peerJob.jobId, Date.now());
             if (session && session.status !== "cancelled") {
               reviewWorkflow.cancelSession({ sessionId: session.id, reason: "scheduled peer job cancelled before claim" });
-              reviewWorkflow.finalizeCancellation({ sessionId: session.id, reason: "peer job was durably cancelled before claim" });
+              reviewWorkflow.finalizeCancellation({
+                sessionId: session.id,
+                reason: "peer job was durably cancelled before claim",
+                terminalProof: { kind: "peer_cancellation_receipt", peerJobId: peerJob.jobId },
+              });
             }
             return { state: "not_dispatched", reason: "The peer job was still pending and has been durably cancelled before claim." };
           }
@@ -415,7 +423,11 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
               reviewWorkflow.cancelSession({ sessionId: session.id, reason: "scheduled peer work cancelled after worker result" });
             }
             if (session && session.status !== "cancelled") {
-              reviewWorkflow.finalizeCancellation({ sessionId: session.id, reason: "peer worker has stopped; scheduled work cancelled" });
+              reviewWorkflow.finalizeCancellation({
+                sessionId: session.id,
+                reason: "peer worker has stopped; scheduled work cancelled",
+                terminalProof: { kind: "peer_cancellation_receipt", peerJobId: peerJob.jobId },
+              });
             }
             return { state: "worker_stopped", reason: "The peer worker has stopped and its result is durably linked; the scheduled work session was cancelled." };
           }
@@ -445,7 +457,11 @@ export function createAcpRuntime(deps: AcpRuntimeDeps): AcpRuntimeHandles {
 
         if (hasConfirmedWorkerAttemptExit(run, agentRegistry.getLatestDispatchAttemptForRun(run.runId))) {
           reviewWorkflow.cancelSession({ sessionId: session.id, reason: "scheduled job cancellation requested" });
-          reviewWorkflow.finalizeCancellation({ sessionId: session.id, reason: "the current worker attempt had already exited" });
+          reviewWorkflow.finalizeCancellation({
+            sessionId: session.id,
+            reason: "the current worker attempt had already exited",
+            terminalProof: { kind: "confirmed_worker_exit", runId: run.runId },
+          });
           return { state: "worker_stopped", reason: "The current worker attempt had already exited; the pending review was cancelled." };
         }
 

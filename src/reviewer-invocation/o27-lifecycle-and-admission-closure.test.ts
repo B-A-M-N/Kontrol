@@ -295,7 +295,7 @@ async function run(): Promise<void> {
         diffSha256: "a".repeat(64),
         snapshotKind: "filesystem",
         snapshotRef: `fs:${"b".repeat(64)}`,
-        coverage: { status: "complete", backend: "filesystem", uncoveredPaths: [], reasons: [] },
+        coverage: { status: "complete", backend: "filesystem", uncoveredPaths: [], reasons: [], assessedAt: new Date().toISOString() },
       });
       const provideFeedback = createFeedbackService({
         db,
@@ -310,7 +310,8 @@ async function run(): Promise<void> {
         verdict: "approve",
         comments: "looks good",
         reviewerId: "owner-1",
-        actorKind: "reviewer",
+        invocationOrigin: "authenticated_reviewer",
+        actorKind: "authenticated_human_reviewer",
       });
 
       // 2e. work_session.cancelled: cancelling does NOT emit; finalizeCancellation DOES emit
@@ -340,7 +341,11 @@ async function run(): Promise<void> {
       assert.equal(cancelEventsBeforeFinalize.c, 0, "cancelling must NOT emit work_session.cancelled");
 
       // Now finalize cancellation
-      const finalized = cancelService.finalizeCancellation({ sessionId: ws2.id, reason: "worker confirmed absent" });
+      const finalized = cancelService.finalizeCancellation({
+        sessionId: ws2.id,
+        reason: "worker confirmed absent",
+        terminalProof: { kind: "remote_absent_confirmed", runId: run2.runId, statusCode: 404 },
+      });
       assert.equal(finalized.status, "cancelled");
 
       // Verify NO synthetic reviewer invocations were created for passive events
@@ -600,6 +605,8 @@ async function run(): Promise<void> {
   {
     const baseInv = (overrides: Partial<ReviewerInvocation> = {}): ReviewerInvocation => ({
       id: "inv_proj_1",
+      resourceKind: "review",
+      resourceRevision: 1,
       routeId: "route_1",
       routeEpoch: 1,
       workSessionId: "ws_1",

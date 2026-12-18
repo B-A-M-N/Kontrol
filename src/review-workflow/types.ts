@@ -206,6 +206,22 @@ export interface ReassessUnknownProvenanceResult {
   coverage: CheckpointCoverage;
 }
 
+export type CancellationTerminalProof =
+  | { kind: "confirmed_not_dispatched"; runId?: string; dispatchIdempotencyKey?: string }
+  | {
+      kind: "adapter_cancelled_event";
+      id?: string;
+      runId: string;
+      remoteRunId: string;
+      attemptNumber: number;
+      dispatchIdempotencyKey: string;
+    }
+  | { kind: "confirmed_worker_exit"; runId: string; attemptNumber?: number }
+  | { kind: "peer_cancellation_receipt"; peerJobId?: string }
+  | { kind: "participant_bound_run_terminated"; runId: string; terminationReceiptId: string }
+  | { kind: "remote_absent_confirmed"; runId?: string; statusCode?: number }
+  | { kind: "operator_historical_recovery"; recoveryEventId?: string; reason?: string };
+
 export interface CancelSessionInput {
   sessionId: string;
   reason?: string;
@@ -216,6 +232,11 @@ export interface CancelSessionInput {
     attemptNumber: number;
     dispatchIdempotencyKey: string;
   };
+  /**
+   * Verifiable terminal execution proof required when finalizing a session
+   * that still has a non-terminal correlated ACP run (K-REV-085).
+   */
+  terminalProof?: CancellationTerminalProof;
 }
 
 export interface AcknowledgeParticipantCancellationInput {

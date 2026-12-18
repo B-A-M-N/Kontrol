@@ -35,21 +35,25 @@ export function registerParticipantDiscoveryTools(
       annotations: { readOnlyHint: true, destructiveHint: false },
     },
     async ({ participantId }) => {
-      const participant = store.get(participantId);
-      if (!participant) {
-        return participantErrorResponse(new ParticipantError(`Participant not found: ${participantId}`, "not_found", 404));
+      try {
+        const participant = store.get(participantId);
+        if (!participant) {
+          return participantErrorResponse(new ParticipantError(`Participant not found: ${participantId}`, "not_found", 404));
+        }
+        const assignments = store.listClaimsForParticipant(participantId);
+        const pendingCancellationIntents = config.db
+          ? listPendingCancellationIntentsForParticipant(config.db, participantId)
+          : [];
+        return {
+          content: [{
+            type: "text" as const,
+            text: `Participant ${participant.displayName} (${participant.participantId}): status=${participant.enrollmentStatus}, transport=${participant.transportType}, scope=${participant.workspaceScope.kind}, alive=${participant.alive}, effective=[${participant.effectiveCapabilities.join(", ")}].`,
+          }],
+          structuredContent: { ok: true, participant, assignments, pendingCancellationIntents },
+        };
+      } catch (error) {
+        return participantErrorResponse(error);
       }
-      const assignments = store.listClaimsForParticipant(participantId);
-      const pendingCancellationIntents = config.db
-        ? listPendingCancellationIntentsForParticipant(config.db, participantId)
-        : [];
-      return {
-        content: [{
-          type: "text" as const,
-          text: `Participant ${participant.displayName} (${participant.participantId}): status=${participant.enrollmentStatus}, transport=${participant.transportType}, scope=${participant.workspaceScope.kind}, alive=${participant.alive}, effective=[${participant.effectiveCapabilities.join(", ")}].`,
-        }],
-        structuredContent: { ok: true, participant, assignments, pendingCancellationIntents },
-      };
     },
   );
 

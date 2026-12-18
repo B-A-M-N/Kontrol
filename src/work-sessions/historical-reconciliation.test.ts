@@ -28,7 +28,7 @@ try {
     handle.db.insert(workSessions).values({
       id,
       workspaceSessionId: wsId,
-      task: "historical test task",
+      title: "historical test task",
       submittedBy: "reviewer",
       status,
       reviewEpoch: 1,

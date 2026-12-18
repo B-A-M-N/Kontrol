@@ -535,6 +535,11 @@ export function registerRunRoutes(
         cancellationStatus = reviewWorkflow.finalizeCancellation({
           sessionId: workSessionId,
           reason: "the current worker attempt had already exited",
+          terminalProof: {
+            kind: "confirmed_worker_exit",
+            runId: run.runId,
+            ...(latestAttempt?.attemptNumber !== undefined ? { attemptNumber: latestAttempt.attemptNumber } : {}),
+          },
         }).status;
       }
       if (cancellationStatus && terminalSessionStatuses.has(cancellationStatus)) {
