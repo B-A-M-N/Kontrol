@@ -591,4 +591,124 @@ withFixture(({ workSessions, agentRegistry, eventStore, service }) => {
   rmSync(dir, { recursive: true, force: true });
 }
 
-console.log("cancellation-fault-injection: all 10 fault-injection & quiescence invariants passed");
+// ---------------------------------------------------------------------------
+// 11. Terminal ACP run status with active worker lease MUST fail closed
+// ---------------------------------------------------------------------------
+withFixture(({ workSessions, agentRegistry, eventStore, service }) => {
+  const session = workSessions.create({ workspaceSessionId: "ws-f1", submittedBy: "owner" });
+  const run = agentRegistry.createRun({
+    agentName: "crush-f11",
+    workspaceSessionId: "ws-f1",
+    workSessionId: session.id,
+    status: "completed",
+    remoteRunId: "remote_f11",
+    attemptNumber: 1,
+  });
+  agentRegistry.updateRun(run.runId, { workerLeaseUntil: new Date(Date.now() + 120_000).toISOString() });
+  workSessions.updateStatus(session.id, "cancelling");
+
+  const res = service.finalizeCancellation({
+    sessionId: session.id,
+    reason: "attempt finalize while lease active",
+    terminalProof: { kind: "remote_absent_confirmed", runId: run.runId, statusCode: 404 },
+  });
+  assert.equal(res.status, "cancelling", "active workerLeaseUntil MUST block finalization even when run.status is terminal");
+  assert.equal(workSessions.get(session.id)?.status, "cancelling");
+  assert.equal(eventStore.getEventsForSession(session.id).filter((e) => e.type === "agent.run.cancelled").length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// 12. Unbacked typed proofs (peer_cancellation_receipt, remote_absent_confirmed,
+//     operator_historical_recovery) MUST fail closed without durable SQLite proof
+// ---------------------------------------------------------------------------
+withFixture(({ workSessions, agentRegistry, service }) => {
+  const session = workSessions.create({ workspaceSessionId: "ws-f2", submittedBy: "owner" });
+  const run = agentRegistry.createRun({
+    agentName: "crush-f12",
+    workspaceSessionId: "ws-f2",
+    workSessionId: session.id,
+    status: "cancelling",
+    attemptNumber: 1,
+  });
+  // Missing remoteRunId AND missing/non-unstarted dispatch attempt: NOT proof of non-dispatch!
+  workSessions.updateStatus(session.id, "cancelling");
+
+  // (a) Unbacked peer_cancellation_receipt (no peer_jobs row exists)
+  const peerRes = service.finalizeCancellation({
+    sessionId: session.id,
+    reason: "forged peer receipt",
+    terminalProof: { kind: "peer_cancellation_receipt", peerJobId: "pjob_nonexistent" },
+  });
+  assert.equal(peerRes.status, "cancelling", "unbacked peer_cancellation_receipt MUST fail closed");
+
+  // (b) remote_absent_confirmed with missing remoteRunId and no unstarted/rejected attempt
+  const absentRes = service.finalizeCancellation({
+    sessionId: session.id,
+    reason: "missing remoteRunId without unstarted attempt",
+    terminalProof: { kind: "remote_absent_confirmed", runId: run.runId, statusCode: 404 },
+  });
+  assert.equal(absentRes.status, "cancelling", "missing remoteRunId without confirmed unstarted/rejected attempt MUST fail closed");
+
+  // (c) operator_historical_recovery with non-existent recoveryEventId
+  const histRes = service.finalizeCancellation({
+    sessionId: session.id,
+    reason: "forged recovery event",
+    terminalProof: { kind: "operator_historical_recovery", recoveryEventId: "evt_part_recovery_fake" },
+  });
+  assert.equal(histRes.status, "cancelling", "unbacked operator_historical_recovery MUST fail closed");
+  assert.equal(workSessions.get(session.id)?.status, "cancelling");
+});
+
+// ---------------------------------------------------------------------------
+// 13. Parent cancellation reconciliation recovers via committed outbox &
+//     reconcileCancellationIntents even after transient parent-check fault or
+//     when child intents were already marked completed
+// ---------------------------------------------------------------------------
+withFixture(({ db, workSessions, dispatchOutbox, service }) => {
+  const parent = workSessions.create({ workspaceSessionId: "ws-f3", submittedBy: "owner" });
+  const child = workSessions.create({ workspaceSessionId: "ws-f3", submittedBy: "owner" });
+  db.sqlite.prepare("update work_sessions set parent_work_session_id = ? where id = ?").run(parent.id, child.id);
+  workSessions.updateStatus(parent.id, "cancelling");
+  workSessions.updateStatus(child.id, "cancelling");
+
+  const now = new Date().toISOString();
+  db.sqlite.prepare(`
+    insert into work_session_cancellation_intents (
+      id, parent_work_session_id, target_work_session_id, reason, status, created_at
+    ) values (?, ?, ?, 'parent cancelled', 'dispatched', ?)
+  `).run("wscancel_f13_child", parent.id, child.id, now);
+
+  // Inject transient DB error on parent's child-list check during child finalization.
+  const sqlite = db.sqlite as unknown as { prepare: (sql: string) => unknown };
+  const originalPrepare = sqlite.prepare.bind(sqlite);
+  let childQueryCalls = 0;
+  sqlite.prepare = (sql: string) => {
+    if (sql.includes("from work_sessions where parent_work_session_id = ?")) {
+      childQueryCalls += 1;
+      if (childQueryCalls >= 3) throw new Error("SQLITE_BUSY: transient parent check failure");
+    }
+    return originalPrepare(sql);
+  };
+  try {
+    assert.equal(service.finalizeCancellation({ sessionId: child.id, reason: "child done" }).status, "cancelled");
+  } finally {
+    sqlite.prepare = originalPrepare;
+  }
+
+  // Child is cancelled, parent is still cancelling, child intent is NOT prematurely completed,
+  // AND a durable `work_session.cancellation.reconcile_parent` outbox event was enqueued!
+  assert.equal(workSessions.get(parent.id)?.status, "cancelling");
+  const intentRow = db.sqlite.prepare("select status from work_session_cancellation_intents where id = ?").get("wscancel_f13_child") as { status: string };
+  assert.equal(intentRow.status, "dispatched", "child intent must NOT be prematurely marked completed when parent check fails");
+  const parentOutbox = dispatchOutbox.listByAggregate(parent.id).filter((e) => e.eventType === "work_session.cancellation.reconcile_parent" && e.status === "pending");
+  assert.equal(parentOutbox.length, 1, "durable parent reconciliation outbox event must be enqueued");
+
+  // Even if the child intent HAD already been marked completed (e.g. legacy state),
+  // reconcileCancellationIntents() still discovers and finalizes the stranded cancelling parent!
+  db.sqlite.prepare("update work_session_cancellation_intents set status = 'completed', completed_at = ? where id = ?").run(now, "wscancel_f13_child");
+  const recovered = service.reconcileCancellationIntents(parent.id);
+  assert.ok(recovered >= 1, "reconcileCancellationIntents must recover stranded cancelling parent");
+  assert.equal(workSessions.get(parent.id)?.status, "cancelled", "parent must finalize to cancelled on recovery");
+});
+
+console.log("cancellation-fault-injection: all 13 fault-injection & quiescence invariants passed");

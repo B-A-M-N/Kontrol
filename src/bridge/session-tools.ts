@@ -1167,22 +1167,49 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       let remoteCancellation = run
         ? await cancelRemoteRun(config, run)
         : { acknowledged: false, error: "No correlated ACP run" };
-      if (!run || (!remoteCancellation.acknowledged && (!run.remoteRunId || remoteCancellation.status === 404))) {
+      const latestAttempt = run ? config.agentRegistry.getLatestDispatchAttemptForRun?.(run.runId) : undefined;
+      // K-REV-085: Missing remoteRunId is NEVER proof of worker absence on its own.
+      // Require either confirmed non-dispatch (explicit unstarted/rejected attempt)
+      // or an authoritative HTTP 404 confirming remote absence for a known remoteRunId.
+      const confirmedNotDispatched = Boolean(
+        run
+        && !run.remoteRunId
+        && latestAttempt
+        && ["unstarted", "rejected"].includes(latestAttempt.status),
+      );
+      const confirmedRemote404 = Boolean(
+        run
+        && run.remoteRunId
+        && !remoteCancellation.acknowledged
+        && remoteCancellation.status === 404,
+      );
+      if (!run || confirmedNotDispatched || confirmedRemote404) {
         if (run && !["completed", "failed", "cancelled", "approved"].includes(run.status)) {
           config.agentRegistry.updateRun(run.runId, {
             status: "cancelled",
             errorMessage: remoteCancellation.error ?? "no live worker remained",
             finishedAt: new Date().toISOString(),
+            workerLeaseUntil: null,
           });
         }
         config.reviewWorkflow.finalizeCancellation({
           sessionId,
-          reason: "no live worker remained",
-          terminalProof: {
-            kind: "remote_absent_confirmed",
-            ...(run ? { runId: run.runId } : {}),
-            ...(typeof remoteCancellation.status === "number" ? { statusCode: remoteCancellation.status } : {}),
-          },
+          reason: confirmedNotDispatched ? "dispatch confirmed unstarted" : "no live worker remained",
+          ...(run
+            ? {
+                terminalProof: confirmedNotDispatched
+                  ? {
+                      kind: "confirmed_not_dispatched" as const,
+                      runId: run.runId,
+                      ...(latestAttempt?.dispatchIdempotencyKey ? { dispatchIdempotencyKey: latestAttempt.dispatchIdempotencyKey } : {}),
+                    }
+                  : {
+                      kind: "remote_absent_confirmed" as const,
+                      runId: run.runId,
+                      statusCode: 404,
+                    },
+              }
+            : {}),
         });
         remoteCancellation = { ...remoteCancellation, acknowledged: true };
       }

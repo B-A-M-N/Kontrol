@@ -1272,12 +1272,24 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     },
     interruptWorkSessionForCorrection: (workSessionId) => processSessions.interruptWorkSessionForCorrection(workSessionId),
   });
-  // F-014 / F-024: Resume any durable pending descendant cancellation intents on startup.
+  // F-014 / F-024 / K-REV-085: Resume any durable pending descendant cancellation intents on startup.
+  // Only pre-v146 isolated test DBs lacking `work_session_cancellation_intents` may ignore this;
+  // real SQLite failures MUST surface visibly in startupRecovery diagnostics and server logs.
   try {
     const reconciledIntents = reviewWorkflow.reconcileCancellationIntents?.() ?? 0;
     (startupRecovery as { reconciledCancellationIntents?: number }).reconciledCancellationIntents = reconciledIntents;
-  } catch {
-    // Safe on pre-v146 isolated test databases.
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/no such table:\s*work_session_cancellation_intents\b/i.test(msg)) {
+      (startupRecovery as {
+        cancellationReconciliationFailed?: boolean;
+        cancellationReconciliationError?: string;
+      }).cancellationReconciliationFailed = true;
+      (startupRecovery as {
+        cancellationReconciliationError?: string;
+      }).cancellationReconciliationError = msg;
+      console.error(`[kontrol] startup cancellation intent reconciliation failed: ${msg}`);
+    }
   }
   // Shared live-waiter registry: the singleton dispatcher and every MCP client
   // consult the SAME instance, so a parked agent suppresses duplicate dispatch

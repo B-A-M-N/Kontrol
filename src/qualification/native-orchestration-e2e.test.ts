@@ -61,6 +61,8 @@ const workerHttp = createHttpServer((req, res) => {
         run_id: remoteRunId,
         remote_run_id: remoteRunId,
         agent_id: registeredAgentIds[0],
+        attempt_number: body.attempt_number ?? 1,
+        dispatch_idempotency_key: body.dispatch_idempotency_key,
         accepted: true,
         status: "running",
       }));
@@ -246,10 +248,12 @@ try {
       "X-Kontrol-Agent-Credential": worker1.agentCredential,
     },
     body: JSON.stringify({
+      event_id: "evt_native_e2e_cancel_1",
       type: "cancelled",
       remote_run_id: "native_worker_run_1",
       work_session_id: wsId1,
       attempt_number: 1,
+      dispatch_idempotency_key: String(receivedRuns[0]?.dispatch_idempotency_key ?? ""),
     }),
   });
   assert.equal(cancelledEvtResp.status, 202);

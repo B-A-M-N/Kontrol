@@ -1,32 +1,19 @@
 /**
- * Single Canonical Durable Work-Session Cancellation & Quiescence Service (F-008, F-014).
- *
- * Security & durability invariants:
- * - Recording `cancelling` AND persisting `work_session_cancellation_intents`
- *   for active participant claims and all non-terminal descendants happen
- *   atomically in ONE SQLite transaction.
- * - A session NEVER finalizes to terminal `cancelled` while:
- *     (a) a correlated remote ACP run is active/uncertain,
- *     (b) an external federated participant claim is active (`claimed`, `executing`, `cancelling`, `uncertain`), OR
- *     (c) any descendant work session has not yet quiesced.
- * - Unclaimed (`assigned`) participant reservations never started execution and
- *   may be safely cancelled immediately inside the transaction.
- * - `acknowledgeParticipantCancellation()` requires exact
- *   `{ sessionId, participantId, assignmentId, executionGeneration,
- *      cancellationIntentId, terminationReceiptId }` via `cancellation-quiescence.ts`.
- * - Reconciling intents after restart resumes pending descendant cancellations
- *   and finalizes parents once all quiescence conditions hold.
+ * Canonical Durable Work-Session Cancellation & Quiescence Service (F-008, F-014, K-REV-085).
  */
 import type { EventStoreEvent } from "../event-log.js";
 import { enqueueExternalWorkflowEvent } from "../reviewer-invocation/external-events.js";
 import {
   evaluateCorrelatedAcpRunQuiescence,
   fenceParticipantClaimForCancellation,
+  findParentWorkSessionId,
   isMissingTableError,
+  listCancellingParentsWithIntents,
   listPendingCancellationIntentsForReconciliation,
   lookupParticipantBoundRunId,
+  markParentChildIntentCompleted,
   persistDescendantCancellationIntents,
-  resolveParentAndCompleteChildIntent,
+  settleCancellationOutboxAndEnqueueParent,
 } from "./cancellation-proof.js";
 import {
   ACTIVE_PARTICIPANT_CLAIM_STATUSES,
@@ -47,27 +34,43 @@ import {
 export function createCancellationService(deps: ReviewWorkflowDeps) {
   const { workSessions, eventStore, continuationManager, agentRegistry, db, dispatchOutbox, reviewRoutes } = deps;
 
-  function maybeFinalizeParentIfQuiesced(childSessionId: string, reason: string, options?: { propagateErrors?: boolean }): void {
-    const parentId = resolveParentAndCompleteChildIntent(db, childSessionId, options);
-    if (!parentId) return;
+  function tryFinalizeQuiescedParent(
+    parentId: string,
+    reason: string,
+    options?: { propagateErrors?: boolean; completeChildId?: string },
+  ): boolean {
     const parent = workSessions.get(parentId);
-    if (!parent || parent.status !== "cancelling") return;
+    if (!parent || parent.status !== "cancelling") {
+      if (options?.completeChildId) markParentChildIntentCompleted(db, parentId, options.completeChildId, options);
+      return false;
+    }
     let remainingChildren: Array<{ id: string; status: string; assignedParticipantId?: string | null }>;
     try {
       remainingChildren = listNonTerminalDirectChildren(db, parentId);
     } catch (err) {
       if (options?.propagateErrors) throw err;
-      return;
+      return false;
     }
-    if (remainingChildren.length > 0 || hasActiveExternalParticipantExecution(db, parentId)) return;
+    if (options?.completeChildId && !markParentChildIntentCompleted(db, parentId, options.completeChildId, options)) {
+      return false;
+    }
+    if (remainingChildren.length > 0 || hasActiveExternalParticipantExecution(db, parentId)) return false;
     const parentRun = agentRegistry.getRunByWorkSessionId(parentId);
     const parentAttempt = parentRun ? agentRegistry.getLatestDispatchAttemptForRun?.(parentRun.runId) : undefined;
-    if (!evaluateCorrelatedAcpRunQuiescence({ sessionId: parentId, reason }, parentRun, parentAttempt).quiesced) return;
+    if (!evaluateCorrelatedAcpRunQuiescence(db, { sessionId: parentId, reason }, parentRun, parentAttempt).quiesced) return false;
     try {
       finalizeCancellation({ sessionId: parentId, reason });
+      return true;
     } catch (err) {
       if (options?.propagateErrors) throw err;
+      return false;
     }
+  }
+
+  function maybeFinalizeParentIfQuiesced(childSessionId: string, reason: string, options?: { propagateErrors?: boolean }): void {
+    const parentId = findParentWorkSessionId(db, childSessionId, options);
+    if (!parentId) return;
+    tryFinalizeQuiescedParent(parentId, reason, { ...options, completeChildId: childSessionId });
   }
 
   function finalizeCancellation(input: CancelSessionInput): { status: string } {
@@ -90,7 +93,7 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
     const latestAttempt = correlatedRun
       ? agentRegistry.getLatestDispatchAttemptForRun?.(correlatedRun.runId)
       : undefined;
-    const acpQuiescence = evaluateCorrelatedAcpRunQuiescence(input, correlatedRun, latestAttempt);
+    const acpQuiescence = evaluateCorrelatedAcpRunQuiescence(db, input, correlatedRun, latestAttempt);
     if (!acpQuiescence.quiesced) {
       return { status: session.status };
     }
@@ -133,18 +136,7 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
       if (correlatedRun) {
         agentRegistry.updateRun(correlatedRun.runId, { status: "cancelled", finishedAt: nowIso, workerLeaseUntil: null });
       }
-      const cancellation = dispatchOutbox?.listByAggregate(input.sessionId).find(
-        (event) => event.eventType === "worker.cancellation.requested" && ["pending", "claimed"].includes(event.status),
-      );
-      if (cancellation) {
-        if (cancellation.status === "claimed" && cancellation.claimedBy && cancellation.claimToken) {
-          dispatchOutbox?.markCompleted({ eventId: cancellation.id, claimOwner: cancellation.claimedBy, claimToken: cancellation.claimToken });
-        } else {
-          db.sqlite
-            .prepare("update dispatch_outbox set status = 'completed', completed_at = ? where id = ? and status = 'pending'")
-            .run(nowIso, cancellation.id);
-        }
-      }
+      settleCancellationOutboxAndEnqueueParent(db, dispatchOutbox, workSessions, input.sessionId, input.reason ?? "cancelled", nowIso);
       appendWorkflowEvent({
         ...(adapterEventMatches && input.adapterEvent ? { id: input.adapterEvent.id } : {}),
         type: "agent.run.cancelled",
@@ -279,12 +271,6 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
     return finalizeImmediately ? finalizeCancellation(input) : { status: "cancelling" };
   }
 
-  /**
-   * Reconcile durable pending descendant cancellation intents (safe on startup/recovery).
-   * K-REV-085: Never silently swallow DB inspection/reconciliation errors. Preserves
-   * pending work for failed intents and throws a retryable WorkflowError detailing
-   * any partial failure after attempting independent intents.
-   */
   function reconcileCancellationIntents(parentWorkSessionId?: string): number {
     const intents = listPendingCancellationIntentsForReconciliation(db, parentWorkSessionId);
 
@@ -324,6 +310,23 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
       }
     }
 
+    // Also recover any `cancelling` parent sessions whose child intents were
+    // already completed prior to a transient parent-finalization failure.
+    const cancellingParents = listCancellingParentsWithIntents(db, parentWorkSessionId);
+    for (const parent of cancellingParents) {
+      try {
+        if (tryFinalizeQuiescedParent(parent.parentId, parent.reason, { propagateErrors: true })) {
+          processed += 1;
+        }
+      } catch (err) {
+        failures.push({
+          intentId: `parent:${parent.parentId}`,
+          targetId: parent.parentId,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
     if (failures.length > 0) {
       const summary = failures.map((f) => `${f.intentId}(target=${f.targetId}): ${f.message}`).join("; ");
       throw new WorkflowError(
@@ -336,12 +339,6 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
     return processed;
   }
 
-  /**
-   * Hardened affirmative cancellation acknowledgement (F-014).
-   * Requires exact `{ sessionId, participantId, assignmentId, executionGeneration,
-   * cancellationIntentId, terminationReceiptId }` transactionally; never falls
-   * back to generic cancellation finalization.
-   */
   function acknowledgeParticipantCancellation(
     input: AcknowledgeParticipantCancellationInput,
   ): AcknowledgeParticipantCancellationResult {

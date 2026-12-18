@@ -1309,13 +1309,17 @@ function isRuntimeIdentityLive(identity) {
   if (!identity || !Number.isInteger(identity.pid) || identity.pid <= 0) return false;
   try { process.kill(identity.pid, 0); } catch { return false; }
   const recordedStart = typeof identity.processStartTime === "string" ? identity.processStartTime.trim() : "";
+  if (process.platform === "linux") {
+    // K-REV-086: Linux is the production lifecycle platform; require a valid,
+    // matching /proc/<pid>/stat start token. Reject missing, empty, or
+    // non-proc ("started:") tokens so PID reuse can never masquerade as live.
+    if (!recordedStart.startsWith("proc:")) return false;
+    return processStartToken(identity.pid) === recordedStart;
+  }
   if (recordedStart.startsWith("proc:")) {
     return processStartToken(identity.pid) === recordedStart;
   }
-  if (recordedStart.startsWith("started:")) {
-    return true;
-  }
-  return recordedStart.length === 0;
+  return recordedStart.startsWith("started:");
 }
 function normalizeArtifact(candidatePath, expectedBuildId) {
   if (typeof candidatePath !== "string" || !candidatePath.trim()) return undefined;

@@ -133,6 +133,25 @@ try {
   assert.equal(reusedPidJson.buildId, buildId, "PID-reused stale identity must be ignored in favor of committed service.json");
   assert.equal(reusedPidJson.source, "committed_service", "PID-reused stale identity must fall back to committed_service");
 
+  // On Linux, missing/empty or non-proc (`started:`) generation tokens MUST also be rejected.
+  if (process.platform === "linux") {
+    for (const badToken of [undefined, "", "started:2026-12-18T00:00:00.000Z"]) {
+      writeFileSync(join(stateDir, "server.identity.json"), JSON.stringify({
+        buildId: "stale999988887777",
+        artifactPath: staleArtifactPath,
+        pid: process.pid,
+        ...(badToken !== undefined ? { processStartTime: badToken } : {}),
+      }));
+      const badTokenOut = execFileSync(launcherPath, [], {
+        env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true", KONTROL_STATE_DIR: stateDir },
+        encoding: "utf8",
+      });
+      const badTokenJson = JSON.parse(badTokenOut) as { buildId?: string; source?: string };
+      assert.equal(badTokenJson.buildId, buildId, `Linux launcher must reject missing/non-proc processStartTime (${String(badToken)})`);
+      assert.equal(badTokenJson.source, "committed_service");
+    }
+  }
+
   // Matching live PID + current processStartToken MUST resolve as live_systemd.
   writeFileSync(join(stateDir, "server.identity.json"), JSON.stringify({
     buildId,

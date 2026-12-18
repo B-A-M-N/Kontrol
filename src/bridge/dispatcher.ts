@@ -173,6 +173,19 @@ export async function runContinuationTick(
       enqueueReadyContinuations(ctx);
 
       for (;;) {
+        const parentEvent = config.dispatchOutbox.claimNext(dispatcherId, DEFAULT_CLAIM_LEASE_MS, ["work_session.cancellation.reconcile_parent"]);
+        if (!parentEvent) break;
+        const parentClaim = claimOf(parentEvent);
+        try {
+          config.reviewWorkflow?.reconcileCancellationIntents?.(parentEvent.aggregateId);
+          config.dispatchOutbox.markCompleted(parentClaim);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          config.dispatchOutbox.markFailed(parentClaim, msg, 5_000);
+        }
+      }
+
+      for (;;) {
         // Claim only events owned by this dispatcher. The outbox is shared
         // with supervisor/scheduled consumers, so an unfiltered claim would
         // steal foreign events and this guard would otherwise acknowledge
