@@ -12,7 +12,7 @@ import type { Continuation } from "../continuation.js";
 import type { DispatchOutboxEvent } from "../dispatch-outbox.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
 import type { BridgeConfig } from "./context.js";
-import { acquireCheckoutModifyLease, checkoutLeaseMetadata, renderMissionPrompt, resolveHealthyAgentUrl, workSessionInstructions } from "./shared.js";
+import { acquireCheckoutModifyLease, checkoutLeaseMetadata, renderMissionPrompt, resolveHealthyAgentUrl, reviewedProxyCapabilityDenial, workSessionInstructions } from "./shared.js";
 import type { DispatchContext } from "./dispatch-context.js";
 import { claimOf, markContinuationDispatchFailed, markTransferredFeedbackConsumed, recordHandoffState, supersedeContinuation } from "./dispatch-context.js";
 import type { HandoffEvent } from "./dispatch-context.js";
@@ -236,9 +236,12 @@ export async function defaultResume(
       taskContract: workSession?.taskContract,
       auditCoverage: workSession?.auditCoverage,
       isContinuation: true,
+      completionPolicy: workSession?.completionPolicy,
     })}`,
   ].filter(Boolean).join("\n\n");
   try {
+    const capabilityDenial = reviewedProxyCapabilityDenial(agent, workSession?.completionPolicy, workSession?.workflowMode);
+    if (capabilityDenial) throw new Error(capabilityDenial);
     const result = await callRemoteAgent(
       { agentRegistry: config.agentRegistry, workspaces: config.workspaces, workSessions: config.workSessions, eventStore: config.eventStore, adapterSecret: config.adapterSecret },
       {

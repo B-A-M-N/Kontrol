@@ -3,7 +3,7 @@ import type { DispatchOutboxEvent, OutboxClaim } from "../dispatch-outbox.js";
 import { lookupPeerDispatch } from "../acp-gateway.js";
 import type { BridgeConfig } from "./context.js";
 import { resolveBoundExecutionTarget } from "./execution-target.js";
-import { acquireCheckoutModifyLease, checkoutLeaseMetadata } from "./shared.js";
+import { acquireCheckoutModifyLease, checkoutLeaseMetadata, reviewedProxyCapabilityDenial } from "./shared.js";
 
 export interface ReplyDispatcher {
   start(): void;
@@ -343,7 +343,9 @@ export function createReplyDispatcher(config: BridgeConfig): ReplyDispatcher {
     const agent = run ? resolveReplyDispatchTarget(config, run.runId, reply.workSessionId) : undefined;
     if (!run || !agent) return { status: "failed" };
     const session = config.workSessions.get(reply.workSessionId);
-    if (!session) return { status: "failed" };
+    if (!session || reviewedProxyCapabilityDenial(agent, session.completionPolicy, session.workflowMode)) {
+      return { status: "failed" };
+    }
     const previousLease = config.workSessions.getWorkspaceLeaseForSession(reply.workSessionId);
     const activePreviousLease = previousLease && Date.parse(previousLease.expiresAt) > Date.now() ? previousLease : undefined;
     const leaseConflict = await acquireCheckoutModifyLease(config, session.workspaceSessionId, reply.workSessionId, { takeover: true });

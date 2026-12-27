@@ -353,7 +353,7 @@ export function createDelegationAuthority(deps: DelegationAuthorityDeps) {
         ...(admitted.runId ? { runId: admitted.runId } : {}),
         ...(admitted.dispatchAttemptId ? { dispatchAttemptId: admitted.dispatchAttemptId } : {}),
         taskSha256,
-        completionPolicy: enforced.completionPolicy,
+        completionPolicy: admitted.completionPolicy,
         claimToken: admitted.claim.claimToken,
         rootDeadlineAt: enforced.rootDeadlineAt,
         deadlineAt: enforced.effectiveDeadlineAt,
