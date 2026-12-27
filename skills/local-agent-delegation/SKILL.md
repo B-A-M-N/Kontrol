@@ -11,7 +11,11 @@ Do not use local agents silently. Tell the user when another local agent is bein
 
 ## Core idea
 
-You are the supervisor. A local coding agent is the worker.
+You remain the reviewer; the local agent is the worker. Direct workspace work
+is the default. An `agent_completion` result is a worker outcome, not reviewer
+approval. Review-bound sessions require an approval tied to the exact submitted
+revision; supervised missions use that gate. Don't enter supervised work for
+an ordinary review.
 
 Your responsibilities are:
 

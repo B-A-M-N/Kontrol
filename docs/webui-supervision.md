@@ -50,3 +50,44 @@ Every payload sent to automated WebUI reviewers (`read`, `grep`, `glob`, `ls`, `
 - **Provisioning crash recovery**: `beginProvisioning` uses a bounded lease (`provisioning_lease_expires_at`). Expired provisioning attempts transition to `uncertain` on restart or next attempt — never blindly creating duplicate Projects. Recover via `reconcile_webui_project_binding`.
 - **Watchdog abandonment**: `supervisor.evaluation.watchdog` atomically retires the active/uncertain browser turn (`abandonSupervisorDecision`), records a `watchdog_abandoned` resolution receipt, marks the thread message failed, and closes any fresh tab best-effort.
 - **Managed context drift**: `refresh_webui_project_binding` reads back live Project instructions; if the `<KONTROL_MANAGED_CONTEXT>` block drifted, the binding is marked stale (`webui_project_context_stale`) until the operator runs `sync_webui_project_context`.
+
+### Native review and browser delivery
+
+Ordinary inspection, diagnosis and editing are direct workspace work; they do not
+start an ACP worker or supervised mission. When bounded delegation is requested,
+discover an eligible worker, preserve any explicit pin and recover an uncertain
+dispatch before attempting another. Browser supervision is a separate, explicitly
+configured delivery capability. The authenticated reviewer and that reviewer's
+authority do not depend on which transport delivered the request.
+
+Use `reviewer_approval_required` for reviewed work; `webui_approval_required`
+remains a compatibility alias. A bound tool-capable worker uses the existing
+session to submit work and wait for review. A proxy worker returns its turn for
+server-side capture. Explicit `agent_completion` remains available for eligible
+direct or scheduled work and does not override a review barrier, a durable reply
+wait or a human-required approval.
+
+Durable direct-audit tools are registered through the ACP bridge. With ACP disabled,
+or on a role/profile that omits these tools, ordinary inspection stays available
+but does not establish a durable audit. Where advertised, begin with
+`begin_direct_audit`, gather observed evidence and update coverage, then submit
+explicit findings with `complete_direct_audit`. On reconnect, read
+`get_direct_audit_contract` and use `reattach_direct_audit` when authorized.
+Submission is readiness for review, not approval.
+
+To claim a finding FIXED, first record an origin finding in
+continue_supervised_work.findings with directAuditOrigin: the exact audit
+finding ID, area, severity, file/symbol, observed behavior, violated invariant,
+required correction and regression tests. Set the mission finding's ID and
+requiredAction/requiredVerification consistently. Kontrol writes the immutable
+canonical description itself before the server verifier runs; no client-side
+serialization is needed. Every declared check must pass on the exact current
+source, and the report must cite a current server verifier receipt. A changed
+finding or superseding failure invalidates the proof. Historical free-text
+origins and v1 reports remain readable but cannot authorize a new FIXED approval
+without an exact bound finding and a fresh review epoch.
+
+Both delegation entry points use one initial dispatch reservation. The
+optional review.requiredActivationMode is explicit: this dispatch action
+currently refuses unattended activation contracts it cannot durably preserve,
+rather than silently substituting an interactive or notification route.

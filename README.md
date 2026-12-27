@@ -521,3 +521,27 @@ npm test
 npm run build
 npm run start
 ```
+
+### Native review and browser delivery
+
+Ordinary inspection, diagnosis and editing are direct workspace work; they do not
+start an ACP worker or supervised mission. When bounded delegation is requested,
+discover an eligible worker, preserve any explicit pin and recover an uncertain
+dispatch before attempting another. Browser supervision is a separate, explicitly
+configured delivery capability. The authenticated reviewer and that reviewer's
+authority do not depend on which transport delivered the request.
+
+Use `reviewer_approval_required` for reviewed work; `webui_approval_required`
+remains a compatibility alias. A bound tool-capable worker uses the existing
+session to submit work and wait for review. A proxy worker returns its turn for
+server-side capture. Explicit `agent_completion` remains available for eligible
+direct or scheduled work and does not override a review barrier, a durable reply
+wait or a human-required approval.
+
+Durable direct-audit tools are registered through the ACP bridge. With ACP disabled,
+or on a role/profile that omits these tools, ordinary inspection stays available
+but does not establish a durable audit. Where advertised, begin with
+`begin_direct_audit`, gather observed evidence and update coverage, then submit
+explicit findings with `complete_direct_audit`. On reconnect, read
+`get_direct_audit_contract` and use `reattach_direct_audit` when authorized.
+Submission is readiness for review, not approval.

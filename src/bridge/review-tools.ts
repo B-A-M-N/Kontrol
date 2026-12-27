@@ -663,8 +663,8 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       inputSchema: {
         sessionId: z.string().describe("Work session ID to provide feedback on."),
         submissionId: z.string().optional().describe("Exact submission being reviewed. Enforced strictly — a stale card carrying an old id yields a conflict instead of approving the wrong submission. Defaults to the current pending submission."),
-        diffSha256: z.string().optional().describe("SHA-256 of the submitted diff being reviewed. Required for webui_approval_required sessions."),
-        reviewEpoch: z.number().optional().describe("Review epoch of the submitted diff being reviewed. Required for webui_approval_required sessions."),
+        diffSha256: z.string().optional().describe("SHA-256 of the submitted diff being reviewed. Required for reviewer-gated sessions (including the legacy webui_approval_required alias)."),
+        reviewEpoch: z.number().optional().describe("Review epoch of the submitted diff being reviewed. Required for reviewer-gated sessions (including the legacy webui_approval_required alias)."),
         routeEpoch: z.number().int().optional().describe("Exact active route epoch from the browser-delivered review packet."),
         handoffId: z.string().optional().describe("Exact review handoff ID from the browser-delivered review packet."),
         verdict: z.enum(["approve", "changes_requested", "reject"]).describe("The reviewer's verdict."),
