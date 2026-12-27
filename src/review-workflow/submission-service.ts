@@ -1,8 +1,10 @@
+import { validWorkSessionPolicy } from "../work-sessions/types.js";
 /**
  * Atomic review submission service: validates session & producer attempt
  * identity, classifies checkpoint coverage, persists submission + review
  * handoff + review packet + browser-turn outbox event in one SQLite transaction.
  */
+import { directAuditReportEventId, directAuditRecordProblem } from "../mission/direct-audit-receipt.js";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { CheckpointCoverage } from "../checkpoint-coverage.js";
@@ -18,6 +20,7 @@ import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store
 import { deriveContextPolicyFromRouteMode, deriveInvocationMode, type ReviewerTransport } from "../reviewer-invocation/types.js";
 import {
   SUBMITTABLE_STATUSES,
+  assertReviewPolicyAtCommit,
   TERMINAL_STATUSES,
   WorkflowError,
   type ReviewWorkflowDeps,
@@ -43,6 +46,9 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
     const session = workSessions.get(input.workSessionId);
     if (!session) {
       throw new WorkflowError(`Work session not found: ${input.workSessionId}`, "not_found", 404);
+    }
+    if (!validWorkSessionPolicy(session.completionPolicy, session.workflowMode)) {
+      throw new WorkflowError("Invalid persisted work-session policy; reconcile before submission.", "conflict", 409);
     }
     if (TERMINAL_STATUSES.has(session.status)) {
       throw new WorkflowError(
@@ -87,6 +93,17 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
       }
     }
 
+    // Filesystem capture/compare may await; do it after coverage assessment
+    // and immediately before the synchronous acceptance transaction. The DB
+    // identity is then compared and committed atomically inside that transaction.
+    if (input.directAuditReport) {
+      if (!reviewCheckpoints || !workspaces || !input.snapshotKind || !input.snapshotRef
+        || !await reviewCheckpoints.assertSnapshotMatches({
+          workspaceId: session.workspaceSessionId, root: workspaces.getWorkspace(session.workspaceSessionId).root,
+          expected: { kind: input.snapshotKind, ref: input.snapshotRef, createdAt: new Date(0).toISOString() },
+        })) throw new WorkflowError("Direct audit source changed or is unavailable before submission.", "stale_submission", 409);
+    }
+
     const publishQueue: EventStoreEvent[] = [];
     const appendWorkflowEvent = (event: Parameters<typeof eventStore.appendEvent>[0]) => {
       const appended = eventStore.appendEvent(event, { publish: false });
@@ -95,6 +112,29 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
     };
 
     const result = db.sqlite.transaction(() => {
+      const currentForAdmission = workSessions.get(input.workSessionId);
+      assertReviewPolicyAtCommit(currentForAdmission, session);
+      if (!currentForAdmission || !SUBMITTABLE_STATUSES.has(currentForAdmission.status)) {
+        throw new WorkflowError("Work session is no longer eligible for submission.", "conflict", 409);
+      }
+      if (input.directAuditReport) {
+        const expected = input.directAuditReport;
+        const current = workSessions.get(input.workSessionId);
+        if (!expected.authorizeSession() || !current || current.status !== expected.expectedStatus || current.reviewEpoch !== expected.expectedReviewEpoch
+          || current.latestSubmission?.id !== expected.expectedLatestSubmissionId
+          || current.workspaceSessionId !== session.workspaceSessionId || current.principalId !== session.principalId
+          || current.ownerContextId !== session.ownerContextId) {
+          throw new WorkflowError("Direct audit status, owner or epoch changed before acceptance.", "stale_submission", 409);
+        }
+        const problem = directAuditRecordProblem({
+          deps, session: current, summaryJson: input.summaryJson,
+          source: { kind: input.snapshotKind, ref: input.snapshotRef },
+          observedToolEvents: workSessions.getAllToolEvents(input.workSessionId),
+          authorizeOrigin: expected.authorizeOrigin, expectedSha256: expected.reportSha256,
+          expectedCoverageSha256: expected.coverageSha256, expectedSummary: expected.summary,
+        });
+        if (problem) throw new WorkflowError(problem, "stale_submission", 409);
+      }
       const admissionRoute = reviewRoutes?.getRouteBySession(input.workSessionId);
       const isReviewLoopRoute = Boolean(admissionRoute && admissionRoute.purpose !== "supervisor_transport");
       if (isReviewLoopRoute && admissionRoute && admissionRoute.status !== "disabled" && admissionRoute.admittedReviewRounds >= admissionRoute.maxReviewRounds) {
@@ -478,6 +518,20 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
         } : {}),
       });
       input.onTransactionStage?.("after_submission_insert");
+      if (input.directAuditReport) {
+        if (session.submittedBy !== "direct-audit" || session.taskKind !== "audit") {
+          throw new WorkflowError("Report acceptance requires an exact direct-audit session.", "conflict", 409);
+        }
+        const { summary, reportSha256, coverageSha256 } = input.directAuditReport;
+        if (!/^[\da-f]{64}$/.test(reportSha256)) throw new WorkflowError("Invalid direct audit digest.", "bad_request", 400);
+        publishQueue.push(eventStore.appendEvent({
+          id: directAuditReportEventId(submission.id, reportSha256),
+          type: "audit.direct_report.recorded",
+          sessionId: input.workSessionId,
+          payload: { summary, reportVersion: 2, reportSha256, coverageSha256, accepted: true, submissionId: submission.id,
+            reviewEpoch: submission.reviewEpoch, snapshotKind: submission.snapshotKind, snapshotRef: submission.snapshotRef },
+        }, { publish: false }));
+      }
 
       let consumedContinuationId: string | undefined;
       if (continuationBinding) {

@@ -1,3 +1,5 @@
+import { resolveDirectAuditVerification } from "./direct-audit-verification.js";
+import { directAuditCoverageDigest, directAuditReportDigest, readBoundDirectAuditReport } from "../mission/direct-audit-receipt.js";
 /**
  * Unified read-only result projection: `get_work_result`.
  *
@@ -27,6 +29,7 @@ import { validateAuditReport } from "../mission/audit-report.js";
 import {
   assertWorkerSessionBinding,
   buildWorkSessionTaskContract,
+  captureMissionBaseline,
   classifyWorkSessionTaskKind,
   liveConnectionIdentity,
   liveOwnerContextId,
@@ -35,13 +38,8 @@ import {
   requireWorkSessionRead,
   reviewerAuthorityDenial,
 } from "./shared.js";
-import {
-  CANONICAL_TERMINAL_EVENT_TYPES,
-  workSessionTerminalOutcome,
-  workSessionTerminalOutcomeFromStatus,
-} from "../work-session-lifecycle.js";
+import { resolveLogicalTerminalOutcome } from "../work-session-lifecycle.js";
 import { TERMINAL_STATUSES as TERMINAL_WORK_SESSION_STATUSES } from "../review-workflow.js";
-import { createHash } from "node:crypto";
 import { z } from "zod/v4";
 
 function parseJsonSafe(text: string | undefined): Record<string, unknown> {
@@ -110,13 +108,7 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
   const lastSeq = typeof config.eventStore.getLatestEventSequenceForSession === "function"
     ? config.eventStore.getLatestEventSequenceForSession(sessionId)
     : (events.length ? events[events.length - 1].seq : 0);
-  const terminalEvent = typeof config.eventStore.getLatestEventByTypesForSession === "function"
-    ? config.eventStore.getLatestEventByTypesForSession(sessionId, CANONICAL_TERMINAL_EVENT_TYPES)
-    : [...events].reverse().find((e) => workSessionTerminalOutcome(e.type, session.completionPolicy));
-  const terminalOutcome = (terminalEvent
-    ? workSessionTerminalOutcome(terminalEvent.type, session.completionPolicy)
-    : undefined)
-    ?? workSessionTerminalOutcomeFromStatus(session.status, session.completionPolicy);
+  const logical = resolveLogicalTerminalOutcome(session, config.eventStore);
 
   const lease = config.workSessions.getWorkspaceLeaseForSession(sessionId);
   const leaseActive = lease ? Date.parse(lease.expiresAt) > Date.now() : false;
@@ -125,9 +117,7 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
   const mission = config.missionLedger?.getMissionByWorkSession(sessionId);
   const missionPacket = mission ? config.missionLedger?.getPacket(sessionId) : undefined;
   const missionReceipt = config.missionLedger?.getResultReceipt(sessionId);
-  const directReportEvent = typeof config.eventStore.getLatestEventByTypesForSession === "function"
-    ? config.eventStore.getLatestEventByTypesForSession(sessionId, ["audit.direct_report.recorded"])
-    : undefined;
+  const directReportEvent = readBoundDirectAuditReport(config.eventStore, latestSubmission);
   const observedToolEvents = config.workSessions.getAllToolEvents(sessionId);
   const auditCompleteness = evaluateWorkSessionAuditCompletion({
     session,
@@ -276,10 +266,11 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
       hasNonce: Boolean(lease.leaseNonce),
     } : undefined,
     outcome: {
-      terminal: Boolean(terminalOutcome),
-      successful: terminalOutcome?.successful,
-      status: terminalOutcome?.status ?? session.status,
-      terminalEventType: terminalEvent?.type,
+      terminal: logical.terminal,
+      successful: logical.successful,
+      status: session.status,
+      terminalEventType: logical.terminalEventType,
+      ...(logical.reconciliationRequired ? { reconciliationRequired: true } : {}),
     },
     auditCompleteness,
     failures,
@@ -432,6 +423,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           successful: z.boolean().optional(),
           status: z.string(),
           terminalEventType: z.string().optional(),
+          reconciliationRequired: z.boolean().optional(),
         }),
         auditCompleteness: z.object({
           source: z.string(),
@@ -829,7 +821,8 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           isError: true,
         };
       }
-      if (TERMINAL_WORK_SESSION_STATUSES.has(session.status)) {
+      if (session.submittedBy !== "direct-audit" || session.taskKind !== "audit" || session.status === "cancelling"
+        || TERMINAL_WORK_SESSION_STATUSES.has(session.status)) {
         return {
           content: [{ type: "text" as const, text: `Session ${sessionId} is ${session.status}; it can no longer be reattached.` }],
           isError: true,
@@ -848,7 +841,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
     "complete_direct_audit",
     {
       title: "Complete direct audit session",
-      description: "Validate durable audit coverage, recorded source evidence, blockers, and final report before allowing a direct audit to conclude.",
+      description: "Validate durable audit coverage, source evidence and final report before review. FIXED requires an independently executed current verifier receipt for an origin mission finding whose immutable description is the structured direct-audit finding identity (directAuditFindingDescription v1), with matching correction and checks; legacy free-text findings are not proof.",
       inputSchema: {
         sessionId: z.string().min(1),
         reportSummary: z.string().min(1),
@@ -878,6 +871,10 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       if (!session) {
         return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
       }
+      if (session.submittedBy !== "direct-audit" || session.taskKind !== "audit" || session.status === "cancelling"
+        || TERMINAL_WORK_SESSION_STATUSES.has(session.status)) {
+        return { content: [{ type: "text" as const, text: "Only a non-terminal direct audit can submit a report." }], isError: true };
+      }
       // P1: report substance is a server-validated contract, not a model
       // claim. An omitted findings array is refused: the audit must state
       // its findings explicitly (an empty array is a valid "nothing found").
@@ -903,8 +900,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       // attempted reports are not accepted reports. The prospective report
       // identity is deterministic content hash + session, so an identical
       // retry resolves to the same identity and changed content cannot alias.
-      const reportSha256 = createHash("sha256").update("utf8:" + reportSummary).digest("hex");
-      const prospectiveReportId = `audit_report:${sessionId}:${reportSha256}`;
+      const prospectiveReportId = "validated-direct-audit-candidate";
       const observedToolEvents = config.workSessions.getAllToolEvents(sessionId);
       const evaluation = evaluateWorkSessionAuditCompletion({
         session,
@@ -918,7 +914,43 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       // independent verification evidence.
       const requiredAreas = evaluation.coverage.requiredComponents;
       const blockedAreas = evaluation.coverage.blockedComponents.map((component) => component.component);
-      const reportValidation = validateAuditReport({ findings, requiredAreas, blockedAreas, observedToolEvents, completionReportId: prospectiveReportId });
+      const verificationReceipts = resolveDirectAuditVerification(config, session.workspaceSessionId, findings);
+      const latestSubmission = config.workSessions.getLatestSubmission(sessionId);
+      const boundReport = readBoundDirectAuditReport(config.eventStore, latestSubmission);
+      const pending = session.status === "awaiting_review" || session.status === "in_review" || session.status === "review_in_progress";
+      let source: { kind: "git" | "filesystem"; ref: string };
+      try {
+        if (pending) {
+          if (!boundReport || !latestSubmission?.snapshotKind || !latestSubmission.snapshotRef) {
+            throw new Error("The pending report has no recognized digest and source identity; reconcile its review epoch.");
+          }
+          source = { kind: latestSubmission.snapshotKind, ref: latestSubmission.snapshotRef };
+          const root = config.workspaces.getWorkspace(session.workspaceSessionId).root;
+          if (!await config.reviewCheckpoints.assertSnapshotMatches({
+            workspaceId: session.workspaceSessionId, root, expected: { ...source, createdAt: new Date(0).toISOString() },
+          })) throw new Error("The source no longer matches the pending audit snapshot; use a new review epoch.");
+        } else if (verificationReceipts.length) {
+          const first = verificationReceipts[0];
+          source = { kind: first.snapshotKind, ref: first.snapshotRef };
+          const root = config.workspaces.getWorkspace(session.workspaceSessionId).root;
+          if (verificationReceipts.some((receipt) => receipt.snapshotKind !== source.kind || receipt.snapshotRef !== source.ref)
+            || !await config.reviewCheckpoints.assertSnapshotMatches({
+              workspaceId: session.workspaceSessionId, root, expected: { ...source, createdAt: new Date(0).toISOString() },
+            })) throw new Error("Independent verifier receipts do not match one current source snapshot.");
+        } else {
+          const snapshot = await captureMissionBaseline(config, session.workspaceSessionId);
+          source = { kind: snapshot.baselineKind, ref: snapshot.baselineRef };
+        }
+      } catch (error) {
+        return { content: [{ type: "text" as const, text: `Cannot bind the direct audit to its source: ${error instanceof Error ? error.message : String(error)}` }], isError: true };
+      }
+      const fresh = config.workSessions.get(sessionId);
+      if (!fresh || fresh.status !== session.status || fresh.reviewEpoch !== session.reviewEpoch
+        || fresh.latestSubmission?.id !== session.latestSubmission?.id
+        || JSON.stringify(fresh.auditCoverage) !== JSON.stringify(session.auditCoverage)) {
+        return { content: [{ type: "text" as const, text: "Audit state changed during source capture. Reconcile and use the current review epoch." }], isError: true };
+      }
+      const reportValidation = validateAuditReport({ findings, requiredAreas, blockedAreas, observedToolEvents, verificationReceipts, snapshotRef: source.ref, implementerPrincipal: session.principalId });
       if (!reportValidation.ok) {
         return {
           content: [{
@@ -936,17 +968,16 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           isError: true,
         };
       }
-      const latestSubmission = config.workSessions.getLatestSubmission(sessionId);
-      const priorReportSha = (() => {
-        try {
-          const parsed = latestSubmission?.summaryJson ? JSON.parse(latestSubmission.summaryJson) as { reportSha256?: string } : undefined;
-          return parsed?.reportSha256;
-        } catch { return undefined; }
-      })();
-      if (session.status === "awaiting_review") {
-        // An identical redelivery returns the existing accepted identity; a
-        // DIFFERENT report may not overwrite the pending review checkpoint.
-        if (priorReportSha && priorReportSha !== reportSha256) {
+      const coverageSha256 = directAuditCoverageDigest(session);
+      const reportSha256 = directAuditReportDigest({
+        reportVersion: 2, coverageSha256, summary: reportSummary, findings: reportValidation.findings,
+        coverage: evaluation.coverage, observedCoverage: session.auditCoverage,
+        workspaceSessionId: session.workspaceSessionId, source,
+      });
+      const priorReportSha = boundReport?.payload.reportSha256;
+      if (pending) {
+        // An old or missing receipt is not an identical accepted report.
+        if (!boundReport || priorReportSha !== reportSha256) {
           return {
             content: [{
               type: "text" as const,
@@ -996,20 +1027,28 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           isError: true,
         };
       }
-      // P0: only an ELIGIBLE finalization persists the accepted-report event,
-      // and only after the authoritative workflow service atomically accepts
-      // the submission (awaiting_review transition). A crash between the two
-      // is recoverable: the awaiting_review session carries the exact report
-      // hash in its submission summary, so the idempotent retry above resolves
-      // it without a duplicate.
+      // The authoritative workflow service compares the expected epoch,
+      // coverage and verifier evidence and commits the accepted report receipt
+      // with its submission in the same transaction.
       let submissionId: string | undefined;
       try {
         const submitted = await config.reviewWorkflow.submitForReview({
           workSessionId: sessionId,
           message: `Direct audit report (${evaluation.auditLifecycleState})\n\n${reportSummary}`,
+          directAuditReport: {
+            summary: reportSummary, reportSha256, coverageSha256,
+            expectedStatus: session.status, expectedReviewEpoch: session.reviewEpoch,
+            expectedLatestSubmissionId: session.latestSubmission?.id,
+            authorizeSession: () => !requireWorkSessionMutation(config, sessionId),
+            authorizeOrigin: (originId) => !requireWorkSessionRead(config, originId),
+          },
+          snapshotKind: source.kind,
+          snapshotRef: source.ref,
+          snapshotCommit: source.kind === "git" ? source.ref : undefined,
           summaryJson: JSON.stringify({
             kind: "audit_report",
-            reportSha256,
+            reportVersion: 2,
+            reportSha256, coverageSha256, reportSummary,
             auditLifecycleState: evaluation.auditLifecycleState,
             coverage: evaluation.coverage,
             evidenceReferences: evaluation.evidenceReferences,
@@ -1038,17 +1077,6 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           isError: true,
         };
       }
-      config.eventStore.appendEvent({
-        type: "audit.direct_report.recorded",
-        sessionId,
-        payload: {
-          summary: reportSummary,
-          reportSha256,
-          accepted: true,
-          submissionId,
-          coverageRevision: (session as { coverageRevision?: number }).coverageRevision,
-        },
-      });
       return {
         content: [{
           type: "text" as const,
@@ -1127,18 +1155,21 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       const submissions = config.workSessions.getSubmissions(sessionId);
       const latestSubmission = submissions[submissions.length - 1];
       const summaryJson = latestSubmission ? parseJsonSafe(latestSubmission.summaryJson) : {};
+      const boundReport = readBoundDirectAuditReport(config.eventStore, latestSubmission);
 
       // Get the audit lifecycle state from the completion evaluation
       const observedToolEvents = config.workSessions.getAllToolEvents(sessionId);
       const evaluation = evaluateWorkSessionAuditCompletion({
         session,
         observedToolEvents,
+        latestSubmission,
+        completionReportId: boundReport?.id,
       });
 
       const findings = Array.isArray(summaryJson.findings) ? summaryJson.findings : undefined;
 
       // Extract coverage information from auditCoverage array
-      const requiredComponents = auditCoverage?.map((r) => r.area) ?? [];
+      const requiredComponents = taskContract?.requiredComponents ?? auditCoverage?.map((r) => r.area) ?? [];
       const inspectedComponents = auditCoverage?.filter((r) => r.status === "inspected").map((r) => r.area) ?? [];
       const inProgressComponents = auditCoverage?.filter((r) => r.status === "in_progress").map((r) => r.area) ?? [];
       const blockedComponents = auditCoverage?.filter((r) => r.status === "blocked").map((r) => ({
@@ -1155,7 +1186,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
             taskContract ? `Task: ${taskContract.originalTask ?? "(no task text)"} (kind=${taskContract.taskKind}, required=${taskContract.requiredComponents?.length ?? 0}).` : "No task contract recorded.",
             `Coverage: required=${requiredComponents.length} inspected=${inspectedComponents.length} inProgress=${inProgressComponents.length} blocked=${blockedComponents.length}.`,
             findings ? `Findings: ${findings.length} finding(s).` : "No findings recorded.",
-            latestSubmission ? `Latest submission #${latestSubmission.submissionNumber} (${latestSubmission.status}) reportSha256=${summaryJson.reportSha256 ?? "unknown"}.` : "No submission recorded.",
+            latestSubmission ? `Latest submission #${latestSubmission.submissionNumber} (${latestSubmission.status}) reportSha256=${boundReport?.payload.reportSha256 ?? "unverified"}.` : "No submission recorded.",
           ].join("\n"),
         }],
         structuredContent: {
@@ -1175,17 +1206,17 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           findings: findings ? findings.map((f: any) => ({
             id: f.id,
             area: f.area,
-            description: f.description,
+            description: f.observedBehavior ?? f.description ?? "Historical finding",
             severity: f.severity,
             disposition: f.disposition,
             evidenceReceiptIds: f.evidenceReceiptIds,
             verificationReceiptId: f.verificationReceiptId,
             regressionTests: f.regressionTests,
-            status: f.status,
+            status: f.status ?? f.disposition,
           })) : undefined,
           report: latestSubmission ? {
-            state: latestSubmission.status,
-            reportSha256: summaryJson.reportSha256,
+            state: boundReport ? latestSubmission.status : "historical_unverified",
+            reportSha256: typeof boundReport?.payload.reportSha256 === "string" ? boundReport.payload.reportSha256 : undefined,
             submittedAt: latestSubmission.createdAt,
             reviewEpoch: latestSubmission.reviewEpoch,
           } : undefined,

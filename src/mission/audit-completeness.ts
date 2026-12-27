@@ -1,3 +1,4 @@
+import { auditInspectionPaths } from "./audit-observation.js";
 /**
  * Audit-completeness contract for delegated and supervised inspection work.
  *
@@ -317,22 +318,8 @@ export function evaluateWorkSessionAuditCompletion(params: {
   // P0-04: only SUCCESSFUL tool observations count as evidence. A failed
   // read/grep can never validate a claimed inspection, and tokens are built
   // exclusively from successful events.
-  const successfulToolEvents = (params.observedToolEvents ?? []).filter((e) => e.success !== false);
-  // P0: a generic tool name or an arbitrary input string is NOT evidence —
-  // the observed inspected PATH is. A successful `read` of unrelated.ts does
-  // not demonstrate that a required area was inspected, so a bare tool-name
-  // reference like "read" never validates. inputJson contributes only its
-  // structured path field, never its raw text.
-  const inputJsonPaths = successfulToolEvents.map((e) => {
-    try {
-      const parsed = e.inputJson ? JSON.parse(e.inputJson) as { path?: unknown } : undefined;
-      return typeof parsed?.path === "string" ? parsed.path : undefined;
-    } catch { return undefined; }
-  });
   const observedTokens = uniqueNonEmpty([
-    ...successfulToolEvents.map((e) => e.path),
-    ...inputJsonPaths,
-    ...(latestSubmission?.files ?? []).map((f) => f.path),
+    ...auditInspectionPaths(params.observedToolEvents ?? []),
     ...(params.evidenceIds ?? []),
     ...(params.completionReportId ? [params.completionReportId] : []),
     ...(latestSubmission?.id ? [latestSubmission.id] : []),

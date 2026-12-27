@@ -44,6 +44,18 @@ try {
   assert.equal(projection!.outcome.terminal, false);
   assert.equal(projectWorkResult({ workSessions, eventStore, agentMessages, agentRegistry } as never, "missing"), undefined, "unknown session projects to undefined (tool fails closed)");
 
+  const sleeping = workSessions.create({ workspaceSessionId: "ws-result", submittedBy: "tester", completionPolicy: "agent_completion" });
+  const sleepingRun = agentRegistry.createRun({ agentName: "test-agent", workSessionId: sleeping.id, workspaceSessionId: "ws-result", status: "completed" });
+  const question = agentMessages.post({ workSessionId: sleeping.id, runId: sleepingRun.runId, kind: "clarification_request", title: "Q", body: "Resume after reply" });
+  agentMessages.waitForReply({ messageId: question.id, workSessionId: sleeping.id, runId: sleepingRun.runId, attempt: 1, expectsReply: true, resumeOnReply: true });
+  eventStore.appendEvent({ type: "agent.run.completed", sessionId: sleeping.id, payload: { runId: sleepingRun.runId } });
+  const resultConfig = { workSessions, eventStore, agentMessages, agentRegistry } as never;
+  assert.equal(projectWorkResult(resultConfig, sleeping.id)?.outcome.terminal, false, "reconnect never treats a sleeping turn as settled");
+  assert.equal(projectWorkResult(resultConfig, sleeping.id)?.outcome.terminalEventType, undefined);
+  const done = workSessions.create({ workspaceSessionId: "ws-result", submittedBy: "tester", completionPolicy: "agent_completion" });
+  workSessions.updateStatus(done.id, "completed");
+  assert.equal(projectWorkResult(resultConfig, done.id)?.outcome.successful, true, "durable completion works without a new event");
+
   // Tool registration + reviewer post + read gate.
   const handlers = new Map<string, (input: any) => Promise<any>>();
   const stubServer = {

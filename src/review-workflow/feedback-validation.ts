@@ -1,10 +1,12 @@
+import { readBoundDirectAuditReport } from "../mission/direct-audit-receipt.js";
+import { assertDirectAuditApproval } from "./direct-audit-approval.js";
 /**
  * Pre-transaction validation & snapshot/coverage preflight for review feedback
  * (R-005). Keeps `feedback-service.ts` focused on the SINGLE atomic SQLite
  * commit transaction without splitting durable writes.
  */
 import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
-import { requiresReviewerApproval } from "../work-sessions/types.js";
+import { requiresReviewerApproval, validWorkSessionPolicy } from "../work-sessions/types.js";
 import type { WorkspaceSnapshot } from "../review-checkpoints.js";
 import { reviewCoverageApprovalBlock } from "../review-coverage-policy.js";
 import { evaluateSupervisorMutationAuthority, type SupervisorActorKind } from "../supervisor/action-authority.js";
@@ -48,6 +50,10 @@ export async function validateFeedbackPreflight(
   const session = workSessions.get(input.sessionId);
   if (!session) {
     throw new WorkflowError(`Session not found: ${input.sessionId}`, "not_found", 404);
+  }
+
+  if (!validWorkSessionPolicy(session.completionPolicy, session.workflowMode)) {
+    throw new WorkflowError("Invalid persisted work-session policy; reconcile before settlement.", "conflict", 409);
   }
 
   // F-009: Single canonical reviewer-independence authority.
@@ -176,9 +182,8 @@ export async function validateFeedbackPreflight(
   if (input.verdict === "approve" && (session.taskKind === "audit" || session.taskContract?.requireCompleteReport)) {
     const missionPacket = missionLedger?.getPacket(input.sessionId);
     const missionReceipt = missionLedger?.getResultReceipt(input.sessionId);
-    const directReportEvent = typeof eventStore.getLatestEventByTypesForSession === "function"
-      ? eventStore.getLatestEventByTypesForSession(input.sessionId, ["audit.direct_report.recorded"])
-      : undefined;
+    const directReportEvent = readBoundDirectAuditReport(eventStore, currentPending);
+    assertDirectAuditApproval(deps, session, currentPending);
     const auditCompletion = evaluateWorkSessionAuditCompletion({
       session,
       run: agentRegistry.getRunByWorkSessionId(input.sessionId),
@@ -277,6 +282,17 @@ export async function validateFeedbackPreflight(
       input.acceptIncompleteCoverage === true,
     );
     if (freshBlock) throw new WorkflowError(`Submission ${input.submissionId}: ${freshBlock}`, "conflict", 409);
+  }
+
+  // The earlier snapshot check precedes an async coverage assessment. For
+  // direct audits compare again after that assessment, immediately before
+  // the feedback commit (the transaction rechecks durable epoch/receipts).
+  if (input.verdict === "approve" && session.submittedBy === "direct-audit") {
+    if (!reviewCheckpoints || !workspaces || !currentPending.snapshotKind || !currentPending.snapshotRef
+      || !await reviewCheckpoints.assertSnapshotMatches({
+        workspaceId: session.workspaceSessionId, root: workspaces.getWorkspace(session.workspaceSessionId).root,
+        expected: { kind: currentPending.snapshotKind, ref: currentPending.snapshotRef, createdAt: currentPending.createdAt },
+      })) throw new WorkflowError("Direct audit source changed during approval assessment.", "stale_submission", 409);
   }
 
   validateAllowedNextActions(input.allowedNextActions);

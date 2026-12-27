@@ -2,7 +2,7 @@
 // audit's required areas, every finding carries a disposition, and a FIXED
 // claim requires independent verification evidence.
 import assert from "node:assert/strict";
-import { validateAuditReport } from "./audit-report.js";
+import { auditFindingSchema, directAuditFindingSha256, directAuditFindingDescription, directAuditOriginSchema, bindDirectAuditOrigin, validateAuditReport } from "./audit-report.js";
 
 const base = {
   id: "F-1",
@@ -62,7 +62,28 @@ const base = {
     requiredAreas: ["src/auth/"],
     observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }, { tool: "read", path: "src/auth/wste_verify_1", success: true }],
   });
-  assert.equal(fixedWithVerification.ok, true, "a FIXED claim with verification evidence validates");
+  assert.equal(fixedWithVerification.ok, false, "two file reads are not independent verification");
+  const receipt = {
+    id: "verification-receipt", findingId: base.id, snapshotRef: "snapshot-a", check: base.regressionTests[0]!,
+    findingSha256: directAuditFindingSha256(auditFindingSchema.parse(base)),
+    status: "passed", source: "server_test_runner", verifierPrincipal: "independent-verifier",
+  } as const;
+  const input = {
+    findings: [{ ...base, disposition: "FIXED", verificationReceiptId: receipt.id }],
+    requiredAreas: ["src/auth/"], snapshotRef: "snapshot-a", implementerPrincipal: "implementer",
+    observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }],
+  };
+  assert.equal(validateAuditReport({ ...input, verificationReceipts: [receipt] }).ok, true);
+  assert.equal(validateAuditReport({
+    ...input,
+    findings: [{ ...input.findings[0], violatedInvariant: "an unrelated invariant" }],
+    verificationReceipts: [receipt],
+  }).ok, false, "a different semantic finding may not borrow the same ID/check receipt");
+  for (const invalid of [
+    { ...receipt, verifierPrincipal: "implementer" }, { ...receipt, snapshotRef: "stale" },
+    { ...receipt, status: "failed" as const }, { ...receipt, check: "not-the-declared-test" },
+    { ...receipt, findingId: "different-finding" },
+  ]) assert.equal(validateAuditReport({ ...input, verificationReceipts: [invalid] }).ok, false);
 }
 
 {
@@ -93,6 +114,18 @@ const base = {
   });
   assert.equal(duplicate.ok, false, "duplicate finding ids are refused");
   assert.match(duplicate.problems.join(" "), /repeats the id/);
+}
+
+{
+  const origin = directAuditOriginSchema.parse(base);
+  const bound = bindDirectAuditOrigin({ id: base.id, description: "reviewer-readable explanation",
+    requiredAction: base.requiredCorrection, requiredVerification: base.regressionTests, directAuditOrigin: origin });
+  assert.equal(bound.description, directAuditFindingDescription(auditFindingSchema.parse(base)));
+  assert.deepEqual(bound.requiredVerification, base.regressionTests);
+  assert.throws(() => bindDirectAuditOrigin({ description: "x", requiredAction: "different fix", directAuditOrigin: origin }),
+    /conflicts with the mission finding/);
+  assert.throws(() => bindDirectAuditOrigin({ description: "x", requiredAction: base.requiredCorrection, directAuditOrigin: { ...origin, regressionTests: [] } }),
+    /at least one declared regression check/);
 }
 
 console.log("audit-report.test.ts: all assertions passed");

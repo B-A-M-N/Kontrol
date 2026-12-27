@@ -1,3 +1,5 @@
+import { auditInspectionPaths } from "./audit-observation.js";
+import { createHash } from "node:crypto";
 /**
  * Structured audit-report contract.
  *
@@ -49,6 +51,57 @@ export const auditFindingSchema = z.object({
 
 export type AuditFinding = z.infer<typeof auditFindingSchema>;
 
+/** A reviewer may bind the origin through structured tool input before any test
+ * executes. Do not require an MCP client to reproduce JSON key ordering. */
+export const directAuditOriginSchema = auditFindingSchema.omit({
+  disposition: true, evidenceReceiptIds: true, verificationReceiptId: true,
+});
+export function bindDirectAuditOrigin<T extends { id?: string; description: string; requiredAction: string; requiredVerification?: string[] }>(
+  finding: T & { directAuditOrigin?: z.infer<typeof directAuditOriginSchema> },
+): T {
+  const { directAuditOrigin, ...ordinary } = finding;
+  if (!directAuditOrigin) return ordinary as unknown as T;
+  const origin: AuditFinding = { ...directAuditOrigin, disposition: "DEFERRED", evidenceReceiptIds: [] };
+  const checks = [...new Set(origin.regressionTests)].sort();
+  if ((finding.id && finding.id !== origin.id) || finding.requiredAction !== origin.requiredCorrection
+    || (finding.requiredVerification && JSON.stringify([...new Set(finding.requiredVerification)].sort()) !== JSON.stringify(checks))) {
+    throw new Error("Direct audit origin conflicts with the mission finding ID, correction, or required checks.");
+  }
+  if (checks.length === 0) throw new Error("Direct audit origin requires at least one declared regression check.");
+  return { ...ordinary, id: origin.id, description: directAuditFindingDescription(origin),
+    requiredAction: origin.requiredCorrection, requiredVerification: checks } as unknown as T;
+}
+
+/**
+ * Immutable bridge between a mission finding and a direct-audit finding.
+ * Mission findings have no separate area/file/invariant columns, so an
+ * explicitly structured description must be recorded BEFORE verification.
+ * Free-text historical descriptions cannot establish equivalence.
+ */
+export function directAuditFindingDescription(finding: AuditFinding): string {
+  return "Kontrol direct audit finding v1\n" + JSON.stringify({
+    id: finding.id, area: finding.area, severity: finding.severity, file: finding.file,
+    symbol: finding.symbol ?? null, observedBehavior: finding.observedBehavior,
+    violatedInvariant: finding.violatedInvariant, requiredCorrection: finding.requiredCorrection,
+    regressionTests: [...new Set(finding.regressionTests)].sort(),
+  });
+}
+
+export function directAuditFindingSha256(finding: AuditFinding): string {
+  return createHash("sha256").update(directAuditFindingDescription(finding)).digest("hex");
+}
+
+export interface AuditVerificationReceipt {
+  id: string;
+  findingSha256: string;
+  findingId: string;
+  snapshotRef: string;
+  check: string;
+  status: "passed" | "failed" | "inconclusive";
+  source: "server_test_runner" | "runtime_probe" | "reviewer_manual_attestation";
+  verifierPrincipal: string;
+}
+
 export interface AuditReportValidation {
   ok: boolean;
   findings: AuditFinding[];
@@ -79,22 +132,18 @@ export function validateAuditReport(input: {
   submissionId?: string;
   /** Completion report ID for server-issued identity qualification. */
   completionReportId?: string;
+  /** Authoritative records resolved by the server, never supplied by the reporting client. */
+  verificationReceipts?: readonly AuditVerificationReceipt[];
+  snapshotRef?: string;
+  implementerPrincipal?: string;
 }): AuditReportValidation {
   const problems: string[] = [];
   if (!Array.isArray(input.findings)) {
     return { ok: false, findings: [], problems: ["findings must be an array of structured findings"] };
   }
   // Build observed evidence tokens for validation (mirroring evaluateWorkSessionAuditCompletion).
-  const successfulToolEvents = (input.observedToolEvents ?? []).filter((e) => e.success !== false);
-  const inputJsonPaths = successfulToolEvents.map((e) => {
-    try {
-      const parsed = e.inputJson ? JSON.parse(e.inputJson) as { path?: unknown } : undefined;
-      return typeof parsed?.path === "string" ? parsed.path : undefined;
-    } catch { return undefined; }
-  });
   const observedTokens = uniqueNonEmpty([
-    ...successfulToolEvents.map((e) => e.path),
-    ...inputJsonPaths,
+    ...auditInspectionPaths(input.observedToolEvents ?? []),
     ...(input.evidenceIds ?? []),
     ...(input.runId ? [input.runId] : []),
     ...(input.submissionId ? [input.submissionId] : []),
@@ -146,8 +195,17 @@ export function validateAuditReport(input: {
         problems.push(`finding ${finding.id} claims FIXED without independent verification evidence`);
       } else if (finding.evidenceReceiptIds.includes(finding.verificationReceiptId)) {
         problems.push(`finding ${finding.id} verificationReceiptId must be distinct from its own evidenceReceiptIds`);
-      } else if (!validateEvidenceRef(finding.verificationReceiptId)) {
-        problems.push(`finding ${finding.id} verificationReceiptId does not reference valid observed evidence`);
+      } else {
+        const receipts = (input.verificationReceipts ?? []).filter((receipt) => receipt.id === finding.verificationReceiptId);
+        const receipt = receipts.length === 1 ? receipts[0] : undefined;
+        if (!receipt || !input.snapshotRef || !input.implementerPrincipal || receipt.status !== "passed"
+          || receipt.findingId !== finding.id || receipt.findingSha256 !== directAuditFindingSha256(finding)
+          || receipt.snapshotRef !== input.snapshotRef
+          || !receipt.verifierPrincipal || receipt.verifierPrincipal === input.implementerPrincipal
+          || !["server_test_runner", "runtime_probe", "reviewer_manual_attestation"].includes(receipt.source)
+          || !finding.regressionTests.includes(receipt.check)) {
+          problems.push(`finding ${finding.id} verificationReceiptId lacks an independent passing check for this finding and snapshot`);
+        }
       }
       if (finding.regressionTests.length === 0) {
         problems.push(`finding ${finding.id} claims FIXED but declares no regression tests`);
