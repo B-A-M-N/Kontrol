@@ -37,7 +37,6 @@ jobs:
     env:
       KONTROL_QUALIFY_PROFILE_ID: ${{ inputs.profile || vars.KONTROL_QUALIFY_PROFILE_ID || 'production' }}
       KONTROL_QUALIFY_EXPECTED_BUILD_ID: ${{ inputs.buildId }}
-      KONTROL_QUALIFY_REPORT: ${{ runner.temp }}/deployment-uptime-qualification.json
     steps:
       - name: Checkout workflow source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -50,6 +49,8 @@ jobs:
       - name: Inspect the active deployment
         id: qualify
         shell: bash
+        env:
+          KONTROL_QUALIFY_REPORT: ${{ runner.temp }}/deployment-uptime-qualification.json
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
@@ -75,4 +76,6 @@ jobs:
 
       - name: Persist this generation's completed qualification
         if: steps.qualify.outputs.newlyQualified == 'true'
+        env:
+          KONTROL_QUALIFY_REPORT: ${{ runner.temp }}/deployment-uptime-qualification.json
         run: node scripts/qualify-deployment-uptime.mjs --profile "$KONTROL_QUALIFY_PROFILE_ID" --commit-persistent-receipt
