@@ -1067,7 +1067,7 @@ export function renderAgentSubmitBar(): HTMLElement {
             workspaceSessionId,
             agentName: requestedAgent,
             dispatchIntent: "required_delegate",
-            completionPolicy: "webui_approval_required",
+            completionPolicy: "reviewer_approval_required",
             clientMutationId,
           },
         });

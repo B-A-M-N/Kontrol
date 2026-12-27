@@ -310,6 +310,7 @@ export interface WorkSessionViewState {
   title?: string;
   submittedBy?: string;
   status: string;
+  completionPolicy?: import("../work-session-lifecycle.js").WorkSessionCompletionPolicy;
   updatedAt?: string;
   lastHeartbeatAt?: string;
   execution?: ExecutionView;

@@ -454,6 +454,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
       sessionId: string;
       workspaceSessionId: string;
       status: string;
+      completionPolicy?: WorkSessionViewState["completionPolicy"];
       runId?: string;
       lastHeartbeatAt?: string;
       execution?: WorkSessionViewState["execution"];
@@ -495,6 +496,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
     const snapshotIsCurrent = snap.lastSeq >= hydrationStartSeq && snap.lastSeq >= view.lastSeq;
     if (snapshotIsCurrent) {
       view.status = snap.status;
+      view.completionPolicy = snap.completionPolicy;
       view.runId = snap.runId ?? view.runId;
       view.lastHeartbeatAt = snap.lastHeartbeatAt;
       view.execution = snap.execution;
