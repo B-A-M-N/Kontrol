@@ -8,6 +8,7 @@
 import { selectHealthyAgent } from "../acp-gateway.js";
 import type { AgentInfo } from "../acp-registry.js";
 import type { AuditAreaRecord, WorkSessionTaskContract, WorkSessionTaskKind } from "../work-sessions.js";
+import { requiresReviewerApproval, validWorkSessionPolicy, type CompletionPolicy, type WorkflowMode } from "../work-sessions/types.js";
 import { DEFAULT_AUDIT_COVERAGE_AREAS } from "../mission/audit-completeness.js";
 import type { MissionReviewPacket } from "../mission-ledger.js";
 import type { PrincipalRole } from "../policy-enforcement.js";
@@ -343,6 +344,21 @@ export function supportsProxyReviewBarrier(agent?: Pick<AgentInfo, "capabilities
   return agent?.capabilities.includes("review-barrier") === true;
 }
 
+export function reviewedProxyCapabilityDenial(
+  agent: Pick<AgentInfo, "name" | "capabilities"> | undefined,
+  completionPolicy: CompletionPolicy | undefined,
+  workflowMode: WorkflowMode | undefined,
+): string | undefined {
+  if (!validWorkSessionPolicy(completionPolicy, workflowMode)) {
+    return "Invalid persisted work-session policy; reconcile before dispatch.";
+  }
+  if (requiresReviewerApproval(completionPolicy)
+    && usesProxyManagedTransport(agent) && !supportsProxyReviewBarrier(agent)) {
+    return `Selected proxy adapter "${agent?.name}" advertises native-acp without review-barrier capability; refusing reviewed dispatch.`;
+  }
+  return undefined;
+}
+
 /** Compatibility alias for `usesProxyManagedTransport`. */
 export function usesExternalReviewBarrier(agent?: Pick<AgentInfo, "capabilities">): boolean {
   return usesProxyManagedTransport(agent);
@@ -364,6 +380,7 @@ export interface WorkSessionInstructionOptions {
   taskContract?: WorkSessionTaskContract;
   auditCoverage?: AuditAreaRecord[];
   isContinuation?: boolean;
+  completionPolicy?: CompletionPolicy;
 }
 
 const AUDIT_TASK_PATTERN = /\b(audit|review|security\s+review|code\s+audit|inspection|findings|vulnerability|remediation\s+plan|gap\s+analysis|production[- ]readiness)\b/i;
@@ -490,6 +507,13 @@ export function workSessionInstructions(
       : [];
   })();
 
+  if (options?.completionPolicy === "agent_completion") {
+    const report = isAudit
+      ? ["Report required audit coverage with source evidence, verification gaps and blockers; do not call incomplete coverage complete.", ...coverageLines].join(" ")
+      : "Return the actual outcome, the requested verification and any remaining blockers.";
+    return `[Kontrol work session ${workSessionId}] Complete this bounded task using the existing session. ${report} This session uses agent completion, not a reviewer approval barrier. Do not start another work session or block waiting for approval.`;
+  }
+
   if (usesExternalReviewBarrier(agent)) {
     const reportingRequirement = isAudit
       ? [
@@ -547,6 +571,12 @@ export function resolveDelegationContext(
     sessionId?: string;
   },
 ): { workspaceSessionId?: string; workSessionId?: string; error?: string } {
+  if (input.workspaceId && input.workspaceSessionId && input.workspaceId !== input.workspaceSessionId) {
+    return { error: "workspaceId conflicts with workspaceSessionId." };
+  }
+  if (input.workSessionId && input.sessionId && input.workSessionId !== input.sessionId) {
+    return { error: "workSessionId conflicts with sessionId." };
+  }
   const workSessionId = input.workSessionId ?? input.sessionId;
   const existingSession = workSessionId ? config.workSessions.get(workSessionId) : undefined;
   const workspaceSessionId = input.workspaceSessionId ?? input.workspaceId ?? existingSession?.workspaceSessionId;

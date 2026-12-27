@@ -48,6 +48,7 @@ const peer = createServer(async (req, res) => {
 });
 
 let cancellationFinalizeCalls = 0;
+let allowCancellationFinalize = true;
 const cancellationWorkflow = {
   cancelSession({ sessionId }: { sessionId: string }) {
     workSessions.updateStatus(sessionId, "cancelling");
@@ -61,6 +62,7 @@ const cancellationWorkflow = {
     adapterEvent?: { id: string; runId: string; remoteRunId: string; attemptNumber: number; dispatchIdempotencyKey: string };
   }) {
     cancellationFinalizeCalls++;
+    if (!allowCancellationFinalize) return { status: "cancelling" };
     workSessions.updateStatus(sessionId, "cancelled");
     const run = agents.getRunByWorkSessionId(sessionId);
     if (run) agents.updateRun(run.runId, { status: "cancelled", finishedAt: new Date().toISOString() });
@@ -370,6 +372,20 @@ try {
     work_session_id: cancellationSessionId,
     payload: { message: "worker confirmed cancellation" },
   };
+  allowCancellationFinalize = false;
+  const lateCompleted = await jsonFetch(`/runs/${encodeURIComponent(cancellationRunId)}/events`, {
+    method: "POST",
+    headers: { Authorization: "Bearer agent-secret", "Content-Type": "application/json",
+      "x-kontrol-agent-id": agentId, "x-kontrol-agent-credential": agentCredential },
+    body: JSON.stringify({ ...cancellationEventBody, type: "completed", event_id: "completion-during-cancellation" }),
+  });
+  assert.equal(lateCompleted.status, 202);
+  assert.equal(agents.getRun(cancellationRunId)?.status, "cancelling");
+  assert.equal(workSessions.get(cancellationSessionId)?.status, "cancelling");
+  assert.ok(workSessions.getWorkspaceLeaseForSession(cancellationSessionId), "checkout remains fenced during cancellation");
+  assert.equal(eventStore.getEventsForSession(cancellationSessionId).some(e => e.type === "agent.run.completed"), false);
+  assert.equal(eventStore.getEventById("completion-during-cancellation")?.type, "worker.attempt.exited_during_cancellation");
+  allowCancellationFinalize = true;
   const cancelled = await jsonFetch(`/runs/${encodeURIComponent(cancellationRunId)}/events`, {
     method: "POST",
     headers: {

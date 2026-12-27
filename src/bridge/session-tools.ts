@@ -110,7 +110,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         completionPolicy: z.enum(["agent_completion", "reviewer_approval_required", "webui_approval_required"]).optional().describe("Completion policy. Use reviewer_approval_required for reviewer-gated work (webui_approval_required is accepted as a legacy alias)."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
-      outputSchema: { sessionId: z.string(), status: z.string() },
+      outputSchema: { sessionId: z.string(), status: z.string(), completionPolicy: z.string(), workflowMode: z.string() },
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false },
     },
@@ -121,8 +121,8 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         const session = config.workSessions.create({ workspaceSessionId: workspaceId, submittedBy: "cli", title, completionPolicy, ownerContextId: liveOwnerContextId(config) ?? config.principalId, principalId: livePrincipalId(config) });
         config.workspaces.setActiveSession(workspaceId, session.id, liveConnectionIdentity(config).mcpSessionId);
         return {
-          content: [{ type: "text" as const, text: `Session ${session.id} active. Tool calls will be logged. Use submit_for_review when ready.` }],
-          structuredContent: { sessionId: session.id, status: "in_progress" },
+          content: [{ type: "text" as const, text: `Session ${session.id} active. Tool calls will be logged. ${session.completionPolicy === "agent_completion" ? "This session does not require reviewer approval." : "Use submit_for_review when ready."}` }],
+          structuredContent: { sessionId: session.id, status: "in_progress", completionPolicy: session.completionPolicy, workflowMode: session.workflowMode },
         };
       } catch (error) {
         return { content: [{ type: "text" as const, text: error instanceof Error ? error.message : "Failed" }], isError: true };
@@ -249,6 +249,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         status: z.string(),
         title: z.string().optional(),
         submittedBy: z.string(),
+        completionPolicy: z.enum(["agent_completion", "reviewer_approval_required", "webui_approval_required"]),
         runId: z.string().optional(),
         lastHeartbeatAt: z.string().optional(),
         execution: z.object({
@@ -565,6 +566,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           status: session.status,
           title: session.title,
           submittedBy: session.submittedBy,
+          completionPolicy: session.completionPolicy,
           runId: run?.runId,
           lastHeartbeatAt: run?.lastHeartbeatAt ?? undefined,
           // Trusted attempt-pinned execution metadata only. Never derived from

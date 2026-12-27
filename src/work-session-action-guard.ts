@@ -1,5 +1,5 @@
 import type { WorkSessionManager } from "./work-sessions.js";
-import { requiresReviewerApproval } from "./work-sessions/types.js";
+import { isTerminalWorkSessionStatus, isWorkSessionReviewPending, requiresReviewerApproval, validWorkSessionPolicy } from "./work-sessions/types.js";
 
 /**
  * Action classes map concrete tools onto coarse categories so a reviewer can
@@ -48,14 +48,6 @@ export const TOOL_TO_ACTION_CLASS: Record<string, ActionClass> = {
 export const ALWAYS_ALLOWED_ACTION_CLASSES: ReadonlySet<ActionClass> = new Set<ActionClass>([
   "await_feedback",
   "cancel",
-]);
-
-const TERMINAL_STATUSES = new Set([
-  "approved",
-  "rejected",
-  "cancelled",
-  "failed",
-  "failed_protocol",
 ]);
 
 export interface RequiredAction {
@@ -172,6 +164,27 @@ export function authorizeWorkSessionAction(
   const boundedWriteDecision = scheduledBoundedWriteDecision(input.scheduledExecutionPolicy, input);
   if (!boundedWriteDecision.allowed) return boundedWriteDecision;
 
+  if (!validWorkSessionPolicy(session.completionPolicy, session.workflowMode)) {
+    if (actionClass === "cancel" || actionClass === "read_files") return { allowed: true };
+    return { allowed: false, reason: "Invalid persisted work-session policy; reconcile before worker mutation." };
+  }
+  if (actionClass && ALWAYS_ALLOWED_ACTION_CLASSES.has(actionClass)) return { allowed: true };
+
+  if (isTerminalWorkSessionStatus(session.status)) {
+    return {
+      allowed: false,
+      reason: `Work session is ${session.status}; worker actions are no longer permitted.`,
+    };
+  }
+
+  if (isWorkSessionReviewPending(session.status)) {
+    if (actionClass === "read_files") return { allowed: true };
+    return {
+      allowed: false,
+      reason: `Work session is ${session.status}; worker edits and commands are blocked until reviewer feedback arrives.`,
+    };
+  }
+
   if (!actionClass) {
     if (requiresReviewerApproval(session.completionPolicy)) {
       return {
@@ -180,23 +193,6 @@ export function authorizeWorkSessionAction(
       };
     }
     return { allowed: true };
-  }
-
-  if (ALWAYS_ALLOWED_ACTION_CLASSES.has(actionClass)) return { allowed: true };
-
-  if (TERMINAL_STATUSES.has(session.status)) {
-    return {
-      allowed: false,
-      reason: `Work session is ${session.status}; worker actions are no longer permitted.`,
-    };
-  }
-
-  if (session.status === "awaiting_review" || session.status === "in_review" || session.status === "review_in_progress") {
-    if (actionClass === "read_files") return { allowed: true };
-    return {
-      allowed: false,
-      reason: `Work session is ${session.status}; worker edits and commands are blocked until reviewer feedback arrives.`,
-    };
   }
 
   if (session.status !== "changes_requested" && session.status !== "resuming") return { allowed: true };

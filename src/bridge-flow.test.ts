@@ -1,3 +1,4 @@
+import { dispatchToRegisteredAgent } from "./bridge/dispatch-service.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
@@ -172,6 +173,8 @@ const workspaces = {
   setActiveSession: () => {},
 } as any;
 const reviewCheckpoints = {
+  captureWorkSessionBaseline: async () => ({ snapshotKind: "git" as const, snapshotRef: currentSnapshot }),
+  assertSnapshotMatches: async ({ expected }: { expected: { ref: string } }) => expected.ref === currentSnapshot,
   reviewChanges: async () => ({
     patch: reviewPatch,
     result: "reviewed",
@@ -190,6 +193,9 @@ const reviewCheckpoints = {
   }),
   checkpointCoverage: async () => ({ status: "complete", backend: "git", uncoveredPaths: [], reasons: [], assessedAt: new Date().toISOString() }),
   commitReviewed: async () => {},
+  commitReviewedSnapshot: async ({ snapshot }: { snapshot: { ref: string } }) => {
+    assert.equal(snapshot.ref, currentSnapshot, "fixture pins the exact captured snapshot");
+  },
 } as any;
 
 const reviewRoutes = createReviewRouteStore(db);
@@ -1455,7 +1461,7 @@ try {
     // Dispatch with a valid workspace creates a work session and returns both
     // the Kontrol-owned runId and the workSessionId.
     const r = await callReviewer("submit_to_coding_agent", { task: "do a thing", workspaceSessionId: WS });
-    assert.ok(!r.isError, "submit_to_coding_agent with workspaceSessionId succeeds");
+    assert.ok(!r.isError, `submit_to_coding_agent with workspaceSessionId succeeds: ${JSON.stringify(r)}`);
     assert.ok(r.structuredContent.runId, "returns a Kontrol runId");
     assert.ok(r.structuredContent.workSessionId, "returns a workSessionId");
     assert.equal(agentRegistry.getRun(r.structuredContent.runId)!.agentName, "cli-coding-agent");
@@ -2040,6 +2046,49 @@ try {
 
     await callReviewer("cancel_work_session", { sessionId: wsId });
     finalizeTestAdapterStopped(wsId, "test adapter stopped");
+  }
+
+  // Drive the inner coordinator concurrently so an outer mutation wrapper
+  // cannot hide a reservation/route race.
+  {
+    const before = receivedRuns.length;
+    const same = {
+      task: "concurrent reservation arbitration fixture",
+      workspaceSessionId: WS,
+      agentName: "mimo-code",
+      clientMutationId: "inner-reservation-concurrent-1",
+      review: { transport: "manual" as const },
+    };
+    const reviewConfig = { ...config, principalRole: "reviewer" as const, principalId: "test-reviewer" };
+    const both = await Promise.all([dispatchToRegisteredAgent(reviewConfig, same), dispatchToRegisteredAgent(reviewConfig, same)]);
+    const accepted = both.find((result) => result.status === "accepted");
+    assert.ok(accepted?.workSessionId && accepted.runId, JSON.stringify(both));
+    assert.equal(both.every((result) => result.workSessionId === accepted.workSessionId), true,
+      "both return the original winning work session, never a losing route");
+    assert.equal(receivedRuns.length, before + 1, "one exact reservation launches at most one worker");
+    const replay = await dispatchToRegisteredAgent(reviewConfig, same);
+    assert.equal(replay.runId, accepted.runId);
+    assert.equal(replay.status, "accepted");
+    assert.equal(receivedRuns.length, before + 1);
+    await callReviewer("cancel_work_session", { sessionId: accepted.workSessionId });
+    finalizeTestAdapterStopped(accepted.workSessionId, "test adapter stopped");
+  }
+
+  {
+    const reviewConfig = { ...config, principalRole: "reviewer" as const, principalId: "test-reviewer" };
+    const ws = workSessions.create({ workspaceSessionId: WS, submittedBy: "webui", completionPolicy: "reviewer_approval_required" });
+    const same = { workspaceSessionId: WS, workSessionId: ws.id, task: "dispatch into a fresh bound session",
+      agentName: "mimo-code", review: { transport: "manual" as const } };
+    const before = receivedRuns.length;
+    const first = await dispatchToRegisteredAgent(reviewConfig, same);
+    assert.equal(first.status, "accepted", JSON.stringify(first));
+    workSessions.updateStatus(ws.id, "awaiting_review");
+    const replay = await dispatchToRegisteredAgent(reviewConfig, same);
+    assert.equal(replay.runId, first.runId);
+    assert.equal(replay.status, "accepted");
+    assert.equal(receivedRuns.length, before + 1);
+    await callReviewer("cancel_work_session", { sessionId: ws.id });
+    finalizeTestAdapterStopped(ws.id, "test adapter stopped");
   }
 
   // ── Scenario 5: continuation lease release / requeue ──

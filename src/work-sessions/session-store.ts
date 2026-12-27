@@ -1,3 +1,4 @@
+import { normalizeWorkSessionPolicy } from "./types.js";
 /**
  * WorkSessionStore: CRUD over the work_sessions table
  *
@@ -110,7 +111,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
       workspaceSessionId: row.workspaceSessionId,
       status,
       completionPolicy: (row.completionPolicy as CompletionPolicy | undefined) ?? "agent_completion",
-      workflowMode: row.workflowMode === "kontrol_enforced" ? "kontrol_enforced" : "direct",
+      workflowMode: (row.workflowMode ?? "direct") as WorkSession["workflowMode"],
       reviewEpoch: row.reviewEpoch ?? 0,
       submittedBy: row.submittedBy,
       ownerContextId: row.ownerContextId ?? undefined,
@@ -160,10 +161,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           projectId,
           workspaceSessionId: input.workspaceSessionId,
           status: "in_progress",
-          completionPolicy: input.workflowMode === "kontrol_enforced"
-            ? (input.completionPolicy === "webui_approval_required" ? "webui_approval_required" : "reviewer_approval_required")
-            : (input.completionPolicy ?? "agent_completion"),
-          workflowMode: input.workflowMode ?? "direct",
+          ...normalizeWorkSessionPolicy(input),
           reviewEpoch: 0,
           submittedBy: input.submittedBy,
           ownerContextId: input.ownerContextId,

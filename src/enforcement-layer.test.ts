@@ -15,6 +15,66 @@ import { createReviewRouteStore } from "./review-handoff/route-store.js";
 import { createReviewThreadStore } from "./review-thread/thread-store.js";
 import { authorizeWorkSessionAction } from "./work-session-action-guard.js";
 import { ProcessSessionManager } from "./process-sessions.js";
+import { makeRunSupport } from "./acp/http/run-support.js";
+import type { AcpContext } from "./acp/http/context.js";
+import type { Response } from "express";
+import type { WorkSession, WorkSessionStatus } from "./work-sessions/types.js";
+import { resolveDispatchPolicy } from "./bridge/dispatch/intent.js";
+import { workSessionInstructions } from "./bridge/shared.js";
+
+{
+  const persisted = { completionPolicy: "agent_completion", workflowMode: "direct" } as const;
+  assert.deepEqual(resolveDispatchPolicy({}, persisted), { ok: true, ...persisted });
+  assert.equal(resolveDispatchPolicy({ completionPolicy: "reviewer_approval_required" }, persisted).ok, false);
+  assert.equal(resolveDispatchPolicy({ workflowMode: "kontrol_enforced" }, persisted).ok, false);
+  const aliased = { completionPolicy: "webui_approval_required", workflowMode: "kontrol_enforced" } as const;
+  assert.equal(resolveDispatchPolicy({ completionPolicy: "reviewer_approval_required" }, aliased).ok, true);
+  assert.deepEqual(resolveDispatchPolicy({ completionPolicy: "agent_completion", workflowMode: "kontrol_enforced" }), {
+    ok: true, completionPolicy: "reviewer_approval_required", workflowMode: "kontrol_enforced",
+  });
+  const prompt = workSessionInstructions("session", undefined, { completionPolicy: "agent_completion" });
+  assert.match(prompt, /uses agent completion/);
+  assert.doesNotMatch(prompt, /submit_for_review|await_review_feedback/);
+  assert.match(workSessionInstructions("session", undefined, { completionPolicy: "reviewer_approval_required" }), /submit_for_review/);
+}
+
+
+// Settled sessions and review-pending sessions retain observation, not mutation
+// or new worker dispatch, across the shared action and legacy ACP admission path.
+{
+  const argument = { work_session_id: "session", workspace_id: "workspace", submittedBy: "acp", title: "fixture" };
+  let status: WorkSessionStatus = "in_progress";
+  const get = () => ({ id: "session", workspaceSessionId: "workspace", status, completionPolicy: "agent_completion" }) as WorkSession;
+  let resolutions = 0;
+  let leases = 0;
+  const support = makeRunSupport({
+    workSessions: { get, acquireWorkspaceLease: () => { leases++; return { acquired: true }; } },
+    workspaces: { getWorkspace: () => { resolutions++; return { root: process.cwd() }; } },
+  } as unknown as AcpContext);
+  let httpStatus: number | undefined;
+  const response = { status(code: number) { httpStatus = code; return this; }, json() { return this; } } as unknown as Response;
+  for (const blocked of ["completed", "approved", "rejected", "cancelled", "failed", "failed_protocol", "cancelling", "awaiting_review", "in_review", "review_in_progress"] as const) {
+    status = blocked;
+    httpStatus = undefined;
+    assert.equal(support.resolveRunContext(response, argument), undefined, blocked);
+    assert.equal(httpStatus, 409, blocked);
+    for (const tool of ["edit", "exec_command", "unclassified_tool", "submit_for_review"]) {
+      assert.equal(authorizeWorkSessionAction({ get }, { workSessionId: "session", tool }).allowed, false, blocked + ":" + tool);
+    }
+    assert.equal(authorizeWorkSessionAction({ get }, { workSessionId: "session", tool: "await_review_feedback" }).allowed, true, blocked);
+  }
+  assert.equal(resolutions, 0, "refused dispatch never resolves checkout");
+  status = "in_progress";
+  assert.equal(support.resolveRunContext(response, argument)?.session.id, "session");
+  const race = support.acquireCheckoutModifyLease(response, "workspace", process.cwd(), "session");
+  status = "cancelling";
+  assert.equal(await race, false);
+  assert.equal(leases, 0, "settlement during asynchronous checkout resolution never acquires lease");
+  status = "in_progress";
+  assert.equal(await support.acquireCheckoutModifyLease(response, "workspace", process.cwd(), "session"), true);
+  assert.equal(leases, 1);
+}
+
 
 // P1-02: scheduled read-only audit policy must be enforced at the tool boundary,
 // not by prompt instructions.

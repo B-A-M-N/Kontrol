@@ -12,7 +12,7 @@ import type { EventStore } from "../../event-log.js";
 import type { ParticipantStore } from "../../participants/store.js";
 import type { DelegationBudget, ParticipantRecord, ParticipantTaskClaim } from "../../participants/types.js";
 import type { WorkSessionManager } from "../../work-sessions.js";
-import { requiresReviewerApproval, type CompletionPolicy } from "../../work-sessions/types.js";
+import { requiresReviewerApproval, workSessionDispatchBlockReason, type CompletionPolicy } from "../../work-sessions/types.js";
 import type { BridgeConfig } from "../context.js";
 import {
   buildWorkSessionTaskContract,
@@ -20,22 +20,30 @@ import {
   liveOwnerContextId,
   livePrincipalId,
   requireWorkSessionRead,
+  requireWorkSessionMutation,
 } from "../shared.js";
 import type { DurableDispatchInput, DurableDispatchResult } from "./intent.js";
-import { attachReviewRoute } from "./review-route-attacher.js";
-import type { PreparedReviewRoutePlan } from "./review-route-planner.js";
 
 export type WorkSessionAdmissionOutcome =
   | {
       ok: true;
       workSessionId: string;
       createdSessionForDispatch: boolean;
-      attachedReviewRoute?: Awaited<ReturnType<typeof attachReviewRoute>>;
+      adoptedViaReservation: boolean;
     }
   | {
       ok: false;
       result: DurableDispatchResult;
     };
+
+export function initialDispatchReservationKey(config: BridgeConfig, workspaceSessionId: string, mutationId: string): string {
+  const owner = livePrincipalId(config) ?? config.principalId;
+  return createHash("sha256").update(["initial-dispatch-v1", owner, workspaceSessionId, mutationId].join("\n")).digest("hex");
+}
+
+export function boundSessionInitialDispatchKey(workspaceSessionId: string, sessionId: string): string {
+  return createHash("sha256").update(JSON.stringify(["bound-session-initial-dispatch-v1", workspaceSessionId, sessionId])).digest("hex");
+}
 
 export async function admitWorkSessionForDispatch(
   config: BridgeConfig,
@@ -45,7 +53,6 @@ export async function admitWorkSessionForDispatch(
     effectiveCompletionPolicy: CompletionPolicy;
     effectiveWorkflowMode?: "direct" | "kontrol_enforced";
     intentFingerprint: string;
-    reviewRoutePlan?: PreparedReviewRoutePlan;
   },
 ): Promise<WorkSessionAdmissionOutcome> {
   const {
@@ -54,7 +61,6 @@ export async function admitWorkSessionForDispatch(
     effectiveCompletionPolicy,
     effectiveWorkflowMode,
     intentFingerprint,
-    reviewRoutePlan,
   } = params;
   const { task } = input;
   let wsId = input.workSessionId;
@@ -64,11 +70,8 @@ export async function admitWorkSessionForDispatch(
   let adoptedViaReservation = false;
 
   if (!wsId && input.clientMutationId) {
-    const owner = livePrincipalId(config) ?? config.principalId;
     reservationFingerprint = intentFingerprint;
-    reservationKey = createHash("sha256")
-      .update(["initial-dispatch-v1", owner, workspaceSessionId, input.clientMutationId].join("\n"))
-      .digest("hex");
+    reservationKey = initialDispatchReservationKey(config, workspaceSessionId, input.clientMutationId);
     try {
       const existing = config.agentRegistry.getInitialDispatchReservation(reservationKey);
       if (existing) {
@@ -85,65 +88,59 @@ export async function admitWorkSessionForDispatch(
     }
   }
 
-  let attachedReviewRoute: Awaited<ReturnType<typeof attachReviewRoute>> | undefined;
   if (!wsId) {
-    const taskKind = input.taskKind ?? classifyWorkSessionTaskKind(task);
-    const taskContract = buildWorkSessionTaskContract(task, {
-      taskKind,
-      requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.id ?? c.description),
-    });
-    const created = config.workSessions.create({
-      workspaceSessionId,
-      submittedBy: input.submittedBy ?? "webui",
-      title: task.slice(0, 80),
-      completionPolicy: effectiveCompletionPolicy,
-      workflowMode: effectiveWorkflowMode,
-      ownerContextId: liveOwnerContextId(config) ?? config.principalId,
-      principalId: livePrincipalId(config),
-      taskKind,
-      taskContract,
-    });
-    wsId = created.id;
-    createdSessionForDispatch = true;
-    if (config.db) {
-      const taskSha256 = createHash("sha256").update(task, "utf8").digest("hex");
-      try {
-        config.db.sqlite.prepare(`
-          update work_sessions
-             set task_text = coalesce(task_text, ?),
-                 task_sha256 = coalesce(task_sha256, ?),
-                 root_work_session_id = coalesce(root_work_session_id, id)
-           where id = ?
-        `).run(task, taskSha256, wsId);
-      } catch { /* ignore on pre-v146 test fixtures */ }
-    }
-    if (reviewRoutePlan) {
-      try {
-        attachedReviewRoute = await attachReviewRoute(config, wsId, reviewRoutePlan);
-      } catch (error) {
-        config.workSessions.updateStatus(wsId, "cancelled");
-        const text = `Failed to attach review route before worker dispatch: ${error instanceof Error ? error.message : String(error)}`;
-        return { ok: false, result: { status: "failed", workspaceSessionId, error: text, isError: true, text } };
-      }
-    }
-    if (reservationKey && reservationFingerprint) {
-      try {
-        const bound = config.agentRegistry.bindInitialDispatchReservation({
-          reservationKey,
-          workSessionId: wsId,
-          taskFingerprint: reservationFingerprint,
-        });
-        if (bound.workSessionId !== wsId) {
-          config.workSessions.updateStatus(wsId, "cancelled");
-          wsId = bound.workSessionId;
-          createdSessionForDispatch = false;
+    const createReserved = () => {
+      if (reservationKey && reservationFingerprint) {
+        const prior = config.agentRegistry.getInitialDispatchReservation(reservationKey);
+        if (prior) {
+          if (prior.taskFingerprint !== reservationFingerprint) throw new Error("Conflicting existing initial-dispatch reservation.");
+          wsId = prior.workSessionId;
+          adoptedViaReservation = true;
+          return;
         }
-      } catch (error) {
-        config.workSessions.updateStatus(wsId, "cancelled");
-        const text = error instanceof Error ? error.message : String(error);
-        return { ok: false, result: { status: "failed", workspaceSessionId, error: text, isError: true, text } };
       }
+      const taskKind = input.taskKind ?? classifyWorkSessionTaskKind(task);
+      const created = config.workSessions.create({
+        workspaceSessionId,
+        submittedBy: input.submittedBy ?? "webui",
+        title: task.slice(0, 80),
+        completionPolicy: effectiveCompletionPolicy,
+        workflowMode: effectiveWorkflowMode,
+        ownerContextId: liveOwnerContextId(config) ?? config.principalId,
+        principalId: livePrincipalId(config),
+        taskKind,
+        taskContract: buildWorkSessionTaskContract(task, {
+          taskKind, requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.id ?? c.description),
+        }),
+      });
+      wsId = created.id;
+      createdSessionForDispatch = true;
+      if (config.db) {
+        const taskSha256 = createHash("sha256").update(task, "utf8").digest("hex");
+        config.db.sqlite.prepare(
+          "update work_sessions set task_text = coalesce(task_text, ?), task_sha256 = coalesce(task_sha256, ?), root_work_session_id = coalesce(root_work_session_id, id) where id = ?"
+        ).run(task, taskSha256, wsId);
+      }
+      if (reservationKey && reservationFingerprint) {
+        const bound = config.agentRegistry.bindInitialDispatchReservation({
+          reservationKey, workSessionId: wsId, taskFingerprint: reservationFingerprint,
+        });
+        if (!bound.created || bound.workSessionId !== wsId) throw new Error("Initial mutation reservation lost; reconcile before launch.");
+      }
+      const bound = config.agentRegistry.bindInitialDispatchReservation({
+        reservationKey: boundSessionInitialDispatchKey(workspaceSessionId, wsId),
+        workSessionId: wsId, taskFingerprint: intentFingerprint,
+      });
+      if (!bound.created || bound.workSessionId !== wsId) throw new Error("Bound initial-dispatch reservation lost; reconcile before launch.");
+    };
+    try {
+      if (config.db) config.db.sqlite.transaction(createReserved).immediate();
+      else createReserved();
+    } catch (error) {
+      const text = error instanceof Error ? error.message : String(error);
+      return { ok: false, result: { status: "failed", workspaceSessionId, error: text, isError: true, text } };
     }
+    if (!wsId) throw new Error("Initial dispatch reservation did not allocate a session.");
   } else {
     const existing = config.workSessions.get(wsId);
     if (!existing) {
@@ -161,25 +158,32 @@ export async function admitWorkSessionForDispatch(
     }
     const latestRun = config.agentRegistry.getRunByWorkSessionId(wsId);
     const freshUndispatchedSession = existing.status === "in_progress" && !existing.latestSubmission && !latestRun;
-    if (!input.allowNonReviewSessionReuse) {
-      if (!adoptedViaReservation && !freshUndispatchedSession && !["changes_requested", "resuming"].includes(existing.status)) {
-        const text = `Work session ${wsId} is ${existing.status}; dispatch requires a fresh undispatched session or an explicit changes_requested/resuming handoff.`;
+    // An adopted durable reservation can be observed before mutation
+    // authorization. The execution coordinator must still re-check both
+    // lifecycle and mutation authority before creating a new attempt.
+    if (!adoptedViaReservation) {
+      const denial = requireWorkSessionMutation(config, existing.id);
+      const lifecycleBlock = workSessionDispatchBlockReason(existing.status);
+      const text = denial?.content?.[0]?.text ?? lifecycleBlock
+        ?? (!freshUndispatchedSession ? `Work session ${wsId} is not a fresh undispatched session; use its existing continuation or recovery route.` : undefined)
+        ?? (!input.allowFreshAgentCompletionSession && !requiresReviewerApproval(existing.completionPolicy)
+          ? `Work session ${wsId} does not require reviewer approval.` : undefined);
+      if (text) {
         return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
       }
-      if (!requiresReviewerApproval(existing.completionPolicy)) {
-        const text = `Work session ${wsId} does not use webui_approval_required; WebUI dispatch requires review.`;
-        return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
-      }
-    } else if (["approved", "rejected", "cancelled", "failed", "failed_protocol"].includes(existing.status)) {
-      const text = `Work session ${wsId} is ${existing.status}; dispatch requires a non-terminal session.`;
-      return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
     }
-    if (reviewRoutePlan && !adoptedViaReservation) {
+    if (input.workSessionId) {
       try {
-        attachedReviewRoute = await attachReviewRoute(config, wsId, reviewRoutePlan);
+        const claim = config.agentRegistry.bindInitialDispatchReservation({
+          reservationKey: boundSessionInitialDispatchKey(workspaceSessionId, existing.id),
+          workSessionId: existing.id,
+          taskFingerprint: intentFingerprint,
+        });
+        if (claim.workSessionId !== existing.id) throw new Error("The initial reservation is bound to a different session.");
+        adoptedViaReservation = !claim.created;
       } catch (error) {
-        const text = `Failed to attach review route before worker dispatch: ${error instanceof Error ? error.message : String(error)}`;
-        return { ok: false, result: { status: "failed", workspaceSessionId, error: text, isError: true, text } };
+        const text = error instanceof Error ? error.message : String(error);
+        return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: existing.id, error: text, isError: true, text } };
       }
     }
   }
@@ -187,7 +191,7 @@ export async function admitWorkSessionForDispatch(
     ok: true,
     workSessionId: wsId,
     createdSessionForDispatch,
-    attachedReviewRoute,
+    adoptedViaReservation,
   };
 }
 
@@ -224,6 +228,7 @@ export interface AdmitCanonicalDelegatedWorkSessionInput {
 
 export interface AdmitCanonicalDelegatedWorkSessionResult {
   childWorkSessionId: string;
+  completionPolicy: CompletionPolicy;
   claim: ParticipantTaskClaim;
   runId?: string;
   dispatchAttemptId?: string;
@@ -246,7 +251,7 @@ export function admitCanonicalDelegatedWorkSession(
       : (input.delegatingPrincipalId ?? "reviewer"),
     title: input.task.slice(0, 80),
     completionPolicy: input.completionPolicy,
-    workflowMode: "kontrol_enforced",
+    workflowMode: requiresReviewerApproval(input.completionPolicy) ? "kontrol_enforced" : "direct",
     ownerContextId: input.ownerContextId,
     principalId: input.delegatingPrincipalId,
   });
@@ -329,7 +334,7 @@ export function admitCanonicalDelegatedWorkSession(
       delegatingParticipantId: input.delegatingParticipantId,
       assignedParticipantId: input.targetParticipant.participantId,
       taskSha256: input.taskSha256,
-      completionPolicy: input.completionPolicy,
+      completionPolicy: child.completionPolicy,
       rootDeadlineAt: input.rootDeadlineAt,
       deadlineAt: input.effectiveDeadlineAt,
       budget: input.budget,
@@ -338,6 +343,7 @@ export function admitCanonicalDelegatedWorkSession(
 
   return {
     childWorkSessionId: child.id,
+    completionPolicy: child.completionPolicy,
     claim,
     runId,
     dispatchAttemptId,

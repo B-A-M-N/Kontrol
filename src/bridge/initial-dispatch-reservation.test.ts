@@ -99,9 +99,14 @@ try {
     },
     missionBaseline: { baselineKind: "git", baselineRef: "main", baselineCommit: "abc" },
   };
+  assert.notEqual(
+    canonicalIntentFingerprint({ task: "enrollment-only", review: { enrollmentId: "enr-1" } }).intentFingerprint,
+    canonicalIntentFingerprint({ task: "enrollment-only" }).intentFingerprint,
+    "enrollment-only input must not alias absent reviewer routing",
+  );
   const a = canonicalIntentFingerprint(base);
   const b = canonicalIntentFingerprint(base);
-  assert.equal(a.intent.version, 2);
+  assert.equal(a.intent.version, 3);
   assert.equal(a.intentFingerprint, b.intentFingerprint, "same intent -> same fingerprint");
   assert.equal(a.canonicalIntent, b.canonicalIntent);
 
@@ -199,10 +204,12 @@ try {
     },
   };
   const nonMissionFp = canonicalIntentFingerprint(nonMissionBase).intentFingerprint;
+  assert.equal(canonicalIntentFingerprint({ ...nonMissionBase, completionPolicy: "agent_completion" }).intentFingerprint,
+    nonMissionFp, "enforced dispatch promotes agent completion to the same persisted reviewer policy");
   const dispatchMutations: Array<[string, Parameters<typeof canonicalIntentFingerprint>[0]]> = [
     ["agentName", { ...nonMissionBase, agentName: "hermes-agent" }],
     ["agentName omitted", { ...nonMissionBase, agentName: undefined }],
-    ["completionPolicy", { ...nonMissionBase, completionPolicy: "agent_completion" }],
+    ["completionPolicy without enforcement", { ...nonMissionBase, completionPolicy: "agent_completion", workflowMode: "direct" }],
     ["workflowMode", { ...nonMissionBase, workflowMode: "direct" }],
     ["taskKind", { ...nonMissionBase, taskKind: "audit" }],
     ["review.transport", { ...nonMissionBase, review: { ...nonMissionBase.review, transport: "mcp_app" } }],

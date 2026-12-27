@@ -130,10 +130,9 @@ export function registerAgentTools(server: McpServer, config: BridgeConfig): voi
         workSessionId: resolved.workSessionId,
         agentName,
         dispatchIntent,
-        // Legacy call_acp_agent reuse semantics: an existing non-terminal
-        // session may be reused without the strict review-gate checks that
-        // submit_to_coding_agent enforces. Terminal sessions still fail closed.
-        allowNonReviewSessionReuse: true,
+        // Legacy calls may reuse non-review work, but cannot change its
+        // persisted policy or dispatch during review, cancellation or settlement.
+        allowFreshAgentCompletionSession: true,
         clientMutationId,
       });
       const displayName = result.agentName ?? agentName;

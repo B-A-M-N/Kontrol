@@ -8,21 +8,20 @@
  */
 import { createHash } from "node:crypto";
 import type { AcpContext } from "./context.js";
-import { requiresReviewerApproval } from "../../work-sessions/types.js";
+import { requiresReviewerApproval, TERMINAL_WORK_SESSION_STATUSES, validWorkSessionPolicy } from "../../work-sessions/types.js";
 
 export function makeReviewBarrier(ctx: AcpContext) {
   const { workspaces, workSessions, agentRegistry, eventStore, reviewCheckpoints, reviewWorkflow } = ctx;
 
   // Session statuses after which a fresh `failed`/`completed` event must not
   // overwrite the logical outcome (the reviewer's verdict is authoritative).
-  const TERMINAL_SESSION_STATUSES = new Set([
-    "completed",
-    "approved",
-    "rejected",
-    "cancelled",
-    "failed",
-    "failed_protocol",
-  ]);
+  const TERMINAL_SESSION_STATUSES = TERMINAL_WORK_SESSION_STATUSES;
+
+  const cancellationFenced = (runId: string, sessionId: string) => {
+    const session = workSessions.get(sessionId);
+    const run = agentRegistry.getRun(runId);
+    return !session || session.status === "cancelling" || session.status === "cancelled" || run?.status === "cancelling" || run?.status === "cancelled";
+  };
 
   // A zero exit code is NOT approval. Inspect the work session to decide what the
   // exit actually means (P0 #13 completion rule).
@@ -43,6 +42,7 @@ export function makeReviewBarrier(ctx: AcpContext) {
       workSessionId,
       markReviewed: false,
     });
+    if (cancellationFenced(runId, workSessionId)) return true;
     const barrierRun = agentRegistry.getRun(runId);
     const barrierAttempt = agentRegistry.getLatestDispatchAttemptForRun?.(runId);
     const submitted = await reviewWorkflow.submitForReview({
@@ -66,11 +66,16 @@ export function makeReviewBarrier(ctx: AcpContext) {
         dispatchIdempotencyKey: barrierAttempt?.dispatchIdempotencyKey,
         executionIdentitySha256: barrierAttempt?.executionIdentitySha256,
       },
+    }).catch((error: unknown) => {
+      if (cancellationFenced(runId, workSessionId)) return undefined;
+      throw error;
     });
+    if (!submitted) return true;
     // The native path can return immediately after a continuation. Defend
     // against a stale `changes_requested` status surviving that resubmission:
     // a fresh pending submission is authoritative. Do not overwrite feedback
     // that has already been committed for this exact new submission.
+    if (cancellationFenced(runId, workSessionId)) return true;
     const postSubmit = workSessions.get(workSessionId);
     if (
       postSubmit?.latestSubmission?.id === submitted.submissionId
@@ -84,6 +89,7 @@ export function makeReviewBarrier(ctx: AcpContext) {
     } else {
       await reviewCheckpoints.commitReviewed({ workspaceId: session.workspaceSessionId, root, workSessionId, snapshotCommit: review.snapshotCommit });
     }
+    if (cancellationFenced(runId, workSessionId)) return true;
     agentRegistry.updateRun(runId, {
       status: "awaiting_review",
       finishedAt: new Date().toISOString(),
@@ -116,8 +122,13 @@ export function makeReviewBarrier(ctx: AcpContext) {
 
   async function evaluateCompletion(runId: string, workSessionId: string): Promise<void> {
     const session = workSessions.get(workSessionId);
-    if (!session) return;
-    if (!requiresReviewerApproval(session.completionPolicy)) {
+    if (!session || cancellationFenced(runId, workSessionId)) return;
+    if (!validWorkSessionPolicy(session.completionPolicy, session.workflowMode)) {
+      throw new Error("Invalid persisted work-session policy; reconcile before completion.");
+    }
+    // Direct sessions may finish without review, but once a submission exists
+    // its outstanding review or corrective continuation is authoritative.
+    if (!requiresReviewerApproval(session.completionPolicy) && !session.latestSubmission) {
       agentRegistry.updateRun(runId, {
         status: "completed",
         finishedAt: new Date().toISOString(),
@@ -146,6 +157,8 @@ export function makeReviewBarrier(ctx: AcpContext) {
         agentRegistry.updateRun(runId, { status: "rejected", finishedAt: new Date().toISOString() });
         break;
       case "awaiting_review":
+      case "in_review":
+      case "review_in_progress":
         // The worker exited AFTER submitting, but BEFORE the reviewer responded.
         // The durable review remains OPEN and the reviewer's verdict is still the
         // only completion criterion — so do NOT destroy the session. Mark the

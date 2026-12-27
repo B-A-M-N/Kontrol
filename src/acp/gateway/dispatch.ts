@@ -1,3 +1,4 @@
+import { isTerminalWorkSessionStatus } from "../../work-sessions/types.js";
 /**
  * Full-lifecycle remote ACP agent invocation (`callRemoteAgent`).
  */
@@ -16,7 +17,7 @@ import { dispatchToPeer } from "./peer-client.js";
 
 const AGENT_SUBMIT_TIMEOUT_MS = 5 * 60 * 1000;
 const NON_RESUMABLE_RUN_STATUSES = new Set(["cancelling", "approved", "rejected", "cancelled", "failed", "failed_protocol"]);
-const TERMINAL_WORK_SESSION_STATUSES = new Set(["approved", "rejected", "cancelled", "failed", "failed_protocol"]);
+
 
 async function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -138,10 +139,10 @@ export async function callRemoteAgent(
   const started = Date.now();
   let requestState: "not_sent" | "in_flight" | "accepted" = "not_sent";
   try {
-    if (params.scheduledExecutionPolicy?.executionMode === "bounded_file_write") {
-      if (!params.workSessionId || !params.onAcpAttemptAllocated) {
-        throw new Error("bounded_file_write_attempt_binding_unavailable");
-      }
+    if (params.scheduledExecutionPolicy?.executionMode === "bounded_file_write" && (!params.workSessionId || !params.onAcpAttemptAllocated)) {
+      throw new Error("bounded_file_write_attempt_binding_unavailable");
+    }
+    if (params.onAcpAttemptAllocated) {
       params.onAcpAttemptAllocated({
         runId: run.runId,
         attemptNumber,
@@ -290,11 +291,28 @@ export async function callRemoteAgent(
     config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, {
       status: "accepted",
       remoteRunId,
+      attachCancellingRun: true,
       executionIdentityJson: acceptanceIdentity?.identityJson,
       executionIdentitySha256: acceptanceIdentity?.identitySha256,
       executionIdentitySource: acceptanceIdentity?.source,
     });
     const errorMessage = result.error?.message;
+    const atAcceptance = config.agentRegistry.getRun(run.runId);
+    const sessionAtAcceptance = params.workSessionId ? config.workSessions.get(params.workSessionId) : undefined;
+    const cancellingAtAcceptance = atAcceptance?.status === "cancelling" || atAcceptance?.status === "cancelled"
+      || sessionAtAcceptance?.status === "cancelling" || sessionAtAcceptance?.status === "cancelled";
+    if (cancellingAtAcceptance && ["completed", "failed", "cancelled"].includes(String(result.status))) {
+      // A terminal response is exact attempt evidence, not authority to replace
+      // a cancelling logical session. The cancellation reconciler owns settlement.
+      if (atAcceptance?.status === "cancelling" && atAcceptance.attemptNumber === attemptNumber) {
+        config.agentRegistry.updateRunIfCurrent(run.runId, { status: "cancelling", attemptNumber },
+          { remoteRunId, finishedAt: new Date().toISOString(), workerLeaseUntil: null });
+      }
+      return { runId: run.runId, remoteRunId, attemptNumber, ...acceptedProvenanceFields,
+        agentName: params.agentName, status: atAcceptance?.status ?? sessionAtAcceptance?.status ?? "cancelling",
+        output: "Adapter returned a terminal response during cancellation; cancellation authority retains the outcome.",
+        workSessionId: params.workSessionId };
+    }
 
     if (useAsync && params.fireAndForget && params.scheduledExecutionPolicy?.executionMode === "bounded_file_write" &&
       ["completed", "failed", "cancelled"].includes(String(result.status))) {
@@ -358,11 +376,12 @@ export async function callRemoteAgent(
         currentRun.attemptNumber === attemptNumber;
       const sessionTerminal =
         currentSession !== undefined &&
-        TERMINAL_WORK_SESSION_STATUSES.has(currentSession.status);
+        (isTerminalWorkSessionStatus(currentSession.status) || currentSession.status === "cancelling");
 
       if (!runStillDispatchable || sessionTerminal) {
-        await cancelRemoteRunById(params.agentUrl, config.adapterSecret, remoteRunId);
-        const status = currentRun?.status ?? (sessionTerminal ? currentSession?.status : "failed") ?? "failed";
+        const cancellation = await cancelRemoteRunById(params.agentUrl, config.adapterSecret, remoteRunId);
+        const status = config.agentRegistry.getRun(run.runId)?.status
+          ?? (sessionTerminal ? currentSession?.status : "failed") ?? "failed";
         return {
           runId: run.runId,
           remoteRunId,
@@ -371,7 +390,7 @@ export async function callRemoteAgent(
           ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
           agentName: params.agentName,
           status,
-          output: `Adapter accepted the run after the logical session became ${status}; remote attempt was cancelled.`,
+          output: `Adapter accepted the run after the logical session became ${status}; cancellation request ${cancellation.acknowledged ? "acknowledged" : "not acknowledged"}, awaiting termination proof.`,
           error: sessionTerminal ? `Session is ${currentSession?.status}` : `Run is ${currentRun?.status ?? "missing"}`,
           workSessionId: params.workSessionId,
           ...(dispatched.executionReceipt ? { executionReceipt: dispatched.executionReceipt } : {}),
@@ -527,7 +546,8 @@ export async function callRemoteAgent(
       config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, {
         status: "unstarted",
       });
-      if (previousRunSnapshot) {
+      if (previousRunSnapshot && config.agentRegistry.getRun(run.runId)?.status !== "cancelling"
+        && config.agentRegistry.getRun(run.runId)?.status !== "cancelled") {
         config.agentRegistry.updateRun(run.runId, {
           status: previousRunSnapshot.status,
           attemptNumber: previousRunSnapshot.attemptNumber,
@@ -554,9 +574,12 @@ export async function callRemoteAgent(
     config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, {
       status: status === "dispatch_uncertain" ? "uncertain" : "rejected",
     });
-    config.agentRegistry.updateRun(run.runId, status === "dispatch_uncertain"
-      ? { status, errorMessage, finishedAt: undefined }
-      : { status, errorMessage, finishedAt: new Date().toISOString() });
+    const currentStatus = config.agentRegistry.getRun(run.runId)?.status;
+    if (currentStatus !== "cancelling" && currentStatus !== "cancelled") {
+      config.agentRegistry.updateRun(run.runId, status === "dispatch_uncertain"
+        ? { status, errorMessage, finishedAt: undefined }
+        : { status, errorMessage, finishedAt: new Date().toISOString() });
+    }
 
     return {
       runId: run.runId,

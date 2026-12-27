@@ -315,6 +315,49 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
       return;
     }
 
+    // Cancellation owns the logical outcome. An exact current-attempt exit
+    // is termination evidence, never a successful completion of cancelled work.
+    const handleCancellingEvent = async (): Promise<boolean> => {
+      const liveRun = agentRegistry.getRun(run.runId);
+      const liveSession = run.workSessionId ? workSessions.get(run.workSessionId) : undefined;
+      if (liveRun?.status !== "cancelling" && liveSession?.status !== "cancelling") return false;
+      if (!body.type || !ADAPTER_TERMINAL_EVENT_TYPES.has(body.type)) {
+        res.status(409).json({ error: { code: "workspace_lease_lost", message: "Cancellation has fenced this execution." } });
+        return true;
+      }
+      const exact = Boolean(body.event_id && eventDispatchAttempt
+        && body.remote_run_id === liveRun?.remoteRunId
+        && body.attempt_number === liveRun?.attemptNumber
+        && eventDispatchAttempt.dispatchIdempotencyKey === agentRegistry.getLatestDispatchAttemptForRun(run.runId)?.dispatchIdempotencyKey);
+      if (!exact || !liveSession || !reviewWorkflow || !eventStore || !eventDispatchAttempt) {
+        res.status(409).json({ error: { code: "conflict", message: "Cancellation requires exact current-attempt termination evidence." } });
+        return true;
+      }
+      const existing = eventStore.getEventById(body.event_id!);
+      if (existing && !eventMatchesDispatch(existing, run, body, eventDispatchAttempt)) {
+        res.status(409).json({ error: { code: "conflict", message: "Termination event identity conflict." } });
+        return true;
+      }
+      const settled = await reviewWorkflow.finalizeCancellation({ sessionId: liveSession.id, reason: "current worker attempt terminated during cancellation",
+        adapterEvent: { id: body.event_id!, runId: run.runId, remoteRunId: body.remote_run_id!,
+          attemptNumber: body.attempt_number!, dispatchIdempotencyKey: eventDispatchAttempt.dispatchIdempotencyKey } });
+      if (settled.status === "cancelling" && !existing) {
+        eventStore.appendEvent({ id: body.event_id, type: "worker.attempt.exited_during_cancellation",
+          sessionId: liveSession.id, payload: { runId: run.runId, remoteRunId: body.remote_run_id,
+          attemptNumber: body.attempt_number, dispatchId: eventDispatchAttempt.dispatchIdempotencyKey, eventType: body.type } });
+      }
+      if (settled.status === "cancelling") agentRegistry.updateRun(run.runId, { finishedAt: new Date().toISOString(), workerLeaseUntil: null });
+      const persisted = eventStore.getEventById(body.event_id!);
+      res.status(202).json({ run_id: run.runId, status: agentRegistry.getRun(run.runId)?.status,
+        accepted: true, ...dispatchReceiptAcknowledgement(body, run, eventDispatchAttempt,
+          Boolean(persisted && eventMatchesDispatch(persisted, run, body, eventDispatchAttempt))) });
+      return true;
+    };
+
+    const cancellingNow = () => agentRegistry.getRun(run.runId)?.status === "cancelling"
+      || (run.workSessionId !== undefined && workSessions.get(run.workSessionId)?.status === "cancelling");
+    if (cancellingNow() && await handleCancellingEvent()) return;
+
     // Heartbeats are an acknowledged fencing protocol. The adapter must prove
     // possession of the exact nonce issued for this dispatch; Kontrol must not
     // look up and renew its own current token on the adapter's behalf.
@@ -512,7 +555,7 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
     const session = sessionId ? workSessions.get(sessionId) : undefined;
     const gatedCompletedTurn =
       body.type === "completed" &&
-      requiresReviewerApproval(session?.completionPolicy);
+      (requiresReviewerApproval(session?.completionPolicy) || Boolean(session?.latestSubmission));
 
     agentRegistry.updateRun(run.runId, {
       status: body.type === "started" ? "running" : run.status,
@@ -672,6 +715,9 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
 
     if (body.type === "completed") {
       await evaluateCompletion(run.runId, sessionId ?? "");
+      // Reviewed completion awaits snapshot capture; cancellation can win
+      // during that await. The same exact exit evidence must settle it.
+      if (cancellingNow() && await handleCancellingEvent()) return;
     } else if (body.type === "cancelled") {
       const session = sessionId ? workSessions.get(sessionId) : undefined;
       if (session && !TERMINAL_SESSION_STATUSES.has(session.status) && reviewWorkflow) {

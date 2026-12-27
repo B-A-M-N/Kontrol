@@ -288,12 +288,14 @@ export interface AgentRegistryManager {
   getDispatchAttemptByIdempotencyKey(key: string): PersistentAcpDispatchAttempt | undefined;
   getLatestDispatchAttemptForRun(runId: string): PersistentAcpDispatchAttempt | undefined;
   getInitialDispatchReservation(reservationKey: string): { workSessionId: string; taskFingerprint: string } | undefined;
-  bindInitialDispatchReservation(input: { reservationKey: string; workSessionId: string; taskFingerprint: string }): { workSessionId: string };
+  bindInitialDispatchReservation(input: { reservationKey: string; workSessionId: string; taskFingerprint: string }): { workSessionId: string; created: boolean };
   listDispatchAttemptsForRun(runId: string): PersistentAcpDispatchAttempt[];
   beginDispatchAttempt(input: { key: string; runId: string; agentId?: string; attemptNumber: number }): void;
   updateDispatchAttempt(key: string, input: {
     status: string;
     remoteRunId?: string;
+    /** Atomically attach a current accepted attempt to a cancelling logical run. */
+    attachCancellingRun?: boolean;
     executionIdentityJson?: string;
     executionIdentitySha256?: string;
     executionIdentitySource?: "peer_acceptance" | "peer_replay" | "registry_snapshot" | "legacy";
