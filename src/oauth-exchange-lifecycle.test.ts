@@ -57,8 +57,10 @@ async function main() {
   // K-REV-035B: the REAL server oauth config (loadConfig), so scope policy,
   // redirect-host allowlist, and TTLs match production wiring.
   const serverConfig = loadConfig({
+    KONTROL_CONFIG_DIR: stateDir,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_ALLOWED_ROOTS: stateDir,
+    KONTROL_OAUTH_OWNER_TOKEN: "krev-035b-oauth-owner-token-long-enough",
     KONTROL_OAUTH_ALLOWED_REDIRECT_HOSTS: "chatgpt.com,localhost,127.0.0.1",
     KONTROL_POLICY_MODE: "ask",
     KONTROL_ACP_ENABLED: "false",
