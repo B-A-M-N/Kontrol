@@ -79,10 +79,14 @@ console.log("F2: failed fresh install cleans only its own release dir");
 // Negative regression: missing environment file MUST still be rejected (K-REV-083).
 const missingEnvRoot = mkdtempSync(join(tmpdir(), "kontrol-fi-noenv-"));
 mkdirSync(join(missingEnvRoot, "config", "kontrol"), { recursive: true });
-writeFileSync(join(missingEnvRoot, "config", "kontrol", "config.json"), JSON.stringify({ authMode: "tunnel" }));
+mkdirSync(join(missingEnvRoot, "home"), { recursive: true });
+writeFileSync(
+  join(missingEnvRoot, "config", "kontrol", "config.json"),
+  JSON.stringify({ authMode: "tunnel", serviceComponents: [{ name: "tunnel", kind: "tunnel", command: ["tunnel-client", "run", "--profile", "p"] }] }),
+);
 const missingEnvRunner = `
 import { runServiceCommand } from "./src/service.js";
-const env = { ...process.env, XDG_CONFIG_HOME: ${JSON.stringify(join(missingEnvRoot, "config"))}, KONTROL_STATE_DIR: ${JSON.stringify(join(missingEnvRoot, "state"))}, KONTROL_TUNNEL_REVIEWER_SECRET: "fi-reviewer-secret-long-enough-123", KONTROL_POLICY_MODE: "allow" };
+const env = { ...process.env, HOME: ${JSON.stringify(join(missingEnvRoot, "home"))}, XDG_CONFIG_HOME: ${JSON.stringify(join(missingEnvRoot, "config"))}, XDG_DATA_HOME: ${JSON.stringify(join(missingEnvRoot, "data"))}, KONTROL_STATE_DIR: ${JSON.stringify(join(missingEnvRoot, "state"))}, KONTROL_TUNNEL_REVIEWER_SECRET: "fi-reviewer-secret-long-enough-123", KONTROL_POLICY_MODE: "allow" };
 const deps = { currentArtifactPath: () => ${JSON.stringify(join(root, "artifact"))}, requireSystemd: () => undefined,
   systemctl: () => { throw new Error("injected daemon-reload failure"); }, waitForReady: async () => undefined };
 await runServiceCommand(["install"], env, deps);
@@ -90,7 +94,7 @@ await runServiceCommand(["install"], env, deps);
 const missingEnvResult = spawnSync(process.execPath, ["--import", "tsx", "--eval", missingEnvRunner, "fi-noenv"], {
   cwd: process.cwd(),
   encoding: "utf8",
-  env: { ...isolatedEnv, ...(process.env.HOME ? { HOME: process.env.HOME } : {}) },
+  env: { ...isolatedEnv, HOME: join(missingEnvRoot, "home") },
 });
 assert.notEqual(missingEnvResult.status, 0, "install without environment file must fail");
 assert.match(
