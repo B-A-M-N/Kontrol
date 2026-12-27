@@ -800,6 +800,30 @@ export function evaluateProviderConfigReadiness(input: {
 }
 
 /**
+ * Resolve server-side provider configuration readiness from the active
+ * qualification window's verified preflight fingerprint and the live Hermes
+ * configuration fingerprint.
+ */
+export function inspectServerProviderConfigReadiness(
+  stateDir: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): ProviderConfigReadinessProjection {
+  const windowState = stateDir ? readQualificationWindowState(stateDir) : { status: "none" as const };
+  const expectedProviderConfigFingerprint = stateDir && windowState.status === "valid"
+    ? readVerifiedPreflightProviderFingerprint(
+        stateDir,
+        windowState.record.candidateBuildId,
+        windowState.record.candidateContentSha256,
+      )
+    : undefined;
+  const effectiveProviderConfigFingerprint = readEffectiveHermesProviderConfigFingerprint(env);
+  return evaluateProviderConfigReadiness({
+    expectedProviderConfigFingerprint,
+    effectiveProviderConfigFingerprint,
+  });
+}
+
+/**
  * K-REV-064: Compute the SHA-256 fingerprint of the live effective Hermes
  * provider config (`<HERMES_HOME>/config.yaml`) independently of stored
  * preflight evidence so config drift is detected immediately.

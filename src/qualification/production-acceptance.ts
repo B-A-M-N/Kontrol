@@ -15,6 +15,7 @@ import type { DatabaseHandle } from "../db/client.js";
 import { LATEST_SCHEMA_VERSION } from "../db/migrations.js";
 import { resolveActiveGeneration } from "../deployment/active-generation.js";
 import {
+  readEffectiveHermesProviderConfigFingerprint,
   readQualificationWindowState,
   transitionQualificationWindowOnAcceptance,
 } from "../deployment/qualification-window.js";
@@ -180,7 +181,8 @@ export function acceptProductionRelease(input: ProductionAcceptanceInput): Produ
     blockers.push("no authentic candidate-bound passing Hermes provider preflight for this build");
   }
 
-  // Recompute projection with providerConfigFingerprint bound into runtimeConfigFingerprint
+  // Recompute projection with providerConfigFingerprint and effective live
+  // provider fingerprint so provider readiness is reported alongside acceptance.
   const projection = projectLiveOperationalQualification({
     db: input.db,
     serverConfig: input.serverConfig,
@@ -190,6 +192,7 @@ export function acceptProductionRelease(input: ProductionAcceptanceInput): Produ
     workspaceAppBuildIdOverride: input.workspaceAppBuildIdOverride,
     toolSurfaceVersionOverride: input.toolSurfaceVersionOverride,
     providerConfigFingerprint: preflightPayload?.providerConfigFingerprint,
+    effectiveProviderConfigFingerprint: readEffectiveHermesProviderConfigFingerprint(input.env ?? process.env),
     query: input.query,
   });
 
