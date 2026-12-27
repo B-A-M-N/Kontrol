@@ -12,11 +12,16 @@ import {
   StaleSoakOwnerError,
   acquireSoakOwnership,
   atomicWriteJson,
+  createPortableExclusiveLockProvider,
   createSoakOwnerLease,
   defaultLeasePathForReport,
   defaultLockPathForReport,
+  getHostBootId,
+  getProcessStartToken,
   inspectOwnerLiveness,
   reconcileSoakOwnership,
+  resolveDefaultSoakLockProvider,
+  withSoakLock,
   writeOwnedSoakCheckpoint,
 } from "./soak-ownership.mjs";
 
@@ -271,6 +276,91 @@ try {
     assert.equal(winners.length, 1, `expected exactly 1 concurrent winner, got ${JSON.stringify(results)}`);
     assert.equal(refused.length, 3, `expected 3 concurrent refusals, got ${JSON.stringify(results)}`);
     console.log("soak-ownership.test: 4-way concurrent subprocess flock contention (K-REV-056) — ok");
+  }
+
+  // 7. CI-1: Platform lock-provider boundary + portable exclusive lock + non-Linux liveness.
+  {
+    // Linux MUST resolve to genuine kernel flock; non-Linux resolves to portable exclusive lock.
+    assert.equal(resolveDefaultSoakLockProvider({ platform: "linux" }).kind, "linux-kernel-flock");
+    assert.equal(resolveDefaultSoakLockProvider({ platform: "darwin" }).kind, "portable-exclusive-file");
+    assert.equal(resolveDefaultSoakLockProvider({ platform: "win32" }).kind, "portable-exclusive-file");
+
+    // Non-Linux boot ID and process start token must not falsely treat a live process as reused.
+    const darwinBoot = getHostBootId(() => { throw new Error("no /proc on darwin"); }, "darwin");
+    assert.match(darwinBoot, /^non-linux:/);
+    const darwinToken = getProcessStartToken(process.pid, () => { throw new Error("no /proc"); }, "darwin");
+    assert.equal(darwinToken, `non-linux-pid:${process.pid}`);
+    const darwinLease = createSoakOwnerLease(
+      { pid: process.pid, candidateBuildId: "cand-darwin", reportPath: join(tmp, "darwin-soak.json") },
+      { platform: "darwin", readFile: () => { throw new Error("no /proc"); } },
+    );
+    const darwinLiveness = inspectOwnerLiveness(darwinLease, {
+      platform: "darwin",
+      readFile: () => { throw new Error("no /proc"); },
+    });
+    assert.equal(darwinLiveness.alive, true, "live non-Linux process must be detected as alive");
+    assert.equal(darwinLiveness.pidReused, false);
+
+    // Portable exclusive lock: stale-owner recovery + bounded contention timeout.
+    const portable = createPortableExclusiveLockProvider({ platform: "darwin" });
+    const lockPath = join(tmp, "portable.owner.lock");
+    writeFileSync(lockPath, JSON.stringify({
+      lockId: "dead-lock-id",
+      pid: 9999999,
+      processStartToken: "non-linux-pid:9999999",
+      bootId: darwinBoot,
+      acquiredAt: new Date(Date.now() - 60_000).toISOString(),
+    }));
+    let reclaimedRan = false;
+    await withSoakLock(lockPath, () => {
+      reclaimedRan = true;
+    }, {
+      timeoutSeconds: 2,
+      lockProvider: portable,
+      deps: {
+        platform: "darwin",
+        kill: (pid) => {
+          if (pid === 9999999) {
+            const err = new Error("ESRCH");
+            err.code = "ESRCH";
+            throw err;
+          }
+          return true;
+        },
+      },
+    });
+    assert.equal(reclaimedRan, true, "portable lock must reclaim a stale dead-owner lock");
+
+    // Bounded contention: while held by a live owner, a second waiter with tiny timeout rejects.
+    await withSoakLock(lockPath, async () => {
+      await assert.rejects(
+        () => withSoakLock(lockPath, () => {}, {
+          timeoutSeconds: 0.15,
+          lockProvider: portable,
+          deps: { platform: "darwin" },
+        }),
+        /timed out acquiring/,
+        "portable lock must enforce exclusive acquisition and bounded contention",
+      );
+    }, { timeoutSeconds: 2, lockProvider: portable, deps: { platform: "darwin" } });
+
+    // Full ownership acquisition + checkpoint fencing using portable provider.
+    const pReport = join(tmp, "portable-fenced.json");
+    const pLeasePath = defaultLeasePathForReport(pReport);
+    const pLockPath = defaultLockPathForReport(pReport);
+    const pDeps = { platform: "darwin", lockProvider: portable };
+    const pLease = createSoakOwnerLease({ pid: process.pid, candidateBuildId: "cand-p", reportPath: pReport }, pDeps);
+    await acquireSoakOwnership({ reportPath: pReport, leasePath: pLeasePath, lockPath: pLockPath, lease: pLease }, pDeps);
+    await writeOwnedSoakCheckpoint({
+      reportPath: pReport,
+      leasePath: pLeasePath,
+      lockPath: pLockPath,
+      runId: pLease.runId,
+      report: { status: "running", iterations: 3 },
+      lease: { ...pLease, lastCompletedIteration: 3 },
+    }, pDeps);
+    assert.equal(JSON.parse(readFileSync(pReport, "utf8")).iterations, 3);
+    console.log("soak-ownership.test: platform lock boundary + portable lock + non-Linux liveness — ok");
   }
 
   console.log("soak-ownership.test.mjs: ALL CHECKS PASSED");
