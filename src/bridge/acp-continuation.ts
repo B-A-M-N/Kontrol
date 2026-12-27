@@ -6,6 +6,11 @@ import { hasConfirmedWorkerAttemptExit } from "../acp-registry.js";
 import { callRemoteAgent, probeAgent, selectHealthyAgent } from "../acp-gateway.js";
 import { deriveStableDispatchKey } from "./dispatch-identity.js";
 import { resolveBoundExecutionTarget } from "./execution-target.js";
+import {
+  preflightContinuationAffinity,
+  resolveOrRecoverExecutionBinding,
+  transitionBindingAfterCommittedHandoff,
+} from "./execution-affinity.js";
 import type { AgentCallResult } from "../acp-gateway.js";
 import { DEFAULT_CLAIM_LEASE_MS } from "../continuation.js";
 import type { Continuation } from "../continuation.js";
@@ -242,6 +247,21 @@ export async function defaultResume(
   try {
     const capabilityDenial = reviewedProxyCapabilityDenial(agent, workSession?.completionPolicy, workSession?.workflowMode);
     if (capabilityDenial) throw new Error(capabilityDenial);
+    let requiredExecutionAffinity: import("../review-thread/worker-execution-identity.js").RequiredWorkerExecutionAffinity | undefined;
+    if (!contextTransfer && agent) {
+      const binding = resolveOrRecoverExecutionBinding(config, continuation.sessionId, run?.runId);
+      if (binding) {
+        const preflight = preflightContinuationAffinity(
+          binding,
+          agent,
+          config.agentRegistry.getAgentAdapterMetadata?.(agent.id),
+        );
+        if (!preflight.ok) {
+          throw new Error(preflight.reason);
+        }
+        requiredExecutionAffinity = preflight.requiredAffinity;
+      }
+    }
     const result = await callRemoteAgent(
       { agentRegistry: config.agentRegistry, workspaces: config.workspaces, workSessions: config.workSessions, eventStore: config.eventStore, adapterSecret: config.adapterSecret },
       {
@@ -261,6 +281,7 @@ export async function defaultResume(
         task,
       }),
       continuationId: continuation.id,
+      ...(requiredExecutionAffinity ? { requiredExecutionAffinity } : {}),
       ...(contextTransfer ? { contextTransfer } : {}),
       ...checkoutLeaseMetadata(config, continuation.sessionId),
       mode: "async",
@@ -777,6 +798,13 @@ export async function dispatchAcpContinuation(
         if (transferId && handoff) {
           recordHandoffState(ctx.config, claimed.sessionId, handoff, "destination_ready");
           recordHandoffState(ctx.config, claimed.sessionId, handoff, "committed");
+          transitionBindingAfterCommittedHandoff(ctx.config, {
+            workSessionId: claimed.sessionId,
+            handoffTransferId: transferId,
+            dispatchIdempotencyKey: result.dispatchIdempotencyKey,
+            runId: result.runId ?? existingRun.runId,
+            attemptNumber: result.attemptNumber,
+          });
           // The immutable transfer packet carries the latest reviewer feedback
           // into the destination's fresh provider session. Mark that feedback
           // consumed only after destination acceptance is durably recorded, so

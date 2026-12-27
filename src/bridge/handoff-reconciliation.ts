@@ -6,6 +6,7 @@ import { hasConfirmedWorkerAttemptExit } from "../acp-registry.js";
 import { lookupPeerDispatch } from "../acp-gateway.js";
 import type { DispatchContext, HandoffEvent } from "./dispatch-context.js";
 import { handoffForRun, latestHandoff, markTransferredFeedbackConsumed, recordHandoffState } from "./dispatch-context.js";
+import { transitionBindingAfterCommittedHandoff } from "./execution-affinity.js";
 import type { Continuation } from "../continuation.js";
 
 const TERMINAL_OR_BLOCKED_SESSION_STATUSES = new Set([
@@ -278,6 +279,13 @@ function commitAtomicRecovery(
         const handoffPayload = handoffContext.handoff.payload as Record<string, unknown>;
         recordHandoffState(ctx.config, identity.workSessionId, handoffContext.handoff, "destination_ready");
         recordHandoffState(ctx.config, identity.workSessionId, handoffContext.handoff, "committed");
+        transitionBindingAfterCommittedHandoff(ctx.config, {
+          workSessionId: identity.workSessionId,
+          handoffTransferId: handoffContext.transferId,
+          dispatchIdempotencyKey: identity.dispatchIdempotencyKey,
+          runId: identity.runId,
+          attemptNumber: identity.attemptNumber,
+        });
         const latestTransferContext = ctx.config.eventStore.getLatestEventForSession(
           identity.workSessionId,
           "session.handoff.context",

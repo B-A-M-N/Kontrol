@@ -10,7 +10,15 @@ import {
 } from "../../acp-registry.js";
 import { createBoundedFileWriteGrant } from "../../bounded-file-write.mjs";
 import { createReadOnlyExecutionGrant } from "../../read-only-execution.mjs";
-import { canonicalizeExecutionIdentity } from "../../review-thread/worker-execution-identity.js";
+import {
+  canonicalizeExecutionIdentity,
+  compareWorkerExecutionAffinity,
+  parseExecutionIdentityJson,
+  serializeRequiredAffinityForWire,
+  validateLoopExecutionAffinity,
+  type RequiredWorkerExecutionAffinity,
+} from "../../review-thread/worker-execution-identity.js";
+import { requiresReviewerApproval } from "../../work-sessions/types.js";
 import { cancelRemoteRunById, type AgentCallResult, type GatewayConfig } from "./cancellation.js";
 import { AcpDispatchError, getAcpTimeout } from "./endpoint-policy.js";
 import { dispatchToPeer } from "./peer-client.js";
@@ -37,6 +45,8 @@ export async function callRemoteAgent(
     fireAndForget?: boolean;
     existingRunId?: string;
     continuationId?: string;
+    requiredExecutionAffinity?: RequiredWorkerExecutionAffinity;
+    requireLoopExecutionAffinity?: boolean;
     contextTransfer?: { id: string; sha256: string; packet: Record<string, unknown>; fresh: boolean };
     workspaceLeaseNonce?: string;
     workspaceLeaseExpiresAt?: string;
@@ -168,6 +178,9 @@ export async function callRemoteAgent(
       parent_run_id: run.runId,
       agent_id: params.agentId ?? run.agentId,
       continuation_id: params.continuationId,
+      ...(params.requiredExecutionAffinity
+        ? { required_execution_affinity: serializeRequiredAffinityForWire(params.requiredExecutionAffinity) }
+        : {}),
       ...(params.contextTransfer ? { context_transfer: params.contextTransfer } : {}),
       attempt_number: attemptNumber,
       workspace_lease_nonce: params.workspaceLeaseNonce,
@@ -262,6 +275,7 @@ export async function callRemoteAgent(
     }
     const acceptanceIdentity = dispatched.executionIdentityJson && dispatched.executionIdentitySha256
       ? {
+          identity: parseExecutionIdentityJson(dispatched.executionIdentityJson),
           identityJson: dispatched.executionIdentityJson,
           identitySha256: dispatched.executionIdentitySha256,
           source: "peer_acceptance" as const,
@@ -273,6 +287,73 @@ export async function callRemoteAgent(
           );
           return snap ? { ...snap, source: "registry_snapshot" as const } : undefined;
         })();
+
+    // Post-acceptance safety backstop: if a required loop execution affinity was
+    // specified, verify the peer's returned identity matches BEFORE accepting.
+    if (params.requiredExecutionAffinity) {
+      const cmp = compareWorkerExecutionAffinity(params.requiredExecutionAffinity, acceptanceIdentity?.identity);
+      if (!cmp.ok) {
+        config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, {
+          status: "failed",
+          remoteRunId,
+          executionIdentityJson: acceptanceIdentity?.identityJson,
+          executionIdentitySha256: acceptanceIdentity?.identitySha256,
+          executionIdentitySource: acceptanceIdentity?.source,
+        });
+        if (params.workSessionId) {
+          config.eventStore?.appendEvent({
+            type: "worker.execution_affinity_mismatch",
+            sessionId: params.workSessionId,
+            payload: {
+              runId: run.runId,
+              attemptNumber,
+              dispatchIdempotencyKey,
+              remoteRunId,
+              requiredAffinitySha256: params.requiredExecutionAffinity.affinitySha256,
+              reason: cmp.reason,
+              mismatches: cmp.mismatches,
+            },
+          });
+        }
+        try {
+          await cancelRemoteRunById(params.agentUrl, config.adapterSecret, remoteRunId);
+        } catch { /* best-effort cancel of mismatched attempt */ }
+        throw new AcpDispatchError(`Worker execution affinity mismatch: ${cmp.reason}`, "rejected", dispatched.status);
+      }
+    }
+
+    // Establish durable work-session execution affinity on the first accepted
+    // dispatch of a session when the adapter attests an execution identity (or
+    // when strict loop affinity is explicitly required).
+    if (!params.existingRunId && !params.continuationId && params.workSessionId) {
+      const ws = config.workSessions.get(params.workSessionId);
+      const isReviewedSession = Boolean(ws && requiresReviewerApproval(ws.completionPolicy));
+      const loopCheck = validateLoopExecutionAffinity(acceptanceIdentity?.identity, acceptanceIdentity?.source);
+      if (loopCheck.ok && acceptanceIdentity?.identity) {
+        const bindRes = config.workSessions.bindInitialExecutionAffinity?.({
+          workSessionId: params.workSessionId,
+          identity: acceptanceIdentity.identity,
+          sourceRunId: run.runId,
+          sourceAttemptNumber: attemptNumber,
+          sourceDispatchIdempotencyKey: dispatchIdempotencyKey,
+        });
+        if (bindRes && !bindRes.ok) {
+          throw new AcpDispatchError(bindRes.reason, "rejected", dispatched.status);
+        }
+      } else if (
+        params.requireLoopExecutionAffinity
+        || (isReviewedSession && acceptanceIdentity?.source === "peer_acceptance")
+      ) {
+        try {
+          await cancelRemoteRunById(params.agentUrl, config.adapterSecret, remoteRunId);
+        } catch { /* best-effort cancel */ }
+        throw new AcpDispatchError(
+          loopCheck.ok ? "Failed to bind initial execution affinity." : loopCheck.reason,
+          "rejected",
+          dispatched.status,
+        );
+      }
+    }
     const effectiveAgentId = params.agentId ?? run.agentId;
     const acceptedDispatchIdentity = {
       runId: run.runId,

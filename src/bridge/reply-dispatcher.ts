@@ -3,6 +3,7 @@ import type { DispatchOutboxEvent, OutboxClaim } from "../dispatch-outbox.js";
 import { lookupPeerDispatch } from "../acp-gateway.js";
 import type { BridgeConfig } from "./context.js";
 import { resolveBoundExecutionTarget } from "./execution-target.js";
+import { preflightContinuationAffinity, resolveOrRecoverExecutionBinding } from "./execution-affinity.js";
 import { acquireCheckoutModifyLease, checkoutLeaseMetadata, reviewedProxyCapabilityDenial } from "./shared.js";
 
 export interface ReplyDispatcher {
@@ -346,6 +347,30 @@ export function createReplyDispatcher(config: BridgeConfig): ReplyDispatcher {
     if (!session || reviewedProxyCapabilityDenial(agent, session.completionPolicy, session.workflowMode)) {
       return { status: "failed" };
     }
+    const binding = resolveOrRecoverExecutionBinding(config, reply.workSessionId, run.runId);
+    let requiredExecutionAffinity: import("../review-thread/worker-execution-identity.js").RequiredWorkerExecutionAffinity | undefined;
+    if (binding) {
+      const preflight = preflightContinuationAffinity(
+        binding,
+        agent,
+        config.agentRegistry.getAgentAdapterMetadata?.(agent.id),
+      );
+      if (!preflight.ok) {
+        config.eventStore.appendEvent({
+          type: "worker.execution_affinity_mismatch",
+          sessionId: reply.workSessionId,
+          payload: {
+            replyId: reply.id,
+            replyRevision: reply.replyRevision,
+            runId: run.runId,
+            reason: preflight.reason,
+          },
+        });
+        return { status: "failed" };
+      }
+      requiredExecutionAffinity = preflight.requiredAffinity;
+    }
+    const stableReplyContinuationId = `reply-cont:${reply.id}:rev:${reply.replyRevision}`;
     const previousLease = config.workSessions.getWorkspaceLeaseForSession(reply.workSessionId);
     const activePreviousLease = previousLease && Date.parse(previousLease.expiresAt) > Date.now() ? previousLease : undefined;
     const leaseConflict = await acquireCheckoutModifyLease(config, session.workspaceSessionId, reply.workSessionId, { takeover: true });
@@ -375,6 +400,8 @@ export function createReplyDispatcher(config: BridgeConfig): ReplyDispatcher {
           workspaceSessionId: session.workspaceSessionId,
           workSessionId: reply.workSessionId,
           existingRunId: run.runId,
+          continuationId: stableReplyContinuationId,
+          ...(requiredExecutionAffinity ? { requiredExecutionAffinity } : {}),
           dispatchIdempotencyKey,
           ...checkoutLeaseMetadata(config, reply.workSessionId),
           mode: "async",
