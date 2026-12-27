@@ -44,7 +44,7 @@ import { workSessionInstructions } from "./bridge/shared.js";
 {
   const argument = { work_session_id: "session", workspace_id: "workspace", submittedBy: "acp", title: "fixture" };
   let status: WorkSessionStatus = "in_progress";
-  const get = () => ({ id: "session", workspaceSessionId: "workspace", status, completionPolicy: "agent_completion" }) as WorkSession;
+  const get = () => ({ id: "session", workspaceSessionId: "workspace", status, completionPolicy: "agent_completion", workflowMode: "direct" }) as WorkSession;
   let resolutions = 0;
   let leases = 0;
   const support = makeRunSupport({
