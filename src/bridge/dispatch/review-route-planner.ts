@@ -132,6 +132,18 @@ export async function prepareReviewRoute(
   | { ok: true; plan?: PreparedReviewRoutePlan }
   | { ok: false; code: string; message: string }
 > {
+  // The dispatch route materializer cannot persist an independent unattended
+  // activation requirement across route replacement yet. Reject explicitly
+  // rather than silently degrading a requested mode to a different transport.
+  const activation = input.review?.requiredActivationMode;
+  if (activation && activation !== "interactive" && activation !== "notification_only") {
+    return { ok: false, code: "activation_contract_not_supported",
+      message: `Explicit "${activation}" activation is not a durable dispatch contract on this tool; use the supported reviewer route configuration workflow instead.` };
+  }
+  if (activation === "interactive" && input.review?.transport &&
+      !["mcp_app", "native_cdp"].includes(input.review.transport)) {
+    return { ok: false, code: "transport_activation_mismatch", message: "Interactive activation requires an interactive reviewer transport." };
+  }
   const operatorPrincipalId = livePrincipalId(config) ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`;
   const ownerContextId = reviewOwnerContextId(config);
 
@@ -194,6 +206,9 @@ export async function prepareReviewRoute(
   }
 
   const requestedTransport = input.review?.transport;
+  if (input.review?.enrollmentId && !isExternalReviewerTransport(requestedTransport)) {
+    return { ok: false, code: "external_transport_required", message: "enrollmentId requires an explicit compatible external reviewer transport." };
+  }
   const maxRounds = input.review?.maxRounds ?? resolveDefaultMaxRounds("review_loop");
 
   if (isExternalReviewerTransport(requestedTransport)) {

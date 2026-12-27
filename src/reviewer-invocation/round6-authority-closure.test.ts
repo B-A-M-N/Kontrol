@@ -194,7 +194,7 @@ try {
     KONTROL_ALLOWED_ROOTS: repoDir,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "r6-rev-secret",
-    KONTROL_OAUTH_OWNER_TOKEN: "r6-owner-token",
+    KONTROL_OAUTH_OWNER_TOKEN: "r6-owner-token-fixture",
   });
   const db = openDatabase(stateDir);
   const workspaces = new WorkspaceRegistry(config, new SqliteWorkspaceStore(db));

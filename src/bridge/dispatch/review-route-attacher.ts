@@ -70,6 +70,9 @@ export async function attachReviewRoute(
     return {
       reviewRouteId: liveRoute.id,
       reviewDeliveryTransport: liveRoute.deliveryTransport,
+      reviewerTransport: liveRoute.reviewerTransport,
+      reviewInvocationMode: liveRoute.invocationMode,
+      reviewEnrollmentId: liveRoute.enrollmentId,
       reviewSettlementMode: liveRoute.settlementMode,
       ...(liveRoute.expectedReturnPathPrincipalId ? { reviewReturnPathPrincipalId: liveRoute.expectedReturnPathPrincipalId } : {}),
       ...(liveRoute.expectedConnectorIdentity ? { reviewConnectorIdentity: liveRoute.expectedConnectorIdentity } : {}),

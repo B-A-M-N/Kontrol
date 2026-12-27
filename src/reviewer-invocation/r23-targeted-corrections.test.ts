@@ -112,6 +112,7 @@ async function setupTargetedRetryHarness(
   mkdirSync(stateDir, { recursive: true });
   const db = openDatabase(stateDir);
   const cfg = loadConfig({
+    KONTROL_OAUTH_OWNER_TOKEN: "synthetic-r23-targeted-corrections-owner",
     KONTROL_ALLOWED_ROOTS: stateDir,
     KONTROL_POLICY_MODE: "allow",
     KONTROL_STATE_DIR: stateDir,

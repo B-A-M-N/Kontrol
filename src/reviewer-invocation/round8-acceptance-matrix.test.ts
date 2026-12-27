@@ -137,7 +137,7 @@ try {
     KONTROL_ALLOWED_ROOTS: tmpRoot,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "r8-rev-secret",
-    KONTROL_OAUTH_OWNER_TOKEN: "r8-owner-token",
+    KONTROL_OAUTH_OWNER_TOKEN: "r8-owner-token-fixture",
     KONTROL_WEBUI_EXTRA_PROTECTED_PATHS: extraProtectedPaths.join(","),
   });
   const db = openDatabase(stateDir);

@@ -43,6 +43,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
           expectedConnectorIdentity: z.string().min(1).optional(),
           maxRounds: z.number().int().min(1).max(10).optional(),
           pinnedTargetId: z.string().min(1).optional(),
+          requiredActivationMode: z.enum(["direct_execution", "event_wake", "scheduled_pickup", "interactive", "notification_only"]).optional(),
         }).optional().describe("Optional closed-loop review transport contract. Supports native_cdp (automated WebUI browser), mcp_app (interactive current human conversation), external reviewer transports (scheduled_pull, mcp_events, https_webhook, email_relay with enrollmentId), or manual."),
         missionContract: supervisedMissionOptionsSchema.extend({
           objective: z.string(),
@@ -54,7 +55,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
       outputSchema: {
         runId: z.string().optional(),
         remoteRunId: z.string().optional(),
-        workSessionId: z.string(),
+        workSessionId: z.string().optional(),
         workspaceSessionId: z.string(),
         status: z.string(),
         output: z.string().optional(),
@@ -107,7 +108,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         if (dispatchIntent === "optional_assist") {
           return {
             content: [{ type: "text" as const, text: result.text ?? result.reason ?? "No healthy agent available." }],
-            structuredContent: { status: "unavailable", retryable: false, fallback: "direct_workspace", reason: result.reason },
+            structuredContent: { status: "unavailable", workspaceSessionId: result.workspaceSessionId, retryable: false, fallback: "direct_workspace", reason: result.reason },
           };
         }
         return { content: [{ type: "text" as const, text: result.text ?? result.reason ?? "No healthy agent available." }], isError: true };

@@ -24,9 +24,10 @@ import type { SupervisorRuns } from "../supervisor-runs.js";
 import type { WorkSessionManager } from "../work-sessions.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
 import type { McpQualificationEvidenceJournal } from "../server/mcp-qualification-evidence.js";
-import { checkoutLeaseMetadata, compactMissionPacket, workSessionInstructions } from "./shared.js";
+import { checkoutLeaseMetadata, compactMissionPacket, reviewedProxyCapabilityDenial, workSessionInstructions } from "./shared.js";
 import type { LiveWaiterRegistry } from "./shared.js";
 import { createHash } from "node:crypto";
+import { workSessionDispatchBlockReason } from "../work-sessions/types.js";
 import { createPacketBuilder } from "../supervisor/packet.js";
 export {
   criterionUpdateSchema,
@@ -190,6 +191,7 @@ export async function dispatchAgentTask(
     workspaceSessionId: string;
     workSessionId: string;
     agentName?: string;
+    expectedAgentId?: string;
     completionPolicy?: "agent_completion" | "reviewer_approval_required" | "webui_approval_required";
     appendSessionInstructions?: boolean;
     clientMutationId?: string;
@@ -208,9 +210,17 @@ export async function dispatchAgentTask(
     }
     const selectedAgentName = selection.agent.name;
     const wsId = input.workSessionId;
+    const session = config.workSessions.get(wsId);
+    if (input.expectedAgentId && selection.agent.id !== input.expectedAgentId) {
+      throw new Error("The selected worker registration changed after mission preflight; reconcile before dispatch.");
+    }
+    const blocked = session ? workSessionDispatchBlockReason(session.status) : "Work session no longer exists.";
+    if (blocked) throw new Error(blocked);
+    const capabilityDenial = reviewedProxyCapabilityDenial(selection.agent, session?.completionPolicy, session?.workflowMode);
+    if (capabilityDenial) throw new Error(capabilityDenial);
     const task = input.appendSessionInstructions === false
       ? input.task
-      : `${input.task}\n\n${workSessionInstructions(wsId, selection.agent, { task: input.task })}`;
+      : `${input.task}\n\n${workSessionInstructions(wsId, selection.agent, { task: input.task, taskKind: session?.taskKind, taskContract: session?.taskContract, completionPolicy: session?.completionPolicy })}`;
     const result = await callRemoteAgent(
       {
         agentRegistry: config.agentRegistry,

@@ -91,6 +91,7 @@ try {
   writeFileSync(join(fsDir, "notes.txt"), "hello filesystem snapshot\n");
 
   const config = loadConfig({
+    KONTROL_OAUTH_OWNER_TOKEN: "synthetic-workflow-atomicity-and-recovery-owner",
     KONTROL_ALLOWED_ROOTS: `${repoDir},${fsDir}`,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "test-reviewer-secret",

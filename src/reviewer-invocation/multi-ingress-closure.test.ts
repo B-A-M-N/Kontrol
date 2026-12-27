@@ -134,6 +134,7 @@ test("K-WAKE-MI-002 & K-WAKE-MI-006: multi-enrollment selection for trusted oper
   const db = openDatabase(stateDir);
   try {
     const cfg = loadConfig({
+      KONTROL_OAUTH_OWNER_TOKEN: "synthetic-multi-ingress-closure-owner",
       KONTROL_STATE_DIR: stateDir,
       KONTROL_ALLOWED_ROOTS: wsDir,
       KONTROL_TUNNEL_REVIEWER_SECRET: "test-mi002-tunnel-secret-0123456789abcdef",

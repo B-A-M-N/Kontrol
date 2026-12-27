@@ -1,64 +1,85 @@
+import { planDispatchMission, dispatchQualificationGate, guardedRouteConflict, pinDispatchBaseline, verifyInitialDispatchSnapshot, assertInitialDispatchBoundary, pinReviewAuthority } from "./preflight.js";
+import { createLeasedMissionState } from "../../mission-control/leased-state.js";
+import { attachMissionSupervisorTransport } from "../../mission-control/supervisor-transport.js";
 /**
  * Durable dispatch execution coordinator (R-007): composes target resolution,
  * review-route & mission preflight, session admission, lease acquisition,
  * replay/reconciliation, and ACP launch.
  */
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { callRemoteAgent } from "../../acp-gateway.js";
-import { checkQualificationWindowDispatchAdmission } from "../../deployment/qualification-window.js";
-import { requiresReviewerApproval } from "../../work-sessions/types.js";
+import { requiresReviewerApproval, workSessionDispatchBlockReason } from "../../work-sessions/types.js";
 import type { BridgeConfig } from "../context.js";
 import { deriveStableDispatchKey } from "../dispatch-identity.js";
 import {
   acquireCheckoutModifyLease,
-  captureMissionBaseline,
   checkoutLeaseMetadata,
   renderMissionPrompt,
-  supportsProxyReviewBarrier,
+  requireWorkSessionRead,
+  requireWorkSessionMutation,
+  reviewedProxyCapabilityDenial,
   usesProxyManagedTransport,
   workSessionInstructions,
 } from "../shared.js";
 import {
   canonicalIntentFingerprint,
+  resolveDispatchPolicy,
   type DurableDispatchInput,
   type DurableDispatchResult,
 } from "./intent.js";
 import {
   createRollbackHandler,
-  dispatchToPullParticipant,
   reconcileDispatchException,
   resolveReplayResult,
+  recoverInitialReservation, recordInitialDispatchReceipt, recordInitialNonStart,
   type SupervisorRunLike,
 } from "./reservation-reconciler.js";
+import { attachReviewRoute } from "./review-route-attacher.js";
 import { prepareReviewRoute } from "./review-route-planner.js";
-import { admitWorkSessionForDispatch } from "./session-admission.js";
+import { admitWorkSessionForDispatch, boundSessionInitialDispatchKey, initialDispatchReservationKey } from "./session-admission.js";
 import { resolveDispatchTarget } from "./transport-resolution.js";
 
 export async function dispatchToRegisteredAgent(
   config: BridgeConfig,
   input: DurableDispatchInput,
 ): Promise<DurableDispatchResult> {
-  const { task, workspaceSessionId, agentName, participantId } = input;
-
-  const windowAdmission = checkQualificationWindowDispatchAdmission({
-    stateDir: config.serverConfig?.stateDir,
-    db: config.db,
-    serverConfig: config.serverConfig,
-    buildMetaPath: join(dirname(fileURLToPath(import.meta.url)), "..", "..", "build-meta.json"),
-    qualificationKind: input.qualificationKind,
-    isAutonomous: false,
+  const { task, workspaceSessionId, agentName } = input;
+  const blockedWindow = dispatchQualificationGate(config, input);
+  if (blockedWindow) return blockedWindow;
+  const existing = input.workSessionId ? config.workSessions.get(input.workSessionId) : undefined;
+  if (input.workSessionId) {
+    const denied = requireWorkSessionRead(config, input.workSessionId);
+    if (denied || !existing || existing.workspaceSessionId !== workspaceSessionId) {
+      const text = denied?.content?.[0]?.text ?? "The work session does not belong to this workspace.";
+      return { status: "failed", workspaceSessionId, error: text, isError: true, text };
+    }
+  }
+  const policy = resolveDispatchPolicy(input, existing);
+  if (!policy.ok) {
+    return { status: "failed", workspaceSessionId, error: policy.message, isError: true, text: policy.message };
+  }
+  const { completionPolicy: effectiveCompletionPolicy, workflowMode: effectiveWorkflowMode } = policy;
+  // This digest describes only immutable caller intent. An accepted reservation
+  // is inspected before target selection, checkout capture, or lease takeover.
+  const callerIntent = canonicalIntentFingerprint({
+    task, agentName: input.agentName,
+    completionPolicy: effectiveCompletionPolicy, workflowMode: effectiveWorkflowMode,
+    taskKind: input.taskKind, review: input.review,
+    mission: input.mission ? { ...input.mission, decisionMode: input.mission.decisionMode
+      ?? config.serverConfig?.supervisorDecisionMode ?? "deterministic" } : undefined,
   });
-  if (!windowAdmission.allowed) {
-    const text = windowAdmission.reason ?? "Dispatch is blocked by the active qualification window.";
-    return { status: "failed", workspaceSessionId, error: text, isError: true, text };
+  const routeConflict = guardedRouteConflict(config, input, callerIntent.intent.review);
+  if (routeConflict) return routeConflict;
+  const earlyKey = input.workSessionId ? boundSessionInitialDispatchKey(workspaceSessionId, input.workSessionId)
+    : input.clientMutationId ? initialDispatchReservationKey(config, workspaceSessionId, input.clientMutationId) : undefined;
+  if (earlyKey) {
+    const key = earlyKey;
+    const recorded = config.agentRegistry.getInitialDispatchReservation(key);
+    if (recorded) {
+      return recoverInitialReservation(config, workspaceSessionId, recorded, callerIntent.intentFingerprint);
+    }
   }
 
-  const target = await resolveDispatchTarget(config, {
-    workspaceSessionId,
-    agentName,
-    participantId,
-  });
+  const target = await resolveDispatchTarget(config, { agentName });
   if (!target.ok) {
     if (input.dispatchIntent === "optional_assist") {
       return {
@@ -73,35 +94,17 @@ export async function dispatchToRegisteredAgent(
     return { status: "unavailable", workspaceSessionId, reason: target.reason, isError: true, text: target.reason };
   }
 
-  if (target.mode === "participant_pull") {
-    return dispatchToPullParticipant(config, input, target.participant);
-  }
-
   const peer = target.peer;
   const selectedAgentName = peer.name;
+  const metadataIdentity = JSON.stringify(config.agentRegistry.getAgentAdapterMetadata?.(peer.id));
 
-  const effectiveCompletionPolicy = input.mission
-    ? "reviewer_approval_required"
-    : input.completionPolicy ?? "reviewer_approval_required";
-  const effectiveWorkflowMode: "direct" | "kontrol_enforced" | undefined =
-    input.workflowMode
-    ?? input.mission?.workflowMode
-    ?? (requiresReviewerApproval(effectiveCompletionPolicy) ? "kontrol_enforced" : undefined);
-
-  if (
-    effectiveWorkflowMode === "kontrol_enforced"
-    && requiresReviewerApproval(effectiveCompletionPolicy)
-    && usesProxyManagedTransport(peer)
-    && !supportsProxyReviewBarrier(peer)
-  ) {
-    const text = `Selected proxy adapter "${peer.name}" advertises native-acp without review-barrier capability; refusing kontrol_enforced reviewed dispatch.`;
-    return { status: "failed", workspaceSessionId, error: text, isError: true, text };
-  }
+  const capabilityDenial = reviewedProxyCapabilityDenial(peer, effectiveCompletionPolicy, effectiveWorkflowMode);
+  if (capabilityDenial) return { status: "failed", workspaceSessionId, error: capabilityDenial, isError: true, text: capabilityDenial };
 
   const reviewRouteRequired =
     !input.mission
     && requiresReviewerApproval(effectiveCompletionPolicy)
-    && effectiveWorkflowMode === "kontrol_enforced";
+    && (effectiveWorkflowMode === "kontrol_enforced" || usesProxyManagedTransport(peer));
   const preparedReviewRoute = await prepareReviewRoute(config, {
     workspaceSessionId,
     existingWorkSessionId: input.workSessionId,
@@ -119,28 +122,14 @@ export async function dispatchToRegisteredAgent(
   }
   const reviewRoutePlan = preparedReviewRoute.plan;
 
-  if (input.mission) {
-    const criteria = (input.mission.acceptanceCriteria as Array<{ priority?: string }> | undefined) ?? [];
-    if (criteria.filter((c) => (c.priority ?? "required") === "required").length === 0) {
-      const text = "Mission contract requires at least one required acceptance criterion.";
-      return { status: "failed", workspaceSessionId, error: text, isError: true, text };
-    }
-    if (!config.missionLedger) {
-      const text = "Mission contract supplied, but mission ledger is unavailable.";
-      return { status: "failed", workspaceSessionId, error: text, isError: true, text };
-    }
+  let missionPlan: Awaited<ReturnType<typeof planDispatchMission>>;
+  try {
+    missionPlan = await planDispatchMission(config, input);
+  } catch (error) {
+    const text = error instanceof Error ? error.message : String(error);
+    return { status: "failed", workspaceSessionId, error: text, isError: true, text };
   }
-
-  let missionBaseline: Awaited<ReturnType<typeof captureMissionBaseline>> | undefined;
-  if (input.mission && config.missionLedger) {
-    try {
-      missionBaseline = await captureMissionBaseline(config, workspaceSessionId);
-    } catch (error) {
-      const text = `Cannot dispatch a supervised mission without a durable workspace baseline: ${error instanceof Error ? error.message : String(error)}`;
-      return { status: "failed", workspaceSessionId, error: text, isError: true, text };
-    }
-  }
-
+  const { plannedMission, missionBaseline, supervisorTransport, supervisorTransportPorts } = missionPlan;
   const { canonicalIntent, intentFingerprint } = canonicalIntentFingerprint({
     task,
     agentName: input.agentName,
@@ -148,7 +137,7 @@ export async function dispatchToRegisteredAgent(
     workflowMode: effectiveWorkflowMode,
     taskKind: input.taskKind,
     review: input.review,
-    mission: input.mission,
+    mission: plannedMission,
     missionBaseline,
   });
 
@@ -157,42 +146,16 @@ export async function dispatchToRegisteredAgent(
     workspaceSessionId,
     effectiveCompletionPolicy,
     effectiveWorkflowMode,
-    intentFingerprint,
-    reviewRoutePlan,
+    intentFingerprint: earlyKey ? callerIntent.intentFingerprint : intentFingerprint,
   });
   if (!admitted.ok) return admitted.result;
-  const { workSessionId: wsId, createdSessionForDispatch, attachedReviewRoute } = admitted;
-
-  const previousLease = !createdSessionForDispatch ? config.workSessions.getWorkspaceLeaseForSession(wsId) : undefined;
-  const activePreviousLease =
-    previousLease && Date.parse(previousLease.expiresAt) > Date.now() ? previousLease : undefined;
-  const leaseError = await acquireCheckoutModifyLease(config, workspaceSessionId, wsId, {
-    takeover: !createdSessionForDispatch,
-  });
-  if (leaseError) {
-    if (createdSessionForDispatch) config.workSessions.updateStatus(wsId, "cancelled");
-    const text = (leaseError.content?.[0]?.text as string) ?? "Workspace lease conflict.";
-    return { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text };
+  const { workSessionId: wsId, createdSessionForDispatch } = admitted;
+  if (admitted.adoptedViaReservation) {
+    return recoverInitialReservation(config, workspaceSessionId,
+      { workSessionId: wsId, taskFingerprint: callerIntent.intentFingerprint }, callerIntent.intentFingerprint);
   }
-
-  // K-O28-007: Pin the exact pre-dispatch working-tree snapshot for this work
-  // session AFTER acquiring the workspace mutation lease and BEFORE launching
-  // the worker so pre-existing unrelated workspace changes are preserved and
-  // never falsely attributed to the worker's submission diff.
-  if (createdSessionForDispatch && config.reviewCheckpoints?.captureWorkSessionBaseline) {
-    try {
-      const ws = config.workspaces.getWorkspace(workspaceSessionId);
-      await config.reviewCheckpoints.captureWorkSessionBaseline({
-        workspaceId: workspaceSessionId,
-        root: ws.root,
-        workSessionId: wsId,
-      });
-    } catch {
-      // Non-fatal fallback only when checkpoint backend is unavailable on a
-      // non-capturable root; mission paths already enforce durable baseline above.
-    }
-  }
-  const dispatchLease = config.workSessions.getWorkspaceLeaseForSession(wsId);
+  let attachedReviewRoute: Awaited<ReturnType<typeof attachReviewRoute>>;
+  let pinnedReviewRoute: ReturnType<typeof pinReviewAuthority> | undefined;
   const runBeforeDispatch = config.agentRegistry.getRunByWorkSessionId(wsId);
   const priorAttemptKey = runBeforeDispatch
     ? config.agentRegistry.getLatestDispatchAttemptForRun(runBeforeDispatch.runId)?.dispatchIdempotencyKey
@@ -205,7 +168,7 @@ export async function dispatchToRegisteredAgent(
     feedbackEpoch: wsForIdentity?.reviewEpoch ?? 0,
     latestFeedbackId: wsForIdentity?.latestFeedback?.id,
     agentId: peer.id,
-    task: `${canonicalIntent}\n\n${workSessionInstructions(wsId, peer, { task, taskKind: wsForIdentity?.taskKind, taskContract: wsForIdentity?.taskContract, auditCoverage: wsForIdentity?.auditCoverage })}`,
+    task: `${canonicalIntent}\n\n${workSessionInstructions(wsId, peer, { task, taskKind: wsForIdentity?.taskKind, taskContract: wsForIdentity?.taskContract, auditCoverage: wsForIdentity?.auditCoverage, completionPolicy: effectiveCompletionPolicy })}`,
   });
   const replayResult = resolveReplayResult(config, {
     stableDispatchKey,
@@ -216,6 +179,29 @@ export async function dispatchToRegisteredAgent(
   });
   if (replayResult) return replayResult;
 
+  const previousLease = !createdSessionForDispatch ? config.workSessions.getWorkspaceLeaseForSession(wsId) : undefined;
+  const activePreviousLease =
+    previousLease && Date.parse(previousLease.expiresAt) > Date.now() ? previousLease : undefined;
+  const leaseError = await acquireCheckoutModifyLease(config, workspaceSessionId, wsId, {
+    takeover: !createdSessionForDispatch,
+    validateBeforeAcquire: () => {
+      const current = config.workSessions.get(wsId);
+      if (!current || current.workspaceSessionId !== workspaceSessionId) return "Dispatch session is no longer bound to this workspace.";
+      const denied = requireWorkSessionMutation(config, wsId);
+      return denied?.content?.[0]?.text ?? workSessionDispatchBlockReason(current.status) ?? null;
+    },
+  });
+  if (leaseError) {
+    const current = config.workSessions.get(wsId);
+    if (createdSessionForDispatch && current && !workSessionDispatchBlockReason(current.status)) {
+      config.workSessions.updateStatus(wsId, "cancelled");
+    }
+    const text = (leaseError.content?.[0]?.text as string) ?? "Workspace lease conflict.";
+    if (!runBeforeDispatch) recordInitialNonStart(config, wsId, stableDispatchKey, text);
+    return { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text };
+  }
+
+  const dispatchLease = config.workSessions.getWorkspaceLeaseForSession(wsId);
   let supervisorRun: SupervisorRunLike | undefined;
   const rollbackDispatch = createRollbackHandler(config, {
     workSessionId: wsId,
@@ -225,39 +211,54 @@ export async function dispatchToRegisteredAgent(
     getSupervisorRun: () => supervisorRun,
   });
 
+  let gatewayEntered = false;
   try {
+    const current = config.workSessions.get(wsId);
+    const dispatchBlock = current ? workSessionDispatchBlockReason(current.status) : "Work session no longer exists.";
+    if (dispatchBlock) throw new Error(dispatchBlock);
+    if (reviewRoutePlan) {
+      attachedReviewRoute = await attachReviewRoute(config, wsId, reviewRoutePlan);
+      const route = config.reviewRoutes?.getRouteBySession(wsId);
+      if (!route || route.status !== "active") throw new Error("Review route is not active after attachment.");
+      pinnedReviewRoute = pinReviewAuthority(config, route);
+      const afterAttach = config.workSessions.get(wsId);
+      const routeBlock = afterAttach ? workSessionDispatchBlockReason(afterAttach.status) : "Work session no longer exists.";
+      if (routeBlock) throw new Error(routeBlock);
+    }
+    const dispatchSnapshot = !runBeforeDispatch ? await pinDispatchBaseline(config, {
+      workspaceSessionId, workSessionId: wsId, missionBaseline, reviewed: requiresReviewerApproval(effectiveCompletionPolicy),
+    }) : undefined;
+    const beforeWorker = config.workSessions.get(wsId);
+    const beforeWorkerBlock = beforeWorker ? workSessionDispatchBlockReason(beforeWorker.status) : "Work session no longer exists.";
+    if (beforeWorkerBlock) throw new Error(beforeWorkerBlock);
     let dispatchTask = task;
-    if (input.mission && config.missionLedger) {
-      const mission = config.missionLedger.createMission({
-        workSessionId: wsId,
-        workspaceSessionId,
-        objective: input.mission.objective,
-        desiredOutcome: input.mission.desiredOutcome,
-        constraints: input.mission.constraints,
-        nonGoals: input.mission.nonGoals,
-        acceptanceCriteria: input.mission.acceptanceCriteria,
-        supervisorInstructions: input.mission.supervisorInstructions,
-        maxCorrectionRounds: input.mission.maxCorrectionRounds,
-        finalVerification: input.mission.finalVerification,
-        reviewCoverage: input.mission.reviewCoverage,
-        completionClaim: input.mission.completionClaim,
-        outcomeEvidence: input.mission.outcomeEvidence,
-        outcomeExpectedBehavior: input.mission.outcomeExpectedBehavior,
-        ...missionBaseline!,
+    if (plannedMission && config.missionLedger && missionBaseline) {
+      createLeasedMissionState({
+        ...plannedMission, workSessionId: wsId, workspaceSessionId, baseline: missionBaseline, fallbackWorkOrder: task,
+      }, { missionLedger: config.missionLedger, supervisorRuns: config.supervisorRuns }, {
+        supervisor: (value) => { supervisorRun = value; },
       });
-      supervisorRun = config.supervisorRuns?.create({
-        missionId: mission.id,
-        workSessionId: wsId,
-        workspaceSessionId,
-        autonomyMode: input.mission.autonomyMode,
-        approvalMode: input.mission.approvalMode,
-        decisionMode: input.mission.decisionMode ?? config.serverConfig?.supervisorDecisionMode,
-        maxWallTimeMs: input.mission.maxWallTimeMinutes ? input.mission.maxWallTimeMinutes * 60_000 : undefined,
-      });
-      config.missionLedger.createWorkOrder(mission.id, wsId, input.mission.workOrder ?? { objectiveForThisTurn: task });
+      if (supervisorTransport) {
+        await attachMissionSupervisorTransport(wsId, supervisorTransport, plannedMission?.webuiSettlementMode, supervisorTransportPorts);
+        const route = config.reviewRoutes?.getRouteBySession(wsId);
+        if (!route || route.status !== "active") throw new Error("Supervisor review route is not active after attachment.");
+        pinnedReviewRoute = pinReviewAuthority(config, route);
+        attachedReviewRoute = { reviewRouteId: route.id, reviewDeliveryTransport: route.deliveryTransport, reviewSettlementMode: route.settlementMode,
+          reviewReturnPathPrincipalId: route.expectedReturnPathPrincipalId, reviewConnectorIdentity: route.expectedConnectorIdentity,
+          reviewThreadId: config.reviewThreads?.getForRoute(route.id, route.routeEpoch)?.id, webuiProvider: route.webuiProvider,
+          webuiProjectBindingId: route.webuiProjectBindingId, webuiProjectBindingRevision: route.webuiProjectBindingRevision };
+        const session = config.workSessions.get(wsId);
+        const block = session ? workSessionDispatchBlockReason(session.status) : "Work session no longer exists.";
+        if (block) throw new Error(block);
+      }
       dispatchTask = renderMissionPrompt(config, wsId, task);
     }
 
+    const boundary = { workspaceSessionId, workSessionId: wsId, peer, snapshot: dispatchSnapshot,
+      leaseNonce: dispatchLease?.leaseNonce, initialRunId: runBeforeDispatch?.runId, metadataIdentity, reviewRoute: pinnedReviewRoute };
+    await verifyInitialDispatchSnapshot(config, boundary);
+    assertInitialDispatchBoundary(config, boundary);
+    gatewayEntered = true;
     const result = await callRemoteAgent(
       {
         agentRegistry: config.agentRegistry,
@@ -270,10 +271,13 @@ export async function dispatchToRegisteredAgent(
         agentUrl: peer.url,
         agentName: selectedAgentName,
         agentId: peer.id,
-        task: `${dispatchTask}\n\n${workSessionInstructions(wsId, peer, { task, taskKind: wsForIdentity?.taskKind, taskContract: wsForIdentity?.taskContract, auditCoverage: wsForIdentity?.auditCoverage })}`,
+        task: `${dispatchTask}\n\n${workSessionInstructions(wsId, peer, { task, taskKind: wsForIdentity?.taskKind, taskContract: wsForIdentity?.taskContract, auditCoverage: wsForIdentity?.auditCoverage, completionPolicy: effectiveCompletionPolicy })}`,
         workspaceSessionId,
         workSessionId: wsId,
         dispatchIdempotencyKey: stableDispatchKey,
+        onAcpAttemptAllocated: runBeforeDispatch ? undefined : (identity) => recordInitialDispatchReceipt(
+          config, wsId, identity.runId, identity.dispatchIdempotencyKey, attachedReviewRoute,
+          { agentName: selectedAgentName, agentId: peer.id, attemptNumber: identity.attemptNumber }),
         existingRunId: runBeforeDispatch?.runId,
         ...checkoutLeaseMetadata(config, wsId),
         mode: "async",
@@ -352,6 +356,7 @@ export async function dispatchToRegisteredAgent(
       text: result.output || "(no output)",
     };
   } catch (error) {
+    if (!gatewayEntered && !runBeforeDispatch) recordInitialNonStart(config, wsId, stableDispatchKey, error instanceof Error ? error.message : String(error));
     return reconcileDispatchException(config, {
       workSessionId: wsId,
       workspaceSessionId,
