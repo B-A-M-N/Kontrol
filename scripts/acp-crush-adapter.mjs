@@ -401,6 +401,7 @@ async function handleRequest(req, res) {
     // never executes prlimit); gating availability on prlimit refused real
     // confinement on hosts without util-linux's prlimit installed.
     const confinementAvailable = Boolean(resolveExecutablePath("bwrap"));
+    const crushHealthIdentity = resolveCrushExecutionIdentity();
     return writeJson(res, ready ? 200 : 503, {
       ok: ready,
       ready,
@@ -412,6 +413,18 @@ async function handleRequest(req, res) {
       buildId: adapterBuildIdentity.buildId,
       ...(adapterBuildIdentity.contentSha256 ? { contentSha256: adapterBuildIdentity.contentSha256 } : {}),
       ...(adapterBuildIdentity.artifactPath ? { artifactPath: adapterBuildIdentity.artifactPath } : {}),
+      executionIdentity: {
+        ...(agentIdentity?.agentId ? { agent_id: agentIdentity.agentId } : {}),
+        runtime_instance_id: RUNTIME_INSTANCE_ID,
+        adapter: "crush",
+        adapter_generation: adapterGenerationId,
+        adapter_build_id: adapterBuildIdentity.buildId,
+        ...(adapterBuildIdentity.contentSha256 ? { adapter_content_sha256: adapterBuildIdentity.contentSha256 } : {}),
+        ...(crushHealthIdentity.provider ? { provider: crushHealthIdentity.provider } : {}),
+        ...(crushHealthIdentity.model ? { model: crushHealthIdentity.model } : {}),
+        ...(crushHealthIdentity.providerConfigSha256 ? { provider_config_sha256: crushHealthIdentity.providerConfigSha256 } : {}),
+        ...(crushHealthIdentity.providerGeneration ? { provider_generation: crushHealthIdentity.providerGeneration } : {}),
+      },
       executionCapabilities: {
         read_only_audit: {
           supported: true,

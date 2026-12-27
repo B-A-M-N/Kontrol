@@ -193,6 +193,7 @@ export function createAcpRunStore(database: DatabaseHandle) {
         status: row.status,
         executionIdentityJson: row.executionIdentityJson ?? undefined,
         executionIdentitySha256: row.executionIdentitySha256 ?? undefined,
+        executionIdentitySource: (row.executionIdentitySource as PersistentAcpDispatchAttempt["executionIdentitySource"]) ?? undefined,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
       }));

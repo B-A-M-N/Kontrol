@@ -123,6 +123,12 @@ export interface SubmitForReviewInput {
   snapshotCommit?: string;
   invocationOrigin?: "worker" | "client" | "review_barrier";
   producer?: SubmitForReviewProducerClaim;
+  clientWorkerIdentity?: {
+    harness: string;
+    provider?: string;
+    model: string;
+    agentId?: string;
+  };
   continuationBinding?: SubmissionContinuationBinding;
   /** Internal fault-injection hook for atomic rollback regression tests. */
   onTransactionStage?: (stage: SubmissionTransactionStage) => void;

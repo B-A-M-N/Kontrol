@@ -98,7 +98,15 @@ export type ExecutionIdentitySource =
   | "peer_acceptance"
   | "peer_replay"
   | "registry_snapshot"
+  | "client_declared"
   | "legacy";
+
+export interface ClientWorkerIdentityInput {
+  harness: string;
+  provider?: string;
+  model: string;
+  agentId?: string;
+}
 
 /**
  * Immutable canonical execution-environment identity snapshotted at dispatch
@@ -197,8 +205,9 @@ export interface WorkerExecutionIdentity {
   /** How the attempt's execution identity was attested. */
   executionIdentitySource?: ExecutionIdentitySource;
   /** Authoritative provenance: `dispatch_attempt` is hash-verified from the
-   * pinned attempt; `legacy_run` indicates no valid pinned snapshot exists. */
-  identitySource: "dispatch_attempt" | "legacy_run";
+   * pinned attempt; `client_declared` is declared by an externally-started
+   * direct-MCP client; `legacy_run` indicates no valid pinned snapshot exists. */
+  identitySource: "dispatch_attempt" | "client_declared" | "legacy_run";
 }
 
 function bounded(value: unknown, max = 200): string | undefined {

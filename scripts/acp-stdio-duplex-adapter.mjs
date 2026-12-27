@@ -423,6 +423,7 @@ async function handle(req, res) {
       duplex: true,
       dispatchMethod: DISPATCH_METHOD || "session/prompt",
       protocolMode: DISPATCH_METHOD ? "custom" : process.env.ACP_STDIO_ENABLE_V2 === "1" ? "acp-v2-enabled" : "acp-v1",
+      executionIdentity: buildStdioExecutionIdentity(agentIdentity?.agentId),
     });
   }
 

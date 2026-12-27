@@ -88,6 +88,12 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
         continuationId: z.string().optional().describe("Continuation ID returned by await_review_feedback or acknowledge_participant_continuation; completed only after this submission is persisted."),
         assignmentId: z.string().min(1).optional().describe("Exact participant assignment ID from ParticipantExecutionEnvelope (enforced for federated participants)."),
         executionGeneration: z.number().int().min(1).optional().describe("Exact participant execution generation from ParticipantExecutionEnvelope (fences stale generations)."),
+        workerIdentity: z.object({
+          harness: z.string().trim().min(1).max(120),
+          provider: z.string().trim().min(1).max(120).optional(),
+          model: z.string().trim().min(1).max(200),
+          agentId: z.string().trim().min(1).max(160).optional(),
+        }).optional().describe("Optional client-declared worker harness/provider/model for externally initiated coding sessions (ignored/rejected on managed ACP worker sessions)."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: { submissionId: z.string(), status: z.string(), files: z.array(z.object({ path: z.string(), previousPath: z.string().optional(), type: z.string().optional(), operation: z.string().optional(), additions: z.number(), removals: z.number() })), fileCount: z.number(), additions: z.number(), removals: z.number(), diffSha256: z.string().optional(), reviewEpoch: z.number(), snapshotKind: z.enum(["git", "filesystem"]).optional(), snapshotRef: z.string().optional(), housekeepingWarnings: z.array(z.string()).optional(), coverage: z.object({ status: z.enum(["complete", "incomplete", "unknown"]), backend: z.enum(["git", "filesystem", "unknown"]), uncoveredPaths: z.array(z.string()), reasons: z.array(z.string()), assessedAt: z.string(), errorCode: z.string().optional() }).optional() },
@@ -95,7 +101,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ sessionId, message, continuationId, assignmentId, executionGeneration }) => {
+    async ({ sessionId, message, continuationId, assignmentId, executionGeneration, workerIdentity }) => {
       // ROLE CHECK: submit_for_review is for the worker (coding agent) or an
       // ordinary client (including an authenticated federated participant with
       // effective task:execute capability and an active assignment on sessionId).
@@ -291,6 +297,7 @@ export function registerReviewTools(server: McpServer, config: BridgeConfig): vo
                 ? "review_barrier"
                 : "client",
             ...(producerClaim ? { producer: producerClaim } : {}),
+            ...(workerIdentity ? { clientWorkerIdentity: workerIdentity } : {}),
             ...(continuationBinding ? { continuationBinding } : {}),
           });
         } catch (error) {

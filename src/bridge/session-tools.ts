@@ -108,6 +108,12 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         workspaceId: z.string().describe("Workspace identifier from open_workspace."),
         title: z.string().optional().describe("Optional title for this session."),
         completionPolicy: z.enum(["agent_completion", "reviewer_approval_required", "webui_approval_required"]).optional().describe("Completion policy. Use reviewer_approval_required for reviewer-gated work (webui_approval_required is accepted as a legacy alias)."),
+        workerIdentity: z.object({
+          harness: z.string().trim().min(1).max(120),
+          provider: z.string().trim().min(1).max(120).optional(),
+          model: z.string().trim().min(1).max(200),
+          agentId: z.string().trim().min(1).max(160).optional(),
+        }).optional().describe("Optional client-declared worker harness/provider/model for externally initiated coding sessions."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: { sessionId: z.string(), status: z.string(), completionPolicy: z.string(), workflowMode: z.string() },
@@ -115,10 +121,25 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ workspaceId, title, completionPolicy }) => {
+    async ({ workspaceId, title, completionPolicy, workerIdentity }) => {
       try {
         config.workspaces.getWorkspace(workspaceId);
         const session = config.workSessions.create({ workspaceSessionId: workspaceId, submittedBy: "cli", title, completionPolicy, ownerContextId: liveOwnerContextId(config) ?? config.principalId, principalId: livePrincipalId(config) });
+        if (workerIdentity) {
+          config.workSessions.bindInitialExecutionAffinity?.({
+            workSessionId: session.id,
+            identity: {
+              agentId: workerIdentity.agentId?.trim() || `client:${workerIdentity.harness.trim()}`,
+              adapter: workerIdentity.harness.trim(),
+              adapterGeneration: "client_declared",
+              provider: workerIdentity.provider?.trim() || "client_declared",
+              model: workerIdentity.model.trim(),
+            },
+            sourceRunId: `client:${session.id}`,
+            sourceAttemptNumber: 1,
+            sourceDispatchIdempotencyKey: `client:${session.id}:initial`,
+          });
+        }
         config.workspaces.setActiveSession(workspaceId, session.id, liveConnectionIdentity(config).mcpSessionId);
         return {
           content: [{ type: "text" as const, text: `Session ${session.id} active. Tool calls will be logged. ${session.completionPolicy === "agent_completion" ? "This session does not require reviewer approval." : "Use submit_for_review when ready."}` }],

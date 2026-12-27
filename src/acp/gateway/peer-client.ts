@@ -178,7 +178,9 @@ export async function dispatchToPeer(params: {
         "source_attempt_active",
       );
     }
-    const certainty = code === "workspace_lease_lost" || code === "dispatch_receipt_capacity"
+    const certainty = code === "workspace_lease_lost"
+      || code === "dispatch_receipt_capacity"
+      || code === "execution_affinity_mismatch"
       ? "rejected"
       : response.status >= 400 && response.status < 500
         && ![408, 409, 425, 429].includes(response.status)

@@ -13,7 +13,13 @@ import type { EventStoreEvent } from "../event-log.js";
 import type { ReviewHandoff } from "../review-handoff/route-store.js";
 import { browserDispatchPolicy } from "../review-thread/conversation-policy.js";
 import { createReviewPacket } from "../review-thread/review-packet.js";
-import { resolveWorkerExecutionIdentity, verifyExecutionIdentity } from "../review-thread/worker-execution-identity.js";
+import {
+  compareWorkerExecutionAffinity,
+  resolveWorkerExecutionIdentity,
+  verifyExecutionIdentity,
+  type WorkerExecutionIdentity,
+} from "../review-thread/worker-execution-identity.js";
+import { bindingToRequiredAffinity } from "../work-sessions/execution-binding-store.js";
 import { createReviewerInvocationBroker } from "../reviewer-invocation/broker.js";
 import { buildReviewInspectionManifest } from "../reviewer-invocation/inspection-manifest.js";
 import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
@@ -273,6 +279,59 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
           "conflict",
           409,
         );
+      }
+
+      // Enforce durable work-session worker execution binding across review rounds.
+      const existingSessionBinding = workSessions.getExecutionBinding?.(input.workSessionId);
+      if (input.clientWorkerIdentity && (correlatedRun || producerAttempt)) {
+        throw new WorkflowError(
+          `Managed worker submissions cannot override adapter-attested execution identity.`,
+          "conflict",
+          409,
+        );
+      }
+      if (existingSessionBinding && verifiedProducerIdentity?.ok) {
+        const cmp = compareWorkerExecutionAffinity(
+          bindingToRequiredAffinity(existingSessionBinding),
+          verifiedProducerIdentity.identity,
+        );
+        if (!cmp.ok) {
+          throw new WorkflowError(
+            `Worker execution identity drifted from session binding (${cmp.reason}); refusing submission.`,
+            "conflict",
+            409,
+          );
+        }
+      }
+      if (input.invocationOrigin === "client" && !correlatedRun && input.clientWorkerIdentity) {
+        const declaredIdentity = {
+          agentId: input.clientWorkerIdentity.agentId?.trim() || `client:${input.clientWorkerIdentity.harness.trim()}`,
+          adapter: input.clientWorkerIdentity.harness.trim(),
+          adapterGeneration: "client_declared",
+          provider: input.clientWorkerIdentity.provider?.trim() || "client_declared",
+          model: input.clientWorkerIdentity.model.trim(),
+        };
+        if (existingSessionBinding) {
+          const cmp = compareWorkerExecutionAffinity(
+            bindingToRequiredAffinity(existingSessionBinding),
+            declaredIdentity,
+          );
+          if (!cmp.ok) {
+            throw new WorkflowError(
+              `Client worker execution identity drifted from session binding (${cmp.reason}); refusing submission.`,
+              "conflict",
+              409,
+            );
+          }
+        } else {
+          workSessions.bindInitialExecutionAffinity?.({
+            workSessionId: input.workSessionId,
+            identity: declaredIdentity,
+            sourceRunId: `client:${input.workSessionId}`,
+            sourceAttemptNumber: 1,
+            sourceDispatchIdempotencyKey: `client:${input.workSessionId}:initial`,
+          });
+        }
       }
 
       const shouldBindProducer = input.invocationOrigin !== "client" && Boolean(input.producer || producerAttempt);
@@ -618,6 +677,26 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
             requiredActions: (() => { try { return JSON.parse(row.requiredActionsJson ?? "[]") as string[]; } catch { return []; } })(),
             createdAt: row.createdAt,
           })).reverse();
+          const resolvedWorkerExecution: WorkerExecutionIdentity | undefined = (() => {
+            const fromRun = resolveWorkerExecutionIdentity(agentRegistry, run, producerAttempt);
+            if (fromRun) return fromRun;
+            const binding = workSessions.getExecutionBinding?.(input.workSessionId);
+            if (!binding) return undefined;
+            return {
+              agentId: binding.agentId,
+              agentName: binding.adapter,
+              adapter: binding.adapter,
+              adapterGeneration: binding.adapterGeneration,
+              provider: binding.provider,
+              model: binding.model,
+              runId: binding.sourceRunId,
+              attemptNumber: binding.sourceAttemptNumber,
+              dispatchIdempotencyKey: binding.sourceDispatchIdempotencyKey,
+              executionIdentitySha256: binding.affinitySha256,
+              executionIdentitySource: "client_declared",
+              identitySource: "client_declared",
+            };
+          })();
           const reviewPacket = createReviewPacket({
             session: liveSession,
             submission,
@@ -625,7 +704,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
             objective: run?.inputPreview,
             mission: missionPacket,
             priorFeedback,
-            workerExecution: resolveWorkerExecutionIdentity(agentRegistry, run, producerAttempt),
+            workerExecution: resolvedWorkerExecution,
           });
           const effectiveTransport: ReviewerTransport = route.reviewerTransport ?? route.deliveryTransport;
           const payloadJson = JSON.stringify(reviewPacket);

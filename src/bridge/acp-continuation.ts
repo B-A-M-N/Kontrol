@@ -169,6 +169,7 @@ export async function defaultResume(
   destination: Pick<import("../acp-registry.js").AgentInfo, "id" | "name" | "url"> | string = "cli-coding-agent",
   contextTransfer?: { id: string; sha256: string; packet: Record<string, unknown>; fresh: boolean },
   takeoverGuard?: ResumeTakeoverGuard,
+  liveProbeIdentity?: import("../review-thread/worker-execution-identity.js").CanonicalExecutionIdentity,
 ): Promise<AgentCallResult> {
   const previousLease = config.workSessions.getWorkspaceLeaseForSession(continuation.sessionId);
   const activePreviousLease = previousLease && Date.parse(previousLease.expiresAt) > Date.now() ? previousLease : undefined;
@@ -254,7 +255,8 @@ export async function defaultResume(
         const preflight = preflightContinuationAffinity(
           binding,
           agent,
-          config.agentRegistry.getAgentAdapterMetadata?.(agent.id),
+          (liveProbeIdentity as unknown as import("../acp-registry.js").AdapterRuntimeMetadata | undefined)
+            ?? config.agentRegistry.getAgentAdapterMetadata?.(agent.id),
         );
         if (!preflight.ok) {
           throw new Error(preflight.reason);
@@ -339,6 +341,7 @@ export async function dispatchAcpContinuation(
         ? handoffPayload.toAgentId
         : undefined;
       let selectedAgent: import("../acp-registry.js").AgentInfo | undefined;
+      let probedExecutionIdentity: import("../review-thread/worker-execution-identity.js").CanonicalExecutionIdentity | undefined;
 
       if (handoff) {
         // Explicit handoff: route strictly to the reviewer-selected destination.
@@ -405,6 +408,42 @@ export async function dispatchAcpContinuation(
         if (bound.ok) {
           const probe = await probeAgent(bound.agent.url, ctx.config.adapterSecret);
           if (probe.healthy) {
+            probedExecutionIdentity = probe.executionIdentity;
+            const liveBinding = resolveOrRecoverExecutionBinding(ctx.config, claimed.sessionId, existingRun.runId);
+            if (liveBinding) {
+              const liveCheck = preflightContinuationAffinity(
+                liveBinding,
+                bound.agent,
+                (probedExecutionIdentity as unknown as import("../acp-registry.js").AdapterRuntimeMetadata | undefined)
+                  ?? ctx.config.agentRegistry.getAgentAdapterMetadata?.(bound.agent.id),
+              );
+              if (!liveCheck.ok) {
+                const detail = `Bound worker harness/model drifted (${liveCheck.reason}); restore original model or issue explicit handoff.`;
+                ctx.config.eventStore.appendEvent({
+                  type: "continuation.worker_identity_drift",
+                  sessionId: claimed.sessionId,
+                  payload: {
+                    continuationId: claimed.id,
+                    expectedAgentId: bound.agent.id,
+                    expected: {
+                      agentId: liveBinding.agentId,
+                      adapter: liveBinding.adapter,
+                      provider: liveBinding.provider,
+                      model: liveBinding.model,
+                    },
+                    ...(probedExecutionIdentity ? { observed: probedExecutionIdentity } : {}),
+                    reason: liveCheck.reason,
+                    detail,
+                    requiresExplicitHandoff: true,
+                  },
+                });
+                ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+                outboxEvent
+                  ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, detail)
+                  : undefined;
+                return "deferred";
+              }
+            }
             selectedAgent = bound.agent;
           } else {
             const probeDetail = [
@@ -660,6 +699,7 @@ export async function dispatchAcpContinuation(
               expectedLeaseNonce: preTakeoverLease?.leaseNonce,
               revalidateAdmission: checkPreDispatchAdmission,
             },
+            probedExecutionIdentity,
           );
         }
 

@@ -511,6 +511,20 @@ async function handle(req, res) {
       ...(adapterBuildIdentity.contentSha256 ? { contentSha256: adapterBuildIdentity.contentSha256 } : {}),
       ...(adapterBuildIdentity.artifactPath ? { artifactPath: adapterBuildIdentity.artifactPath } : {}),
       providerProfile: providerProfile ?? { configured: false },
+      executionIdentity: {
+        ...(agentIdentity?.agentId ? { agent_id: agentIdentity.agentId } : {}),
+        runtime_instance_id: RUNTIME_INSTANCE_ID,
+        adapter: "hermes-native",
+        adapter_generation: adapterGenerationId,
+        adapter_build_id: adapterBuildIdentity.buildId,
+        ...(adapterBuildIdentity.contentSha256 ? { adapter_content_sha256: adapterBuildIdentity.contentSha256 } : {}),
+        hermes_version: detectHermesVersion(),
+        runtime_generation: HERMES_RUNTIME_GENERATION,
+        ...(providerProfile?.provider ? { provider: providerProfile.provider } : {}),
+        ...(providerProfile?.model ? { model: providerProfile.model } : {}),
+        ...(providerProfile?.configSha256 ? { provider_config_sha256: providerProfile.configSha256 } : {}),
+        ...(providerProfile?.configSha256 ? { provider_generation: providerGeneration(HERMES_RUNTIME_GENERATION, providerProfile.configSha256) } : {}),
+      },
       workerReadiness,
       executionCapabilities: {
         read_only_audit: {

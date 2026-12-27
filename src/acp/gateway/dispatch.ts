@@ -318,7 +318,30 @@ export async function callRemoteAgent(
         try {
           await cancelRemoteRunById(params.agentUrl, config.adapterSecret, remoteRunId);
         } catch { /* best-effort cancel of mismatched attempt */ }
-        throw new AcpDispatchError(`Worker execution affinity mismatch: ${cmp.reason}`, "rejected", dispatched.status);
+        if (previousRunSnapshot) {
+          config.agentRegistry.updateRun(run.runId, {
+            status: previousRunSnapshot.status,
+            attemptNumber: previousRunSnapshot.attemptNumber,
+            finishedAt: previousRunSnapshot.finishedAt ?? undefined,
+            errorMessage: cmp.reason,
+          });
+        } else {
+          config.agentRegistry.updateRun(run.runId, {
+            status: "failed",
+            errorMessage: cmp.reason,
+            finishedAt: new Date().toISOString(),
+          });
+        }
+        return {
+          runId: run.runId,
+          remoteRunId,
+          attemptNumber,
+          agentName: params.agentName,
+          status: "failed",
+          output: "",
+          error: `Worker execution affinity mismatch: ${cmp.reason}`,
+          workSessionId: params.workSessionId,
+        };
       }
     }
 
@@ -338,20 +361,47 @@ export async function callRemoteAgent(
           sourceDispatchIdempotencyKey: dispatchIdempotencyKey,
         });
         if (bindRes && !bindRes.ok) {
-          throw new AcpDispatchError(bindRes.reason, "rejected", dispatched.status);
+          config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, { status: "failed", remoteRunId });
+          config.agentRegistry.updateRun(run.runId, {
+            status: "failed",
+            errorMessage: bindRes.reason,
+            finishedAt: new Date().toISOString(),
+          });
+          return {
+            runId: run.runId,
+            remoteRunId,
+            attemptNumber,
+            agentName: params.agentName,
+            status: "failed",
+            output: "",
+            error: bindRes.reason,
+            workSessionId: params.workSessionId,
+          };
         }
       } else if (
         params.requireLoopExecutionAffinity
         || (isReviewedSession && acceptanceIdentity?.source === "peer_acceptance")
       ) {
+        const reason = loopCheck.ok ? "Failed to bind initial execution affinity." : loopCheck.reason;
+        config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, { status: "failed", remoteRunId });
+        config.agentRegistry.updateRun(run.runId, {
+          status: "failed",
+          errorMessage: reason,
+          finishedAt: new Date().toISOString(),
+        });
         try {
           await cancelRemoteRunById(params.agentUrl, config.adapterSecret, remoteRunId);
         } catch { /* best-effort cancel */ }
-        throw new AcpDispatchError(
-          loopCheck.ok ? "Failed to bind initial execution affinity." : loopCheck.reason,
-          "rejected",
-          dispatched.status,
-        );
+        return {
+          runId: run.runId,
+          remoteRunId,
+          attemptNumber,
+          agentName: params.agentName,
+          status: "failed",
+          output: "",
+          error: reason,
+          workSessionId: params.workSessionId,
+        };
       }
     }
     const effectiveAgentId = params.agentId ?? run.agentId;
