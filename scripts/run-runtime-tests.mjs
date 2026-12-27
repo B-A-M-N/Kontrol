@@ -7,7 +7,7 @@ import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runQualificationProcess } from "./lib/qualification-process.mjs";
+import { formatRedactedOutputTail, runQualificationProcess } from "./lib/qualification-process.mjs";
 import { buildTestRunnerEnvironment } from "./lib/tool-environment.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -134,9 +134,14 @@ async function run(script) {
     : `cleanup FAILED: ${receipt.cleanupFailures.join("; ")}`;
   console.log(`[runtime] ${script}: ${receipt.status} in ${receipt.durationMs}ms (exit ${receipt.exitCode ?? "n/a"}${receipt.signal ? `/${receipt.signal}` : ""}, ${cleanup})`);
   if (receipt.status !== "PASSED") {
+    const redactedTail = formatRedactedOutputTail(receipt.outputTail);
+    if (redactedTail) {
+      console.error(`[runtime] ${script} failure output tail (bounded, redacted):\n${redactedTail}`);
+    }
     throw new Error(
       `npm run ${script} ${receipt.status} after ${receipt.durationMs}ms ` +
-      `(exit ${receipt.exitCode ?? "n/a"}${receipt.signal ? `/${receipt.signal}` : ""}, ${cleanup})`,
+      `(exit ${receipt.exitCode ?? "n/a"}${receipt.signal ? `/${receipt.signal}` : ""}, ${cleanup})` +
+      (redactedTail ? `\n--- output tail ---\n${redactedTail}` : ""),
     );
   }
 }

@@ -26,6 +26,37 @@ export const QUALIFICATION_STATUSES = Object.freeze([
 
 const DEFAULT_GRACE_MS = 5_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
+const DEFAULT_FAILURE_TAIL_CHARS = 8 * 1024;
+
+const CREDENTIAL_PATTERNS = [
+  /(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
+  /(Authorization:\s*(?:Basic|Bearer|Token)\s+)[^\s\r\n]+/gi,
+  /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|client[_-]?secret|password|passwd|secret|token)\s*[:=]\s*["']?)([^\s"'`,;}\r\n]{6,})/gi,
+  /(KONTROL_[A-Z0-9_]*(?:SECRET|TOKEN|KEY|PASSWORD)\s*=\s*["']?)([^\s"'`,;\r\n]+)/g,
+  /\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+];
+
+/**
+ * Scrub credential-shaped substrings and cap child output before printing a
+ * failure tail to CI logs.
+ */
+export function formatRedactedOutputTail(rawOutput, { maxChars = DEFAULT_FAILURE_TAIL_CHARS } = {}) {
+  if (typeof rawOutput !== "string" || rawOutput.length === 0) return "";
+  let text = rawOutput;
+  if (text.length > maxChars) {
+    text = `... [truncated ${text.length - maxChars} chars] ...\n${text.slice(-maxChars)}`;
+  }
+  for (const pattern of CREDENTIAL_PATTERNS) {
+    text = text.replace(pattern, (...args) => {
+      // Single-group token patterns vs prefix+secret two-group patterns.
+      if (args.length >= 4 && typeof args[2] === "string" && args[1] !== undefined) {
+        return `${args[1]}[REDACTED]`;
+      }
+      return "[REDACTED]";
+    });
+  }
+  return text.trim();
+}
 
 // A zombie member holds no resources and will be reaped by its subreaper;
 // only non-zombie members count as surviving. kill(-pgid, 0) cannot see
