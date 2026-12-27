@@ -1665,10 +1665,27 @@ try {
         dependsOnCriterionIds: criterion.dependsOnCriterionIds?.map((id) => id.replace("entry-path", "delegated-entry-path")),
       })),
     };
-    const delegatedMission = await callOpenAIReviewer("submit_to_coding_agent", {
+    // P0: ordinary coding delegation rejects explicit agent_completion (both
+    // with and without missionContract), and omitting completionPolicy defaults
+    // to reviewer_approval_required + kontrol_enforced.
+    const rejectedAgentCompletion = await callOpenAIReviewer("submit_to_coding_agent", {
+      task: "Attempt to bypass reviewer approval",
+      workspaceSessionId: WS,
+      completionPolicy: "agent_completion",
+    });
+    assert.equal(rejectedAgentCompletion.isError, true, "submit_to_coding_agent must reject agent_completion");
+
+    const rejectedMissionAgentCompletion = await callOpenAIReviewer("submit_to_coding_agent", {
       task: "Entry path parity mission",
       workspaceSessionId: WS,
       completionPolicy: "agent_completion",
+      missionContract: { objective: "Entry path parity mission", ...delegatedMissionOptions, workOrder: missionWorkOrder },
+    });
+    assert.equal(rejectedMissionAgentCompletion.isError, true, "mission-bearing submit_to_coding_agent must reject agent_completion");
+
+    const delegatedMission = await callOpenAIReviewer("submit_to_coding_agent", {
+      task: "Entry path parity mission",
+      workspaceSessionId: WS,
       missionContract: { objective: "Entry path parity mission", ...delegatedMissionOptions, workOrder: missionWorkOrder },
     });
     assert.equal(delegatedMission.isError, undefined, `mission-bearing delegation should dispatch: ${JSON.stringify(delegatedMission)}`);
@@ -1678,6 +1695,7 @@ try {
     const delegatedSupervisor = supervisorRuns.getByWorkSession(delegatedId)!;
     assert.equal(agentRegistry.getRun(delegatedMission.structuredContent.runId)?.agentName, "codex");
     assert.equal(workSessions.get(delegatedId)?.completionPolicy, "reviewer_approval_required", "mission-bearing delegation forces reviewer approval");
+    assert.equal(workSessions.get(delegatedId)?.workflowMode, "kontrol_enforced", "mission-bearing delegation enforces kontrol_enforced workflow mode");
     assert.equal(delegatedSupervisor.maxCycles, 25, "the delegation entry path preserves the separate emergency cycle ceiling");
     assert.equal(delegatedSupervisor.autonomyMode, begunSupervisor.autonomyMode);
     assert.equal(delegatedSupervisor.approvalMode, begunSupervisor.approvalMode);

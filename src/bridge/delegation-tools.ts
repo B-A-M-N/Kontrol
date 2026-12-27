@@ -30,7 +30,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         workSessionId: z.string().optional().describe("Optional existing work session ID. If omitted, Kontrol creates one before dispatch so the agent can reuse it for submit_for_review correlation."),
         sessionId: z.string().optional().describe("Legacy alias for workSessionId."),
         agentName: z.string().optional().describe("Optional registered ACP agent name. Omit to prefer the platform-native registered harness, then any healthy role=agent ACP adapter."),
-        completionPolicy: z.enum(["agent_completion", "reviewer_approval_required", "webui_approval_required"]).optional().describe("Completion policy for newly-created work sessions. Defaults to reviewer_approval_required (webui_approval_required accepted as legacy alias)."),
+        completionPolicy: z.enum(["reviewer_approval_required", "webui_approval_required"]).optional().describe("Completion policy for newly-created work sessions. Ordinary coding delegation requires reviewer_approval_required (webui_approval_required accepted as legacy alias); agent_completion is rejected."),
         workflowMode: z.enum(["direct", "kontrol_enforced"]).optional().describe("Workflow enforcement mode. Defaults to kontrol_enforced when completionPolicy requires reviewer approval."),
         taskKind: z.enum(["implementation", "audit"]).optional().describe("Explicit reviewer-controlled work-session task classification ('implementation' or 'audit'). When omitted, Kontrol classifies from the task prompt heuristic."),
         review: z.object({
@@ -83,6 +83,12 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "submit_to_coding_agent");
       }
+      if ((completionPolicy as string | undefined) === "agent_completion") {
+        return {
+          content: [{ type: "text" as const, text: "Ordinary delegated coding requires reviewer_approval_required; agent_completion is not permitted on submit_to_coding_agent." }],
+          isError: true,
+        };
+      }
       const resolved = resolveDelegationContext(config, { workspaceId, workspaceSessionId, workSessionId, sessionId });
       if (resolved.error || !resolved.workspaceSessionId) {
         return {
@@ -97,6 +103,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         agentName,
         dispatchIntent,
         completionPolicy,
+        disallowAgentCompletion: true,
         workflowMode,
         taskKind,
         review,

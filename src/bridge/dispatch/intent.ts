@@ -82,6 +82,7 @@ export function canonicalIntentFingerprint(input: {
   task: string;
   agentName?: string;
   completionPolicy?: CompletionPolicy;
+  disallowAgentCompletion?: boolean;
   workflowMode?: "direct" | "kontrol_enforced";
   taskKind?: "implementation" | "audit";
   review?: DispatchReviewOptions;
@@ -218,6 +219,7 @@ export interface DurableDispatchInput {
   agentName?: string;
   dispatchIntent?: "optional_assist" | "required_delegate";
   completionPolicy?: CompletionPolicy;
+  disallowAgentCompletion?: boolean;
   workflowMode?: "direct" | "kontrol_enforced";
   taskKind?: "implementation" | "audit";
   review?: DispatchReviewOptions;
@@ -287,9 +289,15 @@ export interface DurableDispatchResult {
 // Existing authority belongs to the persisted session, not a transport default.
 // The historical webui policy name has the same semantics as reviewer approval.
 export function resolveDispatchPolicy(
-  input: Pick<DurableDispatchInput, "completionPolicy" | "workflowMode" | "mission">,
+  input: Pick<DurableDispatchInput, "completionPolicy" | "disallowAgentCompletion" | "workflowMode" | "mission">,
   existing?: Pick<WorkSession, "completionPolicy" | "workflowMode">,
 ): { ok: true; completionPolicy: CompletionPolicy; workflowMode?: WorkflowMode } | { ok: false; message: string } {
+  if (input.disallowAgentCompletion && input.completionPolicy === "agent_completion") {
+    return {
+      ok: false,
+      message: "Ordinary delegated coding requires reviewer_approval_required; agent_completion is not permitted on submit_to_coding_agent.",
+    };
+  }
   if (input.mission?.workflowMode && input.workflowMode && input.mission.workflowMode !== input.workflowMode) {
     return { ok: false, message: "The top-level workflow mode conflicts with the mission contract." };
   }
@@ -298,6 +306,12 @@ export function resolveDispatchPolicy(
   if (existing) {
     if (!validWorkSessionPolicy(existing.completionPolicy, existing.workflowMode)) {
       return { ok: false, message: "Invalid persisted work-session policy; reconcile before dispatch." };
+    }
+    if (input.disallowAgentCompletion && !requiresReviewerApproval(existing.completionPolicy)) {
+      return {
+        ok: false,
+        message: "Ordinary delegated coding requires reviewer_approval_required; cannot dispatch onto an agent_completion work session.",
+      };
     }
     if (requestedPolicy !== undefined
       && requiresReviewerApproval(requestedPolicy) !== requiresReviewerApproval(existing.completionPolicy)) {
