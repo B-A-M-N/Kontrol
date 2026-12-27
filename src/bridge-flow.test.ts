@@ -1675,6 +1675,23 @@ try {
     });
     assert.equal(rejectedAgentCompletion.isError, true, "submit_to_coding_agent must reject agent_completion");
 
+    // P0: call_acp_agent must also reject dispatching onto a fresh agent_completion
+    // work session with zero adapter POSTs.
+    const freshAgentCompletionSession = workSessions.create({
+      workspaceSessionId: WS,
+      submittedBy: "reviewer",
+      completionPolicy: "agent_completion",
+    });
+    const requestsBeforeAcpReject = receivedRuns.length;
+    const rejectedCallAcpAgent = await callOpenAIReviewer("call_acp_agent", {
+      agentName: "codex",
+      task: "Attempt to bypass reviewer approval via call_acp_agent",
+      workspaceSessionId: WS,
+      workSessionId: freshAgentCompletionSession.id,
+    });
+    assert.equal(rejectedCallAcpAgent.isError, true, "call_acp_agent must reject fresh agent_completion work session");
+    assert.equal(receivedRuns.length, requestsBeforeAcpReject, "rejected call_acp_agent must make zero adapter POSTs");
+
     const rejectedMissionAgentCompletion = await callOpenAIReviewer("submit_to_coding_agent", {
       task: "Entry path parity mission",
       workspaceSessionId: WS,

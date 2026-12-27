@@ -224,7 +224,6 @@ export interface DurableDispatchInput {
   taskKind?: "implementation" | "audit";
   review?: DispatchReviewOptions;
   submittedBy?: string;
-  allowFreshAgentCompletionSession?: boolean;
   clientMutationId?: string;
   /** Optional explicit qualification workflow kind (K-154-008). */
   qualificationKind?: QualificationKind;

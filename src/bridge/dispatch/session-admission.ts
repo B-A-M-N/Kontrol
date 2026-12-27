@@ -166,7 +166,7 @@ export async function admitWorkSessionForDispatch(
       const lifecycleBlock = workSessionDispatchBlockReason(existing.status);
       const text = denial?.content?.[0]?.text ?? lifecycleBlock
         ?? (!freshUndispatchedSession ? `Work session ${wsId} is not a fresh undispatched session; use its existing continuation or recovery route.` : undefined)
-        ?? (!input.allowFreshAgentCompletionSession && !requiresReviewerApproval(existing.completionPolicy)
+        ?? (!requiresReviewerApproval(existing.completionPolicy)
           ? `Work session ${wsId} does not require reviewer approval.` : undefined);
       if (text) {
         return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };

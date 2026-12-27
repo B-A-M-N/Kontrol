@@ -130,9 +130,8 @@ export function registerAgentTools(server: McpServer, config: BridgeConfig): voi
         workSessionId: resolved.workSessionId,
         agentName,
         dispatchIntent,
-        // Legacy calls may reuse non-review work, but cannot change its
-        // persisted policy or dispatch during review, cancellation or settlement.
-        allowFreshAgentCompletionSession: true,
+        // Ordinary coding delegation cannot select or attach to agent_completion.
+        disallowAgentCompletion: true,
         clientMutationId,
       });
       const displayName = result.agentName ?? agentName;
