@@ -128,10 +128,20 @@ function inspectionTruncation(details: unknown): boolean {
     || value.linesTruncated === true;
 }
 
+/**
+ * Build display content and structured page metadata from ONE observation of
+ * the source. When `sourceRange` is present (typed range derived from the same
+ * observed bytes as the content hash), it is the sole authority for
+ * `returnedLines`, `truncated`, and `nextOffset`; rendered continuation
+ * notices, instruction blocks, and the host byte cap never alter them. The
+ * structured cursor therefore always follows complete source lines actually
+ * delivered, so paging from `nextOffset` never skips or repeats source lines.
+ */
 export function inspectionMetadata(
   content: ToolContent[],
   details: unknown,
   offset = 1,
+  sourceRange?: { offset: number; returnedLines: number; truncated: boolean; nextOffset?: number; nextColumn?: number },
 ) {
   const originalText = contentText(content);
   const record = details && typeof details === "object" ? details as Record<string, unknown> : undefined;
@@ -142,11 +152,30 @@ export function inspectionMetadata(
   const sourceTruncated = inspectionTruncation(details) || notice;
   const detailLines = typeof truncation?.outputLines === "number" ? truncation.outputLines : undefined;
   const withoutNotice = originalText.replace(/\n\n\[(?:Showing lines [\s\S]*|\d+ more lines in file\.[\s\S]*)$/, "");
-  const returnedLines = detailLines ?? contentLineCount(withoutNotice);
-  const nextOffset = sourceTruncated ? offset + returnedLines : undefined;
-  const bounded = boundInspectionContent(content, { offset, nextOffset, sourceTruncated: sourceTruncated && !notice });
-  const effectiveReturnedLines = detailLines ?? bounded.returnedLines;
-  const effectiveNextOffset = sourceTruncated || bounded.truncated ? offset + effectiveReturnedLines : undefined;
+
+  if (sourceRange) {
+    return {
+      content,
+      truncated: sourceRange.truncated,
+      returnedLines: sourceRange.returnedLines,
+      characters: originalText.length,
+      bytes: Buffer.byteLength(originalText),
+      ...(sourceRange.nextOffset !== undefined ? { nextOffset: sourceRange.nextOffset } : {}),
+      ...(sourceRange.nextColumn !== undefined ? { nextColumn: sourceRange.nextColumn } : {}),
+    };
+  }
+
+  const withoutPeerNotice = withoutNotice.replace(/\n\n\[\d+ more lines in file\.[^\]]*\]$/, "");
+  // True when any rendered continuation notice was removed before counting,
+  // whether by the Showing-lines/more-lines regex above or this one.
+  const noticeStripped = withoutPeerNotice !== withoutNotice || withoutNotice !== originalText;
+  const returnedLines = detailLines ?? contentLineCount(withoutPeerNotice);
+  const nextOffset = sourceTruncated || noticeStripped ? offset + returnedLines : undefined;
+  const bounded = boundInspectionContent(content, { offset, nextOffset, sourceTruncated: (sourceTruncated || noticeStripped) && !notice });
+  const effectiveReturnedLines = detailLines ?? (noticeStripped ? returnedLines : bounded.returnedLines);
+  const effectiveNextOffset = sourceTruncated || noticeStripped || bounded.truncated
+    ? offset + effectiveReturnedLines
+    : undefined;
   return {
     content: bounded.content,
     truncated: sourceTruncated || bounded.truncated,
@@ -231,6 +260,8 @@ export function registerInspectionTools(
           .positive()
           .optional()
           .describe("1-indexed line number to start reading from."),
+        column: z.number().int().nonnegative().optional()
+          .describe("Resume an oversized line using nextColumn (zero-based UTF-16 position)."),
         limit: z
           .number()
           .int()
@@ -247,6 +278,7 @@ export function registerInspectionTools(
         returnedLines: z.number().int().optional(),
         truncated: z.boolean().optional(),
         nextOffset: z.number().int().optional(),
+        nextColumn: z.number().int().optional(),
         characters: z.number().int().optional(),
         bytes: z.number().int().optional(),
       }),
@@ -302,6 +334,7 @@ export function registerInspectionTools(
           root: workspace.root,
           readRoots: readPath.readRoots,
         },
+        (text) => sanitizeWebUiTextOutput(connectionContext, text),
       );
 
       if (response.isError) {
@@ -313,17 +346,19 @@ export function registerInspectionTools(
         return response;
       }
       workspaces.markReadPathLoaded(workspace, readPath, connectionContext?.mcpSessionId);
-      workspaces.acknowledgeApplicableInstructions(workspace, newlyApplicable, connectionContext?.mcpSessionId);
-
-      const sanitizedReadContent = connectionContext?.webuiAutomation
-        ? response.content.map((block) => block.type === "text"
-          ? { ...block, text: sanitizeWebUiTextOutput(connectionContext, block.text) }
-          : block)
-        : response.content;
-      const responseContent = newlyApplicable.length > 0
-        ? [...instructionContent(newlyApplicable, workspace.root, { untrustedAdvisoryOnly: untrustedInstructions }), ...sanitizedReadContent]
-        : sanitizedReadContent;
-      const inspection = inspectionMetadata(responseContent, response.details, input.offset ?? 1);
+      const advisories = instructionContent(newlyApplicable, workspace.root, { untrustedAdvisoryOnly: untrustedInstructions });
+      const advisoriesFit = Buffer.byteLength(contentText(advisories)) <= 8_000;
+      if (advisoriesFit) {
+        workspaces.acknowledgeApplicableInstructions(workspace, newlyApplicable, connectionContext?.mcpSessionId);
+      }
+      const responseContent = [
+        ...(advisoriesFit ? advisories : [textBlock("Applicable project instructions exceed this response's advisory budget. Read the applicable instruction files directly before proceeding.")]),
+        ...response.content.map((block) =>
+          !response.sourceRange && block.type === "text"
+            ? { ...block, text: sanitizeWebUiTextOutput(connectionContext, block.text) }
+            : block),
+      ];
+      const inspection = inspectionMetadata(responseContent, response.details, input.offset ?? 1, response.sourceRange);
       const responseForOutput = { ...response, content: inspection.content };
       const contentSha256 = response.contentSha256;
       const summary = {
@@ -362,6 +397,7 @@ export function registerInspectionTools(
           returnedLines: inspection.returnedLines,
           truncated: inspection.truncated,
           ...(inspection.nextOffset !== undefined ? { nextOffset: inspection.nextOffset } : {}),
+          ...(inspection.nextColumn !== undefined ? { nextColumn: inspection.nextColumn } : {}),
           characters: inspection.characters,
           bytes: inspection.bytes,
         },

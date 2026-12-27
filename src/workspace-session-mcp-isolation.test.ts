@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -66,6 +67,38 @@ try {
     assert.notEqual(workspaces.getSessionState(workspaces.getWorkspace(workspaceA), "tab-a"),
       workspaces.getSessionState(workspaces.getWorkspace(workspaceA), "tab-b"),
       "the two transport contexts must not share state");
+
+    // Real MCP response qualification replacing the old helper probe which
+    // handed the host a fabricated interval for an over-budget source page.
+    const fixture = Array.from({ length: 500 }, (_, i) => String(i + 1).padStart(3, "0") + "-" + "a".repeat(95))
+      .join("\r\n") + "\r\n" + "😀".repeat(12_000) + "\r\nlast";
+    await writeFile(join(root, "nested", "paged.txt"), fixture);
+    const hash = createHash("sha256").update(fixture).digest("hex");
+    for (const limit of [200, 600]) {
+      let joined = "", offset = 1, column = 0, rows = 0;
+      for (let pageNo = 0; pageNo < 10; pageNo++) {
+        const reply = await tabA.client.callTool({ name: "read", arguments: {
+          workspaceId: workspaceA, path: "nested/paged.txt", offset, column, limit,
+        } });
+        assert.ok(!reply.isError, JSON.stringify(reply.content));
+        const page = reply.structuredContent as { contentSha256: string; returnedLines: number; nextOffset?: number; nextColumn?: number; truncated: boolean; bytes: number };
+        assert.equal(page.contentSha256, hash);
+        assert.ok(page.bytes <= 48_000);
+        const body = (reply.content as Array<{ text?: string }>).at(-1)?.text ?? "";
+        joined += body;
+        rows += page.returnedLines;
+        if (!page.truncated) {
+          assert.equal(page.nextOffset, undefined);
+          break;
+        }
+        assert.equal(page.nextOffset, offset + page.returnedLines, "cursor accounts for complete delivered rows only");
+        assert.ok(page.nextOffset > offset || (page.nextColumn ?? 0) > column);
+        offset = page.nextOffset;
+        column = page.nextColumn ?? 0;
+      }
+      assert.equal(joined, fixture, "MCP pages round-trip exact CRLF and Unicode bytes");
+      assert.equal(rows, 502);
+    }
 
     const blockedEdit = await tabA.client.callTool({
       name: "edit",

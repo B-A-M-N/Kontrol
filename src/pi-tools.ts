@@ -24,6 +24,7 @@ import {
 import { buildChildEnvironment } from "./process-environment.js";
 import { resolveAllowedPath, resolveAllowedPathCanonical } from "./roots.js";
 import "./pi-tool-provisioning.js";
+import { pageInspectionText } from "./mcp/inspection-page.js";
 
 type McpContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 export type ToolResponse<TDetails = unknown> = {
@@ -90,11 +91,25 @@ export async function readFileTool(input: ReadToolInput, context: ToolContext): 
   }, context);
 }
 
-/** Read displayed bytes and their complete-file version from one observation. */
+/**
+ * Typed source range observed for one read, derived from the exact bytes the
+ * content hash was computed over. `returnedLines` counts complete source lines
+ * delivered after bounding; `nextOffset` is present only when unread source
+ * lines remain. Display notices and instruction blocks never count as source.
+ */
+export interface SourceReadRange {
+  offset: number;
+  returnedLines: number;
+  truncated: boolean;
+  nextOffset?: number;
+  nextColumn?: number;
+}
+
 export async function readFileSnapshotTool(
-  input: ReadToolInput,
+  input: ReadToolInput & { column?: number },
   context: ToolContext,
-): Promise<ToolResponse & { contentSha256?: string }> {
+  projectText: (text: string) => string = (text) => text,
+): Promise<ToolResponse & { contentSha256?: string; sourceRange?: SourceReadRange }> {
   const path = await resolveAllowedPathCanonical(input.path, context.cwd, context.readRoots ?? [context.root]);
   let observedBytes: Buffer | undefined;
   const tool = createReadTool(context.cwd, {
@@ -113,12 +128,20 @@ export async function readFileSnapshotTool(
     offset: input.offset,
     limit: input.limit,
   }, context);
-  return {
-    ...response,
-    contentSha256: observedBytes
-      ? createHash("sha256").update(observedBytes).digest("hex")
-      : undefined,
-  };
+  const bytes = observedBytes as Buffer | undefined;
+  const contentSha256 = bytes && createHash("sha256").update(bytes).digest("hex");
+  if (response.isError || !bytes || response.content.some((block) => block.type !== "text")) {
+    return { ...response, contentSha256 };
+  }
+  try {
+    const { text, ...sourceRange } = pageInspectionText(
+      projectText(bytes.toString("utf8")), input.offset ?? 1, input.column ?? 0,
+      input.limit ?? 600, 36_000,
+    );
+    return { content: [{ type: "text", text }], contentSha256, sourceRange };
+  } catch (error) {
+    return { content: formatToolError(error), isError: true };
+  }
 }
 
 export async function writeFileTool(input: WriteToolInput, context: ToolContext): Promise<ToolResponse> {
