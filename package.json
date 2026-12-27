@@ -160,7 +160,7 @@
     "express": "^5.2.1",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
-    "semver": "^7.8.4",
+    "semver": "^7.8.6",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -180,7 +180,6 @@
     "vite-plugin-singlefile": "^2.3.3"
   },
   "overrides": {
-    "@hono/node-server": "2.1.5",
     "body-parser": "2.4.0",
     "express": {
       "qs": "6.17.1"
