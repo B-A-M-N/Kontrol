@@ -96,12 +96,22 @@ export interface ReviewedTaskModeQualificationStatus {
   reason?: string;
 }
 
+export type OperationalProviderConfigState = "matched" | "drifted" | "unknown";
+
+export interface OperationalProviderReadiness {
+  providerConfigState: OperationalProviderConfigState;
+  expectedProviderConfigFingerprint?: string;
+  effectiveProviderConfigFingerprint?: string;
+  providerConfigDrift: boolean;
+}
+
 export interface OperationalQualificationStatus {
   buildId: string;
   toolSurfaceVersion: string;
   deploymentProfile?: string;
   qualified: boolean;
   items: OperationalQualificationItem[];
+  providerReadiness?: OperationalProviderReadiness;
   reviewedTaskModes?: {
     directReviewer: ReviewedTaskModeQualificationStatus;
     webuiSupervised: ReviewedTaskModeQualificationStatus;

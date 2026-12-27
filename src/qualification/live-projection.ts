@@ -18,6 +18,7 @@ import { readBuildIdentity } from "../runtime-identity.js";
 import type { WebUiConversationMode } from "../webui-projects/types.js";
 import {
   evaluateOperationalQualification,
+  type OperationalProviderReadiness,
   type OperationalQualificationStatus,
 } from "./operational-status.js";
 import { resolveQualificationContext } from "./qualification-context.js";
@@ -112,6 +113,7 @@ export function projectLiveOperationalQualification(input: {
   workspaceAppBuildIdOverride?: string;
   toolSurfaceVersionOverride?: string;
   providerConfigFingerprint?: string;
+  effectiveProviderConfigFingerprint?: string;
   query?: LiveQualificationQueryOptions;
 }): LiveOperationalQualificationProjection {
   const buildMeta = input.buildMetaPath ? readBuildIdentity(input.buildMetaPath) : {};
@@ -182,8 +184,32 @@ export function projectLiveOperationalQualification(input: {
     providerConfigFingerprint: input.providerConfigFingerprint,
   });
 
+  const expectedProviderFp = input.providerConfigFingerprint?.trim() || undefined;
+  const effectiveProviderFp = input.effectiveProviderConfigFingerprint?.trim() || undefined;
+  const providerReadiness: OperationalProviderReadiness = !expectedProviderFp || !effectiveProviderFp
+    ? {
+        providerConfigState: "unknown",
+        ...(expectedProviderFp ? { expectedProviderConfigFingerprint: expectedProviderFp } : {}),
+        ...(effectiveProviderFp ? { effectiveProviderConfigFingerprint: effectiveProviderFp } : {}),
+        providerConfigDrift: false,
+      }
+    : expectedProviderFp === effectiveProviderFp
+      ? {
+          providerConfigState: "matched",
+          expectedProviderConfigFingerprint: expectedProviderFp,
+          effectiveProviderConfigFingerprint: effectiveProviderFp,
+          providerConfigDrift: false,
+        }
+      : {
+          providerConfigState: "drifted",
+          expectedProviderConfigFingerprint: expectedProviderFp,
+          effectiveProviderConfigFingerprint: effectiveProviderFp,
+          providerConfigDrift: true,
+        };
+
   return {
     ...status,
+    providerReadiness,
     serverVersion,
     ...(contentSha256 ? { contentSha256 } : {}),
     ...(workspaceAppBuildId ? { workspaceAppBuildId } : {}),

@@ -63,6 +63,7 @@ export function registerQualificationGovernanceTools(
         runtimeConfigFingerprint: z.string(),
         qualified: z.boolean(),
         items: z.array(z.record(z.string(), z.unknown())),
+        providerReadiness: z.record(z.string(), z.unknown()).optional(),
         reviewedTaskModes: z.record(z.string(), z.unknown()).optional(),
         webuiSubject: z.record(z.string(), z.unknown()),
         webuiSubjectFingerprint: z.string(),
@@ -89,11 +90,13 @@ export function registerQualificationGovernanceTools(
             windowState.record.candidateContentSha256,
           )
         : undefined;
+      const effectiveProviderConfigFingerprint = readEffectiveHermesProviderConfigFingerprint();
       const projection = projectLiveOperationalQualification({
         db: config.db,
         serverConfig: config.serverConfig,
         buildMetaPath,
         providerConfigFingerprint,
+        effectiveProviderConfigFingerprint,
         query: args,
       });
       const acceptanceVerified = stateDir && windowState.status === "valid"
@@ -103,7 +106,7 @@ export function registerQualificationGovernanceTools(
             activeBuildId: projection.buildId,
             activeContentSha256: projection.contentSha256,
             runtimeConfigFingerprint: projection.runtimeConfigFingerprint,
-            effectiveProviderConfigFingerprint: readEffectiveHermesProviderConfigFingerprint(),
+            effectiveProviderConfigFingerprint,
           })
         : false;
       const windowEval = evaluateQualificationWindow({
@@ -116,6 +119,7 @@ export function registerQualificationGovernanceTools(
       const payload = {
         ...projection,
         items: projection.items as unknown as Array<Record<string, unknown>>,
+        ...(projection.providerReadiness ? { providerReadiness: projection.providerReadiness as unknown as Record<string, unknown> } : {}),
         ...(projection.reviewedTaskModes ? { reviewedTaskModes: projection.reviewedTaskModes as unknown as Record<string, unknown> } : {}),
         qualificationWindow: {
           state: windowState.status,

@@ -750,6 +750,55 @@ export interface DispatchWindowAdmissionResult {
  * - Releases restriction on acceptance ONLY when signed acceptance evidence is
  *   authentic and matches the active build, digest, and runtime configuration.
  */
+export type ProviderConfigState = "matched" | "drifted" | "unknown";
+
+export interface ProviderConfigReadinessProjection {
+  providerConfigState: ProviderConfigState;
+  expectedProviderConfigFingerprint?: string;
+  effectiveProviderConfigFingerprint?: string;
+  providerConfigDrift: boolean;
+}
+
+/**
+ * Evaluate provider/adapter configuration readiness independently of
+ * deployment-level production acceptance.
+ *
+ * - Missing expected (verified preflight) or effective (live Hermes)
+ *   fingerprint produces `unknown`, never a silent `matched`.
+ * - Matching fingerprints produce `matched` (`providerConfigDrift: false`).
+ * - Divergent fingerprints produce `drifted` (`providerConfigDrift: true`)
+ *   without revoking the immutable core artifact's deployment acceptance.
+ */
+export function evaluateProviderConfigReadiness(input: {
+  expectedProviderConfigFingerprint?: string;
+  effectiveProviderConfigFingerprint?: string;
+}): ProviderConfigReadinessProjection {
+  const expected = input.expectedProviderConfigFingerprint?.trim() || undefined;
+  const effective = input.effectiveProviderConfigFingerprint?.trim() || undefined;
+  if (!expected || !effective) {
+    return {
+      providerConfigState: "unknown",
+      ...(expected ? { expectedProviderConfigFingerprint: expected } : {}),
+      ...(effective ? { effectiveProviderConfigFingerprint: effective } : {}),
+      providerConfigDrift: false,
+    };
+  }
+  if (expected === effective) {
+    return {
+      providerConfigState: "matched",
+      expectedProviderConfigFingerprint: expected,
+      effectiveProviderConfigFingerprint: effective,
+      providerConfigDrift: false,
+    };
+  }
+  return {
+    providerConfigState: "drifted",
+    expectedProviderConfigFingerprint: expected,
+    effectiveProviderConfigFingerprint: effective,
+    providerConfigDrift: true,
+  };
+}
+
 /**
  * K-REV-064: Compute the SHA-256 fingerprint of the live effective Hermes
  * provider config (`<HERMES_HOME>/config.yaml`) independently of stored
