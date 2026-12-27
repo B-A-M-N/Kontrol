@@ -405,6 +405,9 @@ async function runHermes(root) {
   await writeFile(fakeHermesBin, `#!/bin/sh\nif [ "$1" = acp ] && [ "$2" = --check ]; then exit 0; fi\nif [ "$1" = acp ]; then\n${mutationProbeShell()}\nexit 0\nfi\nexit 93\n`);
   await chmod(fakeHermesBin, 0o700);
   const adapterPort = await freePort();
+  const hermesProfileHome = join(root, "hermes-profile-home");
+  await mkdir(hermesProfileHome, { recursive: true, mode: 0o700 });
+  await writeFile(join(hermesProfileHome, "config.yaml"), "model:\n  provider: openai\n  default: test-model\n", { mode: 0o600 });
   const adapter = spawn(process.execPath, ["scripts/acp-hermes-native-adapter.mjs"], {
     cwd: process.cwd(),
     env: adapterProcessEnvironment({
@@ -418,6 +421,8 @@ async function runHermes(root) {
       KONTROL_HERMES_EVENT_SPOOL: join(root, "hermes-event-spool.json"),
       KONTROL_HERMES_PROVIDER_SESSIONS: join(root, "hermes-provider-sessions.json"),
       KONTROL_HERMES_SESSION_HOME_ROOT: join(root, "hermes-session-homes"),
+      KONTROL_HERMES_PROFILE_HOME: hermesProfileHome,
+      OPENAI_API_KEY: "test-openai-key-for-readonly-adapter",
       HERMES_ACP_ADAPTER_PORT: String(adapterPort),
       HERMES_AGENT_ROOT: hermesRoot,
       HERMES_NATIVE_PYTHON: pythonBin,
