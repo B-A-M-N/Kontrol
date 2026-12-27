@@ -205,6 +205,7 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
       { version: 161, name: "r23-observation-delivery-correlation" },
       { version: 162, name: "o24-continuation-consumption-and-reconciliation" },
       { version: 163, name: "approval-requester-credential-fence" },
+      { version: 164, name: "work-session-execution-bindings" },
     ]);
   } finally {
     database.close();

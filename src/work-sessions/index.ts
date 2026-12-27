@@ -34,6 +34,12 @@ import { createWorkspaceLeaseStore } from "./lease-store.js";
 import { createReviewSubmissionStore } from "./review-store.js";
 import { createWorkSessionToolEventStore } from "./tool-event-store.js";
 import { createWorkSessionQueries } from "./queries.js";
+import {
+  createWorkSessionExecutionBindingStore,
+  type BindExecutionAffinityInput,
+  type TransitionExecutionAffinityOnHandoffInput,
+} from "./execution-binding-store.js";
+import type { WorkSessionExecutionBinding } from "../review-thread/worker-execution-identity.js";
 import { reconcileRuntimeStates } from "./runtime-state.js";
 import { workspaceSessions } from "../db/schema.js";
 import { eq } from "drizzle-orm";
@@ -164,6 +170,23 @@ export interface WorkSessionManager {
    * loop never sweeps unbounded sessions at once.
    */
   listSessionIdsNeedingCompaction(afterSessionId?: string, limit?: number): string[];
+  getExecutionBinding(workSessionId: string): WorkSessionExecutionBinding | undefined;
+  bindInitialExecutionAffinity(input: BindExecutionAffinityInput): {
+    ok: true;
+    binding: WorkSessionExecutionBinding;
+    created: boolean;
+  } | {
+    ok: false;
+    reason: string;
+    existing?: WorkSessionExecutionBinding;
+  };
+  transitionExecutionAffinityOnHandoff(input: TransitionExecutionAffinityOnHandoffInput): {
+    ok: true;
+    binding: WorkSessionExecutionBinding;
+  } | {
+    ok: false;
+    reason: string;
+  };
   close(): void;
 }
 
@@ -197,6 +220,7 @@ export function createWorkSessionManager(
     onTerminalFailure: options.onTerminalFailure,
   });
   const toolEvents = createWorkSessionToolEventStore(database);
+  const executionBindings = createWorkSessionExecutionBindingStore(database);
   const queries = createWorkSessionQueries(database, {
     projectIdForWorkspace: (workspaceSessionId) => sessionsProjectId(database, workspaceSessionId),
     enrichSession: (row) => sessions.enrichSession(row),
@@ -244,6 +268,9 @@ export function createWorkSessionManager(
     getWorkspaceEventCursor: (workspaceSessionId) => queries.getWorkspaceEventCursor(workspaceSessionId),
     listActiveWorkSessionsProjection: (workspaceSessionId) => queries.listActiveWorkSessionsProjection(workspaceSessionId),
     listSessionIdsNeedingCompaction: (afterSessionId, limit) => queries.listSessionIdsNeedingCompaction(afterSessionId, limit),
+    getExecutionBinding: (workSessionId) => executionBindings.get(workSessionId),
+    bindInitialExecutionAffinity: (input) => executionBindings.bindInitial(input),
+    transitionExecutionAffinityOnHandoff: (input) => executionBindings.transitionOnCommittedHandoff(input),
     // P2 #56: Only close the DB handle if this manager opened it
     close(): void {
       if (ownsDatabase) {

@@ -186,6 +186,7 @@ const migrations: Migration[] = [
   { version: 161, name: "r23-observation-delivery-correlation", up: migrateR23ObservationDeliveryCorrelation },
   { version: 162, name: "o24-continuation-consumption-and-reconciliation", up: migrateO24ContinuationConsumptionAndReconciliation },
   { version: 163, name: "approval-requester-credential-fence", up: migrateApprovalRequesterCredentialFence },
+  { version: 164, name: "work-session-execution-bindings", up: migrateWorkSessionExecutionBindings },
 ];
 
 // K-REV-028A: the credential-rotation fence of the REQUESTER captured when
@@ -195,6 +196,37 @@ const migrations: Migration[] = [
 // consumable under the authority-scoped waiter key alone.
 function migrateApprovalRequesterCredentialFence(sqlite: Database.Database): void {
   addColumnIfMissing(sqlite, "approval_requests", "requester_credential_generation", "integer");
+}
+
+function migrateWorkSessionExecutionBindings(sqlite: Database.Database): void {
+  sqlite.exec(`
+    create table if not exists work_session_execution_bindings (
+      work_session_id text primary key references work_sessions(id) on delete cascade,
+      binding_generation integer not null default 1,
+      agent_id text not null,
+      adapter text not null,
+      adapter_generation text not null,
+      adapter_build_id text,
+      adapter_content_sha256 text,
+      provider text not null,
+      model text not null,
+      provider_generation text,
+      provider_config_sha256 text,
+      runtime_generation text,
+      hermes_version text,
+      source_run_id text not null,
+      source_attempt_number integer not null,
+      source_dispatch_idempotency_key text not null,
+      affinity_json text not null,
+      affinity_sha256 text not null,
+      handoff_transfer_id text,
+      previous_affinity_sha256 text,
+      bound_at text not null,
+      updated_at text not null
+    );
+    create index if not exists idx_ws_exec_bindings_agent
+      on work_session_execution_bindings(agent_id);
+  `);
 }
 
 function migrateParticipantExecutionAuthorityAndQualificationPhases(sqlite: Database.Database): void {
