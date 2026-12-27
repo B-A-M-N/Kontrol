@@ -415,7 +415,7 @@ async function handleRequest(req, res) {
       ...(adapterBuildIdentity.artifactPath ? { artifactPath: adapterBuildIdentity.artifactPath } : {}),
       executionIdentity: {
         ...(agentIdentity?.agentId ? { agent_id: agentIdentity.agentId } : {}),
-        runtime_instance_id: RUNTIME_INSTANCE_ID,
+        runtime_instance_id: adapterRuntimeInstanceId,
         adapter: "crush",
         adapter_generation: adapterGenerationId,
         adapter_build_id: adapterBuildIdentity.buildId,
