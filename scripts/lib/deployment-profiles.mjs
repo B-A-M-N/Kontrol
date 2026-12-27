@@ -8,7 +8,10 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveContractRequiredQualificationKinds } from "./operational-capability-contract.mjs";
+import {
+  assertConsistentOperationalProfileContract,
+  resolveContractRequiredQualificationKinds,
+} from "./operational-capability-contract.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 export const DEFAULT_PROFILES_MANIFEST_PATH = join(root, "deploy", "qualification", "deployment-profiles.json");
@@ -79,24 +82,36 @@ export function resolveDeploymentProfile(profileId, {
     requireAgentMessageReceipt: false,
     requirePersistentReviewLoop: false,
   };
+  assertConsistentOperationalProfileContract({
+    deploymentProfile: opRaw.deploymentProfile,
+    requireAgentMessageReceipt: opRaw.requireAgentMessageReceipt,
+    requirePersistentReviewLoop: opRaw.requirePersistentReviewLoop,
+  });
   const normalizedCapabilities = [...new Set(
     (Array.isArray(opRaw.requiredCapabilities) ? opRaw.requiredCapabilities : [])
       .filter((c) => typeof c === "string" && c.trim().length > 0)
       .map((c) => c.trim().toLowerCase()),
   )].sort();
+  const effectiveRequireAgentMessageReceipt = opRaw.deploymentProfile === "native_orchestration"
+    ? true
+    : opRaw.requireAgentMessageReceipt === true;
+  const effectiveRequirePersistentReviewLoop = opRaw.deploymentProfile === "native_orchestration"
+    ? true
+    : opRaw.requirePersistentReviewLoop === true;
   const requiredKinds = resolveContractRequiredQualificationKinds({
     deploymentProfile: opRaw.deploymentProfile,
     requiredCapabilities: normalizedCapabilities,
-    requireAgentMessageReceipt: opRaw.requireAgentMessageReceipt === true,
-    requirePersistentReviewLoop: opRaw.requirePersistentReviewLoop === true,
+    requireAgentMessageReceipt: effectiveRequireAgentMessageReceipt,
+    requirePersistentReviewLoop: effectiveRequirePersistentReviewLoop,
+    strictDeclaration: true,
   });
   const operationalContractPayload = {
     profileId: entry.profileId,
     environment: entry.environment,
     deploymentProfile: opRaw.deploymentProfile,
     requiredCapabilities: normalizedCapabilities,
-    requireAgentMessageReceipt: opRaw.requireAgentMessageReceipt === true,
-    requirePersistentReviewLoop: opRaw.requirePersistentReviewLoop === true,
+    requireAgentMessageReceipt: effectiveRequireAgentMessageReceipt,
+    requirePersistentReviewLoop: effectiveRequirePersistentReviewLoop,
     requiredKinds,
   };
   const contractDigest = createHash("sha256")

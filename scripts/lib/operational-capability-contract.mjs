@@ -65,6 +65,33 @@ export const UNATTENDED_EXTERNAL_PROFILES = Object.freeze([
 ]);
 
 /**
+ * Validate that an explicitly declared operational profile contract does not
+ * contradict the mandatory requirements of `native_orchestration` (e.g.,
+ * declaring `requireAgentMessageReceipt: false` or
+ * `requirePersistentReviewLoop: false` on a native profile).
+ */
+export function assertConsistentOperationalProfileContract({
+  deploymentProfile,
+  requireAgentMessageReceipt,
+  requirePersistentReviewLoop,
+} = {}) {
+  if (deploymentProfile === "native_orchestration") {
+    const contradictions = [];
+    if (requireAgentMessageReceipt === false) {
+      contradictions.push("requireAgentMessageReceipt=false");
+    }
+    if (requirePersistentReviewLoop === false) {
+      contradictions.push("requirePersistentReviewLoop=false");
+    }
+    if (contradictions.length > 0) {
+      throw new Error(
+        `Contradictory native_orchestration profile contract: ${contradictions.join(", ")} cannot be disabled on native_orchestration`,
+      );
+    }
+  }
+}
+
+/**
  * Derive required operational qualification kinds strictly from the declared
  * deployment profile and capability contract — never from runtime health or
  * caller-selected subsets.
@@ -77,7 +104,15 @@ export function resolveContractRequiredQualificationKinds({
   requirePersistentReviewLoop = false,
   requireExternalReviewerRoundTrip = false,
   agentDeclaresReplyResume = false,
+  strictDeclaration = false,
 } = {}) {
+  if (strictDeclaration) {
+    assertConsistentOperationalProfileContract({
+      deploymentProfile,
+      requireAgentMessageReceipt,
+      requirePersistentReviewLoop,
+    });
+  }
   const required = new Set(ALWAYS_REQUIRED_QUALIFICATION_KINDS);
   const capList = Array.isArray(requiredCapabilities)
     ? requiredCapabilities.filter((c) => typeof c === "string")
