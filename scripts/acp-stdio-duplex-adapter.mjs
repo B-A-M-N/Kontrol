@@ -24,6 +24,7 @@ import { adapterStatePath, atomicWriteJson, prepareOwnedChild, processStartToken
 import { scrubAdapterDiagnostic } from "./lib/adapter-diagnostics.mjs";
 import { acknowledgeAdapterDispatchReceipt, adapterDispatchFingerprint, findAdapterDispatchReceipt, isTerminalAdapterDispatchStatus, loadAdapterDispatchReceipts, reconcileAdapterDispatchReceipts, recordAdapterDispatchReceipt } from "./lib/adapter-dispatch-receipts.mjs";
 import { createAdapterEventSpool } from "./lib/adapter-event-spool.mjs";
+import { canonicalizeWorkerExecutionAffinity, checkRequiredExecutionAffinity } from "./lib/execution-identity.mjs";
 import { workspaceLeaseDeadline } from "./lib/workspace-lease.mjs";
 const readOnlyModuleUrl = process.env.KONTROL_ARTIFACT_PATH
   ? pathToFileURL(resolve(process.env.KONTROL_ARTIFACT_PATH, "read-only-execution.mjs"))
@@ -212,6 +213,50 @@ function failureCategoryFor(message) {
 const ownedProcesses = new Map();
 let agentIdentity = null;
 let nativeReplyResumeSupported = false;
+const RUNTIME_INSTANCE_ID = randomUUID();
+
+function resolveStdioExecutionMetadata(agentId) {
+  const execFingerprint = agentExecutableFingerprint();
+  const runtimeGeneration = createHash("sha256").update(JSON.stringify({
+    command: AGENT_COMMAND,
+    execFingerprint,
+    dispatchMethod: DISPATCH_METHOD || "session/prompt",
+  })).digest("hex");
+  const provider = typeof process.env.ACP_STDIO_PROVIDER === "string" && process.env.ACP_STDIO_PROVIDER.trim()
+    ? process.env.ACP_STDIO_PROVIDER.trim()
+    : undefined;
+  const model = typeof process.env.ACP_STDIO_MODEL === "string" && process.env.ACP_STDIO_MODEL.trim()
+    ? process.env.ACP_STDIO_MODEL.trim()
+    : undefined;
+  const providerConfigSha256 = typeof process.env.ACP_STDIO_PROVIDER_CONFIG_SHA256 === "string"
+    && /^[a-f0-9]{64}$/i.test(process.env.ACP_STDIO_PROVIDER_CONFIG_SHA256.trim())
+    ? process.env.ACP_STDIO_PROVIDER_CONFIG_SHA256.trim()
+    : undefined;
+  const providerGeneration = (provider || model || providerConfigSha256)
+    ? createHash("sha256").update(JSON.stringify({
+        runtimeGeneration,
+        provider: provider ?? null,
+        model: model ?? null,
+        providerConfigSha256: providerConfigSha256 ?? null,
+      })).digest("hex")
+    : undefined;
+  const adapterGeneration = createHash("sha256").update(JSON.stringify({
+    adapter: "stdio-duplex",
+    execFingerprint,
+  })).digest("hex").slice(0, 32);
+  return {
+    ...(agentId ? { agent_id: agentId } : {}),
+    runtime_instance_id: RUNTIME_INSTANCE_ID,
+    adapter: "stdio-duplex",
+    adapter_generation: adapterGeneration,
+    adapter_build_id: execFingerprint,
+    runtime_generation: runtimeGeneration,
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+    ...(providerGeneration ? { provider_generation: providerGeneration } : {}),
+    ...(providerConfigSha256 ? { provider_config_sha256: providerConfigSha256 } : {}),
+  };
+}
 const eventSpool = createAdapterEventSpool({
   eventPath: EVENT_SPOOL_PATH,
   terminalPath: TERMINAL_SPOOL_PATH,
@@ -304,6 +349,7 @@ async function registerAgent() {
       .filter((capability) => capability && capability !== "native-reply-resume"),
     ...(nativeReplyResumeSupported ? ["native-reply-resume"] : []),
   ];
+  const runtimeMeta = resolveStdioExecutionMetadata(identity?.agentId);
   const res = await fetch(`${KONTROL_ACP_URL}/agents/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json", authorization: `Bearer ${AGENT_SECRET}`, ...identityHeaders(identity) },
@@ -314,6 +360,16 @@ async function registerAgent() {
       role: "agent",
       capabilities,
       ttlSeconds: 90,
+      runtimeMetadata: {
+        adapter: runtimeMeta.adapter,
+        adapterGeneration: runtimeMeta.adapter_generation,
+        adapterBuildId: runtimeMeta.adapter_build_id,
+        runtimeGeneration: runtimeMeta.runtime_generation,
+        ...(runtimeMeta.provider ? { provider: runtimeMeta.provider } : {}),
+        ...(runtimeMeta.model ? { model: runtimeMeta.model } : {}),
+        ...(runtimeMeta.provider_generation ? { providerGeneration: runtimeMeta.provider_generation } : {}),
+        ...(runtimeMeta.provider_config_sha256 ? { providerConfigSha256: runtimeMeta.provider_config_sha256 } : {}),
+      },
     }),
   });
   if (!res.ok) {
@@ -439,6 +495,29 @@ async function handle(req, res) {
   if (body.context_transfer && !isValidContextTransfer(body.context_transfer)) {
     return writeJson(res, 409, { error: { code: "context_transfer_invalid", message: "Cross-agent context transfer failed its immutable packet hash check." } });
   }
+  if (DISPATCH_METHOD && (body.required_execution_affinity || (body.continuation_id && !body.context_transfer))) {
+    return writeJson(res, 409, {
+      error: {
+        code: "unsupported_review_loop_dispatch",
+        message: `Custom dispatch method "${DISPATCH_METHOD}" does not support persistent review-loop session continuity.`,
+      },
+    });
+  }
+  const effectiveAgentId = agentIdentity?.agentId ?? body.agent_id;
+  const executionIdentity = resolveStdioExecutionMetadata(effectiveAgentId);
+  const resolvedAffinity = canonicalizeWorkerExecutionAffinity(executionIdentity, effectiveAgentId);
+  if (body.required_execution_affinity) {
+    const affinityCheck = checkRequiredExecutionAffinity(body.required_execution_affinity, executionIdentity);
+    if (!affinityCheck.ok) {
+      return writeJson(res, 409, {
+        error: {
+          code: "execution_affinity_mismatch",
+          message: affinityCheck.reason,
+          mismatches: affinityCheck.mismatches,
+        },
+      });
+    }
+  }
 
   const workspaceRoot = await validateWorkspaceRoot(body.workspace_root);
   const readOnlyAuthorization = validateReadOnlyDispatchRequest(body, workspaceRoot, ADAPTER_SECRET, agentIdentity?.agentId);
@@ -460,6 +539,8 @@ async function handle(req, res) {
     contextTransfer: body.context_transfer,
     workspaceSessionId: body.workspace_session_id,
     agentId: body.agent_id,
+    executionIdentity,
+    affinitySha256: resolvedAffinity?.affinitySha256,
     attemptNumber: body.attempt_number,
     dispatchIdempotencyKey,
     workspaceRoot,
@@ -672,6 +753,7 @@ async function handle(req, res) {
       ...(dispatchIdempotencyKey ? { dispatch_idempotency_key: dispatchIdempotencyKey } : {}),
       mode: body.mode || "async",
       duplex: true,
+      ...(run.executionIdentity?.agent_id ? { execution_identity: run.executionIdentity } : {}),
       ...(run.readOnlyExecutionReceipt ? { execution_receipt: run.readOnlyExecutionReceipt } : {}),
     });
   } catch (error) {
@@ -777,8 +859,9 @@ async function dispatchTurn(run) {
       throw new Error("continuation_session_missing: refusing to reset the implementing agent conversation.");
     }
     if (existing && (existing.agentId !== run.agentId || existing.workspaceRoot !== run.workspaceRoot
-      || (existing.protocolVersion !== undefined && existing.protocolVersion !== protocolVersion))) {
-      throw new Error("continuation_session_binding_conflict: provider conversation belongs to a different agent or workspace.");
+      || (existing.protocolVersion !== undefined && existing.protocolVersion !== protocolVersion)
+      || (existing.affinitySha256 && run.affinitySha256 && existing.affinitySha256 !== run.affinitySha256))) {
+      throw new Error("continuation_session_binding_conflict: provider conversation belongs to a different agent, workspace, or harness/model affinity.");
     }
     if (existing) {
       if (protocolVersion === 1 && !supportsSessionLoad) {
@@ -803,6 +886,11 @@ async function dispatchTurn(run) {
           agentId: run.agentId,
           workspaceRoot: run.workspaceRoot,
           protocolVersion,
+          ...(run.affinitySha256 ? { affinitySha256: run.affinitySha256 } : {}),
+          ...(run.executionIdentity?.adapter ? { adapter: run.executionIdentity.adapter } : {}),
+          ...(run.executionIdentity?.adapter_generation ? { adapterGeneration: run.executionIdentity.adapter_generation } : {}),
+          ...(run.executionIdentity?.provider ? { provider: run.executionIdentity.provider } : {}),
+          ...(run.executionIdentity?.model ? { model: run.executionIdentity.model } : {}),
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         });
