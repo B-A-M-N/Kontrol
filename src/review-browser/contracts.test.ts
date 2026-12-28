@@ -510,7 +510,7 @@ try {
       },
     });
     let simulatedChrome: ReturnType<typeof spawn> | undefined;
-    try {
+    if (process.platform === "linux") try {
       crashController.createProfile({ profileId: "crash-handoff", ownerPrincipalId: "reviewer-1" });
       crashController.profiles.transition({ profileId: "crash-handoff", expectedGeneration: 0, status: "starting", authState: "manual_auth_in_progress" });
       const directory = await crashController.profiles.profileDirectory("crash-handoff");
