@@ -695,7 +695,11 @@ try {
   db.close();
   httpServer.closeAllConnections();
   await new Promise<void>((resolve) => httpServer.close(() => resolve()));
-  rmSync(root, { recursive: true, force: true });
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (err) {
+    if (process.platform !== "win32" || (err as NodeJS.ErrnoException)?.code !== "EBUSY") throw err;
+  }
 }
 
 console.log("exact-identity-routing.test.ts: all assertions passed");
