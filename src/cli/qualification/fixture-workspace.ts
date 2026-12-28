@@ -170,7 +170,7 @@ export function prepareQualificationWorkspace(
   writeFileSync(join(workspacePath, "math.test.js"), CANONICAL_UAT_MATH_TEST_JS, "utf8");
   execFileSync("git", ["init", "-q"], { cwd: workspacePath });
   execFileSync("git", ["add", "package.json", "math.js", "math.test.js"], { cwd: workspacePath });
-  execFileSync("git", ["commit", "-q", "--no-verify", "-m", "initial qualification fixture"], { cwd: workspacePath });
+  execFileSync("git", ["-c", "user.name=Kontrol", "-c", "user.email=kontrol@local", "commit", "-q", "--no-verify", "-m", "initial qualification fixture"], { cwd: workspacePath });
   const status = execFileSync("git", ["status", "--porcelain"], {
     cwd: workspacePath,
     encoding: "utf8",

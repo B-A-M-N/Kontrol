@@ -93,7 +93,8 @@ export class EndpointPreferenceStore {
   read() {
     if (!existsSync(this.#path)) return [...this.#profileIds];
     const stats = lstatSync(this.#path);
-    if (!stats.isFile() || stats.isSymbolicLink() || (stats.mode & 0o077) !== 0
+    if (!stats.isFile() || stats.isSymbolicLink()
+      || (process.platform !== "win32" && (stats.mode & 0o077) !== 0)
       || (typeof process.getuid === "function" && stats.uid !== process.getuid())) {
       throw new Error("endpoint preference file must be an owner-only regular file");
     }
@@ -115,8 +116,10 @@ export class EndpointPreferenceStore {
     finally { closeSync(fd); }
     try {
       renameSync(temporary, this.#path);
-      const dirFd = openSync(dirname(this.#path), "r");
-      try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+      if (process.platform !== "win32") {
+        const dirFd = openSync(dirname(this.#path), "r");
+        try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+      }
     } catch (error) {
       try { unlinkSync(temporary); } catch {}
       throw error;

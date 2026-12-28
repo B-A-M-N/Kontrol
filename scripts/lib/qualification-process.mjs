@@ -11,7 +11,7 @@
  * infrastructure error, or failed cleanup is never mistaken for a pass:
  * PASSED | FAILED | TIMED_OUT | INTERRUPTED | INFRA_ERROR | CLEANUP_FAILED
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -90,6 +90,23 @@ function groupHasLiveMembers(pgid) {
     if (!sawProc) throw new Error("/proc unavailable");
     return false;
   } catch {
+    if (process.platform === "darwin") {
+      try {
+        const out = execFileSync("ps", ["-o", "pgid=,stat=", "-ax"], { encoding: "utf8" });
+        for (const line of out.split("\n")) {
+          const parts = line.trim().split(/\s+/);
+          if (parts.length < 2) continue;
+          const pgrp = Number(parts[0]);
+          const stat = parts[1] ?? "";
+          if (pgrp === pgid && !stat.startsWith("Z")) {
+            return true;
+          }
+        }
+        return false;
+      } catch {
+        // Fall through to kill probe if ps is unavailable.
+      }
+    }
     try {
       process.kill(-pgid, 0);
       return true;
