@@ -128,6 +128,7 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
     producerMismatchReason: producer.mismatchReason,
     latestSubmission,
     observedToolEvents,
+    executionToolEvents: config.workSessions.getExecutionToolEvents?.(sessionId),
     criterionStates: missionPacket?.criterionStates,
     evidenceIds: missionReceipt?.verificationEvidenceIds,
     completionReportId: missionReceipt?.completionReport?.id ?? directReportEvent?.id,

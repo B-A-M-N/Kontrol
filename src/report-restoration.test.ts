@@ -31,7 +31,12 @@ import {
   workSessionInstructions,
 } from "./bridge/shared.js";
 import { canonicalIntentFingerprint } from "./bridge/dispatch/intent.js";
-import { evaluateWorkSessionAuditCompletion, resolveSubmissionProducerRun, validateImplementationReport } from "./mission/audit-completeness.js";
+import {
+  evaluateWorkSessionAuditCompletion,
+  parseMarkdownVerificationOutcome,
+  resolveSubmissionProducerRun,
+  validateImplementationReport,
+} from "./mission/audit-completeness.js";
 import { createToolEnvelope } from "./mcp/tool-envelope.js";
 import { validateAuditReport } from "./mission/audit-report.js";
 import { sliceUtf8Page } from "./acp/registry/output-store.js";
@@ -1016,6 +1021,102 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
   assert.equal(fabricatedVerification.ok, false, "fabricated verification receipt must fail when observedToolEvents is supplied");
   assert.ok(fabricatedVerification.blockingReasons.includes("implementation_report_unverified_claim"));
 
+  // 5d-2. Generic runId alone with zero execution events must fail for BOTH passed and failed claims!
+  for (const claimedOutcome of ["passed", "failed"] as const) {
+    const runIdOnlyClaim = validateImplementationReport({
+      runId: "run-only-1",
+      verifiedSourceRef: "snap-1",
+      executionToolEvents: [],
+      summaryJson: JSON.stringify({
+        implementationReport: {
+          conclusion: "Updated parser validation to reject malformed tokens cleanly.",
+          scope: ["src/parser.ts"],
+          changes: [{ file: "src/parser.ts", description: "Added bounds check on token length.", rationale: "Prevent malformed payloads from crashing." }],
+          verification: [{ check: "npm test", outcome: claimedOutcome, evidenceReferences: ["run-only-1"] }],
+          remainingIssues: [],
+          limitations: [],
+          recommendedNextSteps: [],
+        },
+      }),
+    });
+    assert.equal(runIdOnlyClaim.ok, false, `runId alone must never validate ${claimedOutcome} without a server-recorded execution receipt`);
+    assert.ok(runIdOnlyClaim.blockingReasons.includes("implementation_report_unverified_claim"));
+  }
+
+  // 5d-3. Failed command execution validates "failed", NOT "passed"; passing command validates "passed", NOT "failed".
+  const failedExecEvent = {
+    id: 77,
+    tool: "bash",
+    inputJson: JSON.stringify({ commandPreview: "npm test", exitCode: 1, _kontrolSource: { kind: "git", ref: "snap-1" } }),
+    outputSummary: "1 test failed",
+    success: false,
+  };
+  const passedAgainstFailedExec = validateImplementationReport({
+    verifiedSourceRef: "snap-1",
+    executionToolEvents: [failedExecEvent],
+    summaryJson: JSON.stringify({
+      implementationReport: {
+        conclusion: "Updated parser validation to reject malformed tokens cleanly.",
+        scope: ["src/parser.ts"],
+        changes: [{ file: "src/parser.ts", description: "Added bounds check on token length.", rationale: "Prevent malformed payloads from crashing." }],
+        verification: [{ check: "npm test", outcome: "passed", evidenceReferences: ["npm test"] }],
+        remainingIssues: [],
+        limitations: [],
+        recommendedNextSteps: [],
+      },
+    }),
+  });
+  assert.equal(passedAgainstFailedExec.ok, false, "failed command must NOT validate a 'passed' claim");
+  const failedAgainstFailedExec = validateImplementationReport({
+    verifiedSourceRef: "snap-1",
+    executionToolEvents: [failedExecEvent],
+    summaryJson: JSON.stringify({
+      implementationReport: {
+        conclusion: "Updated parser validation to reject malformed tokens cleanly.",
+        scope: ["src/parser.ts"],
+        changes: [{ file: "src/parser.ts", description: "Added bounds check on token length.", rationale: "Prevent malformed payloads from crashing." }],
+        verification: [{ check: "npm test", outcome: "failed", evidenceReferences: ["npm test"] }],
+        remainingIssues: [],
+        limitations: [],
+        recommendedNextSteps: [],
+      },
+    }),
+  });
+  assert.equal(failedAgainstFailedExec.ok, true, `failed command must validate a 'failed' claim: ${failedAgainstFailedExec.problems.join("; ")}`);
+
+  // 5d-4. Markdown verification parser must NEVER default inconclusive/unknown outcomes to "passed".
+  assert.equal(parseMarkdownVerificationOutcome("npm test: inconclusive ref:run1"), "inconclusive");
+  assert.equal(parseMarkdownVerificationOutcome("npm test: maybe ok"), "inconclusive");
+  assert.equal(parseMarkdownVerificationOutcome("npm test: not_run"), "not_run");
+  assert.equal(parseMarkdownVerificationOutcome("npm test: failed"), "failed");
+  assert.equal(parseMarkdownVerificationOutcome("npm test: passed"), "passed");
+
+  // 5d-5. Mission criteria MUST NOT disable report substance validation ("Done." with verified criterion still fails!).
+  const doneWithCriterion = evaluateWorkSessionAuditCompletion({
+    session: {
+      id: "ws-done-with-criterion",
+      status: "awaiting_review",
+      reviewEpoch: 1,
+      taskKind: "implementation",
+      taskContract: {
+        originalTask: "Fix bug and deliver full report",
+        taskKind: "implementation",
+        reportDepth: "full",
+        requireCompleteReport: true,
+      },
+    },
+    latestSubmission: {
+      id: "sub-done-1",
+      snapshotRef: "snap-c1",
+      message: "Done.",
+    },
+    criterionStates: [{ criterionId: "C1", status: "verified" }],
+    observedToolEvents: [],
+    allowPendingSessionApproval: true,
+  });
+  assert.equal(doneWithCriterion.completionEligible, false, "P0: 'Done.' with verified mission criterion must still fail completionEligible");
+  assert.ok(doneWithCriterion.blockingReasons.includes("implementation_report_unstructured"));
+
   // 5e. Intent fingerprint version bump (v4) and distinct legacy v3 fingerprint.
   assert.equal(directBrief.intent.version, 4, "canonicalIntentFingerprint must emit version 4");
   assert.notEqual(directBrief.intentFingerprint, directBrief.legacyV3IntentFingerprint, "v4 fingerprint must differ from legacy v3");
@@ -1036,6 +1137,42 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
   const unattributedResolved = resolveSubmissionProducerRun(multiRunRegistry, "ws-multi-run", {});
   assert.equal(unattributedResolved.run, undefined, "unattributed submission must never fall back to newest run");
   assert.equal(unattributedResolved.mismatchReason, "producer_reconciliation_required");
+
+  // 5e-3. Exact dispatch attempt attribution: reject earlier attempt key, empty attempt history, and identity mismatch.
+  const attemptRegistry = {
+    getRun: () => ({ runId: "run-att-1", workSessionId: "ws-att", attemptNumber: 2 }),
+    getRunByWorkSessionId: () => ({ runId: "run-att-1", workSessionId: "ws-att", attemptNumber: 2 }),
+    listDispatchAttemptsForRun: () => [
+      { runId: "run-att-1", attemptNumber: 1, dispatchIdempotencyKey: "key-attempt-1", executionIdentitySha256: "id-1" },
+      { runId: "run-att-1", attemptNumber: 2, dispatchIdempotencyKey: "key-attempt-2", executionIdentitySha256: "id-2" },
+    ],
+  };
+  const earlierKeyRes = resolveSubmissionProducerRun(attemptRegistry, "ws-att", {
+    producerRunId: "run-att-1",
+    producerAttemptNumber: 2,
+    producerDispatchIdempotencyKey: "key-attempt-1",
+  });
+  assert.equal(earlierKeyRes.mismatchReason, "producer_dispatch_key_mismatch", "earlier attempt dispatch key must be rejected");
+  const wrongIdentityRes = resolveSubmissionProducerRun(attemptRegistry, "ws-att", {
+    producerRunId: "run-att-1",
+    producerAttemptNumber: 2,
+    producerDispatchIdempotencyKey: "key-attempt-2",
+    producerExecutionIdentitySha256: "id-1",
+  });
+  assert.equal(wrongIdentityRes.mismatchReason, "producer_execution_identity_mismatch", "mismatched execution identity must be rejected");
+  const exactMatchRes = resolveSubmissionProducerRun(attemptRegistry, "ws-att", {
+    producerRunId: "run-att-1",
+    producerAttemptNumber: 2,
+    producerDispatchIdempotencyKey: "key-attempt-2",
+    producerExecutionIdentitySha256: "id-2",
+  });
+  assert.equal(exactMatchRes.mismatchReason, undefined, "exact (session, run, attempt, key, identity) must pass");
+  const emptyHistoryRes = resolveSubmissionProducerRun(
+    { ...attemptRegistry, listDispatchAttemptsForRun: () => [] },
+    "ws-att",
+    { producerRunId: "run-att-1", producerAttemptNumber: 2, producerDispatchIdempotencyKey: "key-attempt-2" },
+  );
+  assert.equal(emptyHistoryRes.mismatchReason, "producer_reconciliation_required", "empty attempt history with supplied dispatch key must require reconciliation");
 
   // 5f. Failed live snapshot capture in tool-envelope must NOT silently fall back to historical auditSource.
   const envRoot = mkdtempSync(join(tmpdir(), "kontrol-envelope-fail-"));

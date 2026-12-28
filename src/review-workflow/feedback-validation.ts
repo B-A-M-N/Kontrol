@@ -192,6 +192,7 @@ export async function validateFeedbackPreflight(
       latestSubmission: currentPending,
       observedToolEvents: workSessions.getSuccessfulInspectionEvents?.(input.sessionId)
         ?? workSessions.getAllToolEvents(input.sessionId),
+      executionToolEvents: workSessions.getExecutionToolEvents?.(input.sessionId),
       criterionStates: missionPacket?.criterionStates,
       evidenceIds: missionReceipt?.verificationEvidenceIds,
       completionReportId: missionReceipt?.completionReport?.id ?? directReportEvent?.id,

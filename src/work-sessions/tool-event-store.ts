@@ -142,6 +142,25 @@ export function createWorkSessionToolEventStore(db: DatabaseHandle) {
         .all();
       return rows.map(rowToToolEvent);
     },
+
+    /**
+     * Dedicated execution-evidence retrieval path including BOTH successful
+     * and failed command executions so verification claims are validated
+     * against actual process outcomes rather than inspection-only history.
+     */
+    getExecutionToolEvents(workSessionId: string, limit = 5000): ToolEvent[] {
+      const rows = db.db
+        .select()
+        .from(workSessionToolEvents)
+        .where(and(
+          eq(workSessionToolEvents.workSessionId, workSessionId),
+          inArray(workSessionToolEvents.tool, ["bash", "shell", "run_command", "kontrol-bash"]),
+        ))
+        .orderBy(desc(workSessionToolEvents.createdAt), desc(workSessionToolEvents.id))
+        .limit(limit)
+        .all();
+      return rows.map(rowToToolEvent);
+    },
   };
 }
 

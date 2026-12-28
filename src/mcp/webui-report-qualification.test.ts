@@ -448,7 +448,46 @@ try {
 
       // WQ-04, WQ-08, WQ-09: Paginated multibyte UTF-8 worker report -> 100% reconstruction,
       // no automatic acknowledgement, and server rejects mismatched digest on acknowledge.
-      const reportBody = `WQ_START 🚀\n${"€".repeat(12000)}\nWQ_DEFECT_1: verifyToken\nWQ_END 🔥`;
+      // The delivered report itself IS the canonical structured implementation report so
+      // WQ-11 validates the exact same artifact that the reviewer acknowledged.
+      const source = await reviewCheckpoints.captureCurrentSnapshot!({ workspaceId, root });
+      workSessions.logToolEvent({
+        workSessionId: mixedId,
+        workspaceSessionId: workspaceId,
+        tool: "bash",
+        inputJson: JSON.stringify({ commandPreview: "npm test", exitCode: 0, _kontrolSource: source }),
+        outputSummary: "all parser and auth unit tests passed (exit 0)",
+        success: true,
+        elapsedMs: 42,
+      });
+      const reportBody = [
+        "# Implementation Report — WQ_START 🚀",
+        "",
+        "## Conclusion",
+        "Fixed parser edge-case handling and documented verification status across all affected modules.",
+        "",
+        "## Scope",
+        "- src/auth/verify.ts",
+        "- src/billing/invoice.ts",
+        "",
+        "## Changes",
+        "- `src/auth/verify.ts`: Replaced truthy token check with constant-time token validation — Prevent arbitrary non-empty strings from bypassing authentication.",
+        "",
+        "## Verification",
+        "- `npm test`: passed (evidence: `npm test`)",
+        "- Integration suite against external identity provider: not_run",
+        "",
+        "## Remaining Issues",
+        "- None",
+        "",
+        "## Limitations",
+        `- Multibyte payload padding: ${"€".repeat(12000)}`,
+        "- WQ_DEFECT_1: verifyToken",
+        "- Integration tests against external identity provider were not run in this sandbox.",
+        "",
+        "## Recommended Next Steps",
+        "- Run staging smoke verification after promotion. WQ_END 🔥",
+      ].join("\n");
       const expectedSha = createHash("sha256").update(reportBody, "utf8").digest("hex");
       const outputJson = serializeFinalAcpResult({}, reportBody);
       const outputPreview = reportBody.slice(0, 2000);
@@ -512,31 +551,10 @@ try {
         arguments: { runId: run.runId, offset: 0, limit: 16384 },
       });
       assert.equal((afterAckPage.structuredContent as { reportAcknowledged?: boolean }).reportAcknowledged, true, "K-6: reportAcknowledged must be true after ack");
-      // WQ-11: A full implementation report must enforce canonical substance,
-      // persist exact producer binding, ignore newer unrelated runs on the same
-      // session, and never manufacture audit_complete or inspectionComplete=true.
-      const source = await reviewCheckpoints.captureCurrentSnapshot!({ workspaceId, root });
-      const canonicalMixedReport = {
-        conclusion: "Fixed parser edge-case handling and documented verification status across all affected modules.",
-        scope: ["src/auth/verify.ts", "src/billing/invoice.ts"],
-        changes: [
-          {
-            file: "src/auth/verify.ts",
-            description: "Replaced truthy token check with constant-time token validation.",
-            rationale: "Prevent arbitrary non-empty strings from bypassing authentication.",
-          },
-        ],
-        verification: [
-          {
-            check: "Unit test suite for parser and auth",
-            outcome: "passed" as const,
-            evidenceReferences: [run.runId],
-          },
-        ],
-        remainingIssues: [],
-        limitations: ["Integration tests against external identity provider were not run in this sandbox."],
-        recommendedNextSteps: ["Run staging smoke verification after promotion."],
-      };
+      // WQ-11: A full implementation report must validate the exact delivered &
+      // acknowledged artifact, verify execution claims against real execution
+      // receipts, persist exact producer binding, and never manufacture
+      // audit_complete or inspectionComplete=true.
       await reviewWorkflow.submitForReview({
         workSessionId: mixedId,
         message: reportBody,
@@ -547,7 +565,7 @@ try {
           files: 0,
           additions: 0,
           removals: 0,
-          implementationReport: canonicalMixedReport,
+          reportSha256: expectedSha,
         }),
         files: 0, additions: 0, removals: 0,
       });
@@ -912,6 +930,74 @@ try {
         reviewerPrincipalId: "reviewer-independent",
       });
       assert.equal(workSessions.get(directImplId)?.status, "approved", "WQ-11: direct implementation with canonical structured report must approve");
+
+      // WQ-11 negative control G: injected summaryJson.implementationReport whose
+      // substantive contents differ from the delivered & acknowledged worker report
+      // MUST be rejected (implementation_report_artifact_mismatch).
+      const mismatchArtifactRes = await reconnected.client.callTool({
+        name: "start_work_session",
+        arguments: {
+          workspaceId,
+          task: "Fix queue drain and deliver full report.",
+          completionPolicy: "reviewer_approval_required",
+        },
+      });
+      assert.ok(!mismatchArtifactRes.isError, JSON.stringify(mismatchArtifactRes));
+      const mismatchArtifactId = (mismatchArtifactRes.structuredContent as { sessionId: string }).sessionId;
+      const mismatchArtifactRun = agentRegistry.createRun({
+        agentName: "qual-worker",
+        workspaceSessionId: workspaceId,
+        workSessionId: mismatchArtifactId,
+        inputTask: "Fix queue drain",
+      });
+      const ackedBody = "Synthetic unrelated worker output without structured report.";
+      const ackedSha = createHash("sha256").update(ackedBody, "utf8").digest("hex");
+      const ackedOutputJson = serializeFinalAcpResult({}, ackedBody);
+      agentRegistry.updateRun(mismatchArtifactRun.runId, {
+        status: "completed",
+        outputJson: ackedOutputJson,
+        outputPreview: ackedBody,
+        ...initialReportDeliveryFields(ackedOutputJson, ackedBody),
+      });
+      agentRegistry.updateRun(mismatchArtifactRun.runId, { reportAcknowledgedSha256: ackedSha });
+      await reviewWorkflow.submitForReview({
+        workSessionId: mismatchArtifactId,
+        message: ackedBody,
+        producer: { runId: mismatchArtifactRun.runId, attemptNumber: mismatchArtifactRun.attemptNumber },
+        snapshotKind: source.kind,
+        snapshotRef: source.ref,
+        summaryJson: JSON.stringify({
+          files: 0,
+          additions: 0,
+          removals: 0,
+          implementationReport: {
+            conclusion: "Different report injected into summaryJson that does not match delivered output.",
+            scope: ["src/queue.ts"],
+            changes: [],
+            noChangesExplanation: "No code changes required.",
+            verification: [{ check: "Queue drain check", outcome: "not_run", evidenceReferences: [] }],
+            remainingIssues: [],
+            limitations: [],
+            recommendedNextSteps: [],
+          },
+        }),
+        files: 0, additions: 0, removals: 0,
+      });
+      const mismatchArtifactSub = workSessions.getLatestSubmission(mismatchArtifactId)!;
+      await assert.rejects(
+        () => reviewWorkflow.provideFeedback({
+          sessionId: mismatchArtifactId,
+          submissionId: mismatchArtifactSub.id,
+          diffSha256: mismatchArtifactSub.diffSha256,
+          reviewEpoch: mismatchArtifactSub.reviewEpoch,
+          verdict: "approve",
+          invocationOrigin: "authenticated_reviewer",
+          reviewerId: "independent-reviewer",
+          reviewerPrincipalId: "reviewer-independent",
+        }),
+        /implementation_report_artifact_mismatch|Audit completion requirements not met/,
+        "WQ-11 P1: summaryJson.implementationReport differing from acknowledged run output must be rejected",
+      );
     } finally {
       await reconnected.close();
     }

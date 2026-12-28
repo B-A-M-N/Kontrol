@@ -1,6 +1,7 @@
 import { auditInspectionPaths, isObservedPathEvidenceRef } from "./audit-observation.js";
 import {
   validateImplementationReport,
+  type ImplementationExecutionReceipt,
   type ImplementationReport,
   type ImplementationReportChange,
   type ImplementationReportVerification,
@@ -8,11 +9,16 @@ import {
 export {
   validateImplementationReport,
   extractImplementationReport,
+  extractDeliveredArtifactReport,
   parseMarkdownImplementationReport,
+  parseMarkdownVerificationOutcome,
   implementationReportSchema,
+  EXECUTION_RECEIPT_TOOLS,
+  type ImplementationExecutionReceipt,
   type ImplementationReport,
   type ImplementationReportChange,
   type ImplementationReportVerification,
+  type ImplementationVerificationOutcome,
   type ImplementationReportValidationResult,
 } from "./implementation-report.js";
 /**
@@ -206,8 +212,8 @@ export function evaluateAuditCompleteness(
 
   const reportDelivered = input.reportDeliveryState === "report_delivered";
   const reportRequired = Boolean(input.requireCompleteReport);
-  const reportEmpty = reportOnly && input.reportBodyNonEmpty === false;
-  const implReportReasons = reportOnly ? uniqueNonEmpty(input.implementationReportBlockingReasons ?? []) : [];
+  const implReportReasons = uniqueNonEmpty(input.implementationReportBlockingReasons ?? []);
+  const reportEmpty = (reportOnly || implReportReasons.length > 0) && input.reportBodyNonEmpty === false;
   const reportSatisfied = !reportRequired
     || (reportDelivered && input.reportAcknowledged !== false && !reportEmpty && implReportReasons.length === 0);
 
@@ -324,13 +330,19 @@ export function resolveSubmissionProducerRun<
   agentRegistry: {
     getRun(runId: string): TRun | undefined;
     getRunByWorkSessionId(workSessionId: string): TRun | undefined;
-    listDispatchAttemptsForRun?: (runId: string) => ReadonlyArray<{ dispatchIdempotencyKey: string }>;
+    listDispatchAttemptsForRun?: (runId: string) => ReadonlyArray<{
+      runId?: string;
+      attemptNumber?: number;
+      dispatchIdempotencyKey: string;
+      executionIdentitySha256?: string;
+    }>;
   },
   workSessionId: string,
   submission?: {
     producerRunId?: string;
     producerAttemptNumber?: number;
     producerDispatchIdempotencyKey?: string;
+    producerExecutionIdentitySha256?: string;
   },
 ): { run?: TRun; mismatchReason?: string } {
   if (submission?.producerRunId) {
@@ -344,13 +356,36 @@ export function resolveSubmissionProducerRun<
     ) {
       return { run: boundRun, mismatchReason: "producer_attempt_mismatch" };
     }
-    if (
-      submission.producerDispatchIdempotencyKey
-      && agentRegistry.listDispatchAttemptsForRun
-    ) {
+    const expectedAttemptNumber = submission.producerAttemptNumber ?? boundRun.attemptNumber;
+    if (submission.producerDispatchIdempotencyKey || submission.producerExecutionIdentitySha256) {
+      if (!agentRegistry.listDispatchAttemptsForRun) {
+        return { run: boundRun, mismatchReason: "producer_reconciliation_required" };
+      }
       const attempts = agentRegistry.listDispatchAttemptsForRun(boundRun.runId);
-      if (attempts.length > 0 && !attempts.some((a) => a.dispatchIdempotencyKey === submission.producerDispatchIdempotencyKey)) {
-        return { run: boundRun, mismatchReason: "producer_dispatch_key_mismatch" };
+      if (attempts.length === 0) {
+        return { run: boundRun, mismatchReason: "producer_reconciliation_required" };
+      }
+      const matchingAttempt = attempts.find((a) => {
+        if (a.runId && a.runId !== boundRun.runId) return false;
+        if (a.attemptNumber !== undefined && a.attemptNumber !== expectedAttemptNumber) return false;
+        if (submission.producerDispatchIdempotencyKey && a.dispatchIdempotencyKey !== submission.producerDispatchIdempotencyKey) {
+          return false;
+        }
+        return true;
+      });
+      if (!matchingAttempt) {
+        return {
+          run: boundRun,
+          mismatchReason: submission.producerDispatchIdempotencyKey
+            ? "producer_dispatch_key_mismatch"
+            : "producer_attempt_mismatch",
+        };
+      }
+      if (
+        submission.producerExecutionIdentitySha256
+        && matchingAttempt.executionIdentitySha256 !== submission.producerExecutionIdentitySha256
+      ) {
+        return { run: boundRun, mismatchReason: "producer_execution_identity_mismatch" };
       }
     }
     return { run: boundRun };
@@ -394,6 +429,7 @@ export function evaluateWorkSessionAuditCompletion(params: {
     producerRunId?: string;
     producerAttemptNumber?: number;
     producerDispatchIdempotencyKey?: string;
+    producerExecutionIdentitySha256?: string;
     files?: Array<{ path: string }>;
   };
   /** Optional explicit producer-binding mismatch from resolveSubmissionProducerRun. */
@@ -405,12 +441,24 @@ export function evaluateWorkSessionAuditCompletion(params: {
     ref: string;
   };
   observedToolEvents?: Array<{
+    id?: string | number;
     tool: string;
     path?: string;
     inputJson?: string;
     outputSummary?: string;
     success?: boolean;
   }>;
+  /** Dedicated execution tool events (including failed commands) for verification claims. */
+  executionToolEvents?: Array<{
+    id?: string | number;
+    tool: string;
+    path?: string;
+    inputJson?: string;
+    outputSummary?: string;
+    success?: boolean;
+  }>;
+  /** Explicit server-recorded execution receipts (e.g., from mission verifier). */
+  executionReceipts?: ImplementationExecutionReceipt[];
   criterionStates?: Array<{ criterionId: string; status: string }>;
   evidenceIds?: string[];
   completionReportId?: string;
@@ -561,26 +609,27 @@ export function evaluateWorkSessionAuditCompletion(params: {
       || session.status === "cancelling"
       || Boolean(params.supervisorStatus && !["completed", "failed", "cancelled", "stopped", "paused"].includes(params.supervisorStatus));
 
-  const isImplementationReportOnly = session.taskKind === "implementation"
-    && requiresReport
+  const requiresImplementationReport = session.taskKind === "implementation" && requiresReport;
+  const isImplementationReportOnly = requiresImplementationReport
     && requiredComponents.length === 0
     && areaRecords.length === 0
     && criterionStates.length === 0;
   const reportBodyNonEmpty = run
     ? Boolean(runOutputInfo?.text.trim() && run.outputJson)
     : Boolean(params.completionReportId || directImplementationReportNonEmpty);
-  const implReportValidation = isImplementationReportOnly && reportBodyNonEmpty
+  const implReportValidation = requiresImplementationReport && (reportBodyNonEmpty || Boolean(latestSubmission))
     ? validateImplementationReport({
         summaryJson: latestSubmission?.summaryJson,
         runOutputJson: run?.outputJson,
         text: run ? runOutputInfo?.text : latestSubmission?.message,
+        deliveredReportSha256: runOutputInfo?.contentSha256,
         changedFilesCount: latestSubmission?.files?.length ?? 0,
         verifiedSourceRef,
         observedToolEvents: params.observedToolEvents,
-        evidenceIds: params.evidenceIds,
+        executionToolEvents: params.executionToolEvents,
+        executionReceipts: params.executionReceipts,
         runId: run?.runId,
-        submissionId: latestSubmission?.id,
-        completionReportId: params.completionReportId,
+        attemptNumber: run?.attemptNumber,
       })
     : undefined;
   const effectiveProducerMismatch = params.producerMismatchReason ?? (

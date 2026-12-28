@@ -761,6 +761,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
                   latestSubmission,
                   observedToolEvents: config.workSessions.getSuccessfulInspectionEvents?.(sessionId)
                     ?? config.workSessions.getAllToolEvents(sessionId),
+                  executionToolEvents: config.workSessions.getExecutionToolEvents?.(sessionId),
                   criterionStates: missionPacket?.criterionStates,
                   evidenceIds: missionReceipt?.verificationEvidenceIds,
                   completionReportId: missionReceipt?.completionReport?.id ?? directReportEvent?.id,
