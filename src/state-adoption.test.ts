@@ -73,9 +73,10 @@ try {
   // the owner record is published. A retry must verify the exact source and
   // backup identities, then finish the same transaction without inventing a
   // second owner.
-  const interruptedRoot = join(root, "interrupted");
-  const { mkdirSync: mkdirInterrupted } = await import("node:fs");
-  mkdirInterrupted(interruptedRoot, { recursive: true });
+  const interruptedRaw = join(root, "interrupted");
+  const { mkdirSync: mkdirInterrupted, realpathSync: realpathInterrupted } = await import("node:fs");
+  mkdirInterrupted(interruptedRaw, { recursive: true });
+  const interruptedRoot = realpathInterrupted(interruptedRaw);
   const interruptedDbPath = databasePath(interruptedRoot);
   const interruptedDb = new Database(interruptedDbPath);
   try {
