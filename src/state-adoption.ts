@@ -78,6 +78,7 @@ function schemaLedger(sqlite: Database.Database): { version: number; hash: strin
 }
 
 function syncDirectory(path: string): void {
+  if (process.platform === "win32") return;
   const fd = openSync(path, "r");
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
