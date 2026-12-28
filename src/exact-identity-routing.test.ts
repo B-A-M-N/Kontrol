@@ -58,6 +58,9 @@ const config = loadConfig({
   KONTROL_POLICY_MODE: "allow",
   KONTROL_LOG_LEVEL: "error",
   KONTROL_BUILD_ID: "exact-id-test-build",
+  // Prevent the reviewer turn dispatcher from launching a real host Chrome
+  // daemon during this unit test (settler commits settlement directly).
+  KONTROL_REVIEW_BROWSER_CHROME_PATH: join(root, "no-such-chrome-binary"),
 });
 
 const prevBuildId = process.env.KONTROL_BUILD_ID;

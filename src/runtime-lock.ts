@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -136,31 +136,40 @@ async function acquireRuntimeLockGuard(stateDir: string): Promise<RuntimeLockGua
     pid: process.pid,
     startToken: processStartToken(process.pid),
   };
+  const payload = `${JSON.stringify(guard)}\n`;
+  const tmpPath = `${path}.tmp-${guard.token}`;
+  writeFileSync(tmpPath, payload, { flag: "wx", mode: 0o600 });
   const deadline = Date.now() + 10_000;
-  for (;;) {
-    try {
-      writeFileSync(path, `${JSON.stringify(guard)}\n`, { flag: "wx", mode: 0o600 });
-      return guard;
-    } catch (error) {
-      const errno = error as NodeJS.ErrnoException;
-      if (errno.code !== "EEXIST") throw error;
-      let existing: RuntimeLockGuardRecord | undefined;
-      try { existing = JSON.parse(readFileSync(path, "utf8")) as RuntimeLockGuardRecord; } catch { /* reclaim malformed guard atomically */ }
-      if (isRuntimeLockGuardLive(existing)) {
-        if (Date.now() >= deadline) throw new Error("Timed out waiting for Kontrol runtime-lock arbitration.");
-        await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
-        continue;
-      }
-      // Rename is the arbitration step for stale takeover. Only the process
-      // that wins this atomic rename may remove the stale guard and retry O_EXCL.
-      const reclaimPath = `${path}.reclaim-${guard.token}`;
+  try {
+    for (;;) {
       try {
-        renameSync(path, reclaimPath);
-        unlinkSync(reclaimPath);
-      } catch {
-        // Another contender won the stale-guard race; re-read and retry.
+        // Atomic link publishes the fully-written guard payload in one step so
+        // concurrent contenders never observe a 0-byte file and falsely reclaim it.
+        linkSync(tmpPath, path);
+        return guard;
+      } catch (error) {
+        const errno = error as NodeJS.ErrnoException;
+        if (errno.code !== "EEXIST") throw error;
+        let existing: RuntimeLockGuardRecord | undefined;
+        try { existing = JSON.parse(readFileSync(path, "utf8")) as RuntimeLockGuardRecord; } catch { /* reclaim malformed guard atomically */ }
+        if (isRuntimeLockGuardLive(existing)) {
+          if (Date.now() >= deadline) throw new Error("Timed out waiting for Kontrol runtime-lock arbitration.");
+          await new Promise((resolvePromise) => setTimeout(resolvePromise, 10));
+          continue;
+        }
+        // Rename is the arbitration step for stale takeover. Only the process
+        // that wins this atomic rename may remove the stale guard and retry linkSync.
+        const reclaimPath = `${path}.reclaim-${guard.token}`;
+        try {
+          renameSync(path, reclaimPath);
+          unlinkSync(reclaimPath);
+        } catch {
+          // Another contender won the stale-guard race; re-read and retry.
+        }
       }
     }
+  } finally {
+    try { unlinkSync(tmpPath); } catch { /* best-effort cleanup */ }
   }
 }
 

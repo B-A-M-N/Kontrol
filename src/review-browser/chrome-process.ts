@@ -103,7 +103,12 @@ export function chromeArguments(profileDirectory: string, purpose: ChromeLaunchP
 }
 
 function chromeBinary(explicit?: string, purpose: ChromeLaunchPurpose = "controlled_review"): string {
-  if (explicit) return explicit;
+  if (explicit) {
+    if (!existsSync(explicit)) {
+      throw new Error("Configured KONTROL_REVIEW_BROWSER_CHROME_PATH does not exist.");
+    }
+    return explicit;
+  }
   const candidates = process.platform === "linux"
     ? purpose === "manual_authentication"
       ? ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"]
