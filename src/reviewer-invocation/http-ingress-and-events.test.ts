@@ -78,13 +78,15 @@ try {
   const badSecretStore = new SubscriptionSecretStore(secretsDir);
   badSecretStore.issue("k1");
   const secretFile = join(secretsDir, "reviewer-event-secrets.json");
-  chmodSync(secretFile, 0o644);
-  assert.throws(
-    () => badSecretStore.get("k1"),
-    (e: unknown) => e instanceof SubscriptionSecretStoreError && e.code === "insecure_permissions",
-    "secret store must fail closed on overly permissive file permissions",
-  );
-  chmodSync(secretFile, 0o600);
+  if (process.platform !== "win32") {
+    chmodSync(secretFile, 0o644);
+    assert.throws(
+      () => badSecretStore.get("k1"),
+      (e: unknown) => e instanceof SubscriptionSecretStoreError && e.code === "insecure_permissions",
+      "secret store must fail closed on overly permissive file permissions",
+    );
+    chmodSync(secretFile, 0o600);
+  }
   writeFileSync(secretFile, "{corrupted-json", { mode: 0o600 });
   assert.throws(
     () => badSecretStore.get("k1"),

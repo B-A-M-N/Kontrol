@@ -104,9 +104,11 @@ try {
     assert.equal(childEnv.KONTROL_DIAGNOSTICS_SECRET, undefined);
 
     // #9: buildWebUiTunnelChildEnv fails closed on 0644 and symlinked auth.json
-    chmodSync(setupRes.authPath, 0o644);
-    assert.throws(() => buildWebUiTunnelChildEnv({ KONTROL_CONFIG_DIR: cfgDir }), /0600|permissive/i);
-    chmodSync(setupRes.authPath, 0o600);
+    if (process.platform !== "win32") {
+      chmodSync(setupRes.authPath, 0o644);
+      assert.throws(() => buildWebUiTunnelChildEnv({ KONTROL_CONFIG_DIR: cfgDir }), /0600|permissive/i);
+      chmodSync(setupRes.authPath, 0o600);
+    }
 
     const symCfgDir = join(root, "sym-cfg");
     mkdirSync(symCfgDir, { recursive: true });
@@ -148,15 +150,17 @@ try {
     );
 
     // #12: scripts/kontrol-tunnel.sh --authority webui rejects permissive 0644 auth.json
-    const dotEnv = join(root, "tunnel.env");
-    writeFileSync(dotEnv, "KONTROL_AUTH_MODE=tunnel\n");
-    chmodSync(setupRes.authPath, 0o644);
-    assert.throws(() => execFileSync("bash", ["scripts/kontrol-tunnel.sh", "--authority", "webui", "--print-effective-args"], {
-      cwd: process.cwd(),
-      env: { ...process.env, KONTROL_ENV_FILE: dotEnv, KONTROL_CONFIG_DIR: cfgDir, KONTROL_WEBUI_REVIEWER_SECRET: "" },
-      stdio: "pipe",
-    }), "kontrol-tunnel.sh must reject 0644 auth.json");
-    chmodSync(setupRes.authPath, 0o600);
+    if (process.platform !== "win32") {
+      const dotEnv = join(root, "tunnel.env");
+      writeFileSync(dotEnv, "KONTROL_AUTH_MODE=tunnel\n");
+      chmodSync(setupRes.authPath, 0o644);
+      assert.throws(() => execFileSync("bash", ["scripts/kontrol-tunnel.sh", "--authority", "webui", "--print-effective-args"], {
+        cwd: process.cwd(),
+        env: { ...process.env, KONTROL_ENV_FILE: dotEnv, KONTROL_CONFIG_DIR: cfgDir, KONTROL_WEBUI_REVIEWER_SECRET: "" },
+        stdio: "pipe",
+      }), "kontrol-tunnel.sh must reject 0644 auth.json");
+      chmodSync(setupRes.authPath, 0o600);
+    }
 
     // #28: kontrol webui enable refuses without --force-offline and requires authority='webui'
     await assert.rejects(async () => await runWebUiEnable({ KONTROL_CONFIG_DIR: cfgDir }), /force-offline/i);

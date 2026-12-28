@@ -81,7 +81,7 @@ export class ScopedTransportCredentialStore {
         `Transport credential store ${this.filePath} is owned by uid ${st.uid}, expected ${process.getuid()}.`,
       );
     }
-    if ((st.mode & 0o077) !== 0) {
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
       throw new TransportCredentialStoreError(
         "insecure_permissions",
         `Transport credential store ${this.filePath} has insecure permissions (${(st.mode & 0o777).toString(8)}); expected 0600.`,

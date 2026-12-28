@@ -218,7 +218,7 @@ function readPtyWorkerCredential(): { credential: PtyWorkerCredential; credentia
   const canonicalPath = realpathSync(credentialPath);
   const fileStat = lstatSync(credentialPath);
   const directoryStat = lstatSync(dirname(canonicalPath));
-  if (!fileStat.isFile() || fileStat.isSymbolicLink() || (fileStat.mode & 0o077) !== 0
+  if (!fileStat.isFile() || fileStat.isSymbolicLink() || (process.platform !== "win32" && (fileStat.mode & 0o077) !== 0)
     || !directoryStat.isDirectory() || directoryStat.isSymbolicLink()
     || !basename(dirname(canonicalPath)).startsWith("agent-pty-review-")
     || basename(canonicalPath) !== "credential.json") {

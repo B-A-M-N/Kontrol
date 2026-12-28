@@ -210,7 +210,7 @@ function validateHermesProfileSource(sourceRoot, workspaceRoot) {
     if (entry.isSymbolicLink() || !entry.isFile()) {
       throw new Error(`Hermes provider profile entry is invalid: ${name}`);
     }
-    if (name === "auth.json" && (entry.mode & 0o077) !== 0) {
+    if (name === "auth.json" && process.platform !== "win32" && (entry.mode & 0o077) !== 0) {
       throw new Error("Hermes provider profile auth.json must be mode 0600 or stricter.");
     }
   }

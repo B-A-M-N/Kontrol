@@ -97,7 +97,7 @@ function value(args: string[], name: string): string | undefined {
 
 export function readWorkerControlCredential(path: string): string {
   const info = lstatSync(path);
-  if (!info.isFile() || info.isSymbolicLink() || (info.mode & 0o077) !== 0) {
+  if (!info.isFile() || info.isSymbolicLink() || (process.platform !== "win32" && (info.mode & 0o077) !== 0)) {
     throw new Error("worker-control credential must be a private regular file (mode 0600)");
   }
   return readFileSync(path, "utf8").trim();

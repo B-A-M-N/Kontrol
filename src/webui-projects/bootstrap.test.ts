@@ -488,9 +488,11 @@ try {
   assert.ok((reloadedCfg.webuiReviewerSecret?.length ?? 0) >= 32);
 
   // Item #8: auth.json confidentiality enforced on READ (0644 rejected, 0600 accepted)
-  chmodSync(setupRes.authPath, 0o644);
-  assert.throws(() => loadKontrolFiles({ KONTROL_CONFIG_DIR: setupCfgDir }), /too permissive|chmod 0600/i);
-  chmodSync(setupRes.authPath, 0o600);
+  if (process.platform !== "win32") {
+    chmodSync(setupRes.authPath, 0o644);
+    assert.throws(() => loadKontrolFiles({ KONTROL_CONFIG_DIR: setupCfgDir }), /too permissive|chmod 0600/i);
+    chmodSync(setupRes.authPath, 0o600);
+  }
   assert.ok(loadKontrolFiles({ KONTROL_CONFIG_DIR: setupCfgDir }).auth.webuiReviewerSecret);
 
   assert.throws(() => loadConfig({
