@@ -160,7 +160,7 @@ try {
     assert.equal(profile.authState, "unknown", "authentication status is independent of browser process status");
     const directory = await profiles.profileDirectory(profile.id);
     assert.ok(directory.startsWith(join(root, "state", "reviewer-browser", "profiles")));
-    assert.equal((await stat(directory)).mode & 0o777, 0o700);
+    if (process.platform !== "win32") assert.equal((await stat(directory)).mode & 0o777, 0o700);
     assert.throws(() => profiles.create({ id: "../outside", ownerPrincipalId: "reviewer-1" }));
     assert.throws(() => profiles.create({ id: "reviewer-default", ownerPrincipalId: "reviewer-2" }), /another principal/i);
   } finally { db.close(); }

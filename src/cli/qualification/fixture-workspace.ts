@@ -9,7 +9,7 @@
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { flagValue, loadQualificationConfig } from "./context.js";
 
 const CANONICAL_UAT_PACKAGE_JSON = `${JSON.stringify({
@@ -64,10 +64,33 @@ function normalizeCommandString(raw: string): string {
   return raw.trim().replace(/\s+/g, " ");
 }
 
+function canonicalizeCandidatePath(absPath: string): string {
+  try {
+    return realpathSync(absPath);
+  } catch {
+    // Canonicalize the nearest existing ancestor so symlinked temp roots
+    // (macOS /var -> /private/var, Windows 8.3 short paths) match canonicalRoot
+    // even when the target file does not exist yet.
+    const tail: string[] = [];
+    let current = absPath;
+    for (;;) {
+      const parent = dirname(current);
+      if (parent === current) return absPath;
+      tail.unshift(basename(current));
+      current = parent;
+      try {
+        return join(realpathSync(current), ...tail);
+      } catch {
+        // continue walking up
+      }
+    }
+  }
+}
+
 function isExactRelativeMatch(root: string, candidatePath: string, allowed: ReadonlySet<string>): boolean {
   const trimmed = candidatePath.trim();
   if (!trimmed) return false;
-  const abs = resolve(root, trimmed);
+  const abs = canonicalizeCandidatePath(resolve(root, trimmed));
   const rel = relative(root, abs).replace(/\\/g, "/");
   if (!rel || rel.startsWith("..") || rel.startsWith("/")) return false;
   return allowed.has(rel);

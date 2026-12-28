@@ -491,7 +491,7 @@ try {
       );
       assert.equal(code, 0, `K-WAKE-R5-006: CLI redemption against real createServer failed: ${cliOut.join("\n")}`);
       assert.ok(readFileSync(tokenPath, "utf8").trim().startsWith("krv_"));
-      assert.equal(statSync(tokenPath).mode & 0o777, 0o600);
+      if (process.platform !== "win32") assert.equal(statSync(tokenPath).mode & 0o777, 0o600);
       srvDb.close();
     } finally {
       await new Promise<void>((resolve) => ownerHttp.close(() => resolve()));

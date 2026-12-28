@@ -544,7 +544,7 @@ try {
     assert.ok(!cliOut.join("\n").includes("krv_"), "CLI stdout must NEVER expose raw krv_ bearer token");
     const writtenToken = readFileSync(tokenOutPath, "utf8").trim();
     assert.ok(writtenToken.startsWith("krv_"), "redeemed credential written to protected file");
-    assert.equal(statSync(tokenOutPath).mode & 0o777, 0o600, "credential file must be mode 0600");
+    if (process.platform !== "win32") assert.equal(statSync(tokenOutPath).mode & 0o777, 0o600, "credential file must be mode 0600");
 
     // Pausing enrollment invalidates any unredeemed exchange handle!
     const ex2 = enrollments.issueCredentialExchange(enr.id)!;

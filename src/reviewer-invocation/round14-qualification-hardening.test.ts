@@ -632,12 +632,14 @@ try {
 
     // Verify journal permissions (0o600 file, 0o700 dir) — R14-004
     const journalFile = join(stateDir, "qualification-executions", `external-reviewer-${qualId}.json`);
-    assert.equal(statSync(journalFile).mode & 0o777, 0o600, "R14-004: journal file must have 0o600 permissions");
-    assert.equal(
-      statSync(join(stateDir, "qualification-executions")).mode & 0o777,
-      0o700,
-      "R14-004: journal dir must have 0o700 permissions",
-    );
+    if (process.platform !== "win32") {
+      assert.equal(statSync(journalFile).mode & 0o777, 0o600, "R14-004: journal file must have 0o600 permissions");
+      assert.equal(
+        statSync(join(stateDir, "qualification-executions")).mode & 0o777,
+        0o700,
+        "R14-004: journal dir must have 0o700 permissions",
+      );
+    }
 
     // Resume by qualificationId -> reconciles using the EXACT original clientMutationId,
     // recovers the existing workSessionId, and does NOT dispatch a second worker!
