@@ -271,6 +271,8 @@ async function startAdapter(name, { port, acpUrl, root, wrapper, hermes, stateDi
           ...commonEnv,
           ACP_ADAPTER_PORT: portValue,
           CRUSH_BIN: crushBin,
+          KONTROL_CRUSH_PROVIDER: "openai",
+          KONTROL_CRUSH_MODEL: "test-crush-model",
           ACP_ADAPTER_REPLAY_STORE: join(adapterDirectory, "crush-replay.json"),
           KONTROL_CRUSH_DISPATCH_RECEIPTS: join(adapterDirectory, "crush-receipts.json"),
           KONTROL_CRUSH_OWNED_PROCESSES: join(adapterDirectory, "crush-owned.json"),

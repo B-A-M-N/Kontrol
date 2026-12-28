@@ -74,7 +74,7 @@ function compileRuntimeArtifact() {
 // from KONTROL_ARTIFACT_PATH and falls back to ../dist/ only when it is unset.
 // The artifact directory is compiled once and stays valid for every later
 // step, so each step that spawns an adapter is given the same directory.
-const artifactSteps = new Set(["test:adapters", "test:lifecycle", "test:review-thread"]);
+const artifactSteps = new Set(["test:adapters", "test:integration", "test:lifecycle", "test:review-thread"]);
 let artifactCompiled = false;
 
 // Outer safety barrier per suite: a test that passes its assertions but keeps
