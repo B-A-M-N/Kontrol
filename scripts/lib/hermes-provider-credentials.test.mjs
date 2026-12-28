@@ -57,12 +57,14 @@ try {
   assert.deepEqual(grant.protectedCredentials.map((e) => e.envVar), ["OPENCODE_GO_API_KEY"]);
   assert.equal(Object.values(grant.publicEnvironment).some((v) => String(v).includes("sk-test")), false);
   // Even when fed only the public grant environment, sandbox argv cannot carry a credential.
-  const launchArgs = buildReadOnlySandboxCommand({
-    workspaceRoot: dir,
-    executable: "/usr/bin/true",
-    env: grant.publicEnvironment,
-  }).args;
-  assert.equal(JSON.stringify(launchArgs).includes("sk-test"), false, "synthetic credential must never appear in Bubblewrap arguments");
+  if (process.platform === "linux") {
+    const launchArgs = buildReadOnlySandboxCommand({
+      workspaceRoot: dir,
+      executable: "/usr/bin/true",
+      env: grant.publicEnvironment,
+    }).args;
+    assert.equal(JSON.stringify(launchArgs).includes("sk-test"), false, "synthetic credential must never appear in Bubblewrap arguments");
+  }
 
   // K-151-002: unknown/unconfigured providers never fail open.
   const unconfigured = buildWorkerReadiness({ transportReady: true, runtimeReady: true, credential: inspectProviderCredential({ provider: undefined, source: emptySource }) });
