@@ -638,12 +638,12 @@ for (const flag of ["-v", "--version"]) {
   assert.doesNotMatch(cliSource, new RegExp("[\\'\"\u0060]tailscale[\\'\"\u0060]"), "cli.ts must never pass the tailscale binary name to a spawn/exec call");
 
   const runIngress = (subcommand: "inspect" | "plan", envOverrides: Record<string, string | undefined>) =>
-    spawnSync("npx", ["tsx", "src/cli.ts", "ingress", subcommand], {
+    spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", "ingress", subcommand], {
       cwd: repositoryRoot,
       encoding: "utf8",
       env: {
         ...ambientEnv,
-        KONTROL_CONFIG_DIR: "/tmp/kontrol-cli-ingress-test",
+        KONTROL_CONFIG_DIR: join(tmpdir(), "kontrol-cli-ingress-test"),
         KONTROL_OAUTH_OWNER_TOKEN: "cli-ingress-owner-token-that-is-long-enough",
         KONTROL_ALLOWED_ROOTS: process.cwd(),
         ...envOverrides,
