@@ -10,7 +10,7 @@
  * environment. It never copies `.env` wholesale, never widens the environment
  * denylist, and never returns or logs a value except to the launch environment.
  */
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -61,9 +61,11 @@ export function readNamedDotenvValue(path, name) {
   if (!/^[A-Z][A-Z0-9_]{0,127}$/.test(name)) return undefined;
   let fd;
   try {
-    // O_NOFOLLOW closes the lstat/read TOCTOU window; all checks below use
-    // the descriptor that is actually read.
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // O_NOFOLLOW closes the lstat/read TOCTOU window on POSIX; fall back to
+    // lstatSync on platforms (win32) where constants.O_NOFOLLOW is unavailable.
+    const hasNoFollow = typeof constants.O_NOFOLLOW === "number" && constants.O_NOFOLLOW !== 0;
+    if (!hasNoFollow && lstatSync(path).isSymbolicLink()) return undefined;
+    fd = openSync(path, constants.O_RDONLY | (hasNoFollow ? constants.O_NOFOLLOW : 0));
     const info = fstatSync(fd);
     if (!info.isFile()) return undefined;
     if (process.getuid && info.uid !== process.getuid()) return undefined;

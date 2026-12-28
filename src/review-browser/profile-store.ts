@@ -40,7 +40,13 @@ async function ensurePrivateDirectory(path: string): Promise<void> {
   await mkdir(absolute, { recursive: true, mode: 0o700 });
   const stat = await lstat(absolute);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Reviewer browser profile paths must be real directories, not symlinks.");
-  if (await realpath(absolute) !== absolute) throw new Error("Reviewer browser profile path resolves through a symlink.");
+  const resolvedReal = await realpath(absolute);
+  const darwinOsTmpPrefix = process.platform === "darwin"
+    && (absolute.startsWith("/var/") || absolute.startsWith("/tmp/"))
+    && resolvedReal === `/private${absolute}`;
+  if (resolvedReal !== absolute && !darwinOsTmpPrefix) {
+    throw new Error("Reviewer browser profile path resolves through a symlink.");
+  }
   if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new Error("Reviewer browser profile directory belongs to another local user.");
   await chmod(absolute, 0o700);
 }
