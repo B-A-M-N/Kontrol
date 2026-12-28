@@ -196,7 +196,22 @@ async function executeWorkerRun(body, remoteRunId) {
       name: "submit_for_review",
       arguments: {
         sessionId: workSessionId,
-        summary: "Worker Round 2: bumped version to " + nextVersion + " per reviewer feedback",
+        message: [
+          "## Conclusion",
+          "Worker Round 2: bumped feature.ts version to " + nextVersion + " per reviewer feedback.",
+          "## Scope",
+          "- feature.ts",
+          "## Changes",
+          "- \`feature.ts\`: Updated exported version constant to " + nextVersion + " — Satisfy Round 1 review change request.",
+          "## Verification",
+          "- Fixture build check: not_run",
+          "## Remaining Issues",
+          "- None",
+          "## Limitations",
+          "- None",
+          "## Recommended Next Steps",
+          "- Approve Round 2 submission.",
+        ].join("\\n"),
         ...(sc.feedback.continuationId ? { continuationId: sc.feedback.continuationId } : {}),
       },
     });

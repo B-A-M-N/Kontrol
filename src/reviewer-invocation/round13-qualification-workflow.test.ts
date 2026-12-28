@@ -553,7 +553,22 @@ try {
       snapshotKind: snap2.snapshotKind,
       snapshotRef: snap2.snapshotRef,
       changedFiles: snap2.files,
-      message: "Round 2",
+      message: [
+        "## Conclusion",
+        "Updated qualification-marker.txt to version=2 per reviewer feedback.",
+        "## Scope",
+        "- qualification-marker.txt",
+        "## Changes",
+        "- `qualification-marker.txt`: Bumped marker to version=2 — Satisfy Round 1 review change request.",
+        "## Verification",
+        "- Marker check: not_run",
+        "## Remaining Issues",
+        "- None",
+        "## Limitations",
+        "- None",
+        "## Recommended Next Steps",
+        "- Approve Round 2 submission.",
+      ].join("\n"),
       producer: { runId: runRow.runId, attemptNumber: 1, agentId: workerAgent.id, executionIdentitySha256: execCanon.identitySha256 },
     });
     const inv2 = invocations.listByWorkSession(workSessionId).find((i) => i.submissionId === sub2.submissionId)!;

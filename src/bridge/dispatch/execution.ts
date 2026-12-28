@@ -74,15 +74,7 @@ export async function dispatchToRegisteredAgent(
   if (earlyKey) {
     const key = earlyKey;
     const recorded = config.agentRegistry.getInitialDispatchReservation(key);
-    if (recorded) {
-      return recoverInitialReservation(
-        config,
-        workspaceSessionId,
-        recorded,
-        callerIntent.intentFingerprint,
-        callerIntent.legacyV3IntentFingerprint,
-      );
-    }
+    if (recorded) return recoverInitialReservation(config, workspaceSessionId, recorded, callerIntent.intentFingerprint, callerIntent.legacyV3IntentFingerprint);
   }
 
   const target = await resolveDispatchTarget(config, { agentName });
@@ -158,13 +150,7 @@ export async function dispatchToRegisteredAgent(
   if (!admitted.ok) return admitted.result;
   const { workSessionId: wsId, createdSessionForDispatch } = admitted;
   if (admitted.adoptedViaReservation) {
-    return recoverInitialReservation(
-      config,
-      workspaceSessionId,
-      { workSessionId: wsId, taskFingerprint: callerIntent.intentFingerprint },
-      callerIntent.intentFingerprint,
-      callerIntent.legacyV3IntentFingerprint,
-    );
+    return recoverInitialReservation(config, workspaceSessionId, { workSessionId: wsId, taskFingerprint: callerIntent.intentFingerprint }, callerIntent.intentFingerprint, callerIntent.legacyV3IntentFingerprint);
   }
   let attachedReviewRoute: Awaited<ReturnType<typeof attachReviewRoute>>;
   let pinnedReviewRoute: ReturnType<typeof pinReviewAuthority> | undefined;

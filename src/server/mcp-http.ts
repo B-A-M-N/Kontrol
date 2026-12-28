@@ -457,7 +457,7 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
       operationDiagnosticFinalized = true;
       const finishedAtMs = Date.now();
       const completedResponseCloseClassification = responseCloseClassification
-        ?? (res.writableFinished ? "response_finished" : "response_incomplete");
+        ?? (res.writableFinished || (res.writableEnded && !res.destroyed) ? "response_finished" : "response_incomplete");
       const executionDurationMs = handlerStartedAt > 0
         ? Math.max(0, Math.round(performance.now() - handlerStartedAt))
         : 0;

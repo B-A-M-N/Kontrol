@@ -471,17 +471,18 @@ export function evaluateWorkSessionAuditCompletion(params: {
   const outputPreviewTruncated = Boolean(
     run && runOutputInfo && (previewBytes < runOutputInfo.totalBytes || runOutputInfo.storageTruncated),
   );
-  const directImplementationReportNonEmpty = Boolean(
-    !run
+  const hasRunOutput = Boolean(run && run.outputJson && runOutputInfo);
+  const directOrMcpWorkerReportNonEmpty = Boolean(
+    !hasRunOutput
     && session.taskKind === "implementation"
     && latestSubmission?.message?.trim(),
   );
-  const reportDeliveryState: ReportDeliveryState | undefined = run && runOutputInfo
+  const reportDeliveryState: ReportDeliveryState | undefined = hasRunOutput && run && runOutputInfo
     ? (runOutputInfo.storageTruncated
         ? "storage_truncated"
         : run.reportDeliveryState ?? (outputPreviewTruncated ? "execution_completed" : "report_delivered"))
-    : (params.completionReportId || directImplementationReportNonEmpty ? "report_delivered" : undefined);
-  const reportAcknowledged = run && runOutputInfo
+    : (params.completionReportId || directOrMcpWorkerReportNonEmpty ? "report_delivered" : undefined);
+  const reportAcknowledged = hasRunOutput && run && runOutputInfo
     ? Boolean(run.reportAcknowledgedSha256 && run.reportAcknowledgedSha256 === runOutputInfo.contentSha256)
     : undefined;
 
@@ -614,15 +615,15 @@ export function evaluateWorkSessionAuditCompletion(params: {
     && requiredComponents.length === 0
     && areaRecords.length === 0
     && criterionStates.length === 0;
-  const reportBodyNonEmpty = run
-    ? Boolean(runOutputInfo?.text.trim() && run.outputJson)
-    : Boolean(params.completionReportId || directImplementationReportNonEmpty);
+  const reportBodyNonEmpty = hasRunOutput
+    ? Boolean(runOutputInfo?.text.trim())
+    : Boolean(params.completionReportId || directOrMcpWorkerReportNonEmpty);
   const implReportValidation = requiresImplementationReport && (reportBodyNonEmpty || Boolean(latestSubmission))
     ? validateImplementationReport({
         summaryJson: latestSubmission?.summaryJson,
-        runOutputJson: run?.outputJson,
-        text: run ? runOutputInfo?.text : latestSubmission?.message,
-        deliveredReportSha256: runOutputInfo?.contentSha256,
+        runOutputJson: hasRunOutput ? run?.outputJson : undefined,
+        text: hasRunOutput ? runOutputInfo?.text : latestSubmission?.message,
+        deliveredReportSha256: hasRunOutput ? runOutputInfo?.contentSha256 : undefined,
         changedFilesCount: latestSubmission?.files?.length ?? 0,
         verifiedSourceRef,
         observedToolEvents: params.observedToolEvents,

@@ -23,6 +23,7 @@ import {
   requireWorkSessionMutation,
 } from "../shared.js";
 import type { DurableDispatchInput, DurableDispatchResult } from "./intent.js";
+import { bindFreshSessionContractAndReservation } from "./session-contract.js";
 
 export type WorkSessionAdmissionOutcome =
   | {
@@ -174,79 +175,15 @@ export async function admitWorkSessionForDispatch(
       if (text) {
         return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
       }
-      // Reject conflicting task identities when reusing a fresh undispatched session.
-      const taskSha256 = createHash("sha256").update(task, "utf8").digest("hex");
-      const existingTaskRow = config.db
-        ? config.db.sqlite.prepare("select task_sha256 as taskSha256, task_kind as taskKind from work_sessions where id = ?").get(existing.id) as { taskSha256?: string | null; taskKind?: string | null } | undefined
-        : undefined;
-      if (existingTaskRow?.taskSha256 && existingTaskRow.taskSha256 !== taskSha256) {
-        const text = `Work session ${existing.id} is already bound to a different task identity; refuse conflicting dispatch reuse.`;
-        return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: existing.id, error: text, isError: true, text } };
-      }
-      if (existing.taskKind && input.taskKind && existing.taskKind !== input.taskKind) {
-        const text = `Work session ${existing.id} is bound to taskKind="${existing.taskKind}" and cannot be reused as taskKind="${input.taskKind}".`;
-        return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: existing.id, error: text, isError: true, text } };
-      }
-
-      // Bind/upgrade contract and claim initial-dispatch reservation atomically so
-      // a reservation conflict rolls back any contract upgrade.
-      const bindContractAndReservation = () => {
-        if (config.db) {
-          const reusedTaskKind = input.taskKind ?? existing.taskKind ?? classifyWorkSessionTaskKind(task);
-          const reusedContract = buildWorkSessionTaskContract(task, {
-            taskKind: reusedTaskKind,
-            workflowMode: existing.workflowMode,
-            reportDepth: input.reportDepth,
-            requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.id ?? c.description),
-          });
-          if (!existing.taskContract) {
-            config.db.sqlite.prepare(
-              "update work_sessions set task_kind = coalesce(task_kind, ?), task_contract_json = coalesce(task_contract_json, ?), task_text = coalesce(task_text, ?), task_sha256 = coalesce(task_sha256, ?), updated_at = ? where id = ?"
-            ).run(reusedTaskKind, JSON.stringify(reusedContract), task, taskSha256, new Date().toISOString(), existing.id);
-          } else if (
-            (existing.taskContract.reportDepth !== "full" && reusedContract.reportDepth === "full")
-            || (!existing.taskContract.requireCompleteReport && reusedContract.requireCompleteReport)
-          ) {
-            const upgradedContract = {
-              ...existing.taskContract,
-              ...reusedContract,
-              ...(existing.taskContract.auditSource ? { auditSource: existing.taskContract.auditSource } : {}),
-              ...(existing.taskContract.requiredComponents?.length && !reusedContract.requiredComponents?.length
-                ? { requiredComponents: existing.taskContract.requiredComponents }
-                : {}),
-            };
-            config.db.sqlite.prepare(
-              "update work_sessions set task_kind = coalesce(task_kind, ?), task_contract_json = ?, task_text = coalesce(task_text, ?), task_sha256 = coalesce(task_sha256, ?), updated_at = ? where id = ?"
-            ).run(reusedTaskKind, JSON.stringify(upgradedContract), task, taskSha256, new Date().toISOString(), existing.id);
-          }
-        }
-        if (input.workSessionId) {
-          const claim = config.agentRegistry.bindInitialDispatchReservation({
-            reservationKey: boundSessionInitialDispatchKey(workspaceSessionId, existing.id),
-            workSessionId: existing.id,
-            taskFingerprint: intentFingerprint,
-          });
-          if (claim.workSessionId !== existing.id) throw new Error("The initial reservation is bound to a different session.");
-          adoptedViaReservation = !claim.created;
-        }
-      };
-
-      try {
-        if (config.db) {
-          config.db.sqlite.transaction(bindContractAndReservation).immediate();
-        } else {
-          bindContractAndReservation();
-        }
-      } catch (error) {
-        const text = error instanceof Error ? error.message : String(error);
-        return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: existing.id, error: text, isError: true, text } };
-      }
+      const bound = bindFreshSessionContractAndReservation({
+        config, existing, input, reservationKey: boundSessionInitialDispatchKey(workspaceSessionId, existing.id), task, intentFingerprint,
+      });
+      if (!bound.ok) return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: existing.id, error: bound.error, isError: true, text: bound.error } };
+      adoptedViaReservation = bound.adoptedViaReservation;
     } else if (input.workSessionId) {
       try {
         const claim = config.agentRegistry.bindInitialDispatchReservation({
-          reservationKey: boundSessionInitialDispatchKey(workspaceSessionId, existing.id),
-          workSessionId: existing.id,
-          taskFingerprint: intentFingerprint,
+          reservationKey: boundSessionInitialDispatchKey(workspaceSessionId, existing.id), workSessionId: existing.id, taskFingerprint: intentFingerprint,
         });
         if (claim.workSessionId !== existing.id) throw new Error("The initial reservation is bound to a different session.");
         adoptedViaReservation = !claim.created;

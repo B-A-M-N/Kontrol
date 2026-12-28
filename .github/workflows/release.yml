@@ -167,7 +167,7 @@ jobs:
           gh attestation verify .kontrol-qualification/uptime/deployment-uptime-qualification.json \
             --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
-          node --input-type=module -e '
+          node --input-type=module <<'EOF'
             import { readFileSync } from "node:fs";
             import { validateBetaDeploymentUptimeReceipt } from "./scripts/beta-soak-contract.mjs";
             import { resolveDeploymentProfile } from "./scripts/lib/deployment-profiles.mjs";
@@ -186,7 +186,7 @@ jobs:
               expectedInstanceId: bundled.soak?.finished?.instanceId,
             });
             if (!check.valid) throw new Error(`Attested uptime receipt failed subject/generation verification: ${check.reasons.join("; ")}`);
-          '
+          EOF
 
       - name: Upload the verified candidate for the publish job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

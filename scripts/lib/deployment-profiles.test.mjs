@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { resolveDeploymentProfile } from "./deployment-profiles.mjs";
 import { MINIMUM_DEPLOYMENT_UPTIME_MS, validateBetaDeploymentUptimeReceipt } from "../beta-soak-contract.mjs";
 
@@ -15,7 +15,7 @@ const env = { HOME: "/home/tester", XDG_DATA_HOME: "/home/tester/.local/share" }
 const prod = resolveDeploymentProfile("production", { env });
 assert.equal(prod.environment, "production");
 assert.equal(prod.serviceName, "kontrol-core.service");
-assert.equal(prod.stateDirectory, "/home/tester/.local/share/kontrol");
+assert.equal(prod.stateDirectory, resolve("/home/tester/.local/share/kontrol"));
 assert.equal(prod.operationalContract.deploymentProfile, "native_orchestration");
 assert.equal(prod.operationalContract.requireAgentMessageReceipt, true);
 assert.equal(prod.operationalContract.requirePersistentReviewLoop, true);
@@ -25,7 +25,7 @@ assert.equal(prod.operationalContract.requiredKinds.length, 7);
 const qual = resolveDeploymentProfile("qualification-isolated", { env });
 assert.equal(qual.environment, "qualification");
 assert.equal(qual.serviceName, "kontrol-qualification.service");
-assert.equal(qual.stateDirectory, "/home/tester/.kontrol-qualification/state");
+assert.equal(qual.stateDirectory, resolve("/home/tester/.kontrol-qualification/state"));
 assert.equal(qual.operationalContract.deploymentProfile, "native_orchestration");
 assert.equal(qual.operationalContract.requireAgentMessageReceipt, true);
 assert.equal(qual.operationalContract.requirePersistentReviewLoop, true);

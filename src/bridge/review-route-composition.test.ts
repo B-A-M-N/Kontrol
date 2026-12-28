@@ -349,7 +349,22 @@ try {
     writeFileSync(join(repoMcpApp, "app.txt"), "round-2\n");
     const sub2 = await callWorker("submit_for_review", {
       sessionId: wsSessionId,
-      summary: "Round 2 fix applied",
+      message: [
+        "## Conclusion",
+        "Updated app.txt to round-2 as requested by the reviewer.",
+        "## Scope",
+        "- app.txt",
+        "## Changes",
+        "- `app.txt`: Updated file content from round-1 to round-2 — Satisfy reviewer requested change.",
+        "## Verification",
+        "- Manual file inspection: not_run",
+        "## Remaining Issues",
+        "- None",
+        "## Limitations",
+        "- None",
+        "## Recommended Next Steps",
+        "- Approve round-2 submission.",
+      ].join("\n"),
     });
     assert.ok(!sub2.isError, `round 2 submit_for_review failed: ${JSON.stringify(sub2)}`);
     const latestSub2 = workSessions.get(wsSessionId)!.latestSubmission!;
