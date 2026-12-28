@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, parse, relative, resolve, sep } from "node:path";
 import { lstat, realpath } from "node:fs/promises";
 import { lstatSync } from "node:fs";
 
@@ -53,18 +53,25 @@ export function resolveAllowedPath(inputPath: string, cwd: string, allowedRoots:
   return assertAllowedPath(absolutePath, allowedRoots);
 }
 
+function isDarwinSystemRootSymlink(path: string): boolean {
+  return process.platform === "darwin" && (path === "/var" || path === "/tmp" || path === "/etc");
+}
+
 /** Synchronous counterpart used immediately before filesystem mutations. */
 export function assertNoSymlinkComponentsSync(absolutePath: string): void {
-  let current: string = sep;
-  const components = resolve(absolutePath).split(sep).filter(Boolean);
+  const resolved = resolve(absolutePath);
+  const { root } = parse(resolved);
+  let current: string = root || sep;
+  const components = resolved.slice(current.length).split(sep).filter(Boolean);
   for (const component of components) {
     current = resolve(current, component);
     try {
       const metadata = lstatSync(current);
       if (metadata.isSymbolicLink()) {
+        if (isDarwinSystemRootSymlink(current)) continue;
         throw new AccessDeniedError(`Symlink path components are not permitted: ${absolutePath}`);
       }
-      if (!metadata.isDirectory() && current !== resolve(absolutePath)) {
+      if (!metadata.isDirectory() && current !== resolved) {
         throw new AccessDeniedError(`Path component is not a directory: ${current}`);
       }
     } catch (err) {
@@ -131,16 +138,19 @@ export async function resolveWritablePath(absolutePath: string, canonicalRoots?:
 
 /** Reject symlink traversal, including symlinks that point back inside root. */
 async function rejectSymlinkComponents(absolutePath: string): Promise<void> {
-  let current: string = sep;
-  const components = absolutePath.split(sep).filter(Boolean);
+  const resolved = resolve(absolutePath);
+  const { root } = parse(resolved);
+  let current: string = root || sep;
+  const components = resolved.slice(current.length).split(sep).filter(Boolean);
   for (const component of components) {
     current = resolve(current, component);
     try {
       const metadata = await lstat(current);
       if (metadata.isSymbolicLink()) {
+        if (isDarwinSystemRootSymlink(current)) continue;
         throw new AccessDeniedError(`Symlink path components are not permitted: ${absolutePath}`);
       }
-      if (!metadata.isDirectory() && current !== absolutePath) {
+      if (!metadata.isDirectory() && current !== resolved) {
         throw new AccessDeniedError(`Path component is not a directory: ${current}`);
       }
     } catch (err) {

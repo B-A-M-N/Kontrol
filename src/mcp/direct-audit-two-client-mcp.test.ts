@@ -456,6 +456,7 @@ test("independent second alpha check", () => assert.match(readFileSync("src/alph
       auditor.client.close(), auditorReconnect.client.close(), foreign.client.close(),
       auditor.server.close(), auditorReconnect.server.close(), foreign.server.close(),
     ]);
+    db.close();
   }
 } finally {
   await rm(temp, { recursive: true, force: true });
