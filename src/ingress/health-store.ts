@@ -136,8 +136,10 @@ function writeStore(stateDir: string, store: HealthStore): void {
   try { writeFileSync(fd, JSON.stringify(store)); fsyncSync(fd); }
   finally { closeSync(fd); }
   renameSync(temporary, path);
-  const dirFd = openSync(stateDir, "r");
-  try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  if (process.platform !== "win32") {
+    const dirFd = openSync(stateDir, "r");
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  }
 }
 
 function withLock<T>(stateDir: string, run: () => T): T {

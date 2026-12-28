@@ -78,8 +78,10 @@ function persistPeerWorktreeOwners(stateDir: string): void {
   }
   try {
     renameSync(temporaryPath, path);
-    const directoryFd = openSync(resolve(stateDir), "r");
-    try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
+    if (process.platform !== "win32") {
+      const directoryFd = openSync(resolve(stateDir), "r");
+      try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
+    }
   } catch (error) {
     // Keep the old authority record intact if publication failed. A leftover
     // uniquely named temporary file is inert and can be removed by bounded

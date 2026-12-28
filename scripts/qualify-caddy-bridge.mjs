@@ -164,8 +164,10 @@ function persistReceipt(path, receipt) {
   try { writeFileSync(fd, JSON.stringify(receipt, null, 2) + "\n"); fsyncSync(fd); }
   finally { closeSync(fd); }
   renameSync(temporary, absolute);
-  const dirFd = openSync(dirname(absolute), "r");
-  try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  if (process.platform !== "win32") {
+    const dirFd = openSync(dirname(absolute), "r");
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  }
 }
 
 async function main() {
