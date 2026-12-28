@@ -644,9 +644,9 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
       }
       let boundSourceRef = session.taskContract?.auditSource?.ref;
-      // Multi-epoch re-audit (after changes_requested or resuming): refresh the
-      // server-owned auditSource to the live workspace snapshot so the new epoch
-      // is not deadlocked against the prior epoch's frozen ref.
+      let pendingContractUpdate: Record<string, unknown> | undefined;
+      // Multi-epoch re-audit (after changes_requested or resuming): compute the
+      // live workspace snapshot without mutating SQLite until validation passes.
       if (
         (session.status === "changes_requested" || session.status === "resuming")
         && session.taskContract
@@ -655,15 +655,10 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           const liveBaseline = await captureMissionBaseline(config, session.workspaceSessionId);
           if (liveBaseline.baselineRef && liveBaseline.baselineRef !== boundSourceRef) {
             boundSourceRef = liveBaseline.baselineRef;
-            if (config.db) {
-              const nextContract = {
-                ...session.taskContract,
-                auditSource: { kind: liveBaseline.baselineKind, ref: liveBaseline.baselineRef },
-              };
-              config.db.sqlite.prepare(
-                "update work_sessions set task_contract_json = ?, updated_at = ? where id = ?",
-              ).run(JSON.stringify(nextContract), new Date().toISOString(), sessionId);
-            }
+            pendingContractUpdate = {
+              ...session.taskContract,
+              auditSource: { kind: liveBaseline.baselineKind, ref: liveBaseline.baselineRef },
+            };
           }
         } catch {
           // Non-snapshot test stubs keep existing boundSourceRef.
@@ -696,11 +691,21 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         ? updates.map((u) => ({ ...u, sourceRevision: u.sourceRevision?.trim() || boundSourceRef }))
         : updates;
       // P0 lifecycle fence: the store rejects frozen (awaiting/in review) and
-      // terminal sessions; surface that as an explicit conflict instead of a
-      // generic failure so the caller knows a new review epoch is required.
+      // terminal sessions; persist any multi-epoch auditSource refresh atomically
+      // with updateAuditCoverage so a rejected update never mutates task_contract_json.
       let coverage;
       try {
-        coverage = config.workSessions.updateAuditCoverage(sessionId, stampedUpdates);
+        if (pendingContractUpdate && config.db) {
+          coverage = config.db.sqlite.transaction(() => {
+            const updated = config.workSessions.updateAuditCoverage(sessionId, stampedUpdates);
+            config.db!.sqlite.prepare(
+              "update work_sessions set task_contract_json = ?, updated_at = ? where id = ?",
+            ).run(JSON.stringify(pendingContractUpdate), new Date().toISOString(), sessionId);
+            return updated;
+          })();
+        } else {
+          coverage = config.workSessions.updateAuditCoverage(sessionId, stampedUpdates);
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (/frozen|immutable/.test(message)) {

@@ -1,4 +1,4 @@
-import { auditInspectionPaths } from "./audit-observation.js";
+import { auditInspectionPaths, matchesObservedEvidencePath } from "./audit-observation.js";
 /**
  * Audit-completeness contract for delegated and supervised inspection work.
  *
@@ -364,19 +364,7 @@ export function evaluateWorkSessionAuditCompletion(params: {
     // A bare tool name (or any token without a path separator) cannot prove
     // an inspection of a specific location.
     if (!baseTarget.includes("/")) return false;
-    return observedTokens.some((token) => {
-      if (!token) return false;
-      const normalized = token.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
-      if (token === ref || normalized === baseTarget) return true;
-      // Normalize trailing slashes for directory-shaped references (e.g., ls/grep
-      // called with "src/auth" matching "src/auth/").
-      const baseDir = baseTarget.replace(/\/+$/, "");
-      const normDir = normalized.replace(/\/+$/, "");
-      if (baseDir && baseDir === normDir) return true;
-      // A directory-shaped reference is proven by any successful observation
-      // strictly inside it (area prefix evidence).
-      return baseTarget.endsWith("/") && normalized.startsWith(baseTarget);
-    });
+    return observedTokens.some((token) => matchesObservedEvidencePath(ref, baseTarget, token));
   };
 
   const inspectedFromAreas: string[] = [];

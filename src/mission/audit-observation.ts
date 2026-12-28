@@ -51,3 +51,18 @@ export function auditInspectionPaths(
     } catch { return []; }
   });
 }
+
+/**
+ * Shared path-matching predicate used by both audit-completeness and
+ * audit-report validation so directory normalization (`src/auth` vs `src/auth/`)
+ * can never drift between coverage evaluation and finding validation.
+ */
+export function matchesObservedEvidencePath(ref: string, baseTarget: string, token: string): boolean {
+  if (!token) return false;
+  const normalized = token.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
+  if (token === ref || normalized === baseTarget) return true;
+  const baseDir = baseTarget.replace(/\/+$/, "");
+  const normDir = normalized.replace(/\/+$/, "");
+  if (baseDir && baseDir === normDir) return true;
+  return baseTarget.endsWith("/") && normalized.startsWith(baseTarget);
+}

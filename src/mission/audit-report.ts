@@ -1,4 +1,4 @@
-import { auditInspectionPaths } from "./audit-observation.js";
+import { auditInspectionPaths, matchesObservedEvidencePath } from "./audit-observation.js";
 import { createHash } from "node:crypto";
 /**
  * Structured audit-report contract.
@@ -164,12 +164,7 @@ export function validateAuditReport(input: {
       return true;
     }
     if (!baseTarget.includes("/")) return false;
-    return observedTokens.some((token) => {
-      if (!token) return false;
-      const normalized = token.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
-      if (token === ref || normalized === baseTarget) return true;
-      return baseTarget.endsWith("/") && normalized.startsWith(baseTarget);
-    });
+    return observedTokens.some((token) => matchesObservedEvidencePath(ref, baseTarget, token));
   };
   const findings: AuditFinding[] = [];
   const seenIds = new Set<string>();

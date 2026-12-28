@@ -219,6 +219,8 @@ interface WorkspaceReviewStateWithInit extends WorkspaceReviewState {
 
 export interface ReviewCheckpointManager {
   initializeWorkspace(input: { workspaceId: string; root: string }): Promise<void>;
+  /** Lightweight snapshot-only capture without computing a diff or numstat. */
+  captureCurrentSnapshot?(input: { workspaceId: string; root: string }): Promise<WorkspaceSnapshotIdentity>;
   getSnapshotInfo(input: { workspaceId: string; root: string; initialize?: boolean; kindHint?: WorkspaceSnapshotKind }): Promise<{ kind: WorkspaceSnapshotKind; available: boolean; pending?: boolean; diagnostic?: string; checkpointError?: CheckpointErrorSummary }>;
   reviewChanges(input: {
     workspaceId: string;
@@ -571,6 +573,21 @@ export function createReviewCheckpointManager(options: {
         diagnostic: state.diagnostic,
         checkpointError: state.checkpointError,
       };
+    },
+
+    async captureCurrentSnapshot({ workspaceId, root }): Promise<WorkspaceSnapshotIdentity> {
+      const state = await ensureInitialized(workspaceId, root);
+      if (state.backend?.kind === "filesystem") {
+        const current = await state.backend.capture(state.root);
+        return { kind: current.kind, ref: current.ref };
+      }
+      if (!state?.gitRoot) {
+        throw new Error(state?.diagnostic ?? "Checkpoint backend unavailable.");
+      }
+      const scope = state.workspaceRelativePath ?? ".";
+      const current = await createWorkingTreeSnapshot(state.gitRoot, scope);
+      const snap = gitSnapshot(current);
+      return { kind: snap.kind, ref: snap.ref };
     },
 
     async reviewChanges({ workspaceId, root, since = "last_shown", markReviewed = true, workSessionId, presentationOwnerId }) {

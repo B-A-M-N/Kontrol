@@ -248,6 +248,7 @@ export function registerWorkspaceTools(
     connectionContext,
     workSessions,
     trackToolEvent,
+    resolveObservedSource: deps.resolveObservedSource,
   })) {
     registeredToolNames.add(name);
   }

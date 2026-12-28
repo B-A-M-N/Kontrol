@@ -320,6 +320,24 @@ try {
     assert.ok(!(await primary.client.callTool({ name: "grep", arguments: { workspaceId, pattern: "applyDiscount", path: "src/billing/invoice.ts" } })).isError);
     assert.ok(!(await primary.client.callTool({ name: "ls", arguments: { workspaceId, path: "src/utils" } })).isError);
 
+    // K-9b: calling update_audit_coverage during changes_requested with a conflicting
+    // sourceRevision must return isError: true AND leave taskContract.auditSource.ref unchanged!
+    const conflictEpoch2 = await primary.client.callTool({
+      name: "update_audit_coverage",
+      arguments: {
+        sessionId: beginSc.sessionId,
+        updates: [
+          { area: "src/auth/", status: "inspected", evidenceReferences: ["src/auth/token-check.ts:1"], sourceRevision: "wrong-ref" },
+        ],
+      },
+    });
+    assert.equal(conflictEpoch2.isError, true, "K-9b: conflicting sourceRevision must be rejected");
+    assert.equal(
+      workSessions.get(beginSc.sessionId)?.taskContract?.auditSource?.ref,
+      beginSc.sourceRef,
+      "K-9b: rejected update_audit_coverage must not mutate task_contract_json.auditSource",
+    );
+
     // update_audit_coverage automatically refreshes auditSource to refB for changes_requested epoch!
     const covEpoch2 = await primary.client.callTool({
       name: "update_audit_coverage",

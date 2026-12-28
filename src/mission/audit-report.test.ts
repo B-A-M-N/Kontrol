@@ -93,6 +93,17 @@ const base = {
     false,
     "K-3a: unstamped read must not substantiate finding evidenceReceiptIds under verified snapshotRef",
   );
+  // K-7: directory inspected via ls without trailing slash ("src/auth") must satisfy finding citing "src/auth/".
+  assert.equal(
+    validateAuditReport({
+      findings: [{ ...base, disposition: "DEFERRED", evidenceReceiptIds: ["src/auth/"] }],
+      requiredAreas: ["src/auth/"],
+      snapshotRef: "snapshot-a",
+      observedToolEvents: [{ tool: "ls", path: "src/auth", success: true, sourceRevision: "snapshot-a" }],
+    }).ok,
+    true,
+    "K-7: ls('src/auth') must satisfy finding evidenceReceiptIds citing 'src/auth/'",
+  );
   assert.equal(validateAuditReport({
     ...input,
     findings: [{ ...input.findings[0], violatedInvariant: "an unrelated invariant" }],

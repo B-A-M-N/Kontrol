@@ -60,15 +60,23 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
     if (!workSessionId) return undefined;
     try {
       const workspace = workspaces.getWorkspace(workspaceId);
-      const snap = await reviewCheckpoints.reviewChanges({
-        workspaceId,
-        root: workspace.root,
-        since: "workspace_open",
-        markReviewed: false,
-      });
-      const kind = snap.snapshot?.kind ?? snap.snapshotKind;
-      const ref = snap.snapshot?.ref ?? snap.snapshotRef;
-      if (kind && ref) return { kind, ref };
+      if (reviewCheckpoints.captureCurrentSnapshot) {
+        const snap = await reviewCheckpoints.captureCurrentSnapshot({
+          workspaceId,
+          root: workspace.root,
+        });
+        if (snap.kind && snap.ref) return { kind: snap.kind, ref: snap.ref };
+      } else {
+        const snap = await reviewCheckpoints.reviewChanges({
+          workspaceId,
+          root: workspace.root,
+          since: "workspace_open",
+          markReviewed: false,
+        });
+        const kind = snap.snapshot?.kind ?? snap.snapshotKind;
+        const ref = snap.snapshot?.ref ?? snap.snapshotRef;
+        if (kind && ref) return { kind, ref };
+      }
     } catch {
       // Fall back to session contract auditSource in trackToolEvent if snapshot capture is unavailable.
     }
