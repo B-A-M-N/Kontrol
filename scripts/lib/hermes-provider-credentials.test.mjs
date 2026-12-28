@@ -27,9 +27,11 @@ try {
   assert.equal(readNamedDotenvValue(link, "OPENCODE_GO_API_KEY"), undefined);
 
   // K-151-001: descriptor validation rejects loose permissions and oversized stores.
-  const looseFile = join(dir, "loose.env");
-  writeFileSync(looseFile, "OPENCODE_GO_API_KEY=sk-loose\n", { mode: 0o644 });
-  assert.equal(readNamedDotenvValue(looseFile, "OPENCODE_GO_API_KEY"), undefined);
+  if (process.platform !== "win32") {
+    const looseFile = join(dir, "loose.env");
+    writeFileSync(looseFile, "OPENCODE_GO_API_KEY=sk-loose\n", { mode: 0o644 });
+    assert.equal(readNamedDotenvValue(looseFile, "OPENCODE_GO_API_KEY"), undefined);
+  }
   const hugeFile = join(dir, "huge.env");
   writeFileSync(hugeFile, `OPENCODE_GO_API_KEY=${"x".repeat(70 * 1024)}\n`, { mode: 0o600 });
   assert.equal(readNamedDotenvValue(hugeFile, "OPENCODE_GO_API_KEY"), undefined);

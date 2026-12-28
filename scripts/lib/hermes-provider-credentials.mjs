@@ -67,7 +67,7 @@ export function readNamedDotenvValue(path, name) {
     const info = fstatSync(fd);
     if (!info.isFile()) return undefined;
     if (process.getuid && info.uid !== process.getuid()) return undefined;
-    if (info.mode & 0o077) return undefined;
+    if (process.platform !== "win32" && (info.mode & 0o077)) return undefined;
     if (info.size > DOTENV_MAX_BYTES) return undefined;
     const buffer = Buffer.alloc(info.size + 1);
     const read = readSync(fd, buffer, 0, info.size, 0);

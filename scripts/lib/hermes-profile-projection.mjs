@@ -110,7 +110,7 @@ function readVerifiedProfileFile(sourcePath, name) {
     if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
       throw new Error(`Hermes provider profile entry is owned by another user: ${name}`);
     }
-    if (name === "auth.json" && (info.mode & 0o077) !== 0) {
+    if (name === "auth.json" && process.platform !== "win32" && (info.mode & 0o077) !== 0) {
       throw new Error("Hermes provider profile auth.json must be mode 0600 or stricter.");
     }
     return readFileSync(fd);

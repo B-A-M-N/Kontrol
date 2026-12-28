@@ -24,11 +24,13 @@ try {
   assert.match(readFileSync(join(home, "config.yaml"), "utf8"), /provider: nvidia/);
   assert.equal(readFileSync(join(home, "auth.json"), "utf8"), "{}");
 
-  const permissive = join(root, "permissive");
-  mkdirSync(permissive);
-  writeFileSync(join(permissive, "auth.json"), "{}");
-  chmodSync(join(permissive, "auth.json"), 0o644);
-  assert.throws(() => projectHermesProfile(permissive, join(root, "home-2")), /0600 or stricter/);
+  if (process.platform !== "win32") {
+    const permissive = join(root, "permissive");
+    mkdirSync(permissive);
+    writeFileSync(join(permissive, "auth.json"), "{}");
+    chmodSync(join(permissive, "auth.json"), 0o644);
+    assert.throws(() => projectHermesProfile(permissive, join(root, "home-2")), /0600 or stricter/);
+  }
 
   const symlinked = join(root, "symlinked");
   mkdirSync(symlinked);
