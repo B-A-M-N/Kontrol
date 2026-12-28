@@ -64,8 +64,8 @@ await check("timeout", async () => {
   assert.ok(Date.now() - startedAt < 10_000, "timeout case must stay bounded");
 });
 
-// 4. SIGTERM ignorer escalates to SIGKILL and is reaped.
-await check("escalation", async () => {
+// 4. SIGTERM ignorer escalates to SIGKILL and is reaped (POSIX signal semantics).
+if (process.platform !== "win32") await check("escalation", async () => {
   const receipt = await runQualificationProcess({
     runId: ids(), phaseId: "escalate", command: NODE,
     args: childArgs("process.on('SIGTERM', () => {}); setInterval(() => {}, 50);"),
@@ -77,11 +77,11 @@ await check("escalation", async () => {
   assert.equal(receipt.groupReaped, true);
 });
 
-// 5. Same-group grandchild that ignores SIGTERM is reaped by escalation.
+// 5. Same-group grandchild that ignores SIGTERM is reaped by escalation (POSIX process-group semantics).
 // The parent waits for the grandchild's ready handshake before exiting: a
 // SIGTERM landing during node boot (before the handler installs) would kill
 // it and turn the scenario into a boot race instead of an ignore-TERM case.
-await check("group grandchild", async () => {
+if (process.platform !== "win32") await check("group grandchild", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qp-ready-"));
   const readyFile = join(dir, "ready");
   const script = [

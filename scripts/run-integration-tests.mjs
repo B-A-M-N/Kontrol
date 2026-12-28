@@ -32,6 +32,7 @@ const isolatedEnv = buildTestRunnerEnvironment(process.env, {
     "KONTROL_UI_TEST_CANDIDATE_DIR",
     "KONTROL_UI_SCREENSHOT_DIR",
     "KONTROL_UI_SCREENSHOT_LABEL",
+    "KONTROL_WORKSPACE_APP_HTML_PATH",
   ],
 });
 
