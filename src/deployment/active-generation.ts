@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { isRuntimeIdentityLive, readBuildIdentity, readRuntimeIdentity, type BuildIdentity } from "../runtime-identity.js";
 import { canonicalProductionDirectory } from "../state-directory.js";
 
@@ -67,7 +67,7 @@ export function isSameArtifactTrack(referenceArtifactPath?: string, generationAr
   if (!referenceArtifactPath || !generationArtifactPath) return false;
   const refRoot = dirname(resolve(referenceArtifactPath));
   const genPath = resolve(generationArtifactPath);
-  return genPath === refRoot || genPath.startsWith(`${refRoot}/`);
+  return genPath === refRoot || genPath.startsWith(`${refRoot}${sep}`);
 }
 
 /**
