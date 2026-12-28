@@ -234,6 +234,10 @@ function snap(ref: string, terminal = false): { ref: string; terminal?: boolean 
   const { store: s2, workspaceRoot: r2 } = makeStore();
   file(r2, "unpinned.txt", "unpinned-content\n");
   const orphan = await s2.capture(r2);
+  // Ensure mtime is strictly in the past relative to Date.now() even when Linux
+  // coarse filesystem timestamps round ahead of wall-clock milliseconds.
+  const past = new Date(Date.now() - 5_000);
+  utimesSync(s2.manifestPath(orphan.ref), past, past);
   await gcToCompletion(s2, () => []); // no DB in this scenario: an explicit empty root set
   assert.equal(existsSync(s2.manifestPath(orphan.ref)), false, "unpinned manifest reclaimed when no DB root");
 }

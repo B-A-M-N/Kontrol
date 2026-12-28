@@ -17,7 +17,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import type { InstalledServiceState, ServicePaths } from "./types.js";
 
 export interface RollbackCapsuleReference {
@@ -222,7 +222,7 @@ export function loadRollbackCapsule(
       throw new Error(`Rollback capsule file entry for ${entry.targetPath} is incomplete`);
     }
     const backupFullPath = resolve(dir, entry.backupRelPath);
-    if (!backupFullPath.startsWith(`${resolve(dir)}/`)) {
+    if (!backupFullPath.startsWith(`${resolve(dir)}${sep}`)) {
       throw new Error(`Rollback capsule file path escaped capsule directory: ${entry.backupRelPath}`);
     }
     if (!existsSync(backupFullPath)) {
@@ -242,14 +242,14 @@ export function loadRollbackCapsule(
       throw new Error("Rollback capsule environment entry is incomplete");
     }
     const envBackupPath = resolve(dir, manifest.environment.backupRelPath);
-    if (!envBackupPath.startsWith(`${resolve(dir)}/`)) {
+    if (!envBackupPath.startsWith(`${resolve(dir)}${sep}`)) {
       throw new Error(`Rollback capsule environment path escaped capsule directory: ${manifest.environment.backupRelPath}`);
     }
     if (!existsSync(envBackupPath)) {
       throw new Error(`Rollback capsule environment backup is missing: ${envBackupPath}`);
     }
     const envMode = statSync(envBackupPath).mode & 0o777;
-    if ((envMode & 0o077) !== 0) {
+    if (process.platform !== "win32" && (envMode & 0o077) !== 0) {
       throw new Error(`Rollback capsule environment backup has unsafe permissions 0${envMode.toString(8)} (expected 0600)`);
     }
     const content = readFileSync(envBackupPath, "utf8");
