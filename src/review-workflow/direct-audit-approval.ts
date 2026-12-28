@@ -16,7 +16,8 @@ export function assertDirectAuditApproval(
   const problem = directAuditRecordProblem({
     deps, session, summaryJson: submission.summaryJson,
     source: { kind: submission.snapshotKind, ref: submission.snapshotRef },
-    observedToolEvents: deps.workSessions.getAllToolEvents(session.id),
+    observedToolEvents: deps.workSessions.getSuccessfulInspectionEvents?.(session.id)
+      ?? deps.workSessions.getAllToolEvents(session.id),
     authorizeOrigin: () => true,
     expectedSha256: String(event.payload.reportSha256), expectedCoverageSha256: String(event.payload.coverageSha256),
     expectedSummary: String(event.payload.summary),

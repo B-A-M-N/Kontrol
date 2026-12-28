@@ -118,7 +118,8 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
   const missionPacket = mission ? config.missionLedger?.getPacket(sessionId) : undefined;
   const missionReceipt = config.missionLedger?.getResultReceipt(sessionId);
   const directReportEvent = readBoundDirectAuditReport(config.eventStore, latestSubmission);
-  const observedToolEvents = config.workSessions.getAllToolEvents(sessionId);
+  const observedToolEvents = config.workSessions.getSuccessfulInspectionEvents?.(sessionId)
+    ?? config.workSessions.getAllToolEvents(sessionId);
   const auditCompleteness = evaluateWorkSessionAuditCompletion({
     session,
     run,
@@ -528,6 +529,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         truncated: z.boolean(),
         contentSha256: z.string(),
         reportDeliveryState: z.string(),
+        reportAcknowledged: z.boolean().optional(),
         storageTruncated: z.boolean().optional(),
         originalBytes: z.number().int().nonnegative().optional(),
         originalSha256: z.string().optional(),
@@ -581,6 +583,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           truncated,
           contentSha256: info.contentSha256,
           reportDeliveryState,
+          reportAcknowledged: Boolean(run.reportAcknowledgedSha256 && run.reportAcknowledgedSha256 === info.contentSha256),
           ...(info.storageTruncated ? {
             storageTruncated: true,
             originalBytes: info.originalBytes,
@@ -640,7 +643,32 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       if (!session) {
         return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
       }
-      const boundSourceRef = session.taskContract?.auditSource?.ref;
+      let boundSourceRef = session.taskContract?.auditSource?.ref;
+      // Multi-epoch re-audit (after changes_requested or resuming): refresh the
+      // server-owned auditSource to the live workspace snapshot so the new epoch
+      // is not deadlocked against the prior epoch's frozen ref.
+      if (
+        (session.status === "changes_requested" || session.status === "resuming")
+        && session.taskContract
+      ) {
+        try {
+          const liveBaseline = await captureMissionBaseline(config, session.workspaceSessionId);
+          if (liveBaseline.baselineRef && liveBaseline.baselineRef !== boundSourceRef) {
+            boundSourceRef = liveBaseline.baselineRef;
+            if (config.db) {
+              const nextContract = {
+                ...session.taskContract,
+                auditSource: { kind: liveBaseline.baselineKind, ref: liveBaseline.baselineRef },
+              };
+              config.db.sqlite.prepare(
+                "update work_sessions set task_contract_json = ?, updated_at = ? where id = ?",
+              ).run(JSON.stringify(nextContract), new Date().toISOString(), sessionId);
+            }
+          }
+        } catch {
+          // Non-snapshot test stubs keep existing boundSourceRef.
+        }
+      }
       if (boundSourceRef) {
         const conflicting = updates.find((u) => u.sourceRevision?.trim() && u.sourceRevision.trim() !== boundSourceRef);
         if (conflicting) {

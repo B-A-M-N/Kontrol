@@ -31,16 +31,18 @@ export function extractObservationSourceRevision(event: {
 
 export function auditInspectionPaths(
   events: ReadonlyArray<{ tool: string; path?: string; inputJson?: string; success?: boolean; sourceRevision?: string }>,
-  options?: { verifiedSourceRef?: string },
+  options?: { verifiedSourceRef?: string; requireSourceRevision?: boolean },
 ): string[] {
   const tools = new Set<string>(AUDIT_INSPECTION_TOOLS);
   const verifiedSourceRef = options?.verifiedSourceRef;
+  const requireSourceRevision = options?.requireSourceRevision ?? Boolean(verifiedSourceRef);
   return events.flatMap((event) => {
     if (!tools.has(event.tool) || event.success !== true) return [];
     if (verifiedSourceRef) {
       const observedRef = extractObservationSourceRevision(event);
-      // Exclude observations explicitly recorded against a different source revision.
-      if (observedRef && observedRef !== verifiedSourceRef) return [];
+      // Fail closed when a verified source revision is active: exclude both
+      // observations stamped with a different revision and unstamped events.
+      if (observedRef ? observedRef !== verifiedSourceRef : requireSourceRevision) return [];
     }
     if (event.path) return [event.path];
     try {

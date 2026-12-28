@@ -500,7 +500,7 @@ export function createMcpServer(
   const mutationPrincipalId = connectionContext?.authenticatedPrincipalId
     || `${connectionContext?.authSource ?? "anonymous"}:${connectionContext?.authenticatedRole ?? "client"}`;
   const envelope = createToolEnvelope({ config, workspaces, reviewCheckpoints, workSessions, eventStore, connectionContext, scheduledExecutionPolicyFor });
-  const { trackToolEvent, prepareForMutation } = envelope;
+  const { trackToolEvent, resolveObservedSource, prepareForMutation } = envelope;
 
   registerWorkspaceAppResources(server, config, onWorkspaceAppResource);
   if (config.goalsEnabled && goalStore) registerGoalTools(server, config, workspaces, goalStore);
@@ -636,6 +636,7 @@ export function createMcpServer(
     connectionContext,
     workSessions,
     trackToolEvent,
+    resolveObservedSource,
     prepareForMutation,
     processSessions,
     scheduledExecutionPolicyFor,

@@ -585,7 +585,8 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
         session: freshSession,
         run: agentRegistry.getRun(run.runId),
         latestSubmission: freshSession.latestSubmission,
-        observedToolEvents: workSessions.getAllToolEvents(freshSession.id),
+        observedToolEvents: workSessions.getSuccessfulInspectionEvents?.(freshSession.id)
+          ?? workSessions.getAllToolEvents(freshSession.id),
       });
       eventStore?.appendEvent({
         type: "audit.completeness.evaluated",

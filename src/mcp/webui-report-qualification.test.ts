@@ -1,15 +1,17 @@
 /**
  * Isolated MCP WebUI Report Qualification Suite (WQ-01..WQ-09).
  *
- * Exercises real Kontrol MCP tool handlers (registerWorkResultTools,
- * registerSessionTools) over live MCP Client/Server transports against an
- * isolated workspace containing deterministic seeded defects.
+ * Exercises real Kontrol MCP tool handlers (registerInspectionTools +
+ * createToolEnvelope + registerWorkResultTools + registerSessionTools) over
+ * live MCP Client/Server transports against an isolated workspace containing
+ * deterministic seeded defects. Zero manual workSessions.logToolEvent()
+ * shortcuts — every observation is produced by real MCP read/grep/ls calls.
  *
- * Scope boundary: verifies protocol, persistence, observation provenance,
- * report pagination, digest pinning, reconnect recovery, and structured
- * report retrieval (WQ-01..WQ-09). WQ-10 (real conversational WebUI model
- * prose quality) requires a live interactive WebUI model session and is not
- * simulated here.
+ * Scope boundary: verifies protocol, persistence, live observation provenance,
+ * multi-epoch re-audits, report pagination, digest pinning, reconnect recovery,
+ * and structured report retrieval (WQ-01..WQ-09). WQ-10 (real conversational
+ * WebUI model prose quality) requires a live interactive WebUI model session
+ * and is not simulated here.
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -31,7 +33,10 @@ import { createWorkSessionManager } from "../work-sessions/index.js";
 import { WorkspaceRegistry } from "../workspaces.js";
 import { registerWorkResultTools } from "../bridge/work-result-tools.js";
 import { registerSessionTools } from "../bridge/session-tools.js";
+import { createToolEnvelope } from "./tool-envelope.js";
+import { registerInspectionTools } from "./tools/inspection.js";
 import { serializeFinalAcpResult, initialReportDeliveryFields } from "../acp/registry/output-store.js";
+import { extractObservationSourceRevision } from "../mission/audit-observation.js";
 import type { BridgeConfig } from "../bridge/context.js";
 
 const temp = await mkdtemp(join(tmpdir(), "kontrol-webui-report-qual-"));
@@ -41,10 +46,8 @@ try {
   await mkdir(join(root, "src", "auth"), { recursive: true });
   await mkdir(join(root, "src", "billing"), { recursive: true });
   await mkdir(join(root, "src", "utils"), { recursive: true });
-  await writeFile(
-    join(root, "src", "auth", "token-check.ts"),
-    `export function verifyToken(token: string | undefined): boolean {\n  // SEEDED DEFECT WQ-DEFECT-1: treats empty string as truthy bypass\n  return token !== undefined;\n}\n`,
-  );
+  const initialAuthCode = `export function verifyToken(token: string | undefined): boolean {\n  // SEEDED DEFECT WQ-DEFECT-1: treats empty string as truthy bypass\n  return token !== undefined;\n}\n`;
+  await writeFile(join(root, "src", "auth", "token-check.ts"), initialAuthCode);
   await writeFile(
     join(root, "src", "billing", "invoice.ts"),
     `export function applyDiscount(cents: number, pct: number): number {\n  // SEEDED DEFECT WQ-DEFECT-2: floating-point drift without Math.round\n  return cents - cents * (pct / 100);\n}\n`,
@@ -96,6 +99,12 @@ try {
   });
 
   async function connectMcpClient(sessionLabel: string, principalId: string) {
+    const connectionContext = {
+      authenticatedPrincipalId: principalId,
+      trustedOwnerContextId: `owner:${principalId}`,
+      mcpSessionId: sessionLabel,
+      transportSessionId: sessionLabel,
+    };
     const bridgeConfig = {
       db,
       workspaces,
@@ -108,16 +117,28 @@ try {
       missionLedger,
       principalRole: "reviewer",
       principalId,
-      connectionContext: {
-        authenticatedPrincipalId: principalId,
-        trustedOwnerContextId: `owner:${principalId}`,
-        mcpSessionId: sessionLabel,
-        transportSessionId: sessionLabel,
-      },
+      connectionContext,
     } as unknown as BridgeConfig;
+    const envelope = createToolEnvelope({
+      config,
+      workspaces,
+      reviewCheckpoints,
+      workSessions,
+      eventStore,
+      connectionContext,
+    });
     const server = new McpServer({ name: "kontrol-qual", version: "1.0.4" });
     registerWorkResultTools(server, bridgeConfig);
     registerSessionTools(server, bridgeConfig);
+    registerInspectionTools(server, {
+      config,
+      workspaces,
+      db,
+      connectionContext,
+      workSessions,
+      trackToolEvent: envelope.trackToolEvent,
+      resolveObservedSource: envelope.resolveObservedSource,
+    });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: sessionLabel, version: "1.0.4" });
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -134,7 +155,7 @@ try {
   const foreign = await connectMcpClient("qual-mcp-foreign", "reviewer-other");
 
   try {
-    // WQ-01: Full repository audit with seeded defects through real MCP tools.
+    // WQ-01: Full repository audit driven by REAL MCP read, grep, and ls calls.
     const beginRes = await primary.client.callTool({
       name: "begin_direct_audit",
       arguments: {
@@ -155,17 +176,34 @@ try {
     assert.equal(beginSc.reportDepth, "full");
     assert.ok(beginSc.sourceRef, "begin_direct_audit must bind server-owned sourceRef");
 
-    // Simulate server-stamped successful inspection reads at beginSc.sourceRef.
-    for (const relPath of ["src/auth/token-check.ts", "src/billing/invoice.ts", "src/utils/format.ts"]) {
-      workSessions.logToolEvent({
-        workSessionId: beginSc.sessionId,
-        workspaceSessionId: workspaceId,
-        tool: "read",
-        path: relPath,
-        inputJson: JSON.stringify({ path: relPath, _kontrolSource: { kind: beginSc.sourceKind, ref: beginSc.sourceRef } }),
-        success: true,
-        elapsedMs: 2,
-      });
+    // K-4: Exercise real MCP read (src/auth/token-check.ts), grep (src/billing/invoice.ts),
+    // and ls (src/utils) — zero manual logToolEvent calls!
+    const readAuth = await primary.client.callTool({
+      name: "read",
+      arguments: { workspaceId, path: "src/auth/token-check.ts" },
+    });
+    assert.ok(!readAuth.isError, JSON.stringify(readAuth));
+    const grepBilling = await primary.client.callTool({
+      name: "grep",
+      arguments: { workspaceId, pattern: "applyDiscount", path: "src/billing/invoice.ts" },
+    });
+    assert.ok(!grepBilling.isError, JSON.stringify(grepBilling));
+    const lsUtils = await primary.client.callTool({
+      name: "ls",
+      arguments: { workspaceId, path: "src/utils" },
+    });
+    assert.ok(!lsUtils.isError, JSON.stringify(lsUtils));
+
+    // Verify all 3 real MCP inspection calls were recorded in work_session_tool_events
+    // with server-stamped _kontrolSource matching beginSc.sourceRef!
+    const recordedInspections = workSessions.getSuccessfulInspectionEvents!(beginSc.sessionId);
+    assert.equal(recordedInspections.length, 3, "K-4: read, grep, and ls must all record work_session_tool_events");
+    for (const ev of recordedInspections) {
+      assert.equal(
+        extractObservationSourceRevision(ev),
+        beginSc.sourceRef,
+        `tool ${ev.tool} must carry server-stamped live sourceRef`,
+      );
     }
 
     const covRes = await primary.client.callTool({
@@ -175,17 +213,17 @@ try {
         updates: [
           { area: "src/auth/", status: "inspected", evidenceReferences: ["src/auth/token-check.ts:1"] },
           { area: "src/billing/", status: "inspected", evidenceReferences: ["src/billing/invoice.ts:1"] },
-          { area: "src/utils/", status: "inspected", evidenceReferences: ["src/utils/format.ts:1"] },
+          { area: "src/utils/", status: "inspected", evidenceReferences: ["src/utils/"] },
         ],
       },
     });
     assert.ok(!covRes.isError, JSON.stringify(covRes));
 
-    // WQ-05: Mutate source BEFORE complete_direct_audit -> stale evidence rejected!
-    await writeFile(
-      join(root, "src", "auth", "token-check.ts"),
-      `export function verifyToken(token: string | undefined): boolean {\n  // mutated mid-audit\n  return token !== undefined;\n}\n`,
-    );
+    // WQ-05: Mutate source mid-audit BEFORE complete_direct_audit:
+    // 1) Stale submission fails closed.
+    // 2) A real MCP read on the mutated tree stamps the NEW ref (NOT stale beginSc.sourceRef)!
+    const mutatedAuthCode = `export function verifyToken(token: string | undefined): boolean {\n  // mutated mid-audit\n  return typeof token === "string" && token.trim().length > 0;\n}\n`;
+    await writeFile(join(root, "src", "auth", "token-check.ts"), mutatedAuthCode);
     const staleSubmit = await primary.client.callTool({
       name: "complete_direct_audit",
       arguments: {
@@ -210,11 +248,17 @@ try {
     });
     assert.equal(staleSubmit.isError, true, "WQ-05: source drift before submission must reject stale evidence");
 
+    const readMutated = await primary.client.callTool({
+      name: "read",
+      arguments: { workspaceId, path: "src/auth/token-check.ts" },
+    });
+    assert.ok(!readMutated.isError);
+    const latestRead = workSessions.getSuccessfulInspectionEvents!(beginSc.sessionId)[0]!;
+    const mutatedRef = extractObservationSourceRevision(latestRead);
+    assert.ok(mutatedRef && mutatedRef !== beginSc.sourceRef, "K-3b: real MCP read on mutated tree must stamp live refB, not stale refA");
+
     // Restore original source matching beginSc.sourceRef -> submission succeeds!
-    await writeFile(
-      join(root, "src", "auth", "token-check.ts"),
-      `export function verifyToken(token: string | undefined): boolean {\n  // SEEDED DEFECT WQ-DEFECT-1: treats empty string as truthy bypass\n  return token !== undefined;\n}\n`,
-    );
+    await writeFile(join(root, "src", "auth", "token-check.ts"), initialAuthCode);
     const submitRes = await primary.client.callTool({
       name: "complete_direct_audit",
       arguments: {
@@ -255,7 +299,75 @@ try {
     assert.equal(submitSc.submitted, true);
     assert.equal(submitSc.reviewApproved, false, "submission must remain distinct from approval");
 
-    // WQ-06: Disconnect primary client, reconnect new transport with same principal -> recovers full report; foreign rejected.
+    // WQ-03: Multi-epoch direct re-audit (changes_requested -> source edit to refB ->
+    // real MCP re-read at refB -> update_audit_coverage refreshes auditSource ->
+    // complete_direct_audit -> independent reviewer approve!).
+    const sub1 = workSessions.getLatestSubmission(beginSc.sessionId)!;
+    await reviewWorkflow.provideFeedback({
+      sessionId: beginSc.sessionId,
+      submissionId: sub1.id,
+      diffSha256: sub1.diffSha256,
+      reviewEpoch: sub1.reviewEpoch,
+      verdict: "changes_requested",
+      comments: "Re-audit after auth fix on the new snapshot.",
+      invocationOrigin: "authenticated_reviewer",
+      reviewerId: "independent-reviewer",
+      reviewerPrincipalId: "reviewer-independent",
+    });
+    await writeFile(join(root, "src", "auth", "token-check.ts"), mutatedAuthCode);
+    // Re-read all 3 areas on the new snapshot (refB) via real MCP inspection tools.
+    assert.ok(!(await primary.client.callTool({ name: "read", arguments: { workspaceId, path: "src/auth/token-check.ts" } })).isError);
+    assert.ok(!(await primary.client.callTool({ name: "grep", arguments: { workspaceId, pattern: "applyDiscount", path: "src/billing/invoice.ts" } })).isError);
+    assert.ok(!(await primary.client.callTool({ name: "ls", arguments: { workspaceId, path: "src/utils" } })).isError);
+
+    // update_audit_coverage automatically refreshes auditSource to refB for changes_requested epoch!
+    const covEpoch2 = await primary.client.callTool({
+      name: "update_audit_coverage",
+      arguments: {
+        sessionId: beginSc.sessionId,
+        updates: [
+          { area: "src/auth/", status: "inspected", evidenceReferences: ["src/auth/token-check.ts:1"] },
+          { area: "src/billing/", status: "inspected", evidenceReferences: ["src/billing/invoice.ts:1"] },
+          { area: "src/utils/", status: "inspected", evidenceReferences: ["src/utils/"] },
+        ],
+      },
+    });
+    assert.ok(!covEpoch2.isError, `WQ-03: multi-epoch update_audit_coverage must not deadlock: ${JSON.stringify(covEpoch2)}`);
+    assert.equal(
+      workSessions.get(beginSc.sessionId)?.taskContract?.auditSource?.ref,
+      mutatedRef,
+      "WQ-03: auditSource must refresh to refB on new epoch",
+    );
+
+    const submitEpoch2 = await primary.client.callTool({
+      name: "complete_direct_audit",
+      arguments: {
+        sessionId: beginSc.sessionId,
+        reportSummary: "Epoch 2 re-audit on updated snapshot: billing defect remains deferred.",
+        findings: [
+          {
+            id: "WQ-DEFECT-2",
+            area: "src/billing/",
+            severity: "P1",
+            file: "src/billing/invoice.ts",
+            symbol: "applyDiscount",
+            observedBehavior: "Floating-point discount calculation returns fractional cents.",
+            violatedInvariant: "Monetary calculations must return exact integer cents.",
+            evidenceReceiptIds: ["src/billing/invoice.ts:1"],
+            requiredCorrection: "Wrap discount result with Math.round().",
+            regressionTests: ["Number.isInteger(applyDiscount(199, 15))"],
+            disposition: "DEFERRED",
+          },
+        ],
+      },
+    });
+    assert.ok(!submitEpoch2.isError, `WQ-03: epoch 2 complete_direct_audit must succeed: ${JSON.stringify(submitEpoch2)}`);
+    const sub2 = workSessions.getLatestSubmission(beginSc.sessionId)!;
+    assert.equal(sub2.snapshotRef, mutatedRef);
+
+    // WQ-06: Disconnect primary client while awaiting_review, reconnect new transport
+    // with same principal -> reattach_direct_audit + get_direct_audit_contract recovers
+    // full report; foreign principal is rejected. Then approve!
     await primary.close();
     const foreignReattach = await foreign.client.callTool({
       name: "reattach_direct_audit",
@@ -271,6 +383,18 @@ try {
       });
       assert.ok(!reattachRes.isError, JSON.stringify(reattachRes));
 
+      await reviewWorkflow.provideFeedback({
+        sessionId: beginSc.sessionId,
+        submissionId: sub2.id,
+        diffSha256: sub2.diffSha256,
+        reviewEpoch: sub2.reviewEpoch,
+        verdict: "approve",
+        invocationOrigin: "authenticated_reviewer",
+        reviewerId: "independent-reviewer",
+        reviewerPrincipalId: "reviewer-independent",
+      });
+      assert.equal(workSessions.get(beginSc.sessionId)?.status, "approved", "WQ-03: approved epoch 2 audit reaches approved state");
+
       const contractRes = await reconnected.client.callTool({
         name: "get_direct_audit_contract",
         arguments: { sessionId: beginSc.sessionId },
@@ -279,12 +403,12 @@ try {
       const contractSc = contractRes.structuredContent as {
         findings: Array<{ id: string; file?: string; symbol?: string; requiredCorrection?: string }>;
         reportSha256?: string;
-        evaluatedCoverage?: { inspectionComplete: boolean };
+        auditLifecycleState: string;
       };
-      assert.equal(contractSc.findings.length, 2, "both seeded defects must survive reconnect");
-      assert.equal(contractSc.findings[0]?.file, "src/auth/token-check.ts");
-      assert.equal(contractSc.findings[0]?.symbol, "verifyToken");
-      assert.ok(contractSc.findings[0]?.requiredCorrection?.includes("trim()"));
+      assert.equal(contractSc.auditLifecycleState, "audit_complete");
+      assert.equal(contractSc.findings.length, 1);
+      assert.equal(contractSc.findings[0]?.file, "src/billing/invoice.ts");
+      assert.equal(contractSc.findings[0]?.symbol, "applyDiscount");
       assert.match(contractSc.reportSha256 ?? "", /^[a-f0-9]{64}$/);
 
       // WQ-02 & WQ-07: Mixed implementation + full report, and brief override attempt.
@@ -336,7 +460,9 @@ try {
           text: string;
           contentSha256: string;
           nextOffset?: number;
+          reportAcknowledged?: boolean;
         };
+        assert.equal(sc.reportAcknowledged, false, "K-6: unacknowledged run must report reportAcknowledged=false");
         if (!pinnedSha) pinnedSha = sc.contentSha256;
         assert.equal(sc.contentSha256, pinnedSha);
         pages.push(sc.text);
@@ -351,7 +477,7 @@ try {
       // WQ-08: Reading all pages must NOT auto-acknowledge the run!
       assert.equal(agentRegistry.getRun(run.runId)?.reportAcknowledgedSha256, undefined, "WQ-08: loading pages must never auto-acknowledge");
 
-      // WQ-09: Acknowledging with wrong digest is rejected; exact digest succeeds!
+      // WQ-09: Acknowledging with wrong digest is rejected; exact digest succeeds and subsequent page read returns reportAcknowledged=true!
       const badAck = await reconnected.client.callTool({
         name: "acknowledge_acp_run_output",
         arguments: { runId: run.runId, contentSha256: "f".repeat(64) },
@@ -363,6 +489,11 @@ try {
       });
       assert.ok(!goodAck.isError, JSON.stringify(goodAck));
       assert.equal(agentRegistry.getRun(run.runId)?.reportAcknowledgedSha256, expectedSha);
+      const afterAckPage = await reconnected.client.callTool({
+        name: "get_acp_run_output",
+        arguments: { runId: run.runId, offset: 0, limit: 16384 },
+      });
+      assert.equal((afterAckPage.structuredContent as { reportAcknowledged?: boolean }).reportAcknowledged, true, "K-6: reportAcknowledged must be true after ack");
     } finally {
       await reconnected.close();
     }

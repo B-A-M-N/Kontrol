@@ -188,7 +188,8 @@ export async function validateFeedbackPreflight(
       session,
       run: agentRegistry.getRunByWorkSessionId(input.sessionId),
       latestSubmission: currentPending,
-      observedToolEvents: workSessions.getAllToolEvents(input.sessionId),
+      observedToolEvents: workSessions.getSuccessfulInspectionEvents?.(input.sessionId)
+        ?? workSessions.getAllToolEvents(input.sessionId),
       criterionStates: missionPacket?.criterionStates,
       evidenceIds: missionReceipt?.verificationEvidenceIds,
       completionReportId: missionReceipt?.completionReport?.id ?? directReportEvent?.id,

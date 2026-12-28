@@ -31,6 +31,11 @@ export interface ToolEnvelopeDeps {
   readonly scheduledExecutionPolicyFor?: (workSessionId: string) => import("../work-session-action-guard.js").ScheduledExecutionPolicy | undefined;
 }
 
+export interface ObservedSourceSnapshot {
+  kind: "git" | "filesystem";
+  ref: string;
+}
+
 export interface ToolEnvelope {
   trackToolEvent(
     workspaceId: string,
@@ -38,12 +43,37 @@ export interface ToolEnvelope {
     input: Record<string, unknown>,
     result: { content: ToolContent[]; isError?: boolean },
     startedAt: number,
+    observedSource?: ObservedSourceSnapshot,
   ): void;
+  resolveObservedSource(workspaceId: string): Promise<ObservedSourceSnapshot | undefined>;
   prepareForMutation(workspaceId: string): Promise<void>;
 }
 
 export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
   const { config, workspaces, reviewCheckpoints, workSessions, eventStore, connectionContext, scheduledExecutionPolicyFor } = deps;
+
+  async function resolveObservedSource(workspaceId: string): Promise<ObservedSourceSnapshot | undefined> {
+    if (!workSessions) return undefined;
+    const workSessionId =
+      connectionContext?.workSessionId
+        ?? workspaces.getCurrentWorkSessionId(workspaceId, connectionContext?.mcpSessionId);
+    if (!workSessionId) return undefined;
+    try {
+      const workspace = workspaces.getWorkspace(workspaceId);
+      const snap = await reviewCheckpoints.reviewChanges({
+        workspaceId,
+        root: workspace.root,
+        since: "workspace_open",
+        markReviewed: false,
+      });
+      const kind = snap.snapshot?.kind ?? snap.snapshotKind;
+      const ref = snap.snapshot?.ref ?? snap.snapshotRef;
+      if (kind && ref) return { kind, ref };
+    } catch {
+      // Fall back to session contract auditSource in trackToolEvent if snapshot capture is unavailable.
+    }
+    return undefined;
+  }
 
   function trackToolEvent(
     workspaceId: string,
@@ -51,6 +81,7 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
     input: Record<string, unknown>,
     result: { content: ToolContent[]; isError?: boolean },
     startedAt: number,
+    observedSource?: ObservedSourceSnapshot,
   ): void {
     // P0-01: telemetry depends on a bound work session, not on ACP being
     // enabled — a direct audit created by begin_direct_audit must see its
@@ -87,12 +118,12 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
       const shellTelemetryInput = tool === toolNames.shell
         ? shellTelemetrySync(String(input.command ?? ""), 160)
         : undefined;
-      const auditSource = session.taskContract?.auditSource;
+      const effectiveSource = observedSource ?? session.taskContract?.auditSource;
       const basePersistedInput = shellTelemetryInput
         ? { commandHash: shellTelemetryInput.commandHash, commandPreview: shellTelemetryInput.commandPreview, commandLength: shellTelemetryInput.commandLength }
         : cleanRedactedInput;
-      const persistedInput = auditSource
-        ? { ...basePersistedInput, _kontrolSource: { kind: auditSource.kind, ref: auditSource.ref } }
+      const persistedInput = effectiveSource
+        ? { ...basePersistedInput, _kontrolSource: { kind: effectiveSource.kind, ref: effectiveSource.ref } }
         : basePersistedInput;
 
       workSessions.logToolEvent({
@@ -302,5 +333,5 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
     );
   }
 
-  return { trackToolEvent, prepareForMutation };
+  return { trackToolEvent, resolveObservedSource, prepareForMutation };
 }

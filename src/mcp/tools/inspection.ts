@@ -62,6 +62,7 @@ export interface InspectionToolsDeps {
   readonly connectionContext?: ConnectionContext;
   readonly workSessions?: ReturnType<typeof createWorkSessionManager>;
   readonly trackToolEvent: ToolEnvelope["trackToolEvent"];
+  readonly resolveObservedSource?: ToolEnvelope["resolveObservedSource"];
   readonly scheduledExecutionPolicyFor?: (workSessionId: string) => ScheduledExecutionPolicy | undefined;
 }
 
@@ -214,7 +215,7 @@ export function registerInspectionTools(
   server: McpServer,
   deps: InspectionToolsDeps,
 ): string[] {
-  const { config, workspaces, db, policyEngine, policyEnforcer, connectionContext, workSessions, trackToolEvent, scheduledExecutionPolicyFor } = deps;
+  const { config, workspaces, db, policyEngine, policyEnforcer, connectionContext, workSessions, trackToolEvent, resolveObservedSource, scheduledExecutionPolicyFor } = deps;
   const untrustedInstructions = connectionContext?.webuiAutomation === true || connectionContext?.authSource === "webui_reviewer_token";
   const scheduledExecutionPolicy = (workSessionId: string | undefined) =>
     workSessionId && scheduledExecutionPolicyFor ? scheduledExecutionPolicyFor(workSessionId) : undefined;
@@ -377,7 +378,8 @@ export function registerInspectionTools(
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
-      trackToolEvent(workspaceId, toolNames.read, input, responseForOutput, startedAt);
+      const observedSource = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      trackToolEvent(workspaceId, toolNames.read, input, responseForOutput, startedAt, observedSource);
 
       return {
         ...responseForOutput,
@@ -519,6 +521,8 @@ export function registerInspectionTools(
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
+      const observedSource = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      trackToolEvent(workspaceId, toolNames.grep, input, { ...responseWithInstructions, content: inspection.content }, startedAt, observedSource);
 
       return {
         ...responseWithInstructions,
@@ -654,6 +658,8 @@ export function registerInspectionTools(
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
+      const observedSource = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      trackToolEvent(workspaceId, toolNames.glob, input, { ...responseWithInstructions, content: inspection.content }, startedAt, observedSource);
 
       return {
         ...responseWithInstructions,
@@ -783,6 +789,8 @@ export function registerInspectionTools(
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
+      const observedSource = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      trackToolEvent(workspaceId, toolNames.ls, input, { ...responseWithInstructions, content: inspection.content }, startedAt, observedSource);
 
       return {
         ...responseWithInstructions,

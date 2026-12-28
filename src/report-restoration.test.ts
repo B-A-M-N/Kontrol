@@ -15,6 +15,14 @@ import { join } from "node:path";
 import { JSDOM } from "jsdom";
 import { openDatabase } from "./db/client.js";
 import { createWorkSessionManager } from "./work-sessions/index.js";
+import { createAgentRegistryManager } from "./acp-registry.js";
+import { createContinuationManager } from "./continuation.js";
+import { createEventStore } from "./event-log.js";
+import { createReviewCheckpointManager } from "./review-checkpoints.js";
+import { createReviewWorkflowService } from "./review-workflow.js";
+import { directAuditCoverageDigest, directAuditReportDigest } from "./mission/direct-audit-receipt.js";
+import { projectWorkResult } from "./bridge/work-result-tools.js";
+import type { BridgeConfig } from "./bridge/context.js";
 import {
   buildWorkSessionTaskContract,
   classifyWorkSessionTaskKind,
@@ -129,7 +137,7 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
         workspaceSessionId: "ws-report-test",
         tool: "read",
         path: `src/area_${i + 1}/index.ts`,
-        inputJson: JSON.stringify({ path: `src/area_${i + 1}/index.ts` }),
+        inputJson: JSON.stringify({ path: `src/area_${i + 1}/index.ts`, _kontrolSource: { kind: "git", ref: refA } }),
         success: true,
         elapsedMs: 1,
       });
@@ -315,11 +323,66 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     });
     assert.equal(freshObsEval.completionEligible, true, "re-reading at refB must substantiate refB coverage");
 
-    // >5,000-event audit scalability: early read survives 5,100 subsequent non-inspection events.
+    // K-3a: unstamped observation cannot substantiate a verifiedSourceRef audit.
+    const unstampedSession = workSessions.create({
+      workspaceSessionId: "ws-report-test",
+      submittedBy: "direct-audit",
+      completionPolicy: "reviewer_approval_required",
+      taskKind: "audit",
+      taskContract: {
+        taskKind: "audit",
+        originalTask: "Audit unstamped observation rejection",
+        requiredComponents: ["area_unstamped"],
+        requireCompleteReport: true,
+        reportDepth: "full",
+        auditSource: { kind: "git", ref: refA },
+      },
+    });
+    workSessions.logToolEvent({
+      workSessionId: unstampedSession.id,
+      workspaceSessionId: "ws-report-test",
+      tool: "read",
+      path: "src/unstamped.ts",
+      inputJson: JSON.stringify({ path: "src/unstamped.ts" }),
+      success: true,
+      elapsedMs: 1,
+    });
+    workSessions.updateAuditCoverage(unstampedSession.id, [
+      { area: "area_unstamped", status: "inspected", evidenceReferences: ["src/unstamped.ts:1"], sourceRevision: refA },
+    ]);
+    const unstampedEval = evaluateWorkSessionAuditCompletion({
+      session: workSessions.get(unstampedSession.id)!,
+      sourceSnapshot: { kind: "git", ref: refA },
+      observedToolEvents: workSessions.getSuccessfulInspectionEvents!(unstampedSession.id),
+      completionReportId: "candidate",
+      allowPendingSessionApproval: true,
+    });
+    assert.equal(unstampedEval.completionEligible, false, "K-3a: unstamped read must fail closed against verifiedSourceRef");
+    assert.ok(unstampedEval.blockingReasons.includes("unverified_evidence:area_unstamped"));
+
+    // >5,000-event audit scalability (K-1): early read survives 5,100 subsequent
+    // non-inspection events ALL THE WAY through submitForReview -> approve -> projectWorkResult!
+    const largeWsRoot = join(root, "large-ws");
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    mkdirSync(join(largeWsRoot, "src"), { recursive: true });
+    writeFileSync(join(largeWsRoot, "src", "early.ts"), "export const early = 1;\n");
+    const largeCheckpoints = createReviewCheckpointManager({ snapshotStoreRoot: join(root, "snaps") });
+    const largeSnap = await largeCheckpoints.reviewChanges({
+      workspaceId: "ws-report-test",
+      root: largeWsRoot,
+      since: "workspace_open",
+      markReviewed: false,
+    });
+    const largeSource = {
+      kind: (largeSnap.snapshot?.kind ?? largeSnap.snapshotKind) as "git" | "filesystem",
+      ref: (largeSnap.snapshot?.ref ?? largeSnap.snapshotRef)!,
+    };
     const largeSession = workSessions.create({
       workspaceSessionId: "ws-report-test",
       submittedBy: "direct-audit",
       completionPolicy: "reviewer_approval_required",
+      ownerContextId: "owner:large",
+      principalId: "principal:large",
       taskKind: "audit",
       taskContract: {
         taskKind: "audit",
@@ -327,7 +390,7 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
         requiredComponents: ["area_early"],
         requireCompleteReport: true,
         reportDepth: "full",
-        auditSource: { kind: "git", ref: refA },
+        auditSource: largeSource,
       },
     });
     workSessions.logToolEvent({
@@ -335,10 +398,13 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
       workspaceSessionId: "ws-report-test",
       tool: "read",
       path: "src/early.ts",
-      inputJson: JSON.stringify({ path: "src/early.ts", _kontrolSource: { kind: "git", ref: refA } }),
+      inputJson: JSON.stringify({ path: "src/early.ts", _kontrolSource: largeSource }),
       success: true,
       elapsedMs: 1,
     });
+    workSessions.updateAuditCoverage(largeSession.id, [
+      { area: "area_early", status: "inspected", evidenceReferences: ["src/early.ts:1"], sourceRevision: largeSource.ref },
+    ]);
     const insertNoise = db.sqlite.prepare(
       "insert into work_session_tool_events (id, work_session_id, workspace_session_id, tool, input_json, path, success, elapsed_ms, created_at) values (?, ?, ?, 'bash', '{}', null, 1, 1, ?)",
     );
@@ -351,6 +417,102 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     const targetedEvents = workSessions.getSuccessfulInspectionEvents!(largeSession.id);
     assert.equal(targetedEvents.length, 1);
     assert.equal(targetedEvents[0]?.path, "src/early.ts");
+
+    const largeSessionFresh = workSessions.get(largeSession.id)!;
+    const largeAgentRegistry = createAgentRegistryManager(db);
+    const largeEventStore = createEventStore(db);
+    const largeContMgr = createContinuationManager(db);
+    const largeWorkflow = createReviewWorkflowService({
+      db,
+      workSessions,
+      agentRegistry: largeAgentRegistry,
+      eventStore: largeEventStore,
+      continuationManager: largeContMgr,
+      reviewCheckpoints: largeCheckpoints,
+      workspaces: { getWorkspace: () => ({ root: largeWsRoot }) } as any,
+    });
+    const largeFinding = {
+      id: "LARGE-1",
+      area: "area_early",
+      severity: "P2" as const,
+      file: "src/early.ts",
+      observedBehavior: "Verified early read survived 5,100 noise events.",
+      violatedInvariant: "Test invariant.",
+      evidenceReceiptIds: ["src/early.ts:1"],
+      requiredCorrection: "None required.",
+      regressionTests: [],
+      disposition: "DEFERRED" as const,
+    };
+    const largeEval = evaluateWorkSessionAuditCompletion({
+      session: largeSessionFresh,
+      sourceSnapshot: largeSource,
+      observedToolEvents: targetedEvents,
+      completionReportId: "validated-direct-audit-candidate",
+      allowPendingSessionApproval: true,
+    });
+    assert.equal(largeEval.completionEligible, true);
+    const largeCovSha = directAuditCoverageDigest(largeSessionFresh);
+    const largeRepSha = directAuditReportDigest({
+      reportVersion: 2,
+      coverageSha256: largeCovSha,
+      summary: "Large audit report.",
+      findings: [largeFinding],
+      coverage: largeEval.coverage,
+      observedCoverage: largeSessionFresh.auditCoverage,
+      workspaceSessionId: "ws-report-test",
+      source: largeSource,
+    });
+    const largeSub = await largeWorkflow.submitForReview({
+      workSessionId: largeSession.id,
+      message: "Direct audit report",
+      directAuditReport: {
+        summary: "Large audit report.",
+        reportSha256: largeRepSha,
+        coverageSha256: largeCovSha,
+        expectedStatus: largeSessionFresh.status,
+        expectedReviewEpoch: largeSessionFresh.reviewEpoch,
+        expectedLatestSubmissionId: undefined,
+        authorizeSession: () => true,
+        authorizeOrigin: () => true,
+      },
+      snapshotKind: largeSource.kind,
+      snapshotRef: largeSource.ref,
+      snapshotCommit: largeSource.kind === "git" ? largeSource.ref : undefined,
+      summaryJson: JSON.stringify({
+        kind: "audit_report",
+        reportVersion: 2,
+        reportSha256: largeRepSha,
+        coverageSha256: largeCovSha,
+        reportSummary: "Large audit report.",
+        auditLifecycleState: largeEval.auditLifecycleState,
+        coverage: largeEval.coverage,
+        evidenceReferences: largeEval.evidenceReferences,
+        blockers: [],
+        findings: [largeFinding],
+      }),
+      files: 0,
+      additions: 0,
+      removals: 0,
+    });
+    assert.ok(largeSub.submissionId, "K-1: >5,000-event audit must pass submitForReview commit");
+    await largeWorkflow.provideFeedback({
+      sessionId: largeSession.id,
+      submissionId: largeSub.submissionId,
+      diffSha256: largeSub.diffSha256,
+      reviewEpoch: largeSub.reviewEpoch,
+      verdict: "approve",
+      invocationOrigin: "authenticated_reviewer",
+      reviewerId: "independent-reviewer",
+      reviewerPrincipalId: "principal:independent",
+    });
+    assert.equal(workSessions.get(largeSession.id)?.status, "approved", "K-1: >5,000-event audit must pass reviewer approval");
+    const largeProjection = projectWorkResult({
+      workSessions,
+      agentRegistry: largeAgentRegistry,
+      eventStore: largeEventStore,
+      workspaces: { getWorkspace: () => ({ root }) },
+    } as unknown as BridgeConfig, largeSession.id);
+    assert.equal(largeProjection?.auditCompleteness.auditLifecycleState, "audit_complete", "K-1: projectWorkResult must see early read");
     db.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -561,6 +723,82 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(racePanel.textContent?.includes("STALE_OLD_RUN_TEXT"), false, "stale run response must never render");
     assert.equal(raceView.notice?.tone, "error");
+
+    // 4e. K-6: already-acknowledged report does NOT re-show "Acknowledge receipt" on View/Reload,
+    // and storageTruncated report renders retained text + warning while hiding "Acknowledge receipt".
+    const ackedView: any = {
+      runId: "run-acked",
+      workSessionId: "ws-acked-1",
+      auditCompleteness: {
+        ...stableView.auditCompleteness,
+        reportDeliveryState: "report_delivered",
+        blockingReasons: [],
+      },
+    };
+    setMissionHost({
+      scheduleRender() {},
+      newClientMutationId: () => "mut-5",
+      getApp: () => ({} as any),
+      refreshMission: async () => {},
+      callServerToolChecked: async () => ({
+        content: [],
+        structuredContent: {
+          runId: "run-acked",
+          text: "ALREADY_ACKED_BODY",
+          totalBytes: 18,
+          returnedBytes: 18,
+          contentSha256: createHash("sha256").update("ALREADY_ACKED_BODY").digest("hex"),
+          reportDeliveryState: "report_delivered",
+          reportAcknowledged: true,
+        },
+      }),
+    });
+    const ackedPanel = renderAuditCoveragePanel(ackedView);
+    document.body.replaceChildren(ackedPanel);
+    ackedPanel.querySelector("button")?.click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(ackedPanel.textContent?.includes("ALREADY_ACKED_BODY"), true);
+    assert.equal(
+      Array.from(ackedPanel.querySelectorAll("button")).some((b) => /Acknowledge receipt/i.test(b.textContent ?? "")),
+      false,
+      "K-6: already-acknowledged report must not re-show Acknowledge receipt button",
+    );
+
+    const truncView: any = {
+      runId: "run-trunc",
+      workSessionId: "ws-trunc-1",
+      auditCompleteness: stableView.auditCompleteness,
+    };
+    setMissionHost({
+      scheduleRender() {},
+      newClientMutationId: () => "mut-6",
+      getApp: () => ({} as any),
+      refreshMission: async () => {},
+      callServerToolChecked: async () => ({
+        content: [],
+        structuredContent: {
+          runId: "run-trunc",
+          text: "RETAINED_TRUNCATED_TAIL",
+          totalBytes: 23,
+          returnedBytes: 23,
+          contentSha256: createHash("sha256").update("RETAINED_TRUNCATED_TAIL").digest("hex"),
+          reportDeliveryState: "storage_truncated",
+          storageTruncated: true,
+          originalBytes: 3000000,
+        },
+      }),
+    });
+    const truncPanel = renderAuditCoveragePanel(truncView);
+    document.body.replaceChildren(truncPanel);
+    truncPanel.querySelector("button")?.click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(truncPanel.textContent?.includes("RETAINED_TRUNCATED_TAIL"), true, "K-6: storageTruncated report must display retained tail");
+    assert.equal(truncPanel.textContent?.includes("storage truncated"), true, "K-6: storageTruncated warning must render");
+    assert.equal(
+      Array.from(truncPanel.querySelectorAll("button")).some((b) => /Acknowledge receipt/i.test(b.textContent ?? "")),
+      false,
+      "K-6: storageTruncated report must suppress Acknowledge receipt button",
+    );
   } finally {
     dom.window.close();
   }

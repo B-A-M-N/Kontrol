@@ -221,7 +221,7 @@ try {
       workspaceSessionId: ws.id,
       tool: "read",
       path: "src/a.ts",
-      inputJson: JSON.stringify({ path: "src/a.ts" }),
+      inputJson: JSON.stringify({ path: "src/a.ts", _kontrolSource: { kind: snap.kind, ref: snap.ref } }),
       success: true,
       elapsedMs: 5,
     });

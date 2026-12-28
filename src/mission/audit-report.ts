@@ -123,7 +123,7 @@ export function validateAuditReport(input: {
   requiredAreas: string[];
   blockedAreas?: string[];
   /** Observed successful tool events from the work session (for evidence validation). */
-  observedToolEvents?: Array<{ tool: string; path?: string; inputJson?: string; success?: boolean }>;
+  observedToolEvents?: Array<{ tool: string; path?: string; inputJson?: string; success?: boolean; sourceRevision?: string }>;
   /** Server-issued IDs that qualify as evidence by exact match. */
   evidenceIds?: string[];
   /** Run ID for server-issued identity qualification. */
@@ -143,7 +143,10 @@ export function validateAuditReport(input: {
   }
   // Build observed evidence tokens for validation (mirroring evaluateWorkSessionAuditCompletion).
   const observedTokens = uniqueNonEmpty([
-    ...auditInspectionPaths(input.observedToolEvents ?? []),
+    ...auditInspectionPaths(
+      input.observedToolEvents ?? [],
+      input.snapshotRef ? { verifiedSourceRef: input.snapshotRef } : undefined,
+    ),
     ...(input.evidenceIds ?? []),
     ...(input.runId ? [input.runId] : []),
     ...(input.submissionId ? [input.submissionId] : []),

@@ -183,6 +183,7 @@ export function renderAuditCoveragePanel(view: WorkSessionViewState): HTMLElemen
           let reconstructedBytes = 0;
           let storageTruncated = false;
           let originalBytes: number | undefined;
+          let pageReportAcknowledged: boolean | undefined;
           let reachedLastPage = false;
           const chunks: string[] = [];
 
@@ -206,6 +207,7 @@ export function renderAuditCoveragePanel(view: WorkSessionViewState): HTMLElemen
               nextOffset?: number;
               contentSha256?: string;
               reportDeliveryState?: string;
+              reportAcknowledged?: boolean;
               storageTruncated?: boolean;
               originalBytes?: number;
             } | undefined;
@@ -216,7 +218,9 @@ export function renderAuditCoveragePanel(view: WorkSessionViewState): HTMLElemen
             if (page.storageTruncated) {
               storageTruncated = true;
               originalBytes = page.originalBytes;
-              throw new Error(`Report was truncated by storage limit (original ${page.originalBytes ?? "unknown"} bytes); cannot acknowledge incomplete output.`);
+            }
+            if (typeof page.reportAcknowledged === "boolean") {
+              pageReportAcknowledged = page.reportAcknowledged;
             }
             if (!pinnedSha) {
               pinnedSha = page.contentSha256;
@@ -272,7 +276,13 @@ export function renderAuditCoveragePanel(view: WorkSessionViewState): HTMLElemen
             totalBytes: reconstructedBytes,
             storageTruncated,
             originalBytes,
-            acknowledged: false,
+            acknowledged: Boolean(
+              !storageTruncated
+              && (pageReportAcknowledged === true
+                || (pageReportAcknowledged === undefined
+                  && audit.reportDeliveryState === "report_delivered"
+                  && !audit.blockingReasons.includes("report_not_acknowledged"))),
+            ),
           };
           loadBtn.removeAttribute("disabled");
           renderReportBody();

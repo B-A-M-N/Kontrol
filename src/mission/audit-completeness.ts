@@ -348,8 +348,8 @@ export function evaluateWorkSessionAuditCompletion(params: {
   const validateEvidenceRef = (ref: string): boolean => {
     // P0-04: fail-closed. When no tool-event history was supplied, evidence
     // references are NOT accepted by default — the caller must prove the
-    // observation through the event store (use getAllToolEvents for the
-    // complete bounded history, not a fixed tail).
+    // observation through the event store (use getSuccessfulInspectionEvents
+    // for targeted inspection history, not a fixed tail).
     if (params.observedToolEvents === undefined) return false;
     const baseTarget = ref.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
     if (!baseTarget) return false;
@@ -368,6 +368,11 @@ export function evaluateWorkSessionAuditCompletion(params: {
       if (!token) return false;
       const normalized = token.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
       if (token === ref || normalized === baseTarget) return true;
+      // Normalize trailing slashes for directory-shaped references (e.g., ls/grep
+      // called with "src/auth" matching "src/auth/").
+      const baseDir = baseTarget.replace(/\/+$/, "");
+      const normDir = normalized.replace(/\/+$/, "");
+      if (baseDir && baseDir === normDir) return true;
       // A directory-shaped reference is proven by any successful observation
       // strictly inside it (area prefix evidence).
       return baseTarget.endsWith("/") && normalized.startsWith(baseTarget);

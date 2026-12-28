@@ -221,12 +221,12 @@ try {
       "the reattached transport now attributes telemetry to the same audit",
     );
 
-    workSessions.logToolEvent({
-      workSessionId: sessionId, workspaceSessionId: workspaceId, tool: "read", path: "src/alpha.ts",
-      inputJson: JSON.stringify({ path: "src/alpha.ts" }), success: true, elapsedMs: 1,
-    });
     const initialSourceRef = workSessions.get(sessionId)?.taskContract?.auditSource?.ref;
     assert.ok(initialSourceRef, "begin_direct_audit must bind a server-owned source ref");
+    workSessions.logToolEvent({
+      workSessionId: sessionId, workspaceSessionId: workspaceId, tool: "read", path: "src/alpha.ts",
+      inputJson: JSON.stringify({ path: "src/alpha.ts", _kontrolSource: { kind: "filesystem", ref: initialSourceRef } }), success: true, elapsedMs: 1,
+    });
     workSessions.updateAuditCoverage(sessionId, [
       { area: "src/", status: "inspected", evidenceReferences: ["src/alpha.ts:1"], sourceRevision: initialSourceRef },
     ]);
@@ -310,6 +310,10 @@ try {
     });
     const nextSourceRef = updatedSnap.snapshot?.ref ?? updatedSnap.snapshotRef;
     assert.ok(nextSourceRef && nextSourceRef !== initialSourceRef, "modified file must produce a new snapshot ref");
+    workSessions.logToolEvent({
+      workSessionId: sessionId, workspaceSessionId: workspaceId, tool: "read", path: "src/alpha.ts",
+      inputJson: JSON.stringify({ path: "src/alpha.ts", _kontrolSource: { kind: "filesystem", ref: nextSourceRef } }), success: true, elapsedMs: 1,
+    });
     workSessions.updateAuditCoverage(sessionId, [
       { area: "src/", status: "inspected", evidenceReferences: ["src/alpha.ts:1"], sourceRevision: nextSourceRef },
     ]);
@@ -390,12 +394,12 @@ test("independent second alpha check", () => assert.match(readFileSync("src/alph
     } });
     const followupId = (followup.structuredContent as { sessionId?: string }).sessionId;
     assert.ok(typeof followupId === "string");
-    workSessions.logToolEvent({
-      workSessionId: followupId, workspaceSessionId: workspaceId, tool: "read", path: "src/alpha.ts",
-      inputJson: JSON.stringify({ path: "src/alpha.ts" }), success: true, elapsedMs: 1,
-    });
     const followupSourceRef = workSessions.get(followupId)?.taskContract?.auditSource?.ref;
     assert.ok(followupSourceRef, "followup begin_direct_audit must bind a server-owned source ref");
+    workSessions.logToolEvent({
+      workSessionId: followupId, workspaceSessionId: workspaceId, tool: "read", path: "src/alpha.ts",
+      inputJson: JSON.stringify({ path: "src/alpha.ts", _kontrolSource: { kind: "filesystem", ref: followupSourceRef } }), success: true, elapsedMs: 1,
+    });
     workSessions.updateAuditCoverage(followupId, [
       { area: "src/", status: "inspected", evidenceReferences: ["src/alpha.ts:1"], sourceRevision: followupSourceRef },
     ]);

@@ -71,9 +71,28 @@ const base = {
   const input = {
     findings: [{ ...base, disposition: "FIXED", verificationReceiptId: receipt.id }],
     requiredAreas: ["src/auth/"], snapshotRef: "snapshot-a", implementerPrincipal: "implementer",
-    observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }],
+    observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true, sourceRevision: "snapshot-a" }],
   };
   assert.equal(validateAuditReport({ ...input, verificationReceipts: [receipt] }).ok, true);
+  // K-2: finding evidenceReceiptIds backed only by a stale or unstamped read must fail closed.
+  assert.equal(
+    validateAuditReport({
+      ...input,
+      observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true, sourceRevision: "snapshot-stale" }],
+      verificationReceipts: [receipt],
+    }).ok,
+    false,
+    "K-2: finding evidenceReceiptIds backed only by stale-revision read must be rejected",
+  );
+  assert.equal(
+    validateAuditReport({
+      ...input,
+      observedToolEvents: [{ tool: "read", path: "src/auth/wste_1", success: true }],
+      verificationReceipts: [receipt],
+    }).ok,
+    false,
+    "K-3a: unstamped read must not substantiate finding evidenceReceiptIds under verified snapshotRef",
+  );
   assert.equal(validateAuditReport({
     ...input,
     findings: [{ ...input.findings[0], violatedInvariant: "an unrelated invariant" }],

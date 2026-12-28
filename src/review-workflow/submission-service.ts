@@ -135,7 +135,8 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
         const problem = directAuditRecordProblem({
           deps, session: current, summaryJson: input.summaryJson,
           source: { kind: input.snapshotKind, ref: input.snapshotRef },
-          observedToolEvents: workSessions.getAllToolEvents(input.workSessionId),
+          observedToolEvents: workSessions.getSuccessfulInspectionEvents?.(input.workSessionId)
+            ?? workSessions.getAllToolEvents(input.workSessionId),
           authorizeOrigin: expected.authorizeOrigin, expectedSha256: expected.reportSha256,
           expectedCoverageSha256: expected.coverageSha256, expectedSummary: expected.summary,
         });
