@@ -25,7 +25,7 @@ import { createReviewWorkflowService, WorkflowError } from "./review-workflow.js
 const state = mkdtempSync(join(tmpdir(), "kontrol-review-lease-"));
 const root = mkdtempSync(join(tmpdir(), "kontrol-review-lease-root-"));
 writeFileSync(join(root, "app.ts"), "export {};\n");
-const canonicalRoot = realpathSync(root);
+const canonicalRoot = typeof realpathSync.native === "function" ? realpathSync.native(root) : realpathSync(root);
 const db = openDatabase(state);
 db.sqlite.prepare("insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values (?, ?, 'active', 'checkout', 'false', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')").run("ws-lease", root);
 const workSessions = createWorkSessionManager(db);
