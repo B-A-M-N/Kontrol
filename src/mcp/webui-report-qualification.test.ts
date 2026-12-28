@@ -512,6 +512,186 @@ try {
         arguments: { runId: run.runId, offset: 0, limit: 16384 },
       });
       assert.equal((afterAckPage.structuredContent as { reportAcknowledged?: boolean }).reportAcknowledged, true, "K-6: reportAcknowledged must be true after ack");
+      // WQ-11: A full implementation report must not require an audit matrix,
+      // must bind to the exact producing run/attempt, and must never manufacture
+      // audit_complete or inspectionComplete=true.
+      const source = await reviewCheckpoints.captureCurrentSnapshot!({ workspaceId, root });
+      await reviewWorkflow.submitForReview({
+        workSessionId: mixedId,
+        message: reportBody,
+        snapshotKind: source.kind,
+        snapshotRef: source.ref,
+        summaryJson: JSON.stringify({ files: 0, additions: 0, removals: 0 }),
+        files: 0, additions: 0, removals: 0,
+      });
+      const pendingMixed = workSessions.getLatestSubmission(mixedId)!;
+      assert.equal(pendingMixed.status, "pending");
+
+      // WQ-11 negative control A: get_work_result while awaiting_review must NOT recommend update_audit_coverage.
+      const pendingWorkResult = await reconnected.client.callTool({
+        name: "get_work_result",
+        arguments: { sessionId: mixedId },
+      });
+      assert.ok(!pendingWorkResult.isError, JSON.stringify(pendingWorkResult));
+      const pendingNextAction = (pendingWorkResult.structuredContent as { nextAction?: string }).nextAction ?? "";
+      assert.equal(
+        pendingNextAction.includes("update_audit_coverage"),
+        false,
+        `awaiting_review nextAction must not recommend update_audit_coverage: ${pendingNextAction}`,
+      );
+
+      await reviewWorkflow.provideFeedback({
+        sessionId: mixedId,
+        submissionId: pendingMixed.id,
+        diffSha256: pendingMixed.diffSha256,
+        reviewEpoch: pendingMixed.reviewEpoch,
+        verdict: "approve",
+        invocationOrigin: "authenticated_reviewer",
+        reviewerId: "independent-reviewer",
+        reviewerPrincipalId: "reviewer-independent",
+      });
+      assert.equal(workSessions.get(mixedId)?.status, "approved");
+
+      const approvedWorkResult = await reconnected.client.callTool({
+        name: "get_work_result",
+        arguments: { sessionId: mixedId },
+      });
+      assert.ok(!approvedWorkResult.isError, JSON.stringify(approvedWorkResult));
+      const approvedAc = (approvedWorkResult.structuredContent as {
+        auditCompleteness: {
+          auditLifecycleState: string;
+          inspectionComplete: boolean;
+          verificationComplete: boolean;
+          completionEligible: boolean;
+        };
+      }).auditCompleteness;
+      assert.equal(approvedAc.auditLifecycleState, "implementation_report_approved", "WQ-11: approved implementation must not be mislabeled audit_complete");
+      assert.equal(approvedAc.inspectionComplete, false, "WQ-11: report-only implementation must not manufacture inspectionComplete=true");
+      assert.equal(approvedAc.verificationComplete, false, "WQ-11: report-only implementation must not manufacture verificationComplete=true");
+      assert.equal(approvedAc.completionEligible, true);
+
+      // WQ-11 inverse negative control B: empty audit session MUST still fail approval with empty_audit_coverage.
+      const emptyAuditRes = await reconnected.client.callTool({
+        name: "start_work_session",
+        arguments: {
+          workspaceId,
+          task: "Audit the authentication subsystem in full.",
+          taskKind: "audit",
+          completionPolicy: "reviewer_approval_required",
+        },
+      });
+      assert.ok(!emptyAuditRes.isError, JSON.stringify(emptyAuditRes));
+      const emptyAuditId = (emptyAuditRes.structuredContent as { sessionId: string }).sessionId;
+      await reviewWorkflow.submitForReview({
+        workSessionId: emptyAuditId,
+        message: "Claimed audit without coverage.",
+        snapshotKind: source.kind,
+        snapshotRef: source.ref,
+        summaryJson: JSON.stringify({ files: 0, additions: 0, removals: 0 }),
+        files: 0, additions: 0, removals: 0,
+      });
+      const emptyAuditSub = workSessions.getLatestSubmission(emptyAuditId)!;
+      await assert.rejects(
+        () => reviewWorkflow.provideFeedback({
+          sessionId: emptyAuditId,
+          submissionId: emptyAuditSub.id,
+          diffSha256: emptyAuditSub.diffSha256,
+          reviewEpoch: emptyAuditSub.reviewEpoch,
+          verdict: "approve",
+          invocationOrigin: "authenticated_reviewer",
+          reviewerId: "independent-reviewer",
+          reviewerPrincipalId: "reviewer-independent",
+        }),
+        /empty_audit_coverage|Audit completion requirements not met/,
+        "WQ-11 inverse control: empty audit must still fail closed on approval",
+      );
+
+      // WQ-11 inverse negative control C: wrong producerAttemptNumber on implementation run MUST fail closed.
+      const mismatchRes = await reconnected.client.callTool({
+        name: "start_work_session",
+        arguments: {
+          workspaceId,
+          task: "Implement retry backoff and provide full report.",
+          completionPolicy: "reviewer_approval_required",
+        },
+      });
+      assert.ok(!mismatchRes.isError, JSON.stringify(mismatchRes));
+      const mismatchId = (mismatchRes.structuredContent as { sessionId: string }).sessionId;
+      const mismatchRun = agentRegistry.createRun({
+        agentName: "qual-worker",
+        workspaceSessionId: workspaceId,
+        workSessionId: mismatchId,
+        inputTask: "Implement retry backoff",
+      });
+      const mismatchBody = "Complete retry backoff report body.";
+      const mismatchSha = createHash("sha256").update(mismatchBody, "utf8").digest("hex");
+      const mismatchOutputJson = serializeFinalAcpResult({}, mismatchBody);
+      agentRegistry.updateRun(mismatchRun.runId, {
+        status: "completed",
+        outputJson: mismatchOutputJson,
+        outputPreview: mismatchBody,
+        ...initialReportDeliveryFields(mismatchOutputJson, mismatchBody),
+      });
+      agentRegistry.updateRun(mismatchRun.runId, { reportAcknowledgedSha256: mismatchSha });
+      await reviewWorkflow.submitForReview({
+        workSessionId: mismatchId,
+        message: mismatchBody,
+        snapshotKind: source.kind,
+        snapshotRef: source.ref,
+        summaryJson: JSON.stringify({ files: 0, additions: 0, removals: 0 }),
+        files: 0, additions: 0, removals: 0,
+      });
+      const mismatchSub = workSessions.getLatestSubmission(mismatchId)!;
+      db.sqlite.prepare(
+        "update work_session_submissions set producer_run_id = ?, producer_attempt_number = ? where id = ?"
+      ).run(mismatchRun.runId, mismatchRun.attemptNumber + 99, mismatchSub.id);
+      await assert.rejects(
+        () => reviewWorkflow.provideFeedback({
+          sessionId: mismatchId,
+          submissionId: mismatchSub.id,
+          diffSha256: mismatchSub.diffSha256,
+          reviewEpoch: mismatchSub.reviewEpoch,
+          verdict: "approve",
+          invocationOrigin: "authenticated_reviewer",
+          reviewerId: "independent-reviewer",
+          reviewerPrincipalId: "reviewer-independent",
+        }),
+        /producer_attempt_mismatch|Audit completion requirements not met/,
+        "WQ-11 inverse control: mismatched producer attempt must fail closed on approval",
+      );
+
+      // WQ-11 inverse negative control D: direct implementation without ACP run approves with non-empty message,
+      // and fails closed when message is empty.
+      const directImplRes = await reconnected.client.callTool({
+        name: "start_work_session",
+        arguments: {
+          workspaceId,
+          task: "Implement direct helper fix with full report.",
+          completionPolicy: "reviewer_approval_required",
+        },
+      });
+      assert.ok(!directImplRes.isError, JSON.stringify(directImplRes));
+      const directImplId = (directImplRes.structuredContent as { sessionId: string }).sessionId;
+      await reviewWorkflow.submitForReview({
+        workSessionId: directImplId,
+        message: "Direct implementation report: updated helper and verified unit tests.",
+        snapshotKind: source.kind,
+        snapshotRef: source.ref,
+        summaryJson: JSON.stringify({ files: 0, additions: 0, removals: 0 }),
+        files: 0, additions: 0, removals: 0,
+      });
+      const directImplSub = workSessions.getLatestSubmission(directImplId)!;
+      await reviewWorkflow.provideFeedback({
+        sessionId: directImplId,
+        submissionId: directImplSub.id,
+        diffSha256: directImplSub.diffSha256,
+        reviewEpoch: directImplSub.reviewEpoch,
+        verdict: "approve",
+        invocationOrigin: "authenticated_reviewer",
+        reviewerId: "independent-reviewer",
+        reviewerPrincipalId: "reviewer-independent",
+      });
+      assert.equal(workSessions.get(directImplId)?.status, "approved", "WQ-11: direct implementation with non-empty report must approve");
     } finally {
       await reconnected.close();
     }
@@ -520,7 +700,7 @@ try {
     db.close();
   }
 
-  console.log("webui-report-qualification.test.ts: WQ-01..WQ-09 ALL ASSERTIONS PASSED");
+  console.log("webui-report-qualification.test.ts: WQ-01..WQ-09, WQ-11 ALL ASSERTIONS PASSED");
 } finally {
   await rm(temp, { recursive: true, force: true });
 }

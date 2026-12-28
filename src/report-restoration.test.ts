@@ -28,8 +28,11 @@ import {
   classifyWorkSessionTaskKind,
   requiresAuditCoverageMatrix,
   requiresFullReport,
+  workSessionInstructions,
 } from "./bridge/shared.js";
+import { canonicalIntentFingerprint } from "./bridge/dispatch/intent.js";
 import { evaluateWorkSessionAuditCompletion } from "./mission/audit-completeness.js";
+import { validateAuditReport } from "./mission/audit-report.js";
 import { sliceUtf8Page } from "./acp/registry/output-store.js";
 import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js";
 
@@ -806,9 +809,167 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
       false,
       "K-6: storageTruncated report must suppress Acknowledge receipt button",
     );
+
+    // 4d. Plain no-run implementation must NOT show direct-audit Load button;
+    // unsubmitted direct-audit draft must NOT be marked acknowledged=true.
+    const plainImplView: any = {
+      workSessionId: "ws-plain-impl",
+      auditCompleteness: {
+        auditLifecycleState: "implementation_report_pending",
+        coverage: { requiredComponents: [], inspectedComponents: [], blockedComponents: [] },
+        missingComponents: [],
+        evidenceReferences: [],
+        blockingReasons: ["report_missing"],
+      },
+    };
+    const plainImplPanel = renderAuditCoveragePanel(plainImplView);
+    assert.equal(
+      Array.from(plainImplPanel.querySelectorAll("button")).length,
+      0,
+      "plain no-run implementation must not render a direct-audit report loader",
+    );
+
+    const draftDirectView: any = {
+      workSessionId: "ws-direct-draft",
+      auditCompleteness: {
+        auditLifecycleState: "investigation_in_progress",
+        coverage: { requiredComponents: ["src/"], inspectedComponents: [], blockedComponents: [] },
+        missingComponents: ["src/"],
+        evidenceReferences: [],
+        blockingReasons: ["missing_required_audit_coverage"],
+      },
+    };
+    setMissionHost({
+      scheduleRender() {},
+      newClientMutationId: () => "mut-7",
+      getApp: () => ({} as any),
+      refreshMission: async () => {},
+      callServerToolChecked: async () => ({
+        content: [{ type: "text", text: "No direct audit report recorded yet." }],
+        structuredContent: { reportSummary: undefined, reportSha256: undefined },
+      }),
+    });
+    const draftDirectPanel = renderAuditCoveragePanel(draftDirectView);
+    document.body.replaceChildren(draftDirectPanel);
+    draftDirectPanel.querySelector("button")?.click();
+    await waitUntilSettled(draftDirectView);
+    assert.equal(draftDirectView.auditReport?.acknowledged, false, "unsubmitted direct audit draft must not be marked acknowledged=true");
   } finally {
     dom.window.close();
   }
+}
+
+// 5. Route parity & root-level evidence matching (P0 #3 + P1 #4).
+{
+  // 5a. canonicalIntentFingerprint distinguishes direct brief vs full, while enforced normalizes to full.
+  const directBrief = canonicalIntentFingerprint({
+    task: "Fix typo in helper",
+    completionPolicy: "agent_completion",
+    workflowMode: "direct",
+    reportDepth: "brief",
+  });
+  const directFull = canonicalIntentFingerprint({
+    task: "Fix typo in helper",
+    completionPolicy: "agent_completion",
+    workflowMode: "direct",
+    reportDepth: "full",
+  });
+  assert.notEqual(directBrief.intentFingerprint, directFull.intentFingerprint, "direct brief vs full must have distinct intent fingerprints");
+  assert.equal(directBrief.intent.reportDepth, "brief");
+  assert.equal(directFull.intent.reportDepth, "full");
+
+  const enforcedDefault = canonicalIntentFingerprint({
+    task: "Fix typo in helper",
+    completionPolicy: "reviewer_approval_required",
+    workflowMode: "kontrol_enforced",
+  });
+  const enforcedExplicitFull = canonicalIntentFingerprint({
+    task: "Fix typo in helper",
+    completionPolicy: "reviewer_approval_required",
+    workflowMode: "kontrol_enforced",
+    reportDepth: "full",
+  });
+  assert.equal(enforcedDefault.intentFingerprint, enforcedExplicitFull.intentFingerprint, "enforced default and explicit full must deduplicate");
+
+  // 5b. workSessionInstructions includes full-report implementation requirements for BOTH native ACP and MCP workers.
+  const fullContract = buildWorkSessionTaskContract("Fix parser", { workflowMode: "kontrol_enforced" });
+  const nativeInstr = workSessionInstructions("ws-1", { capabilities: ["native_acp"] }, { taskContract: fullContract });
+  const mcpInstr = workSessionInstructions("ws-1", { capabilities: [] }, { taskContract: fullContract });
+  assert.match(nativeInstr, /evidence-backed report/i, "native ACP worker must receive full-report prompt");
+  assert.match(mcpInstr, /evidence-backed report/i, "MCP worker must receive full-report prompt");
+
+  // 5c. Root-level filename (README.md) backed by observed read passes; bare tool name ("read") still fails.
+  const obsEvents = [
+    { tool: "read", path: "README.md", success: true, inputJson: JSON.stringify({ path: "README.md", _kontrolSource: { kind: "filesystem", ref: "snap-root-1" } }) },
+  ];
+  const rootEval = evaluateWorkSessionAuditCompletion({
+    session: {
+      id: "ws-root-file",
+      status: "in_progress",
+      reviewEpoch: 0,
+      taskKind: "audit",
+      taskContract: {
+        originalTask: "Audit README.md",
+        taskKind: "audit",
+        reportDepth: "full",
+        requireCompleteReport: true,
+        requiredComponents: ["README.md"],
+        auditSource: { kind: "filesystem", ref: "snap-root-1" },
+      },
+      auditCoverage: [
+        { area: "README.md", status: "inspected", evidenceReferences: ["README.md:1-10"], sourceRevision: "snap-root-1", updatedAt: new Date().toISOString() },
+      ],
+    },
+    sourceSnapshot: { kind: "filesystem", ref: "snap-root-1" },
+    observedToolEvents: obsEvents,
+    allowPendingSessionApproval: true,
+  });
+  assert.equal(rootEval.inspectionComplete, true, "observed root-level README.md must satisfy coverage validation");
+
+  const bareToolEval = evaluateWorkSessionAuditCompletion({
+    session: {
+      id: "ws-bare-tool",
+      status: "in_progress",
+      reviewEpoch: 0,
+      taskKind: "audit",
+      taskContract: {
+        originalTask: "Audit README.md",
+        taskKind: "audit",
+        reportDepth: "full",
+        requireCompleteReport: true,
+        requiredComponents: ["README.md"],
+        auditSource: { kind: "filesystem", ref: "snap-root-1" },
+      },
+      auditCoverage: [
+        { area: "README.md", status: "inspected", evidenceReferences: ["read"], sourceRevision: "snap-root-1", updatedAt: new Date().toISOString() },
+      ],
+    },
+    sourceSnapshot: { kind: "filesystem", ref: "snap-root-1" },
+    observedToolEvents: obsEvents,
+    allowPendingSessionApproval: true,
+  });
+  assert.equal(bareToolEval.inspectionComplete, false, "bare tool name 'read' must still be rejected");
+
+  const rootFindingValidation = validateAuditReport({
+    requiredAreas: ["README.md"],
+    snapshotRef: "snap-root-1",
+    observedToolEvents: obsEvents,
+    findings: [
+      {
+        id: "ROOT-1",
+        area: "README.md",
+        severity: "P2",
+        file: "README.md",
+        observedBehavior: "Outdated install flag documented.",
+        violatedInvariant: "Documentation must match CLI flags.",
+        evidenceReceiptIds: ["README.md:1-10"],
+        requiredCorrection: "Update flag name.",
+        regressionTests: ["CLI help matches README"],
+        disposition: "DEFERRED",
+      },
+    ],
+  });
+  assert.equal(rootFindingValidation.ok, true, `observed root-level README.md must pass validateAuditReport: ${rootFindingValidation.problems.join("; ")}`);
 }
 
 console.log("report-restoration.test.ts: ALL ASSERTIONS PASSED");

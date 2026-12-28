@@ -24,7 +24,7 @@ import {
   sliceUtf8Page,
   totalCoveredBytes,
 } from "../acp-registry.js";
-import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
+import { evaluateWorkSessionAuditCompletion, resolveSubmissionProducerRun } from "../mission/audit-completeness.js";
 import { validateAuditReport } from "../mission/audit-report.js";
 import {
   assertWorkerSessionBinding,
@@ -120,9 +120,11 @@ export function projectWorkResult(config: BridgeConfig, sessionId: string, optio
   const directReportEvent = readBoundDirectAuditReport(config.eventStore, latestSubmission);
   const observedToolEvents = config.workSessions.getSuccessfulInspectionEvents?.(sessionId)
     ?? config.workSessions.getAllToolEvents(sessionId);
+  const producer = resolveSubmissionProducerRun(config.agentRegistry, sessionId, latestSubmission);
   const auditCompleteness = evaluateWorkSessionAuditCompletion({
     session,
-    run,
+    run: producer.run,
+    producerMismatchReason: producer.mismatchReason,
     latestSubmission,
     observedToolEvents,
     criterionStates: missionPacket?.criterionStates,
@@ -470,6 +472,14 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       const projection = projectWorkResult(config, target, { includePatch, eventLimit });
       if (!projection) return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
       const nextAction = (() => {
+        if (projection.session.status === "approved"
+          || projection.session.status === "rejected"
+          || projection.session.status === "cancelled") {
+          return undefined;
+        }
+        if (projection.session.status === "cancelling") {
+          return "Work session is cancelling; wait for cancellation to finalize.";
+        }
         if (projection.run?.reportDeliveryState === "storage_truncated") {
           return `Output exceeded 2 MiB storage limit (retained ${projection.run.outputTotalBytes ?? 0} bytes); inspect retained tail or request a bounded continuation.`;
         }
@@ -479,14 +489,16 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         if (projection.run && projection.auditCompleteness.blockingReasons.includes("report_not_acknowledged")) {
           return `Verify the full report text, then call acknowledge_acp_run_output({ runId: "${projection.run.runId}", contentSha256: "${projection.run.outputSha256 ?? ""}" }).`;
         }
+        if (projection.session.status === "awaiting_review") {
+          return projection.auditCompleteness.missingComponents.length > 0
+            ? `Submission is awaiting reviewer decision; request changes to reopen coverage before updating missing areas (${projection.auditCompleteness.missingComponents.join(", ")}).`
+            : `Report is submitted and awaiting authorized reviewer approval.`;
+        }
         if (projection.auditCompleteness.missingComponents.length > 0) {
           return `Inspect remaining required areas (${projection.auditCompleteness.missingComponents.join(", ")}) and record evidence via update_audit_coverage.`;
         }
         if (projection.auditCompleteness.readyToSubmitReport && projection.session.status === "in_progress") {
           return `Coverage is verified; submit the report via complete_direct_audit (for direct audits) or submit_for_review.`;
-        }
-        if (projection.session.status === "awaiting_review") {
-          return `Report is submitted and awaiting authorized reviewer approval.`;
         }
         return undefined;
       })();
@@ -623,6 +635,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         auditCompleteness: z.object({
           auditLifecycleState: z.string(),
           inspectionComplete: z.boolean(),
+          readyToSubmitReport: z.boolean(),
           completionEligible: z.boolean(),
           missingComponents: z.array(z.string()),
           blockingReasons: z.array(z.string()),
@@ -717,6 +730,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
               auditCompleteness: {
                 auditLifecycleState: "coverage_frozen",
                 inspectionComplete: false,
+                readyToSubmitReport: false,
                 completionEligible: false,
                 missingComponents: [],
                 blockingReasons: ["coverage_frozen_pending_review"],
@@ -744,6 +758,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           auditCompleteness: {
             auditLifecycleState: projection.auditCompleteness.auditLifecycleState,
             inspectionComplete: projection.auditCompleteness.inspectionComplete,
+            readyToSubmitReport: projection.auditCompleteness.readyToSubmitReport,
             completionEligible: projection.auditCompleteness.completionEligible,
             missingComponents: projection.auditCompleteness.missingComponents,
             blockingReasons: projection.auditCompleteness.blockingReasons,

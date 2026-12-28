@@ -1,4 +1,4 @@
-import { auditInspectionPaths, matchesObservedEvidencePath } from "./audit-observation.js";
+import { auditInspectionPaths, isObservedPathEvidenceRef } from "./audit-observation.js";
 import { createHash } from "node:crypto";
 /**
  * Structured audit-report contract.
@@ -141,17 +141,13 @@ export function validateAuditReport(input: {
   if (!Array.isArray(input.findings)) {
     return { ok: false, findings: [], problems: ["findings must be an array of structured findings"] };
   }
-  // Build observed evidence tokens for validation (mirroring evaluateWorkSessionAuditCompletion).
-  const observedTokens = uniqueNonEmpty([
-    ...auditInspectionPaths(
+  // Build observed inspection paths for validation (mirroring evaluateWorkSessionAuditCompletion).
+  const observedInspectionPaths = uniqueNonEmpty(
+    auditInspectionPaths(
       input.observedToolEvents ?? [],
       input.snapshotRef ? { verifiedSourceRef: input.snapshotRef } : undefined,
     ),
-    ...(input.evidenceIds ?? []),
-    ...(input.runId ? [input.runId] : []),
-    ...(input.submissionId ? [input.submissionId] : []),
-    ...(input.completionReportId ? [input.completionReportId] : []),
-  ]);
+  );
   const validateEvidenceRef = (ref: string): boolean => {
     if (input.observedToolEvents === undefined) return false;
     const baseTarget = ref.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
@@ -163,8 +159,7 @@ export function validateAuditReport(input: {
       || ref === input.completionReportId) {
       return true;
     }
-    if (!baseTarget.includes("/")) return false;
-    return observedTokens.some((token) => matchesObservedEvidencePath(ref, baseTarget, token));
+    return isObservedPathEvidenceRef(ref, observedInspectionPaths);
   };
   const findings: AuditFinding[] = [];
   const seenIds = new Set<string>();

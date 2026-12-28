@@ -66,3 +66,24 @@ export function matchesObservedEvidencePath(ref: string, baseTarget: string, tok
   if (baseDir && baseDir === normDir) return true;
   return baseTarget.endsWith("/") && normalized.startsWith(baseTarget);
 }
+
+const BARE_INSPECTION_TOOL_NAMES = new Set<string>(AUDIT_INSPECTION_TOOLS);
+
+/**
+ * Validates a path-based evidence reference against successful observed
+ * inspection paths. Allows root-level filenames (e.g. `README.md`,
+ * `package.json`) when backed by an exact successful file observation, while
+ * still rejecting bare tool names (e.g. `"read"`, `"grep"`).
+ */
+export function isObservedPathEvidenceRef(ref: string, observedInspectionPaths: readonly string[]): boolean {
+  const baseTarget = ref.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
+  if (!baseTarget) return false;
+  if (!baseTarget.includes("/")) {
+    if (BARE_INSPECTION_TOOL_NAMES.has(baseTarget)) return false;
+    return observedInspectionPaths.some((token) => {
+      const normalized = token.replace(/:\d+(?:-\d+)?$/, "").replace(/^\.\//, "").trim();
+      return normalized === baseTarget;
+    });
+  }
+  return observedInspectionPaths.some((token) => matchesObservedEvidencePath(ref, baseTarget, token));
+}

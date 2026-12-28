@@ -19,7 +19,7 @@ import { createWorkSessionHandoffService } from "../work-session-handoff/service
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
+import { evaluateWorkSessionAuditCompletion, resolveSubmissionProducerRun } from "../mission/audit-completeness.js";
 import { readBoundDirectAuditReport } from "../mission/direct-audit-receipt.js";
 import { resolveWorkerExecutionIdentity } from "../review-thread/worker-execution-identity.js";
 import { evaluateOperationalQualification } from "../qualification/operational-status.js";
@@ -753,9 +753,11 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
                 const missionPacket = hasMission ? config.missionLedger?.getPacket(sessionId) : undefined;
                 const missionReceipt = hasMission ? config.missionLedger?.getResultReceipt(sessionId) : undefined;
                 const directReportEvent = readBoundDirectAuditReport(config.eventStore, latestSubmission);
+                const producer = resolveSubmissionProducerRun(config.agentRegistry, sessionId, latestSubmission);
                 const result = evaluateWorkSessionAuditCompletion({
                   session,
-                  run,
+                  run: producer.run,
+                  producerMismatchReason: producer.mismatchReason,
                   latestSubmission,
                   observedToolEvents: config.workSessions.getSuccessfulInspectionEvents?.(sessionId)
                     ?? config.workSessions.getAllToolEvents(sessionId),

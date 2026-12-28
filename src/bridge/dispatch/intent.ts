@@ -9,6 +9,7 @@ import type { QualificationKind } from "../../qualification/runtime-receipts.js"
 import type { ApprovalMode, AutonomyMode, SupervisorDecisionMode } from "../../supervisor-runs.js";
 import type { DispatchReviewOptions } from "./review-route-planner.js";
 import { normalizeWorkSessionPolicy, requiresReviewerApproval, validWorkSessionPolicy, type CompletionPolicy, type WorkSession, type WorkflowMode } from "../../work-sessions/types.js";
+import { resolveReportDepth } from "../shared.js";
 
 function canonicalJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -39,6 +40,7 @@ export interface CanonicalDispatchIntentV3 {
   completionPolicy: CompletionPolicy;
   workflowMode: "direct" | "kontrol_enforced" | null;
   taskKind: "implementation" | "audit" | null;
+  reportDepth: "brief" | "full";
   review: {
     transport: "mcp_app" | "native_cdp" | "manual" | "scheduled_pull" | "mcp_events" | "https_webhook" | "email_relay" | null;
     enrollmentId: string | null;
@@ -124,6 +126,11 @@ export function canonicalIntentFingerprint(input: {
   const effectiveCompletionPolicy: CompletionPolicy = requiresReviewerApproval(resolved.completionPolicy)
     ? "reviewer_approval_required" : "agent_completion";
   const effectiveWorkflowMode = resolved.workflowMode;
+  const effectiveReportDepth = resolveReportDepth(input.task, {
+    taskKind: input.taskKind,
+    workflowMode: effectiveWorkflowMode,
+    reportDepth: input.reportDepth,
+  });
 
   const normalizedReview = input.review
     ? {
@@ -200,6 +207,7 @@ export function canonicalIntentFingerprint(input: {
     completionPolicy: effectiveCompletionPolicy,
     workflowMode: effectiveWorkflowMode,
     taskKind: input.taskKind ?? null,
+    reportDepth: effectiveReportDepth,
     review: hasAnyReviewField ? normalizedReview : null,
     mission,
   };

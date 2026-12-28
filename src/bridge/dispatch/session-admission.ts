@@ -174,9 +174,10 @@ export async function admitWorkSessionForDispatch(
       if (text) {
         return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
       }
-      // Bind an absent task/reporting contract atomically on fresh session reuse
-      // so reusing a session created via start_work_session never drops reportDepth.
-      if (!existing.taskContract && config.db) {
+      // Bind an absent task/reporting contract atomically on fresh session reuse,
+      // and upgrade a brief contract to full when the dispatch requires a full report
+      // (never downgrading an existing full contract to brief).
+      if (config.db) {
         const reusedTaskKind = input.taskKind ?? existing.taskKind ?? classifyWorkSessionTaskKind(task);
         const reusedContract = buildWorkSessionTaskContract(task, {
           taskKind: reusedTaskKind,
@@ -185,9 +186,26 @@ export async function admitWorkSessionForDispatch(
           requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.id ?? c.description),
         });
         const taskSha256 = createHash("sha256").update(task, "utf8").digest("hex");
-        config.db.sqlite.prepare(
-          "update work_sessions set task_kind = coalesce(task_kind, ?), task_contract_json = coalesce(task_contract_json, ?), task_text = coalesce(task_text, ?), task_sha256 = coalesce(task_sha256, ?), updated_at = ? where id = ?"
-        ).run(reusedTaskKind, JSON.stringify(reusedContract), task, taskSha256, new Date().toISOString(), existing.id);
+        if (!existing.taskContract) {
+          config.db.sqlite.prepare(
+            "update work_sessions set task_kind = coalesce(task_kind, ?), task_contract_json = coalesce(task_contract_json, ?), task_text = coalesce(task_text, ?), task_sha256 = coalesce(task_sha256, ?), updated_at = ? where id = ?"
+          ).run(reusedTaskKind, JSON.stringify(reusedContract), task, taskSha256, new Date().toISOString(), existing.id);
+        } else if (
+          (existing.taskContract.reportDepth !== "full" && reusedContract.reportDepth === "full")
+          || (!existing.taskContract.requireCompleteReport && reusedContract.requireCompleteReport)
+        ) {
+          const upgradedContract = {
+            ...existing.taskContract,
+            ...reusedContract,
+            ...(existing.taskContract.auditSource ? { auditSource: existing.taskContract.auditSource } : {}),
+            ...(existing.taskContract.requiredComponents?.length && !reusedContract.requiredComponents?.length
+              ? { requiredComponents: existing.taskContract.requiredComponents }
+              : {}),
+          };
+          config.db.sqlite.prepare(
+            "update work_sessions set task_kind = coalesce(task_kind, ?), task_contract_json = ?, task_text = coalesce(task_text, ?), task_sha256 = coalesce(task_sha256, ?), updated_at = ? where id = ?"
+          ).run(reusedTaskKind, JSON.stringify(upgradedContract), task, taskSha256, new Date().toISOString(), existing.id);
+        }
       }
     }
     if (input.workSessionId) {
@@ -262,14 +280,22 @@ export function admitCanonicalDelegatedWorkSession(
   deps: AdmitCanonicalDelegatedWorkSessionDeps,
   input: AdmitCanonicalDelegatedWorkSessionInput,
 ): AdmitCanonicalDelegatedWorkSessionResult {
+  const childWorkflowMode = requiresReviewerApproval(input.completionPolicy) ? "kontrol_enforced" : "direct";
+  const childTaskKind = classifyWorkSessionTaskKind(input.task);
+  const childTaskContract = buildWorkSessionTaskContract(input.task, {
+    taskKind: childTaskKind,
+    workflowMode: childWorkflowMode,
+  });
   const child = deps.workSessions.create({
     workspaceSessionId: input.workspaceSessionId,
     submittedBy: input.delegatingParticipantId
       ? `participant:${input.delegatingParticipantId}`
       : (input.delegatingPrincipalId ?? "reviewer"),
     title: input.task.slice(0, 80),
+    taskKind: childTaskKind,
+    taskContract: childTaskContract,
     completionPolicy: input.completionPolicy,
-    workflowMode: requiresReviewerApproval(input.completionPolicy) ? "kontrol_enforced" : "direct",
+    workflowMode: childWorkflowMode,
     ownerContextId: input.ownerContextId,
     principalId: input.delegatingPrincipalId,
   });

@@ -1,4 +1,4 @@
-import { auditInspectionPaths, matchesObservedEvidencePath } from "./audit-observation.js";
+import { auditInspectionPaths, isObservedPathEvidenceRef } from "./audit-observation.js";
 /**
  * Audit-completeness contract for delegated and supervised inspection work.
  *
@@ -22,6 +22,9 @@ export type AuditLifecycleState =
   | "inspection_complete"
   | "inspection_blocked"
   | "report_complete_with_blockers"
+  | "implementation_report_pending"
+  | "implementation_report_ready"
+  | "implementation_report_approved"
   | "implementation_verified"
   | "reviewer_approved"
   | "audit_complete";
@@ -82,6 +85,13 @@ export interface EvaluateAuditCompletenessInput {
   reportDeliveryState?: ReportDeliveryState;
   reportAcknowledged?: boolean;
   requireCompleteReport?: boolean;
+  /** True when the session is an implementation requiring a full report with no
+   * declared audit coverage matrix, area records, or mission criteria. */
+  implementationReportOnly?: boolean;
+  /** Explicit non-empty report body requirement for implementationReportOnly. */
+  reportBodyNonEmpty?: boolean;
+  /** Explicit producer/attempt mismatch blocking approval. */
+  producerMismatchReason?: string;
   reviewerApproved?: boolean;
   submittableLifecycle?: boolean;
 }
@@ -149,16 +159,25 @@ export function evaluateAuditCompleteness(
     : inspectedComponents.length > 0;
   const hasRequiredEvidence = inspectedComponents.length === 0 || evidenceReferences.length > 0;
 
+  const reportOnly = input.implementationReportOnly === true
+    && input.requireCompleteReport === true
+    && requiredComponents.length === 0
+    && !hasAnyCoverage
+    && blockedComponents.length === 0;
+
   const coverageVerified = !input.truncated
     && !evidenceRevisionMismatch
-    && hasAnyCoverage
+    && !input.producerMismatchReason
+    && (hasAnyCoverage || reportOnly)
     && hasRequiredEvidence
     && missingComponents.length === 0
     && inProgressComponents.length === 0
     && uninspectedComponents.length === 0
     && unverifiedEvidenceComponents.length === 0;
 
-  const inspectionComplete = coverageVerified && !input.continuationPending;
+  // Never manufacture inspectionComplete or verificationComplete for a
+  // report-only implementation that had no inspection matrix.
+  const inspectionComplete = !reportOnly && coverageVerified && !input.continuationPending;
 
   const verificationComplete = Boolean(input.verificationComplete)
     && inspectionComplete
@@ -169,14 +188,16 @@ export function evaluateAuditCompleteness(
 
   const reportDelivered = input.reportDeliveryState === "report_delivered";
   const reportRequired = Boolean(input.requireCompleteReport);
+  const reportEmpty = reportOnly && input.reportBodyNonEmpty === false;
   const reportSatisfied = !reportRequired
-    || (reportDelivered && input.reportAcknowledged !== false);
+    || (reportDelivered && input.reportAcknowledged !== false && !reportEmpty);
 
   const blockingReasons: string[] = [];
   if (input.truncated) blockingReasons.push("report_truncated");
   if (input.continuationPending) blockingReasons.push("continuation_pending");
   if (evidenceRevisionMismatch) blockingReasons.push("evidence_revision_mismatch");
-  if (!hasAnyCoverage) blockingReasons.push("empty_audit_coverage");
+  if (input.producerMismatchReason) blockingReasons.push(input.producerMismatchReason);
+  if (!hasAnyCoverage && !reportOnly) blockingReasons.push("empty_audit_coverage");
   if (!hasRequiredEvidence) blockingReasons.push("missing_evidence_references");
   if (missingComponents.length > 0) blockingReasons.push(`missing_components:${missingComponents.join(",")}`);
   if (inProgressComponents.length > 0) blockingReasons.push(`in_progress_components:${inProgressComponents.join(",")}`);
@@ -188,6 +209,8 @@ export function evaluateAuditCompleteness(
       blockingReasons.push("report_missing");
     } else if (!reportDelivered) {
       blockingReasons.push(`report_not_delivered:${input.reportDeliveryState}`);
+    } else if (reportEmpty) {
+      blockingReasons.push("report_empty");
     } else if (input.reportAcknowledged === false) {
       blockingReasons.push("report_not_acknowledged");
     }
@@ -198,14 +221,24 @@ export function evaluateAuditCompleteness(
   // distinct from verification success: documented blockers keep the audit
   // eligible for report completion but never for verification or release
   // qualification, so the system never rewards suppressing blockers.
-  const coverageAccountedFor = inspectionComplete;
+  const coverageAccountedFor = inspectionComplete || (reportOnly && coverageVerified && !input.continuationPending);
   const readyToSubmitReport = coverageVerified
     && (input.submittableLifecycle ?? !input.continuationPending);
   const completionEligible = coverageAccountedFor
     && reportSatisfied;
 
   let auditLifecycleState: AuditLifecycleState;
-  if (input.reviewerApproved && completionEligible) {
+  if (reportOnly) {
+    if (input.reviewerApproved && completionEligible) {
+      auditLifecycleState = "implementation_report_approved";
+    } else if (input.reviewerApproved) {
+      auditLifecycleState = "reviewer_approved";
+    } else if (completionEligible) {
+      auditLifecycleState = "implementation_report_ready";
+    } else {
+      auditLifecycleState = "implementation_report_pending";
+    }
+  } else if (input.reviewerApproved && completionEligible) {
     auditLifecycleState = "audit_complete";
   } else if (input.reviewerApproved) {
     auditLifecycleState = "reviewer_approved";
@@ -254,6 +287,37 @@ export function evaluateAuditCompleteness(
   };
 }
 
+/**
+ * Resolve the exact producer ACP run bound to a pending/latest submission.
+ * Never silently substitutes whichever run is newest when `producerRunId` or
+ * `producerAttemptNumber` is explicitly recorded on the submission.
+ */
+export function resolveSubmissionProducerRun<
+  TRun extends { runId: string; workSessionId?: string; attemptNumber: number },
+>(
+  agentRegistry: {
+    getRun(runId: string): TRun | undefined;
+    getRunByWorkSessionId(workSessionId: string): TRun | undefined;
+  },
+  workSessionId: string,
+  submission?: { producerRunId?: string; producerAttemptNumber?: number },
+): { run?: TRun; mismatchReason?: string } {
+  if (submission?.producerRunId) {
+    const boundRun = agentRegistry.getRun(submission.producerRunId);
+    if (!boundRun || boundRun.workSessionId !== workSessionId) {
+      return { run: undefined, mismatchReason: "producer_run_missing" };
+    }
+    if (
+      submission.producerAttemptNumber !== undefined
+      && boundRun.attemptNumber !== submission.producerAttemptNumber
+    ) {
+      return { run: boundRun, mismatchReason: "producer_attempt_mismatch" };
+    }
+    return { run: boundRun };
+  }
+  return { run: agentRegistry.getRunByWorkSessionId(workSessionId) };
+}
+
 export function evaluateWorkSessionAuditCompletion(params: {
   session: {
     id: string;
@@ -275,8 +339,13 @@ export function evaluateWorkSessionAuditCompletion(params: {
   latestSubmission?: {
     id: string;
     snapshotRef?: string;
+    message?: string;
+    producerRunId?: string;
+    producerAttemptNumber?: number;
     files?: Array<{ path: string }>;
   };
+  /** Optional explicit producer-binding mismatch from resolveSubmissionProducerRun. */
+  producerMismatchReason?: string;
   /** Verified source snapshot for prospective or active evaluation, kept
    * distinct from the execution cursor (`epoch:*` / `run:*`). */
   sourceSnapshot?: {
@@ -302,11 +371,16 @@ export function evaluateWorkSessionAuditCompletion(params: {
   const outputPreviewTruncated = Boolean(
     run && runOutputInfo && (previewBytes < runOutputInfo.totalBytes || runOutputInfo.storageTruncated),
   );
+  const directImplementationReportNonEmpty = Boolean(
+    !run
+    && session.taskKind === "implementation"
+    && latestSubmission?.message?.trim(),
+  );
   const reportDeliveryState: ReportDeliveryState | undefined = run && runOutputInfo
     ? (runOutputInfo.storageTruncated
         ? "storage_truncated"
         : run.reportDeliveryState ?? (outputPreviewTruncated ? "execution_completed" : "report_delivered"))
-    : (params.completionReportId ? "report_delivered" : undefined);
+    : (params.completionReportId || directImplementationReportNonEmpty ? "report_delivered" : undefined);
   const reportAcknowledged = run && runOutputInfo
     ? Boolean(run.reportAcknowledgedSha256 && run.reportAcknowledgedSha256 === runOutputInfo.contentSha256)
     : undefined;
@@ -338,13 +412,9 @@ export function evaluateWorkSessionAuditCompletion(params: {
   // P0-04: only SUCCESSFUL tool observations count as evidence. A failed
   // read/grep can never validate a claimed inspection, and tokens are built
   // exclusively from successful events matching the verified source revision.
-  const observedTokens = uniqueNonEmpty([
-    ...auditInspectionPaths(params.observedToolEvents ?? [], verifiedSourceRef ? { verifiedSourceRef } : undefined),
-    ...(params.evidenceIds ?? []),
-    ...(params.completionReportId ? [params.completionReportId] : []),
-    ...(latestSubmission?.id ? [latestSubmission.id] : []),
-    ...(run?.runId ? [run.runId] : []),
-  ]);
+  const observedInspectionPaths = uniqueNonEmpty(
+    auditInspectionPaths(params.observedToolEvents ?? [], verifiedSourceRef ? { verifiedSourceRef } : undefined),
+  );
   const validateEvidenceRef = (ref: string): boolean => {
     // P0-04: fail-closed. When no tool-event history was supplied, evidence
     // references are NOT accepted by default — the caller must prove the
@@ -361,10 +431,7 @@ export function evaluateWorkSessionAuditCompletion(params: {
       || ref === params.completionReportId) {
       return true;
     }
-    // A bare tool name (or any token without a path separator) cannot prove
-    // an inspection of a specific location.
-    if (!baseTarget.includes("/")) return false;
-    return observedTokens.some((token) => matchesObservedEvidencePath(ref, baseTarget, token));
+    return isObservedPathEvidenceRef(ref, observedInspectionPaths);
   };
 
   const inspectedFromAreas: string[] = [];
@@ -442,6 +509,22 @@ export function evaluateWorkSessionAuditCompletion(params: {
       || session.status === "cancelling"
       || Boolean(params.supervisorStatus && !["completed", "failed", "cancelled", "stopped", "paused"].includes(params.supervisorStatus));
 
+  const isImplementationReportOnly = session.taskKind === "implementation"
+    && requiresReport
+    && requiredComponents.length === 0
+    && areaRecords.length === 0
+    && criterionStates.length === 0;
+  const reportBodyNonEmpty = run
+    ? Boolean(runOutputInfo?.text.trim() && run.outputJson)
+    : Boolean(params.completionReportId || directImplementationReportNonEmpty);
+  const effectiveProducerMismatch = params.producerMismatchReason ?? (
+    latestSubmission?.producerRunId && run && latestSubmission.producerRunId !== run.runId
+      ? "producer_run_mismatch"
+      : latestSubmission?.producerAttemptNumber !== undefined && run && latestSubmission.producerAttemptNumber !== run.attemptNumber
+        ? "producer_attempt_mismatch"
+        : undefined
+  );
+
   return evaluateAuditCompleteness({
     source: run ? `acp:${run.agentName}:${run.runId}` : `work_session:${session.id}`,
     revision,
@@ -468,6 +551,9 @@ export function evaluateWorkSessionAuditCompletion(params: {
     reportDeliveryState,
     reportAcknowledged,
     requireCompleteReport: requiresReport,
+    implementationReportOnly: isImplementationReportOnly,
+    reportBodyNonEmpty,
+    producerMismatchReason: effectiveProducerMismatch,
     reviewerApproved: session.status === "approved",
     submittableLifecycle: ["in_progress", "changes_requested", "resuming"].includes(session.status),
   });

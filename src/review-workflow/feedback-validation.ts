@@ -5,7 +5,7 @@ import { assertDirectAuditApproval } from "./direct-audit-approval.js";
  * (R-005). Keeps `feedback-service.ts` focused on the SINGLE atomic SQLite
  * commit transaction without splitting durable writes.
  */
-import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
+import { evaluateWorkSessionAuditCompletion, resolveSubmissionProducerRun } from "../mission/audit-completeness.js";
 import { requiresReviewerApproval, validWorkSessionPolicy } from "../work-sessions/types.js";
 import type { WorkspaceSnapshot } from "../review-checkpoints.js";
 import { reviewCoverageApprovalBlock } from "../review-coverage-policy.js";
@@ -179,14 +179,16 @@ export async function validateFeedbackPreflight(
     }
   }
 
-  if (input.verdict === "approve" && (session.taskKind === "audit" || session.taskContract?.requireCompleteReport)) {
+  if (input.verdict === "approve" && (session.taskKind === "audit" || session.taskContract?.requireCompleteReport || session.taskContract?.reportDepth === "full")) {
     const missionPacket = missionLedger?.getPacket(input.sessionId);
     const missionReceipt = missionLedger?.getResultReceipt(input.sessionId);
     const directReportEvent = readBoundDirectAuditReport(eventStore, currentPending);
     assertDirectAuditApproval(deps, session, currentPending);
+    const producer = resolveSubmissionProducerRun(agentRegistry, input.sessionId, currentPending);
     const auditCompletion = evaluateWorkSessionAuditCompletion({
       session,
-      run: agentRegistry.getRunByWorkSessionId(input.sessionId),
+      run: producer.run,
+      producerMismatchReason: producer.mismatchReason,
       latestSubmission: currentPending,
       observedToolEvents: workSessions.getSuccessfulInspectionEvents?.(input.sessionId)
         ?? workSessions.getAllToolEvents(input.sessionId),

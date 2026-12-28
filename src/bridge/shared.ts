@@ -563,6 +563,10 @@ export function workSessionInstructions(
     return `[Kontrol work session ${workSessionId}] Complete this bounded task using the existing session. ${report} This session uses agent completion, not a reviewer approval barrier. Do not start another work session or block waiting for approval.`;
   }
 
+  const implementationReportInstruction = options?.taskContract?.reportDepth === "full" || options?.taskContract?.requireCompleteReport
+    ? "Provide a complete, evidence-backed report covering: conclusion, scope inspected, exact edits made, checks actually run and their results, expected regression tests, and any remaining blockers or unverified gaps."
+    : "Preserve the original user's requested depth and reporting format (or provide a concise execution status with key verification results if no deeper format was requested).";
+
   if (usesExternalReviewBarrier(agent)) {
     const reportingRequirement = isAudit
       ? [
@@ -574,18 +578,16 @@ export function workSessionInstructions(
             : undefined,
           ...coverageLines,
         ].filter(Boolean).join(" ")
-      : options?.taskContract?.reportDepth === "full" || options?.taskContract?.requireCompleteReport
-        ? "Provide a complete, evidence-backed report covering: conclusion, scope inspected, exact edits made, checks actually run and their results, expected regression tests, and any remaining blockers or unverified gaps."
-        : "Preserve the original user's requested depth and reporting format (or provide a concise execution status with key verification results if no deeper format was requested).";
+      : implementationReportInstruction;
     return `[Kontrol work session ${workSessionId}] This is a native ACP turn. Complete the bounded work order, run the requested checks. ${reportingRequirement} Kontrol will capture the review submission and enforce the human-review barrier after your turn returns; report depth does not affect approval authority. Do not wait for or search for submit_for_review, await_review_feedback, or start_work_session tools.`;
   }
-  const mcpAuditSuffix = isAudit
+  const mcpReportingSuffix = isAudit
     ? ` ${[
         "Maintain durable audit coverage via update_audit_coverage as you inspect each required area with source evidence; do not submit_for_review as complete while required coverage remains uninspected.",
         ...coverageLines,
       ].join(" ")}`
-    : "";
-  return `[Kontrol work session ${workSessionId}] Use this existing session: call submit_for_review with sessionId="${workSessionId}" when done, then await_review_feedback(sessionId="${workSessionId}"). Do NOT call start_work_session.${mcpAuditSuffix}`;
+    : ` ${implementationReportInstruction}`;
+  return `[Kontrol work session ${workSessionId}] Use this existing session: call submit_for_review with sessionId="${workSessionId}" when done, then await_review_feedback(sessionId="${workSessionId}"). Do NOT call start_work_session.${mcpReportingSuffix}`;
 }
 
 export function forbidden(role?: PrincipalRole, tool?: string): { content: Array<{ type: "text"; text: string }>; isError: true } {

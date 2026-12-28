@@ -76,7 +76,12 @@ export function renderAuditCoveragePanel(view: WorkSessionViewState): HTMLElemen
     : `direct_audit:${view.workSessionId}:${view.activeSubmissionId ?? "current"}`;
   const existingReport = view.auditReport?.targetKey === targetKey ? view.auditReport : undefined;
   const canLoadAcpReport = Boolean(view.runId);
-  const canLoadDirectReport = Boolean(!view.runId && view.workSessionId);
+  const canLoadDirectReport = Boolean(
+    !view.runId
+    && view.workSessionId
+    && !audit.auditLifecycleState.startsWith("implementation_report_")
+    && (reqCount > 0 || audit.auditLifecycleState === "audit_complete"),
+  );
   const reportContainer = element("div", { className: "audit-report-viewer" });
 
   const renderReportBody = () => {
@@ -310,7 +315,7 @@ export function renderAuditCoveragePanel(view: WorkSessionViewState): HTMLElemen
           text: textContent || sc?.reportSummary || "No direct audit report recorded yet.",
           contentSha256: sc?.reportSha256,
           totalBytes: utf8Encoder.encode(textContent || sc?.reportSummary || "").byteLength,
-          acknowledged: true,
+          acknowledged: Boolean(sc?.reportSha256),
         };
         loadBtn.removeAttribute("disabled");
         renderReportBody();

@@ -41,7 +41,10 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 export interface MissionControlPorts {
   /** Preflight a healthy dispatchable agent; undefined when none is available. */
   selectAgent(agentName: string | undefined): Promise<{ id?: string; name: string } | undefined>;
-  buildTaskContract?(objective: string): import("../work-sessions/types.js").WorkSessionTaskContract;
+  buildTaskContract?(
+    objective: string,
+    options?: Parameters<typeof import("../bridge/shared.js").buildWorkSessionTaskContract>[1],
+  ): import("../work-sessions/types.js").WorkSessionTaskContract;
   verifyLeasedBaseline?(workspaceSessionId: string, workSessionId: string, baseline: Awaited<ReturnType<MissionControlPorts["captureBaseline"]>>): Promise<void>;
   captureBaseline(workspaceSessionId: string): Promise<{ baselineKind: WorkspaceSnapshotKind; baselineRef: string; baselineCommit: string }>;
   /** Returns a transport-shaped failure when the checkout lease is unavailable. */
@@ -135,7 +138,13 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
       } catch (error) {
         return { kind: "error", message: `Cannot begin supervised work without a durable workspace baseline: ${errorText(error)}` };
       }
-      const taskContract = ports.buildTaskContract?.(input.objective);
+      const effectiveWorkflowMode = input.workflowMode ?? "kontrol_enforced";
+      const taskContract = ports.buildTaskContract?.(input.objective, {
+        workflowMode: effectiveWorkflowMode,
+        requiredComponents: (input.acceptanceCriteria ?? [])
+          .map((c) => c.id ?? c.description)
+          .filter((v): v is string => Boolean(v && v.trim())),
+      });
       const created = workSessions.create({
         workspaceSessionId: input.workspaceSessionId,
         submittedBy: caller.principalId ?? "reviewer",
@@ -143,7 +152,7 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
         taskKind: taskContract?.taskKind,
         taskContract,
         completionPolicy: "reviewer_approval_required",
-        workflowMode: input.workflowMode ?? "kontrol_enforced",
+        workflowMode: effectiveWorkflowMode,
         ownerContextId: caller.ownerContextId ?? caller.principalId,
         principalId: caller.principalId,
       });

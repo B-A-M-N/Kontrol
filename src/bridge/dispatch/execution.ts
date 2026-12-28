@@ -63,7 +63,7 @@ export async function dispatchToRegisteredAgent(
   const callerIntent = canonicalIntentFingerprint({
     task, agentName: input.agentName,
     completionPolicy: effectiveCompletionPolicy, workflowMode: effectiveWorkflowMode,
-    taskKind: input.taskKind, review: input.review,
+    taskKind: input.taskKind, reportDepth: input.reportDepth, review: input.review,
     mission: input.mission ? { ...input.mission, decisionMode: input.mission.decisionMode
       ?? config.serverConfig?.supervisorDecisionMode ?? "deterministic" } : undefined,
   });
@@ -136,6 +136,7 @@ export async function dispatchToRegisteredAgent(
     completionPolicy: effectiveCompletionPolicy,
     workflowMode: effectiveWorkflowMode,
     taskKind: input.taskKind,
+    reportDepth: input.reportDepth,
     review: input.review,
     mission: plannedMission,
     missionBaseline,
