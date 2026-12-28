@@ -180,12 +180,16 @@ export function recoverInitialReservation(
   workspaceSessionId: string,
   reservation: { workSessionId: string; taskFingerprint: string },
   fingerprint: string,
+  legacyV3Fingerprint?: string,
 ): DurableDispatchResult {
   const workSessionId = reservation.workSessionId;
   const session = config.workSessions.get(workSessionId);
   const denied = requireWorkSessionRead(config, workSessionId);
   if (denied || session?.workspaceSessionId !== workspaceSessionId || reservation.taskFingerprint !== fingerprint) {
-    const text = denied?.content?.[0]?.text ?? "This reservation was already used with different task content or a historical intent; reconcile it instead of launching again.";
+    const isHistoricalV3 = Boolean(legacyV3Fingerprint && reservation.taskFingerprint === legacyV3Fingerprint);
+    const text = denied?.content?.[0]?.text ?? (isHistoricalV3
+      ? "This reservation uses a historical v3 intent fingerprint (prior to reportDepth versioning); reconcile the recorded reservation instead of launching again."
+      : "This reservation was already used with different task content or a historical intent; reconcile it instead of launching again.");
     return { status: "failed", workspaceSessionId, workSessionId, error: text, text, isError: true };
   }
   const run = config.agentRegistry.getRunByWorkSessionId(workSessionId);

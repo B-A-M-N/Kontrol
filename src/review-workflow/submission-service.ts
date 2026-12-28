@@ -346,6 +346,30 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
         ? (producerAttempt?.dispatchIdempotencyKey ?? input.producer?.dispatchIdempotencyKey)
         : undefined;
 
+      // Persist explicit submission origin and report digest metadata alongside
+      // producer attribution so direct vs delegated submissions are unambiguous.
+      let effectiveSummaryJson = input.summaryJson;
+      if (effectiveSummaryJson) {
+        try {
+          const parsedSummary = JSON.parse(effectiveSummaryJson) as Record<string, unknown>;
+          if (parsedSummary && typeof parsedSummary === "object" && !Array.isArray(parsedSummary)) {
+            if (!parsedSummary.submissionOrigin) {
+              parsedSummary.submissionOrigin = shouldBindProducer ? "delegated" : "direct";
+            }
+            if (shouldBindProducer && effectiveProducerRunId && !parsedSummary.producerRunId) {
+              parsedSummary.producerRunId = effectiveProducerRunId;
+            }
+            if (shouldBindProducer && effectiveProducerAttemptNumber !== undefined && parsedSummary.producerAttemptNumber === undefined) {
+              parsedSummary.producerAttemptNumber = effectiveProducerAttemptNumber;
+            }
+            if (input.snapshotRef && !parsedSummary.snapshotRef) {
+              parsedSummary.snapshotRef = input.snapshotRef;
+            }
+            effectiveSummaryJson = JSON.stringify(parsedSummary);
+          }
+        } catch { /* leave non-JSON summaryJson intact */ }
+      }
+
       const txSession = workSessions.get(input.workSessionId) ?? session;
       const latestFeedback = workSessions.getLatestFeedback?.(input.workSessionId);
       const sessionContinuations = continuationManager?.listForSession?.(input.workSessionId) ?? [];
@@ -562,7 +586,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
         workSessionId: input.workSessionId,
         diff: input.diff,
         message: input.message,
-        summaryJson: input.summaryJson,
+        summaryJson: effectiveSummaryJson,
         files: input.changedFiles,
         diffSha256: input.diffSha256,
         snapshotKind: input.snapshotKind,

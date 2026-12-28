@@ -564,7 +564,7 @@ export function workSessionInstructions(
   }
 
   const implementationReportInstruction = options?.taskContract?.reportDepth === "full" || options?.taskContract?.requireCompleteReport
-    ? "Provide a complete, evidence-backed report covering: conclusion, scope inspected, exact edits made, checks actually run and their results, expected regression tests, and any remaining blockers or unverified gaps."
+    ? "Provide a complete, structured, evidence-backed implementation report containing explicit sections for: Conclusion, Scope, Changes (file, description, rationale — or explicit no-changes explanation), Verification (checks with outcome passed/failed/not_run and evidence references), Remaining Issues, Limitations, and Recommended Next Steps. Terse stubs such as 'Done.' are rejected."
     : "Preserve the original user's requested depth and reporting format (or provide a concise execution status with key verification results if no deeper format was requested).";
 
   if (usesExternalReviewBarrier(agent)) {

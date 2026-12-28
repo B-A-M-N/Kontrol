@@ -25,6 +25,7 @@ import {
   totalCoveredBytes,
 } from "../acp-registry.js";
 import { evaluateWorkSessionAuditCompletion, resolveSubmissionProducerRun } from "../mission/audit-completeness.js";
+import { isTerminalWorkSessionStatus, isWorkSessionReviewPending, type WorkSessionStatus } from "../work-sessions/types.js";
 import { validateAuditReport } from "../mission/audit-report.js";
 import {
   assertWorkerSessionBinding,
@@ -472,9 +473,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       const projection = projectWorkResult(config, target, { includePatch, eventLimit });
       if (!projection) return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
       const nextAction = (() => {
-        if (projection.session.status === "approved"
-          || projection.session.status === "rejected"
-          || projection.session.status === "cancelled") {
+        if (isTerminalWorkSessionStatus(projection.session.status as WorkSessionStatus)) {
           return undefined;
         }
         if (projection.session.status === "cancelling") {
@@ -489,7 +488,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         if (projection.run && projection.auditCompleteness.blockingReasons.includes("report_not_acknowledged")) {
           return `Verify the full report text, then call acknowledge_acp_run_output({ runId: "${projection.run.runId}", contentSha256: "${projection.run.outputSha256 ?? ""}" }).`;
         }
-        if (projection.session.status === "awaiting_review") {
+        if (isWorkSessionReviewPending(projection.session.status as WorkSessionStatus)) {
           return projection.auditCompleteness.missingComponents.length > 0
             ? `Submission is awaiting reviewer decision; request changes to reopen coverage before updating missing areas (${projection.auditCompleteness.missingComponents.join(", ")}).`
             : `Report is submitted and awaiting authorized reviewer approval.`;

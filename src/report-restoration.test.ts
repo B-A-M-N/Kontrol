@@ -31,7 +31,8 @@ import {
   workSessionInstructions,
 } from "./bridge/shared.js";
 import { canonicalIntentFingerprint } from "./bridge/dispatch/intent.js";
-import { evaluateWorkSessionAuditCompletion } from "./mission/audit-completeness.js";
+import { evaluateWorkSessionAuditCompletion, resolveSubmissionProducerRun, validateImplementationReport } from "./mission/audit-completeness.js";
+import { createToolEnvelope } from "./mcp/tool-envelope.js";
 import { validateAuditReport } from "./mission/audit-report.js";
 import { sliceUtf8Page } from "./acp/registry/output-store.js";
 import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js";
@@ -895,8 +896,8 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
   const fullContract = buildWorkSessionTaskContract("Fix parser", { workflowMode: "kontrol_enforced" });
   const nativeInstr = workSessionInstructions("ws-1", { capabilities: ["native_acp"] }, { taskContract: fullContract });
   const mcpInstr = workSessionInstructions("ws-1", { capabilities: [] }, { taskContract: fullContract });
-  assert.match(nativeInstr, /evidence-backed report/i, "native ACP worker must receive full-report prompt");
-  assert.match(mcpInstr, /evidence-backed report/i, "MCP worker must receive full-report prompt");
+  assert.match(nativeInstr, /evidence-backed implementation report/i, "native ACP worker must receive full-report prompt");
+  assert.match(mcpInstr, /evidence-backed implementation report/i, "MCP worker must receive full-report prompt");
 
   // 5c. Root-level filename (README.md) backed by observed read passes; bare tool name ("read") still fails.
   const obsEvents = [
@@ -970,6 +971,121 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     ],
   });
   assert.equal(rootFindingValidation.ok, true, `observed root-level README.md must pass validateAuditReport: ${rootFindingValidation.problems.join("; ")}`);
+
+  // 5d. Canonical ImplementationReport substance validation (rejects "Done.", unexplained empty changes, fabricated verification).
+  const doneOnly = validateImplementationReport({ text: "Done." });
+  assert.equal(doneOnly.ok, false, "'Done.' must fail ImplementationReport validation");
+  assert.ok(doneOnly.blockingReasons.includes("implementation_report_unstructured"));
+
+  const unexplainedEmptyChanges = validateImplementationReport({
+    summaryJson: JSON.stringify({
+      implementationReport: {
+        conclusion: "Reviewed the requested module and prepared a status report.",
+        scope: ["src/auth.ts"],
+        changes: [],
+        verification: [{ check: "npm test", outcome: "not_run", evidenceReferences: [] }],
+        remainingIssues: [],
+        limitations: [],
+        recommendedNextSteps: [],
+      },
+    }),
+  });
+  assert.equal(unexplainedEmptyChanges.ok, false, "empty changes without explanation must fail validation");
+  assert.ok(unexplainedEmptyChanges.blockingReasons.includes("implementation_report_empty_changes_unexplained"));
+
+  const fabricatedVerification = validateImplementationReport({
+    observedToolEvents: [],
+    summaryJson: JSON.stringify({
+      implementationReport: {
+        conclusion: "Updated parser validation to reject malformed tokens cleanly.",
+        scope: ["src/parser.ts"],
+        changes: [
+          {
+            file: "src/parser.ts",
+            description: "Added bounds check on token length before slicing.",
+            rationale: "Prevent malformed payloads from throwing uncaught range errors.",
+          },
+        ],
+        verification: [{ check: "npm test", outcome: "passed", evidenceReferences: ["fabricated-receipt-1"] }],
+        remainingIssues: [],
+        limitations: [],
+        recommendedNextSteps: [],
+      },
+    }),
+  });
+  assert.equal(fabricatedVerification.ok, false, "fabricated verification receipt must fail when observedToolEvents is supplied");
+  assert.ok(fabricatedVerification.blockingReasons.includes("implementation_report_unverified_claim"));
+
+  // 5e. Intent fingerprint version bump (v4) and distinct legacy v3 fingerprint.
+  assert.equal(directBrief.intent.version, 4, "canonicalIntentFingerprint must emit version 4");
+  assert.notEqual(directBrief.intentFingerprint, directBrief.legacyV3IntentFingerprint, "v4 fingerprint must differ from legacy v3");
+
+  // 5e-2. Producer binding when a newer unrelated run exists on the same session.
+  const origRun = { runId: "run-orig-1", workSessionId: "ws-multi-run", attemptNumber: 1 };
+  const newerRun = { runId: "run-newer-2", workSessionId: "ws-multi-run", attemptNumber: 1 };
+  const multiRunRegistry = {
+    getRun: (id: string) => (id === origRun.runId ? origRun : id === newerRun.runId ? newerRun : undefined),
+    getRunByWorkSessionId: () => newerRun,
+  };
+  const boundResolved = resolveSubmissionProducerRun(multiRunRegistry, "ws-multi-run", {
+    producerRunId: origRun.runId,
+    producerAttemptNumber: 1,
+  });
+  assert.equal(boundResolved.run?.runId, origRun.runId, "bound submission must resolve exact original run even when a newer run exists");
+  assert.equal(boundResolved.mismatchReason, undefined);
+  const unattributedResolved = resolveSubmissionProducerRun(multiRunRegistry, "ws-multi-run", {});
+  assert.equal(unattributedResolved.run, undefined, "unattributed submission must never fall back to newest run");
+  assert.equal(unattributedResolved.mismatchReason, "producer_reconciliation_required");
+
+  // 5f. Failed live snapshot capture in tool-envelope must NOT silently fall back to historical auditSource.
+  const envRoot = mkdtempSync(join(tmpdir(), "kontrol-envelope-fail-"));
+  try {
+    const db = openDatabase(envRoot);
+    const wsMgr = createWorkSessionManager(db);
+    const evStore = createEventStore(db);
+    db.sqlite.prepare(
+      "insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values (?, ?, 'active', 'managed', 1, ?, ?)",
+    ).run("ws-env-1", envRoot, new Date().toISOString(), new Date().toISOString());
+    const s = wsMgr.create({
+      workspaceSessionId: "ws-env-1",
+      submittedBy: "direct-audit",
+      taskKind: "audit",
+      taskContract: {
+        originalTask: "Audit repo",
+        taskKind: "audit",
+        reportDepth: "full",
+        requireCompleteReport: true,
+        auditSource: { kind: "filesystem", ref: "historical-ref-A" },
+      },
+      completionPolicy: "reviewer_approval_required",
+      workflowMode: "kontrol_enforced",
+    });
+    const envelope = createToolEnvelope({
+      config: {} as any,
+      workspaces: {
+        getWorkspace: () => ({ root: envRoot }),
+        getCurrentWorkSessionId: () => s.id,
+      } as any,
+      reviewCheckpoints: {
+        captureCurrentSnapshot: async () => {
+          throw new Error("simulated snapshot capture failure");
+        },
+      } as any,
+      workSessions: wsMgr,
+      eventStore: evStore,
+      connectionContext: { workSessionId: s.id } as any,
+    });
+    const observed = await envelope.resolveObservedSource("ws-env-1");
+    assert.equal(observed, null, "failed live snapshot capture must return null");
+    envelope.trackToolEvent("ws-env-1", "read", { path: "src/foo.ts" }, { content: [{ type: "text", text: "ok" }] }, 0, observed);
+    const logged = wsMgr.getSuccessfulInspectionEvents?.(s.id) ?? [];
+    assert.equal(logged.length, 1);
+    const parsedInput = JSON.parse(logged[0]!.inputJson ?? "{}");
+    assert.equal(parsedInput._kontrolSource, undefined, "failed live snapshot capture must NOT stamp historical auditSource");
+    db.close();
+  } finally {
+    rmSync(envRoot, { recursive: true, force: true });
+  }
 }
 
 console.log("report-restoration.test.ts: ALL ASSERTIONS PASSED");

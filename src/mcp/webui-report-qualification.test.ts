@@ -512,20 +512,64 @@ try {
         arguments: { runId: run.runId, offset: 0, limit: 16384 },
       });
       assert.equal((afterAckPage.structuredContent as { reportAcknowledged?: boolean }).reportAcknowledged, true, "K-6: reportAcknowledged must be true after ack");
-      // WQ-11: A full implementation report must not require an audit matrix,
-      // must bind to the exact producing run/attempt, and must never manufacture
-      // audit_complete or inspectionComplete=true.
+      // WQ-11: A full implementation report must enforce canonical substance,
+      // persist exact producer binding, ignore newer unrelated runs on the same
+      // session, and never manufacture audit_complete or inspectionComplete=true.
       const source = await reviewCheckpoints.captureCurrentSnapshot!({ workspaceId, root });
+      const canonicalMixedReport = {
+        conclusion: "Fixed parser edge-case handling and documented verification status across all affected modules.",
+        scope: ["src/auth/verify.ts", "src/billing/invoice.ts"],
+        changes: [
+          {
+            file: "src/auth/verify.ts",
+            description: "Replaced truthy token check with constant-time token validation.",
+            rationale: "Prevent arbitrary non-empty strings from bypassing authentication.",
+          },
+        ],
+        verification: [
+          {
+            check: "Unit test suite for parser and auth",
+            outcome: "passed" as const,
+            evidenceReferences: [run.runId],
+          },
+        ],
+        remainingIssues: [],
+        limitations: ["Integration tests against external identity provider were not run in this sandbox."],
+        recommendedNextSteps: ["Run staging smoke verification after promotion."],
+      };
       await reviewWorkflow.submitForReview({
         workSessionId: mixedId,
         message: reportBody,
+        producer: { runId: run.runId, attemptNumber: run.attemptNumber },
         snapshotKind: source.kind,
         snapshotRef: source.ref,
-        summaryJson: JSON.stringify({ files: 0, additions: 0, removals: 0 }),
+        summaryJson: JSON.stringify({
+          files: 0,
+          additions: 0,
+          removals: 0,
+          implementationReport: canonicalMixedReport,
+        }),
         files: 0, additions: 0, removals: 0,
       });
       const pendingMixed = workSessions.getLatestSubmission(mixedId)!;
       assert.equal(pendingMixed.status, "pending");
+      assert.equal(pendingMixed.producerRunId, run.runId, "WQ-11: exact producerRunId must be persisted on delegated submission");
+      assert.equal(pendingMixed.producerAttemptNumber, run.attemptNumber, "WQ-11: exact producerAttemptNumber must be persisted on delegated submission");
+      assert.equal(JSON.parse(pendingMixed.summaryJson ?? "{}").submissionOrigin, "delegated", "WQ-11: delegated submission must be explicitly marked delegated");
+
+      // Create a newer unrelated run in the same workspace to verify producer binding
+      // never drifts to another run in the registry.
+      const newerUnrelatedRun = agentRegistry.createRun({
+        agentName: "qual-worker",
+        workspaceSessionId: workspaceId,
+        inputTask: "Unrelated later run",
+      });
+      agentRegistry.updateRun(newerUnrelatedRun.runId, {
+        status: "completed",
+        outputJson: serializeFinalAcpResult({}, "Done."),
+        outputPreview: "Done.",
+        ...initialReportDeliveryFields(serializeFinalAcpResult({}, "Done."), "Done."),
+      });
 
       // WQ-11 negative control A: get_work_result while awaiting_review must NOT recommend update_audit_coverage.
       const pendingWorkResult = await reconnected.client.callTool({
@@ -660,8 +704,162 @@ try {
         "WQ-11 inverse control: mismatched producer attempt must fail closed on approval",
       );
 
-      // WQ-11 inverse negative control D: direct implementation without ACP run approves with non-empty message,
-      // and fails closed when message is empty.
+      // WQ-11 inverse negative control D: direct implementation submitting "Done." MUST be rejected!
+      const doneDirectRes = await reconnected.client.callTool({
+        name: "start_work_session",
+        arguments: {
+          workspaceId,
+          task: "Implement direct helper fix with full report.",
+          completionPolicy: "reviewer_approval_required",
+        },
+      });
+      assert.ok(!doneDirectRes.isError, JSON.stringify(doneDirectRes));
+      const doneDirectId = (doneDirectRes.structuredContent as { sessionId: string }).sessionId;
+      await reviewWorkflow.submitForReview({
+        workSessionId: doneDirectId,
+        invocationOrigin: "client",
+        message: "Done.",
+        snapshotKind: source.kind,
+        snapshotRef: source.ref,
+        summaryJson: JSON.stringify({ files: 0, additions: 0, removals: 0 }),
+        files: 0, additions: 0, removals: 0,
+      });
+      const doneDirectSub = workSessions.getLatestSubmission(doneDirectId)!;
+      await assert.rejects(
+        () => reviewWorkflow.provideFeedback({
+          sessionId: doneDirectId,
+          submissionId: doneDirectSub.id,
+          diffSha256: doneDirectSub.diffSha256,
+          reviewEpoch: doneDirectSub.reviewEpoch,
+          verdict: "approve",
+          invocationOrigin: "authenticated_reviewer",
+          reviewerId: "independent-reviewer",
+          reviewerPrincipalId: "reviewer-independent",
+        }),
+        /implementation_report_unstructured|Audit completion requirements not met/,
+        "WQ-11 P0: 'Done.' direct implementation report must be rejected on approval",
+      );
+
+      // WQ-11 inverse negative control E: delegated implementation submitting "Done." (even acked) MUST be rejected,
+      // AND unattributed submission on a session with an ACP run MUST fail closed with producer_reconciliation_required!
+      const doneDelegatedRes = await reconnected.client.callTool({
+        name: "start_work_session",
+        arguments: {
+          workspaceId,
+          task: "Fix retry timer and deliver full report.",
+          completionPolicy: "reviewer_approval_required",
+        },
+      });
+      assert.ok(!doneDelegatedRes.isError, JSON.stringify(doneDelegatedRes));
+      const doneDelegatedId = (doneDelegatedRes.structuredContent as { sessionId: string }).sessionId;
+      const doneDelegatedRun = agentRegistry.createRun({
+        agentName: "qual-worker",
+        workspaceSessionId: workspaceId,
+        workSessionId: doneDelegatedId,
+        inputTask: "Fix retry timer",
+      });
+      const doneOutputJson = serializeFinalAcpResult({}, "Done.");
+      const doneSha = createHash("sha256").update("Done.", "utf8").digest("hex");
+      agentRegistry.updateRun(doneDelegatedRun.runId, {
+        status: "completed",
+        outputJson: doneOutputJson,
+        outputPreview: "Done.",
+        ...initialReportDeliveryFields(doneOutputJson, "Done."),
+      });
+      agentRegistry.updateRun(doneDelegatedRun.runId, { reportAcknowledgedSha256: doneSha });
+      await reviewWorkflow.submitForReview({
+        workSessionId: doneDelegatedId,
+        message: "Done.",
+        producer: { runId: doneDelegatedRun.runId, attemptNumber: doneDelegatedRun.attemptNumber },
+        snapshotKind: source.kind,
+        snapshotRef: source.ref,
+        summaryJson: JSON.stringify({ files: 0, additions: 0, removals: 0 }),
+        files: 0, additions: 0, removals: 0,
+      });
+      const doneDelegatedSub = workSessions.getLatestSubmission(doneDelegatedId)!;
+      await assert.rejects(
+        () => reviewWorkflow.provideFeedback({
+          sessionId: doneDelegatedId,
+          submissionId: doneDelegatedSub.id,
+          diffSha256: doneDelegatedSub.diffSha256,
+          reviewEpoch: doneDelegatedSub.reviewEpoch,
+          verdict: "approve",
+          invocationOrigin: "authenticated_reviewer",
+          reviewerId: "independent-reviewer",
+          reviewerPrincipalId: "reviewer-independent",
+        }),
+        /implementation_report_unstructured|Audit completion requirements not met/,
+        "WQ-11 P0: 'Done.' delegated implementation report must be rejected on approval",
+      );
+
+      // Unattributed submission on a session that has an ACP run must require reconciliation (no silent fallback to newest run).
+      const unattribRes = await reconnected.client.callTool({
+        name: "start_work_session",
+        arguments: {
+          workspaceId,
+          task: "Fix cache TTL and deliver full report.",
+          completionPolicy: "reviewer_approval_required",
+        },
+      });
+      assert.ok(!unattribRes.isError, JSON.stringify(unattribRes));
+      const unattribId = (unattribRes.structuredContent as { sessionId: string }).sessionId;
+      const unattribRun = agentRegistry.createRun({
+        agentName: "qual-worker",
+        workspaceSessionId: workspaceId,
+        workSessionId: unattribId,
+        inputTask: "Fix cache TTL",
+      });
+      const unattribBody = "Substantive body";
+      const unattribOutputJson = serializeFinalAcpResult({}, unattribBody);
+      agentRegistry.updateRun(unattribRun.runId, {
+        status: "completed",
+        outputJson: unattribOutputJson,
+        outputPreview: unattribBody,
+        ...initialReportDeliveryFields(unattribOutputJson, unattribBody),
+      });
+      agentRegistry.updateRun(unattribRun.runId, {
+        reportAcknowledgedSha256: createHash("sha256").update(unattribBody, "utf8").digest("hex"),
+      });
+      await reviewWorkflow.submitForReview({
+        workSessionId: unattribId,
+        message: unattribBody,
+        snapshotKind: source.kind,
+        snapshotRef: source.ref,
+        summaryJson: JSON.stringify({
+          files: 0,
+          additions: 0,
+          removals: 0,
+          implementationReport: {
+            conclusion: "Adjusted cache TTL and verified no regression in local eviction behavior.",
+            scope: ["src/cache.ts"],
+            changes: [],
+            noChangesExplanation: "No code changes were required because the TTL was already bounded.",
+            verification: [{ check: "Cache eviction check", outcome: "not_run", evidenceReferences: [] }],
+            remainingIssues: [],
+            limitations: [],
+            recommendedNextSteps: [],
+          },
+        }),
+        files: 0, additions: 0, removals: 0,
+      });
+      const unattribSub = workSessions.getLatestSubmission(unattribId)!;
+      assert.equal(unattribSub.producerRunId, undefined);
+      await assert.rejects(
+        () => reviewWorkflow.provideFeedback({
+          sessionId: unattribId,
+          submissionId: unattribSub.id,
+          diffSha256: unattribSub.diffSha256,
+          reviewEpoch: unattribSub.reviewEpoch,
+          verdict: "approve",
+          invocationOrigin: "authenticated_reviewer",
+          reviewerId: "independent-reviewer",
+          reviewerPrincipalId: "reviewer-independent",
+        }),
+        /producer_reconciliation_required|Audit completion requirements not met/,
+        "WQ-11 P0: unattributed submission on a session with ACP runs must require producer reconciliation",
+      );
+
+      // WQ-11 positive control F: direct implementation (zero ACP runs) with canonical ImplementationReport approves cleanly.
       const directImplRes = await reconnected.client.callTool({
         name: "start_work_session",
         arguments: {
@@ -674,13 +872,35 @@ try {
       const directImplId = (directImplRes.structuredContent as { sessionId: string }).sessionId;
       await reviewWorkflow.submitForReview({
         workSessionId: directImplId,
-        message: "Direct implementation report: updated helper and verified unit tests.",
+        invocationOrigin: "client",
+        message: "Direct implementation report: updated helper and documented verification.",
         snapshotKind: source.kind,
         snapshotRef: source.ref,
-        summaryJson: JSON.stringify({ files: 0, additions: 0, removals: 0 }),
+        summaryJson: JSON.stringify({
+          files: 0,
+          additions: 0,
+          removals: 0,
+          implementationReport: {
+            conclusion: "Inspected helper edge case and confirmed existing guard handles empty input safely.",
+            scope: ["src/billing/invoice.ts"],
+            changes: [],
+            noChangesExplanation: "No code changes required after confirming guard behavior.",
+            verification: [
+              {
+                check: "Direct code review of invoice helper",
+                outcome: "not_run",
+                evidenceReferences: [],
+              },
+            ],
+            remainingIssues: [],
+            limitations: ["Live billing sandbox not available locally."],
+            recommendedNextSteps: ["Add unit test for zero-cent invoice."],
+          },
+        }),
         files: 0, additions: 0, removals: 0,
       });
       const directImplSub = workSessions.getLatestSubmission(directImplId)!;
+      assert.equal(JSON.parse(directImplSub.summaryJson ?? "{}").submissionOrigin, "direct", "WQ-11: direct submission must be explicitly marked direct");
       await reviewWorkflow.provideFeedback({
         sessionId: directImplId,
         submissionId: directImplSub.id,
@@ -691,7 +911,7 @@ try {
         reviewerId: "independent-reviewer",
         reviewerPrincipalId: "reviewer-independent",
       });
-      assert.equal(workSessions.get(directImplId)?.status, "approved", "WQ-11: direct implementation with non-empty report must approve");
+      assert.equal(workSessions.get(directImplId)?.status, "approved", "WQ-11: direct implementation with canonical structured report must approve");
     } finally {
       await reconnected.close();
     }

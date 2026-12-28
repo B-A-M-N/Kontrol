@@ -33,8 +33,8 @@ function normalizeOptionalString(value?: string): string | null {
   return trimmed ? trimmed : null;
 }
 
-export interface CanonicalDispatchIntentV3 {
-  version: 3;
+export interface CanonicalDispatchIntentV4 {
+  version: 4;
   task: string;
   agentName: string | null;
   completionPolicy: CompletionPolicy;
@@ -114,7 +114,7 @@ export function canonicalIntentFingerprint(input: {
     workOrder?: unknown;
   };
   missionBaseline?: { baselineKind: string; baselineRef: string; baselineCommit: string };
-}): { canonicalIntent: string; intentFingerprint: string; intent: CanonicalDispatchIntentV3 } {
+}): { canonicalIntent: string; intentFingerprint: string; legacyV3IntentFingerprint: string; intent: CanonicalDispatchIntentV4 } {
   const rawCompletionPolicy: CompletionPolicy = input.mission
     ? "reviewer_approval_required"
     : input.completionPolicy ?? "reviewer_approval_required";
@@ -200,8 +200,8 @@ export function canonicalIntentFingerprint(input: {
     }
     : null;
 
-  const intent: CanonicalDispatchIntentV3 = {
-    version: 3,
+  const intent: CanonicalDispatchIntentV4 = {
+    version: 4,
     task: input.task,
     agentName: normalizeOptionalString(input.agentName),
     completionPolicy: effectiveCompletionPolicy,
@@ -212,13 +212,29 @@ export function canonicalIntentFingerprint(input: {
     mission,
   };
 
+  const legacyV3Intent = {
+    version: 3 as const,
+    task: input.task,
+    agentName: normalizeOptionalString(input.agentName),
+    completionPolicy: effectiveCompletionPolicy,
+    workflowMode: effectiveWorkflowMode,
+    taskKind: input.taskKind ?? null,
+    review: hasAnyReviewField ? normalizedReview : null,
+    mission,
+  };
+
   const canonicalIntent = JSON.stringify(canonicalJsonValue(intent));
+  const legacyV3Canonical = JSON.stringify(canonicalJsonValue(legacyV3Intent));
   return {
     canonicalIntent,
     intentFingerprint: createHash("sha256").update(canonicalIntent).digest("hex"),
+    legacyV3IntentFingerprint: createHash("sha256").update(legacyV3Canonical).digest("hex"),
     intent,
   };
 }
+
+/** Compatibility alias for callers referencing the previous dispatch intent type name. */
+export type CanonicalDispatchIntentV3 = CanonicalDispatchIntentV4;
 
 export interface DurableDispatchInput {
   task: string;

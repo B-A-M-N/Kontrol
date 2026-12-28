@@ -11,6 +11,7 @@ export { dispatchToRegisteredAgent } from "./dispatch/execution.js";
 export {
   canonicalIntentFingerprint,
   type CanonicalDispatchIntentV3,
+  type CanonicalDispatchIntentV4,
   type DurableDispatchInput,
   type DurableDispatchResult,
 } from "./dispatch/intent.js";

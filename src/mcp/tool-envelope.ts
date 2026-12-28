@@ -43,16 +43,17 @@ export interface ToolEnvelope {
     input: Record<string, unknown>,
     result: { content: ToolContent[]; isError?: boolean },
     startedAt: number,
-    observedSource?: ObservedSourceSnapshot,
+    observedSource?: ObservedSourceSnapshot | null,
   ): void;
-  resolveObservedSource(workspaceId: string): Promise<ObservedSourceSnapshot | undefined>;
+  /** Returns live observed snapshot, `undefined` when no work session is bound, or `null` when live capture failed (must NOT fall back to historical provenance). */
+  resolveObservedSource(workspaceId: string): Promise<ObservedSourceSnapshot | null | undefined>;
   prepareForMutation(workspaceId: string): Promise<void>;
 }
 
 export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
   const { config, workspaces, reviewCheckpoints, workSessions, eventStore, connectionContext, scheduledExecutionPolicyFor } = deps;
 
-  async function resolveObservedSource(workspaceId: string): Promise<ObservedSourceSnapshot | undefined> {
+  async function resolveObservedSource(workspaceId: string): Promise<ObservedSourceSnapshot | null | undefined> {
     if (!workSessions) return undefined;
     const workSessionId =
       connectionContext?.workSessionId
@@ -77,10 +78,12 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
         const ref = snap.snapshot?.ref ?? snap.snapshotRef;
         if (kind && ref) return { kind, ref };
       }
+      return null;
     } catch {
-      // Fall back to session contract auditSource in trackToolEvent if snapshot capture is unavailable.
+      // Fail closed: live snapshot capture failed; return null so trackToolEvent
+      // never silently stamps historical auditSource provenance.
+      return null;
     }
-    return undefined;
   }
 
   function trackToolEvent(
@@ -89,7 +92,7 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
     input: Record<string, unknown>,
     result: { content: ToolContent[]; isError?: boolean },
     startedAt: number,
-    observedSource?: ObservedSourceSnapshot,
+    observedSource?: ObservedSourceSnapshot | null,
   ): void {
     // P0-01: telemetry depends on a bound work session, not on ACP being
     // enabled — a direct audit created by begin_direct_audit must see its
@@ -126,7 +129,13 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
       const shellTelemetryInput = tool === toolNames.shell
         ? shellTelemetrySync(String(input.command ?? ""), 160)
         : undefined;
-      const effectiveSource = observedSource ?? session.taskContract?.auditSource;
+      // Only stamp _kontrolSource when a live observed snapshot was obtained.
+      // When observedSource === null (live capture failed), leave the event
+      // unstamped so audit provenance fails closed rather than stamping stale
+      // historical auditSource.
+      const effectiveSource = observedSource === null
+        ? undefined
+        : (observedSource ?? session.taskContract?.auditSource);
       const basePersistedInput = shellTelemetryInput
         ? { commandHash: shellTelemetryInput.commandHash, commandPreview: shellTelemetryInput.commandPreview, commandLength: shellTelemetryInput.commandLength }
         : cleanRedactedInput;

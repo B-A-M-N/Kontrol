@@ -1,4 +1,20 @@
 import { auditInspectionPaths, isObservedPathEvidenceRef } from "./audit-observation.js";
+import {
+  validateImplementationReport,
+  type ImplementationReport,
+  type ImplementationReportChange,
+  type ImplementationReportVerification,
+} from "./implementation-report.js";
+export {
+  validateImplementationReport,
+  extractImplementationReport,
+  parseMarkdownImplementationReport,
+  implementationReportSchema,
+  type ImplementationReport,
+  type ImplementationReportChange,
+  type ImplementationReportVerification,
+  type ImplementationReportValidationResult,
+} from "./implementation-report.js";
 /**
  * Audit-completeness contract for delegated and supervised inspection work.
  *
@@ -90,6 +106,8 @@ export interface EvaluateAuditCompletenessInput {
   implementationReportOnly?: boolean;
   /** Explicit non-empty report body requirement for implementationReportOnly. */
   reportBodyNonEmpty?: boolean;
+  /** Blocking reasons from canonical ImplementationReport substance validation. */
+  implementationReportBlockingReasons?: string[];
   /** Explicit producer/attempt mismatch blocking approval. */
   producerMismatchReason?: string;
   reviewerApproved?: boolean;
@@ -189,8 +207,9 @@ export function evaluateAuditCompleteness(
   const reportDelivered = input.reportDeliveryState === "report_delivered";
   const reportRequired = Boolean(input.requireCompleteReport);
   const reportEmpty = reportOnly && input.reportBodyNonEmpty === false;
+  const implReportReasons = reportOnly ? uniqueNonEmpty(input.implementationReportBlockingReasons ?? []) : [];
   const reportSatisfied = !reportRequired
-    || (reportDelivered && input.reportAcknowledged !== false && !reportEmpty);
+    || (reportDelivered && input.reportAcknowledged !== false && !reportEmpty && implReportReasons.length === 0);
 
   const blockingReasons: string[] = [];
   if (input.truncated) blockingReasons.push("report_truncated");
@@ -213,6 +232,9 @@ export function evaluateAuditCompleteness(
       blockingReasons.push("report_empty");
     } else if (input.reportAcknowledged === false) {
       blockingReasons.push("report_not_acknowledged");
+    }
+    for (const reason of implReportReasons) {
+      if (!blockingReasons.includes(reason)) blockingReasons.push(reason);
     }
   }
 
@@ -289,8 +311,12 @@ export function evaluateAuditCompleteness(
 
 /**
  * Resolve the exact producer ACP run bound to a pending/latest submission.
- * Never silently substitutes whichever run is newest when `producerRunId` or
- * `producerAttemptNumber` is explicitly recorded on the submission.
+ * Never silently substitutes whichever run is newest when a submission exists:
+ * - If `submission.producerRunId` is recorded, resolves that exact run/attempt/dispatch key.
+ * - If a submission exists WITHOUT `producerRunId` on a session that has ACP runs,
+ *   returns `producer_reconciliation_required` instead of guessing the newest run.
+ * - Direct submissions on sessions with zero ACP runs return `{ run: undefined }`.
+ * - Pre-submission projections (`submission === undefined`) return the latest run if any.
  */
 export function resolveSubmissionProducerRun<
   TRun extends { runId: string; workSessionId?: string; attemptNumber: number },
@@ -298,9 +324,14 @@ export function resolveSubmissionProducerRun<
   agentRegistry: {
     getRun(runId: string): TRun | undefined;
     getRunByWorkSessionId(workSessionId: string): TRun | undefined;
+    listDispatchAttemptsForRun?: (runId: string) => ReadonlyArray<{ dispatchIdempotencyKey: string }>;
   },
   workSessionId: string,
-  submission?: { producerRunId?: string; producerAttemptNumber?: number },
+  submission?: {
+    producerRunId?: string;
+    producerAttemptNumber?: number;
+    producerDispatchIdempotencyKey?: string;
+  },
 ): { run?: TRun; mismatchReason?: string } {
   if (submission?.producerRunId) {
     const boundRun = agentRegistry.getRun(submission.producerRunId);
@@ -313,9 +344,28 @@ export function resolveSubmissionProducerRun<
     ) {
       return { run: boundRun, mismatchReason: "producer_attempt_mismatch" };
     }
+    if (
+      submission.producerDispatchIdempotencyKey
+      && agentRegistry.listDispatchAttemptsForRun
+    ) {
+      const attempts = agentRegistry.listDispatchAttemptsForRun(boundRun.runId);
+      if (attempts.length > 0 && !attempts.some((a) => a.dispatchIdempotencyKey === submission.producerDispatchIdempotencyKey)) {
+        return { run: boundRun, mismatchReason: "producer_dispatch_key_mismatch" };
+      }
+    }
     return { run: boundRun };
   }
-  return { run: agentRegistry.getRunByWorkSessionId(workSessionId) };
+  const latestRun = agentRegistry.getRunByWorkSessionId(workSessionId);
+  if (!submission) {
+    return { run: latestRun };
+  }
+  if (!latestRun) {
+    // Genuine direct submission: zero ACP runs exist on this work session.
+    return { run: undefined };
+  }
+  // A submission exists without producer attribution on a session that has ACP runs.
+  // Never guess whichever run is newest — require explicit reconciliation.
+  return { run: undefined, mismatchReason: "producer_reconciliation_required" };
 }
 
 export function evaluateWorkSessionAuditCompletion(params: {
@@ -340,8 +390,10 @@ export function evaluateWorkSessionAuditCompletion(params: {
     id: string;
     snapshotRef?: string;
     message?: string;
+    summaryJson?: string;
     producerRunId?: string;
     producerAttemptNumber?: number;
+    producerDispatchIdempotencyKey?: string;
     files?: Array<{ path: string }>;
   };
   /** Optional explicit producer-binding mismatch from resolveSubmissionProducerRun. */
@@ -517,6 +569,20 @@ export function evaluateWorkSessionAuditCompletion(params: {
   const reportBodyNonEmpty = run
     ? Boolean(runOutputInfo?.text.trim() && run.outputJson)
     : Boolean(params.completionReportId || directImplementationReportNonEmpty);
+  const implReportValidation = isImplementationReportOnly && reportBodyNonEmpty
+    ? validateImplementationReport({
+        summaryJson: latestSubmission?.summaryJson,
+        runOutputJson: run?.outputJson,
+        text: run ? runOutputInfo?.text : latestSubmission?.message,
+        changedFilesCount: latestSubmission?.files?.length ?? 0,
+        verifiedSourceRef,
+        observedToolEvents: params.observedToolEvents,
+        evidenceIds: params.evidenceIds,
+        runId: run?.runId,
+        submissionId: latestSubmission?.id,
+        completionReportId: params.completionReportId,
+      })
+    : undefined;
   const effectiveProducerMismatch = params.producerMismatchReason ?? (
     latestSubmission?.producerRunId && run && latestSubmission.producerRunId !== run.runId
       ? "producer_run_mismatch"
@@ -553,6 +619,9 @@ export function evaluateWorkSessionAuditCompletion(params: {
     requireCompleteReport: requiresReport,
     implementationReportOnly: isImplementationReportOnly,
     reportBodyNonEmpty,
+    implementationReportBlockingReasons: implReportValidation && !implReportValidation.ok
+      ? implReportValidation.blockingReasons
+      : undefined,
     producerMismatchReason: effectiveProducerMismatch,
     reviewerApproved: session.status === "approved",
     submittableLifecycle: ["in_progress", "changes_requested", "resuming"].includes(session.status),

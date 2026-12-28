@@ -107,7 +107,8 @@ try {
   );
   const a = canonicalIntentFingerprint(base);
   const b = canonicalIntentFingerprint(base);
-  assert.equal(a.intent.version, 3);
+  assert.equal(a.intent.version, 4);
+  assert.notEqual(a.intentFingerprint, a.legacyV3IntentFingerprint, "v4 fingerprint must not collide with legacy v3");
   assert.equal(a.intentFingerprint, b.intentFingerprint, "same intent -> same fingerprint");
   assert.equal(a.canonicalIntent, b.canonicalIntent);
 
