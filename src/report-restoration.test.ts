@@ -555,6 +555,13 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
 {
   const dom = new JSDOM("<body></body>");
   globalThis.document = dom.window.document;
+  const waitUntilSettled = async (view: any, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (view.auditReport && view.auditReport.status !== "loading" && !view.auditReport.acknowledging) return;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
   try {
     const body = "FIRST_MARKER" + "€".repeat(23000) + "LAST_MARKER";
     const sha = createHash("sha256").update(body).digest("hex");
@@ -605,7 +612,7 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     const loadBtn = Array.from(panel.querySelectorAll("button")).find((b) => /Load full report/i.test(b.textContent ?? ""));
     assert.ok(loadBtn, "Load full report button must be rendered");
     loadBtn!.click();
-    await new Promise((r) => setTimeout(r, 30));
+    await waitUntilSettled(stableView);
 
     assert.deepEqual(stableCalls, ["get_acp_run_output", "get_acp_run_output"], "loading must never auto-acknowledge");
     assert.equal(panel.textContent?.includes("FIRST_MARKER"), true, "FIRST_MARKER must be visible");
@@ -616,7 +623,7 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     const ackBtn = Array.from(panel.querySelectorAll("button")).find((b) => /Acknowledge receipt/i.test(b.textContent ?? ""));
     assert.ok(ackBtn, "separate Acknowledge receipt button must appear after load");
     ackBtn!.click();
-    await new Promise((r) => setTimeout(r, 30));
+    await waitUntilSettled(stableView);
     assert.deepEqual(stableCalls, ["get_acp_run_output", "get_acp_run_output", "acknowledge_acp_run_output"]);
     assert.equal(hydratedCount, 1, "acknowledgement must hydrate work session snapshot");
 
@@ -652,7 +659,7 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     const driftPanel = renderAuditCoveragePanel(driftView);
     document.body.replaceChildren(driftPanel);
     driftPanel.querySelector("button")?.click();
-    await new Promise((r) => setTimeout(r, 30));
+    await waitUntilSettled(driftView);
     assert.deepEqual(driftCalls, ["get_acp_run_output", "get_acp_run_output"], "drift must suppress acknowledgement");
     assert.equal(driftView.notice?.tone, "error");
     assert.equal(driftPanel.textContent?.includes("FIRST_MARKER"), false);
@@ -686,7 +693,7 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     const directPanel = renderAuditCoveragePanel(directView);
     document.body.replaceChildren(directPanel);
     directPanel.querySelector("button")?.click();
-    await new Promise((r) => setTimeout(r, 30));
+    await waitUntilSettled(directView);
     assert.deepEqual(directCalls, ["get_direct_audit_contract"]);
     assert.equal(directPanel.textContent?.includes("DIRECT_AUDIT_REPORT_BODY"), true);
 
@@ -720,7 +727,7 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
         reportDeliveryState: "report_delivered",
       },
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await waitUntilSettled(raceView);
     assert.equal(racePanel.textContent?.includes("STALE_OLD_RUN_TEXT"), false, "stale run response must never render");
     assert.equal(raceView.notice?.tone, "error");
 
@@ -756,7 +763,7 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     const ackedPanel = renderAuditCoveragePanel(ackedView);
     document.body.replaceChildren(ackedPanel);
     ackedPanel.querySelector("button")?.click();
-    await new Promise((r) => setTimeout(r, 30));
+    await waitUntilSettled(ackedView);
     assert.equal(ackedPanel.textContent?.includes("ALREADY_ACKED_BODY"), true);
     assert.equal(
       Array.from(ackedPanel.querySelectorAll("button")).some((b) => /Acknowledge receipt/i.test(b.textContent ?? "")),
@@ -791,7 +798,7 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     const truncPanel = renderAuditCoveragePanel(truncView);
     document.body.replaceChildren(truncPanel);
     truncPanel.querySelector("button")?.click();
-    await new Promise((r) => setTimeout(r, 30));
+    await waitUntilSettled(truncView);
     assert.equal(truncPanel.textContent?.includes("RETAINED_TRUNCATED_TAIL"), true, "K-6: storageTruncated report must display retained tail");
     assert.equal(truncPanel.textContent?.includes("storage truncated"), true, "K-6: storageTruncated warning must render");
     assert.equal(
