@@ -484,7 +484,7 @@ try {
     } finally { restartDb.close(); }
   }
 
-  {
+  if (process.platform === "linux") {
     const crashDb = openDatabase(join(root, "manual-auth-crash-reconciliation"));
     let controlledLaunches = 0;
     const crashController = createReviewerBrowserController({
@@ -510,7 +510,7 @@ try {
       },
     });
     let simulatedChrome: ReturnType<typeof spawn> | undefined;
-    if (process.platform === "linux") try {
+    try {
       crashController.createProfile({ profileId: "crash-handoff", ownerPrincipalId: "reviewer-1" });
       crashController.profiles.transition({ profileId: "crash-handoff", expectedGeneration: 0, status: "starting", authState: "manual_auth_in_progress" });
       const directory = await crashController.profiles.profileDirectory("crash-handoff");
