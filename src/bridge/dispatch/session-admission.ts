@@ -110,7 +110,10 @@ export async function admitWorkSessionForDispatch(
         principalId: livePrincipalId(config),
         taskKind,
         taskContract: buildWorkSessionTaskContract(task, {
-          taskKind, requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.id ?? c.description),
+          taskKind,
+          workflowMode: effectiveWorkflowMode,
+          reportDepth: input.reportDepth,
+          requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.id ?? c.description),
         }),
       });
       wsId = created.id;
@@ -170,6 +173,21 @@ export async function admitWorkSessionForDispatch(
           ? `Work session ${wsId} does not require reviewer approval.` : undefined);
       if (text) {
         return { ok: false, result: { status: "failed", workspaceSessionId, workSessionId: wsId, error: text, isError: true, text } };
+      }
+      // Bind an absent task/reporting contract atomically on fresh session reuse
+      // so reusing a session created via start_work_session never drops reportDepth.
+      if (!existing.taskContract && config.db) {
+        const reusedTaskKind = input.taskKind ?? existing.taskKind ?? classifyWorkSessionTaskKind(task);
+        const reusedContract = buildWorkSessionTaskContract(task, {
+          taskKind: reusedTaskKind,
+          workflowMode: existing.workflowMode,
+          reportDepth: input.reportDepth,
+          requiredComponents: input.mission?.acceptanceCriteria?.map((c) => c.id ?? c.description),
+        });
+        const taskSha256 = createHash("sha256").update(task, "utf8").digest("hex");
+        config.db.sqlite.prepare(
+          "update work_sessions set task_kind = coalesce(task_kind, ?), task_contract_json = coalesce(task_contract_json, ?), task_text = coalesce(task_text, ?), task_sha256 = coalesce(task_sha256, ?), updated_at = ? where id = ?"
+        ).run(reusedTaskKind, JSON.stringify(reusedContract), task, taskSha256, new Date().toISOString(), existing.id);
       }
     }
     if (input.workSessionId) {

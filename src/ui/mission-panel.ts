@@ -21,11 +21,25 @@ export interface MissionHost {
   getApp(): App | null;
   callServerToolChecked(request: { name: string; arguments: Record<string, unknown> }): Promise<CallToolResult>;
   refreshMission(view: WorkSessionViewState): Promise<void>;
+  hydrateWorkSessionSnapshot?(view: WorkSessionViewState): Promise<void>;
 }
 
 let host: MissionHost;
 export function setMissionHost(next: MissionHost): void {
   host = next;
+}
+
+const MAX_REPORT_DISPLAY_BYTES = 2 * 1024 * 1024;
+const utf8Encoder = new TextEncoder();
+
+async function sha256Hex(text: string): Promise<string | undefined> {
+  try {
+    if (globalThis.crypto?.subtle) {
+      const digest = await globalThis.crypto.subtle.digest("SHA-256", utf8Encoder.encode(text));
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    }
+  } catch { /* fallback to byte-length validation */ }
+  return undefined;
 }
 
 export function renderAuditCoveragePanel(view: WorkSessionViewState): HTMLElement {
@@ -56,60 +70,264 @@ export function renderAuditCoveragePanel(view: WorkSessionViewState): HTMLElemen
       ? "Completion eligibility: eligible for reviewer approval."
       : `Completion eligibility: blocked (${audit.blockingReasons.join(", ") || "requirements outstanding"}).`,
   }));
-  const needsReportLoad = Boolean(
-    view.runId && (
-      (audit.reportDeliveryState && audit.reportDeliveryState !== "report_delivered")
-      || audit.blockingReasons.includes("report_not_acknowledged")
-    ),
-  );
-  if (needsReportLoad) {
-    const label = audit.reportDeliveryState === "report_delivered"
-      ? "Acknowledge full audit report"
-      : "Load & acknowledge full audit report";
-    const loadBtn = element("button", { className: "feedback-btn changes", type: "button", text: label });
+
+  const targetKey = view.runId
+    ? `acp_run:${view.workSessionId}:${view.runId}`
+    : `direct_audit:${view.workSessionId}:${view.activeSubmissionId ?? "current"}`;
+  const existingReport = view.auditReport?.targetKey === targetKey ? view.auditReport : undefined;
+  const canLoadAcpReport = Boolean(view.runId);
+  const canLoadDirectReport = Boolean(!view.runId && view.workSessionId);
+  const reportContainer = element("div", { className: "audit-report-viewer" });
+
+  const renderReportBody = () => {
+    reportContainer.replaceChildren();
+    const state = view.auditReport?.targetKey === targetKey ? view.auditReport : undefined;
+    if (!state) return;
+    if (state.status === "loading") {
+      reportContainer.append(element("div", { className: "approval-detail", text: "Loading full report…" }));
+      return;
+    }
+    if (state.status === "error") {
+      reportContainer.append(element("div", { className: "feedback-error", text: state.error ?? "Failed to load report." }));
+      return;
+    }
+    if (state.status === "loaded" && typeof state.text === "string") {
+      const metaParts = [
+        state.totalBytes !== undefined ? `${state.totalBytes} bytes` : undefined,
+        state.contentSha256 ? `sha256 ${state.contentSha256.slice(0, 12)}` : undefined,
+        state.storageTruncated ? `storage truncated (original ${state.originalBytes ?? "?"} bytes)` : undefined,
+        state.acknowledged ? "acknowledged" : undefined,
+      ].filter(Boolean).join(" · ");
+      if (metaParts) {
+        reportContainer.append(element("div", { className: "approval-detail", text: `Report loaded · ${metaParts}` }));
+      }
+      const pre = element("pre", { className: "audit-report-text", text: state.text });
+      reportContainer.append(pre);
+      if (
+        state.sourceKind === "acp_run"
+        && state.runId
+        && state.contentSha256
+        && !state.storageTruncated
+        && !state.acknowledged
+      ) {
+        const ackBtn = element("button", {
+          className: "feedback-btn approve",
+          type: "button",
+          text: state.acknowledging ? "Acknowledging…" : "Acknowledge receipt",
+        });
+        if (state.acknowledging) ackBtn.setAttribute("disabled", "true");
+        ackBtn.addEventListener("click", () => {
+          if (!host?.getApp() || !state.runId || !state.contentSha256) return;
+          if (view.auditReport?.targetKey !== targetKey || view.auditReport.loadGeneration !== state.loadGeneration) return;
+          state.acknowledging = true;
+          renderReportBody();
+          void (async () => {
+            await host.callServerToolChecked({
+              name: "acknowledge_acp_run_output",
+              arguments: { runId: state.runId, contentSha256: state.contentSha256 },
+            });
+            if (view.auditReport?.targetKey === targetKey && view.auditReport.loadGeneration === state.loadGeneration) {
+              view.auditReport.acknowledged = true;
+              view.auditReport.acknowledging = false;
+            }
+            if (host.hydrateWorkSessionSnapshot) {
+              await host.hydrateWorkSessionSnapshot(view);
+            }
+            if (view.mission) {
+              await host.refreshMission(view);
+            }
+            renderReportBody();
+            host.scheduleRender();
+          })().catch((error) => {
+            if (view.auditReport?.targetKey === targetKey && view.auditReport.loadGeneration === state.loadGeneration) {
+              view.auditReport.acknowledging = false;
+            }
+            view.notice = { tone: "error", message: `Report acknowledgement failed: ${error instanceof Error ? error.message : String(error)}` };
+            renderReportBody();
+            host.scheduleRender();
+          });
+        });
+        reportContainer.append(ackBtn);
+      }
+    }
+  };
+
+  if (canLoadAcpReport || canLoadDirectReport) {
+    const loadLabel = existingReport?.status === "loaded"
+      ? "Reload report"
+      : audit.reportDeliveryState === "report_delivered" && !audit.blockingReasons.includes("report_not_acknowledged")
+        ? "View report"
+        : "Load full report";
+    const loadBtn = element("button", { className: "feedback-btn changes", type: "button", text: loadLabel });
     loadBtn.addEventListener("click", () => {
-      if (!host?.getApp() || !view.runId) return;
+      if (!host?.getApp()) return;
+      const generation = (view.auditReport?.loadGeneration ?? 0) + 1;
       const targetRunId = view.runId;
+      view.auditReport = {
+        targetKey,
+        sourceKind: targetRunId ? "acp_run" : "direct_audit",
+        runId: targetRunId,
+        submissionId: view.activeSubmissionId,
+        loadGeneration: generation,
+        status: "loading",
+      };
       loadBtn.setAttribute("disabled", "true");
+      renderReportBody();
+      host.scheduleRender();
+
       void (async () => {
-        let offset = 0;
-        let lastSha = "";
-        let deliveryState = audit.reportDeliveryState ?? "execution_completed";
-        for (let pageCount = 0; pageCount < 256; pageCount++) {
-          if (view.runId !== targetRunId) {
-            throw new Error("Active run changed during report retrieval; aborted stale load.");
+        if (targetRunId) {
+          let offset = 0;
+          let pinnedSha = "";
+          let pinnedTotalBytes: number | undefined;
+          let reconstructedBytes = 0;
+          let storageTruncated = false;
+          let originalBytes: number | undefined;
+          let reachedLastPage = false;
+          const chunks: string[] = [];
+
+          for (let pageCount = 0; pageCount < 256; pageCount++) {
+            if (view.runId !== targetRunId || view.auditReport?.loadGeneration !== generation) {
+              throw new Error("Active run or selection changed during report retrieval; aborted stale load.");
+            }
+            const res = await host.callServerToolChecked({
+              name: "get_acp_run_output",
+              arguments: { runId: targetRunId, offset, limit: 65536 },
+            });
+            if (view.runId !== targetRunId || view.auditReport?.loadGeneration !== generation) {
+              throw new Error("Active run or selection changed during report retrieval; aborted stale load.");
+            }
+            const page = res.structuredContent as {
+              runId?: string;
+              text?: string;
+              effectiveOffset?: number;
+              totalBytes?: number;
+              returnedBytes?: number;
+              nextOffset?: number;
+              contentSha256?: string;
+              reportDeliveryState?: string;
+              storageTruncated?: boolean;
+              originalBytes?: number;
+            } | undefined;
+            if (!page?.contentSha256) throw new Error("ACP output page returned no contentSha256.");
+            if (page.runId && page.runId !== targetRunId) {
+              throw new Error(`ACP output page runId mismatch (${page.runId} != ${targetRunId}).`);
+            }
+            if (page.storageTruncated) {
+              storageTruncated = true;
+              originalBytes = page.originalBytes;
+              throw new Error(`Report was truncated by storage limit (original ${page.originalBytes ?? "unknown"} bytes); cannot acknowledge incomplete output.`);
+            }
+            if (!pinnedSha) {
+              pinnedSha = page.contentSha256;
+              pinnedTotalBytes = page.totalBytes;
+            } else {
+              if (page.contentSha256 !== pinnedSha) {
+                throw new Error("Report digest changed during pagination; aborting load and suppressing acknowledgement.");
+              }
+              if (pinnedTotalBytes !== undefined && page.totalBytes !== undefined && page.totalBytes !== pinnedTotalBytes) {
+                throw new Error("Report byte length changed during pagination; aborting load.");
+              }
+            }
+            const chunkText = typeof page.text === "string" ? page.text : "";
+            const chunkBytes = utf8Encoder.encode(chunkText).byteLength;
+            if (page.returnedBytes !== undefined && chunkBytes !== page.returnedBytes) {
+              throw new Error(`Report page byte count mismatch (${chunkBytes} != ${page.returnedBytes}).`);
+            }
+            reconstructedBytes += chunkBytes;
+            if (reconstructedBytes > MAX_REPORT_DISPLAY_BYTES) {
+              throw new Error("Report exceeded client display buffer limit.");
+            }
+            chunks.push(chunkText);
+            if (page.nextOffset === undefined) {
+              reachedLastPage = true;
+              break;
+            }
+            if (page.nextOffset <= offset) throw new Error("ACP output pagination did not advance offset.");
+            offset = page.nextOffset;
           }
-          const res = await host.callServerToolChecked({
-            name: "get_acp_run_output",
-            arguments: { runId: targetRunId, offset, limit: 65536 },
-          });
-          const page = res.structuredContent as {
-            nextOffset?: number;
-            contentSha256?: string;
-            reportDeliveryState?: string;
-          } | undefined;
-          if (!page?.contentSha256) throw new Error("ACP output page returned no contentSha256.");
-          lastSha = page.contentSha256;
-          deliveryState = page.reportDeliveryState ?? deliveryState;
-          if (page.nextOffset === undefined) break;
-          if (page.nextOffset <= offset) throw new Error("ACP output pagination did not advance offset.");
-          offset = page.nextOffset;
+
+          if (!reachedLastPage) {
+            throw new Error("Report pagination exhausted page limit before reaching end of report.");
+          }
+          if (pinnedTotalBytes !== undefined && reconstructedBytes !== pinnedTotalBytes) {
+            throw new Error(`Reconstructed report byte length (${reconstructedBytes}) does not match expected total (${pinnedTotalBytes}).`);
+          }
+          const fullText = chunks.join("");
+          const computedSha = await sha256Hex(fullText);
+          if (computedSha && computedSha !== pinnedSha) {
+            throw new Error("Reconstructed report SHA-256 digest does not match pinned server digest.");
+          }
+          if (view.runId !== targetRunId || view.auditReport?.loadGeneration !== generation) {
+            throw new Error("Active run changed before report render; discarded stale payload.");
+          }
+          view.auditReport = {
+            targetKey,
+            sourceKind: "acp_run",
+            runId: targetRunId,
+            loadGeneration: generation,
+            status: "loaded",
+            text: fullText,
+            contentSha256: pinnedSha,
+            totalBytes: reconstructedBytes,
+            storageTruncated,
+            originalBytes,
+            acknowledged: false,
+          };
+          loadBtn.removeAttribute("disabled");
+          renderReportBody();
+          host.scheduleRender();
+          return;
         }
-        if (deliveryState === "report_delivered" && lastSha) {
-          await host.callServerToolChecked({
-            name: "acknowledge_acp_run_output",
-            arguments: { runId: targetRunId, contentSha256: lastSha },
-          });
-        }
-        await host.refreshMission(view);
-      })().catch((error) => {
+
+        // Direct audit report (no ACP worker run): load via get_direct_audit_contract.
+        const res = await host.callServerToolChecked({
+          name: "get_direct_audit_contract",
+          arguments: { sessionId: view.workSessionId },
+        });
+        if (view.auditReport?.loadGeneration !== generation) return;
+        const textContent = (res.content ?? [])
+          .filter((c): c is { type: "text"; text: string } => c.type === "text" && typeof c.text === "string")
+          .map((c) => c.text)
+          .join("\n");
+        const sc = res.structuredContent as { reportSummary?: string; reportSha256?: string } | undefined;
+        view.auditReport = {
+          targetKey,
+          sourceKind: "direct_audit",
+          submissionId: view.activeSubmissionId,
+          loadGeneration: generation,
+          status: "loaded",
+          text: textContent || sc?.reportSummary || "No direct audit report recorded yet.",
+          contentSha256: sc?.reportSha256,
+          totalBytes: utf8Encoder.encode(textContent || sc?.reportSummary || "").byteLength,
+          acknowledged: true,
+        };
         loadBtn.removeAttribute("disabled");
-        view.notice = { tone: "error", message: `Full report retrieval failed: ${error instanceof Error ? error.message : String(error)}` };
+        renderReportBody();
+        host.scheduleRender();
+      })().catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        if (view.auditReport?.loadGeneration === generation) {
+          view.auditReport = {
+            targetKey,
+            sourceKind: targetRunId ? "acp_run" : "direct_audit",
+            runId: targetRunId,
+            submissionId: view.activeSubmissionId,
+            loadGeneration: generation,
+            status: "error",
+            error: message,
+          };
+        }
+        loadBtn.removeAttribute("disabled");
+        view.notice = { tone: "error", message: `Full report retrieval failed: ${message}` };
+        renderReportBody();
         host.scheduleRender();
       });
     });
     panel.append(loadBtn);
   }
+  renderReportBody();
+  panel.append(reportContainer);
   return panel;
 }
 

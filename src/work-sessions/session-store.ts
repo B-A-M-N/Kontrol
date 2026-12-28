@@ -251,15 +251,21 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           const area = update.area.trim();
           if (!area) continue;
           const prev = byArea.get(area);
+          const nextSourceRevision = update.sourceRevision?.trim() || prev?.sourceRevision;
+          // Partition evidence by source revision: when a new source revision
+          // supersedes a prior one, do NOT silently carry over old references.
+          const sameSource = !prev?.sourceRevision
+            || !nextSourceRevision
+            || prev.sourceRevision === nextSourceRevision;
           const mergedEvidence = Array.from(new Set([
-            ...(prev?.evidenceReferences ?? []),
+            ...(sameSource ? (prev?.evidenceReferences ?? []) : []),
             ...(update.evidenceReferences ?? []).map((e) => e.trim()).filter(Boolean),
           ]));
           byArea.set(area, {
             area,
             status: update.status,
             evidenceReferences: mergedEvidence,
-            sourceRevision: update.sourceRevision?.trim() || prev?.sourceRevision,
+            sourceRevision: nextSourceRevision,
             blockerReason: update.status === "blocked"
               ? (update.blockerReason?.trim() || prev?.blockerReason)
               : undefined,

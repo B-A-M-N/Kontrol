@@ -401,6 +401,23 @@ export interface WorkSessionViewState {
   mission?: MissionPacketView;
   missionLoading?: boolean;
   missionError?: string;
+  /** Per-session/run/submission report reader state (separated from acknowledgement). */
+  auditReport?: {
+    targetKey: string;
+    sourceKind: "acp_run" | "direct_audit";
+    runId?: string;
+    submissionId?: string;
+    loadGeneration: number;
+    status: "idle" | "loading" | "loaded" | "error";
+    text?: string;
+    contentSha256?: string;
+    totalBytes?: number;
+    storageTruncated?: boolean;
+    originalBytes?: number;
+    acknowledged?: boolean;
+    acknowledging?: boolean;
+    error?: string;
+  };
   reviewerActions?: ReviewerActionsView;
   /** Set by lifecycle-affecting events; a bounded authoritative snapshot
    * refresh must rehydrate reviewerActions before controls are trusted. */

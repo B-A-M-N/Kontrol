@@ -76,12 +76,20 @@ export function normalizeWorkSessionPolicy(input: {
 
 export type WorkSessionTaskKind = "audit" | "implementation" | "general";
 
+export type ReportDepth = "brief" | "full";
+
+export interface AuditSource {
+  kind: "git" | "filesystem";
+  ref: string;
+}
+
 export type AuditAreaStatus = "uninspected" | "in_progress" | "inspected" | "blocked";
 
 export interface AuditAreaRecord {
   area: string;
   status: AuditAreaStatus;
   evidenceReferences: string[];
+  sourceKind?: "git" | "filesystem";
   sourceRevision?: string;
   blockerReason?: string;
   updatedAt: string;
@@ -92,6 +100,8 @@ export interface WorkSessionTaskContract {
   originalTask?: string;
   requiredComponents?: string[];
   requireCompleteReport?: boolean;
+  reportDepth?: ReportDepth;
+  auditSource?: AuditSource;
 }
 
 export interface WorkSession {

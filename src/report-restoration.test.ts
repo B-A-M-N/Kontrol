@@ -1,0 +1,353 @@
+/**
+ * Regression suite for full WebUI report restoration:
+ * - Task classification & reportDepth across direct, audit, mixed, and kontrol_enforced paths
+ * - 12-area, >384-observation direct audit + source revision matching (prospective & approval)
+ * - Source-partitioned updateAuditCoverage (no silent cross-revision evidence union)
+ * - Multibyte UTF-8 sliceUtf8Page effectiveOffset accounting
+ * - WebUI mission-panel report reader: renders FIRST_MARKER & LAST_MARKER, zero auto-ack,
+ *   deliberate ack + snapshot hydration, digest drift suppression, direct audit without runId
+ */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { JSDOM } from "jsdom";
+import { openDatabase } from "./db/client.js";
+import { createWorkSessionManager } from "./work-sessions/index.js";
+import {
+  buildWorkSessionTaskContract,
+  classifyWorkSessionTaskKind,
+  requiresAuditCoverageMatrix,
+  requiresFullReport,
+} from "./bridge/shared.js";
+import { evaluateWorkSessionAuditCompletion } from "./mission/audit-completeness.js";
+import { sliceUtf8Page } from "./acp/registry/output-store.js";
+import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js";
+
+// 1. Task classification and reportDepth across all canonical examples.
+{
+  const cases = [
+    {
+      task: "Analyze this repository and provide a full report and analysis.",
+      expectedKind: "audit",
+      expectedReport: true,
+      expectedDepth: "full",
+    },
+    {
+      task: "Review this repository and provide a full report and analysis.",
+      expectedKind: "audit",
+      expectedReport: true,
+      expectedDepth: "full",
+    },
+    {
+      task: "Fix the parser, then provide a full report and analysis.",
+      expectedKind: "implementation",
+      expectedReport: true,
+      expectedDepth: "full",
+    },
+    {
+      task: "Fix the parser, then audit the parser.",
+      expectedKind: "audit",
+      expectedReport: true,
+      expectedDepth: "full",
+    },
+    {
+      task: "Implement a review panel",
+      expectedKind: "implementation",
+      expectedReport: false,
+      expectedDepth: "brief",
+    },
+  ] as const;
+
+  for (const c of cases) {
+    const kind = classifyWorkSessionTaskKind(c.task);
+    const contract = buildWorkSessionTaskContract(c.task);
+    assert.equal(kind, c.expectedKind, `kind mismatch for: ${c.task}`);
+    assert.equal(contract.requireCompleteReport, c.expectedReport, `requireCompleteReport mismatch for: ${c.task}`);
+    assert.equal(contract.reportDepth, c.expectedDepth, `reportDepth mismatch for: ${c.task}`);
+  }
+
+  // Enforced implementation gets reportDepth="full" without requiring audit coverage matrix.
+  const enforcedImpl = buildWorkSessionTaskContract("Implement a review panel", { workflowMode: "kontrol_enforced" });
+  assert.equal(enforcedImpl.taskKind, "implementation");
+  assert.equal(enforcedImpl.reportDepth, "full");
+  assert.equal(requiresFullReport(enforcedImpl), true);
+  assert.equal(requiresAuditCoverageMatrix(enforcedImpl), false);
+}
+
+// 2. 12-area, 400-observation direct audit + source revision matching + source partitioning.
+{
+  const root = mkdtempSync(join(tmpdir(), "kontrol-report-restoration-"));
+  try {
+    const db = openDatabase(root);
+    const workSessions = createWorkSessionManager(db);
+    db.sqlite.prepare(
+      "insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values (?, ?, 'active', 'managed', 1, ?, ?)",
+    ).run("ws-report-test", root, new Date().toISOString(), new Date().toISOString());
+    const refA = "a".repeat(40);
+    const refB = "b".repeat(40);
+    const areas = Array.from({ length: 12 }, (_, i) => `area_${i + 1}`);
+
+    const session = workSessions.create({
+      workspaceSessionId: "ws-report-test",
+      submittedBy: "direct-audit",
+      completionPolicy: "reviewer_approval_required",
+      taskKind: "audit",
+      taskContract: {
+        taskKind: "audit",
+        originalTask: "Analyze all 12 areas",
+        requiredComponents: areas,
+        requireCompleteReport: true,
+        reportDepth: "full",
+        auditSource: { kind: "git", ref: refA },
+      },
+    });
+
+    // Log 400 tool events (putting area_1 evidence well outside the latest 20 events).
+    for (let i = 0; i < 12; i++) {
+      workSessions.logToolEvent({
+        workSessionId: session.id,
+        workspaceSessionId: "ws-report-test",
+        tool: "read",
+        path: `src/area_${i + 1}/index.ts`,
+        inputJson: JSON.stringify({ path: `src/area_${i + 1}/index.ts` }),
+        success: true,
+        elapsedMs: 1,
+      });
+    }
+    for (let i = 0; i < 388; i++) {
+      workSessions.logToolEvent({
+        workSessionId: session.id,
+        workspaceSessionId: "ws-report-test",
+        tool: "read",
+        path: `src/extra/file_${i}.ts`,
+        inputJson: JSON.stringify({ path: `src/extra/file_${i}.ts` }),
+        success: true,
+        elapsedMs: 1,
+      });
+    }
+
+    workSessions.updateAuditCoverage(
+      session.id,
+      areas.map((area, i) => ({
+        area,
+        status: "inspected",
+        evidenceReferences: [`src/area_${i + 1}/index.ts:1`],
+        sourceRevision: refA,
+      })),
+    );
+
+    const updatedSession = workSessions.get(session.id)!;
+    const allEvents = workSessions.getAllToolEvents(session.id);
+    assert.equal(allEvents.length, 400);
+
+    // Before submission: readyToSubmitReport is true, completionEligible is false (report_missing).
+    const currentEval = evaluateWorkSessionAuditCompletion({
+      session: updatedSession,
+      observedToolEvents: allEvents,
+    });
+    assert.equal(currentEval.readyToSubmitReport, true, "12-area verified audit must be readyToSubmitReport");
+    assert.equal(currentEval.completionEligible, false);
+    assert.equal(currentEval.evidenceRevisionMismatch, false);
+
+    // Prospective candidate with matching sourceSnapshot: eligible!
+    const candidateEval = evaluateWorkSessionAuditCompletion({
+      session: updatedSession,
+      sourceSnapshot: { kind: "git", ref: refA },
+      observedToolEvents: allEvents,
+      completionReportId: "validated-direct-audit-candidate",
+      allowPendingSessionApproval: true,
+    });
+    assert.equal(candidateEval.completionEligible, true, "prospective candidate on matching refA must be eligible");
+    assert.deepEqual(candidateEval.blockingReasons, []);
+
+    // Approval with matching snapshotRef: eligible!
+    const approvalEval = evaluateWorkSessionAuditCompletion({
+      session: { ...updatedSession, status: "awaiting_review", reviewEpoch: 1 },
+      latestSubmission: { id: "sub-1", snapshotRef: refA },
+      observedToolEvents: allEvents,
+      completionReportId: "receipt-1",
+      allowPendingSessionApproval: true,
+    });
+    assert.equal(approvalEval.completionEligible, true, "approval on matching refA must be eligible");
+
+    // Drifted sourceSnapshot (refB): blocked with evidence_revision_mismatch!
+    const driftedEval = evaluateWorkSessionAuditCompletion({
+      session: updatedSession,
+      sourceSnapshot: { kind: "git", ref: refB },
+      observedToolEvents: allEvents,
+      completionReportId: "validated-direct-audit-candidate",
+      allowPendingSessionApproval: true,
+    });
+    assert.equal(driftedEval.completionEligible, false);
+    assert.equal(driftedEval.evidenceRevisionMismatch, true);
+    assert.ok(driftedEval.blockingReasons.includes("evidence_revision_mismatch"));
+
+    // Source partitioning in updateAuditCoverage: moving area_1 to refB drops refA's evidence refs.
+    const partitioned = workSessions.updateAuditCoverage(session.id, [
+      { area: "area_1", status: "inspected", evidenceReferences: ["src/area_1/v2.ts:1"], sourceRevision: refB },
+    ]);
+    const area1 = partitioned.find((a) => a.area === "area_1")!;
+    assert.deepEqual(area1.evidenceReferences, ["src/area_1/v2.ts:1"], "new sourceRevision must not union old evidence refs");
+    assert.equal(area1.sourceRevision, refB);
+    db.close();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// 3. Multibyte UTF-8 sliceUtf8Page effectiveOffset accounting.
+{
+  const text = "€€€"; // 3 bytes each -> 9 bytes total
+  const midPage = sliceUtf8Page(text, 1, 3); // offset 1 is mid-character, advances to 3
+  assert.equal(midPage.effectiveOffset, 3);
+  assert.equal(midPage.returnedBytes, 3);
+  assert.equal(midPage.text, "€");
+  assert.equal(midPage.nextOffset, 6);
+}
+
+// 4. WebUI mission-panel report reader (stable load + deliberate ack + drift suppression + direct audit).
+{
+  const dom = new JSDOM("<body></body>");
+  globalThis.document = dom.window.document;
+  try {
+    const body = "FIRST_MARKER" + "€".repeat(23000) + "LAST_MARKER";
+    const sha = createHash("sha256").update(body).digest("hex");
+
+    // 4a. Stable two-page load -> displays FIRST_MARKER and LAST_MARKER, ZERO auto-ack!
+    const stableCalls: string[] = [];
+    let hydratedCount = 0;
+    const stableView: any = {
+      runId: "run-stable",
+      workSessionId: "ws-ui-1",
+      auditCompleteness: {
+        auditLifecycleState: "investigation_in_progress",
+        coverage: { requiredComponents: ["src"], inspectedComponents: [], blockedComponents: [] },
+        missingComponents: ["src"],
+        evidenceReferences: [],
+        reportDeliveryState: "execution_completed",
+        blockingReasons: ["report_truncated"],
+      },
+    };
+    setMissionHost({
+      scheduleRender() {},
+      newClientMutationId: () => "mut-1",
+      getApp: () => ({} as any),
+      refreshMission: async () => { stableCalls.push("refresh"); },
+      hydrateWorkSessionSnapshot: async () => { hydratedCount += 1; },
+      callServerToolChecked: async ({ name, arguments: args }) => {
+        stableCalls.push(name);
+        if (name === "get_acp_run_output") {
+          const page = sliceUtf8Page(body, Number(args.offset), Number(args.limit));
+          return {
+            content: [],
+            structuredContent: {
+              ...page,
+              runId: stableView.runId,
+              contentSha256: sha,
+              reportDeliveryState: page.nextOffset ? "report_partial" : "report_delivered",
+            },
+          };
+        }
+        if (name === "acknowledge_acp_run_output") {
+          return { content: [], structuredContent: { acknowledged: true } };
+        }
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    const panel = renderAuditCoveragePanel(stableView);
+    document.body.replaceChildren(panel);
+    const loadBtn = Array.from(panel.querySelectorAll("button")).find((b) => /Load full report/i.test(b.textContent ?? ""));
+    assert.ok(loadBtn, "Load full report button must be rendered");
+    loadBtn!.click();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.deepEqual(stableCalls, ["get_acp_run_output", "get_acp_run_output"], "loading must never auto-acknowledge");
+    assert.equal(panel.textContent?.includes("FIRST_MARKER"), true, "FIRST_MARKER must be visible");
+    assert.equal(panel.textContent?.includes("LAST_MARKER"), true, "LAST_MARKER must be visible");
+    assert.equal(stableView.notice?.tone, undefined);
+
+    // Now click the deliberate "Acknowledge receipt" button -> 1 ack + 1 snapshot hydration!
+    const ackBtn = Array.from(panel.querySelectorAll("button")).find((b) => /Acknowledge receipt/i.test(b.textContent ?? ""));
+    assert.ok(ackBtn, "separate Acknowledge receipt button must appear after load");
+    ackBtn!.click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(stableCalls, ["get_acp_run_output", "get_acp_run_output", "acknowledge_acp_run_output"]);
+    assert.equal(hydratedCount, 1, "acknowledgement must hydrate work session snapshot");
+
+    // 4b. Digest drift on page 2 -> error shown, acknowledgement suppressed!
+    const driftCalls: string[] = [];
+    const driftView: any = {
+      runId: "run-drift",
+      workSessionId: "ws-ui-2",
+      auditCompleteness: stableView.auditCompleteness,
+    };
+    setMissionHost({
+      scheduleRender() {},
+      newClientMutationId: () => "mut-2",
+      getApp: () => ({} as any),
+      refreshMission: async () => { driftCalls.push("refresh"); },
+      callServerToolChecked: async ({ name, arguments: args }) => {
+        driftCalls.push(name);
+        if (name === "get_acp_run_output") {
+          const page = sliceUtf8Page(body, Number(args.offset), Number(args.limit));
+          return {
+            content: [],
+            structuredContent: {
+              ...page,
+              runId: driftView.runId,
+              contentSha256: Number(args.offset) > 0 ? "c".repeat(64) : sha,
+              reportDeliveryState: page.nextOffset ? "report_partial" : "report_delivered",
+            },
+          };
+        }
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    const driftPanel = renderAuditCoveragePanel(driftView);
+    document.body.replaceChildren(driftPanel);
+    driftPanel.querySelector("button")?.click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(driftCalls, ["get_acp_run_output", "get_acp_run_output"], "drift must suppress acknowledgement");
+    assert.equal(driftView.notice?.tone, "error");
+    assert.equal(driftPanel.textContent?.includes("FIRST_MARKER"), false);
+
+    // 4c. Direct audit (no view.runId) opens via get_direct_audit_contract without requiring a worker!
+    const directCalls: string[] = [];
+    const directView: any = {
+      workSessionId: "ws-direct-1",
+      auditCompleteness: {
+        auditLifecycleState: "inspection_complete",
+        coverage: { requiredComponents: ["src"], inspectedComponents: ["src"], blockedComponents: [] },
+        missingComponents: [],
+        evidenceReferences: ["src/a.ts:1"],
+        reportDeliveryState: "report_delivered",
+        blockingReasons: [],
+      },
+    };
+    setMissionHost({
+      scheduleRender() {},
+      newClientMutationId: () => "mut-3",
+      getApp: () => ({} as any),
+      refreshMission: async () => {},
+      callServerToolChecked: async ({ name }) => {
+        directCalls.push(name);
+        return {
+          content: [{ type: "text", text: "DIRECT_AUDIT_REPORT_BODY" }],
+          structuredContent: { reportSummary: "DIRECT_AUDIT_REPORT_BODY", reportSha256: "d".repeat(64) },
+        };
+      },
+    });
+    const directPanel = renderAuditCoveragePanel(directView);
+    document.body.replaceChildren(directPanel);
+    directPanel.querySelector("button")?.click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(directCalls, ["get_direct_audit_contract"]);
+    assert.equal(directPanel.textContent?.includes("DIRECT_AUDIT_REPORT_BODY"), true);
+  } finally {
+    dom.window.close();
+  }
+}
+
+console.log("report-restoration.test.ts: ALL ASSERTIONS PASSED");

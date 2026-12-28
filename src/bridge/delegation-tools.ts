@@ -33,6 +33,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         completionPolicy: z.enum(["reviewer_approval_required", "webui_approval_required"]).optional().describe("Completion policy for newly-created work sessions. Ordinary coding delegation requires reviewer_approval_required (webui_approval_required accepted as legacy alias); agent_completion is rejected."),
         workflowMode: z.enum(["direct", "kontrol_enforced"]).optional().describe("Workflow enforcement mode. Defaults to kontrol_enforced when completionPolicy requires reviewer approval."),
         taskKind: z.enum(["implementation", "audit"]).optional().describe("Explicit reviewer-controlled work-session task classification ('implementation' or 'audit'). When omitted, Kontrol classifies from the task prompt heuristic."),
+        reportDepth: z.enum(["brief", "full"]).optional().describe("Requested report depth ('brief' or 'full'). Defaults to 'full' for audit and kontrol_enforced tasks."),
         review: z.object({
           transport: z.enum(["mcp_app", "native_cdp", "manual", "scheduled_pull", "mcp_events", "https_webhook", "email_relay"]).optional(),
           enrollmentId: z.string().min(1).optional(),
@@ -79,7 +80,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ task, dispatchIntent = "optional_assist", workspaceId, workspaceSessionId, workSessionId, sessionId, agentName, completionPolicy, workflowMode, taskKind, review, missionContract, clientMutationId, qualificationKind }) => {
+    async ({ task, dispatchIntent = "optional_assist", workspaceId, workspaceSessionId, workSessionId, sessionId, agentName, completionPolicy, workflowMode, taskKind, reportDepth, review, missionContract, clientMutationId, qualificationKind }) => {
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "submit_to_coding_agent");
       }
@@ -106,6 +107,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         disallowAgentCompletion: true,
         workflowMode,
         taskKind,
+        reportDepth,
         review,
         mission: missionContract,
         clientMutationId,

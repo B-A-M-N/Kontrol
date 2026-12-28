@@ -579,19 +579,23 @@ function eventMatchesDispatch(event: { type: string; payload: Record<string, unk
         : {}),
     });
 
-    if (body.type === "completed" && session && (session.taskKind === "audit" || session.taskContract?.requireCompleteReport)) {
+    if (body.type === "completed" && session && (session.taskKind === "audit" || session.taskContract?.requireCompleteReport || session.taskContract?.reportDepth === "full")) {
+      const freshSession = workSessions.get(session.id) ?? session;
       const auditCompletion = evaluateWorkSessionAuditCompletion({
-        session,
+        session: freshSession,
         run: agentRegistry.getRun(run.runId),
-        latestSubmission: session.latestSubmission,
+        latestSubmission: freshSession.latestSubmission,
+        observedToolEvents: workSessions.getAllToolEvents(freshSession.id),
       });
       eventStore?.appendEvent({
         type: "audit.completeness.evaluated",
-        sessionId: session.id,
+        sessionId: freshSession.id,
         payload: {
           runId: run.runId,
+          provisional: freshSession.status !== "approved",
           auditLifecycleState: auditCompletion.auditLifecycleState,
           inspectionComplete: auditCompletion.inspectionComplete,
+          readyToSubmitReport: auditCompletion.readyToSubmitReport,
           completionEligible: auditCompletion.completionEligible,
           missingComponents: auditCompletion.missingComponents,
           blockingReasons: auditCompletion.blockingReasons,

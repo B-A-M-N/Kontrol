@@ -268,7 +268,10 @@ export function renderWorkSessionView(view: WorkSessionViewState): void {
   // never suppressed merely because the card exists lower down.
   renderSessionApprovalGateBanner(dom, view);
   renderReviewAttentionBanner(dom, view);
-  const missionKey = `${view.missionLoading ? "loading" : "ready"}:${view.missionError ?? ""}:${view.mission ? JSON.stringify(view.mission) : "none"}:${view.auditCompleteness ? JSON.stringify(view.auditCompleteness) : "no-audit"}`;
+  const reportKey = view.auditReport
+    ? `${view.auditReport.targetKey}:${view.auditReport.loadGeneration}:${view.auditReport.status}:${view.auditReport.contentSha256 ?? ""}:${view.auditReport.acknowledged ? "ack" : "unack"}:${view.auditReport.error ?? ""}`
+    : "no-report";
+  const missionKey = `${view.missionLoading ? "loading" : "ready"}:${view.missionError ?? ""}:${view.mission ? JSON.stringify(view.mission) : "none"}:${view.auditCompleteness ? JSON.stringify(view.auditCompleteness) : "no-audit"}:${reportKey}`;
   if (dom.mission.dataset.stateKey !== missionKey) {
     dom.mission.replaceChildren();
     if (view.missionLoading) {

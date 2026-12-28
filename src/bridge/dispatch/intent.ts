@@ -85,6 +85,7 @@ export function canonicalIntentFingerprint(input: {
   disallowAgentCompletion?: boolean;
   workflowMode?: "direct" | "kontrol_enforced";
   taskKind?: "implementation" | "audit";
+  reportDepth?: "brief" | "full";
   review?: DispatchReviewOptions;
   mission?: {
     objective: string;
@@ -222,6 +223,7 @@ export interface DurableDispatchInput {
   disallowAgentCompletion?: boolean;
   workflowMode?: "direct" | "kontrol_enforced";
   taskKind?: "implementation" | "audit";
+  reportDepth?: "brief" | "full";
   review?: DispatchReviewOptions;
   submittedBy?: string;
   clientMutationId?: string;

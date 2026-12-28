@@ -514,6 +514,7 @@ setLifecycleHost({
     callServerToolChecked,
     getApp: () => app,
     refreshMission,
+    hydrateWorkSessionSnapshot: (view) => hydrateWorkSessionSnapshot(view),
   });
 
   setFeedbackHost({

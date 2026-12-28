@@ -383,7 +383,10 @@ export interface WorkSessionInstructionOptions {
   completionPolicy?: CompletionPolicy;
 }
 
-const AUDIT_TASK_PATTERN = /\b(audit|review|security\s+review|code\s+audit|inspection|findings|vulnerability|remediation\s+plan|gap\s+analysis|production[- ]readiness)\b/i;
+const AUDIT_TASK_PATTERN = /\b(audit|review|security\s+review|code\s+audit|inspection|findings|vulnerability|remediation\s+plan|gap\s+analysis|production[- ]readiness|analyze\s+(?:this|the|our)\s+(?:repo|repository|codebase|project|system|service|architecture|implementation))\b/i;
+// Explicit full-report intent even inside mixed implementation tasks ("Fix X,
+// then provide a full report and analysis").
+const FULL_REPORT_INTENT_PATTERN = /\b(full\s+report|detailed\s+analysis|full\s+analysis|comprehensive\s+(?:report|analysis)|code\s+edit\s+notes|verification\s+results|report\s+and\s+analysis|analyze\s+(?:this|the|our)\s+(?:repo|repository|codebase|project|system|service|architecture|implementation))\b/i;
 // P1: an implementation verb leading the task is an explicit implementation
 // intent. The word "review" inside "the review approval UI" is a product
 // noun, not an audit instruction — the classifier must not mislabel it.
@@ -459,19 +462,64 @@ export function extractAuditRequiredComponents(
   return [...DEFAULT_AUDIT_COVERAGE_AREAS];
 }
 
+export function resolveReportDepth(
+  task: string,
+  options?: {
+    taskKind?: WorkSessionTaskKind;
+    workflowMode?: WorkflowMode;
+    reportDepth?: "brief" | "full";
+    executionMode?: string;
+  },
+): "brief" | "full" {
+  if (options?.reportDepth) return options.reportDepth;
+  const taskKind = options?.taskKind ?? classifyWorkSessionTaskKind(task, options?.executionMode);
+  if (taskKind === "audit") return "full";
+  if (options?.workflowMode === "kontrol_enforced") return "full";
+  if (FULL_REPORT_INTENT_PATTERN.test(task)) return "full";
+  return "brief";
+}
+
+export function requiresAuditCoverageMatrix(contract?: Pick<WorkSessionTaskContract, "taskKind">): boolean {
+  return contract?.taskKind === "audit";
+}
+
+export function requiresFullReport(contract?: Pick<WorkSessionTaskContract, "taskKind" | "requireCompleteReport" | "reportDepth">): boolean {
+  return Boolean(
+    contract?.taskKind === "audit"
+    || contract?.requireCompleteReport
+    || contract?.reportDepth === "full",
+  );
+}
+
 export function buildWorkSessionTaskContract(
   task: string,
-  options?: { executionMode?: string; taskKind?: WorkSessionTaskKind; requiredComponents?: string[] },
+  options?: {
+    executionMode?: string;
+    taskKind?: WorkSessionTaskKind;
+    requiredComponents?: string[];
+    workflowMode?: WorkflowMode;
+    reportDepth?: "brief" | "full";
+  },
 ): WorkSessionTaskContract {
   const taskKind = options?.taskKind ?? classifyWorkSessionTaskKind(task, options?.executionMode);
+  const reportDepth = resolveReportDepth(task, {
+    taskKind,
+    workflowMode: options?.workflowMode,
+    reportDepth: options?.reportDepth,
+    executionMode: options?.executionMode,
+  });
   const requiredComponents = taskKind === "audit"
     ? extractAuditRequiredComponents(task, options?.requiredComponents)
     : options?.requiredComponents;
+  const requireCompleteReport = taskKind === "audit"
+    || options?.reportDepth === "full"
+    || FULL_REPORT_INTENT_PATTERN.test(task);
   return {
     taskKind,
     originalTask: task,
     ...(requiredComponents?.length ? { requiredComponents } : {}),
-    requireCompleteReport: taskKind === "audit",
+    requireCompleteReport,
+    reportDepth,
   };
 }
 
@@ -525,7 +573,9 @@ export function workSessionInstructions(
             : undefined,
           ...coverageLines,
         ].filter(Boolean).join(" ")
-      : "Preserve the original user's requested depth and reporting format (or provide a concise execution status with key verification results if no deeper format was requested).";
+      : options?.taskContract?.reportDepth === "full" || options?.taskContract?.requireCompleteReport
+        ? "Provide a complete, evidence-backed report covering: conclusion, scope inspected, exact edits made, checks actually run and their results, expected regression tests, and any remaining blockers or unverified gaps."
+        : "Preserve the original user's requested depth and reporting format (or provide a concise execution status with key verification results if no deeper format was requested).";
     return `[Kontrol work session ${workSessionId}] This is a native ACP turn. Complete the bounded work order, run the requested checks. ${reportingRequirement} Kontrol will capture the review submission and enforce the human-review barrier after your turn returns; report depth does not affect approval authority. Do not wait for or search for submit_for_review, await_review_feedback, or start_work_session tools.`;
   }
   const mcpAuditSuffix = isAudit

@@ -46,6 +46,7 @@ export interface AuditCompletenessContract {
   coverageAccountedFor: boolean;
   verificationComplete: boolean;
   releaseQualified: boolean;
+  readyToSubmitReport: boolean;
   completionEligible: boolean;
   auditLifecycleState: AuditLifecycleState;
   reportDeliveryState?: ReportDeliveryState;
@@ -82,6 +83,7 @@ export interface EvaluateAuditCompletenessInput {
   reportAcknowledged?: boolean;
   requireCompleteReport?: boolean;
   reviewerApproved?: boolean;
+  submittableLifecycle?: boolean;
 }
 
 function uniqueNonEmpty(items: Array<string | undefined>): string[] {
@@ -147,8 +149,7 @@ export function evaluateAuditCompleteness(
     : inspectedComponents.length > 0;
   const hasRequiredEvidence = inspectedComponents.length === 0 || evidenceReferences.length > 0;
 
-  const inspectionComplete = !input.truncated
-    && !input.continuationPending
+  const coverageVerified = !input.truncated
     && !evidenceRevisionMismatch
     && hasAnyCoverage
     && hasRequiredEvidence
@@ -156,6 +157,8 @@ export function evaluateAuditCompleteness(
     && inProgressComponents.length === 0
     && uninspectedComponents.length === 0
     && unverifiedEvidenceComponents.length === 0;
+
+  const inspectionComplete = coverageVerified && !input.continuationPending;
 
   const verificationComplete = Boolean(input.verificationComplete)
     && inspectionComplete
@@ -196,6 +199,8 @@ export function evaluateAuditCompleteness(
   // eligible for report completion but never for verification or release
   // qualification, so the system never rewards suppressing blockers.
   const coverageAccountedFor = inspectionComplete;
+  const readyToSubmitReport = coverageVerified
+    && (input.submittableLifecycle ?? !input.continuationPending);
   const completionEligible = coverageAccountedFor
     && reportSatisfied;
 
@@ -225,6 +230,7 @@ export function evaluateAuditCompleteness(
     coverageAccountedFor,
     verificationComplete,
     releaseQualified,
+    readyToSubmitReport,
     completionEligible,
     auditLifecycleState,
     ...(input.reportDeliveryState !== undefined ? { reportDeliveryState: input.reportDeliveryState } : {}),
@@ -271,6 +277,12 @@ export function evaluateWorkSessionAuditCompletion(params: {
     snapshotRef?: string;
     files?: Array<{ path: string }>;
   };
+  /** Verified source snapshot for prospective or active evaluation, kept
+   * distinct from the execution cursor (`epoch:*` / `run:*`). */
+  sourceSnapshot?: {
+    kind?: "git" | "filesystem";
+    ref: string;
+  };
   observedToolEvents?: Array<{
     tool: string;
     path?: string;
@@ -299,18 +311,26 @@ export function evaluateWorkSessionAuditCompletion(params: {
     ? Boolean(run.reportAcknowledgedSha256 && run.reportAcknowledgedSha256 === runOutputInfo.contentSha256)
     : undefined;
 
-  const revision = latestSubmission?.snapshotRef
+  const verifiedSourceRef = params.sourceSnapshot?.ref
+    ?? latestSubmission?.snapshotRef
+    ?? session.taskContract?.auditSource?.ref;
+  const revision = verifiedSourceRef
     ?? (run ? `run:${run.runId}:attempt:${run.attemptNumber}` : `epoch:${session.reviewEpoch}`);
 
   const areaRecords = session.auditCoverage ?? [];
   const criterionStates = params.criterionStates ?? [];
-  const isAuditSession = session.taskKind === "audit" || Boolean(session.taskContract?.requireCompleteReport);
+  const requiresAuditMatrix = session.taskKind === "audit";
+  const requiresReport = session.taskKind === "audit"
+    || Boolean(session.taskContract?.requireCompleteReport)
+    || session.taskContract?.reportDepth === "full";
+
+  const isExecutionCursor = (value: string): boolean => /^(?:epoch:|run:)/.test(value);
 
   const requiredComponents = uniqueNonEmpty([
     ...(session.taskContract?.requiredComponents ?? []),
     ...areaRecords.map((a) => a.area),
     ...criterionStates.map((c) => c.criterionId),
-    ...(isAuditSession && !session.taskContract?.requiredComponents?.length && !areaRecords.length && !criterionStates.length
+    ...(requiresAuditMatrix && !session.taskContract?.requiredComponents?.length && !areaRecords.length && !criterionStates.length
       ? DEFAULT_AUDIT_COVERAGE_AREAS
       : []),
   ]);
@@ -363,8 +383,20 @@ export function evaluateWorkSessionAuditCompletion(params: {
   let mismatchedRevision: string | undefined;
 
   for (const record of areaRecords) {
-    if (record.sourceRevision && record.sourceRevision !== revision) {
-      mismatchedRevision = record.sourceRevision;
+    if (record.sourceRevision) {
+      if (verifiedSourceRef) {
+        // When a verified source snapshot is known, evidence MUST match that
+        // exact source identity (an epoch cursor or different commit/fs ref
+        // fails closed as evidence_revision_mismatch).
+        if (record.sourceRevision !== verifiedSourceRef) {
+          mismatchedRevision = record.sourceRevision;
+        }
+      } else if (isExecutionCursor(record.sourceRevision) && record.sourceRevision !== revision) {
+        // Legacy fallback when no verified source snapshot exists yet: only
+        // compare execution cursors against execution cursors — never treat a
+        // real git/fs source ref as mismatched against an epoch cursor.
+        mismatchedRevision = record.sourceRevision;
+      }
     }
     if (record.status === "inspected") {
       if (record.evidenceReferences.length > 0) {
@@ -438,7 +470,8 @@ export function evaluateWorkSessionAuditCompletion(params: {
     releaseQualified: false,
     reportDeliveryState,
     reportAcknowledged,
-    requireCompleteReport: Boolean(session.taskContract?.requireCompleteReport || session.taskKind === "audit"),
+    requireCompleteReport: requiresReport,
     reviewerApproved: session.status === "approved",
+    submittableLifecycle: ["in_progress", "changes_requested", "resuming"].includes(session.status),
   });
 }
