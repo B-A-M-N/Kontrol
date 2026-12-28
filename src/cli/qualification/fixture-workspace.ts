@@ -48,9 +48,10 @@ export interface FixturePermissionContract {
 }
 
 export function createReviewedTaskFixturePermissionContract(workspacePath: string): FixturePermissionContract {
+  const toReal = typeof realpathSync.native === "function" ? realpathSync.native : realpathSync;
   let canonicalRoot = resolve(workspacePath);
   try {
-    canonicalRoot = realpathSync(canonicalRoot);
+    canonicalRoot = toReal(canonicalRoot);
   } catch { /* fallback to resolved path */ }
   return {
     canonicalWorkspaceRoot: canonicalRoot,
