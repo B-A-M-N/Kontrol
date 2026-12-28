@@ -100,7 +100,7 @@ try {
   };
   const launcherPath = installProductionCliLauncher(paths);
   assert.equal(existsSync(launcherPath), true);
-  const resolvedOut = execFileSync(launcherPath, [], {
+  const resolvedOut = execFileSync(process.execPath, [launcherPath], {
     env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true", KONTROL_STATE_DIR: stateDir },
     encoding: "utf8",
   });
@@ -125,7 +125,7 @@ try {
     pid: process.pid,
     processStartTime: "proc:999999999999999",
   }));
-  const reusedPidOut = execFileSync(launcherPath, [], {
+  const reusedPidOut = execFileSync(process.execPath, [launcherPath], {
     env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true", KONTROL_STATE_DIR: stateDir },
     encoding: "utf8",
   });
@@ -142,7 +142,7 @@ try {
         pid: process.pid,
         ...(badToken !== undefined ? { processStartTime: badToken } : {}),
       }));
-      const badTokenOut = execFileSync(launcherPath, [], {
+      const badTokenOut = execFileSync(process.execPath, [launcherPath], {
         env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true", KONTROL_STATE_DIR: stateDir },
         encoding: "utf8",
       });
@@ -159,7 +159,7 @@ try {
     pid: process.pid,
     processStartTime: processStartToken(process.pid),
   }));
-  const matchingPidOut = execFileSync(launcherPath, [], {
+  const matchingPidOut = execFileSync(process.execPath, [launcherPath], {
     env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true", KONTROL_STATE_DIR: stateDir },
     encoding: "utf8",
   });
