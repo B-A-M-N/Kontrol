@@ -1015,7 +1015,8 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         || JSON.stringify(fresh.auditCoverage) !== JSON.stringify(session.auditCoverage)) {
         return { content: [{ type: "text" as const, text: "Audit state changed during source capture. Reconcile and use the current review epoch." }], isError: true };
       }
-      const observedToolEvents = config.workSessions.getAllToolEvents(sessionId);
+      const observedToolEvents = config.workSessions.getSuccessfulInspectionEvents?.(sessionId)
+        ?? config.workSessions.getAllToolEvents(sessionId);
       const evaluation = evaluateWorkSessionAuditCompletion({
         session: fresh,
         latestSubmission,
@@ -1260,7 +1261,8 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       const boundReport = readBoundDirectAuditReport(config.eventStore, latestSubmission);
 
       // Get the audit lifecycle state from the completion evaluation
-      const observedToolEvents = config.workSessions.getAllToolEvents(sessionId);
+      const observedToolEvents = config.workSessions.getSuccessfulInspectionEvents?.(sessionId)
+        ?? config.workSessions.getAllToolEvents(sessionId);
       const evaluation = evaluateWorkSessionAuditCompletion({
         session,
         observedToolEvents,

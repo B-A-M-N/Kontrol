@@ -257,6 +257,100 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
       ["src/legacy/new.ts:1"],
       "unversioned evidence must not be inherited into a verified source revision",
     );
+
+    // Adversarial stale-observation reuse: reading src/stale.ts at refA, then
+    // stamping coverage with refB WITHOUT re-reading at refB must fail closed!
+    const staleObsSession = workSessions.create({
+      workspaceSessionId: "ws-report-test",
+      submittedBy: "direct-audit",
+      completionPolicy: "reviewer_approval_required",
+      taskKind: "audit",
+      taskContract: {
+        taskKind: "audit",
+        originalTask: "Audit stale observation reuse",
+        requiredComponents: ["area_stale"],
+        requireCompleteReport: true,
+        reportDepth: "full",
+        auditSource: { kind: "git", ref: refA },
+      },
+    });
+    workSessions.logToolEvent({
+      workSessionId: staleObsSession.id,
+      workspaceSessionId: "ws-report-test",
+      tool: "read",
+      path: "src/stale.ts",
+      inputJson: JSON.stringify({ path: "src/stale.ts", _kontrolSource: { kind: "git", ref: refA } }),
+      success: true,
+      elapsedMs: 1,
+    });
+    workSessions.updateAuditCoverage(staleObsSession.id, [
+      { area: "area_stale", status: "inspected", evidenceReferences: ["src/stale.ts:1"], sourceRevision: refB },
+    ]);
+    const staleObsEval = evaluateWorkSessionAuditCompletion({
+      session: workSessions.get(staleObsSession.id)!,
+      sourceSnapshot: { kind: "git", ref: refB },
+      observedToolEvents: workSessions.getSuccessfulInspectionEvents!(staleObsSession.id),
+      completionReportId: "candidate",
+      allowPendingSessionApproval: true,
+    });
+    assert.equal(staleObsEval.completionEligible, false, "observation stamped with refA must not substantiate refB coverage");
+    assert.ok(staleObsEval.blockingReasons.includes("unverified_evidence:area_stale"));
+
+    // After re-reading src/stale.ts at refB, the same area becomes verified!
+    workSessions.logToolEvent({
+      workSessionId: staleObsSession.id,
+      workspaceSessionId: "ws-report-test",
+      tool: "read",
+      path: "src/stale.ts",
+      inputJson: JSON.stringify({ path: "src/stale.ts", _kontrolSource: { kind: "git", ref: refB } }),
+      success: true,
+      elapsedMs: 1,
+    });
+    const freshObsEval = evaluateWorkSessionAuditCompletion({
+      session: workSessions.get(staleObsSession.id)!,
+      sourceSnapshot: { kind: "git", ref: refB },
+      observedToolEvents: workSessions.getSuccessfulInspectionEvents!(staleObsSession.id),
+      completionReportId: "candidate",
+      allowPendingSessionApproval: true,
+    });
+    assert.equal(freshObsEval.completionEligible, true, "re-reading at refB must substantiate refB coverage");
+
+    // >5,000-event audit scalability: early read survives 5,100 subsequent non-inspection events.
+    const largeSession = workSessions.create({
+      workspaceSessionId: "ws-report-test",
+      submittedBy: "direct-audit",
+      completionPolicy: "reviewer_approval_required",
+      taskKind: "audit",
+      taskContract: {
+        taskKind: "audit",
+        originalTask: "Large >5000 event audit",
+        requiredComponents: ["area_early"],
+        requireCompleteReport: true,
+        reportDepth: "full",
+        auditSource: { kind: "git", ref: refA },
+      },
+    });
+    workSessions.logToolEvent({
+      workSessionId: largeSession.id,
+      workspaceSessionId: "ws-report-test",
+      tool: "read",
+      path: "src/early.ts",
+      inputJson: JSON.stringify({ path: "src/early.ts", _kontrolSource: { kind: "git", ref: refA } }),
+      success: true,
+      elapsedMs: 1,
+    });
+    const insertNoise = db.sqlite.prepare(
+      "insert into work_session_tool_events (id, work_session_id, workspace_session_id, tool, input_json, path, success, elapsed_ms, created_at) values (?, ?, ?, 'bash', '{}', null, 1, 1, ?)",
+    );
+    const nowIso = new Date().toISOString();
+    db.sqlite.transaction(() => {
+      for (let i = 0; i < 5100; i++) {
+        insertNoise.run(`wste_noise_${i}`, largeSession.id, "ws-report-test", nowIso);
+      }
+    })();
+    const targetedEvents = workSessions.getSuccessfulInspectionEvents!(largeSession.id);
+    assert.equal(targetedEvents.length, 1);
+    assert.equal(targetedEvents[0]?.path, "src/early.ts");
     db.close();
   } finally {
     rmSync(root, { recursive: true, force: true });

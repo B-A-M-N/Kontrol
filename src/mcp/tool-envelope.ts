@@ -79,14 +79,21 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
       // through the shared sanitizer so a command like `env` or
       // `echo "$SOME_SECRET"` cannot persist credentials.
       const redactedInput = redactValue(input) as Record<string, unknown>;
+      // Strip any caller-supplied _kontrolSource before stamping the server-owned
+      // source identity so clients cannot spoof observation provenance.
+      const { _kontrolSource: _ignoredCallerSource, ...cleanRedactedInput } = redactedInput;
       const outputSummary = redactedPreview(contentText(result.content), 2000);
       // P0.6 storage model: shell inputs keep hash + redacted preview only.
       const shellTelemetryInput = tool === toolNames.shell
         ? shellTelemetrySync(String(input.command ?? ""), 160)
         : undefined;
-      const persistedInput = shellTelemetryInput
+      const auditSource = session.taskContract?.auditSource;
+      const basePersistedInput = shellTelemetryInput
         ? { commandHash: shellTelemetryInput.commandHash, commandPreview: shellTelemetryInput.commandPreview, commandLength: shellTelemetryInput.commandLength }
-        : redactedInput;
+        : cleanRedactedInput;
+      const persistedInput = auditSource
+        ? { ...basePersistedInput, _kontrolSource: { kind: auditSource.kind, ref: auditSource.ref } }
+        : basePersistedInput;
 
       workSessions.logToolEvent({
         workSessionId,

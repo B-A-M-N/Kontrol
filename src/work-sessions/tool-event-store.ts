@@ -5,9 +5,10 @@
  * decomposition). Shares the caller's DatabaseHandle.
  */
 import { randomUUID } from "node:crypto";
-import { eq, and, desc, sql } from "drizzle-orm";
+import { eq, and, desc, inArray, sql } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import { workSessionToolEvents } from "../db/schema.js";
+import { AUDIT_INSPECTION_TOOLS } from "../mission/audit-observation.js";
 import type { ToolEvent } from "./types.js";
 import { rowToToolEvent } from "./internal.js";
 
@@ -120,6 +121,26 @@ export function createWorkSessionToolEventStore(db: DatabaseHandle) {
      */
     getAllToolEvents(workSessionId: string, limit = 5000): ToolEvent[] {
       return this.getRecentToolEvents(workSessionId, limit);
+    },
+
+    /**
+     * Targeted lookup for successful inspection observations so audits with
+     * >5,000 non-inspection tool events (shell, edit, etc.) never lose early
+     * read/grep/glob inspection evidence.
+     */
+    getSuccessfulInspectionEvents(workSessionId: string, limit = 20000): ToolEvent[] {
+      const rows = db.db
+        .select()
+        .from(workSessionToolEvents)
+        .where(and(
+          eq(workSessionToolEvents.workSessionId, workSessionId),
+          eq(workSessionToolEvents.success, 1),
+          inArray(workSessionToolEvents.tool, [...AUDIT_INSPECTION_TOOLS]),
+        ))
+        .orderBy(desc(workSessionToolEvents.createdAt), desc(workSessionToolEvents.id))
+        .limit(limit)
+        .all();
+      return rows.map(rowToToolEvent);
     },
   };
 }

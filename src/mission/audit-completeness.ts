@@ -337,9 +337,9 @@ export function evaluateWorkSessionAuditCompletion(params: {
 
   // P0-04: only SUCCESSFUL tool observations count as evidence. A failed
   // read/grep can never validate a claimed inspection, and tokens are built
-  // exclusively from successful events.
+  // exclusively from successful events matching the verified source revision.
   const observedTokens = uniqueNonEmpty([
-    ...auditInspectionPaths(params.observedToolEvents ?? []),
+    ...auditInspectionPaths(params.observedToolEvents ?? [], verifiedSourceRef ? { verifiedSourceRef } : undefined),
     ...(params.evidenceIds ?? []),
     ...(params.completionReportId ? [params.completionReportId] : []),
     ...(latestSubmission?.id ? [latestSubmission.id] : []),
