@@ -226,7 +226,7 @@ try {
       elapsedMs: 5,
     });
     workSessions.updateAuditCoverage(s.id, [
-      { area: "src/a.ts", status: "inspected", evidenceReferences: ["src/a.ts:5"] },
+      { area: "src/a.ts", status: "inspected", evidenceReferences: ["src/a.ts:5"], sourceRevision: snap.ref },
     ]);
     await reviewWorkflow.submitForReview({ workSessionId: s.id, snapshotKind: snap.kind, snapshotRef: snap.ref });
     const sub = workSessions.get(s.id)!.latestSubmission!;

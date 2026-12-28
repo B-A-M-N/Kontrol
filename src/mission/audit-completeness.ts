@@ -399,7 +399,11 @@ export function evaluateWorkSessionAuditCompletion(params: {
       }
     }
     if (record.status === "inspected") {
-      if (record.evidenceReferences.length > 0) {
+      if (verifiedSourceRef && !record.sourceRevision) {
+        // When a verified source exists, inspected evidence MUST carry that
+        // exact revision provenance; unversioned records cannot silently pass.
+        unverifiedEvidenceFromAreas.push(record.area);
+      } else if (record.evidenceReferences.length > 0) {
         const verifiedRefs = record.evidenceReferences.filter(validateEvidenceRef);
         if (verifiedRefs.length > 0) {
           inspectedFromAreas.push(record.area);

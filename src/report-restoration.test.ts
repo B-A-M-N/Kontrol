@@ -68,12 +68,30 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     assert.equal(contract.reportDepth, c.expectedDepth, `reportDepth mismatch for: ${c.task}`);
   }
 
-  // Enforced implementation gets reportDepth="full" without requiring audit coverage matrix.
+  // Enforced implementation gets reportDepth="full" AND unified requireCompleteReport=true
+  // without requiring an audit coverage matrix.
   const enforcedImpl = buildWorkSessionTaskContract("Implement a review panel", { workflowMode: "kontrol_enforced" });
   assert.equal(enforcedImpl.taskKind, "implementation");
   assert.equal(enforcedImpl.reportDepth, "full");
+  assert.equal(enforcedImpl.requireCompleteReport, true, "requireCompleteReport must be unified with reportDepth === 'full'");
   assert.equal(requiresFullReport(enforcedImpl), true);
   assert.equal(requiresAuditCoverageMatrix(enforcedImpl), false);
+
+  // Brief-depth override: caller cannot downgrade mandatory full-report workflows to "brief".
+  const briefAuditAttempt = buildWorkSessionTaskContract("Audit this repository.", { reportDepth: "brief" });
+  assert.equal(briefAuditAttempt.reportDepth, "full", "audit cannot be downgraded to brief");
+  assert.equal(briefAuditAttempt.requireCompleteReport, true);
+  const briefEnforcedAttempt = buildWorkSessionTaskContract("Implement a review panel", {
+    workflowMode: "kontrol_enforced",
+    reportDepth: "brief",
+  });
+  assert.equal(briefEnforcedAttempt.reportDepth, "full", "kontrol_enforced cannot be downgraded to brief");
+  assert.equal(briefEnforcedAttempt.requireCompleteReport, true);
+  const briefExplicitAnalysis = buildWorkSessionTaskContract("Fix the parser, then provide a full report and analysis.", {
+    reportDepth: "brief",
+  });
+  assert.equal(briefExplicitAnalysis.reportDepth, "full", "explicit full-analysis request cannot be downgraded to brief");
+  assert.equal(briefExplicitAnalysis.requireCompleteReport, true);
 }
 
 // 2. 12-area, 400-observation direct audit + source revision matching + source partitioning.
@@ -191,13 +209,61 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     const area1 = partitioned.find((a) => a.area === "area_1")!;
     assert.deepEqual(area1.evidenceReferences, ["src/area_1/v2.ts:1"], "new sourceRevision must not union old evidence refs");
     assert.equal(area1.sourceRevision, refB);
+
+    // Unversioned legacy evidence must NEVER be inherited into a verified sourceRevision,
+    // and missing revision provenance must fail closed when a verified source exists.
+    const legacySession = workSessions.create({
+      workspaceSessionId: "ws-report-test",
+      submittedBy: "direct-audit",
+      completionPolicy: "reviewer_approval_required",
+      taskKind: "audit",
+      taskContract: {
+        taskKind: "audit",
+        originalTask: "Audit legacy provenance",
+        requiredComponents: ["area_legacy"],
+        requireCompleteReport: true,
+        reportDepth: "full",
+        auditSource: { kind: "git", ref: refA },
+      },
+    });
+    workSessions.logToolEvent({
+      workSessionId: legacySession.id,
+      workspaceSessionId: "ws-report-test",
+      tool: "read",
+      path: "src/legacy/old.ts",
+      inputJson: JSON.stringify({ path: "src/legacy/old.ts" }),
+      success: true,
+      elapsedMs: 1,
+    });
+    workSessions.updateAuditCoverage(legacySession.id, [
+      { area: "area_legacy", status: "inspected", evidenceReferences: ["src/legacy/old.ts:1"] },
+    ]);
+    const missingProvEval = evaluateWorkSessionAuditCompletion({
+      session: workSessions.get(legacySession.id)!,
+      sourceSnapshot: { kind: "git", ref: refA },
+      observedToolEvents: workSessions.getAllToolEvents(legacySession.id),
+      completionReportId: "candidate",
+      allowPendingSessionApproval: true,
+    });
+    assert.equal(missingProvEval.completionEligible, false, "unversioned inspected record must fail closed against verified source");
+    assert.ok(missingProvEval.blockingReasons.some((r) => r.startsWith("unverified_evidence:")));
+
+    // Upgrading the area to refA must NOT inherit old unversioned evidence references.
+    const upgraded = workSessions.updateAuditCoverage(legacySession.id, [
+      { area: "area_legacy", status: "inspected", evidenceReferences: ["src/legacy/new.ts:1"], sourceRevision: refA },
+    ]);
+    assert.deepEqual(
+      upgraded.find((a) => a.area === "area_legacy")?.evidenceReferences,
+      ["src/legacy/new.ts:1"],
+      "unversioned evidence must not be inherited into a verified source revision",
+    );
     db.close();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 }
 
-// 3. Multibyte UTF-8 sliceUtf8Page effectiveOffset accounting.
+// 3. Multibyte UTF-8 sliceUtf8Page effectiveOffset accounting & emoji boundary splits.
 {
   const text = "€€€"; // 3 bytes each -> 9 bytes total
   const midPage = sliceUtf8Page(text, 1, 3); // offset 1 is mid-character, advances to 3
@@ -205,6 +271,28 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
   assert.equal(midPage.returnedBytes, 3);
   assert.equal(midPage.text, "€");
   assert.equal(midPage.nextOffset, 6);
+
+  // Full multi-page reconstruction with 1-, 2-, 3-, and 4-byte UTF-8 characters split at 5-byte boundaries.
+  const mixed = "START🚀é€🔥MIDDLE€é🚀END";
+  const expectedSha = createHash("sha256").update(mixed, "utf8").digest("hex");
+  const expectedBytes = Buffer.byteLength(mixed, "utf8");
+  let cursor = 0;
+  let totalRead = 0;
+  const parts: string[] = [];
+  for (let i = 0; i < 64; i++) {
+    const p = sliceUtf8Page(mixed, cursor, 5);
+    assert.equal(p.effectiveOffset, cursor);
+    assert.equal(Buffer.byteLength(p.text, "utf8"), p.returnedBytes);
+    parts.push(p.text);
+    totalRead += p.returnedBytes;
+    if (p.nextOffset === undefined) break;
+    assert.ok(p.nextOffset > cursor);
+    cursor = p.nextOffset;
+  }
+  const reconstructed = parts.join("");
+  assert.equal(reconstructed, mixed);
+  assert.equal(totalRead, expectedBytes);
+  assert.equal(createHash("sha256").update(reconstructed, "utf8").digest("hex"), expectedSha);
 }
 
 // 4. WebUI mission-panel report reader (stable load + deliberate ack + drift suppression + direct audit).
@@ -345,6 +433,40 @@ import { renderAuditCoveragePanel, setMissionHost } from "./ui/mission-panel.js"
     await new Promise((r) => setTimeout(r, 30));
     assert.deepEqual(directCalls, ["get_direct_audit_contract"]);
     assert.equal(directPanel.textContent?.includes("DIRECT_AUDIT_REPORT_BODY"), true);
+
+    // 4d. Stale selection race: switching view.runId mid-pagination aborts stale load without rendering old content.
+    let resolveDelayedPage!: (value: any) => void;
+    const raceView: any = {
+      runId: "run-old",
+      workSessionId: "ws-race-1",
+      auditCompleteness: stableView.auditCompleteness,
+    };
+    setMissionHost({
+      scheduleRender() {},
+      newClientMutationId: () => "mut-4",
+      getApp: () => ({} as any),
+      refreshMission: async () => {},
+      callServerToolChecked: () => new Promise((resolve) => { resolveDelayedPage = resolve; }),
+    });
+    const racePanel = renderAuditCoveragePanel(raceView);
+    document.body.replaceChildren(racePanel);
+    racePanel.querySelector("button")?.click();
+    // Switch selected run before the first page resolves.
+    raceView.runId = "run-new";
+    resolveDelayedPage({
+      content: [],
+      structuredContent: {
+        runId: "run-old",
+        text: "STALE_OLD_RUN_TEXT",
+        totalBytes: 18,
+        returnedBytes: 18,
+        contentSha256: createHash("sha256").update("STALE_OLD_RUN_TEXT").digest("hex"),
+        reportDeliveryState: "report_delivered",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(racePanel.textContent?.includes("STALE_OLD_RUN_TEXT"), false, "stale run response must never render");
+    assert.equal(raceView.notice?.tone, "error");
   } finally {
     dom.window.close();
   }

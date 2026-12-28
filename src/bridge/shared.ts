@@ -471,12 +471,15 @@ export function resolveReportDepth(
     executionMode?: string;
   },
 ): "brief" | "full" {
-  if (options?.reportDepth) return options.reportDepth;
   const taskKind = options?.taskKind ?? classifyWorkSessionTaskKind(task, options?.executionMode);
-  if (taskKind === "audit") return "full";
-  if (options?.workflowMode === "kontrol_enforced") return "full";
-  if (FULL_REPORT_INTENT_PATTERN.test(task)) return "full";
-  return "brief";
+  if (
+    taskKind === "audit"
+    || options?.workflowMode === "kontrol_enforced"
+    || FULL_REPORT_INTENT_PATTERN.test(task)
+  ) {
+    return "full";
+  }
+  return options?.reportDepth ?? "brief";
 }
 
 export function requiresAuditCoverageMatrix(contract?: Pick<WorkSessionTaskContract, "taskKind">): boolean {
@@ -511,9 +514,7 @@ export function buildWorkSessionTaskContract(
   const requiredComponents = taskKind === "audit"
     ? extractAuditRequiredComponents(task, options?.requiredComponents)
     : options?.requiredComponents;
-  const requireCompleteReport = taskKind === "audit"
-    || options?.reportDepth === "full"
-    || FULL_REPORT_INTENT_PATTERN.test(task);
+  const requireCompleteReport = reportDepth === "full";
   return {
     taskKind,
     originalTask: task,

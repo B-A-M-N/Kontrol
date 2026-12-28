@@ -225,8 +225,10 @@ try {
       workSessionId: sessionId, workspaceSessionId: workspaceId, tool: "read", path: "src/alpha.ts",
       inputJson: JSON.stringify({ path: "src/alpha.ts" }), success: true, elapsedMs: 1,
     });
+    const initialSourceRef = workSessions.get(sessionId)?.taskContract?.auditSource?.ref;
+    assert.ok(initialSourceRef, "begin_direct_audit must bind a server-owned source ref");
     workSessions.updateAuditCoverage(sessionId, [
-      { area: "src/", status: "inspected", evidenceReferences: ["src/alpha.ts:1"] },
+      { area: "src/", status: "inspected", evidenceReferences: ["src/alpha.ts:1"], sourceRevision: initialSourceRef },
     ]);
     const finding = {
       id: "fixture-1", area: "src/", file: "src/alpha.ts", severity: "P2",
@@ -261,7 +263,7 @@ try {
     assert.equal(workSessions.getSubmissions(sessionId).length, 0);
     assert.equal(workSessions.get(sessionId)!.reviewEpoch, epochBefore);
     assert.equal(eventStore.getEventsForSession(sessionId).filter((event) => event.type === "audit.direct_report.recorded").length, 0);
-    workSessions.updateAuditCoverage(sessionId, [{ area: "src/", status: "inspected", evidenceReferences: ["src/alpha.ts:1"] }]);
+    workSessions.updateAuditCoverage(sessionId, [{ area: "src/", status: "inspected", evidenceReferences: ["src/alpha.ts:1"], sourceRevision: initialSourceRef }]);
 
     duringCheckpointCoverage = () => { db.sqlite.prepare("update work_sessions set review_epoch = review_epoch + 1 where id = ?").run(sessionId); };
     const epochRace = await finalize("receipt-epoch-race");
@@ -300,6 +302,17 @@ try {
       verdict: "changes_requested", comments: "Review the new source snapshot and update the finding.",
       invocationOrigin: "authenticated_reviewer", reviewerId: "independent-reviewer",
     });
+    // Source changed to alpha = 3; finalizing with stale coverage from alpha = 1 must be rejected!
+    const staleNextEpoch = await finalize("receipt-next-epoch-stale", "Observation on stale coverage");
+    assert.equal(staleNextEpoch.isError, true, "stale coverage from prior source snapshot must be rejected on next epoch");
+    const updatedSnap = await reviewCheckpoints.reviewChanges({
+      workspaceId, root, since: "workspace_open", markReviewed: false,
+    });
+    const nextSourceRef = updatedSnap.snapshot?.ref ?? updatedSnap.snapshotRef;
+    assert.ok(nextSourceRef && nextSourceRef !== initialSourceRef, "modified file must produce a new snapshot ref");
+    workSessions.updateAuditCoverage(sessionId, [
+      { area: "src/", status: "inspected", evidenceReferences: ["src/alpha.ts:1"], sourceRevision: nextSourceRef },
+    ]);
     const corrected = await finalize("receipt-next-epoch", "Observation on corrected source");
     assert.ok(!corrected.isError, JSON.stringify(corrected));
     const successor = workSessions.getLatestSubmission(sessionId)!;
@@ -381,8 +394,10 @@ test("independent second alpha check", () => assert.match(readFileSync("src/alph
       workSessionId: followupId, workspaceSessionId: workspaceId, tool: "read", path: "src/alpha.ts",
       inputJson: JSON.stringify({ path: "src/alpha.ts" }), success: true, elapsedMs: 1,
     });
+    const followupSourceRef = workSessions.get(followupId)?.taskContract?.auditSource?.ref;
+    assert.ok(followupSourceRef, "followup begin_direct_audit must bind a server-owned source ref");
     workSessions.updateAuditCoverage(followupId, [
-      { area: "src/", status: "inspected", evidenceReferences: ["src/alpha.ts:1"] },
+      { area: "src/", status: "inspected", evidenceReferences: ["src/alpha.ts:1"], sourceRevision: followupSourceRef },
     ]);
     const fixed = { ...fixedClaim, verificationReceiptId: proof.id };
     const submitFixed = (value: unknown) => auditorReconnect.client.callTool({ name: "complete_direct_audit", arguments: {

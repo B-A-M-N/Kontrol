@@ -251,12 +251,12 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           const area = update.area.trim();
           if (!area) continue;
           const prev = byArea.get(area);
-          const nextSourceRevision = update.sourceRevision?.trim() || prev?.sourceRevision;
-          // Partition evidence by source revision: when a new source revision
-          // supersedes a prior one, do NOT silently carry over old references.
-          const sameSource = !prev?.sourceRevision
-            || !nextSourceRevision
-            || prev.sourceRevision === nextSourceRevision;
+          const nextSourceRevision = update.sourceRevision?.trim() || undefined;
+          // Exact revision match required: never inherit unversioned evidence
+          // into a verified source revision, and never carry evidence across
+          // distinct source revisions without explicit revalidation.
+          const sameSource = prev !== undefined
+            && prev.sourceRevision === nextSourceRevision;
           const mergedEvidence = Array.from(new Set([
             ...(sameSource ? (prev?.evidenceReferences ?? []) : []),
             ...(update.evidenceReferences ?? []).map((e) => e.trim()).filter(Boolean),
