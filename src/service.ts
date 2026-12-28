@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { createConnection } from "node:net";
 import { spawnSync } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { isSameArtifactTrack } from "./deployment/active-generation.js";
@@ -796,7 +796,7 @@ function previousMemberUnits(
   const members: string[] = [];
   for (const [path, content] of snapshot.entries()) {
     if (content === null) continue;
-    const base = path.split("/").at(-1) ?? "";
+    const base = basename(path);
     if (!base.endsWith(".service") || base === serviceName || base === aggregateTargetName) continue;
     members.push(base);
   }
@@ -1924,7 +1924,7 @@ function manifestFromUnitSnapshot(paths: ServicePaths, unitSnapshot: Map<string,
   }];
   for (const path of unitSnapshot.keys()) {
     if (path === paths.unitPath || path === paths.statePath || unitSnapshot.get(path) === null) continue;
-    const base = path.split("/").at(-1) ?? "";
+    const base = basename(path);
     if (base === targetName || base === paths.serviceName || !base.endsWith(".service")) continue;
     specs.push({ name: base.replace(/^kontrol-/, "").replace(/\.service$/, ""), systemdUnit: base, required: true });
   }
