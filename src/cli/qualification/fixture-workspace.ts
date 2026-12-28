@@ -65,8 +65,9 @@ function normalizeCommandString(raw: string): string {
 }
 
 function canonicalizeCandidatePath(absPath: string): string {
+  const toReal = typeof realpathSync.native === "function" ? realpathSync.native : realpathSync;
   try {
-    return realpathSync(absPath);
+    return toReal(absPath);
   } catch {
     // Canonicalize the nearest existing ancestor so symlinked temp roots
     // (macOS /var -> /private/var, Windows 8.3 short paths) match canonicalRoot
@@ -79,7 +80,7 @@ function canonicalizeCandidatePath(absPath: string): string {
       tail.unshift(basename(current));
       current = parent;
       try {
-        return join(realpathSync(current), ...tail);
+        return join(toReal(current), ...tail);
       } catch {
         // continue walking up
       }

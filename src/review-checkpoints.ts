@@ -1268,8 +1268,9 @@ export class GitCheckpointBackend implements CheckpointBackend {
 function gitScopePath(gitRoot: string, workspaceRoot: string): string {
   let canonicalGitRoot = resolve(gitRoot);
   let canonicalWorkspaceRoot = resolve(workspaceRoot);
-  try { canonicalGitRoot = realpathSync(canonicalGitRoot); } catch { /* fallback */ }
-  try { canonicalWorkspaceRoot = realpathSync(canonicalWorkspaceRoot); } catch { /* fallback */ }
+  const toReal = typeof realpathSync.native === "function" ? realpathSync.native : realpathSync;
+  try { canonicalGitRoot = toReal(canonicalGitRoot); } catch { /* fallback */ }
+  try { canonicalWorkspaceRoot = toReal(canonicalWorkspaceRoot); } catch { /* fallback */ }
   const rel = relative(canonicalGitRoot, canonicalWorkspaceRoot);
   if (!rel || rel === ".") return ".";
   return rel.replace(/\\/g, "/");
