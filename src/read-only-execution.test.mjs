@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, realpathSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import {
@@ -12,7 +12,7 @@ import {
   verifyReadOnlyExecutionGrant,
 } from "./read-only-execution.mjs";
 
-const root = mkdtempSync(join(tmpdir(), "kontrol-read-only-execution-"));
+const root = realpathSync(mkdtempSync(join(tmpdir(), "kontrol-read-only-execution-")));
 try {
   const workspaceRoot = join(root, "workspace");
   const binDir = join(root, "bin");
@@ -126,14 +126,16 @@ try {
   assert.ok(!isolatedNetworkLaunch.args.includes("/etc/resolv.conf"),
     "a run without host networking does not observe the host resolver configuration");
 
-  const configuredRuntime = buildReadOnlySandboxCommand({
-    workspaceRoot,
-    executable,
-    toolchainPaths: ["/usr"],
-    bubblewrapPath: bubblewrap,
-  });
-  assert.ok(configuredRuntime.args.some((value, index) => value === "--ro-bind" && configuredRuntime.args[index + 1] === "/usr"),
-    "explicitly approved runtime directories are mounted read-only without a builder ReferenceError");
+  if (process.platform !== "win32") {
+    const configuredRuntime = buildReadOnlySandboxCommand({
+      workspaceRoot,
+      executable,
+      toolchainPaths: ["/usr"],
+      bubblewrapPath: bubblewrap,
+    });
+    assert.ok(configuredRuntime.args.some((value, index) => value === "--ro-bind" && configuredRuntime.args[index + 1] === "/usr"),
+      "explicitly approved runtime directories are mounted read-only without a builder ReferenceError");
+  }
 
   const temporaryToolchain = join(root, "approved-toolchain");
   mkdirSync(temporaryToolchain);

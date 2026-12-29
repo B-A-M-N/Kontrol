@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync, chmodSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, symlinkSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hermesPythonRuntimeRootFor, isSystemHermesPath } from "../scripts/lib/hermes-python-runtime.mjs";
 
-const root = mkdtempSync(join(tmpdir(), "hermes-python-runtime-"));
+const rawRoot = mkdtempSync(join(tmpdir(), "hermes-python-runtime-"));
+const root = typeof realpathSync.native === "function" ? realpathSync.native(rawRoot) : realpathSync(rawRoot);
 try {
   // A relocated runtime whose lib/pythonX.Y holds a real standard library.
   const relocated = join(root, "relocated");
