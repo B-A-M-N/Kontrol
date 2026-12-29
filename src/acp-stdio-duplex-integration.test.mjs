@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { createReadOnlyExecutionGrant, findBubblewrap, probeReadOnlyExecutionSandbox } from "./read-only-execution.mjs";
 
-const state = await mkdtemp(join(tmpdir(), "kontrol-stdio-integration-"));
+const rawState = await mkdtemp(join(tmpdir(), "kontrol-stdio-integration-"));
+const state = typeof realpathSync.native === "function" ? realpathSync.native(rawState) : realpathSync(rawState);
 const workspaceRoot = join(state, "workspace");
 await mkdir(workspaceRoot);
 const events = [];
