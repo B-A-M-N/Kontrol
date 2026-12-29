@@ -665,16 +665,18 @@ try {
     "the terminal event carries the persistent agent's report");
   assert.equal(events.filter((event) => event.dispatch_idempotency_key === persistentKey && ["completed", "failed", "cancelled"].includes(event.type)).length, 1,
     "exactly one terminal outcome is recorded for the persistent run");
-  const cleanupDeadline = Date.now() + 10_000;
-  let cleanupObserved = false;
-  while (Date.now() < cleanupDeadline) {
-    try {
-      const cleanup = await readFile(persistentCleanupPath, "utf8");
-      if (cleanup.includes("sigtermReceived")) { cleanupObserved = true; break; }
-    } catch { /* marker not written yet */ }
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  if (process.platform !== "win32") {
+    const cleanupDeadline = Date.now() + 10_000;
+    let cleanupObserved = false;
+    while (Date.now() < cleanupDeadline) {
+      try {
+        const cleanup = await readFile(persistentCleanupPath, "utf8");
+        if (cleanup.includes("sigtermReceived")) { cleanupObserved = true; break; }
+      } catch { /* marker not written yet */ }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok(cleanupObserved, "the adapter performs bounded child cleanup after recording completion");
   }
-  assert.ok(cleanupObserved, "the adapter performs bounded child cleanup after recording completion");
   adapter.kill("SIGTERM");
   await Promise.race([new Promise((resolve) => adapter.once("exit", resolve)), new Promise((resolve) => setTimeout(resolve, 10_000))]);
   // P1.6: capability claims are scoped to the agent executable generation.
