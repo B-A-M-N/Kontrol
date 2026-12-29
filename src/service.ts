@@ -66,6 +66,7 @@ import {
   renderKontrolTargetUnit,
   renderServiceComponentUnit,
   renderUserServiceUnit,
+  systemdQuote,
 } from "./deployment/unit-renderer.js";
 import { homeDirForEnv, loadKontrolFiles, type KontrolServiceComponent } from "./user-config.js";
 import {
@@ -1984,10 +1985,12 @@ function verifyCandidateForForwardRecovery(input: {
     }
     const coreUnit = readFileSync(input.paths.unitPath, "utf8");
     const expectedCli = join(candidate.artifactPath, "cli.js");
+    const expectedBuildEnv = `Environment=${systemdQuote(`KONTROL_EXPECTED_BUILD_ID=${candidate.buildId}`)}`;
+    const expectedArtifactEnv = `Environment=${systemdQuote(`KONTROL_ARTIFACT_PATH=${candidate.artifactPath}`)}`;
     if (
-      !coreUnit.includes(`KONTROL_EXPECTED_BUILD_ID=${candidate.buildId}`)
-      || !coreUnit.includes(`KONTROL_ARTIFACT_PATH=${candidate.artifactPath}`)
-      || !coreUnit.includes(expectedCli)
+      !coreUnit.includes(expectedBuildEnv)
+      || !coreUnit.includes(expectedArtifactEnv)
+      || !coreUnit.includes(systemdQuote(expectedCli))
     ) {
       throw new Error(
         `Core unit file ${input.paths.unitPath} does not point to candidate build ${candidate.buildId} (${candidate.artifactPath}).`,
@@ -2005,8 +2008,8 @@ function verifyCandidateForForwardRecovery(input: {
       }
       const unitText = readFileSync(unitPath, "utf8");
       if (
-        !unitText.includes(`KONTROL_EXPECTED_BUILD_ID=${candidate.buildId}`)
-        || !unitText.includes(`KONTROL_ARTIFACT_PATH=${candidate.artifactPath}`)
+        !unitText.includes(expectedBuildEnv)
+        || !unitText.includes(expectedArtifactEnv)
       ) {
         throw new Error(`Component unit ${unitPath} does not match candidate build ${candidate.buildId} (${candidate.artifactPath}).`);
       }

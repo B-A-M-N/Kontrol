@@ -354,7 +354,7 @@ try {
     })!;
 
     // Set up work session + routes + threads
-    const deltaCfg = loadConfig({ KONTROL_ALLOWED_ROOTS: root, KONTROL_STATE_DIR: stateDir, KONTROL_AUTH_MODE: "tunnel", KONTROL_POLICY_MODE: "allow" });
+    const deltaCfg = loadConfig({ KONTROL_ALLOWED_ROOTS: repoDir, KONTROL_STATE_DIR: stateDir, KONTROL_AUTH_MODE: "tunnel", KONTROL_POLICY_MODE: "allow" });
     const workspaces = new WorkspaceRegistry(deltaCfg, createWorkspaceStore(db));
     const ws = await workspaces.openWorkspace(repoDir);
     const workSessions = createWorkSessionManager(db);
