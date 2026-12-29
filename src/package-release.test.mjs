@@ -22,7 +22,8 @@ import { gunzipSync } from "node:zlib";
 import { testHarnessEnvironment } from "../scripts/lib/tool-environment.mjs";
 
 const root = process.cwd();
-const tmp = mkdtempSync(join(tmpdir(), "kontrol-package-"));
+const rawTmp = mkdtempSync(join(tmpdir(), "kontrol-package-"));
+const tmp = typeof realpathSync.native === "function" ? realpathSync.native(rawTmp) : realpathSync(rawTmp);
 
 try {
   // P1: packaging must come from the staged packer, which builds the
@@ -33,7 +34,7 @@ try {
   console.log("[package-release] staging + packing release artifact...");
   execFileSync("node", [join(root, "scripts", "package-stage.mjs"), "--pack-destination", tmp], {
     cwd: root,
-    env: testHarnessEnvironment(process.env, { overrides: { npm_config_cache: join(tmp, "npm-cache") } }),
+    env: testHarnessEnvironment(process.env, { extraKeys: ["npm_execpath"], overrides: { npm_config_cache: join(tmp, "npm-cache") } }),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });

@@ -85,13 +85,21 @@ const stageRunId = process.env.KONTROL_BETA_RUN_ID ?? `package-stage-${Date.now(
 // Build steps run under the shared qualification executor with an absolute
 // deadline: a hung npm build can no longer stall staging silently.
 async function run(command, args, options = {}) {
+  const npmExecPath = process.env.npm_execpath;
+  const resolvedCommand = command === "npm"
+    ? (npmExecPath ? process.execPath : (process.platform === "win32" ? "npm.cmd" : "npm"))
+    : command;
+  const resolvedArgs = command === "npm" && npmExecPath ? [npmExecPath, ...args] : args;
   const receipt = await runQualificationProcess({
     runId: stageRunId,
     phaseId: options.phase ?? [command, ...args].join(" ").slice(0, 80),
-    command,
-    args,
+    command: resolvedCommand,
+    args: resolvedArgs,
     cwd: options.cwd ?? root,
-    env: buildToolEnvironment(process.env, { overrides: options.env ?? {} }),
+    env: buildToolEnvironment(process.env, {
+      extraKeys: ["npm_execpath"],
+      overrides: options.env ?? {},
+    }),
     deadlineMs: options.deadlineMs ?? 10 * 60_000,
   });
   if (receipt.status !== "PASSED") {
@@ -377,7 +385,11 @@ if (publish) {
 
 // Cleanup the staging tree unless the caller wants to inspect it.
 if (!process.argv.includes("--keep-staging")) {
-  rmSync(staging, { recursive: true, force: true });
+  try {
+    rmSync(staging, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (err) {
+    if (process.platform !== "win32") throw err;
+  }
 } else {
   console.log(`[package-stage] staging tree kept at ${stagedPkg}`);
 }
