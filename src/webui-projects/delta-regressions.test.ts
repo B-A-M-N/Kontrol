@@ -13,7 +13,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../db/client.js";
@@ -174,9 +174,10 @@ try {
   // =========================================================================
   {
     const stateDir = join(root, "db-state");
-    const repoDir = join(root, "repo");
+    const rawRepoDir = join(root, "repo");
     mkdirSync(stateDir, { recursive: true });
-    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(rawRepoDir, { recursive: true });
+    const repoDir = typeof realpathSync.native === "function" ? realpathSync.native(rawRepoDir) : realpathSync(rawRepoDir);
     const db = openDatabase(stateDir);
     const now = new Date().toISOString();
     const projectId = "project_delta001";
