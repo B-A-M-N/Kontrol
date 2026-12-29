@@ -248,9 +248,9 @@ async function main() {
   } finally {
     for (const socket of openSockets) socket.destroy();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
-    rmSync(stateDir, { recursive: true, force: true });
-    rmSync(workspaceRoot, { recursive: true, force: true });
-    rmSync(configDir, { recursive: true, force: true });
+    try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
+    try { rmSync(workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
+    try { rmSync(configDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 }
 

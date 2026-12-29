@@ -184,8 +184,8 @@ async function main() {
   } finally {
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     await srv.close();
-    rmSync(stateDir, { recursive: true, force: true });
-    rmSync(wsDir, { recursive: true, force: true });
+    try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
+    try { rmSync(wsDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 }
 

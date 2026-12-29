@@ -187,7 +187,7 @@ async function main() {
   } finally {
     provider.close();
     db.close();
-    rmSync(stateDir, { recursive: true, force: true });
+    try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 }
 
