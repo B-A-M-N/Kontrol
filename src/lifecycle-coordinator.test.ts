@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   MANAGED_TMUX_SESSIONS,
   SCHEMA_INCOMPATIBLE_EXIT_CODE,
@@ -277,7 +278,8 @@ import {
   assert.ok(rollbackCall > fenceGuard, "fence-refusal short-circuit precedes rollback in on_exit");
 }
 
-// ── lifecycle-cli: real process, hermetic PATH shims ──
+// ── lifecycle-cli: real process, hermetic PATH shims (POSIX sh/systemctl/tmux) ──
+if (process.platform !== "win32") {
 {
   const bin = mkdtempSync(join(tmpdir(), "kontrol-lifecycle-cli-"));
   const writeShim = (name: string, body: string) => {
@@ -288,7 +290,7 @@ import {
   // genuinely empty backend — not a probe failure).
   writeShim("systemctl", "exit 0");
   writeShim("tmux", 'echo "no server running on /tmp/fixture" >&2\nexit 1');
-  const repoRoot = new URL("..", import.meta.url).pathname;
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
   const runCli = (args: string[], extraPath?: string) => execFileSync(process.execPath, ["--import", "tsx", "src/lifecycle-cli.ts", ...args], {
     cwd: repoRoot,
     encoding: "utf8",
@@ -359,7 +361,7 @@ import {
     // Stateful systemctl shim: list-units reflects the file; stop removes a line.
     writeFileSync(join(binDir, "systemctl"), `#!/bin/sh\nSTATE=${JSON.stringify(stateFile)}\ncase "$1 $2" in\n"--user list-units") [ -f "$STATE" ] && cat "$STATE"; exit 0 ;;\n"--user stop") [ -f "$STATE" ] && { grep -vx "$3" "$STATE" > "$STATE.tmp"; mv "$STATE.tmp" "$STATE"; }; exit 0 ;;\n*) exit 99 ;;\nesac\n`, { mode: 0o755 });
     writeFileSync(join(binDir, "tmux"), '#!/bin/sh\necho "no server running on /tmp/fixture" >&2\nexit 1\n', { mode: 0o755 });
-    const repoRoot = new URL("..", import.meta.url).pathname;
+    const repoRoot = fileURLToPath(new URL("..", import.meta.url));
     const runCli = (args: string[]) => execFileSync(process.execPath, ["--import", "tsx", "src/lifecycle-cli.ts", ...args], {
       cwd: repoRoot,
       encoding: "utf8",
@@ -469,7 +471,7 @@ import {
       "esac",
     ].join("\n") + "\n", { mode: 0o755 });
     writeFileSync(join(binDir, "systemctl"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-    const repoRoot = new URL("..", import.meta.url).pathname;
+    const repoRoot = fileURLToPath(new URL("..", import.meta.url));
     const runCli = (args: string[]) => execFileSync(process.execPath, ["--import", "tsx", "src/lifecycle-cli.ts", ...args], {
       cwd: repoRoot,
       encoding: "utf8",
@@ -498,6 +500,7 @@ import {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+}
 }
 
 console.log("lifecycle-coordinator.test: PASSED");
