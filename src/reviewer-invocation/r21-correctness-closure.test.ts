@@ -602,6 +602,7 @@ async function main() {
       const activeUnits = new Set<string>();
       const fakeDeps = (artPath: string) => ({
         platform: "linux" as const,
+        requireSystemd: () => undefined,
         currentArtifactPath: () => artPath,
         executingArtifactPath: () => artPath,
         systemctl: (_p: unknown, args: string[]) => {

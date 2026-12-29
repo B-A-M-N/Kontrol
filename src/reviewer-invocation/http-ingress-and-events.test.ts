@@ -732,5 +732,9 @@ try {
 
   console.log("http-ingress-and-events.test.ts: all K-WAKE-R2-005/010/011 & K-WAKE-INGRESS-001..005 live HTTP assertions passed");
 } finally {
-  rmSync(tmpRoot, { recursive: true, force: true });
+  try {
+    rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (error) {
+    if (process.platform !== "win32") throw error;
+  }
 }
