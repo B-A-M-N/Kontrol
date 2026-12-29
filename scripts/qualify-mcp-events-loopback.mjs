@@ -31,7 +31,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assertArtifactContent } from "../src/release-integrity.js";
@@ -132,7 +132,8 @@ async function runCandidateRuntimeAcceptance(candidateDir, { jsonOnly, outputPat
   assert.ok(typeof buildMeta.contentSha256 === "string" && buildMeta.contentSha256.length > 0, "build-meta.json missing contentSha256");
 
   const runId = `r21cand_${randomUUID().slice(0, 12)}`;
-  const tmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
+  const rawTmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
+  const tmpRoot = typeof realpathSync.native === "function" ? realpathSync.native(rawTmpRoot) : realpathSync(rawTmpRoot);
   const stateDir = join(tmpRoot, "state");
   const repoDir = join(tmpRoot, "workspace");
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -337,7 +338,7 @@ async function runCandidateRuntimeAcceptance(candidateDir, { jsonOnly, outputPat
       });
     }
     await new Promise((r) => webhookServer.close(() => r()));
-    rmSync(tmpRoot, { recursive: true, force: true });
+    try { rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 }
 
@@ -354,7 +355,8 @@ async function main() {
   }
 
   const runId = `k20loop_${randomUUID().slice(0, 12)}`;
-  const tmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
+  const rawTmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
+  const tmpRoot = typeof realpathSync.native === "function" ? realpathSync.native(rawTmpRoot) : realpathSync(rawTmpRoot);
   const stateDir = join(tmpRoot, "state");
   const repoDir = join(tmpRoot, "workspace");
   mkdirSync(stateDir, { recursive: true });
@@ -872,7 +874,7 @@ async function main() {
     recordAssertion(
       "round2_inspect_snapshot_file",
       file2Res.status === 200 && !file2Res.body?.result?.isError,
-      "Round 2 changed file feature.ts inspected via snapshot authority.",
+      `Round 2 changed file feature.ts inspected via snapshot authority (status=${file2Res.status}, body=${JSON.stringify(file2Res.body)}).`,
     );
 
     const settle2Res = await mcpPost(mcpUrl, revHeaders, {
@@ -1048,7 +1050,7 @@ async function main() {
     else process.env.KONTROL_QUALIFICATION_PROFILE = prevProfile;
     if (prevLoopback === undefined) delete process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP;
     else process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP = prevLoopback;
-    rmSync(tmpRoot, { recursive: true, force: true });
+    try { rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 }
 
