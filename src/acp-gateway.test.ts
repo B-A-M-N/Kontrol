@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import { realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,13 +16,15 @@ import { createCancellationService } from "./review-workflow/cancellation-servic
 import { createContinuationManager } from "./continuation.js";
 import { createEventStore } from "./event-log.js";
 
+const TEST_WORKSPACE_ROOT = typeof realpathSync.native === "function" ? realpathSync.native(tmpdir()) : realpathSync(tmpdir());
+
 function seedWorkspace(dir: string, id: string): void {
   const db = new Database(databasePath(dir));
   db.pragma("foreign_keys = OFF");
-  db.exec(
+  db.prepare(
     `insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) ` +
-    `values ('${id}', '/tmp', 'active', 'checkout', 'false', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')`,
-  );
+    `values (?, ?, 'active', 'checkout', 'false', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')`,
+  ).run(id, TEST_WORKSPACE_ROOT);
   db.close();
 }
 
@@ -238,7 +241,7 @@ try {
       const workSession = workSessions.create({ workspaceSessionId: "ws-malformed-acceptance", submittedBy: "test" });
       const result = await callRemoteAgent({
         agentRegistry,
-        workspaces: { getWorkspace: () => ({ id: "ws-malformed-acceptance", root: "/tmp", mode: "checkout" }) } as any,
+        workspaces: { getWorkspace: () => ({ id: "ws-malformed-acceptance", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
         workSessions,
         adapterSecret: "secret",
       }, {
@@ -432,7 +435,7 @@ try {
     const app = express();
     app.use(express.json());
     app.use("/acp", createAcpServer(
-      { getWorkspace: () => ({ id: "ws-gateway", root: "/tmp", mode: "checkout" }) } as any,
+      { getWorkspace: () => ({ id: "ws-gateway", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
       workSessions,
       agentRegistry,
       "server-secret",
@@ -461,7 +464,7 @@ try {
     assert.equal(peerBody?.agent_name, "remote-agent");
     assert.equal(peerBody?.work_session_id, workSession.id);
     assert.equal(peerBody?.workspace_session_id, "ws-gateway");
-    assert.equal(peerBody?.workspace_root, "/tmp");
+    assert.equal(peerBody?.workspace_root, TEST_WORKSPACE_ROOT);
     assert.equal(responseBody.remote_run_id, "remote-direct");
     const persistedRun = agentRegistry.getRun(String(responseBody.kontrol_run_id));
     assert.equal(persistedRun?.status, "running", "adapter acceptance keeps logical run running");
@@ -489,7 +492,7 @@ try {
     const app = express();
     app.use(express.json());
     app.use("/acp", createAcpServer(
-      { getWorkspace: () => ({ id: "ws-roles", root: "/tmp", mode: "checkout" }) } as any,
+      { getWorkspace: () => ({ id: "ws-roles", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
       workSessions,
       agentRegistry,
       "operator-secret",
@@ -545,7 +548,7 @@ try {
       () => callRemoteAgent(
         {
           agentRegistry,
-          workspaces: { getWorkspace: () => ({ id: "ws-terminal", root: "/tmp", mode: "checkout" }) } as any,
+          workspaces: { getWorkspace: () => ({ id: "ws-terminal", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
           workSessions,
           adapterSecret: "secret",
         },
@@ -571,7 +574,7 @@ try {
       () => callRemoteAgent(
         {
           agentRegistry,
-          workspaces: { getWorkspace: () => ({ id: "ws-terminal", root: "/tmp", mode: "checkout" }) } as any,
+          workspaces: { getWorkspace: () => ({ id: "ws-terminal", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
           workSessions,
           adapterSecret: "secret",
         },
@@ -627,7 +630,7 @@ try {
     const destinationKey = "disp-destination-agent-continuation";
     const continued = await callRemoteAgent({
       agentRegistry,
-      workspaces: { getWorkspace: () => ({ id: "ws-destination-attempt", root: "/tmp", mode: "checkout" }) } as any,
+      workspaces: { getWorkspace: () => ({ id: "ws-destination-attempt", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
       workSessions,
       adapterSecret: "secret",
     }, {
@@ -692,7 +695,7 @@ try {
     const workSession = workSessions.create({ workspaceSessionId: "ws-response-loss", submittedBy: "test" });
     const gateway = {
       agentRegistry,
-      workspaces: { getWorkspace: () => ({ id: "ws-response-loss", root: "/tmp", mode: "checkout" }) } as any,
+      workspaces: { getWorkspace: () => ({ id: "ws-response-loss", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
       workSessions,
       adapterSecret: "secret",
     };
@@ -807,7 +810,7 @@ try {
       status: "running",
     });
 
-    const workspaces = { getWorkspace: () => ({ id: "ws-race", root: "/tmp", mode: "checkout" }) } as any;
+    const workspaces = { getWorkspace: () => ({ id: "ws-race", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any;
     const events = lateRunning ? createEventStore(db) : undefined;
     const continuations = lateRunning ? createContinuationManager(db) : undefined;
     const cancellation = events && continuations ? createCancellationService({
@@ -820,7 +823,7 @@ try {
       db.sqlite.prepare("update work_sessions set parent_work_session_id = ? where id = ?").run(workSession.id, child.id);
       agentRegistry.beginDispatchAttempt({ key: "child-attempt", runId: childRun.runId, agentId: registered?.id, attemptNumber: 1 });
       agentRegistry.updateDispatchAttempt("child-attempt", { status: "accepted", remoteRunId: "child-running" });
-      const acquired = workSessions.acquireWorkspaceLease({ canonicalRoot: "/tmp", workspaceSessionId: "ws-race", workSessionId: workSession.id });
+      const acquired = workSessions.acquireWorkspaceLease({ canonicalRoot: TEST_WORKSPACE_ROOT, workspaceSessionId: "ws-race", workSessionId: workSession.id });
       assert.ok(acquired.acquired);
     }
     const call = callRemoteAgent(

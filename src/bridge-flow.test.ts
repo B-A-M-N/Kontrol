@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { mkdirSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -99,7 +99,9 @@ function fakeServer(): {
 }
 
 // Seed a workspace_sessions parent row so FK constraints pass.
-function seedWorkspace(dir: string, id: string, workspaceRoot = "/tmp"): void {
+const stubWorkspaceRoot = join(root, "stub-workspace");
+mkdirSync(stubWorkspaceRoot, { recursive: true });
+function seedWorkspace(dir: string, id: string, workspaceRoot = stubWorkspaceRoot): void {
   const db = new Database(databasePath(dir));
   db.pragma("foreign_keys = OFF");
   db.prepare("insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values (?, ?, 'active', 'checkout', 'false', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
@@ -166,7 +168,7 @@ let ptyObservationSessionId: string | undefined;
 // requires them on the service).
 const workspaces = {
   getWorkspace: (id: string) => {
-    if (id === WS) return { id: WS, root: "/tmp", mode: "checkout" } as any;
+    if (id === WS) return { id: WS, root: stubWorkspaceRoot, mode: "checkout" } as any;
     if (id === VERIFY_WS) return { id: VERIFY_WS, root: verificationWorkspaceRoot, mode: "checkout" } as any;
     if (id === UNCERTAIN_WS) return { id: UNCERTAIN_WS, root: uncertainWorkspaceRoot, mode: "checkout" } as any;
     throw new Error(`Unknown workspace: ${id}`);
@@ -273,12 +275,7 @@ function createSession(): string {
   // scenario's lease before creating a new session. Intentional fencing
   // scenarios acquire their lease after creation (via submit/dispatch),
   // so they are unaffected.
-  let canonicalStubRoot = "/tmp";
-  try {
-    canonicalStubRoot = typeof realpathSync.native === "function" ? realpathSync.native("/tmp") : realpathSync("/tmp");
-  } catch { /* non-POSIX host without /tmp */ }
-  const prior = workSessions.getActiveWorkspaceLease(canonicalStubRoot)
-    ?? workSessions.getActiveWorkspaceLease("/tmp");
+  const prior = workSessions.getActiveWorkspaceLease(stubWorkspaceRoot);
   if (prior) {
     const priorStatus = workSessions.get(prior.workSessionId)?.status;
     if (priorStatus && ["approved", "rejected", "cancelled", "failed", "failed_protocol", "changes_requested"].includes(priorStatus)) {
@@ -399,7 +396,7 @@ try {
       KONTROL_STDIO_EVENT_SPOOL: join(root, "stdio-transfer-events.json"),
       KONTROL_STDIO_TERMINAL_SPOOL: join(root, "stdio-transfer-terminals.json"),
       KONTROL_STDIO_SESSION_BINDINGS: join(root, "stdio-transfer-bindings.json"),
-      KONTROL_ALLOWED_ROOTS: "/tmp",
+      KONTROL_ALLOWED_ROOTS: stubWorkspaceRoot,
       ACP_STDIO_AGENT_NAME: "stdio-transfer",
       ACP_STDIO_COMMAND: process.execPath,
       ACP_STDIO_ARGS_JSON: JSON.stringify(["-e", destinationChildCode]),
@@ -1487,7 +1484,7 @@ try {
     const legacy = await callReviewer("submit_to_coding_agent", { task: "legacy exposed schema", sessionId: legacySessionId });
     assert.ok(!legacy.isError, `legacy sessionId alias resolves workspace from existing work session: ${JSON.stringify(legacy)}`);
     assert.equal(legacy.structuredContent.workSessionId, legacySessionId);
-    assert.equal(receivedRuns.at(-1)?.workspace_root, "/tmp", "legacy alias dispatch still supplies workspace_root");
+    assert.equal(receivedRuns.at(-1)?.workspace_root, stubWorkspaceRoot, "legacy alias dispatch still supplies workspace_root");
     await callReviewer("cancel_work_session", { sessionId: legacySessionId });
     finalizeTestAdapterStopped(legacySessionId, "test adapter stopped");
 
@@ -1753,7 +1750,7 @@ try {
       workspaceId: WS,
     });
     assert.ok(!generic.isError, "call_acp_agent routes through registered agent with workspace");
-    assert.equal(receivedRuns.at(-1)?.workspace_root, "/tmp", "call_acp_agent supplies workspace_root");
+    assert.equal(receivedRuns.at(-1)?.workspace_root, stubWorkspaceRoot, "call_acp_agent supplies workspace_root");
     await callReviewer("cancel_work_session", { sessionId: generic.structuredContent.workSessionId });
     finalizeTestAdapterStopped(generic.structuredContent.workSessionId, "test adapter stopped");
   }
