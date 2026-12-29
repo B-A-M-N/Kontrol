@@ -11,6 +11,7 @@ import http from "node:http";
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { Client } from "@modelcontextprotocol/client";
 import { registerBridgeTools, type BridgeConfig } from "../acp-bridge.js";
 import { createAgentRegistryManager } from "../acp-registry.js";
@@ -594,7 +595,7 @@ try {
 
     // (a) Spawn a real child subprocess that acquires the lock and gets SIGKILLed!
     const childScript = `
-      import { acquireQualificationJournalLock } from ${JSON.stringify(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts"))};
+      import { acquireQualificationJournalLock } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts")).href)};
       acquireQualificationJournalLock(${JSON.stringify(stateDir)}, ${JSON.stringify(lockTestId)});
       process.stdout.write("LOCKED\\n");
       setInterval(() => {}, 1000);
@@ -920,7 +921,7 @@ try {
   {
     const raceLockId = `extqual_r16_race_${randomUUID().slice(0, 8)}`;
     const holderScript = `
-      import { acquireQualificationJournalLock } from ${JSON.stringify(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts"))};
+      import { acquireQualificationJournalLock } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts")).href)};
       acquireQualificationJournalLock(${JSON.stringify(stateDir)}, ${JSON.stringify(raceLockId)});
       process.stdout.write("DEAD_HOLDER_READY\\n");
       setInterval(() => {}, 1000);
@@ -948,7 +949,7 @@ try {
       import {
         acquireQualificationJournalLock,
         releaseQualificationJournalLock,
-      } from ${JSON.stringify(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts"))};
+      } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts")).href)};
       process.stdout.write("BARRIER_READY\\n");
       await new Promise((resolve) => process.stdin.once("data", resolve));
       try {

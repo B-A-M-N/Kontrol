@@ -104,12 +104,13 @@ async function waitFor(predicate, timeoutMs = 20_000, intervalMs = 50) {
 
 const FIXTURE_WORKER_SOURCE = `
 import { createServer } from "node:http";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const mcpUrl = process.env.KONTROL_OWNER_MCP_URL;
 const agentSecret = process.env.KONTROL_ACP_AGENT_SECRET;
+const credentialFile = process.env.KONTROL_AGENT_CREDENTIAL_FILE;
 const workspaceDir = process.env.KONTROL_WORKSPACE_DIR;
 const { signWorkerToken } = await import(pathToFileURL(process.env.KONTROL_WORKER_TOKEN_MODULE).href);
 
@@ -140,6 +141,32 @@ async function mcpCall(workerToken, sessionId, id, method, params) {
 async function executeWorkerRun(body, remoteRunId) {
   try {
     const workSessionId = body.session_id;
+    // Report a real adapter started lifecycle event so Kontrol records a live
+    // worker heartbeat lease before the worker enters await_review_feedback.
+    if (typeof body.parent_run_id === "string" && body.parent_run_id) {
+      const origin = new URL(mcpUrl).origin;
+      const agentCredential = credentialFile && existsSync(credentialFile) ? readFileSync(credentialFile, "utf8").trim() : "";
+      const startedRes = await fetch(origin + "/acp/runs/" + encodeURIComponent(body.parent_run_id) + "/events", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer " + agentSecret,
+          ...(typeof body.agent_id === "string" ? { "x-kontrol-agent-id": body.agent_id } : {}),
+          ...(agentCredential ? { "x-kontrol-agent-credential": agentCredential } : {}),
+        },
+        body: JSON.stringify({
+          type: "started",
+          work_session_id: workSessionId,
+          remote_run_id: remoteRunId,
+          ...(typeof body.attempt_number === "number" ? { attempt_number: body.attempt_number } : {}),
+          ...(typeof body.dispatch_idempotency_key === "string" ? { dispatch_idempotency_key: body.dispatch_idempotency_key } : {}),
+          ...(typeof body.workspace_lease_nonce === "string" ? { workspace_lease_nonce: body.workspace_lease_nonce } : {}),
+        }),
+      });
+      if (!startedRes.ok) {
+        throw new Error("worker started lifecycle event failed: " + startedRes.status + " " + (await startedRes.text()));
+      }
+    }
     const workerToken = signWorkerToken({
       tokenVersion: 2,
       role: "worker",
@@ -402,6 +429,7 @@ async function main() {
   try {
     const ownerToken = `r22-owner-${randomUUID()}`;
     const agentSecret = `r22-agent-${randomUUID()}`;
+    const adapterSecret = `r22-adapter-${randomUUID()}`;
     const oauthOwnerToken = `r22-oauth-owner-${randomUUID()}`;
     let ownerPort;
     let publicPort;
@@ -433,7 +461,7 @@ async function main() {
           KONTROL_POLICY_MODE: "allow",
           KONTROL_ACP_AGENT_SECRET: agentSecret,
           KONTROL_ACP_REVIEWER_SECRET: ownerToken,
-          KONTROL_ACP_ADAPTER_SECRET: `r22-adapter-${randomUUID()}`,
+          KONTROL_ACP_ADAPTER_SECRET: adapterSecret,
           KONTROL_TOOL_MODE: "full",
           KONTROL_WEBHOOK_ALLOWED_HOSTS: `127.0.0.1:${cbPort}`,
           KONTROL_QUALIFICATION_PROFILE: "isolated_qualification",
@@ -483,7 +511,7 @@ async function main() {
         KONTROL_POLICY_MODE: "allow",
         KONTROL_ACP_AGENT_SECRET: agentSecret,
         KONTROL_ACP_REVIEWER_SECRET: ownerToken,
-        KONTROL_ACP_ADAPTER_SECRET: `r21-adapter-${randomUUID()}`,
+        KONTROL_ACP_ADAPTER_SECRET: adapterSecret,
         KONTROL_TOOL_MODE: "full",
         KONTROL_WEBHOOK_ALLOWED_HOSTS: `127.0.0.1:${cbPort}`,
         KONTROL_LOGGING_LEVEL: "error",
@@ -521,12 +549,14 @@ async function main() {
     writeFileSync(workerScriptPath, FIXTURE_WORKER_SOURCE, "utf8");
     const workerEvents = [];
     const workerStderr = [];
+    const workerCredentialFile = join(tmpRoot, "worker-credential.txt");
     workerChild = spawn(process.execPath, [workerScriptPath], {
       cwd: tmpRoot,
       env: {
         ...process.env,
         KONTROL_OWNER_MCP_URL: ownerMcpUrl,
         KONTROL_ACP_AGENT_SECRET: agentSecret,
+        KONTROL_AGENT_CREDENTIAL_FILE: workerCredentialFile,
         KONTROL_WORKER_TOKEN_MODULE: resolve("src/acp-worker-token.mjs"),
         KONTROL_WORKSPACE_DIR: repoDir,
       },
@@ -547,12 +577,15 @@ async function main() {
     const readyEvent = await waitFor(() => workerEvents.find((e) => e.event === "worker_ready"));
     const workerAgentId = "r21-fixture-worker";
     const agentRegistry = createAgentRegistryManager(db);
-    agentRegistry.register({
+    const registeredWorker = agentRegistry.register({
       name: workerAgentId,
       url: `http://127.0.0.1:${readyEvent.port}`,
       role: "agent",
       ttlSeconds: 600,
     });
+    if (registeredWorker.agentCredential) {
+      writeFileSync(workerCredentialFile, registeredWorker.agentCredential, { mode: 0o600 });
+    }
     recordAssertion("fixture_worker_spawned_and_registered", Boolean(readyEvent.port), `Spawned worker process on port ${readyEvent.port}.`);
 
     // Owner MCP initialize + open_workspace
