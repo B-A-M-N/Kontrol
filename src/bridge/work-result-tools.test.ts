@@ -11,9 +11,9 @@ import { registerMessageTools } from "./message-tools.js";
 import { projectWorkResult, registerWorkResultTools } from "./work-result-tools.js";
 
 const root = await mkdtemp(join(tmpdir(), "kontrol-work-result-test-"));
+const db = openDatabase(root);
 
 try {
-  const db = openDatabase(root);
   db.sqlite
     .prepare("insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values (?, '/tmp', 'active', 'checkout', 'false', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
     .run("ws-result");
@@ -108,5 +108,6 @@ try {
 
   console.log("work-result-tools.test: all assertions passed");
 } finally {
+  db.close();
   await rm(root, { recursive: true, force: true });
 }

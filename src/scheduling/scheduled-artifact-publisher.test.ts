@@ -179,8 +179,14 @@ const job = { jobId: "job-test", workSessionId: "ws-test", workspaceRoot, attemp
     recordPublicationReceipt: () => undefined,
     recordPublicationFailure: () => undefined,
   });
-  receipt_ok(result, "parent symlink swap");
-  assert.equal(readFileSync(join(heldParent, "anchored.txt"), "utf8"), "anchored\n");
+  if (process.platform === "linux") {
+    receipt_ok(result, "parent symlink swap");
+    assert.equal(readFileSync(join(heldParent, "anchored.txt"), "utf8"), "anchored\n");
+  } else {
+    // Non-Linux hosts do not have /proc/self/fd directory anchoring, so the
+    // link into the swapped parent fails closed rather than writing outside.
+    assert.equal(result.outcome, "rejected");
+  }
   assert.equal(existsSync(join(outside, "anchored.txt")), false);
   rmSync(root, { recursive: true, force: true });
   rmSync(outside, { recursive: true, force: true });
