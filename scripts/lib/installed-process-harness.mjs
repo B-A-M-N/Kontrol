@@ -58,8 +58,11 @@ export function startInstalledServer({
   function disposeListeners() {
     child.stdout?.off("data", onStdout);
     child.stderr?.off("data", onStderr);
+    child.stdout?.destroy();
+    child.stderr?.destroy();
     child.off("error", onError);
     child.off("exit", onExit);
+    child.unref?.();
   }
 
   function isExited() {

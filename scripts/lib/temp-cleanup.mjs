@@ -11,8 +11,8 @@ export function removeTempDirectory(
   targetPath,
   {
     platform = process.platform,
-    maxRetries = 10,
-    retryDelayMs = 100,
+    maxRetries = 3,
+    retryDelayMs = 50,
     tolerateWindowsTransient = false,
     label = "cleanup",
     rm = rmSync,

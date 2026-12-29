@@ -503,10 +503,13 @@ try {
   primaryError = error;
   throw error;
 } finally {
+  const cleanupStartedAt = Date.now();
+  console.log("[package-release] cleanup START");
   cleanupPreservingPrimaryError(tmp, primaryError, {
     label: "package-release",
     tolerateWindowsTransient: true,
   });
+  console.log(`[package-release] cleanup PASS ${((Date.now() - cleanupStartedAt) / 1000).toFixed(1)}s`);
 }
 
 async function exerciseInstalledCodexMutationBoundary(installedCli, installPrefix, baseEnv, tmpRoot) {
