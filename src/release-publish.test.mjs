@@ -71,7 +71,7 @@ function writeCandidate(root, buildId, gitSha) {
     const walk = (dir, rel) => {
       for (const entry of readdirSync(dir).sort()) {
         const abs = join(dir, entry);
-        const relative = rel ? `${rel}/${entry}` : entry;
+        const relative = rel ? join(rel, entry) : entry;
         if (relative === "build-meta.json") continue;
         const info = lstatSync(abs);
         if (info.isDirectory()) walk(abs, relative);
