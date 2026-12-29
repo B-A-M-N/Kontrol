@@ -15,6 +15,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
 
+if (process.platform === "win32") {
+  console.log("acp-hermes-dispatch-regression.test.mjs: SKIPPED on win32 (POSIX sh fixture)");
+  process.exit(0);
+}
+
 // Run the adapter from the tree under test, never a hardcoded checkout path.
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 

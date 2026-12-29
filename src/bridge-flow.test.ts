@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -272,7 +273,12 @@ function createSession(): string {
   // scenario's lease before creating a new session. Intentional fencing
   // scenarios acquire their lease after creation (via submit/dispatch),
   // so they are unaffected.
-  const prior = workSessions.getActiveWorkspaceLease("/tmp");
+  let canonicalStubRoot = "/tmp";
+  try {
+    canonicalStubRoot = typeof realpathSync.native === "function" ? realpathSync.native("/tmp") : realpathSync("/tmp");
+  } catch { /* non-POSIX host without /tmp */ }
+  const prior = workSessions.getActiveWorkspaceLease(canonicalStubRoot)
+    ?? workSessions.getActiveWorkspaceLease("/tmp");
   if (prior) {
     const priorStatus = workSessions.get(prior.workSessionId)?.status;
     if (priorStatus && ["approved", "rejected", "cancelled", "failed", "failed_protocol", "changes_requested"].includes(priorStatus)) {
