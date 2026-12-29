@@ -320,10 +320,10 @@ try {
       attemptNumber: 1,
     });
     agentRegistry.updateDispatchAttempt("attempt-1-key", {
-      status: "accepted",
+      status: "completed",
       remoteRunId: "source-remote-1",
     });
-    agentRegistry.updateRun(run.runId, { status: "completed", remoteRunId: "source-remote-1", finishedAt: new Date().toISOString() });
+    agentRegistry.updateRun(run.runId, { status: "completed", remoteRunId: "source-remote-1", finishedAt: new Date(Date.now() + 10).toISOString() });
 
     const sub1 = workSessions.submitForReview({
       workSessionId: session.id,
