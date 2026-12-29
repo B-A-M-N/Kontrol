@@ -118,7 +118,7 @@ function makeCheckout(name) {
   }
   // package-stage.mjs runs under the shared qualification executor; its lib
   // dependency must travel with the fixture just like the other lib modules.
-  for (const script of ["release-verify.mjs", "release-evidence-contract.mjs", "operational-capability-contract.mjs", "operational-receipt-contract.mjs", "deployment-profiles.mjs", "tool-environment.mjs", "validate-release.mjs", "qualification-process.mjs", "release-retention.mjs", "release-hash-v5.mjs"]) {
+  for (const script of ["release-verify.mjs", "release-evidence-contract.mjs", "operational-capability-contract.mjs", "operational-receipt-contract.mjs", "deployment-profiles.mjs", "tool-environment.mjs", "validate-release.mjs", "qualification-process.mjs", "release-retention.mjs", "release-hash-v5.mjs", "npm-command.mjs", "temp-cleanup.mjs"]) {
     copyFileSync(join(repoRoot, "scripts", "lib", script), join(root, "scripts", "lib", script));
   }
   mkdirSync(join(root, "deploy", "qualification"), { recursive: true });
