@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, constants, fstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 
@@ -91,7 +91,19 @@ export function parseHermesModelConfig(yamlText) {
  * read its exact bytes without a lstat→copyFileSync TOCTOU window.
  */
 function readVerifiedProfileFile(sourcePath, name) {
-  const flags = constants.O_RDONLY | (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+  const hasNoFollow = typeof constants.O_NOFOLLOW === "number" && constants.O_NOFOLLOW !== 0;
+  if (!hasNoFollow) {
+    try {
+      const linkInfo = lstatSync(sourcePath);
+      if (linkInfo.isSymbolicLink()) {
+        throw new Error(`Hermes provider profile entry is invalid: ${name}`);
+      }
+    } catch (error) {
+      if (error && error.code === "ENOENT") return undefined;
+      throw error;
+    }
+  }
+  const flags = constants.O_RDONLY | (hasNoFollow ? constants.O_NOFOLLOW : 0);
   let fd;
   try {
     fd = openSync(sourcePath, flags);
@@ -110,7 +122,7 @@ function readVerifiedProfileFile(sourcePath, name) {
     if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
       throw new Error(`Hermes provider profile entry is owned by another user: ${name}`);
     }
-    if (name === "auth.json" && (info.mode & 0o077) !== 0) {
+    if (name === "auth.json" && process.platform !== "win32" && (info.mode & 0o077) !== 0) {
       throw new Error("Hermes provider profile auth.json must be mode 0600 or stricter.");
     }
     return readFileSync(fd);

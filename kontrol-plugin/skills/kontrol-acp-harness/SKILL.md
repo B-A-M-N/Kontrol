@@ -68,3 +68,18 @@ These are troubleshooting references, not the principal workflow. The registry, 
 - Checking whether a worker is registered, healthy, and dispatchable
 - Diagnosing a failed, refused, or uncertain dispatch
 - Distinguishing worker availability from operational qualification
+
+### Work on the existing session
+
+Ordinary read, review and diagnosis stay direct. Select supervised mission mode
+only for an explicit supervised objective with defined acceptance criteria.
+For a durable direct audit where the tools are exposed, call `begin_direct_audit`,
+inspect and record coverage, and submit structured findings with
+`complete_direct_audit`. After reconnect, inspect `get_direct_audit_contract`
+and use authorized `reattach_direct_audit`; do not begin a second audit.
+
+A dispatched worker must reuse the bound session. Tool-capable workers submit and
+wait using that session; native proxy workers return their turn for server-side
+capture. The authorized reviewer opens the exact submission, claims a routed
+handoff if required, commits feedback, and inspects the existing continuation.
+A finished turn, a delivery receipt, or a prose verdict is not review approval.

@@ -33,6 +33,7 @@ import { readJsonBody, truncateUtf8Tail, writeAdapterError } from "./lib/adapter
 import { adapterStatePath, atomicWriteJson, prepareOwnedChild, processStartToken, reconcileOwnedProcesses, terminateProcessGroup, writeOwnedStdinFile } from "./lib/managed-agent-process.mjs";
 import { applyWorkspaceLeaseRenewal, workspaceLeaseDeadline, workspaceLeaseDeadlineReached } from "./lib/workspace-lease.mjs";
 import { acknowledgeAdapterDispatchReceipt, adapterDispatchFingerprint, findAdapterDispatchReceipt, isTerminalAdapterDispatchStatus, loadAdapterDispatchReceipts, reconcileAdapterDispatchReceipts, recordAdapterDispatchReceipt } from "./lib/adapter-dispatch-receipts.mjs";
+import { canonicalizeWorkerExecutionAffinity, checkRequiredExecutionAffinity } from "./lib/execution-identity.mjs";
 const readOnlyModuleUrl = process.env.KONTROL_ARTIFACT_PATH
   ? pathToFileURL(resolve(process.env.KONTROL_ARTIFACT_PATH, "read-only-execution.mjs"))
   : new URL("./lib/read-only-execution.mjs", import.meta.url);
@@ -324,13 +325,21 @@ async function registerAgent() {
           role: "agent",
           capabilities: ["file-read", "file-write", "shell", "submit-review", "worker-messaging", "sync-reply", "completion:server_managed", "scheduled:read_only_audit", `agent:${AGENT_BIN}`],
           ttlSeconds: Math.max(60, Math.floor(HEARTBEAT_INTERVAL_MS / 1000) + 30),
-          runtimeMetadata: {
-            adapter: "crush",
-            adapterGeneration: adapterGenerationId,
-            adapterBuildId: adapterBuildIdentity.buildId,
-            ...(adapterBuildIdentity.contentSha256 ? { adapterContentSha256: adapterBuildIdentity.contentSha256 } : {}),
-            ...(adapterBuildIdentity.artifactPath ? { adapterArtifactPath: adapterBuildIdentity.artifactPath } : {}),
-          },
+          runtimeMetadata: (() => {
+            const crushIdentity = resolveCrushExecutionIdentity();
+            return {
+              adapter: "crush",
+              adapterGeneration: adapterGenerationId,
+              adapterBuildId: adapterBuildIdentity.buildId,
+              ...(adapterBuildIdentity.contentSha256 ? { adapterContentSha256: adapterBuildIdentity.contentSha256 } : {}),
+              ...(adapterBuildIdentity.artifactPath ? { adapterArtifactPath: adapterBuildIdentity.artifactPath } : {}),
+              runtimeGeneration: crushIdentity.runtimeGeneration,
+              ...(crushIdentity.provider ? { provider: crushIdentity.provider } : {}),
+              ...(crushIdentity.model ? { model: crushIdentity.model } : {}),
+              ...(crushIdentity.providerGeneration ? { providerGeneration: crushIdentity.providerGeneration } : {}),
+              ...(crushIdentity.providerConfigSha256 ? { providerConfigSha256: crushIdentity.providerConfigSha256 } : {}),
+            };
+          })(),
         }),
       });
     } catch (err) {
@@ -392,6 +401,7 @@ async function handleRequest(req, res) {
     // never executes prlimit); gating availability on prlimit refused real
     // confinement on hosts without util-linux's prlimit installed.
     const confinementAvailable = Boolean(resolveExecutablePath("bwrap"));
+    const crushHealthIdentity = resolveCrushExecutionIdentity();
     return writeJson(res, ready ? 200 : 503, {
       ok: ready,
       ready,
@@ -403,6 +413,18 @@ async function handleRequest(req, res) {
       buildId: adapterBuildIdentity.buildId,
       ...(adapterBuildIdentity.contentSha256 ? { contentSha256: adapterBuildIdentity.contentSha256 } : {}),
       ...(adapterBuildIdentity.artifactPath ? { artifactPath: adapterBuildIdentity.artifactPath } : {}),
+      executionIdentity: {
+        ...(agentIdentity?.agentId ? { agent_id: agentIdentity.agentId } : {}),
+        runtime_instance_id: adapterRuntimeInstanceId,
+        adapter: "crush",
+        adapter_generation: adapterGenerationId,
+        adapter_build_id: adapterBuildIdentity.buildId,
+        ...(adapterBuildIdentity.contentSha256 ? { adapter_content_sha256: adapterBuildIdentity.contentSha256 } : {}),
+        ...(crushHealthIdentity.provider ? { provider: crushHealthIdentity.provider } : {}),
+        ...(crushHealthIdentity.model ? { model: crushHealthIdentity.model } : {}),
+        ...(crushHealthIdentity.providerConfigSha256 ? { provider_config_sha256: crushHealthIdentity.providerConfigSha256 } : {}),
+        ...(crushHealthIdentity.providerGeneration ? { provider_generation: crushHealthIdentity.providerGeneration } : {}),
+      },
       executionCapabilities: {
         read_only_audit: {
           supported: true,
@@ -688,6 +710,40 @@ async function handleRunRequest(req, res, body) {
     return writeJson(res, 409, {
       error: { code: "workspace_lease_lost", message: "A live workspace mutation lease nonce and expiry are required before a modifying worker can start." },
     });
+  }
+
+  const crushExec = resolveCrushExecutionIdentity();
+  run.executionIdentity = {
+    ...(run.agentId ? { agent_id: run.agentId } : {}),
+    runtime_instance_id: adapterRuntimeInstanceId,
+    adapter: "crush",
+    adapter_generation: adapterGenerationId,
+    ...(adapterBuildIdentity.buildId ? { adapter_build_id: adapterBuildIdentity.buildId } : {}),
+    ...(adapterBuildIdentity.contentSha256 ? { adapter_content_sha256: adapterBuildIdentity.contentSha256 } : {}),
+    runtime_generation: crushExec.runtimeGeneration,
+    ...(crushExec.provider ? { provider: crushExec.provider } : {}),
+    ...(crushExec.model ? { model: crushExec.model } : {}),
+    ...(crushExec.providerGeneration ? { provider_generation: crushExec.providerGeneration } : {}),
+    ...(crushExec.providerConfigSha256 ? { provider_config_sha256: crushExec.providerConfigSha256 } : {}),
+  };
+  if (body.required_execution_affinity) {
+    const affinityCheck = checkRequiredExecutionAffinity(body.required_execution_affinity, run.executionIdentity);
+    if (!affinityCheck.ok) {
+      return writeJson(res, 409, {
+        error: {
+          code: "execution_affinity_mismatch",
+          message: affinityCheck.reason,
+          mismatches: affinityCheck.mismatches,
+        },
+      });
+    }
+    const reqProvider = body.required_execution_affinity.provider;
+    const reqModel = body.required_execution_affinity.model;
+    if (typeof reqModel === "string" && reqModel.trim()) {
+      run.pinnedModel = typeof reqProvider === "string" && reqProvider.trim() && !reqModel.includes("/")
+        ? `${reqProvider.trim()}/${reqModel.trim()}`
+        : reqModel.trim();
+    }
   }
 
   // Issue a signed worker token so Kontrol can authenticate this worker's role
@@ -1017,6 +1073,7 @@ async function handleRunRequest(req, res, body) {
       status: "running",
       ...(dispatchKey ? { dispatch_idempotency_key: dispatchKey } : {}),
       mode: mode || "sync",
+      ...(run.executionIdentity?.agent_id ? { execution_identity: run.executionIdentity } : {}),
       ...(run.readOnlyExecutionReceipt ? { execution_receipt: run.readOnlyExecutionReceipt } : {}),
     };
     if (dispatchKey) {
@@ -1072,17 +1129,87 @@ export function extractTask(input) {
 // adapter already suppresses ANSI via NO_COLOR=1 in workerEnvironment().
 export const CRUSH_STDIN_INSTRUCTION = "Execute the complete task supplied on standard input.";
 
-export function buildCrushArgs() {
+const adapterRuntimeInstanceId = randomUUID();
+
+export function resolveCrushExecutionIdentity(env = process.env) {
+  let provider;
+  let model;
+  let providerConfigSha256;
+  const explicitModel = (env.KONTROL_CRUSH_MODEL || env.CRUSH_MODEL || "").trim();
+  const explicitProvider = (env.KONTROL_CRUSH_PROVIDER || env.CRUSH_PROVIDER || "").trim();
+  if (explicitModel) {
+    const slash = explicitModel.indexOf("/");
+    if (slash > 0) {
+      provider = explicitProvider || explicitModel.slice(0, slash).trim();
+      model = explicitModel.slice(slash + 1).trim();
+    } else {
+      provider = explicitProvider || undefined;
+      model = explicitModel;
+    }
+    providerConfigSha256 = createHash("sha256")
+      .update(JSON.stringify({ provider: provider ?? null, model }))
+      .digest("hex");
+  } else {
+    const xdgConfig = env.XDG_CONFIG_HOME || join(homedir(), ".config");
+    const xdgData = env.XDG_DATA_HOME || join(homedir(), ".local", "share");
+    for (const candidate of [join(xdgConfig, "crush", "crush.json"), join(xdgData, "crush", "crush.json")]) {
+      if (!existsSync(candidate)) continue;
+      try {
+        const bytes = readFileSync(candidate);
+        const parsed = JSON.parse(bytes.toString("utf8"));
+        const large = parsed?.models?.large;
+        if (large && typeof large === "object") {
+          if (typeof large.provider === "string" && large.provider.trim()) provider = large.provider.trim();
+          if (typeof large.model === "string" && large.model.trim()) model = large.model.trim();
+          providerConfigSha256 = createHash("sha256").update(bytes).digest("hex");
+          break;
+        }
+      } catch {
+        // Ignore unreadable/malformed config file; fail-closed if affinity is required.
+      }
+    }
+  }
+  const runtimeGeneration = createHash("sha256").update(JSON.stringify({
+    adapter: "crush",
+    bin: CRUSH_BIN,
+    buildId: adapterBuildIdentity.buildId ?? null,
+    contentSha256: adapterBuildIdentity.contentSha256 ?? null,
+  })).digest("hex");
+  const providerGeneration = (provider && model && providerConfigSha256)
+    ? createHash("sha256").update(JSON.stringify({ runtimeGeneration, provider, model, providerConfigSha256 })).digest("hex")
+    : undefined;
+  return {
+    runtimeGeneration,
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+    ...(providerConfigSha256 ? { providerConfigSha256 } : {}),
+    ...(providerGeneration ? { providerGeneration } : {}),
+  };
+}
+
+export function buildCrushArgs(options) {
   // CRUSH requires a positional prompt to enter run mode. Keep that prompt
   // fixed and non-sensitive; the complete task remains on stdin so it never
   // appears in process listings or routine adapter logs. `-y` skips
   // interactive permission prompts while still blocking dangerous commands
   // (Kontrol enforces workspace boundaries, review checkpoints, and approval).
-  return ["run", "-y", "--debug", "--quiet", CRUSH_STDIN_INSTRUCTION];
+  // When a loop affinity pins the model, pass CRUSH's verified `--model` flag
+  // via an explicit options object (never from a positional task string).
+  const pinnedModel = options && typeof options === "object" && typeof options.pinnedModel === "string"
+    ? options.pinnedModel.trim()
+    : "";
+  return [
+    "run",
+    "-y",
+    "--debug",
+    "--quiet",
+    ...(pinnedModel ? ["--model", pinnedModel] : []),
+    CRUSH_STDIN_INSTRUCTION,
+  ];
 }
 
-export function buildAgentArgs() {
-  return buildCrushArgs();
+export function buildAgentArgs(options) {
+  return buildCrushArgs(options);
 }
 
 export function resolveAgentBin() {
@@ -1096,7 +1223,7 @@ export function appendBoundedOutput(current, next, limit = OUTPUT_TAIL_CHARS) {
 
 function buildAgentLaunch(run) {
   const bin = resolveAgentBin();
-  const args = buildAgentArgs();
+  const args = buildAgentArgs(run.pinnedModel ? { pinnedModel: run.pinnedModel } : undefined);
   console.log(`[run ${run.remoteRunId}] launching ${CRUSH_BIN} ${args.slice(0, 3).join(" ")} ...`);
   if (run.readOnlyAudit) {
     const sandbox = run.readOnlySandbox;

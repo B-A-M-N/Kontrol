@@ -138,7 +138,7 @@ export function createCancellationService(deps: ReviewWorkflowDeps) {
       }
       settleCancellationOutboxAndEnqueueParent(db, dispatchOutbox, workSessions, input.sessionId, input.reason ?? "cancelled", nowIso);
       appendWorkflowEvent({
-        ...(adapterEventMatches && input.adapterEvent ? { id: input.adapterEvent.id } : {}),
+        ...(adapterEventMatches && input.adapterEvent && !eventStore.getEventById(input.adapterEvent.id) ? { id: input.adapterEvent.id } : {}),
         type: "agent.run.cancelled",
         sessionId: input.sessionId,
         payload: {

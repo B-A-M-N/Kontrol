@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -76,8 +77,9 @@ if (process.platform === "win32") {
     "parent-directory escape is rejected",
   );
 
+  const canonicalRoot = await realpath(root);
   const fresh = await resolveAllowedPathCanonical("sub/new-file.txt", root, [root]);
-  assert.equal(fresh, resolve(root, "sub", "new-file.txt"), "new nested file resolves under the root");
+  assert.equal(fresh, resolve(canonicalRoot, "sub", "new-file.txt"), "new nested file resolves under the root");
   const direct = await resolveAllowedPathCanonical("sub", root, [root]);
-  assert.equal(direct, resolve(root, "sub"), "existing directory canonicalizes inside the root");
+  assert.equal(direct, resolve(canonicalRoot, "sub"), "existing directory canonicalizes inside the root");
 }

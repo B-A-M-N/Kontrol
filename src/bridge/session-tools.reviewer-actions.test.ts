@@ -5,7 +5,7 @@
  * must fail here. The projection must also disappear once feedback is recorded.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../db/client.js";
@@ -23,10 +23,11 @@ function fakeServer() {
   };
 }
 
-const root = mkdtempSync(join(tmpdir(), "kontrol-reviewer-actions-"));
+const rawRoot = mkdtempSync(join(tmpdir(), "kontrol-reviewer-actions-"));
+const root = typeof realpathSync.native === "function" ? realpathSync.native(rawRoot) : realpathSync(rawRoot);
 const database = openDatabase(root);
 const workspaceStore = new SqliteWorkspaceStore(database);
-const workspace = workspaceStore.createSession({ id: "ws-reviewer-actions", root: "/tmp" });
+const workspace = workspaceStore.createSession({ id: "ws-reviewer-actions", root });
 const workSessions = createWorkSessionManager(database);
 const eventStore = createEventStore(database);
 
@@ -160,6 +161,10 @@ try {
 } finally {
   workspaceStore.close();
   database.close();
-  rmSync(root, { recursive: true, force: true });
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (err) {
+    if (process.platform !== "win32") throw err;
+  }
 }
 console.log("session-tools.reviewer-actions.test.ts: all assertions passed");

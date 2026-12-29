@@ -7,8 +7,10 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
 // --- F3: v4 retained release still verifies under the new code ---------
-const preserved = join(process.env.HOME, ".local", "share", "kontrol", "releases", "2f612494d1248751");
-if (existsSync(preserved)) {
+const preserved = process.env.HOME
+  ? join(process.env.HOME, ".local", "share", "kontrol", "releases", "2f612494d1248751")
+  : null;
+if (preserved && existsSync(preserved)) {
   const { verifyArtifactContent } = await import("../src/release-integrity.js");
   const v4 = verifyArtifactContent(preserved);
   assert.equal(v4.ok, true, `retained format-4 release verifies read-only under the new code (${v4.reason ?? "ok"})`);
@@ -31,8 +33,12 @@ console.log("F3: v5 tree hash agrees across canonical + build tooling");
 const root = mkdtempSync(join(tmpdir(), "kontrol-fi-"));
 mkdirSync(join(root, "config", "kontrol"), { recursive: true });
 mkdirSync(join(root, "artifact"), { recursive: true });
-mkdirSync(join(root, "config", "kontrol"), { recursive: true });
 writeFileSync(join(root, "config", "kontrol", "config.json"), JSON.stringify({ authMode: "tunnel", serviceComponents: [{ name: "tunnel", kind: "tunnel", command: ["tunnel-client", "run", "--profile", "p"] }] }));
+writeFileSync(
+  join(root, "config", "kontrol", "environment"),
+  "KONTROL_POLICY_MODE=allow\n",
+  { mode: 0o600 },
+);
 writeFileSync(join(root, "artifact", "cli.js"), "x\n");
 writeFileSync(join(root, "artifact", "server.js"), "x\n");
 writeFileSync(join(root, "artifact", "acp-duplex.js"), "x\n");
@@ -63,12 +69,40 @@ await runServiceCommand(["install"], env, deps);
 const isolatedEnv = Object.fromEntries(
   Object.entries(process.env).filter(([key]) => !key.startsWith("KONTROL_")),
 );
-const first = spawnSync(process.execPath, ["--import", "tsx", "--eval", runner, "fi"], { cwd: process.cwd(), encoding: "utf8", env: { ...isolatedEnv, HOME: process.env.HOME } });
+const first = spawnSync(process.execPath, ["--import", "tsx", "--eval", runner, "fi"], { cwd: process.cwd(), encoding: "utf8", env: { ...isolatedEnv, ...(process.env.HOME ? { HOME: process.env.HOME } : {}) } });
 assert.notEqual(first.status, 0, "install with injected failure exits nonzero");
 assert.match(first.stderr ?? first.stdout, /injected daemon-reload failure/);
 const releases = join(root, "state", "releases");
 assert.ok(!existsSync(join(releases, "fi-build")), "failed install of a NEW build cleans its own copy");
 console.log("F2: failed fresh install cleans only its own release dir");
+
+// Negative regression: missing environment file MUST still be rejected (K-REV-083).
+const missingEnvRoot = mkdtempSync(join(tmpdir(), "kontrol-fi-noenv-"));
+mkdirSync(join(missingEnvRoot, "config", "kontrol"), { recursive: true });
+mkdirSync(join(missingEnvRoot, "home"), { recursive: true });
+writeFileSync(
+  join(missingEnvRoot, "config", "kontrol", "config.json"),
+  JSON.stringify({ authMode: "tunnel", serviceComponents: [{ name: "tunnel", kind: "tunnel", command: ["tunnel-client", "run", "--profile", "p"] }] }),
+);
+const missingEnvRunner = `
+import { runServiceCommand } from "./src/service.js";
+const env = { ...process.env, HOME: ${JSON.stringify(join(missingEnvRoot, "home"))}, XDG_CONFIG_HOME: ${JSON.stringify(join(missingEnvRoot, "config"))}, XDG_DATA_HOME: ${JSON.stringify(join(missingEnvRoot, "data"))}, KONTROL_STATE_DIR: ${JSON.stringify(join(missingEnvRoot, "state"))}, KONTROL_TUNNEL_REVIEWER_SECRET: "fi-reviewer-secret-long-enough-123", KONTROL_POLICY_MODE: "allow" };
+const deps = { currentArtifactPath: () => ${JSON.stringify(join(root, "artifact"))}, requireSystemd: () => undefined,
+  systemctl: () => { throw new Error("injected daemon-reload failure"); }, waitForReady: async () => undefined };
+await runServiceCommand(["install"], env, deps);
+`;
+const missingEnvResult = spawnSync(process.execPath, ["--import", "tsx", "--eval", missingEnvRunner, "fi-noenv"], {
+  cwd: process.cwd(),
+  encoding: "utf8",
+  env: { ...isolatedEnv, HOME: join(missingEnvRoot, "home") },
+});
+assert.notEqual(missingEnvResult.status, 0, "install without environment file must fail");
+assert.match(
+  `${missingEnvResult.stderr ?? ""}\n${missingEnvResult.stdout ?? ""}`,
+  /Kontrol service environment file is missing/i,
+  "missing environment file must fail before daemon-reload",
+);
+console.log("F2-neg: missing environment file is rejected fail-closed");
 
 // Schema 119 migration on the disposable state (created by the failed
 // install's openDatabase path if any) or a fresh scratch DB.

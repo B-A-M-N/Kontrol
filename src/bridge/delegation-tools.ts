@@ -30,9 +30,10 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         workSessionId: z.string().optional().describe("Optional existing work session ID. If omitted, Kontrol creates one before dispatch so the agent can reuse it for submit_for_review correlation."),
         sessionId: z.string().optional().describe("Legacy alias for workSessionId."),
         agentName: z.string().optional().describe("Optional registered ACP agent name. Omit to prefer the platform-native registered harness, then any healthy role=agent ACP adapter."),
-        completionPolicy: z.enum(["agent_completion", "reviewer_approval_required", "webui_approval_required"]).optional().describe("Completion policy for newly-created work sessions. Defaults to reviewer_approval_required (webui_approval_required accepted as legacy alias)."),
+        completionPolicy: z.enum(["reviewer_approval_required", "webui_approval_required"]).optional().describe("Completion policy for newly-created work sessions. Ordinary coding delegation requires reviewer_approval_required (webui_approval_required accepted as legacy alias); agent_completion is rejected."),
         workflowMode: z.enum(["direct", "kontrol_enforced"]).optional().describe("Workflow enforcement mode. Defaults to kontrol_enforced when completionPolicy requires reviewer approval."),
         taskKind: z.enum(["implementation", "audit"]).optional().describe("Explicit reviewer-controlled work-session task classification ('implementation' or 'audit'). When omitted, Kontrol classifies from the task prompt heuristic."),
+        reportDepth: z.enum(["brief", "full"]).optional().describe("Requested report depth ('brief' or 'full'). Defaults to 'full' for audit and kontrol_enforced tasks."),
         review: z.object({
           transport: z.enum(["mcp_app", "native_cdp", "manual", "scheduled_pull", "mcp_events", "https_webhook", "email_relay"]).optional(),
           enrollmentId: z.string().min(1).optional(),
@@ -43,6 +44,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
           expectedConnectorIdentity: z.string().min(1).optional(),
           maxRounds: z.number().int().min(1).max(10).optional(),
           pinnedTargetId: z.string().min(1).optional(),
+          requiredActivationMode: z.enum(["direct_execution", "event_wake", "scheduled_pickup", "interactive", "notification_only"]).optional(),
         }).optional().describe("Optional closed-loop review transport contract. Supports native_cdp (automated WebUI browser), mcp_app (interactive current human conversation), external reviewer transports (scheduled_pull, mcp_events, https_webhook, email_relay with enrollmentId), or manual."),
         missionContract: supervisedMissionOptionsSchema.extend({
           objective: z.string(),
@@ -54,7 +56,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
       outputSchema: {
         runId: z.string().optional(),
         remoteRunId: z.string().optional(),
-        workSessionId: z.string(),
+        workSessionId: z.string().optional(),
         workspaceSessionId: z.string(),
         status: z.string(),
         output: z.string().optional(),
@@ -78,9 +80,15 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ task, dispatchIntent = "optional_assist", workspaceId, workspaceSessionId, workSessionId, sessionId, agentName, completionPolicy, workflowMode, taskKind, review, missionContract, clientMutationId, qualificationKind }) => {
+    async ({ task, dispatchIntent = "optional_assist", workspaceId, workspaceSessionId, workSessionId, sessionId, agentName, completionPolicy, workflowMode, taskKind, reportDepth, review, missionContract, clientMutationId, qualificationKind }) => {
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "submit_to_coding_agent");
+      }
+      if ((completionPolicy as string | undefined) === "agent_completion") {
+        return {
+          content: [{ type: "text" as const, text: "Ordinary delegated coding requires reviewer_approval_required; agent_completion is not permitted on submit_to_coding_agent." }],
+          isError: true,
+        };
       }
       const resolved = resolveDelegationContext(config, { workspaceId, workspaceSessionId, workSessionId, sessionId });
       if (resolved.error || !resolved.workspaceSessionId) {
@@ -96,8 +104,10 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         agentName,
         dispatchIntent,
         completionPolicy,
+        disallowAgentCompletion: true,
         workflowMode,
         taskKind,
+        reportDepth,
         review,
         mission: missionContract,
         clientMutationId,
@@ -107,7 +117,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         if (dispatchIntent === "optional_assist") {
           return {
             content: [{ type: "text" as const, text: result.text ?? result.reason ?? "No healthy agent available." }],
-            structuredContent: { status: "unavailable", retryable: false, fallback: "direct_workspace", reason: result.reason },
+            structuredContent: { status: "unavailable", workspaceSessionId: result.workspaceSessionId, retryable: false, fallback: "direct_workspace", reason: result.reason },
           };
         }
         return { content: [{ type: "text" as const, text: result.text ?? result.reason ?? "No healthy agent available." }], isError: true };

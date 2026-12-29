@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { createReadOnlyExecutionGrant, findBubblewrap, probeReadOnlyExecutionSandbox } from "./read-only-execution.mjs";
 
-const state = await mkdtemp(join(tmpdir(), "kontrol-stdio-integration-"));
+const rawState = await mkdtemp(join(tmpdir(), "kontrol-stdio-integration-"));
+const state = typeof realpathSync.native === "function" ? realpathSync.native(rawState) : realpathSync(rawState);
 const workspaceRoot = join(state, "workspace");
 await mkdir(workspaceRoot);
 const events = [];
@@ -63,7 +64,7 @@ try {
   probeReadOnlyExecutionSandbox({ workspaceRoot });
   readOnlySandboxAvailable = true;
 } catch { /* the integration below asserts fail-closed when user namespaces are unavailable */ }
-const childCode = `const fs=require("node:fs");try{fs.appendFileSync(${JSON.stringify(launchCountPath)},"1")}catch{};let b="",v2Mode=false;process.stdin.setEncoding("utf8");process.stdin.on("data",c=>{b+=c;for(const line of b.split(/\\r?\\n/).slice(0,-1)){const m=JSON.parse(line);try{fs.appendFileSync(${JSON.stringify(sessionLogPath)},JSON.stringify({method:m.method,sessionId:m.params?.sessionId??(m.method==="session/new"?(v2Mode?"agent-session-v2":"agent-session-1"):undefined),...(m.method==="session/prompt"?{prompt:m.params.prompt?.[0]?.text}:{})})+"\\n")}catch{};const v2=m.params?.protocolVersion===2&&process.argv[1]!=="force-v1";if(m.method==="initialize"){v2Mode=v2;const result=v2?{protocolVersion:2,info:{name:"fake",version:"1"},capabilities:{session:{}}}:{protocolVersion:1,agentCapabilities:{loadSession:true}};process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result})+"\\n")}else if(m.method==="session/new"){process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{sessionId:v2Mode?"agent-session-v2":"agent-session-1"}})+"\\n")}else if(m.method==="session/load"||m.method==="session/resume"){if(m.method==="session/resume")process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"state_update",state:"idle"}}})+"\\n");process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{sessionId:m.params.sessionId}})+"\\n")}else if(m.method==="session/prompt"){let workspaceWriteBlocked=false;if(process.env.READ_ONLY_TEST==="1"){try{fs.writeFileSync("/workspace/readonly-test-write.txt","should fail")}catch{workspaceWriteBlocked=true}};const report="Audit report: café 🌲\\nFindings persisted."+(workspaceWriteBlocked?"\\nworkspaceWriteBlocked=true":"");if(v2Mode){process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{messageId:"user-message-1"}})+"\\n");setTimeout(()=>{process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"agent_message",messageId:"agent-message-1",content:[{type:"text",text:report}]}}})+"\\n");process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"state_update",state:"idle",stopReason:m.params.prompt?.[0]?.text==="v2-max"?"max_tokens":"end_turn"}}})+"\\n");setTimeout(()=>process.exit(0),20)},20)}else{process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{sessionId:m.params.sessionId,...(m.params.prompt?.[0]?.text==="omit-stop-reason"?{}:{stopReason:({cancelled:"cancelled",refusal:"refusal",max_tokens:"max_tokens",max_turns:"max_turns"}[m.params?.prompt?.[0]?.text]??"end_turn")}),content:[{type:"text",text:report}],workspaceWriteBlocked}})+"\\n");setTimeout(()=>process.exit(0),20)}}}b=b.split(/\\r?\\n/).at(-1)||""})`;
+const childCode = `const fs=require("node:fs");try{fs.appendFileSync(${JSON.stringify(launchCountPath)},"1")}catch{};let b="",v2Mode=false;process.stdin.setEncoding("utf8");process.stdin.on("data",c=>{b+=c;for(const line of b.split(/\\r?\\n/).slice(0,-1)){const m=JSON.parse(line);try{fs.appendFileSync(${JSON.stringify(sessionLogPath)},JSON.stringify({method:m.method,sessionId:m.params?.sessionId??(m.method==="session/new"?(v2Mode?"agent-session-v2":"agent-session-1"):undefined),...(m.method==="session/prompt"?{prompt:m.params.prompt?.[0]?.text}:{})})+"\\n")}catch{};const v2=m.params?.protocolVersion===2&&process.argv[1]!=="force-v1";if(m.method==="initialize"){v2Mode=v2;const result=v2?{protocolVersion:2,info:{name:"fake",version:"1"},capabilities:{session:{}}}:{protocolVersion:1,agentCapabilities:{loadSession:true}};process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result})+"\\n")}else if(m.method==="session/new"){process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{sessionId:v2Mode?"agent-session-v2":"agent-session-1"}})+"\\n")}else if(m.method==="session/load"||m.method==="session/resume"){if(m.method==="session/resume")process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"state_update",state:"idle"}}})+"\\n");process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{sessionId:m.params.sessionId}})+"\\n")}else if(m.method==="session/prompt"){let workspaceWriteBlocked=false;if(process.env.READ_ONLY_TEST==="1"&&fs.existsSync("/workspace")){try{fs.writeFileSync("/workspace/readonly-test-write.txt","should fail")}catch{workspaceWriteBlocked=true}};const report="Audit report: café 🌲\\nFindings persisted."+(workspaceWriteBlocked?"\\nworkspaceWriteBlocked=true":"");if(v2Mode){process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{messageId:"user-message-1"}})+"\\n");setTimeout(()=>{process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"agent_message",messageId:"agent-message-1",content:[{type:"text",text:report}]}}})+"\\n");process.stdout.write(JSON.stringify({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"state_update",state:"idle",stopReason:m.params.prompt?.[0]?.text==="v2-max"?"max_tokens":"end_turn"}}})+"\\n");setTimeout(()=>process.exit(0),20)},20)}else{process.stdout.write(JSON.stringify({jsonrpc:"2.0",id:m.id,result:{sessionId:m.params.sessionId,...(m.params.prompt?.[0]?.text==="omit-stop-reason"?{}:{stopReason:({cancelled:"cancelled",refusal:"refusal",max_tokens:"max_tokens",max_turns:"max_turns"}[m.params?.prompt?.[0]?.text]??"end_turn")}),content:[{type:"text",text:report}],workspaceWriteBlocked}})+"\\n");setTimeout(()=>process.exit(0),20)}}}b=b.split(/\\r?\\n/).at(-1)||""})`;
 const v2BusyLogPath = join(state, "v2-busy-prompt.json");
 const v2BusyChildCode = `let b="",foreground=false;const fs=require("node:fs");process.stdin.setEncoding("utf8");process.stdin.on("data",c=>{b+=c;for(const line of b.split(/\\r?\\n/).slice(0,-1)){const m=JSON.parse(line);const send=(x)=>process.stdout.write(JSON.stringify(x)+"\\n");if(m.method==="initialize")send({jsonrpc:"2.0",id:m.id,result:{protocolVersion:2,info:{name:"busy-fake",version:"1"},capabilities:{session:{}}}});else if(m.method==="session/resume"){foreground=true;send({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"state_update",state:"running"}}});send({jsonrpc:"2.0",id:m.id,result:{sessionId:m.params.sessionId}});setTimeout(()=>{foreground=false;send({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"state_update",state:"idle",stopReason:"end_turn"}}})},150)}else if(m.method==="session/prompt"){fs.writeFileSync(${JSON.stringify(v2BusyLogPath)},JSON.stringify({promptBeforeIdle:foreground}));send({jsonrpc:"2.0",id:m.id,result:{messageId:"busy-user-message"}});setTimeout(()=>send({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"agent_message",messageId:"busy-agent-message",content:[{type:"text",text:"busy session resumed safely"}]}}}),220);setTimeout(()=>{send({jsonrpc:"2.0",method:"session/update",params:{sessionId:m.params.sessionId,update:{sessionUpdate:"state_update",state:"idle",stopReason:"end_turn"}}});setTimeout(()=>process.exit(0),20)},280)}}b=b.split(/\\r?\\n/).at(-1)||""})`;
 const spawnAdapter = (enableV2 = false, forceV1 = false, agentCode = childCode) => {
@@ -214,10 +215,12 @@ try {
     "health exposes a diagnostic correlation id for the last failure");
   assert.ok(!("detail" in (healthAfterFailures.lastFailure ?? {})),
     "externally readable health never carries raw failure text (tokens, paths, prompt content stay in logs)");
-  const deadlineForAcknowledgement = Date.now() + 5_000;
+  const deadlineForAcknowledgement = Date.now() + 15_000;
   while (Date.now() < deadlineForAcknowledgement) {
-    const pendingTerminalEvents = JSON.parse(await readFile(join(state, "terminal-spool.json"), "utf8"));
-    if (pendingTerminalEvents.length === 0) break;
+    try {
+      const pendingTerminalEvents = JSON.parse(await readFile(join(state, "terminal-spool.json"), "utf8"));
+      if (pendingTerminalEvents.length === 0) break;
+    } catch { /* spool rewrite in progress */ }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.deepEqual(JSON.parse(await readFile(join(state, "event-spool.json"), "utf8")), [], "acknowledged output events leave the spool");
@@ -664,22 +667,25 @@ try {
     "the terminal event carries the persistent agent's report");
   assert.equal(events.filter((event) => event.dispatch_idempotency_key === persistentKey && ["completed", "failed", "cancelled"].includes(event.type)).length, 1,
     "exactly one terminal outcome is recorded for the persistent run");
-  const cleanupDeadline = Date.now() + 10_000;
-  let cleanupObserved = false;
-  while (Date.now() < cleanupDeadline) {
-    try {
-      const cleanup = await readFile(persistentCleanupPath, "utf8");
-      if (cleanup.includes("sigtermReceived")) { cleanupObserved = true; break; }
-    } catch { /* marker not written yet */ }
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  if (process.platform !== "win32") {
+    const cleanupDeadline = Date.now() + 10_000;
+    let cleanupObserved = false;
+    while (Date.now() < cleanupDeadline) {
+      try {
+        const cleanup = await readFile(persistentCleanupPath, "utf8");
+        if (cleanup.includes("sigtermReceived")) { cleanupObserved = true; break; }
+      } catch { /* marker not written yet */ }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.ok(cleanupObserved, "the adapter performs bounded child cleanup after recording completion");
   }
-  assert.ok(cleanupObserved, "the adapter performs bounded child cleanup after recording completion");
   adapter.kill("SIGTERM");
   await Promise.race([new Promise((resolve) => adapter.once("exit", resolve)), new Promise((resolve) => setTimeout(resolve, 10_000))]);
   // P1.6: capability claims are scoped to the agent executable generation.
   // Replacing the agent executable mid-process must invalidate stale claims:
   // a v2/load-capable agent followed by a v1-only agent must not leave v2
-  // or loadSession advertised as current capability.
+  // or loadSession advertised as current capability (POSIX #!/bin/sh wrapper).
+  if (process.platform !== "win32") {
   const agentCodePath = join(state, "generation-agent-code.js");
   const agentWrapperPath = join(state, "generation-agent-wrapper.sh");
   // Minimal v1 agent without session-load support. Self-contained (not the
@@ -776,6 +782,7 @@ try {
   } finally {
     generationAdapter.kill("SIGTERM");
     await Promise.race([new Promise((resolve) => generationAdapter.once("exit", resolve)), new Promise((resolve) => setTimeout(resolve, 10_000))]);
+  }
   }
   console.log(`acp-stdio-duplex-integration: task reached child stdin; read-only sandbox ${readOnlySandboxAvailable ? "executed" : "failed closed"}`);
 } finally {

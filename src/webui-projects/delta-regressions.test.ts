@@ -13,7 +13,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../db/client.js";
@@ -104,9 +104,11 @@ try {
     assert.equal(childEnv.KONTROL_DIAGNOSTICS_SECRET, undefined);
 
     // #9: buildWebUiTunnelChildEnv fails closed on 0644 and symlinked auth.json
-    chmodSync(setupRes.authPath, 0o644);
-    assert.throws(() => buildWebUiTunnelChildEnv({ KONTROL_CONFIG_DIR: cfgDir }), /0600|permissive/i);
-    chmodSync(setupRes.authPath, 0o600);
+    if (process.platform !== "win32") {
+      chmodSync(setupRes.authPath, 0o644);
+      assert.throws(() => buildWebUiTunnelChildEnv({ KONTROL_CONFIG_DIR: cfgDir }), /0600|permissive/i);
+      chmodSync(setupRes.authPath, 0o600);
+    }
 
     const symCfgDir = join(root, "sym-cfg");
     mkdirSync(symCfgDir, { recursive: true });
@@ -148,15 +150,17 @@ try {
     );
 
     // #12: scripts/kontrol-tunnel.sh --authority webui rejects permissive 0644 auth.json
-    const dotEnv = join(root, "tunnel.env");
-    writeFileSync(dotEnv, "KONTROL_AUTH_MODE=tunnel\n");
-    chmodSync(setupRes.authPath, 0o644);
-    assert.throws(() => execFileSync("bash", ["scripts/kontrol-tunnel.sh", "--authority", "webui", "--print-effective-args"], {
-      cwd: process.cwd(),
-      env: { ...process.env, KONTROL_ENV_FILE: dotEnv, KONTROL_CONFIG_DIR: cfgDir, KONTROL_WEBUI_REVIEWER_SECRET: "" },
-      stdio: "pipe",
-    }), "kontrol-tunnel.sh must reject 0644 auth.json");
-    chmodSync(setupRes.authPath, 0o600);
+    if (process.platform !== "win32") {
+      const dotEnv = join(root, "tunnel.env");
+      writeFileSync(dotEnv, "KONTROL_AUTH_MODE=tunnel\n");
+      chmodSync(setupRes.authPath, 0o644);
+      assert.throws(() => execFileSync("bash", ["scripts/kontrol-tunnel.sh", "--authority", "webui", "--print-effective-args"], {
+        cwd: process.cwd(),
+        env: { ...process.env, KONTROL_ENV_FILE: dotEnv, KONTROL_CONFIG_DIR: cfgDir, KONTROL_WEBUI_REVIEWER_SECRET: "" },
+        stdio: "pipe",
+      }), "kontrol-tunnel.sh must reject 0644 auth.json");
+      chmodSync(setupRes.authPath, 0o600);
+    }
 
     // #28: kontrol webui enable refuses without --force-offline and requires authority='webui'
     await assert.rejects(async () => await runWebUiEnable({ KONTROL_CONFIG_DIR: cfgDir }), /force-offline/i);
@@ -170,9 +174,10 @@ try {
   // =========================================================================
   {
     const stateDir = join(root, "db-state");
-    const repoDir = join(root, "repo");
+    const rawRepoDir = join(root, "repo");
     mkdirSync(stateDir, { recursive: true });
-    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(rawRepoDir, { recursive: true });
+    const repoDir = typeof realpathSync.native === "function" ? realpathSync.native(rawRepoDir) : realpathSync(rawRepoDir);
     const db = openDatabase(stateDir);
     const now = new Date().toISOString();
     const projectId = "project_delta001";
@@ -349,7 +354,7 @@ try {
     })!;
 
     // Set up work session + routes + threads
-    const deltaCfg = loadConfig({ KONTROL_ALLOWED_ROOTS: root, KONTROL_STATE_DIR: stateDir, KONTROL_AUTH_MODE: "tunnel", KONTROL_POLICY_MODE: "allow" });
+    const deltaCfg = loadConfig({ KONTROL_ALLOWED_ROOTS: repoDir, KONTROL_STATE_DIR: stateDir, KONTROL_AUTH_MODE: "tunnel", KONTROL_POLICY_MODE: "allow" });
     const workspaces = new WorkspaceRegistry(deltaCfg, createWorkspaceStore(db));
     const ws = await workspaces.openWorkspace(repoDir);
     const workSessions = createWorkSessionManager(db);

@@ -44,7 +44,7 @@ assert.match(cliSource, /clientMutationId = mutationId\.clientMutationId[\s\S]*g
   "managed PTY submissions reuse pending identities or create one automatically");
 assert.match(cliSource, /prior PTY review submission has an unresolved response/,
   "an explicit new identity cannot bypass an unresolved automatic submission");
-assert.match(cliSource, /clientMutationId,\n\s*\},/,
+assert.match(cliSource, /clientMutationId,\r?\n\s*\},/,
   "every managed PTY review submission carries an idempotency identity");
 assert.match(cliSource, /getOrCreatePtyReviewMutationId\(mutationIntentPath\)/,
   "managed PTY submissions persist a retry identity before contacting MCP");
@@ -60,8 +60,10 @@ try {
     "a retry after losing the CLI response reuses its pending submission identity");
   assert.equal(readPtyReviewMutationIntent(intentPath), firstIntent,
     "pending submission identity can be checked before honoring an explicit override");
-  assert.equal(statSync(intentPath).mode & 0o077, 0,
-    "the persisted PTY retry identity is private to the agent process owner");
+  if (process.platform !== "win32") {
+    assert.equal(statSync(intentPath).mode & 0o077, 0,
+      "the persisted PTY retry identity is private to the agent process owner");
+  }
   completePtyReviewMutationId(intentPath, firstIntent);
   assert.equal(readPtyReviewMutationIntent(intentPath), undefined,
     "a confirmed receipt clears the pending identity");
@@ -636,12 +638,12 @@ for (const flag of ["-v", "--version"]) {
   assert.doesNotMatch(cliSource, new RegExp("[\\'\"\u0060]tailscale[\\'\"\u0060]"), "cli.ts must never pass the tailscale binary name to a spawn/exec call");
 
   const runIngress = (subcommand: "inspect" | "plan", envOverrides: Record<string, string | undefined>) =>
-    spawnSync("npx", ["tsx", "src/cli.ts", "ingress", subcommand], {
+    spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", "ingress", subcommand], {
       cwd: repositoryRoot,
       encoding: "utf8",
       env: {
         ...ambientEnv,
-        KONTROL_CONFIG_DIR: "/tmp/kontrol-cli-ingress-test",
+        KONTROL_CONFIG_DIR: join(tmpdir(), "kontrol-cli-ingress-test"),
         KONTROL_OAUTH_OWNER_TOKEN: "cli-ingress-owner-token-that-is-long-enough",
         KONTROL_ALLOWED_ROOTS: process.cwd(),
         ...envOverrides,

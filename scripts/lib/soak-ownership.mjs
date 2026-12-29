@@ -12,7 +12,8 @@
 // server failure.
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { hostname } from "node:os";
 import { dirname } from "node:path";
 
 export const SOAK_OWNER_SCHEMA_VERSION = 1;
@@ -34,78 +35,194 @@ export function defaultLockPathForReport(reportPath) {
  * eliminating stale-lock unlink races and partial-write lock corruption.
  * If the holder is SIGKILLed at any point, the OS immediately closes the FD
  * and releases LOCK_EX atomically.
+ *
+ * Production Linux soak and qualification paths MUST use this provider and
+ * never silently fall back to a weaker user-space lock.
  */
-export async function withSoakLock(lockPath, fn, { timeoutSeconds = 10 } = {}) {
-  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const child = spawn("flock", [
-    "-x",
-    "-w",
-    String(timeoutSeconds),
-    lockPath,
-    "/bin/sh",
-    "-c",
-    "printf 'LOCKED\\n'; read _ || true",
-  ], { stdio: ["pipe", "pipe", "pipe"] });
+export function createLinuxFlockLockProvider() {
+  return {
+    kind: "linux-kernel-flock",
+    async withLock(lockPath, fn, { timeoutSeconds = 10 } = {}) {
+      mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+      const child = spawn("flock", [
+        "-x",
+        "-w",
+        String(timeoutSeconds),
+        lockPath,
+        "/bin/sh",
+        "-c",
+        "printf 'LOCKED\\n'; read _ || true",
+      ], { stdio: ["pipe", "pipe", "pipe"] });
 
-  let acquired = false;
-  try {
-    await new Promise((resolvePromise, rejectPromise) => {
-      let stdoutBuf = "";
-      let stderrBuf = "";
-      child.stdout.setEncoding("utf8");
-      child.stderr.setEncoding("utf8");
-      const onData = (chunk) => {
-        stdoutBuf += chunk;
-        if (stdoutBuf.includes("LOCKED")) {
-          cleanup();
-          acquired = true;
-          resolvePromise();
-        }
-      };
-      const onErrData = (chunk) => {
-        stderrBuf += chunk;
-      };
-      const onError = (err) => {
-        cleanup();
-        rejectPromise(new Error(`flock spawn failed for ${lockPath}: ${err.message}`));
-      };
-      const onExit = (code, signal) => {
-        cleanup();
-        rejectPromise(new Error(
-          `flock failed to acquire ${lockPath} within ${timeoutSeconds}s (code=${code}, signal=${signal}): ${stderrBuf.trim()}`,
-        ));
-      };
-      const cleanup = () => {
-        child.stdout.off("data", onData);
-        child.stderr.off("data", onErrData);
-        child.off("error", onError);
-        child.off("exit", onExit);
-      };
-      child.stdout.on("data", onData);
-      child.stderr.on("data", onErrData);
-      child.once("error", onError);
-      child.once("exit", onExit);
-    });
-    return await fn();
-  } finally {
-    if (acquired) {
-      await new Promise((resolvePromise) => {
-        const done = () => resolvePromise();
-        if (child.exitCode !== null || child.signalCode !== null) {
-          resolvePromise();
-          return;
-        }
-        child.once("exit", done);
-        try { child.stdin.end("\n"); } catch { /* ignore */ }
-        setTimeout(() => {
+      let acquired = false;
+      try {
+        await new Promise((resolvePromise, rejectPromise) => {
+          let stdoutBuf = "";
+          let stderrBuf = "";
+          child.stdout.setEncoding("utf8");
+          child.stderr.setEncoding("utf8");
+          const onData = (chunk) => {
+            stdoutBuf += chunk;
+            if (stdoutBuf.includes("LOCKED")) {
+              cleanup();
+              acquired = true;
+              resolvePromise();
+            }
+          };
+          const onErrData = (chunk) => {
+            stderrBuf += chunk;
+          };
+          const onError = (err) => {
+            cleanup();
+            rejectPromise(new Error(`flock spawn failed for ${lockPath}: ${err.message}`));
+          };
+          const onExit = (code, signal) => {
+            cleanup();
+            rejectPromise(new Error(
+              `flock failed to acquire ${lockPath} within ${timeoutSeconds}s (code=${code}, signal=${signal}): ${stderrBuf.trim()}`,
+            ));
+          };
+          const cleanup = () => {
+            child.stdout.off("data", onData);
+            child.stderr.off("data", onErrData);
+            child.off("error", onError);
+            child.off("exit", onExit);
+          };
+          child.stdout.on("data", onData);
+          child.stderr.on("data", onErrData);
+          child.once("error", onError);
+          child.once("exit", onExit);
+        });
+        return await fn();
+      } finally {
+        if (acquired) {
+          await new Promise((resolvePromise) => {
+            const done = () => resolvePromise();
+            if (child.exitCode !== null || child.signalCode !== null) {
+              resolvePromise();
+              return;
+            }
+            child.once("exit", done);
+            try { child.stdin.end("\n"); } catch { /* ignore */ }
+            setTimeout(() => {
+              try { child.kill("SIGKILL"); } catch { /* ignore */ }
+              resolvePromise();
+            }, 1_000).unref?.();
+          });
+        } else if (child.exitCode === null && child.signalCode === null) {
           try { child.kill("SIGKILL"); } catch { /* ignore */ }
-          resolvePromise();
-        }, 1_000).unref?.();
-      });
-    } else if (child.exitCode === null && child.signalCode === null) {
-      try { child.kill("SIGKILL"); } catch { /* ignore */ }
-    }
+        }
+      }
+    },
+  };
+}
+
+/**
+ * Portable exclusive lock provider for non-Linux smoke/test environments
+ * (macOS, Windows) where util-linux `flock` is unavailable. Uses O_CREAT|O_EXCL
+ * atomic file creation with owner-identity metadata, bounded contention wait,
+ * and safe stale-owner recovery. Never selected by default on Linux.
+ */
+export function createPortableExclusiveLockProvider(providerDeps = {}) {
+  return {
+    kind: "portable-exclusive-file",
+    async withLock(lockPath, fn, { timeoutSeconds = 10, deps = {} } = {}) {
+      const effectiveDeps = { ...providerDeps, ...deps };
+      mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+      const lockId = randomUUID();
+      const deadline = Date.now() + Math.max(0, timeoutSeconds) * 1000;
+      const bootId = effectiveDeps.currentBootId ?? getHostBootId(effectiveDeps.readFile, effectiveDeps.platform);
+      const processStartToken = effectiveDeps.getProcessStartToken
+        ? effectiveDeps.getProcessStartToken(process.pid)
+        : getProcessStartToken(process.pid, effectiveDeps.readFile, effectiveDeps.platform, effectiveDeps.kill);
+      const payload = JSON.stringify({
+        lockId,
+        pid: process.pid,
+        processStartToken,
+        bootId,
+        acquiredAt: new Date().toISOString(),
+      }) + "\n";
+
+      let acquired = false;
+      while (!acquired) {
+        try {
+          const fd = openSync(lockPath, "wx", 0o600);
+          try {
+            writeSync(fd, payload, null, "utf8");
+          } finally {
+            closeSync(fd);
+          }
+          acquired = true;
+          break;
+        } catch (error) {
+          if (error?.code !== "EEXIST") {
+            throw new Error(`portable soak lock failed for ${lockPath}: ${error?.message ?? error}`);
+          }
+        }
+
+        // Check whether the existing lock holder is stale and safe to reclaim.
+        const existing = readJsonSafe(lockPath);
+        let reclaimable = false;
+        if (existing.exists && existing.valid && existing.value && typeof existing.value === "object") {
+          const liveness = inspectOwnerLiveness(existing.value, effectiveDeps);
+          if (!liveness.alive) {
+            reclaimable = true;
+          }
+        } else if (existing.exists && !existing.valid) {
+          // Only reclaim an unreadable/partial lock file after a brief grace
+          // window so we don't race a concurrent holder mid-write.
+          try {
+            const st = statSync(lockPath);
+            if (Date.now() - st.mtimeMs >= 250) {
+              reclaimable = true;
+            }
+          } catch {
+            // File vanished between checks; retry acquisition.
+          }
+        }
+
+        if (reclaimable) {
+          const stalePath = `${lockPath}.stale-${process.pid}-${randomUUID()}`;
+          try {
+            renameSync(lockPath, stalePath);
+            try { unlinkSync(stalePath); } catch { /* best-effort cleanup */ }
+            continue;
+          } catch {
+            // Another contender reclaimed or released it first; retry.
+          }
+        }
+
+        if (Date.now() >= deadline) {
+          throw new Error(`portable soak lock timed out acquiring ${lockPath} within ${timeoutSeconds}s`);
+        }
+        await new Promise((r) => setTimeout(r, 15 + Math.floor(Math.random() * 20)));
+      }
+
+      try {
+        return await fn();
+      } finally {
+        const current = readJsonSafe(lockPath);
+        if (current.valid && current.value?.lockId === lockId) {
+          try { unlinkSync(lockPath); } catch { /* already gone */ }
+        }
+      }
+    },
+  };
+}
+
+export function resolveDefaultSoakLockProvider({ platform = process.platform, lockProvider } = {}) {
+  if (lockProvider && typeof lockProvider.withLock === "function") {
+    return lockProvider;
   }
+  if (platform === "linux") {
+    return createLinuxFlockLockProvider();
+  }
+  return createPortableExclusiveLockProvider({ platform });
+}
+
+export async function withSoakLock(lockPath, fn, { timeoutSeconds = 10, lockProvider, platform = process.platform, deps = {} } = {}) {
+  const provider = resolveDefaultSoakLockProvider({ platform, lockProvider: lockProvider ?? deps.lockProvider });
+  return await provider.withLock(lockPath, fn, { timeoutSeconds, deps });
 }
 
 /**
@@ -129,7 +246,7 @@ export async function acquireSoakOwnership({
     }
     atomicWriteJson(leasePath, lease);
     return lease;
-  });
+  }, { lockProvider: deps.lockProvider, platform: deps.platform, deps });
 }
 
 /**
@@ -142,7 +259,7 @@ export async function writeOwnedSoakCheckpoint({
   runId,
   report,
   lease,
-} = {}) {
+} = {}, deps = {}) {
   return await withSoakLock(lockPath, () => {
     const currentRead = readJsonSafe(leasePath);
     if (!currentRead.valid || !currentRead.value) {
@@ -160,10 +277,13 @@ export async function writeOwnedSoakCheckpoint({
     }
     atomicWriteJson(reportPath, report);
     atomicWriteJson(leasePath, lease);
-  });
+  }, { lockProvider: deps.lockProvider, platform: deps.platform, deps });
 }
 
-export function getHostBootId(readFile = readFileSync) {
+export function getHostBootId(readFile = readFileSync, platform = process.platform) {
+  if (platform !== "linux") {
+    return `non-linux:${hostname()}`;
+  }
   try {
     return readFile("/proc/sys/kernel/random/boot_id", "utf8").trim();
   } catch {
@@ -171,8 +291,11 @@ export function getHostBootId(readFile = readFileSync) {
   }
 }
 
-export function getProcessStartToken(pid, readFile = readFileSync) {
+export function getProcessStartToken(pid, readFile = readFileSync, platform = process.platform, killFn = process.kill) {
   if (!Number.isInteger(pid) || pid < 2) return null;
+  if (platform !== "linux") {
+    return isPidPresent(pid, killFn) ? `non-linux-pid:${pid}` : null;
+  }
   try {
     const stat = readFile(`/proc/${pid}/stat`, "utf8");
     const closingParen = stat.lastIndexOf(")");
@@ -197,12 +320,14 @@ export function isPidPresent(pid, killFn = process.kill) {
 /**
  * Evaluate whether the process recorded in `lease` is still the exact same
  * live process. Checks host boot ID, PID existence, and /proc/<pid>/stat
- * start token so host reboots and PID reuse never spoof liveness.
+ * start token on Linux (or platform-appropriate process identity off Linux)
+ * so host reboots and PID reuse never spoof liveness.
  */
 export function inspectOwnerLiveness(lease, deps = {}) {
   const readFile = deps.readFile ?? readFileSync;
   const killFn = deps.kill ?? process.kill;
-  const currentBootId = deps.currentBootId ?? getHostBootId(readFile);
+  const platform = deps.platform ?? process.platform;
+  const currentBootId = deps.currentBootId ?? getHostBootId(readFile, platform);
 
   if (!lease || typeof lease !== "object") {
     return { alive: false, reason: "missing_lease", bootIdChanged: false, pidReused: false };
@@ -215,7 +340,7 @@ export function inspectOwnerLiveness(lease, deps = {}) {
   }
   const currentStartToken = deps.getProcessStartToken
     ? deps.getProcessStartToken(lease.pid)
-    : getProcessStartToken(lease.pid, readFile);
+    : getProcessStartToken(lease.pid, readFile, platform, killFn);
   if (!lease.processStartToken || !currentStartToken || currentStartToken !== lease.processStartToken) {
     return { alive: false, reason: "pid_reused", bootIdChanged: false, pidReused: true };
   }
@@ -260,10 +385,12 @@ export function createSoakOwnerLease({
   env = process.env,
 } = {}, deps = {}) {
   const readFile = deps.readFile ?? readFileSync;
-  const bootId = deps.currentBootId ?? getHostBootId(readFile);
+  const platform = deps.platform ?? process.platform;
+  const killFn = deps.kill ?? process.kill;
+  const bootId = deps.currentBootId ?? getHostBootId(readFile, platform);
   const processStartToken = deps.getProcessStartToken
     ? deps.getProcessStartToken(pid)
-    : getProcessStartToken(pid, readFile);
+    : getProcessStartToken(pid, readFile, platform, killFn);
   const systemdUnit = env.KONTROL_SOAK_SYSTEMD_UNIT || undefined;
   const invocationId = env.INVOCATION_ID || undefined;
   return {
@@ -359,7 +486,7 @@ export async function reconcileSoakOwnership({
       };
     }
     return { done: false, targetUrl: report?.targetUrl ?? lease?.targetUrl };
-  });
+  }, { lockProvider: deps.lockProvider, platform: deps.platform, deps });
 
   if (preCheck.done) return preCheck.result;
 
@@ -491,5 +618,5 @@ export async function reconcileSoakOwnership({
       reason: terminationReason,
       terminationDiagnostics,
     };
-  });
+  }, { lockProvider: deps.lockProvider, platform: deps.platform, deps });
 }

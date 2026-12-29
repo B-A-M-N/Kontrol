@@ -11,7 +11,7 @@ import type { WorkSession, WorkSessionSubmission } from "../work-sessions/types.
 import { cancelRemoteRun, selectHealthyAgent } from "../acp-gateway.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
 import { registerMutationAppTool } from "./app-tool.js";
-import { assertWorkerSessionBinding, forbidden, isReviewer, liveConnectionIdentity, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, reviewClaimContextId, reviewerAuthorityDenial, workspaceAppModelAndAppMeta } from "./shared.js";
+import { assertWorkerSessionBinding, buildWorkSessionTaskContract, forbidden, isReviewer, liveConnectionIdentity, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, reviewClaimContextId, reviewerAuthorityDenial, workspaceAppModelAndAppMeta } from "./shared.js";
 import { resolveReviewerAuthority, reviewerAuthorityErrorText } from "../mcp/reviewer-authority.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
@@ -19,7 +19,8 @@ import { createWorkSessionHandoffService } from "../work-session-handoff/service
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { evaluateWorkSessionAuditCompletion } from "../mission/audit-completeness.js";
+import { evaluateWorkSessionAuditCompletion, resolveSubmissionProducerRun } from "../mission/audit-completeness.js";
+import { readBoundDirectAuditReport } from "../mission/direct-audit-receipt.js";
 import { resolveWorkerExecutionIdentity } from "../review-thread/worker-execution-identity.js";
 import { evaluateOperationalQualification } from "../qualification/operational-status.js";
 import { resolveQualificationContext } from "../qualification/qualification-context.js";
@@ -107,22 +108,56 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier from open_workspace."),
         title: z.string().optional().describe("Optional title for this session."),
+        task: z.string().optional().describe("Optional task description used to initialize the durable task/reporting contract."),
+        reportDepth: z.enum(["brief", "full"]).optional().describe("Optional requested report depth ('brief' or 'full')."),
         completionPolicy: z.enum(["agent_completion", "reviewer_approval_required", "webui_approval_required"]).optional().describe("Completion policy. Use reviewer_approval_required for reviewer-gated work (webui_approval_required is accepted as a legacy alias)."),
+        workerIdentity: z.object({
+          harness: z.string().trim().min(1).max(120),
+          provider: z.string().trim().min(1).max(120).optional(),
+          model: z.string().trim().min(1).max(200),
+          agentId: z.string().trim().min(1).max(160).optional(),
+        }).optional().describe("Optional client-declared worker harness/provider/model for externally initiated coding sessions."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
-      outputSchema: { sessionId: z.string(), status: z.string() },
+      outputSchema: { sessionId: z.string(), status: z.string(), completionPolicy: z.string(), workflowMode: z.string() },
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false },
     },
     config,
-    async ({ workspaceId, title, completionPolicy }) => {
+    async ({ workspaceId, title, task, reportDepth, completionPolicy, workerIdentity }) => {
       try {
         config.workspaces.getWorkspace(workspaceId);
-        const session = config.workSessions.create({ workspaceSessionId: workspaceId, submittedBy: "cli", title, completionPolicy, ownerContextId: liveOwnerContextId(config) ?? config.principalId, principalId: livePrincipalId(config) });
+        const taskContract = (task || reportDepth)
+          ? buildWorkSessionTaskContract(task ?? title ?? "", { reportDepth })
+          : undefined;
+        const session = config.workSessions.create({
+          workspaceSessionId: workspaceId,
+          submittedBy: "cli",
+          title,
+          completionPolicy,
+          ownerContextId: liveOwnerContextId(config) ?? config.principalId,
+          principalId: livePrincipalId(config),
+          ...(taskContract ? { taskKind: taskContract.taskKind, taskContract } : {}),
+        });
+        if (workerIdentity) {
+          config.workSessions.bindInitialExecutionAffinity?.({
+            workSessionId: session.id,
+            identity: {
+              agentId: workerIdentity.agentId?.trim() || `client:${workerIdentity.harness.trim()}`,
+              adapter: workerIdentity.harness.trim(),
+              adapterGeneration: "client_declared",
+              provider: workerIdentity.provider?.trim() || "client_declared",
+              model: workerIdentity.model.trim(),
+            },
+            sourceRunId: `client:${session.id}`,
+            sourceAttemptNumber: 1,
+            sourceDispatchIdempotencyKey: `client:${session.id}:initial`,
+          });
+        }
         config.workspaces.setActiveSession(workspaceId, session.id, liveConnectionIdentity(config).mcpSessionId);
         return {
-          content: [{ type: "text" as const, text: `Session ${session.id} active. Tool calls will be logged. Use submit_for_review when ready.` }],
-          structuredContent: { sessionId: session.id, status: "in_progress" },
+          content: [{ type: "text" as const, text: `Session ${session.id} active. Tool calls will be logged. ${session.completionPolicy === "agent_completion" ? "This session does not require reviewer approval." : "Use submit_for_review when ready."}` }],
+          structuredContent: { sessionId: session.id, status: "in_progress", completionPolicy: session.completionPolicy, workflowMode: session.workflowMode },
         };
       } catch (error) {
         return { content: [{ type: "text" as const, text: error instanceof Error ? error.message : "Failed" }], isError: true };
@@ -249,6 +284,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
         status: z.string(),
         title: z.string().optional(),
         submittedBy: z.string(),
+        completionPolicy: z.enum(["agent_completion", "reviewer_approval_required", "webui_approval_required"]),
         runId: z.string().optional(),
         lastHeartbeatAt: z.string().optional(),
         execution: z.object({
@@ -565,6 +601,7 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
           status: session.status,
           title: session.title,
           submittedBy: session.submittedBy,
+          completionPolicy: session.completionPolicy,
           runId: run?.runId,
           lastHeartbeatAt: run?.lastHeartbeatAt ?? undefined,
           // Trusted attempt-pinned execution metadata only. Never derived from
@@ -711,24 +748,30 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
                   : undefined;
               })()
             : undefined,
-          auditCompleteness: (session.taskKind === "audit" || session.taskContract?.requireCompleteReport || (session.auditCoverage?.length ?? 0) > 0)
+          auditCompleteness: (session.taskKind === "audit" || session.taskContract?.requireCompleteReport || session.taskContract?.reportDepth === "full" || (session.auditCoverage?.length ?? 0) > 0)
             ? (() => {
                 const missionPacket = hasMission ? config.missionLedger?.getPacket(sessionId) : undefined;
                 const missionReceipt = hasMission ? config.missionLedger?.getResultReceipt(sessionId) : undefined;
+                const directReportEvent = readBoundDirectAuditReport(config.eventStore, latestSubmission);
+                const producer = resolveSubmissionProducerRun(config.agentRegistry, sessionId, latestSubmission);
                 const result = evaluateWorkSessionAuditCompletion({
                   session,
-                  run,
+                  run: producer.run,
+                  producerMismatchReason: producer.mismatchReason,
                   latestSubmission,
-                  observedToolEvents: config.workSessions.getAllToolEvents(sessionId),
+                  observedToolEvents: config.workSessions.getSuccessfulInspectionEvents?.(sessionId)
+                    ?? config.workSessions.getAllToolEvents(sessionId),
+                  executionToolEvents: config.workSessions.getExecutionToolEvents?.(sessionId),
                   criterionStates: missionPacket?.criterionStates,
                   evidenceIds: missionReceipt?.verificationEvidenceIds,
-                  completionReportId: missionReceipt?.completionReport?.id,
+                  completionReportId: missionReceipt?.completionReport?.id ?? directReportEvent?.id,
                   supervisorStatus: config.supervisorRuns?.getByWorkSession(sessionId)?.status,
                 });
                 return {
                   auditLifecycleState: result.auditLifecycleState,
                   inspectionComplete: result.inspectionComplete,
                   verificationComplete: result.verificationComplete,
+                  readyToSubmitReport: result.readyToSubmitReport,
                   completionEligible: result.completionEligible,
                   reportDeliveryState: result.reportDeliveryState,
                   reportDelivered: result.reportDelivered,

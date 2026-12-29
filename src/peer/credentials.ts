@@ -158,7 +158,7 @@ export function parsePeerCredentialFile(raw: string): PeerCredentialFile {
  */
 export function loadPeerCredentialFile(filePath: string): PeerCredentialFile {
   const stat = statSync(filePath);
-  if ((stat.mode & 0o077) !== 0) {
+  if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
     throw new Error(`Peer credential file ${filePath} must not be group/other accessible (chmod 600 required)`);
   }
   return parsePeerCredentialFile(readFileSync(filePath, "utf8"));

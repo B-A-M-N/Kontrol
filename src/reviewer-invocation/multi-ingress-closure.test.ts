@@ -124,7 +124,7 @@ test("K-WAKE-MI-001: listActiveForReviewer excludes expired, malformed, paused, 
     assert.ok(expired.id);
   } finally {
     db.close();
-    rmSync(stateDir, { recursive: true, force: true });
+    try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 });
 
@@ -134,6 +134,7 @@ test("K-WAKE-MI-002 & K-WAKE-MI-006: multi-enrollment selection for trusted oper
   const db = openDatabase(stateDir);
   try {
     const cfg = loadConfig({
+      KONTROL_OAUTH_OWNER_TOKEN: "synthetic-multi-ingress-closure-owner",
       KONTROL_STATE_DIR: stateDir,
       KONTROL_ALLOWED_ROOTS: wsDir,
       KONTROL_TUNNEL_REVIEWER_SECRET: "test-mi002-tunnel-secret-0123456789abcdef",
@@ -330,8 +331,8 @@ test("K-WAKE-MI-002 & K-WAKE-MI-006: multi-enrollment selection for trusted oper
     assert.equal(narrowGov.code, "governance_forbidden");
   } finally {
     db.close();
-    rmSync(stateDir, { recursive: true, force: true });
-    rmSync(wsDir, { recursive: true, force: true });
+    try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
+    try { rmSync(wsDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 });
 
@@ -564,8 +565,8 @@ test("K-WAKE-MI-003: stateful MCP session enrollment lifecycle (init-before-crea
     httpServer.closeAllConnections?.();
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     await srv.close();
-    rmSync(stateDir, { recursive: true, force: true });
-    rmSync(wsDir, { recursive: true, force: true });
+    try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
+    try { rmSync(wsDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 });
 
@@ -731,7 +732,7 @@ test("K-WAKE-MI-004: OAuth scope narrowing, checkbox form, administrative ceilin
     );
   } finally {
     provider.close();
-    rmSync(stateDir, { recursive: true, force: true });
+    try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 });
 
@@ -1003,7 +1004,7 @@ test("K-WAKE-MI-005: full OAuth + MCP round trip through an isolated path-prefix
     await new Promise<void>((resolve) => backendServer.close(() => resolve()));
     await new Promise<void>((resolve) => proxyServer.close(() => resolve()));
     await srv.close();
-    rmSync(stateDir, { recursive: true, force: true });
-    rmSync(wsDir, { recursive: true, force: true });
+    try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
+    try { rmSync(wsDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 });

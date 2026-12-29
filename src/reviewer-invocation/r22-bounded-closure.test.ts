@@ -105,7 +105,7 @@ function setupRetryScenario(
 ) {
   mkdirSync(stateDir, { recursive: true });
   const db = openDatabase(stateDir);
-  const cfg = loadConfig({ KONTROL_ALLOWED_ROOTS: stateDir, KONTROL_POLICY_MODE: "allow", KONTROL_STATE_DIR: stateDir, KONTROL_WEBHOOK_ALLOWED_HOSTS: "127.0.0.1" });
+  const cfg = loadConfig({ KONTROL_OAUTH_OWNER_TOKEN: "synthetic-r22-bounded-closure-owner", KONTROL_ALLOWED_ROOTS: stateDir, KONTROL_POLICY_MODE: "allow", KONTROL_STATE_DIR: stateDir, KONTROL_WEBHOOK_ALLOWED_HOSTS: "127.0.0.1" });
   const enrollments = new ExternalReviewerEnrollmentStore(db);
   const secrets = new SubscriptionSecretStore(stateDir);
   const subs = new ReviewerEventSubscriptionStore(db, enrollments, secrets, {
@@ -1628,7 +1628,7 @@ async function main() {
     else process.env.KONTROL_QUALIFICATION_PROFILE = prevProfile;
     if (prevLoopback === undefined) delete process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP;
     else process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP = prevLoopback;
-    rmSync(tmpRoot, { recursive: true, force: true });
+    try { rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 }
 

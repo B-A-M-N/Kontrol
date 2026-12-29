@@ -4,7 +4,7 @@
  * Extracted from `src/service.ts` so unit generation and component validation
  * have zero side effects or systemd process coupling.
  */
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { loadKontrolFiles, type KontrolServiceComponent } from "../user-config.js";
 import { SCHEMA_INCOMPATIBLE_EXIT_CODE } from "../lifecycle-coordinator.js";
 import {
@@ -14,6 +14,12 @@ import {
 } from "../service-tunnel-reviewer.js";
 
 export const TUNNEL_CORE_WAIT_TIMEOUT_MS = 60_000;
+
+function joinArtifactCli(artifactPath: string): string {
+  return artifactPath.startsWith("/") && !artifactPath.includes("\\")
+    ? posix.join(artifactPath, "cli.js")
+    : join(artifactPath, "cli.js");
+}
 
 export function systemdQuote(value: string): string {
   if (/[\r\n]/.test(value)) throw new Error("systemd values cannot contain newlines");
@@ -152,7 +158,7 @@ export function renderComponentServiceUnit(options: {
     const substituted = part.replaceAll("@ARTIFACT", options.artifactPath);
     return /[\s"]/.test(substituted) ? systemdQuote(substituted) : substituted;
   }).join(" ");
-  const artifactCli = join(options.artifactPath, "cli.js");
+  const artifactCli = joinArtifactCli(options.artifactPath);
   const startupGate = options.kind === "tunnel"
     ? [`ExecStartPre=/usr/bin/env node ${systemdQuote(artifactCli)} service wait-core-ready --timeout-ms ${TUNNEL_CORE_WAIT_TIMEOUT_MS}`]
     : [];
@@ -217,7 +223,7 @@ export function renderUserServiceUnit(options: {
   aggregateTargetName?: string;
 }): string {
   const targetName = options.aggregateTargetName?.trim() || "kontrol.target";
-  const artifactCli = join(options.artifactPath, "cli.js");
+  const artifactCli = joinArtifactCli(options.artifactPath);
   return [
     "[Unit]",
     "Description=Kontrol local MCP core",

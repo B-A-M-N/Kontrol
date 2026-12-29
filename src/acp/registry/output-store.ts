@@ -220,7 +220,7 @@ export function sliceUtf8Page(
   text: string,
   offset: number,
   limit: number,
-): { text: string; totalBytes: number; returnedBytes: number; nextOffset?: number; truncated: boolean } {
+): { text: string; effectiveOffset: number; totalBytes: number; returnedBytes: number; nextOffset?: number; truncated: boolean } {
   const buf = Buffer.from(text, "utf8");
   const totalBytes = buf.byteLength;
   let start = Math.max(0, Math.min(offset, totalBytes));
@@ -241,6 +241,7 @@ export function sliceUtf8Page(
   const hasMore = end < totalBytes;
   return {
     text: pageText,
+    effectiveOffset: start,
     totalBytes,
     returnedBytes,
     ...(hasMore ? { nextOffset: end } : {}),

@@ -25,6 +25,26 @@ export type WorkSessionStatus =
   | "failed"
   | "failed_protocol";
 
+/** One status vocabulary for admission, execution, and worker authority. */
+export const TERMINAL_WORK_SESSION_STATUSES: ReadonlySet<string> = new Set([
+  "completed", "approved", "rejected", "cancelled", "failed", "failed_protocol",
+]);
+
+export function isTerminalWorkSessionStatus(status: WorkSessionStatus): boolean {
+  return TERMINAL_WORK_SESSION_STATUSES.has(status);
+}
+
+export function isWorkSessionReviewPending(status: WorkSessionStatus): boolean {
+  return status === "awaiting_review" || status === "in_review" || status === "review_in_progress";
+}
+
+export function workSessionDispatchBlockReason(status: WorkSessionStatus): string | undefined {
+  if (isTerminalWorkSessionStatus(status) || status === "cancelling" || isWorkSessionReviewPending(status)) {
+    return `Work session is ${status}; new dispatch is not permitted.`;
+  }
+  return undefined;
+}
+
 export type SubmissionVerdict = "approve" | "changes_requested" | "reject";
 /**
  * Transport-independent completion policy.
@@ -38,7 +58,30 @@ export function requiresReviewerApproval(policy: string | null | undefined): boo
   return policy === "reviewer_approval_required" || policy === "webui_approval_required";
 }
 export type WorkflowMode = "direct" | "kontrol_enforced";
+export function validWorkSessionPolicy(policy: unknown, mode: unknown): boolean {
+  return (policy === "agent_completion" || requiresReviewerApproval(typeof policy === "string" ? policy : undefined))
+    && (mode === "direct" || mode === "kontrol_enforced")
+    && (mode !== "kontrol_enforced" || requiresReviewerApproval(typeof policy === "string" ? policy : undefined));
+}
+export function normalizeWorkSessionPolicy(input: {
+  completionPolicy?: CompletionPolicy;
+  workflowMode?: WorkflowMode;
+}): { completionPolicy: CompletionPolicy; workflowMode: WorkflowMode } {
+  const workflowMode = input.workflowMode ?? "direct";
+  const requested = input.completionPolicy ?? "agent_completion";
+  const completionPolicy = workflowMode === "kontrol_enforced" && !requiresReviewerApproval(requested)
+    ? "reviewer_approval_required" : requested;
+  return { completionPolicy, workflowMode };
+}
+
 export type WorkSessionTaskKind = "audit" | "implementation" | "general";
+
+export type ReportDepth = "brief" | "full";
+
+export interface AuditSource {
+  kind: "git" | "filesystem";
+  ref: string;
+}
 
 export type AuditAreaStatus = "uninspected" | "in_progress" | "inspected" | "blocked";
 
@@ -46,6 +89,7 @@ export interface AuditAreaRecord {
   area: string;
   status: AuditAreaStatus;
   evidenceReferences: string[];
+  sourceKind?: "git" | "filesystem";
   sourceRevision?: string;
   blockerReason?: string;
   updatedAt: string;
@@ -56,6 +100,8 @@ export interface WorkSessionTaskContract {
   originalTask?: string;
   requiredComponents?: string[];
   requireCompleteReport?: boolean;
+  reportDepth?: ReportDepth;
+  auditSource?: AuditSource;
 }
 
 export interface WorkSession {

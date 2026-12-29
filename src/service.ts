@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { createConnection } from "node:net";
 import { spawnSync } from "node:child_process";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { isSameArtifactTrack } from "./deployment/active-generation.js";
@@ -66,6 +66,7 @@ import {
   renderKontrolTargetUnit,
   renderServiceComponentUnit,
   renderUserServiceUnit,
+  systemdQuote,
 } from "./deployment/unit-renderer.js";
 import { homeDirForEnv, loadKontrolFiles, type KontrolServiceComponent } from "./user-config.js";
 import {
@@ -796,7 +797,7 @@ function previousMemberUnits(
   const members: string[] = [];
   for (const [path, content] of snapshot.entries()) {
     if (content === null) continue;
-    const base = path.split("/").at(-1) ?? "";
+    const base = basename(path);
     if (!base.endsWith(".service") || base === serviceName || base === aggregateTargetName) continue;
     members.push(base);
   }
@@ -1924,7 +1925,7 @@ function manifestFromUnitSnapshot(paths: ServicePaths, unitSnapshot: Map<string,
   }];
   for (const path of unitSnapshot.keys()) {
     if (path === paths.unitPath || path === paths.statePath || unitSnapshot.get(path) === null) continue;
-    const base = path.split("/").at(-1) ?? "";
+    const base = basename(path);
     if (base === targetName || base === paths.serviceName || !base.endsWith(".service")) continue;
     specs.push({ name: base.replace(/^kontrol-/, "").replace(/\.service$/, ""), systemdUnit: base, required: true });
   }
@@ -1984,10 +1985,12 @@ function verifyCandidateForForwardRecovery(input: {
     }
     const coreUnit = readFileSync(input.paths.unitPath, "utf8");
     const expectedCli = join(candidate.artifactPath, "cli.js");
+    const expectedBuildEnv = `Environment=${systemdQuote(`KONTROL_EXPECTED_BUILD_ID=${candidate.buildId}`)}`;
+    const expectedArtifactEnv = `Environment=${systemdQuote(`KONTROL_ARTIFACT_PATH=${candidate.artifactPath}`)}`;
     if (
-      !coreUnit.includes(`KONTROL_EXPECTED_BUILD_ID=${candidate.buildId}`)
-      || !coreUnit.includes(`KONTROL_ARTIFACT_PATH=${candidate.artifactPath}`)
-      || !coreUnit.includes(expectedCli)
+      !coreUnit.includes(expectedBuildEnv)
+      || !coreUnit.includes(expectedArtifactEnv)
+      || !coreUnit.includes(systemdQuote(expectedCli))
     ) {
       throw new Error(
         `Core unit file ${input.paths.unitPath} does not point to candidate build ${candidate.buildId} (${candidate.artifactPath}).`,
@@ -2005,8 +2008,8 @@ function verifyCandidateForForwardRecovery(input: {
       }
       const unitText = readFileSync(unitPath, "utf8");
       if (
-        !unitText.includes(`KONTROL_EXPECTED_BUILD_ID=${candidate.buildId}`)
-        || !unitText.includes(`KONTROL_ARTIFACT_PATH=${candidate.artifactPath}`)
+        !unitText.includes(expectedBuildEnv)
+        || !unitText.includes(expectedArtifactEnv)
       ) {
         throw new Error(`Component unit ${unitPath} does not match candidate build ${candidate.buildId} (${candidate.artifactPath}).`);
       }

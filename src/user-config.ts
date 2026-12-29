@@ -156,7 +156,7 @@ export function assertPrivateAuthFile(filePath: string): void {
   if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
     throw new Error(`Refusing to read ${filePath}: auth file is not owned by the current user.`);
   }
-  if ((stat.mode & 0o077) !== 0) {
+  if (process.platform !== "win32" && (stat.mode & 0o077) !== 0) {
     throw new Error(`Refusing to read ${filePath}: auth file permissions (${(stat.mode & 0o777).toString(8)}) are too permissive; chmod 0600 required.`);
   }
 }

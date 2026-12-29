@@ -25,7 +25,14 @@ export interface BoundedInspectionContent {
 /** Bound text sent by structured inspection tools and keep a useful continuation point. */
 export function boundInspectionContent(
   content: ToolContent[],
-  options: { maxBytes?: number; offset?: number; nextOffset?: number; sourceTruncated?: boolean } = {},
+  options: {
+    maxBytes?: number;
+    offset?: number;
+    nextOffset?: number;
+    sourceTruncated?: boolean;
+    /** Lines in the kept text that are advisory prefix (e.g. instructions), never source lines. */
+    excludedPrefixLines?: number;
+  } = {},
 ): BoundedInspectionContent {
   const maxBytes = Math.max(256, options.maxBytes ?? MAX_INSPECTION_RESULT_BYTES);
   const textBlocks = content.filter((block): block is { type: "text"; text: string } => block.type === "text");
@@ -72,7 +79,8 @@ export function boundInspectionContent(
   const newline = text.lastIndexOf("\n", end);
   if (newline >= Math.floor(end * 0.5)) end = newline;
   const kept = text.slice(0, end);
-  const returnedLines = contentLineCount(kept);
+  const excluded = Math.max(0, options.excludedPrefixLines ?? 0);
+  const returnedLines = Math.max(0, contentLineCount(kept) - excluded);
   const nextOffset = options.nextOffset ?? ((options.offset ?? 1) + returnedLines);
   const marker = `\n\n[Kontrol capped this inspection at ${returnedLines} returned lines and ${Buffer.byteLength(kept, "utf8")} bytes. Continue with offset=${nextOffset} for read, or narrow the search/list scope.]`;
   const boundedText = `${kept}${marker}`;

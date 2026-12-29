@@ -118,7 +118,7 @@ const fullReceipt = buildQualifiedV3ReceiptFixture({
   buildId,
   gitSha: metadata.gitSha,
   contentSha256: metadata.contentSha256,
-  artifactPath: relative(root, candidateSource),
+  artifactPath: relative(root, candidateSource).replaceAll("\\", "/"),
   version: metadata.version ?? "1.0.4",
   workspaceAppBuildId: metadata.workspaceAppBuildId,
   metadata,
@@ -141,7 +141,7 @@ writeFileSync(receiptPath, `${JSON.stringify(fullReceipt, null, 2)}\n`);
     stage: "combined",
     status: "qualified",
     qualified: true,
-    candidate: { buildId, artifactPath: relative(root, candidateSource), metadata },
+    candidate: { buildId, artifactPath: relative(root, candidateSource).replaceAll("\\", "/"), metadata },
   }));
   const refusedSelf = runScript("release-bundle.mjs", ["create", "--receipt", selfDeclared, "--out", join(tmp, "out2")]);
   assert.equal(refusedSelf.status, 1, "create must refuse self-declared qualified=true without v2 evidence contract");
@@ -338,5 +338,9 @@ const outDir = join(tmp, "out");
   assert.match(rebuild.stderr, /incompatible with a build/);
 }
 
-rmSync(tmp, { recursive: true, force: true });
+try {
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+} catch (err) {
+  if (process.platform !== "win32") throw err;
+}
 console.log("release-bundle.test.mjs: all assertions passed");

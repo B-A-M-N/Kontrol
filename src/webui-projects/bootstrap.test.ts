@@ -198,14 +198,19 @@ try {
     },
   };
 
+  let drifted = false;
   const missionWithBootstrap = createMissionControlService({
     workSessions, missionLedger, supervisorRuns, eventStore, workspaces, reviewCheckpoints, reviewWorkflow,
     ports: {
-      selectAgent: async () => ({ name: "codex" }),
+      selectAgent: async () => ({ id: "selected-registration", name: "codex" }),
       captureBaseline: async () => ({ baselineKind: "filesystem", baselineRef: `fs:${"0".repeat(64)}`, baselineCommit: `fs:${"0".repeat(64)}` }),
       acquireCheckoutLease: async () => undefined,
+      verifyLeasedBaseline: async () => {
+        order.push("leased_baseline_verified");
+        if (drifted) throw new Error("fixture: source changed after capture");
+      },
       renderMissionPrompt: (_id, obj) => obj,
-      dispatchWorker: async () => { order.push("worker_dispatch"); return { status: "running", runId: "run-2" }; },
+      dispatchWorker: async ({ expectedAgentId }) => { assert.equal(expectedAgentId, "selected-registration"); order.push("worker_dispatch"); return { status: "running", runId: "run-2" }; },
       buildPacket: async () => ({}),
       verificationOptions: () => ({}),
       webuiReviewBootstrap: wrappedBootstrap,
@@ -220,7 +225,22 @@ try {
   }, { principalId: "operator-1", ownerContextId: "ctx-op" });
   assert.equal(started.kind, "started", `expected started, got ${JSON.stringify(started)}`);
   if (started.kind !== "started") throw new Error("expected started");
-  assert.deepEqual(order, ["bootstrap_attach", "worker_dispatch"], "bootstrap attaches BEFORE worker dispatch");
+  assert.deepEqual(order, ["leased_baseline_verified", "bootstrap_attach", "worker_dispatch"], "bootstrap attaches BEFORE worker dispatch");
+
+  drifted = true;
+  order.length = 0;
+  const blocked = await missionWithBootstrap.begin({
+    workspaceSessionId: wsA.workspace.id,
+    objective: "Do not dispatch from a changed baseline",
+    decisionMode: "webui_guarded",
+    acceptanceCriteria: [{ description: "Passes", verificationType: "manual_review" }],
+  }, { principalId: "operator-1", ownerContextId: "ctx-op" });
+  assert.equal(blocked.kind, "dispatch_failed");
+  if (blocked.kind !== "dispatch_failed") throw new Error("expected pre-launch failure");
+  assert.match(blocked.reason, /source changed/);
+  assert.equal(missionLedger.getMissionByWorkSession(blocked.workSessionId), undefined);
+  assert.equal(supervisorRuns.getByWorkSession(blocked.workSessionId), undefined);
+  assert.deepEqual(order, ["leased_baseline_verified"], "drift prevents ledger, route and launch");
 
   const route = reviewRoutes.getRouteBySession(started.workSessionId)!;
   assert.equal(route.mode, "persistent_project_thread", "webuiConversationMode defaults to persistent_project_thread for bound WebUI projects");
@@ -468,9 +488,11 @@ try {
   assert.ok((reloadedCfg.webuiReviewerSecret?.length ?? 0) >= 32);
 
   // Item #8: auth.json confidentiality enforced on READ (0644 rejected, 0600 accepted)
-  chmodSync(setupRes.authPath, 0o644);
-  assert.throws(() => loadKontrolFiles({ KONTROL_CONFIG_DIR: setupCfgDir }), /too permissive|chmod 0600/i);
-  chmodSync(setupRes.authPath, 0o600);
+  if (process.platform !== "win32") {
+    chmodSync(setupRes.authPath, 0o644);
+    assert.throws(() => loadKontrolFiles({ KONTROL_CONFIG_DIR: setupCfgDir }), /too permissive|chmod 0600/i);
+    chmodSync(setupRes.authPath, 0o600);
+  }
   assert.ok(loadKontrolFiles({ KONTROL_CONFIG_DIR: setupCfgDir }).auth.webuiReviewerSecret);
 
   assert.throws(() => loadConfig({

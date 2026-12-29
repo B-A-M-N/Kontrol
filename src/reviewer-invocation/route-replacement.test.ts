@@ -47,7 +47,7 @@ try {
     KONTROL_ALLOWED_ROOTS: dir,
     KONTROL_STATE_DIR: dir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "rr-rev-secret",
-    KONTROL_OAUTH_OWNER_TOKEN: "rr-owner-token",
+    KONTROL_OAUTH_OWNER_TOKEN: "rr-owner-token-fixture",
   });
   const workspaceStore = new SqliteWorkspaceStore(db);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);

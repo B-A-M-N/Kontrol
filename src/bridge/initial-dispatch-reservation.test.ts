@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { createAgentRegistryManager } from "../acp-registry.js";
 import { openDatabase } from "../db/client.js";
 import { createWorkSessionManager } from "../work-sessions/index.js";
+import { resolveDispatchPolicy } from "./dispatch/intent.js";
 
 function reservationKey(owner: string, workspaceSessionId: string, clientMutationId: string): string {
   return createHash("sha256").update(["initial-dispatch-v1", owner, workspaceSessionId, clientMutationId].join("\n")).digest("hex");
@@ -99,9 +100,15 @@ try {
     },
     missionBaseline: { baselineKind: "git", baselineRef: "main", baselineCommit: "abc" },
   };
+  assert.notEqual(
+    canonicalIntentFingerprint({ task: "enrollment-only", review: { enrollmentId: "enr-1" } }).intentFingerprint,
+    canonicalIntentFingerprint({ task: "enrollment-only" }).intentFingerprint,
+    "enrollment-only input must not alias absent reviewer routing",
+  );
   const a = canonicalIntentFingerprint(base);
   const b = canonicalIntentFingerprint(base);
-  assert.equal(a.intent.version, 2);
+  assert.equal(a.intent.version, 4);
+  assert.notEqual(a.intentFingerprint, a.legacyV3IntentFingerprint, "v4 fingerprint must not collide with legacy v3");
   assert.equal(a.intentFingerprint, b.intentFingerprint, "same intent -> same fingerprint");
   assert.equal(a.canonicalIntent, b.canonicalIntent);
 
@@ -199,10 +206,12 @@ try {
     },
   };
   const nonMissionFp = canonicalIntentFingerprint(nonMissionBase).intentFingerprint;
+  assert.equal(canonicalIntentFingerprint({ ...nonMissionBase, completionPolicy: "agent_completion" }).intentFingerprint,
+    nonMissionFp, "enforced dispatch promotes agent completion to the same persisted reviewer policy");
   const dispatchMutations: Array<[string, Parameters<typeof canonicalIntentFingerprint>[0]]> = [
     ["agentName", { ...nonMissionBase, agentName: "hermes-agent" }],
     ["agentName omitted", { ...nonMissionBase, agentName: undefined }],
-    ["completionPolicy", { ...nonMissionBase, completionPolicy: "agent_completion" }],
+    ["completionPolicy without enforcement", { ...nonMissionBase, completionPolicy: "agent_completion", workflowMode: "direct" }],
     ["workflowMode", { ...nonMissionBase, workflowMode: "direct" }],
     ["taskKind", { ...nonMissionBase, taskKind: "audit" }],
     ["review.transport", { ...nonMissionBase, review: { ...nonMissionBase.review, transport: "mcp_app" } }],
@@ -223,6 +232,31 @@ try {
   const noMission = canonicalIntentFingerprint({ task: "same task text" });
   assert.notEqual(noMission.intentFingerprint, a.intentFingerprint,
     "adding a mission contract to the same task changes the intent");
+
+  // P0: ordinary coding delegation rejects forged agent_completion even when
+  // bypassing MCP schema validation, and defaults omitted policy to
+  // reviewer_approval_required + kontrol_enforced.
+  const defaultPolicy = resolveDispatchPolicy({ disallowAgentCompletion: true });
+  assert.equal(defaultPolicy.ok, true);
+  if (defaultPolicy.ok) {
+    assert.equal(defaultPolicy.completionPolicy, "reviewer_approval_required");
+    assert.equal(defaultPolicy.workflowMode, "kontrol_enforced");
+  }
+  const forgedAgentCompletion = resolveDispatchPolicy({
+    completionPolicy: "agent_completion",
+    disallowAgentCompletion: true,
+  });
+  assert.equal(forgedAgentCompletion.ok, false, "forged direct agent_completion must be rejected");
+  const existingAgentCompletion = resolveDispatchPolicy(
+    { disallowAgentCompletion: true },
+    { completionPolicy: "agent_completion", workflowMode: "direct" },
+  );
+  assert.equal(existingAgentCompletion.ok, false, "ordinary coding delegation cannot attach to an agent_completion session");
+  const downgradeAttempt = resolveDispatchPolicy(
+    { completionPolicy: "agent_completion" },
+    { completionPolicy: "reviewer_approval_required", workflowMode: "kontrol_enforced" },
+  );
+  assert.equal(downgradeAttempt.ok, false, "caller cannot downgrade persisted reviewer_approval_required session");
 }
 
 console.log("initial-dispatch-reservation.test.ts: all assertions passed");

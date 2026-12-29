@@ -484,6 +484,7 @@ async function main() {
       } as never);
       await barrier.evaluateCompletion(run.runId, ws.id);
 
+      assert.equal(workSessions.get(ws.id)?.status, "changes_requested", "An explicit review in a direct session stays open after worker exit");
       const subsAfterExit = db.sqlite.prepare("select count(*) as c from work_session_submissions where work_session_id = ?").get(ws.id) as { c: number };
       assert.equal(subsAfterExit.c, 1, "Source worker exit after changes_requested must NOT auto-submit an unchanged submission #2");
       const runAfterExit = agentRegistry.getRun(run.runId);
@@ -753,7 +754,7 @@ async function main() {
 
     console.log("o23-live-crush-closure.test.ts: all 6/6 suites passed");
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 }
 

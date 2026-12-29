@@ -179,7 +179,7 @@ try {
 // The dispatcher therefore routes attempt #2 strictly to the destination agent with
 // ZERO second dispatch attempts to the source agent.
 {
-  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { mkdtempSync, realpathSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const { openDatabase } = await import("../db/client.js");
@@ -238,7 +238,8 @@ try {
 
   const sourceSrv = await startRecordingAgent(sourceDispatches, "source-crush");
   const destSrv = await startRecordingAgent(destDispatches, "dest-hermes");
-  const dir = mkdtempSync(join(tmpdir(), "kontrol-atomic-handoff-"));
+  const rawDir = mkdtempSync(join(tmpdir(), "kontrol-atomic-handoff-"));
+  const dir = typeof realpathSync.native === "function" ? realpathSync.native(rawDir) : realpathSync(rawDir);
   const db = openDatabase(dir);
   const workspaceStore = new SqliteWorkspaceStore(db);
   const workSessions = createWorkSessionManager(db);
@@ -319,10 +320,10 @@ try {
       attemptNumber: 1,
     });
     agentRegistry.updateDispatchAttempt("attempt-1-key", {
-      status: "accepted",
+      status: "completed",
       remoteRunId: "source-remote-1",
     });
-    agentRegistry.updateRun(run.runId, { status: "completed", remoteRunId: "source-remote-1", finishedAt: new Date().toISOString() });
+    agentRegistry.updateRun(run.runId, { status: "completed", remoteRunId: "source-remote-1", finishedAt: new Date(Date.now() + 10).toISOString() });
 
     const sub1 = workSessions.submitForReview({
       workSessionId: session.id,
@@ -374,7 +375,15 @@ try {
     }
 
     assert.equal(sourceDispatches.length, 0, "source agent must receive ZERO continuation dispatches after atomic handoff");
-    assert.equal(destDispatches.length, 1, "destination agent must receive exactly 1 continuation dispatch");
+    const diag = () => JSON.stringify({
+      events: eventStore.getEventsForSession(session.id).map((e) => ({ type: e.type, payload: e.payload })),
+      continuations: continuationManager.listForSession(session.id),
+      outbox: db.sqlite.prepare("select * from dispatch_outbox").all(),
+      attempts: db.sqlite.prepare("select * from acp_run_dispatch_attempts where run_id = ?").all(run.runId),
+    });
+    if (destDispatches.length !== 1) {
+      assert.equal(destDispatches.length, 1, `destination agent must receive exactly 1 continuation dispatch: ${diag()}`);
+    }
 
     const attempts = db.sqlite
       .prepare("select attempt_number, agent_id, status from acp_run_dispatch_attempts where run_id = ? order by attempt_number asc")
@@ -391,7 +400,11 @@ try {
     db.close();
     sourceSrv.server.close();
     destSrv.server.close();
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (err) {
+      if (process.platform !== "win32") throw err;
+    }
   }
 }
 console.log("service.handoff-fence.test.ts: all assertions passed");

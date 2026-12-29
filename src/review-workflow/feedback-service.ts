@@ -12,6 +12,7 @@ import { commitPreparedWorkSessionHandoff } from "../work-session-handoff/servic
 import { enqueueExternalWorkflowEvent } from "../reviewer-invocation/external-events.js";
 import { recordInvocationSettlementReceiptTx, settleInvocationInFeedbackTx, type SettledInvocationTxState } from "./invocation-settlement-tx.js";
 import { validateFeedbackPreflight } from "./feedback-validation.js";
+import { assertFeedbackCommitAuthority } from "./direct-audit-approval.js";
 import { requireCurrentReviewClaim } from "./review-claim-authority.js";
 import { WorkflowError, type ProvideFeedbackInput, type ProvideFeedbackResult, type ReviewWorkflowDeps } from "./types.js";
 import { buildBeforeCommitPayload, projectFeedbackResponse } from "./feedback-response-projection.js";
@@ -50,6 +51,7 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
     };
 
     const result = db.sqlite.transaction(() => {
+      assertFeedbackCommitAuthority(deps, session, currentPending, input.verdict === "approve");
       if (input.verdict === "approve" && approvalLeaseRoot) {
         const leaseBlock = approvalLeaseBlock(
           workSessions.getActiveWorkspaceLease(approvalLeaseRoot),

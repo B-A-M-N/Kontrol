@@ -265,7 +265,7 @@ export class SubscriptionSecretStore {
     if (!this.filePath) return Object.fromEntries(this.memoryFallback.entries());
     if (!existsSync(this.filePath)) return {};
     const st = statSync(this.filePath);
-    if ((st.mode & 0o077) !== 0) {
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
       throw new SubscriptionSecretStoreError(
         `Secret store ${this.filePath} has overly permissive file mode (${(st.mode & 0o777).toString(8)}); expected 0600.`,
         "insecure_permissions",

@@ -11,6 +11,7 @@ import http from "node:http";
 import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { Client } from "@modelcontextprotocol/client";
 import { registerBridgeTools, type BridgeConfig } from "../acp-bridge.js";
 import { createAgentRegistryManager } from "../acp-registry.js";
@@ -135,6 +136,7 @@ const prevKontrolBuildId = process.env.KONTROL_BUILD_ID;
 const prevStateDir = process.env.KONTROL_STATE_DIR;
 const prevRoots = process.env.KONTROL_ALLOWED_ROOTS;
 const prevSecret = process.env.KONTROL_TUNNEL_REVIEWER_SECRET;
+const prevOAuthToken = process.env.KONTROL_OAUTH_OWNER_TOKEN;
 const prevToolSurf = process.env.KONTROL_TOOL_SURFACE_VERSION;
 
 try {
@@ -155,6 +157,7 @@ try {
   process.env.KONTROL_STATE_DIR = stateDir;
   process.env.KONTROL_ALLOWED_ROOTS = tmpRoot;
   process.env.KONTROL_TUNNEL_REVIEWER_SECRET = "r15-owner-secret";
+  process.env.KONTROL_OAUTH_OWNER_TOKEN = "synthetic-r15-cli-owner-token";
   process.env.KONTROL_TOOL_SURFACE_VERSION = toolSurfaceVersion;
 
   writeFileSync(
@@ -195,7 +198,7 @@ try {
     KONTROL_ALLOWED_ROOTS: tmpRoot,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "r15-owner-secret",
-    KONTROL_OAUTH_OWNER_TOKEN: "r15-oauth-owner",
+    KONTROL_OAUTH_OWNER_TOKEN: "r15-oauth-owner-fixture",
   });
   const db = openDatabase(stateDir);
   const workspaces = new WorkspaceRegistry(config, new SqliteWorkspaceStore(db));
@@ -398,7 +401,22 @@ try {
       snapshotKind: snap2.snapshotKind,
       snapshotRef: snap2.snapshotRef,
       changedFiles: snap2.files,
-      message: "Round 2",
+      message: [
+        "## Conclusion",
+        "Updated qualification marker to version=2 per reviewer feedback.",
+        "## Scope",
+        `- ${markerName}`,
+        "## Changes",
+        `- \`${markerName}\`: Bumped marker to version=2 — Satisfy Round 1 review change request.`,
+        "## Verification",
+        "- Marker check: not_run",
+        "## Remaining Issues",
+        "- None",
+        "## Limitations",
+        "- None",
+        "## Recommended Next Steps",
+        "- Approve Round 2 submission.",
+      ].join("\n"),
       producer: { runId: runRow.runId, attemptNumber: 1, agentId: workerAgent.id, executionIdentitySha256: execCanon.identitySha256 },
     });
     const inv2 = invocations.listByWorkSession(workSessionId).find((i) => i.submissionId === sub2.submissionId)!;
@@ -577,7 +595,7 @@ try {
 
     // (a) Spawn a real child subprocess that acquires the lock and gets SIGKILLed!
     const childScript = `
-      import { acquireQualificationJournalLock } from ${JSON.stringify(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts"))};
+      import { acquireQualificationJournalLock } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts")).href)};
       acquireQualificationJournalLock(${JSON.stringify(stateDir)}, ${JSON.stringify(lockTestId)});
       process.stdout.write("LOCKED\\n");
       setInterval(() => {}, 1000);
@@ -903,7 +921,7 @@ try {
   {
     const raceLockId = `extqual_r16_race_${randomUUID().slice(0, 8)}`;
     const holderScript = `
-      import { acquireQualificationJournalLock } from ${JSON.stringify(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts"))};
+      import { acquireQualificationJournalLock } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts")).href)};
       acquireQualificationJournalLock(${JSON.stringify(stateDir)}, ${JSON.stringify(raceLockId)});
       process.stdout.write("DEAD_HOLDER_READY\\n");
       setInterval(() => {}, 1000);
@@ -931,7 +949,7 @@ try {
       import {
         acquireQualificationJournalLock,
         releaseQualificationJournalLock,
-      } from ${JSON.stringify(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts"))};
+      } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "src/cli/qualification/workflows/external-reviewer.ts")).href)};
       process.stdout.write("BARRIER_READY\\n");
       await new Promise((resolve) => process.stdin.once("data", resolve));
       try {
@@ -995,8 +1013,14 @@ try {
   else process.env.KONTROL_ALLOWED_ROOTS = prevRoots;
   if (prevSecret === undefined) delete process.env.KONTROL_TUNNEL_REVIEWER_SECRET;
   else process.env.KONTROL_TUNNEL_REVIEWER_SECRET = prevSecret;
+  if (prevOAuthToken === undefined) delete process.env.KONTROL_OAUTH_OWNER_TOKEN;
+  else process.env.KONTROL_OAUTH_OWNER_TOKEN = prevOAuthToken;
   if (prevToolSurf === undefined) delete process.env.KONTROL_TOOL_SURFACE_VERSION;
   else process.env.KONTROL_TOOL_SURFACE_VERSION = prevToolSurf;
   if (mockWorker) await mockWorker.close();
-  rmSync(tmpRoot, { recursive: true, force: true });
+  try {
+    rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (error) {
+    if (process.platform !== "win32") throw error;
+  }
 }

@@ -8,6 +8,7 @@
 import { realpath } from "node:fs/promises";
 import type { Response } from "express";
 import type { WorkSessionManager } from "../../work-sessions.js";
+import { workSessionDispatchBlockReason } from "../../work-sessions/types.js";
 import type { AcpContext } from "./context.js";
 
 export function makeRunSupport(ctx: AcpContext) {
@@ -62,6 +63,14 @@ export function makeRunSupport(ctx: AcpContext) {
       return undefined;
     }
 
+    if (session) {
+      const block = workSessionDispatchBlockReason(session.status);
+      if (block) {
+        res.status(409).json({ error: { code: "work_session_not_dispatchable", message: block } });
+        return undefined;
+      }
+    }
+
     let workspaceRoot: string;
     try {
       workspaceRoot = workspaces.getWorkspace(workspaceId).root;
@@ -104,6 +113,17 @@ export function makeRunSupport(ctx: AcpContext) {
           message: `Unable to resolve checkout root: ${error instanceof Error ? error.message : String(error)}`,
         },
       });
+      return false;
+    }
+
+    // Resolving realpath yields; cancellation or review can win in that gap.
+    const current = workSessions.get(workSessionId);
+    const block = current ? workSessionDispatchBlockReason(current.status) : "Work session no longer exists.";
+    if (block || current?.workspaceSessionId !== workspaceId) {
+      res.status(409).json({ error: {
+        code: "work_session_not_dispatchable",
+        message: block ?? "Work session no longer belongs to the supplied workspace.",
+      } });
       return false;
     }
 

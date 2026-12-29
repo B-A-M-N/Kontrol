@@ -1,5 +1,6 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
+import { realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { mkdir, readFile as readFileAsync, readdir, lstat, readlink, symlink, writeFile } from "node:fs/promises";
 
@@ -219,6 +220,8 @@ interface WorkspaceReviewStateWithInit extends WorkspaceReviewState {
 
 export interface ReviewCheckpointManager {
   initializeWorkspace(input: { workspaceId: string; root: string }): Promise<void>;
+  /** Lightweight snapshot-only capture without computing a diff or numstat. */
+  captureCurrentSnapshot?(input: { workspaceId: string; root: string }): Promise<WorkspaceSnapshotIdentity>;
   getSnapshotInfo(input: { workspaceId: string; root: string; initialize?: boolean; kindHint?: WorkspaceSnapshotKind }): Promise<{ kind: WorkspaceSnapshotKind; available: boolean; pending?: boolean; diagnostic?: string; checkpointError?: CheckpointErrorSummary }>;
   reviewChanges(input: {
     workspaceId: string;
@@ -440,7 +443,7 @@ export function createReviewCheckpointManager(options: {
       }
 
       state.gitRoot = eligibility.gitRoot;
-      state.workspaceRelativePath = relative(eligibility.gitRoot, root) || ".";
+      state.workspaceRelativePath = gitScopePath(eligibility.gitRoot, root);
       // Git refs are the durable checkpoint journal for this workspace. A
       // fresh manager is created after a server restart, so replacing these
       // refs unconditionally would advance the review baseline to the current
@@ -571,6 +574,21 @@ export function createReviewCheckpointManager(options: {
         diagnostic: state.diagnostic,
         checkpointError: state.checkpointError,
       };
+    },
+
+    async captureCurrentSnapshot({ workspaceId, root }): Promise<WorkspaceSnapshotIdentity> {
+      const state = await ensureInitialized(workspaceId, root);
+      if (state.backend?.kind === "filesystem") {
+        const current = await state.backend.capture(state.root);
+        return { kind: current.kind, ref: current.ref };
+      }
+      if (!state?.gitRoot) {
+        throw new Error(state?.diagnostic ?? "Checkpoint backend unavailable.");
+      }
+      const scope = state.workspaceRelativePath ?? ".";
+      const current = await createWorkingTreeSnapshot(state.gitRoot, scope);
+      const snap = gitSnapshot(current);
+      return { kind: snap.kind, ref: snap.ref };
     },
 
     async reviewChanges({ workspaceId, root, since = "last_shown", markReviewed = true, workSessionId, presentationOwnerId }) {
@@ -1222,7 +1240,7 @@ export class GitCheckpointBackend implements CheckpointBackend {
   async capture(root: string): Promise<WorkspaceSnapshot> {
     const eligibility = await getGitEligibility(root);
     if (!eligibility.ok || !eligibility.gitRoot) throw new Error(eligibility.message ?? "Git snapshot unavailable.");
-    const scope = relative(eligibility.gitRoot, root) || ".";
+    const scope = gitScopePath(eligibility.gitRoot, root);
     return gitSnapshot(await createWorkingTreeSnapshot(eligibility.gitRoot, scope));
   }
 
@@ -1230,7 +1248,7 @@ export class GitCheckpointBackend implements CheckpointBackend {
     if (baseline.kind !== "git" || current.kind !== "git") throw new Error("Git backend requires Git snapshots.");
     const eligibility = await getGitEligibility(root);
     if (!eligibility.ok || !eligibility.gitRoot) throw new Error("Git snapshot unavailable.");
-    const scope = relative(eligibility.gitRoot, root) || ".";
+    const scope = gitScopePath(eligibility.gitRoot, root);
     const patch = (await git(eligibility.gitRoot, ["diff", "--binary", "--no-color", baseline.ref, current.ref, "--", scope], { maxBuffer: 50 * 1024 * 1024 })).stdout;
     const numstat = (await git(eligibility.gitRoot, ["diff", "--numstat", "-z", baseline.ref, current.ref, "--", scope], { maxBuffer: 50 * 1024 * 1024 })).stdout;
     const files = parseNumstat(numstat);
@@ -1242,9 +1260,20 @@ export class GitCheckpointBackend implements CheckpointBackend {
     const eligibility = await getGitEligibility(root);
     if (!eligibility.ok || !eligibility.gitRoot) return false;
     const expectedTree = (await git(eligibility.gitRoot, ["rev-parse", "--verify", `${expected.ref}^{tree}`])).stdout.trim();
-    const currentTree = await createWorkingTreeTree(eligibility.gitRoot, relative(eligibility.gitRoot, root) || ".");
+    const currentTree = await createWorkingTreeTree(eligibility.gitRoot, gitScopePath(eligibility.gitRoot, root));
     return currentTree === expectedTree;
   }
+}
+
+function gitScopePath(gitRoot: string, workspaceRoot: string): string {
+  let canonicalGitRoot = resolve(gitRoot);
+  let canonicalWorkspaceRoot = resolve(workspaceRoot);
+  const toReal = typeof realpathSync.native === "function" ? realpathSync.native : realpathSync;
+  try { canonicalGitRoot = toReal(canonicalGitRoot); } catch { /* fallback */ }
+  try { canonicalWorkspaceRoot = toReal(canonicalWorkspaceRoot); } catch { /* fallback */ }
+  const rel = relative(canonicalGitRoot, canonicalWorkspaceRoot);
+  if (!rel || rel === ".") return ".";
+  return rel.replace(/\\/g, "/");
 }
 
 function hashBytes(value: Uint8Array): string {

@@ -36,7 +36,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -104,12 +104,13 @@ async function waitFor(predicate, timeoutMs = 20_000, intervalMs = 50) {
 
 const FIXTURE_WORKER_SOURCE = `
 import { createServer } from "node:http";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const mcpUrl = process.env.KONTROL_OWNER_MCP_URL;
 const agentSecret = process.env.KONTROL_ACP_AGENT_SECRET;
+const credentialFile = process.env.KONTROL_AGENT_CREDENTIAL_FILE;
 const workspaceDir = process.env.KONTROL_WORKSPACE_DIR;
 const { signWorkerToken } = await import(pathToFileURL(process.env.KONTROL_WORKER_TOKEN_MODULE).href);
 
@@ -140,6 +141,32 @@ async function mcpCall(workerToken, sessionId, id, method, params) {
 async function executeWorkerRun(body, remoteRunId) {
   try {
     const workSessionId = body.session_id;
+    // Report a real adapter started lifecycle event so Kontrol records a live
+    // worker heartbeat lease before the worker enters await_review_feedback.
+    if (typeof body.parent_run_id === "string" && body.parent_run_id) {
+      const origin = new URL(mcpUrl).origin;
+      const agentCredential = credentialFile && existsSync(credentialFile) ? readFileSync(credentialFile, "utf8").trim() : "";
+      const startedRes = await fetch(origin + "/acp/runs/" + encodeURIComponent(body.parent_run_id) + "/events", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer " + agentSecret,
+          ...(typeof body.agent_id === "string" ? { "x-kontrol-agent-id": body.agent_id } : {}),
+          ...(agentCredential ? { "x-kontrol-agent-credential": agentCredential } : {}),
+        },
+        body: JSON.stringify({
+          type: "started",
+          work_session_id: workSessionId,
+          remote_run_id: remoteRunId,
+          ...(typeof body.attempt_number === "number" ? { attempt_number: body.attempt_number } : {}),
+          ...(typeof body.dispatch_idempotency_key === "string" ? { dispatch_idempotency_key: body.dispatch_idempotency_key } : {}),
+          ...(typeof body.workspace_lease_nonce === "string" ? { workspace_lease_nonce: body.workspace_lease_nonce } : {}),
+        }),
+      });
+      if (!startedRes.ok) {
+        throw new Error("worker started lifecycle event failed: " + startedRes.status + " " + (await startedRes.text()));
+      }
+    }
     const workerToken = signWorkerToken({
       tokenVersion: 2,
       role: "worker",
@@ -196,7 +223,22 @@ async function executeWorkerRun(body, remoteRunId) {
       name: "submit_for_review",
       arguments: {
         sessionId: workSessionId,
-        summary: "Worker Round 2: bumped version to " + nextVersion + " per reviewer feedback",
+        message: [
+          "## Conclusion",
+          "Worker Round 2: bumped feature.ts version to " + nextVersion + " per reviewer feedback.",
+          "## Scope",
+          "- feature.ts",
+          "## Changes",
+          "- \`feature.ts\`: Updated exported version constant to " + nextVersion + " — Satisfy Round 1 review change request.",
+          "## Verification",
+          "- Fixture build check: not_run",
+          "## Remaining Issues",
+          "- None",
+          "## Limitations",
+          "- None",
+          "## Recommended Next Steps",
+          "- Approve Round 2 submission.",
+        ].join("\\n"),
         ...(sc.feedback.continuationId ? { continuationId: sc.feedback.continuationId } : {}),
       },
     });
@@ -211,6 +253,7 @@ async function executeWorkerRun(body, remoteRunId) {
 
 let runCounter = 0;
 const dispatches = new Map();
+const activeSessions = new Set();
 const server = createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
     res.writeHead(200, { "content-type": "application/json" });
@@ -247,7 +290,8 @@ const server = createServer(async (req, res) => {
     }
     res.writeHead(202, { "content-type": "application/json" });
     res.end(JSON.stringify(responseBody));
-    if (workSessionId) {
+    if (workSessionId && !activeSessions.has(workSessionId)) {
+      activeSessions.add(workSessionId);
       void executeWorkerRun({ ...body, session_id: workSessionId }, remoteRunId);
     }
     return;
@@ -292,7 +336,8 @@ async function main() {
 
   const runId = `r23wrk_${randomUUID().slice(0, 12)}`;
   const harnessRunId = `harness_${runId}`;
-  const tmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
+  const rawTmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
+  const tmpRoot = typeof realpathSync.native === "function" ? realpathSync.native(rawTmpRoot) : realpathSync(rawTmpRoot);
   const stateDir = join(tmpRoot, "state");
   const repoDir = join(tmpRoot, "workspace");
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -302,7 +347,7 @@ async function main() {
   execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
   writeFileSync(join(repoDir, "feature.ts"), "export const version = 0;\n", "utf8");
   execFileSync("git", ["add", "feature.ts"], { cwd: repoDir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["-c", "user.name=Kontrol", "-c", "user.email=kontrol@local", "commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
 
   const prevProfile = process.env.KONTROL_QUALIFICATION_PROFILE;
   const prevLoopback = process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP;
@@ -384,6 +429,7 @@ async function main() {
   try {
     const ownerToken = `r22-owner-${randomUUID()}`;
     const agentSecret = `r22-agent-${randomUUID()}`;
+    const adapterSecret = `r22-adapter-${randomUUID()}`;
     const oauthOwnerToken = `r22-oauth-owner-${randomUUID()}`;
     let ownerPort;
     let publicPort;
@@ -415,7 +461,7 @@ async function main() {
           KONTROL_POLICY_MODE: "allow",
           KONTROL_ACP_AGENT_SECRET: agentSecret,
           KONTROL_ACP_REVIEWER_SECRET: ownerToken,
-          KONTROL_ACP_ADAPTER_SECRET: `r22-adapter-${randomUUID()}`,
+          KONTROL_ACP_ADAPTER_SECRET: adapterSecret,
           KONTROL_TOOL_MODE: "full",
           KONTROL_WEBHOOK_ALLOWED_HOSTS: `127.0.0.1:${cbPort}`,
           KONTROL_QUALIFICATION_PROFILE: "isolated_qualification",
@@ -465,7 +511,7 @@ async function main() {
         KONTROL_POLICY_MODE: "allow",
         KONTROL_ACP_AGENT_SECRET: agentSecret,
         KONTROL_ACP_REVIEWER_SECRET: ownerToken,
-        KONTROL_ACP_ADAPTER_SECRET: `r21-adapter-${randomUUID()}`,
+        KONTROL_ACP_ADAPTER_SECRET: adapterSecret,
         KONTROL_TOOL_MODE: "full",
         KONTROL_WEBHOOK_ALLOWED_HOSTS: `127.0.0.1:${cbPort}`,
         KONTROL_LOGGING_LEVEL: "error",
@@ -503,12 +549,14 @@ async function main() {
     writeFileSync(workerScriptPath, FIXTURE_WORKER_SOURCE, "utf8");
     const workerEvents = [];
     const workerStderr = [];
+    const workerCredentialFile = join(tmpRoot, "worker-credential.txt");
     workerChild = spawn(process.execPath, [workerScriptPath], {
       cwd: tmpRoot,
       env: {
         ...process.env,
         KONTROL_OWNER_MCP_URL: ownerMcpUrl,
         KONTROL_ACP_AGENT_SECRET: agentSecret,
+        KONTROL_AGENT_CREDENTIAL_FILE: workerCredentialFile,
         KONTROL_WORKER_TOKEN_MODULE: resolve("src/acp-worker-token.mjs"),
         KONTROL_WORKSPACE_DIR: repoDir,
       },
@@ -529,12 +577,15 @@ async function main() {
     const readyEvent = await waitFor(() => workerEvents.find((e) => e.event === "worker_ready"));
     const workerAgentId = "r21-fixture-worker";
     const agentRegistry = createAgentRegistryManager(db);
-    agentRegistry.register({
+    const registeredWorker = agentRegistry.register({
       name: workerAgentId,
       url: `http://127.0.0.1:${readyEvent.port}`,
       role: "agent",
       ttlSeconds: 600,
     });
+    if (registeredWorker.agentCredential) {
+      writeFileSync(workerCredentialFile, registeredWorker.agentCredential, { mode: 0o600 });
+    }
     recordAssertion("fixture_worker_spawned_and_registered", Boolean(readyEvent.port), `Spawned worker process on port ${readyEvent.port}.`);
 
     // Owner MCP initialize + open_workspace
@@ -689,7 +740,13 @@ async function main() {
     );
 
     // Wait for Round 2 wake event produced autonomously by the spawned worker consuming the continuation!
-    const evt2 = await waitFor(() => receivedEvents.find((e) => e.payload?.invocationId && e.payload.invocationId !== inv1Id));
+    const evt2 = await waitFor(
+      () => receivedEvents.find((e) => e.payload?.invocationId && e.payload.invocationId !== inv1Id),
+      20_000,
+      50,
+    ).catch((err) => {
+      throw new Error(`${err instanceof Error ? err.message : String(err)} (receivedEvents=${receivedEvents.length}, workerEvents=${JSON.stringify(workerEvents)}, workerStderr=${JSON.stringify(workerStderr.join(""))})`);
+    });
     const inv2Id = evt2.payload?.invocationId;
     const workerDone = await waitFor(() => workerEvents.find((e) => e.event === "worker_loop_done"));
     const featureContent = readFileSync(join(repoDir, "feature.ts"), "utf8");
@@ -849,7 +906,7 @@ async function main() {
     else process.env.KONTROL_QUALIFICATION_PROFILE = prevProfile;
     if (prevLoopback === undefined) delete process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP;
     else process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP = prevLoopback;
-    rmSync(tmpRoot, { recursive: true, force: true });
+    try { rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 }
 

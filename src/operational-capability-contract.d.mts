@@ -9,6 +9,12 @@ export declare const UNATTENDED_EXTERNAL_PROFILES: readonly string[];
 
 export declare function isLegacyWebUiQualificationKind(kind: string): boolean;
 
+export declare function assertConsistentOperationalProfileContract(options?: {
+  deploymentProfile?: string;
+  requireAgentMessageReceipt?: boolean;
+  requirePersistentReviewLoop?: boolean;
+}): void;
+
 export declare function resolveContractRequiredQualificationKinds(options?: {
   deploymentProfile?: string;
   defaultConversationMode?: string;
@@ -17,4 +23,5 @@ export declare function resolveContractRequiredQualificationKinds(options?: {
   requirePersistentReviewLoop?: boolean;
   requireExternalReviewerRoundTrip?: boolean;
   agentDeclaresReplyResume?: boolean;
+  strictDeclaration?: boolean;
 }): QualificationKind[];

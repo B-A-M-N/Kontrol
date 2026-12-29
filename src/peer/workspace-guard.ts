@@ -7,7 +7,7 @@
  */
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import type { ServerConfig } from "../config.js";
 import { isPathInsideRoot } from "../roots.js";
@@ -18,13 +18,25 @@ import type { ConnectionContext } from "../mcp/connection-context.js";
  * human-readable denial reason. Only applies to peer connections — owner,
  * reviewer, and worker connections keep their existing authority paths.
  */
+function canonicalizeRootPath(target: string): string {
+  const toReal = typeof realpathSync.native === "function" ? realpathSync.native : realpathSync;
+  try {
+    return toReal(resolve(target));
+  } catch {
+    return resolve(target);
+  }
+}
+
 export function peerWorkspaceDenied(
   connectionContext: ConnectionContext | undefined,
   workspaceRoot: string,
 ): string | undefined {
   if (connectionContext?.authenticatedRole !== "peer") return undefined;
   const grants = connectionContext.peerGrantedRoots ?? [];
-  if (grants.some((grant) => isPathInsideRoot(workspaceRoot, grant))) return undefined;
+  const canonicalWorkspace = canonicalizeRootPath(workspaceRoot);
+  if (grants.some((grant) => isPathInsideRoot(workspaceRoot, grant) || isPathInsideRoot(canonicalWorkspace, canonicalizeRootPath(grant)))) {
+    return undefined;
+  }
   return `Forbidden: peer is not granted access to workspace root ${workspaceRoot}.`;
 }
 
@@ -78,8 +90,10 @@ function persistPeerWorktreeOwners(stateDir: string): void {
   }
   try {
     renameSync(temporaryPath, path);
-    const directoryFd = openSync(resolve(stateDir), "r");
-    try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
+    if (process.platform !== "win32") {
+      const directoryFd = openSync(resolve(stateDir), "r");
+      try { fsyncSync(directoryFd); } finally { closeSync(directoryFd); }
+    }
   } catch (error) {
     // Keep the old authority record intact if publication failed. A leftover
     // uniquely named temporary file is inert and can be removed by bounded

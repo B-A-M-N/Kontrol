@@ -1,3 +1,5 @@
+import { createLeasedMissionState } from "./leased-state.js";
+import { planMissionSupervisorTransport, attachMissionSupervisorTransport } from "./supervisor-transport.js";
 /**
  * MissionControlService — the behavior behind the supervised-mission tools.
  *
@@ -38,13 +40,18 @@ const errorText = (error: unknown) => (error instanceof Error ? error.message : 
 /** Narrow ports for behavior that still lives in bridge-level helpers. */
 export interface MissionControlPorts {
   /** Preflight a healthy dispatchable agent; undefined when none is available. */
-  selectAgent(agentName: string | undefined): Promise<{ name: string } | undefined>;
+  selectAgent(agentName: string | undefined): Promise<{ id?: string; name: string } | undefined>;
+  buildTaskContract?(
+    objective: string,
+    options?: Parameters<typeof import("../bridge/shared.js").buildWorkSessionTaskContract>[1],
+  ): import("../work-sessions/types.js").WorkSessionTaskContract;
+  verifyLeasedBaseline?(workspaceSessionId: string, workSessionId: string, baseline: Awaited<ReturnType<MissionControlPorts["captureBaseline"]>>): Promise<void>;
   captureBaseline(workspaceSessionId: string): Promise<{ baselineKind: WorkspaceSnapshotKind; baselineRef: string; baselineCommit: string }>;
   /** Returns a transport-shaped failure when the checkout lease is unavailable. */
   acquireCheckoutLease(workspaceSessionId: string, workSessionId: string): Promise<unknown | undefined>;
   renderMissionPrompt(workSessionId: string, objective: string): string;
   dispatchWorker(input: {
-    task: string; workspaceSessionId: string; workSessionId: string; agentName: string; appendSessionInstructions: boolean;
+    task: string; workspaceSessionId: string; workSessionId: string; agentName: string; expectedAgentId?: string; appendSessionInstructions: boolean;
   }): Promise<{ status: string; runId: string; error?: string }>;
   buildPacket(workSessionId: string, detail?: "summary" | "current" | "full"): Promise<unknown>;
   /** Server verification configuration; absent means fail closed. */
@@ -119,34 +126,11 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
         };
       }
       const effectiveDecisionMode = input.decisionMode ?? deps.defaultDecisionMode ?? "deterministic";
-      let webuiPlan: import("../webui-projects/types.js").WebUiReviewBootstrapPlan | undefined;
-      if (effectiveDecisionMode === "webui_guarded") {
-        if (!ports.webuiReviewBootstrap) {
-          return {
-            kind: "error",
-            message: "webui_setup_required (bootstrap_unavailable): WebUI review bootstrap is unavailable; refusing to dispatch worker without supervisor transport.",
-          };
-        }
-        const requestedSettlementMode =
-          input.webuiSettlementMode
-          ?? ports.resolveWebUiSettlementMode?.(input.webuiProvider ?? "chatgpt");
-        const webuiCheck = await ports.webuiReviewBootstrap.preflight({
-          workspaceSessionId: input.workspaceSessionId,
-          operatorPrincipalId: caller.principalId ?? "",
-          ownerContextId: caller.ownerContextId ?? caller.principalId,
-          provider: input.webuiProvider,
-          purpose: "supervisor_transport",
-          ...(requestedSettlementMode ? { settlementMode: requestedSettlementMode } : {}),
-          conversationMode: input.webuiConversationMode,
-          pinnedTargetId: input.pinnedTargetId,
-        });
-        if (!webuiCheck.ok) {
-          return {
-            kind: "error",
-            message: `webui_setup_required (${webuiCheck.code}): ${webuiCheck.message}`,
-          };
-        }
-        webuiPlan = webuiCheck.plan;
+      let webuiPlan: Awaited<ReturnType<typeof planMissionSupervisorTransport>>;
+      try {
+        webuiPlan = await planMissionSupervisorTransport({ ...input, decisionMode: effectiveDecisionMode }, caller, ports);
+      } catch (error) {
+        return { kind: "error", message: errorText(error) };
       }
       let baseline: Awaited<ReturnType<MissionControlPorts["captureBaseline"]>>;
       try {
@@ -154,12 +138,21 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
       } catch (error) {
         return { kind: "error", message: `Cannot begin supervised work without a durable workspace baseline: ${errorText(error)}` };
       }
+      const effectiveWorkflowMode = input.workflowMode ?? "kontrol_enforced";
+      const taskContract = ports.buildTaskContract?.(input.objective, {
+        workflowMode: effectiveWorkflowMode,
+        requiredComponents: (input.acceptanceCriteria ?? [])
+          .map((c) => c.id ?? c.description)
+          .filter((v): v is string => Boolean(v && v.trim())),
+      });
       const created = workSessions.create({
         workspaceSessionId: input.workspaceSessionId,
         submittedBy: caller.principalId ?? "reviewer",
         title: input.objective.slice(0, 80),
+        taskKind: taskContract?.taskKind,
+        taskContract,
         completionPolicy: "reviewer_approval_required",
-        workflowMode: input.workflowMode ?? "kontrol_enforced",
+        workflowMode: effectiveWorkflowMode,
         ownerContextId: caller.ownerContextId ?? caller.principalId,
         principalId: caller.principalId,
       });
@@ -171,43 +164,16 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
       let mission: ReturnType<MissionLedger["createMission"]> | undefined;
       let supervisorRun: ReturnType<SupervisorRuns["create"]> | undefined;
       try {
-        mission = missionLedger.createMission({
-          workSessionId: created.id,
-          workspaceSessionId: input.workspaceSessionId,
-          objective: input.objective,
-          desiredOutcome: input.desiredOutcome,
-          constraints: input.constraints,
-          nonGoals: input.nonGoals,
-          acceptanceCriteria: input.acceptanceCriteria,
-          supervisorInstructions: input.supervisorInstructions,
-          maxCorrectionRounds: input.maxCorrectionRounds,
-          finalVerification: input.finalVerification,
-          reviewCoverage: input.reviewCoverage,
-          completionClaim: input.completionClaim,
-          outcomeEvidence: input.outcomeEvidence,
-          outcomeExpectedBehavior: input.outcomeExpectedBehavior,
-          ...baseline,
+        await ports.verifyLeasedBaseline?.(input.workspaceSessionId, created.id, baseline);
+        createLeasedMissionState({
+          ...input, workSessionId: created.id, baseline, fallbackWorkOrder: input.objective, decisionMode: effectiveDecisionMode,
+        }, { missionLedger, supervisorRuns }, {
+          mission: (value) => { mission = value; },
+          supervisor: (value) => { supervisorRun = value; },
         });
-        // Correction rounds are an evidence/convergence policy and are deliberately
-        // not copied into the supervisor's emergency cycle guard.
-        supervisorRun = supervisorRuns?.create({
-          missionId: mission.id, workSessionId: created.id, workspaceSessionId: input.workspaceSessionId,
-          autonomyMode: input.autonomyMode, approvalMode: input.approvalMode,
-          decisionMode: input.decisionMode ?? deps.defaultDecisionMode,
-          maxWallTimeMs: input.maxWallTimeMinutes ? input.maxWallTimeMinutes * 60_000 : undefined,
-        });
-        missionLedger.createWorkOrder(mission.id, created.id, input.workOrder ?? { objectiveForThisTurn: input.objective });
         if (effectiveDecisionMode === "webui_guarded" && ports.webuiReviewBootstrap && webuiPlan !== undefined) {
           try {
-            const resolvedSettlementMode =
-              webuiPlan.settlementMode
-              ?? input.webuiSettlementMode
-              ?? ports.resolveWebUiSettlementMode?.(webuiPlan.provider)
-              ?? "reviewer_only";
-            await ports.webuiReviewBootstrap.attachToWorkSession(created.id, webuiPlan, {
-              purpose: "supervisor_transport",
-              settlementMode: resolvedSettlementMode,
-            });
+            await attachMissionSupervisorTransport(created.id, webuiPlan, input.webuiSettlementMode, ports);
           } catch (bootstrapError) {
             const msg = errorText(bootstrapError);
             eventStore.appendEvent({
@@ -223,6 +189,7 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
           workspaceSessionId: input.workspaceSessionId,
           workSessionId: created.id,
           agentName: preflight.name,
+          expectedAgentId: preflight.id,
           appendSessionInstructions: true,
         });
         if (dispatch.status === "failed") throw new Error(dispatch.error ?? "ACP worker dispatch failed");

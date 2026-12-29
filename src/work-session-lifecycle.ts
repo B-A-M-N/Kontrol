@@ -1,4 +1,5 @@
-import { requiresReviewerApproval, type CompletionPolicy } from "./work-sessions/types.js";
+import { isTerminalWorkSessionStatus, requiresReviewerApproval, validWorkSessionPolicy, type CompletionPolicy, type WorkSession } from "./work-sessions/types.js";
+import type { EventStore } from "./event-log.js";
 
 export type WorkSessionCompletionPolicy = CompletionPolicy;
 
@@ -83,4 +84,37 @@ export function workSessionTerminalOutcomeFromStatus(
       : { terminal: true, successful: true, status: "completed" };
   }
   return undefined;
+}
+
+/**
+ * Logical settlement is independent of a caller's event cursor. A finished
+ * attempt alone cannot settle a session parked on review or a sleeping reply.
+ * The indexed latest applicable lifecycle evidence is only a consistency
+ * check against the durable session status, never authority to approve.
+ */
+export function resolveLogicalTerminalOutcome(
+  session: Pick<WorkSession, "id" | "status" | "completionPolicy" | "workflowMode" | "latestSubmission">,
+  events: Pick<EventStore, "getLatestEventByTypesForSession" | "getEventsForSession">,
+) {
+  if (!validWorkSessionPolicy(session.completionPolicy, session.workflowMode)) {
+    return { terminal: false, successful: false, terminalEventType: undefined, reconciliationRequired: true };
+  }
+  // A direct session may voluntarily enter review. An explicit submission is
+  // then a logical review obligation regardless of its original default.
+  const logicalPolicy = session.latestSubmission ? "reviewer_approval_required" : session.completionPolicy;
+  const durable = workSessionTerminalOutcomeFromStatus(session.status, logicalPolicy);
+  const types = CANONICAL_TERMINAL_EVENT_TYPES.filter((type) =>
+    Boolean(workSessionTerminalOutcome(type, logicalPolicy)));
+  const latest = typeof events.getLatestEventByTypesForSession === "function"
+    ? events.getLatestEventByTypesForSession(session.id, types)
+    : [...events.getEventsForSession(session.id)].reverse().find((event) => types.includes(event.type as typeof types[number]));
+  const observed = workSessionTerminalOutcome(latest?.type, logicalPolicy);
+  const reconciliationRequired = (isTerminalWorkSessionStatus(session.status) && !durable)
+    || Boolean(durable && observed && durable.status !== observed.status);
+  return {
+    terminal: Boolean(durable),
+    successful: reconciliationRequired ? false : durable?.successful,
+    terminalEventType: durable && observed?.status === durable.status ? latest?.type : undefined,
+    reconciliationRequired,
+  };
 }

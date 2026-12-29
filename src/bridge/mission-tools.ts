@@ -14,11 +14,13 @@ import { checkQualificationWindowDispatchAdmission } from "../deployment/qualifi
 import { registerMutationAppTool } from "./app-tool.js";
 import { missionVerificationOptionsFromConfig } from "./verification-options.js";
 import { criterionUpdateSchema, dispatchAgentTask, findingSchema, findingUpdateSchema, supervisedMissionOptionsSchema, supervisorPacket, workOrderSchema } from "./context.js";
-import { acquireCheckoutModifyLease, captureMissionBaseline, forbidden, isReviewer, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, renderMissionPrompt, workspaceAppModelAndAppMeta } from "./shared.js";
+import { acquireCheckoutModifyLease, buildWorkSessionTaskContract, captureMissionBaseline, forbidden, isReviewer, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, renderMissionPrompt, workspaceAppModelAndAppMeta } from "./shared.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { normalizeWorkspaceSnapshotIdentity } from "../review-checkpoints.js";
 import { createMissionControlService } from "../mission-control/service.js";
+import { dispatchToRegisteredAgent } from "./dispatch-service.js";
+import { bindDirectAuditOrigin, directAuditOriginSchema } from "../mission/audit-report.js";
 
 function missionControl(config: BridgeConfig) {
   return createMissionControlService({
@@ -37,9 +39,25 @@ function missionControl(config: BridgeConfig) {
           name: agentName, role: "agent", adapterSecret: config.adapterSecret,
           clientPlatformHint: config.connectionContext?.clientPlatformHint,
         });
-        return selection.agent ? { name: selection.agent.name } : undefined;
+        return selection.agent ? { id: selection.agent.id, name: selection.agent.name } : undefined;
       },
       captureBaseline: (workspaceSessionId) => captureMissionBaseline(config, workspaceSessionId),
+      buildTaskContract: buildWorkSessionTaskContract,
+      verifyLeasedBaseline: async (workspaceId, workSessionId, baseline) => {
+        const root = config.workspaces.getWorkspace(workspaceId).root;
+        const matches = await config.reviewCheckpoints.assertSnapshotMatches?.({
+          workspaceId, root,
+          expected: { kind: baseline.baselineKind, ref: baseline.baselineRef, createdAt: new Date(0).toISOString() },
+        });
+        if (matches === false || (matches === undefined && config.serverConfig)) {
+          throw new Error("The leased workspace no longer matches the accepted mission baseline; replan before dispatch.");
+        }
+        if (config.reviewCheckpoints.captureWorkSessionBaseline) {
+          await config.reviewCheckpoints.captureWorkSessionBaseline({ workspaceId, root, workSessionId });
+        } else if (config.serverConfig) {
+          throw new Error("Cannot pin the reviewed worker's original workspace baseline.");
+        }
+      },
       acquireCheckoutLease: async (workspaceSessionId, workSessionId) => acquireCheckoutModifyLease(config, workspaceSessionId, workSessionId),
       renderMissionPrompt: (workSessionId, objective) => renderMissionPrompt(config, workSessionId, objective),
       dispatchWorker: async (input) => {
@@ -111,7 +129,11 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
         agentName: z.string().optional().describe("Optional registered ACP agent name. Omit to prefer the platform-native registered harness, then any healthy role=agent adapter."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
-      outputSchema: { workSessionId: z.string(), runId: z.string(), status: z.string(), packet: z.unknown() },
+      outputSchema: { workSessionId: z.string(), runId: z.string(), status: z.string(), packet: z.unknown(),
+        reviewRouteId: z.string().optional(), reviewThreadId: z.string().optional(),
+        agentId: z.string().optional(), agentName: z.string().optional(), reviewEnrollmentId: z.string().optional(),
+        webuiProvider: z.string().optional(), webuiProjectBindingId: z.string().optional(),
+        webuiProjectBindingRevision: z.number().optional() },
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: false },
     },
@@ -128,25 +150,27 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       if (!windowAdmission.allowed) {
         return textError(windowAdmission.reason ?? "Supervised work is blocked by the active qualification window.");
       }
-      const result = await missionControl(config).begin(
-        { workspaceSessionId, objective, ...rest },
-        { ownerContextId: liveOwnerContextId(config) ?? config.principalId, principalId: livePrincipalId(config) },
-      );
-      switch (result.kind) {
-        case "error": return textError(result.message);
-        case "lease_failed": return result.response;
-        case "started":
-          return {
-            content: [{ type: "text" as const, text: `Supervised work started in ${result.workSessionId}; worker status=${result.status}.` }],
-            structuredContent: { workSessionId: result.workSessionId, runId: result.runId, status: result.status, packet: result.packet },
-          };
-        case "dispatch_failed":
-          return {
-            content: [{ type: "text" as const, text: `Supervised work failed before dispatch: ${result.reason}` }],
-            structuredContent: { workSessionId: result.workSessionId, runId: "", status: "failed", packet: result.packet },
-            isError: true,
-          };
-      }
+      const missionOptions = supervisedMissionOptionsSchema.safeParse(rest);
+      if (!missionOptions.success) return textError(missionOptions.error.issues.map((issue) => issue.message).join("; "));
+      const result = await dispatchToRegisteredAgent(config, {
+        task: objective, workspaceSessionId, agentName: rest.agentName, clientMutationId: rest.clientMutationId,
+        completionPolicy: "reviewer_approval_required", workflowMode: missionOptions.data.workflowMode ?? "kontrol_enforced",
+        dispatchIntent: "required_delegate", submittedBy: livePrincipalId(config) ?? "reviewer",
+        mission: { objective, ...missionOptions.data, workOrder: rest.workOrder },
+      });
+      if (!result.workSessionId) return textError(result.error ?? result.reason ?? result.text ?? "Supervised work was not admitted.");
+      return {
+        content: [{ type: "text" as const, text: `Supervised work ${result.status} in ${result.workSessionId}. ${result.error ?? ""}`.trim() }],
+        structuredContent: {
+          workSessionId: result.workSessionId, runId: result.runId ?? "", status: result.status,
+          reviewRouteId: result.reviewRouteId, reviewThreadId: result.reviewThreadId,
+          agentId: result.agentId, agentName: result.agentName, reviewEnrollmentId: result.reviewEnrollmentId,
+          webuiProvider: result.webuiProvider, webuiProjectBindingId: result.webuiProjectBindingId,
+          webuiProjectBindingRevision: result.webuiProjectBindingRevision,
+          packet: await supervisorPacket(config, result.workSessionId),
+        },
+        ...(result.isError ? { isError: true } : {}),
+      };
     },
   );
 
@@ -200,7 +224,7 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       inputSchema: {
         workSessionId: z.string(),
         comments: z.string().trim().min(1),
-        findings: z.array(findingSchema).optional(),
+        findings: z.array(findingSchema.extend({ directAuditOrigin: directAuditOriginSchema.optional().describe("For an origin of a future direct-audit FIXED claim, bind the exact finding semantics before verification. ID, requiredAction and requiredVerification must match.") })).optional(),
         criterionUpdates: z.array(criterionUpdateSchema.omit({ status: true }).extend({ status: z.enum(["unverified", "partially_verified", "failed"]) })).optional(),
         findingUpdates: z.array(findingUpdateSchema).optional(),
         evidence: z.array(z.object({
@@ -227,7 +251,10 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "continue_supervised_work");
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
-      const result = await missionControl(config).continue({ workSessionId, comments, findings, criterionUpdates, findingUpdates, evidence, workOrder });
+      let boundFindings;
+      try { boundFindings = findings?.map(bindDirectAuditOrigin); }
+      catch (error) { return textError(error instanceof Error ? error.message : String(error)); }
+      const result = await missionControl(config).continue({ workSessionId, comments, findings: boundFindings, criterionUpdates, findingUpdates, evidence, workOrder });
       switch (result.kind) {
         case "error": return textError(result.message);
         case "stopped":

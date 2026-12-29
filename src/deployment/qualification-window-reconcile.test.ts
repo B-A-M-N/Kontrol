@@ -16,16 +16,23 @@ import Database from "better-sqlite3";
 import {
   checkQualificationWindowDispatchAdmission,
   closeQualificationWindow,
+  evaluateProviderConfigReadiness,
   evaluateQualificationWindow,
   openQualificationWindow,
   qualificationWindowArchiveDir,
   qualificationWindowPath,
   readQualificationWindowState,
+  readVerifiedPreflightProviderFingerprint,
   reconcileQualificationWindow,
   transitionQualificationWindowOnAcceptance,
   verifyProductionAcceptanceForWindow,
 } from "./qualification-window.js";
-import { productionAcceptanceEvidencePath, writeProductionAcceptanceEvidence } from "../release-evidence.js";
+import {
+  productionAcceptanceEvidencePath,
+  providerPreflightEvidencePath,
+  writeProductionAcceptanceEvidence,
+} from "../release-evidence.js";
+import { signEvidence, writeEvidenceAtomic } from "../evidence-envelope.js";
 import { treeContentSha256 } from "../release-integrity.js";
 
 function createVerifiedArtifact(root: string, buildId: string): { artifactPath: string; contentSha256: string } {
@@ -451,7 +458,8 @@ async function runTests(): Promise<void> {
       });
       assert.equal(okVerified, true);
       // Architectural correction (Req 7): ordinary model/provider config changes
-      // MUST NOT revoke deployment-level production acceptance of the artifact.
+      // MUST NOT revoke deployment-level production acceptance of the artifact,
+      // while provider/adapter readiness surfaces the drift explicitly.
       const driftedProvider = verifyProductionAcceptanceForWindow({
         stateDir: accState,
         record: accWinState.record,
@@ -461,6 +469,72 @@ async function runTests(): Promise<void> {
         effectiveProviderConfigFingerprint: "d".repeat(64),
       });
       assert.equal(driftedProvider, true, "ordinary model/provider config change must not revoke deployment acceptance");
+
+      // Provider config readiness projection tests (3.1):
+      const matchedReadiness = evaluateProviderConfigReadiness({
+        expectedProviderConfigFingerprint: "c".repeat(64),
+        effectiveProviderConfigFingerprint: "c".repeat(64),
+      });
+      assert.equal(matchedReadiness.providerConfigState, "matched");
+      assert.equal(matchedReadiness.providerConfigDrift, false);
+
+      const driftedReadiness = evaluateProviderConfigReadiness({
+        expectedProviderConfigFingerprint: "c".repeat(64),
+        effectiveProviderConfigFingerprint: "d".repeat(64),
+      });
+      assert.equal(driftedReadiness.providerConfigState, "drifted");
+      assert.equal(driftedReadiness.providerConfigDrift, true);
+
+      const missingExpected = evaluateProviderConfigReadiness({
+        expectedProviderConfigFingerprint: undefined,
+        effectiveProviderConfigFingerprint: "d".repeat(64),
+      });
+      assert.equal(missingExpected.providerConfigState, "unknown", "missing expected fingerprint must be unknown, not silent matched");
+      assert.equal(missingExpected.providerConfigDrift, false);
+
+      const missingEffective = evaluateProviderConfigReadiness({
+        expectedProviderConfigFingerprint: "c".repeat(64),
+        effectiveProviderConfigFingerprint: undefined,
+      });
+      assert.equal(missingEffective.providerConfigState, "unknown", "missing effective fingerprint must be unknown, not silent matched");
+      assert.equal(missingEffective.providerConfigDrift, false);
+
+      // A fresh candidate-bound preflight receipt restores provider readiness to
+      // "matched" without re-deploying the immutable core artifact.
+      const preflightEnvelope = signEvidence(accState, {
+        producer: "hermes-provider-preflight",
+        executionId: "preflight-refresh-1",
+        candidateBuildId: "e36350dacbe79991",
+        contentSha256: newArt.contentSha256,
+        observedAt: now.toISOString(),
+        payload: {
+          candidateBuildId: "e36350dacbe79991",
+          contentSha256: newArt.contentSha256,
+          adapter: "hermes-agent",
+          provider: "hermes",
+          model: "gpt-5",
+          executionMode: "confined",
+          outcome: "passed",
+          providerConfigFingerprint: "d".repeat(64),
+          observedAt: now.toISOString(),
+        },
+      });
+      writeEvidenceAtomic(
+        providerPreflightEvidencePath(accState, "e36350dacbe79991"),
+        preflightEnvelope,
+      );
+      const refreshedExpected = readVerifiedPreflightProviderFingerprint(
+        accState,
+        "e36350dacbe79991",
+        newArt.contentSha256,
+      );
+      assert.equal(refreshedExpected, "d".repeat(64));
+      const restoredReadiness = evaluateProviderConfigReadiness({
+        expectedProviderConfigFingerprint: refreshedExpected,
+        effectiveProviderConfigFingerprint: "d".repeat(64),
+      });
+      assert.equal(restoredReadiness.providerConfigState, "matched");
+      assert.equal(restoredReadiness.providerConfigDrift, false);
       const okEval = evaluateQualificationWindow({
         windowState: accWinState,
         activeBuildId: "e36350dacbe79991",

@@ -1,9 +1,10 @@
 import { DEFAULT_CLAIM_LEASE_MS } from "../continuation.js";
 import type { DispatchOutboxEvent, OutboxClaim } from "../dispatch-outbox.js";
-import { lookupPeerDispatch } from "../acp-gateway.js";
+import { lookupPeerDispatch, probeAgent } from "../acp-gateway.js";
 import type { BridgeConfig } from "./context.js";
 import { resolveBoundExecutionTarget } from "./execution-target.js";
-import { acquireCheckoutModifyLease, checkoutLeaseMetadata } from "./shared.js";
+import { preflightContinuationAffinity, resolveOrRecoverExecutionBinding } from "./execution-affinity.js";
+import { acquireCheckoutModifyLease, checkoutLeaseMetadata, reviewedProxyCapabilityDenial } from "./shared.js";
 
 export interface ReplyDispatcher {
   start(): void;
@@ -343,7 +344,40 @@ export function createReplyDispatcher(config: BridgeConfig): ReplyDispatcher {
     const agent = run ? resolveReplyDispatchTarget(config, run.runId, reply.workSessionId) : undefined;
     if (!run || !agent) return { status: "failed" };
     const session = config.workSessions.get(reply.workSessionId);
-    if (!session) return { status: "failed" };
+    if (!session || reviewedProxyCapabilityDenial(agent, session.completionPolicy, session.workflowMode)) {
+      return { status: "failed" };
+    }
+    const binding = resolveOrRecoverExecutionBinding(config, reply.workSessionId, run.runId);
+    let requiredExecutionAffinity: import("../review-thread/worker-execution-identity.js").RequiredWorkerExecutionAffinity | undefined;
+    if (binding) {
+      let liveProbeIdentity: import("../review-thread/worker-execution-identity.js").CanonicalExecutionIdentity | undefined;
+      if (/^https?:\/\//i.test(agent.url)) {
+        const probe = await probeAgent(agent.url, config.adapterSecret);
+        if (probe.healthy) liveProbeIdentity = probe.executionIdentity;
+      }
+      const preflight = preflightContinuationAffinity(
+        binding,
+        agent,
+        (liveProbeIdentity as unknown as import("../acp-registry.js").AdapterRuntimeMetadata | undefined)
+          ?? config.agentRegistry.getAgentAdapterMetadata?.(agent.id),
+      );
+      if (!preflight.ok) {
+        config.eventStore.appendEvent({
+          type: "worker.execution_affinity_mismatch",
+          sessionId: reply.workSessionId,
+          payload: {
+            replyId: reply.id,
+            replyRevision: reply.replyRevision,
+            runId: run.runId,
+            reason: preflight.reason,
+            requiresExplicitHandoff: true,
+          },
+        });
+        return { status: "failed" };
+      }
+      requiredExecutionAffinity = preflight.requiredAffinity;
+    }
+    const stableReplyContinuationId = `reply-cont:${reply.id}:rev:${reply.replyRevision}`;
     const previousLease = config.workSessions.getWorkspaceLeaseForSession(reply.workSessionId);
     const activePreviousLease = previousLease && Date.parse(previousLease.expiresAt) > Date.now() ? previousLease : undefined;
     const leaseConflict = await acquireCheckoutModifyLease(config, session.workspaceSessionId, reply.workSessionId, { takeover: true });
@@ -373,6 +407,8 @@ export function createReplyDispatcher(config: BridgeConfig): ReplyDispatcher {
           workspaceSessionId: session.workspaceSessionId,
           workSessionId: reply.workSessionId,
           existingRunId: run.runId,
+          continuationId: stableReplyContinuationId,
+          ...(requiredExecutionAffinity ? { requiredExecutionAffinity } : {}),
           dispatchIdempotencyKey,
           ...checkoutLeaseMetadata(config, reply.workSessionId),
           mode: "async",

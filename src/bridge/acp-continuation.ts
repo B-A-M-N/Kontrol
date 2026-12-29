@@ -6,13 +6,18 @@ import { hasConfirmedWorkerAttemptExit } from "../acp-registry.js";
 import { callRemoteAgent, probeAgent, selectHealthyAgent } from "../acp-gateway.js";
 import { deriveStableDispatchKey } from "./dispatch-identity.js";
 import { resolveBoundExecutionTarget } from "./execution-target.js";
+import {
+  preflightContinuationAffinity,
+  resolveOrRecoverExecutionBinding,
+  transitionBindingAfterCommittedHandoff,
+} from "./execution-affinity.js";
 import type { AgentCallResult } from "../acp-gateway.js";
 import { DEFAULT_CLAIM_LEASE_MS } from "../continuation.js";
 import type { Continuation } from "../continuation.js";
 import type { DispatchOutboxEvent } from "../dispatch-outbox.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
 import type { BridgeConfig } from "./context.js";
-import { acquireCheckoutModifyLease, checkoutLeaseMetadata, renderMissionPrompt, resolveHealthyAgentUrl, workSessionInstructions } from "./shared.js";
+import { acquireCheckoutModifyLease, checkoutLeaseMetadata, renderMissionPrompt, resolveHealthyAgentUrl, reviewedProxyCapabilityDenial, workSessionInstructions } from "./shared.js";
 import type { DispatchContext } from "./dispatch-context.js";
 import { claimOf, markContinuationDispatchFailed, markTransferredFeedbackConsumed, recordHandoffState, supersedeContinuation } from "./dispatch-context.js";
 import type { HandoffEvent } from "./dispatch-context.js";
@@ -164,6 +169,7 @@ export async function defaultResume(
   destination: Pick<import("../acp-registry.js").AgentInfo, "id" | "name" | "url"> | string = "cli-coding-agent",
   contextTransfer?: { id: string; sha256: string; packet: Record<string, unknown>; fresh: boolean },
   takeoverGuard?: ResumeTakeoverGuard,
+  liveProbeIdentity?: import("../review-thread/worker-execution-identity.js").CanonicalExecutionIdentity,
 ): Promise<AgentCallResult> {
   const previousLease = config.workSessions.getWorkspaceLeaseForSession(continuation.sessionId);
   const activePreviousLease = previousLease && Date.parse(previousLease.expiresAt) > Date.now() ? previousLease : undefined;
@@ -236,9 +242,28 @@ export async function defaultResume(
       taskContract: workSession?.taskContract,
       auditCoverage: workSession?.auditCoverage,
       isContinuation: true,
+      completionPolicy: workSession?.completionPolicy,
     })}`,
   ].filter(Boolean).join("\n\n");
   try {
+    const capabilityDenial = reviewedProxyCapabilityDenial(agent, workSession?.completionPolicy, workSession?.workflowMode);
+    if (capabilityDenial) throw new Error(capabilityDenial);
+    let requiredExecutionAffinity: import("../review-thread/worker-execution-identity.js").RequiredWorkerExecutionAffinity | undefined;
+    if (!contextTransfer && agent) {
+      const binding = resolveOrRecoverExecutionBinding(config, continuation.sessionId, run?.runId);
+      if (binding) {
+        const preflight = preflightContinuationAffinity(
+          binding,
+          agent,
+          (liveProbeIdentity as unknown as import("../acp-registry.js").AdapterRuntimeMetadata | undefined)
+            ?? config.agentRegistry.getAgentAdapterMetadata?.(agent.id),
+        );
+        if (!preflight.ok) {
+          throw new Error(preflight.reason);
+        }
+        requiredExecutionAffinity = preflight.requiredAffinity;
+      }
+    }
     const result = await callRemoteAgent(
       { agentRegistry: config.agentRegistry, workspaces: config.workspaces, workSessions: config.workSessions, eventStore: config.eventStore, adapterSecret: config.adapterSecret },
       {
@@ -258,6 +283,7 @@ export async function defaultResume(
         task,
       }),
       continuationId: continuation.id,
+      ...(requiredExecutionAffinity ? { requiredExecutionAffinity } : {}),
       ...(contextTransfer ? { contextTransfer } : {}),
       ...checkoutLeaseMetadata(config, continuation.sessionId),
       mode: "async",
@@ -315,6 +341,7 @@ export async function dispatchAcpContinuation(
         ? handoffPayload.toAgentId
         : undefined;
       let selectedAgent: import("../acp-registry.js").AgentInfo | undefined;
+      let probedExecutionIdentity: import("../review-thread/worker-execution-identity.js").CanonicalExecutionIdentity | undefined;
 
       if (handoff) {
         // Explicit handoff: route strictly to the reviewer-selected destination.
@@ -381,6 +408,42 @@ export async function dispatchAcpContinuation(
         if (bound.ok) {
           const probe = await probeAgent(bound.agent.url, ctx.config.adapterSecret);
           if (probe.healthy) {
+            probedExecutionIdentity = probe.executionIdentity;
+            const liveBinding = resolveOrRecoverExecutionBinding(ctx.config, claimed.sessionId, existingRun.runId);
+            if (liveBinding) {
+              const liveCheck = preflightContinuationAffinity(
+                liveBinding,
+                bound.agent,
+                (probedExecutionIdentity as unknown as import("../acp-registry.js").AdapterRuntimeMetadata | undefined)
+                  ?? ctx.config.agentRegistry.getAgentAdapterMetadata?.(bound.agent.id),
+              );
+              if (!liveCheck.ok) {
+                const detail = `Bound worker harness/model drifted (${liveCheck.reason}); restore original model or issue explicit handoff.`;
+                ctx.config.eventStore.appendEvent({
+                  type: "continuation.worker_identity_drift",
+                  sessionId: claimed.sessionId,
+                  payload: {
+                    continuationId: claimed.id,
+                    expectedAgentId: bound.agent.id,
+                    expected: {
+                      agentId: liveBinding.agentId,
+                      adapter: liveBinding.adapter,
+                      provider: liveBinding.provider,
+                      model: liveBinding.model,
+                    },
+                    ...(probedExecutionIdentity ? { observed: probedExecutionIdentity } : {}),
+                    reason: liveCheck.reason,
+                    detail,
+                    requiresExplicitHandoff: true,
+                  },
+                });
+                ctx.config.continuationManager.release(ctx.dispatcherId, { id: claimed.id });
+                outboxEvent
+                  ? ctx.config.dispatchOutbox?.release(claimOf(outboxEvent), DEFAULT_CLAIM_LEASE_MS, detail)
+                  : undefined;
+                return "deferred";
+              }
+            }
             selectedAgent = bound.agent;
           } else {
             const probeDetail = [
@@ -636,6 +699,7 @@ export async function dispatchAcpContinuation(
               expectedLeaseNonce: preTakeoverLease?.leaseNonce,
               revalidateAdmission: checkPreDispatchAdmission,
             },
+            probedExecutionIdentity,
           );
         }
 
@@ -774,6 +838,13 @@ export async function dispatchAcpContinuation(
         if (transferId && handoff) {
           recordHandoffState(ctx.config, claimed.sessionId, handoff, "destination_ready");
           recordHandoffState(ctx.config, claimed.sessionId, handoff, "committed");
+          transitionBindingAfterCommittedHandoff(ctx.config, {
+            workSessionId: claimed.sessionId,
+            handoffTransferId: transferId,
+            dispatchIdempotencyKey: result.dispatchIdempotencyKey,
+            runId: result.runId ?? existingRun.runId,
+            attemptNumber: result.attemptNumber,
+          });
           // The immutable transfer packet carries the latest reviewer feedback
           // into the destination's fresh provider session. Mark that feedback
           // consumed only after destination acceptance is durably recorded, so

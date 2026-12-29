@@ -78,13 +78,15 @@ try {
   const badSecretStore = new SubscriptionSecretStore(secretsDir);
   badSecretStore.issue("k1");
   const secretFile = join(secretsDir, "reviewer-event-secrets.json");
-  chmodSync(secretFile, 0o644);
-  assert.throws(
-    () => badSecretStore.get("k1"),
-    (e: unknown) => e instanceof SubscriptionSecretStoreError && e.code === "insecure_permissions",
-    "secret store must fail closed on overly permissive file permissions",
-  );
-  chmodSync(secretFile, 0o600);
+  if (process.platform !== "win32") {
+    chmodSync(secretFile, 0o644);
+    assert.throws(
+      () => badSecretStore.get("k1"),
+      (e: unknown) => e instanceof SubscriptionSecretStoreError && e.code === "insecure_permissions",
+      "secret store must fail closed on overly permissive file permissions",
+    );
+    chmodSync(secretFile, 0o600);
+  }
   writeFileSync(secretFile, "{corrupted-json", { mode: 0o600 });
   assert.throws(
     () => badSecretStore.get("k1"),
@@ -730,5 +732,9 @@ try {
 
   console.log("http-ingress-and-events.test.ts: all K-WAKE-R2-005/010/011 & K-WAKE-INGRESS-001..005 live HTTP assertions passed");
 } finally {
-  rmSync(tmpRoot, { recursive: true, force: true });
+  try {
+    rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (error) {
+    if (process.platform !== "win32") throw error;
+  }
 }

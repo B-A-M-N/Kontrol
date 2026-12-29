@@ -67,7 +67,7 @@ export function ensureEvidenceKey(stateDir: string): Buffer {
   const path = evidenceKeyPath(stateDir);
   if (existsSync(path)) {
     const stat = lstatSync(path);
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error("Refusing unsafe evidence key permissions.");
+    if (!stat.isFile() || (process.platform !== "win32" && (stat.mode & 0o077) !== 0)) throw new Error("Refusing unsafe evidence key permissions.");
     return readFileSync(path);
   }
   const fd = openSync(path, "wx", 0o600);
@@ -85,7 +85,7 @@ export function loadEvidenceKey(stateDir: string): Buffer | undefined {
   if (!existsSync(path)) return undefined;
   try {
     const stat = lstatSync(path);
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0 || stat.size !== 32) return undefined;
+    if (!stat.isFile() || (process.platform !== "win32" && (stat.mode & 0o077) !== 0) || stat.size !== 32) return undefined;
     return readFileSync(path);
   } catch {
     return undefined;
@@ -138,7 +138,7 @@ export function readEvidenceEnvelope<T>(path: string): EvidenceEnvelope<T> | und
   if (!existsSync(path)) return undefined;
   try {
     const stat = lstatSync(path);
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0) return undefined;
+    if (!stat.isFile() || (process.platform !== "win32" && (stat.mode & 0o077) !== 0)) return undefined;
     const parsed = JSON.parse(readFileSync(path, "utf8")) as EvidenceEnvelope<T>;
     return parsed?.schemaVersion === EVIDENCE_SCHEMA_VERSION ? parsed : undefined;
   } catch {

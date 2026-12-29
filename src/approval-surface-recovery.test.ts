@@ -440,11 +440,11 @@ function addApproval(id: string, expiresAt?: string): ToolApprovalRequest {
   a003Requests.close();
   a003WorkspaceStore.close();
   a003Db.close();
-  rmSync(a003Root, { recursive: true, force: true });
+  try { rmSync(a003Root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
 }
 
 approvalRequests.close();
 workspaceStore.close();
 database.close();
-rmSync(root, { recursive: true, force: true });
+try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
 console.log("approval-surface-recovery.test.ts: all assertions passed");

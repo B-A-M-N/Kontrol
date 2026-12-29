@@ -58,6 +58,9 @@ const config = loadConfig({
   KONTROL_POLICY_MODE: "allow",
   KONTROL_LOG_LEVEL: "error",
   KONTROL_BUILD_ID: "exact-id-test-build",
+  // Prevent the reviewer turn dispatcher from launching a real host Chrome
+  // daemon during this unit test (settler commits settlement directly).
+  KONTROL_REVIEW_BROWSER_CHROME_PATH: join(root, "no-such-chrome-binary"),
 });
 
 const prevBuildId = process.env.KONTROL_BUILD_ID;
@@ -695,7 +698,11 @@ try {
   db.close();
   httpServer.closeAllConnections();
   await new Promise<void>((resolve) => httpServer.close(() => resolve()));
-  rmSync(root, { recursive: true, force: true });
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (err) {
+    if (process.platform !== "win32" || (err as NodeJS.ErrnoException)?.code !== "EBUSY") throw err;
+  }
 }
 
 console.log("exact-identity-routing.test.ts: all assertions passed");

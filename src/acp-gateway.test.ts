@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import { realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,14 +12,19 @@ import { createAcpServer } from "./acp-server.js";
 import { openDatabase, databasePath } from "./db/client.js";
 import { createAgentRegistryManager } from "./acp-registry.js";
 import { createWorkSessionManager } from "./work-sessions.js";
+import { createCancellationService } from "./review-workflow/cancellation-service.js";
+import { createContinuationManager } from "./continuation.js";
+import { createEventStore } from "./event-log.js";
+
+const TEST_WORKSPACE_ROOT = typeof realpathSync.native === "function" ? realpathSync.native(tmpdir()) : realpathSync(tmpdir());
 
 function seedWorkspace(dir: string, id: string): void {
   const db = new Database(databasePath(dir));
   db.pragma("foreign_keys = OFF");
-  db.exec(
+  db.prepare(
     `insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) ` +
-    `values ('${id}', '/tmp', 'active', 'checkout', 'false', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')`,
-  );
+    `values (?, ?, 'active', 'checkout', 'false', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')`,
+  ).run(id, TEST_WORKSPACE_ROOT);
   db.close();
 }
 
@@ -235,7 +241,7 @@ try {
       const workSession = workSessions.create({ workspaceSessionId: "ws-malformed-acceptance", submittedBy: "test" });
       const result = await callRemoteAgent({
         agentRegistry,
-        workspaces: { getWorkspace: () => ({ id: "ws-malformed-acceptance", root: "/tmp", mode: "checkout" }) } as any,
+        workspaces: { getWorkspace: () => ({ id: "ws-malformed-acceptance", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
         workSessions,
         adapterSecret: "secret",
       }, {
@@ -429,7 +435,7 @@ try {
     const app = express();
     app.use(express.json());
     app.use("/acp", createAcpServer(
-      { getWorkspace: () => ({ id: "ws-gateway", root: "/tmp", mode: "checkout" }) } as any,
+      { getWorkspace: () => ({ id: "ws-gateway", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
       workSessions,
       agentRegistry,
       "server-secret",
@@ -458,7 +464,7 @@ try {
     assert.equal(peerBody?.agent_name, "remote-agent");
     assert.equal(peerBody?.work_session_id, workSession.id);
     assert.equal(peerBody?.workspace_session_id, "ws-gateway");
-    assert.equal(peerBody?.workspace_root, "/tmp");
+    assert.equal(peerBody?.workspace_root, TEST_WORKSPACE_ROOT);
     assert.equal(responseBody.remote_run_id, "remote-direct");
     const persistedRun = agentRegistry.getRun(String(responseBody.kontrol_run_id));
     assert.equal(persistedRun?.status, "running", "adapter acceptance keeps logical run running");
@@ -486,7 +492,7 @@ try {
     const app = express();
     app.use(express.json());
     app.use("/acp", createAcpServer(
-      { getWorkspace: () => ({ id: "ws-roles", root: "/tmp", mode: "checkout" }) } as any,
+      { getWorkspace: () => ({ id: "ws-roles", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
       workSessions,
       agentRegistry,
       "operator-secret",
@@ -542,7 +548,7 @@ try {
       () => callRemoteAgent(
         {
           agentRegistry,
-          workspaces: { getWorkspace: () => ({ id: "ws-terminal", root: "/tmp", mode: "checkout" }) } as any,
+          workspaces: { getWorkspace: () => ({ id: "ws-terminal", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
           workSessions,
           adapterSecret: "secret",
         },
@@ -568,7 +574,7 @@ try {
       () => callRemoteAgent(
         {
           agentRegistry,
-          workspaces: { getWorkspace: () => ({ id: "ws-terminal", root: "/tmp", mode: "checkout" }) } as any,
+          workspaces: { getWorkspace: () => ({ id: "ws-terminal", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
           workSessions,
           adapterSecret: "secret",
         },
@@ -624,7 +630,7 @@ try {
     const destinationKey = "disp-destination-agent-continuation";
     const continued = await callRemoteAgent({
       agentRegistry,
-      workspaces: { getWorkspace: () => ({ id: "ws-destination-attempt", root: "/tmp", mode: "checkout" }) } as any,
+      workspaces: { getWorkspace: () => ({ id: "ws-destination-attempt", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
       workSessions,
       adapterSecret: "secret",
     }, {
@@ -689,7 +695,7 @@ try {
     const workSession = workSessions.create({ workspaceSessionId: "ws-response-loss", submittedBy: "test" });
     const gateway = {
       agentRegistry,
-      workspaces: { getWorkspace: () => ({ id: "ws-response-loss", root: "/tmp", mode: "checkout" }) } as any,
+      workspaces: { getWorkspace: () => ({ id: "ws-response-loss", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any,
       workSessions,
       adapterSecret: "secret",
     };
@@ -749,7 +755,9 @@ try {
     agentRegistry.close();
   }
 
-  {
+  for (const scenario of ["already-cancelled", "late-terminal", "late-running"] as const) {
+    const lateTerminalResponse = scenario === "late-terminal";
+    const lateRunning = scenario === "late-running";
     let resolveDispatch: (() => void) | undefined;
     let cancelSeen = false;
     let markStarted!: () => void;
@@ -767,7 +775,7 @@ try {
         res.end(JSON.stringify({
           run_id: "remote-delayed",
           accepted: true,
-          status: "running",
+          status: lateTerminalResponse ? "completed" : "running",
           dispatch_idempotency_key: body.dispatch_idempotency_key,
           output: [],
         }));
@@ -791,7 +799,10 @@ try {
     const workSessions = createWorkSessionManager(db);
     const agentRegistry = createAgentRegistryManager(db);
     const workSession = workSessions.create({ workspaceSessionId: "ws-race", submittedBy: "test" });
-    const run = agentRegistry.createRun({
+    const registered = lateRunning ? agentRegistry.register({
+      name: "remote-agent", url: `http://127.0.0.1:${delayedPort}`, role: "agent", ttlSeconds: 600,
+    }) : undefined;
+    const existingRun = lateRunning ? undefined : agentRegistry.createRun({
       agentName: "remote-agent",
       workspaceSessionId: "ws-race",
       workSessionId: workSession.id,
@@ -799,34 +810,92 @@ try {
       status: "running",
     });
 
+    const workspaces = { getWorkspace: () => ({ id: "ws-race", root: TEST_WORKSPACE_ROOT, mode: "checkout" }) } as any;
+    const events = lateRunning ? createEventStore(db) : undefined;
+    const continuations = lateRunning ? createContinuationManager(db) : undefined;
+    const cancellation = events && continuations ? createCancellationService({
+      db, workSessions, eventStore: events, continuationManager: continuations, agentRegistry,
+    }) : undefined;
+    const child = lateRunning ? workSessions.create({ workspaceSessionId: "ws-race", submittedBy: "test" }) : undefined;
+    const childRun = child ? agentRegistry.createRun({ agentName: "remote-agent", agentId: registered?.id,
+      workspaceSessionId: "ws-race", workSessionId: child.id, status: "running", remoteRunId: "child-running" }) : undefined;
+    if (child && childRun) {
+      db.sqlite.prepare("update work_sessions set parent_work_session_id = ? where id = ?").run(workSession.id, child.id);
+      agentRegistry.beginDispatchAttempt({ key: "child-attempt", runId: childRun.runId, agentId: registered?.id, attemptNumber: 1 });
+      agentRegistry.updateDispatchAttempt("child-attempt", { status: "accepted", remoteRunId: "child-running" });
+      const acquired = workSessions.acquireWorkspaceLease({ canonicalRoot: TEST_WORKSPACE_ROOT, workspaceSessionId: "ws-race", workSessionId: workSession.id });
+      assert.ok(acquired.acquired);
+    }
     const call = callRemoteAgent(
       {
-        agentRegistry,
-        workspaces: { getWorkspace: () => ({ id: "ws-race", root: "/tmp", mode: "checkout" }) } as any,
-        workSessions,
+        agentRegistry, workspaces, workSessions, eventStore: events,
         adapterSecret: "secret",
       },
       {
         agentUrl: `http://127.0.0.1:${delayedPort}`,
         agentName: "remote-agent",
-        task: "resume",
+        agentId: registered?.id,
+        task: lateRunning ? "first dispatch" : "resume",
         workspaceSessionId: "ws-race",
         workSessionId: workSession.id,
-        existingRunId: run.runId,
+        existingRunId: existingRun?.runId,
         mode: "async",
         fireAndForget: true,
       },
     );
     await started;
-    workSessions.updateStatus(workSession.id, "cancelled");
-    agentRegistry.updateRun(run.runId, { status: "cancelled" });
+    const run = agentRegistry.getRunByWorkSessionId(workSession.id)!;
+    assert.ok(run);
+    const cancellingStatus = scenario === "already-cancelled" ? "cancelled" : "cancelling";
+    if (cancellation) {
+      assert.equal(cancellation.cancelSession({ sessionId: workSession.id }).status, "cancelling");
+      assert.equal(workSessions.get(child!.id)?.status, "cancelling");
+      assert.equal(agentRegistry.getRun(run.runId)?.remoteRunId, undefined);
+    } else {
+      workSessions.updateStatus(workSession.id, cancellingStatus);
+      agentRegistry.updateRun(run.runId, { status: cancellingStatus });
+    }
     resolveDispatch?.();
     const result = await call;
-    assert.equal(result.status, "cancelled", "in-flight cancellation keeps logical run cancelled");
-    assert.equal(cancelSeen, true, "accepted remote attempt is cancelled after late cancellation");
+    assert.equal(result.status, cancellingStatus, "in-flight cancellation retains logical outcome");
+    assert.equal(cancelSeen, !lateTerminalResponse, "live accepted remote attempt is cancelled; finished attempt is already quiescent");
     const finalRun = agentRegistry.getRun(run.runId);
-    assert.equal(finalRun?.status, "cancelled");
-    assert.equal(finalRun?.remoteRunId, undefined, "late remote id is not recorded on cancelled logical run");
+    assert.equal(finalRun?.status, cancellingStatus);
+    assert.equal(finalRun?.remoteRunId, scenario === "already-cancelled" ? undefined : "remote-delayed");
+    if (lateTerminalResponse) assert.ok(finalRun?.finishedAt, "terminal response records current-attempt exit proof");
+    if (lateRunning && cancellation && child && childRun && events && registered) {
+      const app = express();
+      app.use(express.json());
+      app.use("/acp", createAcpServer(workspaces, workSessions, agentRegistry, "operator-secret", "secret",
+        events, continuations, undefined, cancellation as any, undefined, undefined, "agent-secret", "reviewer-secret", undefined, db));
+      const http = app.listen(0, "127.0.0.1");
+      servers.push(http);
+      await new Promise<void>(resolve => http.once("listening", resolve));
+      const address = http.address();
+      assert.ok(address && typeof address === "object");
+      const attempt = agentRegistry.getLatestDispatchAttemptForRun(run.runId)!;
+      assert.equal(attempt.remoteRunId, "remote-delayed");
+      const postExit = async (runId: string, sessionId: string, remoteRunId: string, key: string, eventId: string) => {
+        const response = await fetch(`http://127.0.0.1:${address.port}/acp/runs/${runId}/events`, {
+          method: "POST", headers: { authorization: "Bearer agent-secret", "content-type": "application/json",
+            "x-kontrol-agent-id": registered.id, "x-kontrol-agent-credential": registered.agentCredential! },
+          body: JSON.stringify({ type: "completed", event_id: eventId, remote_run_id: remoteRunId,
+            dispatch_idempotency_key: key, attempt_number: 1, work_session_id: sessionId, agent_id: registered.id }),
+        });
+        assert.equal(response.status, 202, await response.clone().text());
+        assert.equal((await response.json() as any).dispatch_receipt_acknowledged, true);
+      };
+      await postExit(run.runId, workSession.id, "remote-delayed", attempt.dispatchIdempotencyKey, "late-parent-exit");
+      assert.equal(workSessions.get(workSession.id)?.status, "cancelling", "active descendant keeps parent cancelling");
+      assert.ok(workSessions.getWorkspaceLeaseForSession(workSession.id), "parent's checkout lease still fenced");
+      assert.equal(events.getEventsForSession(workSession.id).some(e => e.type === "agent.run.completed"), false);
+      await postExit(childRun.runId, child.id, "child-running", "child-attempt", "late-child-exit");
+      assert.equal(workSessions.get(child.id)?.status, "cancelled");
+      assert.equal(workSessions.get(workSession.id)?.status, "cancelled", "only quiesced descendants settle cancellation");
+      assert.equal(workSessions.getWorkspaceLeaseForSession(workSession.id), undefined);
+      events.close();
+      continuations?.close?.();
+    }
 
     workSessions.close();
     agentRegistry.close();
@@ -835,5 +904,7 @@ try {
   console.log("acp-gateway.test.ts: all assertions passed");
 } finally {
   await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
-  await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
+  await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch((err) => {
+    if (process.platform !== "win32") throw err;
+  })));
 }

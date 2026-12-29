@@ -199,5 +199,5 @@ function pendingPolicyApproval(id: string, workspaceId: string, options?: ToolAp
 approvalRequests.close();
 workspaceStore.close();
 database.close();
-rmSync(root, { recursive: true, force: true });
+try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
 console.log("policy-approval-authorization.test.ts: all assertions passed");

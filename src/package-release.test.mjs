@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { createServer as createNetServer } from "node:net";
 import {
@@ -20,22 +20,52 @@ import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { gunzipSync } from "node:zlib";
 import { testHarnessEnvironment } from "../scripts/lib/tool-environment.mjs";
+import { resolveNpmCommand } from "../scripts/lib/npm-command.mjs";
+import { formatRedactedOutputTail, runQualificationProcess } from "../scripts/lib/qualification-process.mjs";
+import { startInstalledServer, postMcpBounded } from "../scripts/lib/installed-process-harness.mjs";
+import { cleanupPreservingPrimaryError } from "../scripts/lib/temp-cleanup.mjs";
 
 const root = process.cwd();
-const tmp = mkdtempSync(join(tmpdir(), "kontrol-package-"));
+const rawTmp = mkdtempSync(join(tmpdir(), "kontrol-package-"));
+const tmp = typeof realpathSync.native === "function" ? realpathSync.native(rawTmp) : realpathSync(rawTmp);
+const packageRunId = process.env.KONTROL_BETA_RUN_ID ?? `package-release-${Date.now().toString(36)}`;
 
+async function runPhase(name, fn) {
+  const startedAt = Date.now();
+  console.log(`[package-release] ${name} START`);
+  const result = await fn();
+  console.log(`[package-release] ${name} PASS ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
+  return result;
+}
+
+function systemdQuoteForTest(value) {
+  return `"${String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+let primaryError = null;
 try {
   // P1: packaging must come from the staged packer, which builds the
   // immutable candidate and packs a temp copy of the package tree. A plain
   // `npm pack` here would tar up the checkout's dist/ projection, which may
   // be stale, absent, or a controller-managed symlink (the exact
   // crash-vulnerability this flow replaced).
-  console.log("[package-release] staging + packing release artifact...");
-  execFileSync("node", [join(root, "scripts", "package-stage.mjs"), "--pack-destination", tmp], {
-    cwd: root,
-    env: testHarnessEnvironment(process.env, { overrides: { npm_config_cache: join(tmp, "npm-cache") } }),
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+  await runPhase("stage", async () => {
+    const receipt = await runQualificationProcess({
+      runId: packageRunId,
+      phaseId: "package-release-stage",
+      command: process.execPath,
+      args: [join(root, "scripts", "package-stage.mjs"), "--pack-destination", tmp],
+      cwd: root,
+      env: testHarnessEnvironment(process.env, { extraKeys: ["npm_execpath"], overrides: { npm_config_cache: join(tmp, "npm-cache") } }),
+      deadlineMs: 15 * 60_000,
+    });
+    if (receipt.status !== "PASSED") {
+      const cleanup = receipt.cleanupVerified ? "" : ` cleanupFailures=${JSON.stringify(receipt.cleanupFailures)}`;
+      throw new Error(
+        `package-stage ${receipt.status} (exit=${receipt.exitCode ?? "n/a"}, signal=${receipt.signal ?? "none"}${cleanup}):\n` +
+        formatRedactedOutputTail(receipt.outputTail),
+      );
+    }
   });
   const packedFilename = readdirSync(tmp).find((name) => name.endsWith(".tgz"));
   assert.ok(packedFilename, "staged pack did not create a tarball");
@@ -89,12 +119,8 @@ try {
   // tarball. This catches missing runtime files and package-relative imports
   // that the checkout's node_modules symlink would otherwise hide.
   const installPrefix = join(tmp, "clean-prefix");
-  console.log("[package-release] installing clean artifact (using the configured npm cache)...");
-  const npmExecPath = process.env.npm_execpath;
-  assert.ok(npmExecPath, "package-release.test.mjs must be invoked through npm to install a release");
-  try {
-    execFileSync(process.execPath, [
-      npmExecPath,
+  await runPhase("install", async () => {
+    const npmCmd = resolveNpmCommand([
       "install",
       "--prefix",
       installPrefix,
@@ -102,47 +128,73 @@ try {
       "--no-audit",
       "--no-fund",
       tarball,
-    ], {
-      cwd: tmp,
-      env: testHarnessEnvironment(process.env, { extraKeys: ["npm_execpath"], overrides: {
-        npm_config_update_notifier: "false",
-        npm_config_cache: join(tmp, "npm-cache"),
-      } }),
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch (error) {
-    const logsDirectory = join(tmp, "npm-cache", "_logs");
-    const latestLog = readdirSync(logsDirectory, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && entry.name.endsWith(".log"))
-      .map((entry) => join(logsDirectory, entry.name))
-      .sort()
-      .at(-1);
-    if (latestLog) console.error(`[package-release] npm install log:\n${readFileSync(latestLog, "utf8").slice(-12_000)}`);
-    throw error;
-  }
+    ]);
+    try {
+      const receipt = await runQualificationProcess({
+        runId: packageRunId,
+        phaseId: "package-release-install",
+        command: npmCmd.command,
+        args: npmCmd.args,
+        cwd: tmp,
+        env: testHarnessEnvironment(process.env, { extraKeys: ["npm_execpath"], overrides: {
+          npm_config_update_notifier: "false",
+          npm_config_cache: join(tmp, "npm-cache"),
+        } }),
+        deadlineMs: 10 * 60_000,
+      });
+      if (receipt.status !== "PASSED") {
+        const cleanup = receipt.cleanupVerified ? "" : ` cleanupFailures=${JSON.stringify(receipt.cleanupFailures)}`;
+        throw new Error(
+          `npm install ${receipt.status} (exit=${receipt.exitCode ?? "n/a"}, signal=${receipt.signal ?? "none"}${cleanup}):\n` +
+          formatRedactedOutputTail(receipt.outputTail),
+        );
+      }
+    } catch (error) {
+      const logsDirectory = join(tmp, "npm-cache", "_logs");
+      try {
+        if (existsSync(logsDirectory)) {
+          const latestLog = readdirSync(logsDirectory, { withFileTypes: true })
+            .filter((entry) => entry.isFile() && entry.name.endsWith(".log"))
+            .map((entry) => join(logsDirectory, entry.name))
+            .sort()
+            .at(-1);
+          if (latestLog) {
+            console.error(`[package-release] npm install log:\n${formatRedactedOutputTail(readFileSync(latestLog, "utf8"), { maxChars: 12_000 })}`);
+          }
+        }
+      } catch (diagnosticError) {
+        console.warn(
+          "[package-release] Could not collect npm diagnostics:",
+          diagnosticError instanceof Error ? diagnosticError.message : String(diagnosticError),
+        );
+      }
+      throw error;
+    }
+  });
   const installedPkg = join(installPrefix, "node_modules", "@b-a-m-n", "kontrol");
   const installedCli = join(installedPkg, "dist", "cli.js");
   const installedBin = join(installedPkg, "bin", "kontrol.mjs");
   assert.ok(existsSync(installedCli), "clean install is missing dist/cli.js");
   assert.ok(existsSync(installedBin), "clean install is missing bin/kontrol.mjs");
-  const installedVersion = execFileSync("node", [installedCli, "--version"], {
+  const installedVersion = execFileSync(process.execPath, [installedCli, "--version"], {
     cwd: installPrefix,
     encoding: "utf8",
+    timeout: 60_000,
   }).trim();
   assert.equal(installedVersion, packedPackageJson.version, "installed CLI reports the package version");
-  const installedBinResolved = JSON.parse(execFileSync("node", [installedBin], {
+  const installedBinResolved = JSON.parse(execFileSync(process.execPath, [installedBin], {
     cwd: installPrefix,
     env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true" },
     encoding: "utf8",
+    timeout: 60_000,
   }).trim());
   assert.equal(installedBinResolved.mode, "installed_package", "installed bin must use installed_package mode");
   assert.equal(installedBinResolved.artifactPath, realpathSync(join(installedPkg, "dist")),
     "installed bin must execute its own packaged dist/");
-  const installedBinVersion = execFileSync("node", [installedBin, "--version"], {
+  const installedBinVersion = execFileSync(process.execPath, [installedBin, "--version"], {
     cwd: installPrefix,
     encoding: "utf8",
+    timeout: 60_000,
   }).trim();
   assert.equal(installedBinVersion, packedPackageJson.version, "installed bin launcher reports the package version");
 
@@ -198,16 +250,27 @@ try {
     );
   }
 
-  const servicePreview = JSON.parse(execFileSync("node", [installedCli, "service", "unit", "--json"], {
+  const servicePreview = JSON.parse(execFileSync(process.execPath, [installedCli, "service", "unit", "--json"], {
     cwd: installPrefix,
     env: {
       ...serviceEnvForInstall(tmp, installPrefix),
       KONTROL_STATE_DIR: join(tmp, "service-preview-state"),
     },
     encoding: "utf8",
+    timeout: 60_000,
   }));
   assert.equal(servicePreview.build.buildId, JSON.parse(readFileSync(join(installedPkg, "dist/build-meta.json"), "utf8")).buildId);
-  assert.match(servicePreview.unit, new RegExp(`ExecStart=/usr/bin/env node ".*dist/cli\\.js" serve`));
+  const expectedCanonicalCli = realpathSync(installedCli);
+  const expectedExecStart = `ExecStart=/usr/bin/env node ${systemdQuoteForTest(expectedCanonicalCli)} serve`;
+  assert.match(
+    servicePreview.unit,
+    /^ExecStart=\/usr\/bin\/env node ".*dist(?:\/|\\\\)cli\.js" serve$/m,
+    "installed service must launch the packaged CLI",
+  );
+  assert.ok(
+    servicePreview.unit.split(/\r?\n/).includes(expectedExecStart),
+    `installed service ExecStart must match exact systemd-quoted canonical CLI (${expectedExecStart})`,
+  );
   assert.doesNotMatch(servicePreview.unit, /tsx|src\/config|kontrol-user-service\.sh/);
 
   const servicePort = await unusedTcpPort();
@@ -241,26 +304,28 @@ try {
   // covered by config.test.ts against fixture homes.
   const doctorHome = join(tmp, "doctor-home");
   mkdirSync(doctorHome, { recursive: true });
-  const doctorOutput = execFileSync("node", [installedCli, "doctor"], {
+  const doctorOutput = await runPhase("doctor", () => execFileSync(process.execPath, [installedCli, "doctor"], {
     cwd: installPrefix,
     env: { ...serviceEnv, HOME: doctorHome },
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"], // capture stderr — review #10
-  });
+    timeout: 90_000,
+  }));
   assert.match(doctorOutput, /Mutation policy/, "installed doctor reports the trust posture");
 
-  const service = spawn("node", [installedCli, "serve"], {
+  const serverHarness = startInstalledServer({
+    cliPath: installedCli,
     cwd: installPrefix,
     env: serviceEnv,
-    stdio: ["ignore", "pipe", "pipe"],
+    label: "package-release-server",
   });
-  let serviceStderr = "";
-  let serviceStdout = "";
-  service.stderr?.on("data", (chunk) => { serviceStderr += String(chunk); });
-  service.stdout?.on("data", (chunk) => { serviceStdout += String(chunk); });
   try {
-    await waitForHttp(`http://127.0.0.1:${servicePort}/healthz`, service, () => `${serviceStdout}\n${serviceStderr}`);
-    assert.equal(service.exitCode, null, "installed server remains alive after binding");
+    const ready = await runPhase("server-ready", () => serverHarness.waitForReady(`http://127.0.0.1:${servicePort}/healthz`, { timeoutMs: 30_000 }));
+    console.log(`[package-release] server ready in ${ready.startupMs}ms`);
+    if (ready.startupMs > 10_000) {
+      console.warn(`[package-release] WARNING: server startup took ${ready.startupMs}ms (objective: <10s)`);
+    }
+    assert.equal(serverHarness.child.exitCode, null, "installed server remains alive after binding");
 
     const mcpUrl = `http://127.0.0.1:${servicePort}/mcp`;
     const initialized = await postMcp(mcpUrl, {
@@ -359,17 +424,11 @@ try {
     assert.equal(edit.response.status, 200, "installed edit returns the approval boundary");
     assert.equal(edit.body?.result?.structuredContent?.status, "approval_required", "installed edit is gated by the secure baseline");
   } finally {
-    if (service.exitCode === null) service.kill("SIGTERM");
-    await waitForChild(service);
-    assert.equal(
-      service.exitCode,
-      0,
-      `installed server exits cleanly on SIGTERM (exit=${service.exitCode}, signal=${service.signalCode}, stderr=${serviceStderr})`,
-    );
+    await serverHarness.stop({ timeoutMs: 15_000 });
   }
 
-  await exerciseInstalledCodexMutationBoundary(installedCli, installPrefix, serviceEnv, tmp);
-  await exerciseInstalledServiceLifecycle(installedPkg, tmp);
+  await runPhase("codex-boundary", () => exerciseInstalledCodexMutationBoundary(installedCli, installPrefix, serviceEnv, tmp));
+  await runPhase("service-lifecycle", () => exerciseInstalledServiceLifecycle(installedPkg, tmp));
 
   // Review #9: shipped-adapter validation must run against the CLEAN
   // installation only. The checkout's node_modules used to be symlinked in
@@ -424,10 +483,11 @@ try {
       false,
       `${script} imports from ../src, which is not shipped`,
     );
-    execFileSync("node", [scriptPath, "--validate-imports"], {
+    execFileSync(process.execPath, [scriptPath, "--validate-imports"], {
       cwd: join(installPrefix, "node_modules", "@b-a-m-n", "kontrol"),
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      timeout: 60_000,
     });
   }
 
@@ -439,8 +499,17 @@ try {
   }
 
   console.log("package-release.test.mjs: shipped adapter imports validated");
+} catch (error) {
+  primaryError = error;
+  throw error;
 } finally {
-  rmSync(tmp, { recursive: true, force: true });
+  const cleanupStartedAt = Date.now();
+  console.log("[package-release] cleanup START");
+  cleanupPreservingPrimaryError(tmp, primaryError, {
+    label: "package-release",
+    tolerateWindowsTransient: true,
+  });
+  console.log(`[package-release] cleanup PASS ${((Date.now() - cleanupStartedAt) / 1000).toFixed(1)}s`);
 }
 
 async function exerciseInstalledCodexMutationBoundary(installedCli, installPrefix, baseEnv, tmpRoot) {
@@ -452,17 +521,15 @@ async function exerciseInstalledCodexMutationBoundary(installedCli, installPrefi
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TOOL_MODE: "codex",
   };
-  const child = spawn("node", [installedCli, "serve"], {
+  const codexHarness = startInstalledServer({
+    cliPath: installedCli,
     cwd: installPrefix,
     env,
-    stdio: ["ignore", "ignore", "pipe"],
+    label: "package-release-codex",
   });
-  let stderr = "";
-  let stdout = "";
-  child.stderr?.on("data", (chunk) => { stderr += String(chunk); });
-  child.stdout?.on("data", (chunk) => { stdout += String(chunk); });
   try {
-    await waitForHttp(`http://127.0.0.1:${port}/healthz`, child, () => `${stdout}\n${stderr}`);
+    const ready = await codexHarness.waitForReady(`http://127.0.0.1:${port}/healthz`, { timeoutMs: 30_000 });
+    console.log(`[package-release] codex server ready in ${ready.startupMs}ms`);
     const url = `http://127.0.0.1:${port}/mcp`;
     let id = 1;
     const initialized = await postMcp(url, {
@@ -500,9 +567,7 @@ async function exerciseInstalledCodexMutationBoundary(installedCli, installPrefi
     assert.equal(patch.body?.result?.structuredContent?.status, "approval_required", `codex-mode apply_patch is gated by the secure baseline: ${JSON.stringify(patch.body)}`);
     assert.equal(existsSync(join(installPrefix, "should-not-be-patched.txt")), false, "gated apply_patch does not execute");
   } finally {
-    if (child.exitCode === null) child.kill("SIGTERM");
-    await waitForChild(child);
-    assert.equal(child.exitCode, 0, `codex-mode installed server exits cleanly (stderr=${stderr})`);
+    await codexHarness.stop({ timeoutMs: 15_000 });
   }
 }
 
@@ -554,6 +619,8 @@ async function exerciseInstalledServiceLifecycle(installedPkg, tmpRoot) {
   };
   const paths = serviceModule.servicePaths(env);
   const calls = [];
+  let migrationApplications = 0;
+  let migrationVerified = false;
   const dependencies = {
     currentArtifactPath: () => join(installedPkg, "dist"),
     requireSystemd: () => undefined,
@@ -562,26 +629,36 @@ async function exerciseInstalledServiceLifecycle(installedPkg, tmpRoot) {
     // check shells to the ambient systemd manager, where an unrelated live
     // stack (notably the fixed-name kontrol.target) would fail the fixture.
     probeUnitActive: () => false,
-    systemctl: (servicePaths, args) => {
+    systemctl: (_servicePaths, args) => {
       calls.push(args.join(" "));
-      if (args[0] !== "start") return;
-      const installed = JSON.parse(readFileSync(servicePaths.statePath, "utf8"));
-      if (installed.buildId !== candidateMeta.buildId) return;
-      const sqlite = new Database(databaseModule.databasePath(servicePaths.stateDir));
+    },
+    onUpgradeCheckpoint: (checkpoint, { deploymentId }) => {
+      if (checkpoint !== "after_activate_before_ready") return;
+      assert.equal(migrationApplications, 0, "candidate migration must execute exactly once");
+      const dbPath = databaseModule.databasePath(paths.stateDir);
+      const sqlite = new Database(dbPath);
       try {
-        backupModule.captureMigrationBackup(sqlite, databaseModule.databasePath(servicePaths.stateDir), servicePaths.stateDir, installed.deploymentId, candidateMeta.schemaVersion);
+        backupModule.captureMigrationBackup(sqlite, dbPath, paths.stateDir, deploymentId, candidateMeta.schemaVersion);
         sqlite.exec("create table installed_candidate_only (id text primary key not null)");
         sqlite.prepare("insert into kontrol_schema_migrations (version, name, applied_at) values (?, ?, ?)").run(
           candidateMeta.schemaVersion,
           "installed_package_fixture_migration",
           new Date().toISOString(),
         );
+        const migratedSchema = sqlite.prepare("select max(version) as version from kontrol_schema_migrations").get();
+        assert.equal(migratedSchema.version, candidateMeta.schemaVersion, "candidate migration must advance schema version before readiness");
+        sqlite.prepare("select * from installed_candidate_only").all();
+        migrationApplications += 1;
+        migrationVerified = true;
       } finally {
         sqlite.close();
       }
     },
     waitForReady: async (_servicePaths, expected) => {
-      if (expected.buildId === candidateMeta.buildId) throw new Error("installed candidate failed readiness");
+      if (expected.buildId === candidateMeta.buildId) {
+        assert.equal(migrationVerified, true, "candidate database mutation must precede readiness failure");
+        throw new Error("installed candidate failed readiness");
+      }
     },
   };
 
@@ -592,6 +669,8 @@ async function exerciseInstalledServiceLifecycle(installedPkg, tmpRoot) {
     () => serviceModule.runServiceCommand(["upgrade"], env, { ...dependencies, currentArtifactPath: () => candidate }),
     /Candidate .* failed readiness; previous build .* and database were restored/,
   );
+  assert.equal(migrationApplications, 1, "rollback fixture must apply exactly one candidate migration");
+  assert.equal(migrationVerified, true, "candidate database mutation must have been verified before rollback");
   const restoredState = JSON.parse(readFileSync(paths.statePath, "utf8"));
   assert.equal(restoredState.buildId, baseMeta.buildId, "installed service rollback restores the previous artifact");
   const sqlite = new Database(databaseModule.databasePath(paths.stateDir), { readonly: true });
@@ -724,52 +803,6 @@ async function unusedTcpPort() {
   return port;
 }
 
-async function waitForHttp(url, child, diagnostics) {
-  // P1 #7: release UAT startup boundary. A cold installed server becomes
-  // healthy in ~3s; the old 100x50ms = 5s budget was timing-sensitive and
-  // produced spurious "fetch failed" release failures. 30s is a realistic
-  // hard deadline, and measured startup time is recorded so performance
-  // regressions stay observable rather than hidden behind the larger window.
-  const startedAt = Date.now();
-  const deadlineMs = 30_000;
-  let lastError = "";
-  while (Date.now() - startedAt < deadlineMs) {
-    if (child.exitCode !== null) {
-      throw new Error(`installed server exited before readiness (${child.exitCode}): ${diagnostics()}`);
-    }
-    try {
-      const response = await fetch(url);
-      if (response.ok) {
-        const startupMs = Date.now() - startedAt;
-        console.log(`[package-release] server ready in ${startupMs}ms`);
-        if (startupMs > 10_000) {
-          console.warn(`[package-release] WARNING: server startup took ${startupMs}ms (objective: <10s)`);
-        }
-        return;
-      }
-      lastError = `HTTP ${response.status}`;
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  throw new Error(`installed server did not become ready within ${deadlineMs}ms: ${lastError}; server output:\n${diagnostics()}`);
-}
-
-async function waitForChild(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  await new Promise((resolve) => child.once("exit", resolve));
-}
-
 async function postMcp(url, body, sessionId) {
-  const headers = {
-    accept: "application/json, text/event-stream",
-    "content-type": "application/json",
-    ...(sessionId ? { "mcp-session-id": sessionId } : {}),
-  };
-  const response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
-  const text = await response.text();
-  if (!text) return { response, body: undefined };
-  const dataLine = text.split(/\r?\n/).filter((line) => line.startsWith("data:")).at(-1);
-  return { response, body: JSON.parse(dataLine ? dataLine.slice(5).trim() : text) };
+  return postMcpBounded(url, body, { sessionId, timeoutMs: 30_000 });
 }

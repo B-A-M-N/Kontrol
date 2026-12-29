@@ -3,6 +3,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { AgentInfo } from "../../acp-registry.js";
+import { canonicalizeExecutionIdentity, type CanonicalExecutionIdentity } from "../../review-thread/worker-execution-identity.js";
 import { authHeadersForAgent } from "./endpoint-policy.js";
 
 export interface AgentProbeResult {
@@ -15,6 +16,8 @@ export interface AgentProbeResult {
   /** Typed readiness blocker reported by the adapter (e.g. `provider_credential_unavailable`). */
   blockerCode?: string;
   executionCapabilities?: Record<string, unknown>;
+  /** Live execution identity reported by the adapter's /health endpoint. */
+  executionIdentity?: CanonicalExecutionIdentity;
 }
 
 export async function probeAgent(url: string, sharedSecret?: string): Promise<AgentProbeResult> {
@@ -32,6 +35,7 @@ export async function probeAgent(url: string, sharedSecret?: string): Promise<Ag
   const baseUrl = url.replace(/\/+$/, "");
   let status = 0;
   let executionCapabilities: Record<string, unknown> | undefined;
+  let executionIdentity: CanonicalExecutionIdentity | undefined;
   try {
     const health = await fetch(baseUrl + "/health", {
       method: "GET",
@@ -57,6 +61,9 @@ export async function probeAgent(url: string, sharedSecret?: string): Promise<Ag
           }
           const value = body.executionCapabilities;
           if (value && typeof value === "object" && !Array.isArray(value)) executionCapabilities = value as Record<string, unknown>;
+          if (body.executionIdentity && typeof body.executionIdentity === "object" && !Array.isArray(body.executionIdentity)) {
+            executionIdentity = canonicalizeExecutionIdentity(body.executionIdentity)?.identity;
+          }
         }
       } catch { /* authenticated dispatch lookup below proves the protocol */ }
       if (health.status === 503) {
@@ -80,7 +87,14 @@ export async function probeAgent(url: string, sharedSecret?: string): Promise<Ag
       const body: unknown = await lookup.json().catch(() => undefined);
       if (body && typeof body === "object" && !Array.isArray(body)
         && (body as { error?: { code?: unknown } }).error?.code === "not_found") {
-        return { healthy: true, status, checkedAt, note: "authenticated dispatch lookup is ready", ...(executionCapabilities ? { executionCapabilities } : {}) };
+        return {
+          healthy: true,
+          status,
+          checkedAt,
+          note: "authenticated dispatch lookup is ready",
+          ...(executionCapabilities ? { executionCapabilities } : {}),
+          ...(executionIdentity ? { executionIdentity } : {}),
+        };
       }
     }
     return { healthy: false, status, checkedAt, failureCategory: "protocol_incompatible", note: "adapter did not confirm the dispatch lookup contract" };

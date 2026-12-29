@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createEventStore } from "./event-log.js";
 import { openDatabase } from "./db/client.js";
 import { createWorkSessionManager } from "./work-sessions.js";
 import { SqliteWorkspaceStore } from "./workspace-store.js";
-import { workSessionTerminalOutcome } from "./work-session-lifecycle.js";
+import { workSessionTerminalOutcome, resolveLogicalTerminalOutcome } from "./work-session-lifecycle.js";
 
 const root = await mkdtemp(join(tmpdir(), "kontrol-lifecycle-"));
 const database = openDatabase(root);
@@ -66,6 +67,19 @@ try {
     /cannot submit for review/,
     "a second submit must be rejected after the first transaction advances the status",
   );
+
+  const events = createEventStore(database);
+  const submission = workSessions.getLatestSubmission(raceSession.id)!;
+  workSessions.submitFeedback({ workSessionId: raceSession.id, submissionId: submission.id,
+    verdict: "approve", comments: "fixture independently approved", reviewerId: "reviewer" });
+  events.appendEvent({ sessionId: raceSession.id, type: "review.approved", payload: { submissionId: submission.id } });
+  events.appendEvent({ sessionId: raceSession.id, type: "agent.run.completed", payload: { runId: "late-turn" } });
+  assert.equal(resolveLogicalTerminalOutcome(workSessions.get(raceSession.id)!, events).successful, true,
+    "a direct session with an explicit review ignores late worker-turn completion");
+  database.sqlite.prepare("update work_sessions set completion_policy = ? where id = ?").run("invalid", raceSession.id);
+  const invalid = resolveLogicalTerminalOutcome(workSessions.get(raceSession.id)!, events);
+  assert.equal(invalid.successful, false);
+  assert.equal(invalid.reconciliationRequired, true);
 
   const chronologySession = workSessions.create({ workspaceSessionId: secondWorkspace.id, submittedBy: "chronology-test" });
   const sameTimestamp = "2025-01-01T00:00:00.000Z";

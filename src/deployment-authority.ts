@@ -18,7 +18,7 @@
  * reported, never treated as ownership evidence.
  */
 import { readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { isRuntimeIdentityLive, readRuntimeIdentity } from "./runtime-identity.js";
 import { isRuntimeLockLive, readRuntimeLock } from "./runtime-lock.js";
 
@@ -111,7 +111,7 @@ export function generationRecordIsSameTrack(authorityArtifactPath: string | unde
   if (!authorityArtifactPath || !recordArtifactPath) return false;
   const root = dirname(resolve(authorityArtifactPath));
   const recordArtifact = resolve(recordArtifactPath);
-  return recordArtifact === root || recordArtifact.startsWith(`${root}/`);
+  return recordArtifact === root || recordArtifact.startsWith(`${root}${sep}`);
 }
 
 export function resolveGenerationAuthority(stateDir: string): GenerationAuthority {

@@ -1,8 +1,10 @@
+import { validWorkSessionPolicy } from "../work-sessions/types.js";
 /**
  * Atomic review submission service: validates session & producer attempt
  * identity, classifies checkpoint coverage, persists submission + review
  * handoff + review packet + browser-turn outbox event in one SQLite transaction.
  */
+import { directAuditReportEventId, directAuditRecordProblem } from "../mission/direct-audit-receipt.js";
 import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import type { CheckpointCoverage } from "../checkpoint-coverage.js";
@@ -11,13 +13,20 @@ import type { EventStoreEvent } from "../event-log.js";
 import type { ReviewHandoff } from "../review-handoff/route-store.js";
 import { browserDispatchPolicy } from "../review-thread/conversation-policy.js";
 import { createReviewPacket } from "../review-thread/review-packet.js";
-import { resolveWorkerExecutionIdentity, verifyExecutionIdentity } from "../review-thread/worker-execution-identity.js";
+import {
+  compareWorkerExecutionAffinity,
+  resolveWorkerExecutionIdentity,
+  verifyExecutionIdentity,
+  type WorkerExecutionIdentity,
+} from "../review-thread/worker-execution-identity.js";
+import { bindingToRequiredAffinity } from "../work-sessions/execution-binding-store.js";
 import { createReviewerInvocationBroker } from "../reviewer-invocation/broker.js";
 import { buildReviewInspectionManifest } from "../reviewer-invocation/inspection-manifest.js";
 import { ReviewerInvocationStore } from "../reviewer-invocation/invocation-store.js";
 import { deriveContextPolicyFromRouteMode, deriveInvocationMode, type ReviewerTransport } from "../reviewer-invocation/types.js";
 import {
   SUBMITTABLE_STATUSES,
+  assertReviewPolicyAtCommit,
   TERMINAL_STATUSES,
   WorkflowError,
   type ReviewWorkflowDeps,
@@ -43,6 +52,9 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
     const session = workSessions.get(input.workSessionId);
     if (!session) {
       throw new WorkflowError(`Work session not found: ${input.workSessionId}`, "not_found", 404);
+    }
+    if (!validWorkSessionPolicy(session.completionPolicy, session.workflowMode)) {
+      throw new WorkflowError("Invalid persisted work-session policy; reconcile before submission.", "conflict", 409);
     }
     if (TERMINAL_STATUSES.has(session.status)) {
       throw new WorkflowError(
@@ -87,6 +99,17 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
       }
     }
 
+    // Filesystem capture/compare may await; do it after coverage assessment
+    // and immediately before the synchronous acceptance transaction. The DB
+    // identity is then compared and committed atomically inside that transaction.
+    if (input.directAuditReport) {
+      if (!reviewCheckpoints || !workspaces || !input.snapshotKind || !input.snapshotRef
+        || !await reviewCheckpoints.assertSnapshotMatches({
+          workspaceId: session.workspaceSessionId, root: workspaces.getWorkspace(session.workspaceSessionId).root,
+          expected: { kind: input.snapshotKind, ref: input.snapshotRef, createdAt: new Date(0).toISOString() },
+        })) throw new WorkflowError("Direct audit source changed or is unavailable before submission.", "stale_submission", 409);
+    }
+
     const publishQueue: EventStoreEvent[] = [];
     const appendWorkflowEvent = (event: Parameters<typeof eventStore.appendEvent>[0]) => {
       const appended = eventStore.appendEvent(event, { publish: false });
@@ -95,6 +118,30 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
     };
 
     const result = db.sqlite.transaction(() => {
+      const currentForAdmission = workSessions.get(input.workSessionId);
+      assertReviewPolicyAtCommit(currentForAdmission, session);
+      if (!currentForAdmission || !SUBMITTABLE_STATUSES.has(currentForAdmission.status)) {
+        throw new WorkflowError("Work session is no longer eligible for submission.", "conflict", 409);
+      }
+      if (input.directAuditReport) {
+        const expected = input.directAuditReport;
+        const current = workSessions.get(input.workSessionId);
+        if (!expected.authorizeSession() || !current || current.status !== expected.expectedStatus || current.reviewEpoch !== expected.expectedReviewEpoch
+          || current.latestSubmission?.id !== expected.expectedLatestSubmissionId
+          || current.workspaceSessionId !== session.workspaceSessionId || current.principalId !== session.principalId
+          || current.ownerContextId !== session.ownerContextId) {
+          throw new WorkflowError("Direct audit status, owner or epoch changed before acceptance.", "stale_submission", 409);
+        }
+        const problem = directAuditRecordProblem({
+          deps, session: current, summaryJson: input.summaryJson,
+          source: { kind: input.snapshotKind, ref: input.snapshotRef },
+          observedToolEvents: workSessions.getSuccessfulInspectionEvents?.(input.workSessionId)
+            ?? workSessions.getAllToolEvents(input.workSessionId),
+          authorizeOrigin: expected.authorizeOrigin, expectedSha256: expected.reportSha256,
+          expectedCoverageSha256: expected.coverageSha256, expectedSummary: expected.summary,
+        });
+        if (problem) throw new WorkflowError(problem, "stale_submission", 409);
+      }
       const admissionRoute = reviewRoutes?.getRouteBySession(input.workSessionId);
       const isReviewLoopRoute = Boolean(admissionRoute && admissionRoute.purpose !== "supervisor_transport");
       if (isReviewLoopRoute && admissionRoute && admissionRoute.status !== "disabled" && admissionRoute.admittedReviewRounds >= admissionRoute.maxReviewRounds) {
@@ -235,6 +282,59 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
         );
       }
 
+      // Enforce durable work-session worker execution binding across review rounds.
+      const existingSessionBinding = workSessions.getExecutionBinding?.(input.workSessionId);
+      if (input.clientWorkerIdentity && (correlatedRun || producerAttempt)) {
+        throw new WorkflowError(
+          `Managed worker submissions cannot override adapter-attested execution identity.`,
+          "conflict",
+          409,
+        );
+      }
+      if (existingSessionBinding && verifiedProducerIdentity?.ok) {
+        const cmp = compareWorkerExecutionAffinity(
+          bindingToRequiredAffinity(existingSessionBinding),
+          verifiedProducerIdentity.identity,
+        );
+        if (!cmp.ok) {
+          throw new WorkflowError(
+            `Worker execution identity drifted from session binding (${cmp.reason}); refusing submission.`,
+            "conflict",
+            409,
+          );
+        }
+      }
+      if (input.invocationOrigin === "client" && !correlatedRun && input.clientWorkerIdentity) {
+        const declaredIdentity = {
+          agentId: input.clientWorkerIdentity.agentId?.trim() || `client:${input.clientWorkerIdentity.harness.trim()}`,
+          adapter: input.clientWorkerIdentity.harness.trim(),
+          adapterGeneration: "client_declared",
+          provider: input.clientWorkerIdentity.provider?.trim() || "client_declared",
+          model: input.clientWorkerIdentity.model.trim(),
+        };
+        if (existingSessionBinding) {
+          const cmp = compareWorkerExecutionAffinity(
+            bindingToRequiredAffinity(existingSessionBinding),
+            declaredIdentity,
+          );
+          if (!cmp.ok) {
+            throw new WorkflowError(
+              `Client worker execution identity drifted from session binding (${cmp.reason}); refusing submission.`,
+              "conflict",
+              409,
+            );
+          }
+        } else {
+          workSessions.bindInitialExecutionAffinity?.({
+            workSessionId: input.workSessionId,
+            identity: declaredIdentity,
+            sourceRunId: `client:${input.workSessionId}`,
+            sourceAttemptNumber: 1,
+            sourceDispatchIdempotencyKey: `client:${input.workSessionId}:initial`,
+          });
+        }
+      }
+
       const shouldBindProducer = input.invocationOrigin !== "client" && Boolean(input.producer || producerAttempt);
       const effectiveProducerRunId = shouldBindProducer
         ? (input.producer?.runId ?? correlatedRun?.runId)
@@ -245,6 +345,30 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
       const effectiveProducerDispatchKey = shouldBindProducer
         ? (producerAttempt?.dispatchIdempotencyKey ?? input.producer?.dispatchIdempotencyKey)
         : undefined;
+
+      // Persist explicit submission origin and report digest metadata alongside
+      // producer attribution so direct vs delegated submissions are unambiguous.
+      let effectiveSummaryJson = input.summaryJson;
+      if (effectiveSummaryJson) {
+        try {
+          const parsedSummary = JSON.parse(effectiveSummaryJson) as Record<string, unknown>;
+          if (parsedSummary && typeof parsedSummary === "object" && !Array.isArray(parsedSummary)) {
+            if (!parsedSummary.submissionOrigin) {
+              parsedSummary.submissionOrigin = shouldBindProducer ? "delegated" : "direct";
+            }
+            if (shouldBindProducer && effectiveProducerRunId && !parsedSummary.producerRunId) {
+              parsedSummary.producerRunId = effectiveProducerRunId;
+            }
+            if (shouldBindProducer && effectiveProducerAttemptNumber !== undefined && parsedSummary.producerAttemptNumber === undefined) {
+              parsedSummary.producerAttemptNumber = effectiveProducerAttemptNumber;
+            }
+            if (input.snapshotRef && !parsedSummary.snapshotRef) {
+              parsedSummary.snapshotRef = input.snapshotRef;
+            }
+            effectiveSummaryJson = JSON.stringify(parsedSummary);
+          }
+        } catch { /* leave non-JSON summaryJson intact */ }
+      }
 
       const txSession = workSessions.get(input.workSessionId) ?? session;
       const latestFeedback = workSessions.getLatestFeedback?.(input.workSessionId);
@@ -462,7 +586,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
         workSessionId: input.workSessionId,
         diff: input.diff,
         message: input.message,
-        summaryJson: input.summaryJson,
+        summaryJson: effectiveSummaryJson,
         files: input.changedFiles,
         diffSha256: input.diffSha256,
         snapshotKind: input.snapshotKind,
@@ -478,6 +602,20 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
         } : {}),
       });
       input.onTransactionStage?.("after_submission_insert");
+      if (input.directAuditReport) {
+        if (session.submittedBy !== "direct-audit" || session.taskKind !== "audit") {
+          throw new WorkflowError("Report acceptance requires an exact direct-audit session.", "conflict", 409);
+        }
+        const { summary, reportSha256, coverageSha256 } = input.directAuditReport;
+        if (!/^[\da-f]{64}$/.test(reportSha256)) throw new WorkflowError("Invalid direct audit digest.", "bad_request", 400);
+        publishQueue.push(eventStore.appendEvent({
+          id: directAuditReportEventId(submission.id, reportSha256),
+          type: "audit.direct_report.recorded",
+          sessionId: input.workSessionId,
+          payload: { summary, reportVersion: 2, reportSha256, coverageSha256, accepted: true, submissionId: submission.id,
+            reviewEpoch: submission.reviewEpoch, snapshotKind: submission.snapshotKind, snapshotRef: submission.snapshotRef },
+        }, { publish: false }));
+      }
 
       let consumedContinuationId: string | undefined;
       if (continuationBinding) {
@@ -564,6 +702,26 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
             requiredActions: (() => { try { return JSON.parse(row.requiredActionsJson ?? "[]") as string[]; } catch { return []; } })(),
             createdAt: row.createdAt,
           })).reverse();
+          const resolvedWorkerExecution: WorkerExecutionIdentity | undefined = (() => {
+            const fromRun = resolveWorkerExecutionIdentity(agentRegistry, run, producerAttempt);
+            if (fromRun) return fromRun;
+            const binding = workSessions.getExecutionBinding?.(input.workSessionId);
+            if (!binding) return undefined;
+            return {
+              agentId: binding.agentId,
+              agentName: binding.adapter,
+              adapter: binding.adapter,
+              adapterGeneration: binding.adapterGeneration,
+              provider: binding.provider,
+              model: binding.model,
+              runId: binding.sourceRunId,
+              attemptNumber: binding.sourceAttemptNumber,
+              dispatchIdempotencyKey: binding.sourceDispatchIdempotencyKey,
+              executionIdentitySha256: binding.affinitySha256,
+              executionIdentitySource: "client_declared",
+              identitySource: "client_declared",
+            };
+          })();
           const reviewPacket = createReviewPacket({
             session: liveSession,
             submission,
@@ -571,7 +729,7 @@ export function createSubmissionService(deps: ReviewWorkflowDeps) {
             objective: run?.inputPreview,
             mission: missionPacket,
             priorFeedback,
-            workerExecution: resolveWorkerExecutionIdentity(agentRegistry, run, producerAttempt),
+            workerExecution: resolvedWorkerExecution,
           });
           const effectiveTransport: ReviewerTransport = route.reviewerTransport ?? route.deliveryTransport;
           const payloadJson = JSON.stringify(reviewPacket);

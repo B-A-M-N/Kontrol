@@ -88,7 +88,7 @@ try {
     KONTROL_ALLOWED_ROOTS: tmpRoot,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "r9-rev-secret",
-    KONTROL_OAUTH_OWNER_TOKEN: "r9-owner-token",
+    KONTROL_OAUTH_OWNER_TOKEN: "r9-owner-token-fixture",
   });
   const db = openDatabase(stateDir);
   const workspaces = new WorkspaceRegistry(config, new SqliteWorkspaceStore(db));

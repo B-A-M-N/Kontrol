@@ -139,7 +139,7 @@ try {
     KONTROL_ALLOWED_ROOTS: tmpRoot,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "r12-owner-secret",
-    KONTROL_OAUTH_OWNER_TOKEN: "r12-oauth-owner",
+    KONTROL_OAUTH_OWNER_TOKEN: "r12-oauth-owner-fixture",
   });
   const db = openDatabase(stateDir);
   const workspaces = new WorkspaceRegistry(config, new SqliteWorkspaceStore(db));
@@ -614,11 +614,13 @@ try {
   const prevState = process.env.KONTROL_STATE_DIR;
   const prevRoots = process.env.KONTROL_ALLOWED_ROOTS;
   const prevSecret = process.env.KONTROL_TUNNEL_REVIEWER_SECRET;
+  const prevOAuthToken = process.env.KONTROL_OAUTH_OWNER_TOKEN;
   const prevToolSurf = process.env.KONTROL_TOOL_SURFACE_VERSION;
   try {
     process.env.KONTROL_STATE_DIR = stateDir;
     process.env.KONTROL_ALLOWED_ROOTS = tmpRoot;
     process.env.KONTROL_TUNNEL_REVIEWER_SECRET = "r12-owner-secret";
+    process.env.KONTROL_OAUTH_OWNER_TOKEN = "synthetic-r12-cli-owner-token";
     process.env.KONTROL_TOOL_SURFACE_VERSION = toolSurfaceVersion;
     const imported = importQualificationReceipt(receiptFile, { strict: true });
     assert.ok(imported.id, "R12-005: strict CLI import against isolated packaged artifact MUST succeed");
@@ -627,6 +629,8 @@ try {
     if (prevState === undefined) delete process.env.KONTROL_STATE_DIR; else process.env.KONTROL_STATE_DIR = prevState;
     if (prevRoots === undefined) delete process.env.KONTROL_ALLOWED_ROOTS; else process.env.KONTROL_ALLOWED_ROOTS = prevRoots;
     if (prevSecret === undefined) delete process.env.KONTROL_TUNNEL_REVIEWER_SECRET; else process.env.KONTROL_TUNNEL_REVIEWER_SECRET = prevSecret;
+    if (prevOAuthToken === undefined) delete process.env.KONTROL_OAUTH_OWNER_TOKEN;
+    else process.env.KONTROL_OAUTH_OWNER_TOKEN = prevOAuthToken;
     if (prevToolSurf === undefined) delete process.env.KONTROL_TOOL_SURFACE_VERSION; else process.env.KONTROL_TOOL_SURFACE_VERSION = prevToolSurf;
   }
 

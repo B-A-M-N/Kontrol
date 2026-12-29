@@ -139,6 +139,7 @@ const prevKontrolBuildId = process.env.KONTROL_BUILD_ID;
 const prevStateDir = process.env.KONTROL_STATE_DIR;
 const prevRoots = process.env.KONTROL_ALLOWED_ROOTS;
 const prevSecret = process.env.KONTROL_TUNNEL_REVIEWER_SECRET;
+const prevOAuthToken = process.env.KONTROL_OAUTH_OWNER_TOKEN;
 const prevToolSurf = process.env.KONTROL_TOOL_SURFACE_VERSION;
 
 try {
@@ -159,6 +160,7 @@ try {
   process.env.KONTROL_STATE_DIR = stateDir;
   process.env.KONTROL_ALLOWED_ROOTS = tmpRoot;
   process.env.KONTROL_TUNNEL_REVIEWER_SECRET = "r14-owner-secret";
+  process.env.KONTROL_OAUTH_OWNER_TOKEN = "synthetic-r14-cli-owner-token";
   process.env.KONTROL_TOOL_SURFACE_VERSION = toolSurfaceVersion;
 
   writeFileSync(
@@ -199,7 +201,7 @@ try {
     KONTROL_ALLOWED_ROOTS: tmpRoot,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "r14-owner-secret",
-    KONTROL_OAUTH_OWNER_TOKEN: "r14-oauth-owner",
+    KONTROL_OAUTH_OWNER_TOKEN: "r14-oauth-owner-fixture",
   });
   const db = openDatabase(stateDir);
   const workspaces = new WorkspaceRegistry(config, new SqliteWorkspaceStore(db));
@@ -431,7 +433,22 @@ try {
       snapshotKind: snap2.snapshotKind,
       snapshotRef: snap2.snapshotRef,
       changedFiles: snap2.files,
-      message: "Round 2",
+      message: [
+        "## Conclusion",
+        "Updated qualification marker to version=2 per reviewer feedback.",
+        "## Scope",
+        `- ${markerName}`,
+        "## Changes",
+        `- \`${markerName}\`: Bumped marker to version=2 — Satisfy Round 1 review change request.`,
+        "## Verification",
+        "- Marker check: not_run",
+        "## Remaining Issues",
+        "- None",
+        "## Limitations",
+        "- None",
+        "## Recommended Next Steps",
+        "- Approve Round 2 submission.",
+      ].join("\n"),
       producer: { runId: runRow.runId, attemptNumber: 1, agentId: workerAgent.id, executionIdentitySha256: execCanon.identitySha256 },
     });
     const inv2 = invocations.listByWorkSession(input.workSessionId).find((i) => i.submissionId === sub2.submissionId)!;
@@ -615,12 +632,14 @@ try {
 
     // Verify journal permissions (0o600 file, 0o700 dir) — R14-004
     const journalFile = join(stateDir, "qualification-executions", `external-reviewer-${qualId}.json`);
-    assert.equal(statSync(journalFile).mode & 0o777, 0o600, "R14-004: journal file must have 0o600 permissions");
-    assert.equal(
-      statSync(join(stateDir, "qualification-executions")).mode & 0o777,
-      0o700,
-      "R14-004: journal dir must have 0o700 permissions",
-    );
+    if (process.platform !== "win32") {
+      assert.equal(statSync(journalFile).mode & 0o777, 0o600, "R14-004: journal file must have 0o600 permissions");
+      assert.equal(
+        statSync(join(stateDir, "qualification-executions")).mode & 0o777,
+        0o700,
+        "R14-004: journal dir must have 0o700 permissions",
+      );
+    }
 
     // Resume by qualificationId -> reconciles using the EXACT original clientMutationId,
     // recovers the existing workSessionId, and does NOT dispatch a second worker!
@@ -1019,6 +1038,8 @@ try {
   else process.env.KONTROL_ALLOWED_ROOTS = prevRoots;
   if (prevSecret === undefined) delete process.env.KONTROL_TUNNEL_REVIEWER_SECRET;
   else process.env.KONTROL_TUNNEL_REVIEWER_SECRET = prevSecret;
+  if (prevOAuthToken === undefined) delete process.env.KONTROL_OAUTH_OWNER_TOKEN;
+  else process.env.KONTROL_OAUTH_OWNER_TOKEN = prevOAuthToken;
   if (prevToolSurf === undefined) delete process.env.KONTROL_TOOL_SURFACE_VERSION;
   else process.env.KONTROL_TOOL_SURFACE_VERSION = prevToolSurf;
   if (mockWorker) await mockWorker.close();

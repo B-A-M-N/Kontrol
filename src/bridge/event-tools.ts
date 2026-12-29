@@ -11,8 +11,8 @@ import { forbidden, isReviewer, liveOwnerContextId, requireWorkSessionRead, work
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { currentMcpRequestSignal } from "../mcp/request-context.js";
-import { workSessionTerminalOutcome } from "../work-session-lifecycle.js";
-import { requiresReviewerApproval } from "../work-sessions/types.js";
+import { workSessionTerminalOutcome, resolveLogicalTerminalOutcome } from "../work-session-lifecycle.js";
+import { isTerminalWorkSessionStatus } from "../work-sessions/types.js";
 import {
   nativeSurfaceActionSchema,
   parseNativeSurfaceCapability,
@@ -109,13 +109,13 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
     "await_work_session_terminal",
     {
       title: "Await work session terminal",
-      description: "Block until the reviewed work session reaches a terminal run event. For webui_approval_required sessions, successful completion is agent.run.approved only.",
+      description: "Wait for a terminal lifecycle event or report the already-settled session. A worker turn is not reviewer approval. When no new event was observed, nextSeq stays unchanged.",
       inputSchema: {
         sessionId: z.string().describe("Work session ID to watch."),
         afterSeq: z.number().int().min(0).default(0).describe("Return terminal events strictly after this seq."),
-        timeoutMs: z.number().int().min(1000).max(300_000).default(120_000).describe("Max wait in ms before returning pending."),
+        timeoutMs: z.number().int().min(0).max(300_000).default(120_000).describe("Max wait in ms before returning pending; zero reads the current state and backlog."),
       },
-      outputSchema: { status: z.string(), terminal: z.boolean(), successful: z.boolean(), eventType: z.string().optional(), nextSeq: z.number() },
+      outputSchema: { status: z.string(), terminal: z.boolean(), successful: z.boolean(), eventObserved: z.boolean(), eventType: z.string().optional(), nextSeq: z.number(), reconciliationRequired: z.boolean().optional() },
       _meta: {},
       annotations: { readOnlyHint: true },
     },
@@ -128,28 +128,30 @@ export function registerEventTools(server: McpServer, config: BridgeConfig): voi
       const event = await config.eventStore.waitForMatchingEventAfter(
         sessionId,
         afterSeq,
-        (candidate) =>
-          Boolean(workSessionTerminalOutcome(candidate.type, session.completionPolicy)),
-        timeoutMs,
+        (candidate) => Boolean(workSessionTerminalOutcome(candidate.type, session.completionPolicy)),
+        isTerminalWorkSessionStatus(session.status) ? 0 : timeoutMs,
+        currentMcpRequestSignal(),
       );
       config.onPhaseTiming?.("event.terminal_wait", performance.now() - waitStartedAt);
       const latest = config.workSessions.get(sessionId);
-      const status = latest?.status ?? session.status;
-      // For webui_approval_required sessions, success is ONLY agent.run.approved.
-      // For ordinary agent_completion sessions, success is agent.run.completed
-      // (a zero exit code is NOT approval — P1 #6).
-      const outcome = workSessionTerminalOutcome(event?.type, latest?.completionPolicy ?? session.completionPolicy);
-      const successful = requiresReviewerApproval(latest?.completionPolicy)
-        ? status === "approved" && outcome?.status === "approved"
-        : outcome?.successful === true || status === "approved";
+      const denied = requireWorkSessionRead(config, sessionId);
+      if (denied) return denied;
+      if (!latest) return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
+      const status = latest.status;
+      const logical = resolveLogicalTerminalOutcome(latest, config.eventStore);
+      const { terminal, reconciliationRequired } = logical;
       return {
-        content: [{ type: "text" as const, text: event ? `Terminal: ${event.type}` : "Still pending." }],
+        content: [{ type: "text" as const, text: reconciliationRequired
+          ? "Lifecycle receipts disagree; reconciliation is required."
+          : terminal ? `Terminal: ${status}` : "Still pending." }],
         structuredContent: {
           status,
-          terminal: Boolean(event),
-          successful,
+          terminal,
+          successful: logical.successful === true,
+          eventObserved: Boolean(event),
           eventType: event?.type,
           nextSeq: event?.seq ?? afterSeq,
+          ...(reconciliationRequired ? { reconciliationRequired } : {}),
         },
       };
     },

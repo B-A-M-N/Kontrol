@@ -70,7 +70,6 @@ jobs:
       KONTROL_QUALIFY_PROFILE_ID: ${{ inputs.profile || vars.KONTROL_QUALIFY_PROFILE_ID || 'production' }}
       KONTROL_QUALIFY_EXPECTED_BUILD_ID: ${{ inputs.buildId }}
       KONTROL_QUALIFY_EXPECTED_SOURCE_SHA: ${{ github.sha }}
-      KONTROL_QUALIFY_REPORT: ${{ runner.temp }}/deployment-uptime-qualification.json
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -81,6 +80,8 @@ jobs:
           node-version: 22.19.0
 
       - name: Verify deployment has earned stable status
+        env:
+          KONTROL_QUALIFY_REPORT: ${{ runner.temp }}/deployment-uptime-qualification.json
         run: node scripts/qualify-deployment-uptime.mjs --profile "$KONTROL_QUALIFY_PROFILE_ID" --require-qualified
 
       - name: Sign the qualified uptime receipt
@@ -116,7 +117,7 @@ jobs:
           node-version: 22.19.0
 
       - name: Download the deployment uptime receipt
-        uses: actions/download-artifact@95815c38cf2ff2164869cb3775c2e7a8e04b1e28 # v4.2.1
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
         with:
           name: deployment-uptime-${{ inputs.buildId }}
           path: .kontrol-qualification/uptime
@@ -166,7 +167,7 @@ jobs:
           gh attestation verify .kontrol-qualification/uptime/deployment-uptime-qualification.json \
             --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
-          node --input-type=module -e '
+          node --input-type=module <<'EOF'
             import { readFileSync } from "node:fs";
             import { validateBetaDeploymentUptimeReceipt } from "./scripts/beta-soak-contract.mjs";
             import { resolveDeploymentProfile } from "./scripts/lib/deployment-profiles.mjs";
@@ -185,7 +186,7 @@ jobs:
               expectedInstanceId: bundled.soak?.finished?.instanceId,
             });
             if (!check.valid) throw new Error(`Attested uptime receipt failed subject/generation verification: ${check.reasons.join("; ")}`);
-          '
+          EOF
 
       - name: Upload the verified candidate for the publish job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -219,7 +220,7 @@ jobs:
       # the prior job's conclusion: the artifact is re-checked against the
       # same bundle digests before staging.
       - name: Download the verified candidate
-        uses: actions/download-artifact@95815c38cf2ff2164869cb3775c2e7a8e04b1e28 # v4.2.1
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
         with:
           name: qualified-candidate-${{ inputs.buildId }}
           path: candidate

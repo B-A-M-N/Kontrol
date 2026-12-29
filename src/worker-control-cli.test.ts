@@ -279,7 +279,6 @@ try {
   // never slices off the subcommand token.
   {
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-    const tsxBin = join(repoRoot, "node_modules", ".bin", "tsx");
     const cliEntry = join(repoRoot, "src", "cli.ts");
     const cliEnv = {
       ...process.env,
@@ -289,7 +288,7 @@ try {
 
     const runCli = (args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> =>
       new Promise((resolvePromise) => {
-        const child = spawn(tsxBin, [cliEntry, ...args], {
+        const child = spawn(process.execPath, ["--import", "tsx", cliEntry, ...args], {
           cwd: repoRoot,
           env: cliEnv,
           stdio: ["ignore", "pipe", "pipe"],

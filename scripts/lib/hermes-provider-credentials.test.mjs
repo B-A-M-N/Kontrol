@@ -27,9 +27,11 @@ try {
   assert.equal(readNamedDotenvValue(link, "OPENCODE_GO_API_KEY"), undefined);
 
   // K-151-001: descriptor validation rejects loose permissions and oversized stores.
-  const looseFile = join(dir, "loose.env");
-  writeFileSync(looseFile, "OPENCODE_GO_API_KEY=sk-loose\n", { mode: 0o644 });
-  assert.equal(readNamedDotenvValue(looseFile, "OPENCODE_GO_API_KEY"), undefined);
+  if (process.platform !== "win32") {
+    const looseFile = join(dir, "loose.env");
+    writeFileSync(looseFile, "OPENCODE_GO_API_KEY=sk-loose\n", { mode: 0o644 });
+    assert.equal(readNamedDotenvValue(looseFile, "OPENCODE_GO_API_KEY"), undefined);
+  }
   const hugeFile = join(dir, "huge.env");
   writeFileSync(hugeFile, `OPENCODE_GO_API_KEY=${"x".repeat(70 * 1024)}\n`, { mode: 0o600 });
   assert.equal(readNamedDotenvValue(hugeFile, "OPENCODE_GO_API_KEY"), undefined);
@@ -57,12 +59,14 @@ try {
   assert.deepEqual(grant.protectedCredentials.map((e) => e.envVar), ["OPENCODE_GO_API_KEY"]);
   assert.equal(Object.values(grant.publicEnvironment).some((v) => String(v).includes("sk-test")), false);
   // Even when fed only the public grant environment, sandbox argv cannot carry a credential.
-  const launchArgs = buildReadOnlySandboxCommand({
-    workspaceRoot: dir,
-    executable: "/usr/bin/true",
-    env: grant.publicEnvironment,
-  }).args;
-  assert.equal(JSON.stringify(launchArgs).includes("sk-test"), false, "synthetic credential must never appear in Bubblewrap arguments");
+  if (process.platform === "linux") {
+    const launchArgs = buildReadOnlySandboxCommand({
+      workspaceRoot: dir,
+      executable: "/usr/bin/true",
+      env: grant.publicEnvironment,
+    }).args;
+    assert.equal(JSON.stringify(launchArgs).includes("sk-test"), false, "synthetic credential must never appear in Bubblewrap arguments");
+  }
 
   // K-151-002: unknown/unconfigured providers never fail open.
   const unconfigured = buildWorkerReadiness({ transportReady: true, runtimeReady: true, credential: inspectProviderCredential({ provider: undefined, source: emptySource }) });

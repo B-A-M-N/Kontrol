@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import type { Request } from "express";
 import type { ServerConfig } from "../config.js";
 import { createCachedAgentDispatchabilityProbe, readinessChecks, sendReadiness, type ReadinessDeps } from "./readiness.js";
@@ -151,5 +152,47 @@ const nativeDegradedWorker = await readinessChecks({
 }, {} as Request, true);
 assert.equal(nativeDegradedWorker.agents?.profile, "native_orchestration");
 assert.equal(nativeDegradedWorker.agents?.ok, false, "native_orchestration must fail readiness when a required worker is degraded");
+
+// Provider configuration readiness signals (matched, drifted, unknown) are
+// surfaced in authenticated readiness diagnostics while public /readyz remains
+// strictly boolean-only.
+for (const [state, drift] of [
+  ["matched", false],
+  ["drifted", true],
+  ["unknown", false],
+] as const) {
+  const providerChecks = await readinessChecks({
+    ...deps,
+    config: { ...config, deploymentProfile: "native_orchestration" } as unknown as ServerConfig,
+    probeAgentDispatchability: async () => ({
+      dispatchable: true,
+      checkedAt: "2026-12-27T00:00:00.000Z",
+    }),
+    inspectProviderConfigReadiness: () => ({
+      providerConfigState: state,
+      providerConfigDrift: drift,
+    }),
+  }, {} as Request, true);
+  assert.equal(providerChecks.agents?.signals?.providerConfigState, state);
+  assert.equal(providerChecks.agents?.signals?.providerConfigDrift, drift);
+
+  let publicBody: unknown;
+  sendReadiness({
+    setHeader() {},
+    status() { return this; },
+    json(body: unknown) { publicBody = body; return this; },
+  } as unknown as import("express").Response, providerChecks, false);
+  const publicAgents = (publicBody as { checks: { agents: Record<string, unknown> } }).checks.agents;
+  assert.deepEqual(publicAgents, { ok: true },
+    `unauthenticated /readyz must not leak providerConfigState (${state}) or fingerprints`);
+}
+
+// Verify src/server.ts actually wires inspectProviderConfigReadiness into readinessDeps.
+const serverSource = readFileSync(new URL("../server.ts", import.meta.url), "utf8");
+assert.match(
+  serverSource,
+  /inspectProviderConfigReadiness:\s*\(\)\s*=>\s*inspectServerProviderConfigReadiness\(/,
+  "src/server.ts must wire inspectProviderConfigReadiness into readinessDeps",
+);
 
 console.log("readiness.test.ts: all assertions passed");

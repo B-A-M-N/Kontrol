@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,7 +54,8 @@ import { ReviewerInvocationStore } from "./invocation-store.js";
 import { createInvocationSettlementService } from "./settlement-service.js";
 import { createMcpEventsTransport } from "./transports/mcp-events.js";
 
-const tmpRoot = mkdtempSync(join(tmpdir(), "kontrol-kwake-r11-"));
+const rawTmpRoot = mkdtempSync(join(tmpdir(), "kontrol-kwake-r11-"));
+const tmpRoot = typeof realpathSync.native === "function" ? realpathSync.native(rawTmpRoot) : realpathSync(rawTmpRoot);
 
 function initGitRepo(dir: string): void {
   const gitId = resolveTestGitIdentity();
@@ -798,11 +799,13 @@ try {
       const prevToolSurf = process.env.KONTROL_TOOL_SURFACE_VERSION;
       const prevAllowedRoots = process.env.KONTROL_ALLOWED_ROOTS;
       const prevTunnelSecret = process.env.KONTROL_TUNNEL_REVIEWER_SECRET;
+      const prevOAuthToken = process.env.KONTROL_OAUTH_OWNER_TOKEN;
       try {
         process.env.KONTROL_STATE_DIR = stateDir;
         process.env.KONTROL_TOOL_SURFACE_VERSION = actualToolSurfaceVersion;
         process.env.KONTROL_ALLOWED_ROOTS = tmpRoot;
         process.env.KONTROL_TUNNEL_REVIEWER_SECRET = ownerSecret;
+        process.env.KONTROL_OAUTH_OWNER_TOKEN = "synthetic-r11-cli-owner-token";
         // Without an active generation / build-meta.json, strict CLI import MUST fail closed!
         assert.throws(
           () => importQualificationReceipt(receiptFile, { strict: true }),
@@ -821,6 +824,8 @@ try {
         else process.env.KONTROL_ALLOWED_ROOTS = prevAllowedRoots;
         if (prevTunnelSecret === undefined) delete process.env.KONTROL_TUNNEL_REVIEWER_SECRET;
         else process.env.KONTROL_TUNNEL_REVIEWER_SECRET = prevTunnelSecret;
+        if (prevOAuthToken === undefined) delete process.env.KONTROL_OAUTH_OWNER_TOKEN;
+        else process.env.KONTROL_OAUTH_OWNER_TOKEN = prevOAuthToken;
       }
 
       // =========================================================================

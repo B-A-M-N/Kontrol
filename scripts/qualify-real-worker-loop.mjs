@@ -198,7 +198,7 @@ async function main() {
   execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
   writeFileSync(join(repoDir, "README.md"), "# Config Validator Qualification Repo\n", "utf8");
   execFileSync("git", ["add", "README.md"], { cwd: repoDir, stdio: "ignore" });
-  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["-c", "user.name=Kontrol", "-c", "user.email=kontrol@local", "commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
 
   let healthySecret = "";
   const receivedEvents = [];

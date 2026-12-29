@@ -8,7 +8,7 @@
 
 import assert from "node:assert/strict";
 import { createServer as createHttpServer } from "node:http";
-import { mkdirSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
@@ -16,10 +16,11 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const root = mkdtempSync(join(tmpdir(), "kontrol-lifecycle-soak-root-"));
-const stateDir = mkdtempSync(join(tmpdir(), "kontrol-lifecycle-soak-state-"));
-const worktreeRoot = mkdtempSync(join(tmpdir(), "kontrol-lifecycle-soak-worktrees-"));
-const configDir = mkdtempSync(join(tmpdir(), "kontrol-lifecycle-soak-config-"));
+const canon = (p) => (typeof realpathSync.native === "function" ? realpathSync.native(p) : realpathSync(p));
+const root = canon(mkdtempSync(join(tmpdir(), "kontrol-lifecycle-soak-root-")));
+const stateDir = canon(mkdtempSync(join(tmpdir(), "kontrol-lifecycle-soak-state-")));
+const worktreeRoot = canon(mkdtempSync(join(tmpdir(), "kontrol-lifecycle-soak-worktrees-")));
+const configDir = canon(mkdtempSync(join(tmpdir(), "kontrol-lifecycle-soak-config-")));
 const envFile = join(configDir, "soak.env");
 const diagnosticsSecret = "lifecycle-soak-diagnostics-secret";
 const reviewerToken = "lifecycle-soak-reviewer-token-that-is-long-enough";
@@ -591,7 +592,7 @@ try {
     name: "get_goal", arguments: { workspaceId },
   }, { sessionId: recoveredSession, conversationId: "lifecycle-post-crash" });
   assert.equal(recoveredGoal.payload?.result?.structuredContent?.goal?.goalId, goalId,
-    "workspace goal survives an abrupt server death and restart");
+    `workspace goal survives an abrupt server death and restart: ${JSON.stringify(recoveredGoal.payload)}`);
   const recoveredRead = await rpc("tools/call", {
     name: "read",
     arguments: { workspaceId, path: "marker.txt" },
@@ -601,7 +602,9 @@ try {
 
   console.log("lifecycle-soak.test.mjs: accelerated lifecycle, integrity, reconnect, and SIGKILL recovery gate passed");
 } finally {
-  if (competitorStateDir) rmSync(competitorStateDir, { recursive: true, force: true });
+  if (competitorStateDir) {
+    try { rmSync(competitorStateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
+  }
   await stopChild(supervisorChild);
   await stopChild(serverChild);
   await new Promise((resolvePromise) => tunnel.close(resolvePromise));

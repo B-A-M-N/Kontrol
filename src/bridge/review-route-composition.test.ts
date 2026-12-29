@@ -349,7 +349,22 @@ try {
     writeFileSync(join(repoMcpApp, "app.txt"), "round-2\n");
     const sub2 = await callWorker("submit_for_review", {
       sessionId: wsSessionId,
-      summary: "Round 2 fix applied",
+      message: [
+        "## Conclusion",
+        "Updated app.txt to round-2 as requested by the reviewer.",
+        "## Scope",
+        "- app.txt",
+        "## Changes",
+        "- `app.txt`: Updated file content from round-1 to round-2 — Satisfy reviewer requested change.",
+        "## Verification",
+        "- Manual file inspection: not_run",
+        "## Remaining Issues",
+        "- None",
+        "## Limitations",
+        "- None",
+        "## Recommended Next Steps",
+        "- Approve round-2 submission.",
+      ].join("\n"),
     });
     assert.ok(!sub2.isError, `round 2 submit_for_review failed: ${JSON.stringify(sub2)}`);
     const latestSub2 = workSessions.get(wsSessionId)!.latestSubmission!;
@@ -737,13 +752,53 @@ try {
     const missionServer = fakeServer();
     const missionLedger = createMissionLedger(db);
     const supervisorRuns = createSupervisorRuns(db);
+    let entered!: (id: string) => void;
+    const attached = new Promise<string>(resolve => { entered = resolve; });
+    let release!: () => void;
+    const unblock = new Promise<void>(resolve => { release = resolve; });
     registerBridgeTools(missionServer as any, {
       ...baseConfig,
       principalRole: "reviewer",
       missionLedger,
       supervisorRuns,
+      webuiReviewBootstrap: {
+        ...webuiReviewBootstrap,
+        async attachToWorkSession(id, plan, options) {
+          entered(id);
+          await unblock;
+          return webuiReviewBootstrap.attachToWorkSession(id, plan, options);
+        },
+      },
     });
-    const started = await missionServer.handlers.get("begin_supervised_work")!(parsed);
+    const before = receivedRuns.length;
+    const beginArgs = { ...parsed, clientMutationId: "cross-entry-mission-reservation" };
+    const pending = missionServer.handlers.get("begin_supervised_work")!(beginArgs);
+    let started: any;
+    try {
+      const id = await Promise.race([
+        attached,
+        pending.then(() => { throw new Error("mission completed before paused attach"); }),
+      ]);
+      const loser = await missionServer.handlers.get("submit_to_coding_agent")!({
+        task: "conflicting bound dispatch during mission admission",
+        workspaceSessionId: wsMissionBound, workSessionId: id, agentName: "codex", review: { transport: "manual" },
+      });
+      assert.ok(loser.isError, "ordinary bound entry must not acquire mission's reserved initial launch");
+      assert.equal(receivedRuns.length, before, "losing entry may not send a worker request");
+      assert.ok(workSessions.getWorkspaceLeaseForSession(id), "winning entry's lease must stay intact");
+    } finally {
+      release();
+      started = await pending;
+    }
+    assert.equal(receivedRuns.length, before + 1, "cross-entry race admits exactly one worker");
+    const replay = await missionServer.handlers.get("begin_supervised_work")!(beginArgs);
+    assert.equal(replay.structuredContent.runId, started.structuredContent.runId);
+    assert.equal(replay.structuredContent.reviewRouteId, started.structuredContent.reviewRouteId);
+    const initialReceipt = eventStore.getLatestEventByTypesForSession(started.structuredContent.workSessionId, ["agent.dispatch.initial_receipt"]);
+    assert.ok(initialReceipt);
+    assert.equal(initialReceipt.payload.dispatchIdempotencyKey, receivedRuns[before].dispatch_idempotency_key);
+    assert.equal((initialReceipt.payload.route as Record<string, unknown>).reviewRouteId, started.structuredContent.reviewRouteId);
+    assert.equal(receivedRuns.length, before + 1, "replaying initial mission never launches twice");
     assert.ok(!started.isError, `begin_supervised_work failed: ${JSON.stringify(started)}`);
     const missionWorkSessionId = started.structuredContent.workSessionId as string;
     const missionRoute = reviewRoutes.getRouteBySession(missionWorkSessionId)!;
@@ -754,6 +809,126 @@ try {
     );
     assert.equal(missionRoute.webuiProjectBindingId, missionBoundBinding.id);
     assert.equal(missionRoute.webuiProvider, "chatgpt");
+  }
+
+  // Native reviewed direct mode and its legacy policy alias require a barrier,
+  // even if the adapter is otherwise healthy.
+  {
+    const repoNative = join(root, "native-no-barrier");
+    mkdirSync(repoNative); writeFileSync(join(repoNative, "a.txt"), "fixture");
+    const workspaceId = (await workspaces.openWorkspace(repoNative, "checkout")).workspace.id;
+    const agent = agentRegistry.register({ name: "native-no-barrier", url: agentUrl, role: "agent",
+      capabilities: ["native-acp"], ttlSeconds: 600 });
+    const before = receivedRuns.length;
+    for (const completionPolicy of ["reviewer_approval_required", "webui_approval_required"]) {
+      const denied = await callReviewer("submit_to_coding_agent", {
+        task: "reviewed native work", workspaceId, workflowMode: "direct", completionPolicy, agentName: agent.name,
+      });
+      assert.ok(denied.isError);
+      assert.match(denied.content[0].text, /without review-barrier/);
+    }
+    const unknown = workSessions.create({ workspaceSessionId: workspaceId, submittedBy: "owner-1", principalId: "owner-1",
+      ownerContextId: "v2:context:owner-1-interactive", completionPolicy: "reviewer_approval_required" });
+    db.sqlite.prepare("update work_sessions set completion_policy = ?, workflow_mode = ? where id = ?")
+      .run("invalid-policy", "invalid-mode", unknown.id);
+    const invalid = await callReviewer("submit_to_coding_agent", {
+      task: "must refuse invalid policy", workSessionId: unknown.id, workspaceId, agentName: agent.name,
+    });
+    assert.ok(invalid.isError);
+    assert.match(invalid.content[0].text, /Invalid persisted work-session policy/);
+    assert.equal(receivedRuns.length, before);
+    assert.equal(workSessions.getWorkspaceLeaseForSession(unknown.id), undefined);
+    const badRoute = await callReviewer("submit_to_coding_agent", {
+      task: "reject enrollment-only selection", workspaceId, agentName: "codex", review: { enrollmentId: "enr-only" },
+    });
+    assert.ok(badRoute.isError);
+    assert.match(badRoute.content[0].text, /explicit compatible external reviewer transport/);
+    assert.equal(receivedRuns.length, before);
+    const unsupportedActivation = await callReviewer("submit_to_coding_agent", {
+      task: "must not silently degrade an unattended requirement", workspaceId, agentName: "codex",
+      review: { transport: "manual", requiredActivationMode: "event_wake" },
+    });
+    assert.ok(unsupportedActivation.isError);
+    assert.match(unsupportedActivation.content[0].text, /not a durable dispatch contract/);
+    assert.equal(receivedRuns.length, before);
+  }
+
+  // A source edit after exact baseline capture or a same-ID registration change
+  // during the awaited preparation must be rejected before a POST.
+  {
+    const { dispatchToRegisteredAgent } = await import("./dispatch-service.js");
+    const { createMissionLedger } = await import("../mission-ledger.js");
+    const { createSupervisorRuns } = await import("../supervisor-runs.js");
+    for (const mode of ["source-drift", "registry-drift"] as const) {
+      const dir = join(root, mode); mkdirSync(dir); writeFileSync(join(dir, "a.txt"), "initial");
+      const ws = (await workspaces.openWorkspace(dir, "checkout")).workspace.id;
+      const registered = agentRegistry.register({ name: "peer-" + mode, url: agentUrl, role: "agent", ttlSeconds: 600 });
+      const before = receivedRuns.length;
+      const baseCommit = reviewCheckpoints.commitReviewedSnapshot.bind(reviewCheckpoints);
+      const result = await dispatchToRegisteredAgent({
+        ...baseConfig, principalRole: "reviewer", missionLedger: createMissionLedger(db), supervisorRuns: createSupervisorRuns(db),
+        reviewCheckpoints: {
+          ...reviewCheckpoints,
+          async commitReviewedSnapshot(input) {
+            await baseCommit(input);
+            if (mode === "source-drift") writeFileSync(join(dir, "a.txt"), "changed during attachment");
+            else agentRegistry.register({ name: registered.name, agentId: registered.id, agentCredential: registered.agentCredential,
+              url: agentUrl, role: "agent", capabilities: ["native-acp"], ttlSeconds: 600 });
+          },
+        },
+      }, { task: mode, workspaceSessionId: ws, agentName: registered.name, mission: {
+        objective: mode, acceptanceCriteria: [{ description: "fixture", verificationType: "manual_review" }],
+      } });
+      assert.equal(result.status, "failed", JSON.stringify(result));
+      assert.match(result.error ?? "", mode === "source-drift" ? /snapshot changed/ : /registration changed/);
+      assert.equal(receivedRuns.length, before, "no dispatch after " + mode);
+    }
+  }
+
+  // Changing exact reviewer binding during awaited baseline capture cannot launch.
+  {
+    const dir = join(root, "thread-drift"); mkdirSync(dir); writeFileSync(join(dir, "a.txt"), "initial");
+    const ws = (await workspaces.openWorkspace(dir, "checkout")).workspace.id;
+    const before = receivedRuns.length;
+    const result = await dispatchToRegisteredAgent({
+      ...baseConfig, principalRole: "reviewer",
+      reviewCheckpoints: {
+        ...reviewCheckpoints,
+        async captureWorkSessionBaseline(input) {
+          const captured = await reviewCheckpoints.captureWorkSessionBaseline!(input);
+          const route = reviewRoutes.getRouteBySession(input.workSessionId)!;
+          const thread = reviewThreads.getForRoute(route.id, route.routeEpoch)!;
+          db.sqlite.prepare("update review_threads set revision = revision + 1 where id = ?").run(thread.id);
+          return captured;
+        },
+      },
+    }, { task: "thread-drift", workspaceSessionId: ws, agentName: "codex", review: { transport: "mcp_app" } });
+    assert.equal(result.status, "failed", JSON.stringify(result));
+    assert.match(result.error ?? "", /Reviewer thread or enrollment generation changed/);
+    assert.equal(receivedRuns.length, before);
+    assert.equal(agentRegistry.getRunByWorkSessionId(result.workSessionId!), undefined);
+  }
+
+  // Publication failure before transport allocation must stop the launch; retry
+  // returns the durable non-acceptance instead of sending a duplicate request.
+  {
+    const dir = join(root, "receipt-failure"); mkdirSync(dir); writeFileSync(join(dir, "a.txt"), "initial");
+    const ws = (await workspaces.openWorkspace(dir, "checkout")).workspace.id;
+    const before = receivedRuns.length;
+    const config = { ...baseConfig, principalRole: "reviewer" as const, eventStore: {
+      ...eventStore,
+      appendEvent: (...args: Parameters<typeof eventStore.appendEvent>) => {
+        if (args[0].type === "agent.dispatch.initial_receipt") throw new Error("injected durable receipt write failure");
+        return eventStore.appendEvent(...args);
+      },
+    } };
+    const intent = { task: "receipt-failure", workspaceSessionId: ws, agentName: "codex", review: { transport: "manual" as const }, clientMutationId: "receipt-failure" };
+    const initial = await dispatchToRegisteredAgent(config, intent);
+    assert.equal(initial.status, "failed", JSON.stringify(initial));
+    assert.equal(receivedRuns.length, before);
+    const replay = await dispatchToRegisteredAgent(config, intent);
+    assert.equal(replay.status, "failed", JSON.stringify(replay));
+    assert.equal(receivedRuns.length, before);
   }
 
   // ── Test 8: ReviewContextResolver enforces browser profile ownership for actingPrincipalId ──

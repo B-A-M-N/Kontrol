@@ -48,6 +48,7 @@ import { FilesystemSnapshotStore } from "./filesystem-snapshot-store.js";
 import { createMaintenanceCoordinator } from "./runtime/maintenance.js";
 import { createDatabaseIntegrityMonitor } from "./runtime/database-integrity.js";
 import { createStartupReconciliation, inspectWorkflowLifecycleRecovery } from "./server/startup-recovery.js";
+import { inspectServerProviderConfigReadiness } from "./deployment/qualification-window.js";
 import { createShutdownController, McpDrainIncompleteError } from "./server/shutdown.js";
 import { createAcpRuntime } from "./server/acp-runtime.js";
 import {
@@ -745,6 +746,7 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
     })),
     webuiQualificationSubjectFingerprint: currentWebUiSubjectFingerprint,
     approvalQualificationSubjectFingerprint: currentApprovalSubjectFingerprint,
+    inspectProviderConfigReadiness: () => inspectServerProviderConfigReadiness(config.stateDir),
   };
   let revokeWorkSessionGrants: ((workSessionId: string) => void) | undefined;
   const workSessions = createWorkSessionManager(db, {

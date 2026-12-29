@@ -137,5 +137,5 @@ assert.match(JSON.stringify(foreign?.content ?? ""), /another conversation/);
 approvalRequests.close();
 workspaceStore.close();
 database.close();
-rmSync(root, { recursive: true, force: true });
+try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
 console.log("approval-status.test.ts: all assertions passed");

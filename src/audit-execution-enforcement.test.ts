@@ -221,15 +221,13 @@ try {
       workspaceSessionId: ws.id,
       tool: "read",
       path: "src/a.ts",
-      inputJson: JSON.stringify({ path: "src/a.ts" }),
+      inputJson: JSON.stringify({ path: "src/a.ts", _kontrolSource: { kind: snap.kind, ref: snap.ref } }),
       success: true,
       elapsedMs: 5,
     });
     workSessions.updateAuditCoverage(s.id, [
-      { area: "src/a.ts", status: "inspected", evidenceReferences: ["src/a.ts:5"] },
+      { area: "src/a.ts", status: "inspected", evidenceReferences: ["src/a.ts:5"], sourceRevision: snap.ref },
     ]);
-    await reviewWorkflow.submitForReview({ workSessionId: s.id, snapshotKind: snap.kind, snapshotRef: snap.ref });
-    const sub = workSessions.get(s.id)!.latestSubmission!;
     const longReport = "FINDING: ".padEnd(5000, "x");
     const run = agentRegistry.createRun({
       agentName: "codex",
@@ -244,6 +242,13 @@ try {
       reportDeliveryState: "execution_completed",
       reportDeliveredBytes: 0,
     });
+    await reviewWorkflow.submitForReview({
+      workSessionId: s.id,
+      producer: { runId: run.runId, attemptNumber: run.attemptNumber },
+      snapshotKind: snap.kind,
+      snapshotRef: snap.ref,
+    });
+    const sub = workSessions.get(s.id)!.latestSubmission!;
     await assert.rejects(
       () => reviewWorkflow.provideFeedback({
         sessionId: s.id,

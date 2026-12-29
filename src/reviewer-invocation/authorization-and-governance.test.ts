@@ -73,6 +73,7 @@ try {
   }
 
   const config = loadConfig({
+    KONTROL_OAUTH_OWNER_TOKEN: "synthetic-authorization-and-governance-owner",
     KONTROL_ALLOWED_ROOTS: `${repoA},${repoB}`,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "test-reviewer-secret",

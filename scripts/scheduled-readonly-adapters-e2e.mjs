@@ -271,6 +271,8 @@ async function startAdapter(name, { port, acpUrl, root, wrapper, hermes, stateDi
           ...commonEnv,
           ACP_ADAPTER_PORT: portValue,
           CRUSH_BIN: crushBin,
+          KONTROL_CRUSH_PROVIDER: "openai",
+          KONTROL_CRUSH_MODEL: "test-crush-model",
           ACP_ADAPTER_REPLAY_STORE: join(adapterDirectory, "crush-replay.json"),
           KONTROL_CRUSH_DISPATCH_RECEIPTS: join(adapterDirectory, "crush-receipts.json"),
           KONTROL_CRUSH_OWNED_PROCESSES: join(adapterDirectory, "crush-owned.json"),
@@ -281,6 +283,10 @@ async function startAdapter(name, { port, acpUrl, root, wrapper, hermes, stateDi
   }
   return writeFile(hermes.fakeHermesBin, `#!/bin/sh\nif [ "$1" = acp ] && [ "$2" = --check ]; then exit 0; fi\nif [ "$1" = acp ]; then\nprintf 'worker-started\\n'\nprintf 'hermes_config=%s;hermes_auth=%s;hermes_home_write=' "$(test -f "$HERMES_HOME/config.yaml" && echo present || echo missing)" "$(test -f "$HERMES_HOME/auth.json" && echo present || echo missing)"\nprintf state > "$HERMES_HOME/session-state" 2>/dev/null; echo $?\nprintf 'hermes_acp_sdk=%s\\n' "$(test -f /opt/kontrol/hermes-python-packages/acp/__init__.py && echo present || echo missing)"\n${mutationProbeShell()}\nexit 0\nfi\nexit 93\n`).then(async () => {
     await chmod(hermes.fakeHermesBin, 0o700);
+    const hermesProfileHome = join(adapterDirectory, "hermes-profile-home");
+    await mkdir(hermesProfileHome, { recursive: true, mode: 0o700 });
+    await writeFile(join(hermesProfileHome, "config.yaml"), "model:\n  provider: openai\n  default: test-model\n", { mode: 0o600 });
+    await writeFile(join(hermesProfileHome, "auth.json"), "{}\n", { mode: 0o600 });
     const portValue = String(port);
     return startChild(process.execPath, ["scripts/acp-hermes-native-adapter.mjs"], {
       cwd: repoRoot,
@@ -288,6 +294,8 @@ async function startAdapter(name, { port, acpUrl, root, wrapper, hermes, stateDi
         ...commonEnv,
         HERMES_ACP_ADAPTER_PORT: portValue,
         HERMES_AGENT_ROOT: hermes.hermesRoot,
+        KONTROL_HERMES_PROFILE_HOME: hermesProfileHome,
+        OPENAI_API_KEY: "test-openai-key-for-scheduled-readonly-e2e",
         KONTROL_HERMES_SANDBOX_HOME: hermes.sandboxHome,
         HERMES_NATIVE_PYTHON: hermes.pythonBin,
         HERMES_BIN: hermes.fakeHermesBin,
@@ -488,6 +496,11 @@ async function runAdapterCase(name) {
     await rm(configDir, { recursive: true, force: true });
     if (hermes?.toolchainRoot) await rm(hermes.toolchainRoot, { recursive: true, force: true });
   }
+}
+
+if (process.platform !== "linux") {
+  console.log("scripts/scheduled-readonly-adapters-e2e.mjs: SKIPPED on non-Linux (Bubblewrap confinement is Linux-only)");
+  process.exit(0);
 }
 
 await runAdapterCase("crush");

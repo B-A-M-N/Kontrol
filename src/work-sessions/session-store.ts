@@ -1,3 +1,4 @@
+import { normalizeWorkSessionPolicy } from "./types.js";
 /**
  * WorkSessionStore: CRUD over the work_sessions table
  *
@@ -110,7 +111,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
       workspaceSessionId: row.workspaceSessionId,
       status,
       completionPolicy: (row.completionPolicy as CompletionPolicy | undefined) ?? "agent_completion",
-      workflowMode: row.workflowMode === "kontrol_enforced" ? "kontrol_enforced" : "direct",
+      workflowMode: (row.workflowMode ?? "direct") as WorkSession["workflowMode"],
       reviewEpoch: row.reviewEpoch ?? 0,
       submittedBy: row.submittedBy,
       ownerContextId: row.ownerContextId ?? undefined,
@@ -160,10 +161,7 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           projectId,
           workspaceSessionId: input.workspaceSessionId,
           status: "in_progress",
-          completionPolicy: input.workflowMode === "kontrol_enforced"
-            ? (input.completionPolicy === "webui_approval_required" ? "webui_approval_required" : "reviewer_approval_required")
-            : (input.completionPolicy ?? "agent_completion"),
-          workflowMode: input.workflowMode ?? "direct",
+          ...normalizeWorkSessionPolicy(input),
           reviewEpoch: 0,
           submittedBy: input.submittedBy,
           ownerContextId: input.ownerContextId,
@@ -253,15 +251,21 @@ export function createWorkSessionStore(deps: WorkSessionStoreDeps) {
           const area = update.area.trim();
           if (!area) continue;
           const prev = byArea.get(area);
+          const nextSourceRevision = update.sourceRevision?.trim() || undefined;
+          // Exact revision match required: never inherit unversioned evidence
+          // into a verified source revision, and never carry evidence across
+          // distinct source revisions without explicit revalidation.
+          const sameSource = prev !== undefined
+            && prev.sourceRevision === nextSourceRevision;
           const mergedEvidence = Array.from(new Set([
-            ...(prev?.evidenceReferences ?? []),
+            ...(sameSource ? (prev?.evidenceReferences ?? []) : []),
             ...(update.evidenceReferences ?? []).map((e) => e.trim()).filter(Boolean),
           ]));
           byArea.set(area, {
             area,
             status: update.status,
             evidenceReferences: mergedEvidence,
-            sourceRevision: update.sourceRevision?.trim() || prev?.sourceRevision,
+            sourceRevision: nextSourceRevision,
             blockerReason: update.status === "blocked"
               ? (update.blockerReason?.trim() || prev?.blockerReason)
               : undefined,

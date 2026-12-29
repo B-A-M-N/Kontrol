@@ -53,9 +53,12 @@ ACP review workflow:
   verification bind to `snapshotKind` plus `snapshotRef`; any patch is only a
   bounded presentation of that exact snapshot. Structured read-only `read`,
   `grep`, `glob`, and `ls` remain public even in codex tool mode.
-- `submit_to_coding_agent` and supervised mission tools create durable work
-  sessions. A worker submits changes with `submit_for_review`, then blocks on
-  `await_review_feedback`.
+- Direct workspace review/edits are not supervised missions. Delegation via
+  `submit_to_coding_agent` creates a durable work session; the completion policy
+  determines what closes it. `agent_completion` reports the worker result, not
+  reviewer approval. For review-bound sessions (`reviewer_approval_required`
+  or its WebUI alias), workers submit with `submit_for_review` and wait with
+  `await_review_feedback`. Supervised missions are review-bound.
 - A reviewer provides approval, rejection, or structured change requests through
   the WebUI/MCP tools. Change requests create durable continuations; approval is
   bound to the exact submission hash, review epoch, and workspace snapshot.

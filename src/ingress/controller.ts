@@ -74,8 +74,10 @@ function saveStore(stateDir: string, store: IngressReceiptStore): void {
   try { writeFileSync(fd, JSON.stringify(store)); fsyncSync(fd); }
   finally { closeSync(fd); }
   renameSync(temporary, path);
-  const dirFd = openSync(stateDir, "r");
-  try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  if (process.platform !== "win32") {
+    const dirFd = openSync(stateDir, "r");
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  }
 }
 
 function withMutationLock<T>(stateDir: string, run: () => Promise<T>): Promise<T> {

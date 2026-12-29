@@ -7,7 +7,7 @@ import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { runQualificationProcess } from "./lib/qualification-process.mjs";
+import { formatRedactedOutputTail, runQualificationProcess } from "./lib/qualification-process.mjs";
 import { buildTestRunnerEnvironment } from "./lib/tool-environment.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -74,7 +74,7 @@ function compileRuntimeArtifact() {
 // from KONTROL_ARTIFACT_PATH and falls back to ../dist/ only when it is unset.
 // The artifact directory is compiled once and stays valid for every later
 // step, so each step that spawns an adapter is given the same directory.
-const artifactSteps = new Set(["test:adapters", "test:lifecycle", "test:review-thread"]);
+const artifactSteps = new Set(["test:adapters", "test:integration", "test:lifecycle", "test:review-thread"]);
 let artifactCompiled = false;
 
 // Outer safety barrier per suite: a test that passes its assertions but keeps
@@ -134,9 +134,14 @@ async function run(script) {
     : `cleanup FAILED: ${receipt.cleanupFailures.join("; ")}`;
   console.log(`[runtime] ${script}: ${receipt.status} in ${receipt.durationMs}ms (exit ${receipt.exitCode ?? "n/a"}${receipt.signal ? `/${receipt.signal}` : ""}, ${cleanup})`);
   if (receipt.status !== "PASSED") {
+    const redactedTail = formatRedactedOutputTail(receipt.outputTail);
+    if (redactedTail) {
+      console.error(`[runtime] ${script} failure output tail (bounded, redacted):\n${redactedTail}`);
+    }
     throw new Error(
       `npm run ${script} ${receipt.status} after ${receipt.durationMs}ms ` +
-      `(exit ${receipt.exitCode ?? "n/a"}${receipt.signal ? `/${receipt.signal}` : ""}, ${cleanup})`,
+      `(exit ${receipt.exitCode ?? "n/a"}${receipt.signal ? `/${receipt.signal}` : ""}, ${cleanup})` +
+      (redactedTail ? `\n--- output tail ---\n${redactedTail}` : ""),
     );
   }
 }
@@ -161,5 +166,9 @@ try {
     await run(script);
   }
 } finally {
-  rmSync(artifactDirectory, { recursive: true, force: true });
+  try {
+    rmSync(artifactDirectory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (err) {
+    if (process.platform !== "win32") throw err;
+  }
 }

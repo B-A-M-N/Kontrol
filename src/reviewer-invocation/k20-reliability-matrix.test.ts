@@ -144,7 +144,7 @@ try {
 
   const repoDir = join(tmpRoot, "repo");
   mkdirSync(repoDir, { recursive: true });
-  const wsConfig = loadConfig({ KONTROL_ALLOWED_ROOTS: tmpRoot, KONTROL_STATE_DIR: stateDir, KONTROL_POLICY_MODE: "allow", KONTROL_LOGGING_LEVEL: "error" });
+  const wsConfig = loadConfig({ KONTROL_OAUTH_OWNER_TOKEN: "synthetic-k20-reliability-matrix-owner", KONTROL_ALLOWED_ROOTS: tmpRoot, KONTROL_STATE_DIR: stateDir, KONTROL_POLICY_MODE: "allow", KONTROL_LOGGING_LEVEL: "error" });
   const workspaces = new WorkspaceRegistry(wsConfig, new SqliteWorkspaceStore(db));
   const ws = (await workspaces.openWorkspace({ path: repoDir })).workspace;
   const wsId = ws.id;
@@ -860,5 +860,5 @@ try {
   db.close();
   console.log("k20-reliability-matrix.test.ts: PASS (all 13/13 regression matrix items verified)");
 } finally {
-  rmSync(tmpRoot, { recursive: true, force: true });
+  try { rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
 }

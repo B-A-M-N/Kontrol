@@ -1,92 +1,19 @@
+import { requireWorkSessionRead } from "../shared.js";
 /**
  * Dispatch reservation replay, rollback, uncertainty reconciliation, and
- * pull-transport participant execution binding helpers (R-007 / F-001).
+ * durable ACP dispatch coordination (R-007).
  */
-import { createParticipantStore } from "../../participants/store.js";
-import { requiresReviewerApproval } from "../../work-sessions/types.js";
+import { workSessionDispatchBlockReason } from "../../work-sessions/types.js";
 import type { SupervisorStatus } from "../../supervisor-runs.js";
 import type { BridgeConfig } from "../context.js";
 import { checkDispatchReplay } from "../dispatch-identity.js";
-import {
-  canonicalIntentFingerprint,
-  type DurableDispatchInput,
-  type DurableDispatchResult,
-} from "./intent.js";
-import { admitWorkSessionForDispatch } from "./session-admission.js";
+import type { DurableDispatchResult } from "./intent.js";
 
 export type SupervisorRunLike = {
   id: string;
   status: SupervisorStatus;
   revision: number;
 };
-
-export async function dispatchToPullParticipant(
-  config: BridgeConfig,
-  input: DurableDispatchInput,
-  participant: { participantId: string; displayName: string },
-): Promise<DurableDispatchResult> {
-  const { task, workspaceSessionId } = input;
-  const effectiveCompletionPolicy = input.mission
-    ? "reviewer_approval_required"
-    : input.completionPolicy ?? "reviewer_approval_required";
-  const effectiveWorkflowMode: "direct" | "kontrol_enforced" | undefined =
-    input.workflowMode
-    ?? input.mission?.workflowMode
-    ?? (requiresReviewerApproval(effectiveCompletionPolicy) ? "kontrol_enforced" : undefined);
-  const { intentFingerprint } = canonicalIntentFingerprint({
-    task,
-    agentName: participant.displayName,
-    completionPolicy: effectiveCompletionPolicy,
-    workflowMode: effectiveWorkflowMode,
-    taskKind: input.taskKind,
-    review: input.review,
-  });
-  const admitted = await admitWorkSessionForDispatch(config, {
-    input,
-    workspaceSessionId,
-    effectiveCompletionPolicy,
-    effectiveWorkflowMode,
-    intentFingerprint,
-  });
-  if (!admitted.ok) return admitted.result;
-  const wsId = admitted.workSessionId;
-  const run = config.agentRegistry.createRun({
-    agentId: participant.participantId,
-    agentName: participant.displayName,
-    workSessionId: wsId,
-    workspaceSessionId,
-    inputPreview: task.slice(0, 160),
-    inputTask: task,
-  });
-  const dispatchAttemptId = input.clientMutationId
-    ? `pdisp_${input.clientMutationId}`
-    : `pdisp_${run.runId}`;
-  config.agentRegistry.beginDispatchAttempt({
-    key: dispatchAttemptId,
-    runId: run.runId,
-    agentId: participant.participantId,
-    attemptNumber: 1,
-  });
-  const pStore = createParticipantStore(config.db!);
-  const claim = pStore.assignWorkSession({
-    workSessionId: wsId,
-    participantId: participant.participantId,
-    runId: run.runId,
-    dispatchAttemptId,
-    idempotencyKey: input.clientMutationId,
-  });
-  return {
-    status: "accepted",
-    runId: run.runId,
-    workSessionId: wsId,
-    workspaceSessionId,
-    agentName: participant.displayName,
-    agentId: participant.participantId,
-    participantId: participant.participantId,
-    assignmentId: claim.assignmentId,
-    text: `Assigned work session ${wsId} (assignment ${claim.assignmentId}) to pull-transport participant ${participant.displayName} (${participant.participantId}).`,
-  };
-}
 
 export function resolveReplayResult(
   config: BridgeConfig,
@@ -146,15 +73,19 @@ export function createRollbackHandler(
   },
 ) {
   return (reason: string, runId?: string): void => {
-    if (params.createdSessionForDispatch) {
+    const current = config.workSessions.get(params.workSessionId);
+    const liveLease = config.workSessions.getWorkspaceLeaseForSession(params.workSessionId);
+    const ownsLease = Boolean(params.dispatchLease && liveLease?.leaseNonce === params.dispatchLease.leaseNonce);
+    const canRollback = Boolean(current && !workSessionDispatchBlockReason(current.status) && ownsLease);
+    if (canRollback && params.createdSessionForDispatch) {
       config.workSessions.updateStatus(params.workSessionId, "failed");
-    } else if (params.activePreviousLease && params.dispatchLease) {
+    } else if (canRollback && params.activePreviousLease && params.dispatchLease) {
       config.workSessions.restoreWorkspaceLeaseForSession(params.activePreviousLease, params.dispatchLease.leaseNonce);
-    } else {
-      config.workSessions.releaseUnfencedWorkspaceLeasesForSession(params.workSessionId);
+    } else if (canRollback && params.dispatchLease) {
+      config.workSessions.releaseWorkspaceLeaseForSession(params.workSessionId, params.dispatchLease.leaseNonce);
     }
     const supervisorRun = params.getSupervisorRun();
-    if (supervisorRun && config.supervisorRuns) {
+    if (canRollback && supervisorRun && config.supervisorRuns) {
       try {
         config.supervisorRuns.transition({
           id: supervisorRun.id,
@@ -168,7 +99,7 @@ export function createRollbackHandler(
       }
     }
     config.eventStore.appendEvent({
-      type: params.createdSessionForDispatch ? "agent.run.failed" : "agent.dispatch.failed",
+      type: canRollback && params.createdSessionForDispatch ? "agent.run.failed" : "agent.dispatch.failed",
       sessionId: params.workSessionId,
       payload: { runId, reason, newSession: params.createdSessionForDispatch },
     });
@@ -197,7 +128,7 @@ export function reconcileDispatchException(
     && ["dispatching", "uncertain", "accepted"].includes(latestAttempt.status),
   );
   if (newAttemptMayHaveReachedPeer || correlatedRun?.status === "dispatch_uncertain") {
-    const status = latestAttempt?.status === "accepted" ? correlatedRun?.status ?? "running" : "uncertain";
+    const status = latestAttempt?.status === "accepted" ? "accepted" : "uncertain";
     try {
       if (params.supervisorRun && config.supervisorRuns) {
         config.supervisorRuns.transition({
@@ -242,4 +173,72 @@ export function reconcileDispatchException(
     isError: true,
     text: `Submission to coding agent failed: ${errorMessage}`,
   };
+}
+
+export function recoverInitialReservation(
+  config: BridgeConfig,
+  workspaceSessionId: string,
+  reservation: { workSessionId: string; taskFingerprint: string },
+  fingerprint: string,
+  legacyV3Fingerprint?: string,
+): DurableDispatchResult {
+  const workSessionId = reservation.workSessionId;
+  const session = config.workSessions.get(workSessionId);
+  const denied = requireWorkSessionRead(config, workSessionId);
+  if (denied || session?.workspaceSessionId !== workspaceSessionId || reservation.taskFingerprint !== fingerprint) {
+    const isHistoricalV3 = Boolean(legacyV3Fingerprint && reservation.taskFingerprint === legacyV3Fingerprint);
+    const text = denied?.content?.[0]?.text ?? (isHistoricalV3
+      ? "This reservation uses a historical v3 intent fingerprint (prior to reportDepth versioning); reconcile the recorded reservation instead of launching again."
+      : "This reservation was already used with different task content or a historical intent; reconcile it instead of launching again.");
+    return { status: "failed", workspaceSessionId, workSessionId, error: text, text, isError: true };
+  }
+  const run = config.agentRegistry.getRunByWorkSessionId(workSessionId);
+  const first = run ? config.agentRegistry.listDispatchAttemptsForRun(run.runId)[0] : undefined;
+  // An accepted first attempt is the receipt for this reservation. Later
+  // feedback/dispatch generations never replace the initial receipt.
+  if (run && first?.status === "accepted") {
+    const receipt = config.eventStore.getLatestEventByTypesForSession?.(workSessionId, ["agent.dispatch.initial_receipt"]);
+    const payload = receipt?.payload;
+    const original = payload?.runId === run.runId && payload.dispatchIdempotencyKey === first.dispatchIdempotencyKey
+      ? payload.route as Partial<DurableDispatchResult> | undefined : undefined;
+    if (!original) {
+      const text = "The original dispatch was accepted, but its original route receipt is unavailable. Reconcile the recorded attempt; no worker was launched.";
+      return { status: "uncertain", workSessionId, workspaceSessionId, runId: run.runId, remoteRunId: first.remoteRunId, error: text, text, retryable: false };
+    }
+    const route = {
+      reviewRouteId: original.reviewRouteId, reviewDeliveryTransport: original.reviewDeliveryTransport,
+      reviewSettlementMode: original.reviewSettlementMode, reviewReturnPathPrincipalId: original.reviewReturnPathPrincipalId,
+      reviewConnectorIdentity: original.reviewConnectorIdentity, reviewThreadId: original.reviewThreadId,
+      webuiProvider: original.webuiProvider, webuiProjectBindingId: original.webuiProjectBindingId,
+      webuiProjectBindingRevision: original.webuiProjectBindingRevision,
+      reviewerTransport: original.reviewerTransport, reviewInvocationMode: original.reviewInvocationMode,
+      reviewEnrollmentId: original.reviewEnrollmentId,
+    };
+    return { ...route, status: "accepted", workspaceSessionId, workSessionId, runId: run.runId,
+      remoteRunId: first.remoteRunId, agentName: run.agentName, agentId: first.agentId,
+      text: "Original recorded dispatch returned without launching a worker." };
+  }
+  const nonStart = !run && config.eventStore.getLatestEventByTypesForSession?.(workSessionId, ["agent.dispatch.initial_not_started"]);
+  if (nonStart || (first && ["failed", "unstarted", "rejected"].includes(first.status))) {
+    const text = "The original dispatch has a definitive non-acceptance receipt. Use an explicitly authorized new intent after recovery; this reservation will never launch another worker.";
+    return { status: "failed", workspaceSessionId, workSessionId, runId: run?.runId, error: text, text, retryable: false, isError: true };
+  }
+  const text = "A prior reserved dispatch has no settled acceptance receipt. Reconcile the original operation; no new worker was launched.";
+  return { status: "uncertain", workspaceSessionId, workSessionId, runId: run?.runId, error: text, text };
+}
+
+/** Persist original route identity before any adapter send. Failure must
+ * prevent launch, not return an accepted receipt synthesized from live state. */
+export function recordInitialDispatchReceipt(
+  config: BridgeConfig, workSessionId: string, runId: string, dispatchIdempotencyKey: string,
+  route: Partial<DurableDispatchResult> | undefined,
+  selected: { agentName: string; agentId: string; attemptNumber: number },
+): void {
+  config.eventStore.appendEvent({ type: "agent.dispatch.initial_receipt", sessionId: workSessionId,
+    payload: { runId, dispatchIdempotencyKey, ...selected, route: route ?? {} } }, { publish: false });
+}
+
+export function recordInitialNonStart(config: BridgeConfig, workSessionId: string, key: string, reason: string): void {
+  config.eventStore.appendEvent({ type: "agent.dispatch.initial_not_started", sessionId: workSessionId,
+    payload: { dispatchIdempotencyKey: key, reason } }, { publish: false });
 }

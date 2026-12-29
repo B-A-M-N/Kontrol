@@ -87,6 +87,7 @@ export interface GitToolsDeps {
   readonly connectionContext?: ConnectionContext;
   readonly workSessions?: ReturnType<typeof createWorkSessionManager>;
   readonly trackToolEvent: ToolEnvelope["trackToolEvent"];
+  readonly resolveObservedSource?: ToolEnvelope["resolveObservedSource"];
 }
 
 function gitPathArg(workspaces: WorkspaceRegistry, workspace: ReturnType<WorkspaceRegistry["getWorkspace"]>, path?: string): string[] {
@@ -100,7 +101,7 @@ export function registerGitTools(
   server: McpServer,
   deps: GitToolsDeps,
 ): string[] {
-  const { config, workspaces, db, policyEngine, policyEnforcer, connectionContext, workSessions, trackToolEvent } = deps;
+  const { config, workspaces, db, policyEngine, policyEnforcer, connectionContext, workSessions, trackToolEvent, resolveObservedSource } = deps;
   const names: string[] = [];
   const registeredTool = (name: string): string => {
     names.push(name);
@@ -184,7 +185,8 @@ export function registerGitTools(
       const inspection = inspectionMetadata(responseContent, undefined);
       const content = inspection.content;
       logToolCall(config, { tool: name, workspaceId, path: requestedPath, success: true, durationMs: Math.round(performance.now() - startedAt) });
-      trackToolEvent(workspaceId, name, { path: requestedPath, ...input }, { content, isError: false }, startedAt);
+      const observedSource = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      trackToolEvent(workspaceId, name, { path: requestedPath, ...input }, { content, isError: false }, startedAt, observedSource);
       return {
         content,
         structuredContent: {

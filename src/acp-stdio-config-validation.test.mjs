@@ -10,7 +10,7 @@ async function runAdapterOnce(extraEnv) {
       ...process.env,
       KONTROL_ACP_AGENT_SECRET: "agent-secret",
       KONTROL_ACP_ADAPTER_SECRET: "adapter-secret",
-      ACP_STDIO_COMMAND: "/bin/true",
+      ACP_STDIO_COMMAND: process.execPath,
       ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],

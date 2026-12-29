@@ -96,7 +96,7 @@ try {
     KONTROL_ALLOWED_ROOTS: repoDir,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "r7-rev-secret",
-    KONTROL_OAUTH_OWNER_TOKEN: "r7-owner-token",
+    KONTROL_OAUTH_OWNER_TOKEN: "r7-owner-token-fixture",
     KONTROL_WEBUI_EXTRA_PROTECTED_PATHS: "custom-secret.cfg",
   });
   const db = openDatabase(stateDir);

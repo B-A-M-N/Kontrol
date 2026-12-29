@@ -72,8 +72,10 @@ function writeArtifact(root: string, path: string, bytes: Buffer): void {
   }
   assertNoSymlinkComponentsSync(parent);
   renameSync(temporary, target);
-  const dirFd = openSync(parent, "r");
-  try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  if (process.platform !== "win32") {
+    const dirFd = openSync(parent, "r");
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  }
 }
 
 /** Complete only the exact content-addressed temp left by this receipt. */
@@ -95,8 +97,10 @@ function recoverArtifactTemporary(root: string, path: string, bytes: Buffer): vo
   assertExpectedTemporary(temporary, hash, path);
   assertNoSymlinkComponentsSync(parent);
   renameSync(temporary, target);
-  const dirFd = openSync(parent, "r");
-  try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  if (process.platform !== "win32") {
+    const dirFd = openSync(parent, "r");
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  }
 }
 
 function assertExpectedTemporary(temporary: string, expectedHash: string, path: string): void {

@@ -297,7 +297,22 @@ export async function atomicWriteJson(path, value) {
       } finally {
         await handle.close();
       }
-      await rename(temporary, path);
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await rename(temporary, path);
+          break;
+        } catch (renameError) {
+          if (
+            process.platform === "win32"
+            && attempt < 10
+            && (renameError?.code === "EPERM" || renameError?.code === "EBUSY" || renameError?.code === "EACCES")
+          ) {
+            await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+            continue;
+          }
+          throw renameError;
+        }
+      }
     } catch (error) {
       await unlink(temporary).catch(() => {});
       throw error;

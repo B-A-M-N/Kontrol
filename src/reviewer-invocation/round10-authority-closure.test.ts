@@ -78,7 +78,7 @@ try {
     KONTROL_ALLOWED_ROOTS: tmpRoot,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "r10-rev-secret",
-    KONTROL_OAUTH_OWNER_TOKEN: "r10-owner-token",
+    KONTROL_OAUTH_OWNER_TOKEN: "r10-owner-token-fixture",
   });
   createRuntimeIdentity(stateDir, { buildId: "build-r10", gitSha: "abc123", gitDirty: 0 });
 

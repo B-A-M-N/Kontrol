@@ -28,7 +28,7 @@ function syncDirectory(path: string): void {
 
 function readPrivateIntent(path: string): string {
   const stats = lstatSync(path);
-  if (!stats.isFile() || stats.isSymbolicLink() || (stats.mode & 0o077) !== 0) {
+  if (!stats.isFile() || stats.isSymbolicLink() || (process.platform !== "win32" && (stats.mode & 0o077) !== 0)) {
     throw new Error("PTY review submission intent is not a private regular file.");
   }
   const value = readFileSync(path, "utf8").trim();

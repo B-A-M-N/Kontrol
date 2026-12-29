@@ -407,10 +407,14 @@ function stripComments(source: string): string {
   }
 
   const workResultTools = readFileSync(join(SRC_ROOT, "bridge/work-result-tools.ts"), "utf8");
-  assert.ok(
-    workResultTools.includes("CANONICAL_TERMINAL_EVENT_TYPES"),
-    "bridge/work-result-tools.ts must consume canonical terminal event taxonomy from work-session-lifecycle.ts",
-  );
+  const eventTools = readFileSync(join(SRC_ROOT, "bridge/event-tools.ts"), "utf8");
+  const lifecycleAuthority = readFileSync(join(SRC_ROOT, "work-session-lifecycle.ts"), "utf8");
+  for (const [name, source] of [["work-result-tools", workResultTools], ["event-tools", eventTools]] as const) {
+    assert.match(source, /resolveLogicalTerminalOutcome\(/,
+      `bridge/${name}.ts must consume the shared logical settlement resolver`);
+  }
+  assert.match(lifecycleAuthority, /function resolveLogicalTerminalOutcome[\s\S]*CANONICAL_TERMINAL_EVENT_TYPES\.filter/,
+    "logical settlement resolver must consume canonical terminal event taxonomy");
 
   // F-009: Single canonical reviewer-independence authority (zero duplicate assertNoParticipantRoleConflict).
   const feedbackValidation = readFileSync(join(SRC_ROOT, "review-workflow/feedback-validation.ts"), "utf8");

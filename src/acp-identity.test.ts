@@ -175,5 +175,7 @@ try {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   approvals.close();
   agents.close();
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch((err) => {
+    if (process.platform !== "win32") throw err;
+  });
 }

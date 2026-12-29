@@ -140,27 +140,30 @@ when a command is still running after its yield window. Use `write_stdin` to
 poll it, send input, resize a PTY, or send Ctrl-C. Set `tty: true` only for
 commands that need a terminal.
 
-The experimental Codex-style surface is enabled with
-`KONTROL_TOOL_MODE=codex`. It exposes:
+## Direct, Delegated, and Review-Bound Work
 
-- `open_workspace`
-- `read`
-- `apply_patch`
-- `exec_command`
-- `write_stdin`
+Ordinary inspection, review and edits stay in the opened workspace. Do not
+start a supervised mission for a normal review. If you choose bounded optional
+ACP assistance, discover currently dispatchable worker peers first; use
+direct workspace work when no suitable worker is available. The host remains
+responsible for verification.
 
-Review and code-edit requests are handled directly through the opened workspace
-by the WebUI model. ACP delegation is optional bounded assistance: discover
-agents first, dispatch only a currently healthy dispatchable worker, and use the
-direct workspace as the fallback when assistance is unavailable. The WebUI
-remains the reviewer and approval authority. Ordinary non-Git directories are
-valid checkout workspaces; managed worktrees are the Git-only mode.
+- `agent_completion` observes the worker's terminal result; worker completion
+  does not grant reviewer approval.
+- `reviewer_approval_required` (including the WebUI alias) requires a reviewer
+  to approve the exact submission, review epoch and snapshot. Supervised
+  missions are review-bound; workers cannot approve their own results.
 
-In this mode, the structured read-only tools `read`, `grep`, `glob`, and `ls`
-remain available for inspection. `exec_command` returns a process session ID
-when a command is still running after its yield window. Use `write_stdin` to
-poll it, send input, resize a PTY, or send Ctrl-C. Set `tty: true` only for
-commands that need a terminal.
+## Paginate Read-Only Inspection
+
+For `read`, pass the returned `nextOffset` as `offset`. If returned, pass
+`nextColumn` as `column` too: a byte-bounded page can stop within an oversized
+line. `returnedLines` counts completed source lines, not advisory instructions
+or a partial line. Compare `contentSha256` on each page and restart from the
+first page if it changes. In an automated cloud reviewer view, redaction is
+applied before paging, so coordinates refer to the projected text. The hash
+still describes the complete original snapshot, not the rendered page.
+For bounded `grep`, `glob`, and `ls`, narrow the scope when output is truncated.
 
 ## Show Changes
 

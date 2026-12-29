@@ -157,7 +157,7 @@ export function createAcpRunStore(database: DatabaseHandle) {
     return row ? { workSessionId: row.workSessionId, taskFingerprint: row.taskFingerprint } : undefined;
   }
 
-  function bindInitialDispatchReservation(input: { reservationKey: string; workSessionId: string; taskFingerprint: string }): { workSessionId: string } {
+  function bindInitialDispatchReservation(input: { reservationKey: string; workSessionId: string; taskFingerprint: string }): { workSessionId: string; created: boolean } {
     const now = new Date().toISOString();
     return database.sqlite.transaction(() => {
       const prior = database.db.select().from(initialDispatchReservations)
@@ -166,7 +166,7 @@ export function createAcpRunStore(database: DatabaseHandle) {
         if (prior.taskFingerprint !== input.taskFingerprint) {
           throw new Error("clientMutationId was already used with different task content for this owner and workspace; refusing to bind a second session.");
         }
-        return { workSessionId: prior.workSessionId };
+        return { workSessionId: prior.workSessionId, created: false };
       }
       database.db.insert(initialDispatchReservations).values({
         reservationKey: input.reservationKey,
@@ -175,7 +175,7 @@ export function createAcpRunStore(database: DatabaseHandle) {
         createdAt: now,
         updatedAt: now,
       }).run();
-      return { workSessionId: input.workSessionId };
+      return { workSessionId: input.workSessionId, created: true };
     })();
   }
 
@@ -193,6 +193,7 @@ export function createAcpRunStore(database: DatabaseHandle) {
         status: row.status,
         executionIdentityJson: row.executionIdentityJson ?? undefined,
         executionIdentitySha256: row.executionIdentitySha256 ?? undefined,
+        executionIdentitySource: (row.executionIdentitySource as PersistentAcpDispatchAttempt["executionIdentitySource"]) ?? undefined,
         createdAt: row.createdAt,
         updatedAt: row.updatedAt,
       }));
@@ -246,6 +247,7 @@ export function createAcpRunStore(database: DatabaseHandle) {
   function updateDispatchAttempt(key: string, input: {
     status: string;
     remoteRunId?: string;
+    attachCancellingRun?: boolean;
     executionIdentityJson?: string;
     executionIdentitySha256?: string;
     executionIdentitySource?: "peer_acceptance" | "peer_replay" | "registry_snapshot" | "legacy";
@@ -258,10 +260,21 @@ export function createAcpRunStore(database: DatabaseHandle) {
     if (input.executionIdentityJson !== undefined) patch.executionIdentityJson = input.executionIdentityJson;
     if (input.executionIdentitySha256 !== undefined) patch.executionIdentitySha256 = input.executionIdentitySha256;
     if (input.executionIdentitySource !== undefined) patch.executionIdentitySource = input.executionIdentitySource;
-    database.db.update(acpRunDispatchAttempts)
-      .set(patch)
-      .where(eq(acpRunDispatchAttempts.dispatchIdempotencyKey, key))
-      .run();
+    database.sqlite.transaction(() => {
+      database.db.update(acpRunDispatchAttempts)
+        .set(patch)
+        .where(eq(acpRunDispatchAttempts.dispatchIdempotencyKey, key))
+        .run();
+      if (input.attachCancellingRun && input.status === "accepted" && input.remoteRunId) {
+        const attempt = getDispatchAttemptByIdempotencyKey(key);
+        if (attempt && getLatestDispatchAttemptForRun(attempt.runId)?.dispatchIdempotencyKey === key) {
+          // The durable acceptance and cancellation identity must survive a
+          // process death as one record; no status or lease transition here.
+          updateRunIfCurrent(attempt.runId, { status: "cancelling", attemptNumber: attempt.attemptNumber },
+            { remoteRunId: input.remoteRunId });
+        }
+      }
+    })();
   }
 
   function listRuns(workspaceSessionId?: string, limit = 20): PersistentAcpRun[] {

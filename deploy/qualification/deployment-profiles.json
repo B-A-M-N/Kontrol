@@ -11,8 +11,8 @@
       "operationalContract": {
         "deploymentProfile": "native_orchestration",
         "requiredCapabilities": [],
-        "requireAgentMessageReceipt": false,
-        "requirePersistentReviewLoop": false
+        "requireAgentMessageReceipt": true,
+        "requirePersistentReviewLoop": true
       },
       "authorizedRunnerLabels": [
         "self-hosted",
@@ -29,8 +29,8 @@
       "operationalContract": {
         "deploymentProfile": "native_orchestration",
         "requiredCapabilities": [],
-        "requireAgentMessageReceipt": false,
-        "requirePersistentReviewLoop": false
+        "requireAgentMessageReceipt": true,
+        "requirePersistentReviewLoop": true
       },
       "authorizedRunnerLabels": [
         "self-hosted",

@@ -76,6 +76,7 @@ try {
   execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: repoDir });
 
   const config = loadConfig({
+    KONTROL_OAUTH_OWNER_TOKEN: "synthetic-round3-security-and-migration-owner",
     KONTROL_ALLOWED_ROOTS: repoDir,
     KONTROL_STATE_DIR: stateDir,
     KONTROL_TUNNEL_REVIEWER_SECRET: "test-reviewer-secret",

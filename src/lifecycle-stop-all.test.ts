@@ -3,6 +3,12 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+if (process.platform === "win32") {
+  console.log("lifecycle-stop-all.test: SKIPPED on win32 (POSIX bash/tmux/systemd lifecycle)");
+  process.exit(0);
+}
 
 /**
  * Hermetic behavior proof for stop-all.sh: the real script runs against
@@ -10,7 +16,7 @@ import { join } from "node:path";
  * escalation, backend delegation, and partial-shutdown exit codes are
  * exercised without touching production state.
  */
-const repoRoot = new URL("..", import.meta.url).pathname;
+const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 
 interface Fixture {
   root: string;

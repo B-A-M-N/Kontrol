@@ -276,7 +276,7 @@ try {
     assert.ok(existsSync(capsuleManifest), `${checkpoint}: rollback capsule manifest must exist`);
     const envBackupPath = join(rollbackCapsuleDir(paths, txId), "files", "environment.bak");
     assert.ok(existsSync(envBackupPath), `${checkpoint}: environment backup must exist`);
-    assert.equal(statSync(envBackupPath).mode & 0o777, 0o600, `${checkpoint}: environment backup must stay mode 0600`);
+    if (process.platform !== "win32") assert.equal(statSync(envBackupPath).mode & 0o777, 0o600, `${checkpoint}: environment backup must stay mode 0600`);
     assert.equal(readFileSync(capsuleManifest, "utf8").includes("super-secret-reviewer-value"), false, "manifest must never contain secrets");
     assert.equal(
       readFileSync(join(stateDir, `deployment.${txId}.json`), "utf8").includes("super-secret-reviewer-value"),
@@ -355,7 +355,7 @@ try {
     assert.equal(readFileSync(paths.unitPath, "utf8"), originalUnitContents, "capsule rollback must restore exact prior unit file");
     assert.equal(readFileSync(paths.statePath, "utf8"), originalServiceJson, "capsule rollback must restore exact prior service.json");
     assert.equal(readFileSync(envFile, "utf8"), originalEnvContents, "capsule rollback must restore exact prior environment file");
-    assert.equal(statSync(envFile).mode & 0o777, 0o600, "restored environment file must remain mode 0600");
+    if (process.platform !== "win32") assert.equal(statSync(envFile).mode & 0o777, 0o600, "restored environment file must remain mode 0600");
     assert.equal(inspectDeploymentTransaction(paths, txId).status, "rollback");
   }
 

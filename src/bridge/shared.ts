@@ -8,6 +8,7 @@
 import { selectHealthyAgent } from "../acp-gateway.js";
 import type { AgentInfo } from "../acp-registry.js";
 import type { AuditAreaRecord, WorkSessionTaskContract, WorkSessionTaskKind } from "../work-sessions.js";
+import { requiresReviewerApproval, validWorkSessionPolicy, type CompletionPolicy, type WorkflowMode } from "../work-sessions/types.js";
 import { DEFAULT_AUDIT_COVERAGE_AREAS } from "../mission/audit-completeness.js";
 import type { MissionReviewPacket } from "../mission-ledger.js";
 import type { PrincipalRole } from "../policy-enforcement.js";
@@ -343,6 +344,21 @@ export function supportsProxyReviewBarrier(agent?: Pick<AgentInfo, "capabilities
   return agent?.capabilities.includes("review-barrier") === true;
 }
 
+export function reviewedProxyCapabilityDenial(
+  agent: Pick<AgentInfo, "name" | "capabilities"> | undefined,
+  completionPolicy: CompletionPolicy | undefined,
+  workflowMode: WorkflowMode | undefined,
+): string | undefined {
+  if (!validWorkSessionPolicy(completionPolicy, workflowMode)) {
+    return "Invalid persisted work-session policy; reconcile before dispatch.";
+  }
+  if (requiresReviewerApproval(completionPolicy)
+    && usesProxyManagedTransport(agent) && !supportsProxyReviewBarrier(agent)) {
+    return `Selected proxy adapter "${agent?.name}" advertises native-acp without review-barrier capability; refusing reviewed dispatch.`;
+  }
+  return undefined;
+}
+
 /** Compatibility alias for `usesProxyManagedTransport`. */
 export function usesExternalReviewBarrier(agent?: Pick<AgentInfo, "capabilities">): boolean {
   return usesProxyManagedTransport(agent);
@@ -364,9 +380,13 @@ export interface WorkSessionInstructionOptions {
   taskContract?: WorkSessionTaskContract;
   auditCoverage?: AuditAreaRecord[];
   isContinuation?: boolean;
+  completionPolicy?: CompletionPolicy;
 }
 
-const AUDIT_TASK_PATTERN = /\b(audit|review|security\s+review|code\s+audit|inspection|findings|vulnerability|remediation\s+plan|gap\s+analysis|production[- ]readiness)\b/i;
+const AUDIT_TASK_PATTERN = /\b(audit|review|security\s+review|code\s+audit|inspection|findings|vulnerability|remediation\s+plan|gap\s+analysis|production[- ]readiness|analyze\s+(?:this|the|our)\s+(?:repo|repository|codebase|project|system|service|architecture|implementation))\b/i;
+// Explicit full-report intent even inside mixed implementation tasks ("Fix X,
+// then provide a full report and analysis").
+const FULL_REPORT_INTENT_PATTERN = /\b(full\s+report|detailed\s+analysis|full\s+analysis|comprehensive\s+(?:report|analysis)|code\s+edit\s+notes|verification\s+results|report\s+and\s+analysis|analyze\s+(?:this|the|our)\s+(?:repo|repository|codebase|project|system|service|architecture|implementation))\b/i;
 // P1: an implementation verb leading the task is an explicit implementation
 // intent. The word "review" inside "the review approval UI" is a product
 // noun, not an audit instruction — the classifier must not mislabel it.
@@ -442,19 +462,65 @@ export function extractAuditRequiredComponents(
   return [...DEFAULT_AUDIT_COVERAGE_AREAS];
 }
 
+export function resolveReportDepth(
+  task: string,
+  options?: {
+    taskKind?: WorkSessionTaskKind;
+    workflowMode?: WorkflowMode;
+    reportDepth?: "brief" | "full";
+    executionMode?: string;
+  },
+): "brief" | "full" {
+  const taskKind = options?.taskKind ?? classifyWorkSessionTaskKind(task, options?.executionMode);
+  if (
+    taskKind === "audit"
+    || options?.workflowMode === "kontrol_enforced"
+    || FULL_REPORT_INTENT_PATTERN.test(task)
+  ) {
+    return "full";
+  }
+  return options?.reportDepth ?? "brief";
+}
+
+export function requiresAuditCoverageMatrix(contract?: Pick<WorkSessionTaskContract, "taskKind">): boolean {
+  return contract?.taskKind === "audit";
+}
+
+export function requiresFullReport(contract?: Pick<WorkSessionTaskContract, "taskKind" | "requireCompleteReport" | "reportDepth">): boolean {
+  return Boolean(
+    contract?.taskKind === "audit"
+    || contract?.requireCompleteReport
+    || contract?.reportDepth === "full",
+  );
+}
+
 export function buildWorkSessionTaskContract(
   task: string,
-  options?: { executionMode?: string; taskKind?: WorkSessionTaskKind; requiredComponents?: string[] },
+  options?: {
+    executionMode?: string;
+    taskKind?: WorkSessionTaskKind;
+    requiredComponents?: string[];
+    workflowMode?: WorkflowMode;
+    reportDepth?: "brief" | "full";
+  },
 ): WorkSessionTaskContract {
   const taskKind = options?.taskKind ?? classifyWorkSessionTaskKind(task, options?.executionMode);
+  const reportDepth = resolveReportDepth(task, {
+    taskKind,
+    workflowMode: options?.workflowMode,
+    reportDepth: options?.reportDepth,
+    executionMode: options?.executionMode,
+  });
   const requiredComponents = taskKind === "audit"
     ? extractAuditRequiredComponents(task, options?.requiredComponents)
     : options?.requiredComponents;
+  const requireCompleteReport = reportDepth === "full";
   return {
     taskKind,
     originalTask: task,
     ...(requiredComponents?.length ? { requiredComponents } : {}),
-    requireCompleteReport: taskKind === "audit",
+    requireCompleteReport,
+    reportDepth,
   };
 }
 
@@ -490,6 +556,17 @@ export function workSessionInstructions(
       : [];
   })();
 
+  if (options?.completionPolicy === "agent_completion") {
+    const report = isAudit
+      ? ["Report required audit coverage with source evidence, verification gaps and blockers; do not call incomplete coverage complete.", ...coverageLines].join(" ")
+      : "Return the actual outcome, the requested verification and any remaining blockers.";
+    return `[Kontrol work session ${workSessionId}] Complete this bounded task using the existing session. ${report} This session uses agent completion, not a reviewer approval barrier. Do not start another work session or block waiting for approval.`;
+  }
+
+  const implementationReportInstruction = options?.taskContract?.reportDepth === "full" || options?.taskContract?.requireCompleteReport
+    ? "Provide a complete, structured, evidence-backed implementation report containing explicit sections for: Conclusion, Scope, Changes (file, description, rationale — or explicit no-changes explanation), Verification (checks with outcome passed/failed/not_run and evidence references), Remaining Issues, Limitations, and Recommended Next Steps. Terse stubs such as 'Done.' are rejected."
+    : "Preserve the original user's requested depth and reporting format (or provide a concise execution status with key verification results if no deeper format was requested).";
+
   if (usesExternalReviewBarrier(agent)) {
     const reportingRequirement = isAudit
       ? [
@@ -501,16 +578,16 @@ export function workSessionInstructions(
             : undefined,
           ...coverageLines,
         ].filter(Boolean).join(" ")
-      : "Preserve the original user's requested depth and reporting format (or provide a concise execution status with key verification results if no deeper format was requested).";
+      : implementationReportInstruction;
     return `[Kontrol work session ${workSessionId}] This is a native ACP turn. Complete the bounded work order, run the requested checks. ${reportingRequirement} Kontrol will capture the review submission and enforce the human-review barrier after your turn returns; report depth does not affect approval authority. Do not wait for or search for submit_for_review, await_review_feedback, or start_work_session tools.`;
   }
-  const mcpAuditSuffix = isAudit
+  const mcpReportingSuffix = isAudit
     ? ` ${[
         "Maintain durable audit coverage via update_audit_coverage as you inspect each required area with source evidence; do not submit_for_review as complete while required coverage remains uninspected.",
         ...coverageLines,
       ].join(" ")}`
-    : "";
-  return `[Kontrol work session ${workSessionId}] Use this existing session: call submit_for_review with sessionId="${workSessionId}" when done, then await_review_feedback(sessionId="${workSessionId}"). Do NOT call start_work_session.${mcpAuditSuffix}`;
+    : ` ${implementationReportInstruction}`;
+  return `[Kontrol work session ${workSessionId}] Use this existing session: call submit_for_review with sessionId="${workSessionId}" when done, then await_review_feedback(sessionId="${workSessionId}"). Do NOT call start_work_session.${mcpReportingSuffix}`;
 }
 
 export function forbidden(role?: PrincipalRole, tool?: string): { content: Array<{ type: "text"; text: string }>; isError: true } {
@@ -547,6 +624,12 @@ export function resolveDelegationContext(
     sessionId?: string;
   },
 ): { workspaceSessionId?: string; workSessionId?: string; error?: string } {
+  if (input.workspaceId && input.workspaceSessionId && input.workspaceId !== input.workspaceSessionId) {
+    return { error: "workspaceId conflicts with workspaceSessionId." };
+  }
+  if (input.workSessionId && input.sessionId && input.workSessionId !== input.sessionId) {
+    return { error: "workSessionId conflicts with sessionId." };
+  }
   const workSessionId = input.workSessionId ?? input.sessionId;
   const existingSession = workSessionId ? config.workSessions.get(workSessionId) : undefined;
   const workspaceSessionId = input.workspaceSessionId ?? input.workspaceId ?? existingSession?.workspaceSessionId;

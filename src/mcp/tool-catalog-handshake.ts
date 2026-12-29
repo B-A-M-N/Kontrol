@@ -107,6 +107,8 @@ export const REQUIRED_ACP_WORKFLOW_ACTIONS = Object.freeze([
   "begin_supervised_work",
   "update_audit_coverage",
   "begin_direct_audit",
+  "get_direct_audit_contract",
+  "reattach_direct_audit",
   "complete_direct_audit",
 ]);
 
@@ -128,6 +130,8 @@ export const REQUIRED_REVIEWER_WORKFLOW_ACTIONS = Object.freeze([
   "begin_supervised_work",
   "update_audit_coverage",
   "begin_direct_audit",
+  "get_direct_audit_contract",
+  "reattach_direct_audit",
   "complete_direct_audit",
 ]);
 

@@ -32,6 +32,8 @@ const isolatedEnv = buildTestRunnerEnvironment(process.env, {
     "KONTROL_UI_TEST_CANDIDATE_DIR",
     "KONTROL_UI_SCREENSHOT_DIR",
     "KONTROL_UI_SCREENSHOT_LABEL",
+    "KONTROL_WORKSPACE_APP_HTML_PATH",
+    "KONTROL_ARTIFACT_PATH",
   ],
 });
 
@@ -97,7 +99,9 @@ if (!onlyId && entries.length === 0) {
 
 const results = [];
 for (const entry of entries) {
-  const [command, ...args] = entry.command;
+  const [rawCommand, ...rawArgs] = entry.command;
+  const command = rawCommand === "tsx" ? process.execPath : rawCommand;
+  const args = rawCommand === "tsx" ? ["--import", "tsx", ...rawArgs] : rawArgs;
   const receipt = await runQualificationProcess({
     runId,
     phaseId: entry.id,

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildToolEnvironment } from "./lib/tool-environment.mjs";
+import { resolveNpmCommand } from "./lib/npm-command.mjs";
 import { releaseContentHashV5, RELEASE_CONTENT_HASH_FORMAT_VERSION } from "./lib/release-hash-v5.mjs";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -64,9 +65,8 @@ function run(command, args, environment = {}) {
 }
 
 function runNpm(args, environment = {}) {
-  const npmExecPath = process.env.npm_execpath;
-  if (!npmExecPath) throw new Error("build-atomic.mjs must be invoked through npm (npm_execpath is missing)");
-  run(process.execPath, [npmExecPath, ...args], environment);
+  const resolved = resolveNpmCommand(args);
+  run(resolved.command, resolved.args, environment);
 }
 
 // v5 content hashing is shared with the gate/verification tooling via

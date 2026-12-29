@@ -38,6 +38,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { testHarnessEnvironment } from "./lib/tool-environment.mjs";
+import { resolveNpmCommand } from "./lib/npm-command.mjs";
 import { join, resolve } from "node:path";
 
 const root = resolve(import.meta.dirname ?? ".", "..");
@@ -200,6 +201,7 @@ try {
       ], {
         cwd: root,
         env: testHarnessEnvironment(process.env, {
+          extraKeys: ["npm_execpath"],
           overrides: {
             KONTROL_BUILD_RESULT_PATH: join(tmp, "build-result.json"),
             npm_config_cache: join(tmp, "npm-cache"),
@@ -218,14 +220,15 @@ try {
     assert.ok(tarballPath, "npm pack produced no tarball");
     log("install", `installing ${tarballPath}`);
     try {
-      execFileSync("npm", [
+      const npmInstall = resolveNpmCommand([
         "install", "--prefix", installPrefix, "--no-audit", "--no-fund", "--package-lock=false",
         join(tmp, tarballPath),
-      ], {
+      ]);
+      execFileSync(npmInstall.command, npmInstall.args, {
         cwd: tmp,
         // P1.10: UAT harness installs into an isolated temp prefix with the
         // explicit tool allowlist, not a control-plane environment.
-        env: testHarnessEnvironment(process.env, { overrides: { npm_config_cache: join(tmp, "npm-cache") } }),
+        env: testHarnessEnvironment(process.env, { extraKeys: ["npm_execpath"], overrides: { npm_config_cache: join(tmp, "npm-cache") } }),
         stdio: "pipe",
         // P1-A: installation must be bounded. A timeout here is INFRA
         // (registry/cache), not a product verdict — the stdlib ETIMEDOUT

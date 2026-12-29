@@ -31,6 +31,11 @@ export interface ToolEnvelopeDeps {
   readonly scheduledExecutionPolicyFor?: (workSessionId: string) => import("../work-session-action-guard.js").ScheduledExecutionPolicy | undefined;
 }
 
+export interface ObservedSourceSnapshot {
+  kind: "git" | "filesystem";
+  ref: string;
+}
+
 export interface ToolEnvelope {
   trackToolEvent(
     workspaceId: string,
@@ -38,12 +43,48 @@ export interface ToolEnvelope {
     input: Record<string, unknown>,
     result: { content: ToolContent[]; isError?: boolean },
     startedAt: number,
+    observedSource?: ObservedSourceSnapshot | null,
   ): void;
+  /** Returns live observed snapshot, `undefined` when no work session is bound, or `null` when live capture failed (must NOT fall back to historical provenance). */
+  resolveObservedSource(workspaceId: string): Promise<ObservedSourceSnapshot | null | undefined>;
   prepareForMutation(workspaceId: string): Promise<void>;
 }
 
 export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
   const { config, workspaces, reviewCheckpoints, workSessions, eventStore, connectionContext, scheduledExecutionPolicyFor } = deps;
+
+  async function resolveObservedSource(workspaceId: string): Promise<ObservedSourceSnapshot | null | undefined> {
+    if (!workSessions) return undefined;
+    const workSessionId =
+      connectionContext?.workSessionId
+        ?? workspaces.getCurrentWorkSessionId(workspaceId, connectionContext?.mcpSessionId);
+    if (!workSessionId) return undefined;
+    try {
+      const workspace = workspaces.getWorkspace(workspaceId);
+      if (reviewCheckpoints.captureCurrentSnapshot) {
+        const snap = await reviewCheckpoints.captureCurrentSnapshot({
+          workspaceId,
+          root: workspace.root,
+        });
+        if (snap.kind && snap.ref) return { kind: snap.kind, ref: snap.ref };
+      } else {
+        const snap = await reviewCheckpoints.reviewChanges({
+          workspaceId,
+          root: workspace.root,
+          since: "workspace_open",
+          markReviewed: false,
+        });
+        const kind = snap.snapshot?.kind ?? snap.snapshotKind;
+        const ref = snap.snapshot?.ref ?? snap.snapshotRef;
+        if (kind && ref) return { kind, ref };
+      }
+      return null;
+    } catch {
+      // Fail closed: live snapshot capture failed; return null so trackToolEvent
+      // never silently stamps historical auditSource provenance.
+      return null;
+    }
+  }
 
   function trackToolEvent(
     workspaceId: string,
@@ -51,6 +92,7 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
     input: Record<string, unknown>,
     result: { content: ToolContent[]; isError?: boolean },
     startedAt: number,
+    observedSource?: ObservedSourceSnapshot | null,
   ): void {
     // P0-01: telemetry depends on a bound work session, not on ACP being
     // enabled — a direct audit created by begin_direct_audit must see its
@@ -79,14 +121,27 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
       // through the shared sanitizer so a command like `env` or
       // `echo "$SOME_SECRET"` cannot persist credentials.
       const redactedInput = redactValue(input) as Record<string, unknown>;
+      // Strip any caller-supplied _kontrolSource before stamping the server-owned
+      // source identity so clients cannot spoof observation provenance.
+      const { _kontrolSource: _ignoredCallerSource, ...cleanRedactedInput } = redactedInput;
       const outputSummary = redactedPreview(contentText(result.content), 2000);
       // P0.6 storage model: shell inputs keep hash + redacted preview only.
       const shellTelemetryInput = tool === toolNames.shell
         ? shellTelemetrySync(String(input.command ?? ""), 160)
         : undefined;
-      const persistedInput = shellTelemetryInput
+      // Only stamp _kontrolSource when a live observed snapshot was obtained.
+      // When observedSource === null (live capture failed), leave the event
+      // unstamped so audit provenance fails closed rather than stamping stale
+      // historical auditSource.
+      const effectiveSource = observedSource === null
+        ? undefined
+        : (observedSource ?? session.taskContract?.auditSource);
+      const basePersistedInput = shellTelemetryInput
         ? { commandHash: shellTelemetryInput.commandHash, commandPreview: shellTelemetryInput.commandPreview, commandLength: shellTelemetryInput.commandLength }
-        : redactedInput;
+        : cleanRedactedInput;
+      const persistedInput = effectiveSource
+        ? { ...basePersistedInput, _kontrolSource: { kind: effectiveSource.kind, ref: effectiveSource.ref } }
+        : basePersistedInput;
 
       workSessions.logToolEvent({
         workSessionId,
@@ -295,5 +350,5 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
     );
   }
 
-  return { trackToolEvent, prepareForMutation };
+  return { trackToolEvent, resolveObservedSource, prepareForMutation };
 }

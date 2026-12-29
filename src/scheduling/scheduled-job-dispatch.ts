@@ -431,7 +431,16 @@ export async function dispatchScheduledJob(
   }
 
   try {
-    const task = `${instruction}\n\n${workSessionInstructions(workSessionId, peer, { task: instruction, executionMode: job.executionMode })}`;
+    const allowedOutputs = isBoundedFileWrite && Array.isArray(job.policySnapshotJson.allowedOutputs)
+      ? job.policySnapshotJson.allowedOutputs.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+      : [];
+    const outputInstructions = isBoundedFileWrite
+      ? `Stage only these authorized outputs (path and operation): ${JSON.stringify(allowedOutputs.map(({ path, operation }) => ({ path, operation })))}. Do not edit the original workspace. Report the staged publication receipt; a successful turn alone does not publish any output.`
+      : "";
+    const task = [instruction, outputInstructions, workSessionInstructions(workSessionId, peer, {
+      task: instruction, executionMode: job.executionMode, taskContract: scheduledTaskContract,
+      completionPolicy: created.completionPolicy,
+    })].filter(Boolean).join("\n\n");
     const result = await callRemoteAgent(
       {
         agentRegistry: config.agentRegistry,
@@ -478,9 +487,7 @@ export async function dispatchScheduledJob(
             executionMode: job.executionMode,
             workspaceAccess: "staged_write",
             mutate: true,
-            allowedOutputs: Array.isArray(job.policySnapshotJson.allowedOutputs)
-              ? job.policySnapshotJson.allowedOutputs.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
-              : [],
+            allowedOutputs,
             executionGrantTtlMs: job.maxRuntimeMs + 5 * 60_000,
             maxRuntimeMs: job.maxRuntimeMs,
           },

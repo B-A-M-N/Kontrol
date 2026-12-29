@@ -497,11 +497,11 @@ try {
   await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   for (const socket of openSockets) socket.destroy();
   await new Promise((resolve) => setTimeout(resolve, 50));
-  rmSync(workspaceRoot, { recursive: true, force: true });
-  rmSync(workspaceRoot2, { recursive: true, force: true });
-  rmSync(stateDir, { recursive: true, force: true });
-  rmSync(configDir, { recursive: true, force: true });
-  rmSync(worktreeRoot, { recursive: true, force: true });
+  try { rmSync(workspaceRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
+  try { rmSync(workspaceRoot2, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
+  try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
+  try { rmSync(configDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
+  try { rmSync(worktreeRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
 }
 
 console.log("approval-transport-lifecycle.test.ts: all assertions passed");

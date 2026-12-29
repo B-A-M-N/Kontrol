@@ -5,6 +5,7 @@
  * Row mappers and classification logic used by more than one store live here
  * so no store reaches into another store's module.
  */
+import { isTerminalWorkSessionStatus, isWorkSessionReviewPending } from "./types.js";
 import type {
   WorkSessionFeedback,
   WorkSessionLifecycle,
@@ -40,13 +41,11 @@ export function rowToWorkspaceLease(row: WorkspaceLeaseRow): WorkspaceLease {
   };
 }
 
-export function isTerminalStatus(status: WorkSessionStatus): boolean {
-  return status === "completed" || status === "approved" || status === "rejected" || status === "cancelled" || status === "failed" || status === "failed_protocol";
-}
+export const isTerminalStatus = isTerminalWorkSessionStatus;
 
 export function lifecycleForRuntimeState(status: WorkSessionStatus, runtimeState: WorkSessionRuntimeState): WorkSessionLifecycle {
   if (runtimeState === "archived") return "archived";
-  if (status === "awaiting_review" || status === "review_in_progress" || runtimeState === "parked") return "awaiting_review";
+  if (isWorkSessionReviewPending(status) || runtimeState === "parked") return "awaiting_review";
   if (status === "changes_requested") return "resumable";
   if (runtimeState === "running") return "active_worker";
   if (runtimeState === "stale") return "stale";

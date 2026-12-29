@@ -1,3 +1,4 @@
+import { isTerminalWorkSessionStatus } from "../../work-sessions/types.js";
 /**
  * Full-lifecycle remote ACP agent invocation (`callRemoteAgent`).
  */
@@ -9,14 +10,22 @@ import {
 } from "../../acp-registry.js";
 import { createBoundedFileWriteGrant } from "../../bounded-file-write.mjs";
 import { createReadOnlyExecutionGrant } from "../../read-only-execution.mjs";
-import { canonicalizeExecutionIdentity } from "../../review-thread/worker-execution-identity.js";
+import {
+  canonicalizeExecutionIdentity,
+  compareWorkerExecutionAffinity,
+  parseExecutionIdentityJson,
+  serializeRequiredAffinityForWire,
+  validateLoopExecutionAffinity,
+  type RequiredWorkerExecutionAffinity,
+} from "../../review-thread/worker-execution-identity.js";
+import { requiresReviewerApproval } from "../../work-sessions/types.js";
 import { cancelRemoteRunById, type AgentCallResult, type GatewayConfig } from "./cancellation.js";
 import { AcpDispatchError, getAcpTimeout } from "./endpoint-policy.js";
 import { dispatchToPeer } from "./peer-client.js";
 
 const AGENT_SUBMIT_TIMEOUT_MS = 5 * 60 * 1000;
 const NON_RESUMABLE_RUN_STATUSES = new Set(["cancelling", "approved", "rejected", "cancelled", "failed", "failed_protocol"]);
-const TERMINAL_WORK_SESSION_STATUSES = new Set(["approved", "rejected", "cancelled", "failed", "failed_protocol"]);
+
 
 async function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -36,6 +45,8 @@ export async function callRemoteAgent(
     fireAndForget?: boolean;
     existingRunId?: string;
     continuationId?: string;
+    requiredExecutionAffinity?: RequiredWorkerExecutionAffinity;
+    requireLoopExecutionAffinity?: boolean;
     contextTransfer?: { id: string; sha256: string; packet: Record<string, unknown>; fresh: boolean };
     workspaceLeaseNonce?: string;
     workspaceLeaseExpiresAt?: string;
@@ -138,10 +149,10 @@ export async function callRemoteAgent(
   const started = Date.now();
   let requestState: "not_sent" | "in_flight" | "accepted" = "not_sent";
   try {
-    if (params.scheduledExecutionPolicy?.executionMode === "bounded_file_write") {
-      if (!params.workSessionId || !params.onAcpAttemptAllocated) {
-        throw new Error("bounded_file_write_attempt_binding_unavailable");
-      }
+    if (params.scheduledExecutionPolicy?.executionMode === "bounded_file_write" && (!params.workSessionId || !params.onAcpAttemptAllocated)) {
+      throw new Error("bounded_file_write_attempt_binding_unavailable");
+    }
+    if (params.onAcpAttemptAllocated) {
       params.onAcpAttemptAllocated({
         runId: run.runId,
         attemptNumber,
@@ -167,6 +178,9 @@ export async function callRemoteAgent(
       parent_run_id: run.runId,
       agent_id: params.agentId ?? run.agentId,
       continuation_id: params.continuationId,
+      ...(params.requiredExecutionAffinity
+        ? { required_execution_affinity: serializeRequiredAffinityForWire(params.requiredExecutionAffinity) }
+        : {}),
       ...(params.contextTransfer ? { context_transfer: params.contextTransfer } : {}),
       attempt_number: attemptNumber,
       workspace_lease_nonce: params.workspaceLeaseNonce,
@@ -261,6 +275,7 @@ export async function callRemoteAgent(
     }
     const acceptanceIdentity = dispatched.executionIdentityJson && dispatched.executionIdentitySha256
       ? {
+          identity: parseExecutionIdentityJson(dispatched.executionIdentityJson),
           identityJson: dispatched.executionIdentityJson,
           identitySha256: dispatched.executionIdentitySha256,
           source: "peer_acceptance" as const,
@@ -272,6 +287,123 @@ export async function callRemoteAgent(
           );
           return snap ? { ...snap, source: "registry_snapshot" as const } : undefined;
         })();
+
+    // Post-acceptance safety backstop: if a required loop execution affinity was
+    // specified, verify the peer's returned identity matches BEFORE accepting.
+    if (params.requiredExecutionAffinity) {
+      const cmp = compareWorkerExecutionAffinity(params.requiredExecutionAffinity, acceptanceIdentity?.identity);
+      if (!cmp.ok) {
+        config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, {
+          status: "failed",
+          remoteRunId,
+          executionIdentityJson: acceptanceIdentity?.identityJson,
+          executionIdentitySha256: acceptanceIdentity?.identitySha256,
+          executionIdentitySource: acceptanceIdentity?.source,
+        });
+        if (params.workSessionId) {
+          config.eventStore?.appendEvent({
+            type: "worker.execution_affinity_mismatch",
+            sessionId: params.workSessionId,
+            payload: {
+              runId: run.runId,
+              attemptNumber,
+              dispatchIdempotencyKey,
+              remoteRunId,
+              requiredAffinitySha256: params.requiredExecutionAffinity.affinitySha256,
+              reason: cmp.reason,
+              mismatches: cmp.mismatches,
+            },
+          });
+        }
+        try {
+          await cancelRemoteRunById(params.agentUrl, config.adapterSecret, remoteRunId);
+        } catch { /* best-effort cancel of mismatched attempt */ }
+        if (previousRunSnapshot) {
+          config.agentRegistry.updateRun(run.runId, {
+            status: previousRunSnapshot.status,
+            attemptNumber: previousRunSnapshot.attemptNumber,
+            finishedAt: previousRunSnapshot.finishedAt ?? undefined,
+            errorMessage: cmp.reason,
+          });
+        } else {
+          config.agentRegistry.updateRun(run.runId, {
+            status: "failed",
+            errorMessage: cmp.reason,
+            finishedAt: new Date().toISOString(),
+          });
+        }
+        return {
+          runId: run.runId,
+          remoteRunId,
+          attemptNumber,
+          agentName: params.agentName,
+          status: "failed",
+          output: "",
+          error: `Worker execution affinity mismatch: ${cmp.reason}`,
+          workSessionId: params.workSessionId,
+        };
+      }
+    }
+
+    // Establish durable work-session execution affinity on the first accepted
+    // dispatch of a session when the adapter attests an execution identity (or
+    // when strict loop affinity is explicitly required).
+    if (!params.existingRunId && !params.continuationId && params.workSessionId) {
+      const ws = config.workSessions.get(params.workSessionId);
+      const isReviewedSession = Boolean(ws && requiresReviewerApproval(ws.completionPolicy));
+      const loopCheck = validateLoopExecutionAffinity(acceptanceIdentity?.identity, acceptanceIdentity?.source);
+      if (loopCheck.ok && acceptanceIdentity?.identity) {
+        const bindRes = config.workSessions.bindInitialExecutionAffinity?.({
+          workSessionId: params.workSessionId,
+          identity: acceptanceIdentity.identity,
+          sourceRunId: run.runId,
+          sourceAttemptNumber: attemptNumber,
+          sourceDispatchIdempotencyKey: dispatchIdempotencyKey,
+        });
+        if (bindRes && !bindRes.ok) {
+          config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, { status: "failed", remoteRunId });
+          config.agentRegistry.updateRun(run.runId, {
+            status: "failed",
+            errorMessage: bindRes.reason,
+            finishedAt: new Date().toISOString(),
+          });
+          return {
+            runId: run.runId,
+            remoteRunId,
+            attemptNumber,
+            agentName: params.agentName,
+            status: "failed",
+            output: "",
+            error: bindRes.reason,
+            workSessionId: params.workSessionId,
+          };
+        }
+      } else if (
+        params.requireLoopExecutionAffinity
+        || (isReviewedSession && acceptanceIdentity?.source === "peer_acceptance")
+      ) {
+        const reason = loopCheck.ok ? "Failed to bind initial execution affinity." : loopCheck.reason;
+        config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, { status: "failed", remoteRunId });
+        config.agentRegistry.updateRun(run.runId, {
+          status: "failed",
+          errorMessage: reason,
+          finishedAt: new Date().toISOString(),
+        });
+        try {
+          await cancelRemoteRunById(params.agentUrl, config.adapterSecret, remoteRunId);
+        } catch { /* best-effort cancel */ }
+        return {
+          runId: run.runId,
+          remoteRunId,
+          attemptNumber,
+          agentName: params.agentName,
+          status: "failed",
+          output: "",
+          error: reason,
+          workSessionId: params.workSessionId,
+        };
+      }
+    }
     const effectiveAgentId = params.agentId ?? run.agentId;
     const acceptedDispatchIdentity = {
       runId: run.runId,
@@ -290,11 +422,28 @@ export async function callRemoteAgent(
     config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, {
       status: "accepted",
       remoteRunId,
+      attachCancellingRun: true,
       executionIdentityJson: acceptanceIdentity?.identityJson,
       executionIdentitySha256: acceptanceIdentity?.identitySha256,
       executionIdentitySource: acceptanceIdentity?.source,
     });
     const errorMessage = result.error?.message;
+    const atAcceptance = config.agentRegistry.getRun(run.runId);
+    const sessionAtAcceptance = params.workSessionId ? config.workSessions.get(params.workSessionId) : undefined;
+    const cancellingAtAcceptance = atAcceptance?.status === "cancelling" || atAcceptance?.status === "cancelled"
+      || sessionAtAcceptance?.status === "cancelling" || sessionAtAcceptance?.status === "cancelled";
+    if (cancellingAtAcceptance && ["completed", "failed", "cancelled"].includes(String(result.status))) {
+      // A terminal response is exact attempt evidence, not authority to replace
+      // a cancelling logical session. The cancellation reconciler owns settlement.
+      if (atAcceptance?.status === "cancelling" && atAcceptance.attemptNumber === attemptNumber) {
+        config.agentRegistry.updateRunIfCurrent(run.runId, { status: "cancelling", attemptNumber },
+          { remoteRunId, finishedAt: new Date().toISOString(), workerLeaseUntil: null });
+      }
+      return { runId: run.runId, remoteRunId, attemptNumber, ...acceptedProvenanceFields,
+        agentName: params.agentName, status: atAcceptance?.status ?? sessionAtAcceptance?.status ?? "cancelling",
+        output: "Adapter returned a terminal response during cancellation; cancellation authority retains the outcome.",
+        workSessionId: params.workSessionId };
+    }
 
     if (useAsync && params.fireAndForget && params.scheduledExecutionPolicy?.executionMode === "bounded_file_write" &&
       ["completed", "failed", "cancelled"].includes(String(result.status))) {
@@ -358,11 +507,12 @@ export async function callRemoteAgent(
         currentRun.attemptNumber === attemptNumber;
       const sessionTerminal =
         currentSession !== undefined &&
-        TERMINAL_WORK_SESSION_STATUSES.has(currentSession.status);
+        (isTerminalWorkSessionStatus(currentSession.status) || currentSession.status === "cancelling");
 
       if (!runStillDispatchable || sessionTerminal) {
-        await cancelRemoteRunById(params.agentUrl, config.adapterSecret, remoteRunId);
-        const status = currentRun?.status ?? (sessionTerminal ? currentSession?.status : "failed") ?? "failed";
+        const cancellation = await cancelRemoteRunById(params.agentUrl, config.adapterSecret, remoteRunId);
+        const status = config.agentRegistry.getRun(run.runId)?.status
+          ?? (sessionTerminal ? currentSession?.status : "failed") ?? "failed";
         return {
           runId: run.runId,
           remoteRunId,
@@ -371,7 +521,7 @@ export async function callRemoteAgent(
           ...(effectiveAgentId ? { agentId: effectiveAgentId } : {}),
           agentName: params.agentName,
           status,
-          output: `Adapter accepted the run after the logical session became ${status}; remote attempt was cancelled.`,
+          output: `Adapter accepted the run after the logical session became ${status}; cancellation request ${cancellation.acknowledged ? "acknowledged" : "not acknowledged"}, awaiting termination proof.`,
           error: sessionTerminal ? `Session is ${currentSession?.status}` : `Run is ${currentRun?.status ?? "missing"}`,
           workSessionId: params.workSessionId,
           ...(dispatched.executionReceipt ? { executionReceipt: dispatched.executionReceipt } : {}),
@@ -527,7 +677,8 @@ export async function callRemoteAgent(
       config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, {
         status: "unstarted",
       });
-      if (previousRunSnapshot) {
+      if (previousRunSnapshot && config.agentRegistry.getRun(run.runId)?.status !== "cancelling"
+        && config.agentRegistry.getRun(run.runId)?.status !== "cancelled") {
         config.agentRegistry.updateRun(run.runId, {
           status: previousRunSnapshot.status,
           attemptNumber: previousRunSnapshot.attemptNumber,
@@ -554,9 +705,12 @@ export async function callRemoteAgent(
     config.agentRegistry.updateDispatchAttempt(dispatchIdempotencyKey, {
       status: status === "dispatch_uncertain" ? "uncertain" : "rejected",
     });
-    config.agentRegistry.updateRun(run.runId, status === "dispatch_uncertain"
-      ? { status, errorMessage, finishedAt: undefined }
-      : { status, errorMessage, finishedAt: new Date().toISOString() });
+    const currentStatus = config.agentRegistry.getRun(run.runId)?.status;
+    if (currentStatus !== "cancelling" && currentStatus !== "cancelled") {
+      config.agentRegistry.updateRun(run.runId, status === "dispatch_uncertain"
+        ? { status, errorMessage, finishedAt: undefined }
+        : { status, errorMessage, finishedAt: new Date().toISOString() });
+    }
 
     return {
       runId: run.runId,

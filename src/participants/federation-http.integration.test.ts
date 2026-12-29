@@ -319,7 +319,7 @@ try {
 
   // 4. Operator delegates bounded child work session to worker (>120 char full task, F-001)
   const longTask = [
-    "Federated HTTP integration task: inspect math.js and math.test.js carefully,",
+    "Implement federated HTTP integration fix: read math.js and math.test.js carefully,",
     "submit Round 1 checkpoint for independent review, then apply the exact add(a, b) => a + b fix",
     "after reviewer feedback requests changes and verify npm test passes cleanly.",
   ].join(" ");
@@ -494,7 +494,23 @@ try {
     assignmentId,
     executionGeneration: 2,
     continuationId: contId,
-    message: "Round 2 federated HTTP submission with fix",
+    message: [
+      "## Conclusion",
+      "Applied the exact add(a, b) => a + b fix in math.js for Round 2 federated review.",
+      "## Scope",
+      "- math.js",
+      "- math.test.js",
+      "## Changes",
+      "- `math.js`: Fixed add(a, b) to return a + b — Resolve defect flagged in Round 1 review.",
+      "## Verification",
+      "- Unit check: not_run",
+      "## Remaining Issues",
+      "- None",
+      "## Limitations",
+      "- None",
+      "## Recommended Next Steps",
+      "- Approve Round 2 submission.",
+    ].join("\n"),
   });
   const sub2Id = String(sub2.submissionId);
   assert.notEqual(sub2Id, sub1Id);

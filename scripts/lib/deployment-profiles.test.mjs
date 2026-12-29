@@ -4,22 +4,32 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { resolveDeploymentProfile } from "./deployment-profiles.mjs";
 import { MINIMUM_DEPLOYMENT_UPTIME_MS, validateBetaDeploymentUptimeReceipt } from "../beta-soak-contract.mjs";
 
 const env = { HOME: "/home/tester", XDG_DATA_HOME: "/home/tester/.local/share" };
 
-// 1. Built-in manifest resolves production and qualification-isolated cleanly.
+// 1. Built-in manifest resolves production and qualification-isolated cleanly,
+//    and their native_orchestration declarations agree with resolved kinds.
 const prod = resolveDeploymentProfile("production", { env });
 assert.equal(prod.environment, "production");
 assert.equal(prod.serviceName, "kontrol-core.service");
-assert.equal(prod.stateDirectory, "/home/tester/.local/share/kontrol");
+assert.equal(prod.stateDirectory, resolve("/home/tester/.local/share/kontrol"));
+assert.equal(prod.operationalContract.deploymentProfile, "native_orchestration");
+assert.equal(prod.operationalContract.requireAgentMessageReceipt, true);
+assert.equal(prod.operationalContract.requirePersistentReviewLoop, true);
+assert.deepEqual(prod.operationalContract.requiredCapabilities, []);
+assert.equal(prod.operationalContract.requiredKinds.length, 7);
 
 const qual = resolveDeploymentProfile("qualification-isolated", { env });
 assert.equal(qual.environment, "qualification");
 assert.equal(qual.serviceName, "kontrol-qualification.service");
-assert.equal(qual.stateDirectory, "/home/tester/.kontrol-qualification/state");
+assert.equal(qual.stateDirectory, resolve("/home/tester/.kontrol-qualification/state"));
+assert.equal(qual.operationalContract.deploymentProfile, "native_orchestration");
+assert.equal(qual.operationalContract.requireAgentMessageReceipt, true);
+assert.equal(qual.operationalContract.requirePersistentReviewLoop, true);
+assert.deepEqual(qual.operationalContract.requiredKinds, prod.operationalContract.requiredKinds);
 
 // 2. Arbitrary / unknown profile IDs are rejected.
 assert.throws(() => resolveDeploymentProfile("arbitrary-unit.service", { env }), /Invalid deployment profile ID/);
@@ -46,6 +56,33 @@ try {
   assert.throws(
     () => resolveDeploymentProfile("sneaky-qual", { manifestPath: badManifest, env }),
     /may not alias production unit/,
+  );
+
+  // 3b. Contradictory native_orchestration profile (explicit false on required native flags) MUST fail validation.
+  const contradictoryManifest = join(tmp, "contradictory-profiles.json");
+  writeFileSync(contradictoryManifest, JSON.stringify({
+    schemaVersion: 1,
+    kind: "kontrol-deployment-profiles",
+    profiles: {
+      "bad-native": {
+        profileId: "bad-native",
+        environment: "qualification",
+        serviceName: "kontrol-qualification.service",
+        stateDirectory: "${HOME}/.kontrol-bad-native/state",
+        serviceDataDirectory: "${HOME}/.kontrol-bad-native",
+        operationalContract: {
+          deploymentProfile: "native_orchestration",
+          requiredCapabilities: [],
+          requireAgentMessageReceipt: false,
+          requirePersistentReviewLoop: false,
+        },
+        authorizedRunnerLabels: ["self-hosted"],
+      },
+    },
+  }));
+  assert.throws(
+    () => resolveDeploymentProfile("bad-native", { manifestPath: contradictoryManifest, env }),
+    /Contradictory native_orchestration profile contract/,
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });

@@ -1,8 +1,10 @@
+import { dispatchToRegisteredAgent } from "./bridge/dispatch-service.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdirSync, realpathSync } from "node:fs";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -57,7 +59,7 @@ const guardedDecisionRun = { id: "guarded-run", workSessionId: "guarded-session"
 assert.equal(evaluateSupervisorMutationAuthority({ run: guardedDecisionRun, session: undefined, actorKind: deliveryClientActor, mutation: "approve" }).allowed, false,
   "delivery-scoped clients inherit webui_guarded phase restrictions instead of owner authority");
 
-const root = await mkdtemp(join(tmpdir(), "kontrol-bridge-flow-"));
+const root = await realpath(await mkdtemp(join(tmpdir(), "kontrol-bridge-flow-")));
 const VERIFY_WS = "ws-verification-test";
 const UNCERTAIN_WS = "ws-uncertain-dispatch-test";
 const verificationWorkspaceRoot = join(root, "verification-workspace");
@@ -97,7 +99,9 @@ function fakeServer(): {
 }
 
 // Seed a workspace_sessions parent row so FK constraints pass.
-function seedWorkspace(dir: string, id: string, workspaceRoot = "/tmp"): void {
+const stubWorkspaceRoot = join(root, "stub-workspace");
+mkdirSync(stubWorkspaceRoot, { recursive: true });
+function seedWorkspace(dir: string, id: string, workspaceRoot = stubWorkspaceRoot): void {
   const db = new Database(databasePath(dir));
   db.pragma("foreign_keys = OFF");
   db.prepare("insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values (?, ?, 'active', 'checkout', 'false', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
@@ -164,7 +168,7 @@ let ptyObservationSessionId: string | undefined;
 // requires them on the service).
 const workspaces = {
   getWorkspace: (id: string) => {
-    if (id === WS) return { id: WS, root: "/tmp", mode: "checkout" } as any;
+    if (id === WS) return { id: WS, root: stubWorkspaceRoot, mode: "checkout" } as any;
     if (id === VERIFY_WS) return { id: VERIFY_WS, root: verificationWorkspaceRoot, mode: "checkout" } as any;
     if (id === UNCERTAIN_WS) return { id: UNCERTAIN_WS, root: uncertainWorkspaceRoot, mode: "checkout" } as any;
     throw new Error(`Unknown workspace: ${id}`);
@@ -172,6 +176,8 @@ const workspaces = {
   setActiveSession: () => {},
 } as any;
 const reviewCheckpoints = {
+  captureWorkSessionBaseline: async () => ({ snapshotKind: "git" as const, snapshotRef: currentSnapshot }),
+  assertSnapshotMatches: async ({ expected }: { expected: { ref: string } }) => expected.ref === currentSnapshot,
   reviewChanges: async () => ({
     patch: reviewPatch,
     result: "reviewed",
@@ -190,6 +196,9 @@ const reviewCheckpoints = {
   }),
   checkpointCoverage: async () => ({ status: "complete", backend: "git", uncoveredPaths: [], reasons: [], assessedAt: new Date().toISOString() }),
   commitReviewed: async () => {},
+  commitReviewedSnapshot: async ({ snapshot }: { snapshot: { ref: string } }) => {
+    assert.equal(snapshot.ref, currentSnapshot, "fixture pins the exact captured snapshot");
+  },
 } as any;
 
 const reviewRoutes = createReviewRouteStore(db);
@@ -266,7 +275,7 @@ function createSession(): string {
   // scenario's lease before creating a new session. Intentional fencing
   // scenarios acquire their lease after creation (via submit/dispatch),
   // so they are unaffected.
-  const prior = workSessions.getActiveWorkspaceLease("/tmp");
+  const prior = workSessions.getActiveWorkspaceLease(stubWorkspaceRoot);
   if (prior) {
     const priorStatus = workSessions.get(prior.workSessionId)?.status;
     if (priorStatus && ["approved", "rejected", "cancelled", "failed", "failed_protocol", "changes_requested"].includes(priorStatus)) {
@@ -387,7 +396,7 @@ try {
       KONTROL_STDIO_EVENT_SPOOL: join(root, "stdio-transfer-events.json"),
       KONTROL_STDIO_TERMINAL_SPOOL: join(root, "stdio-transfer-terminals.json"),
       KONTROL_STDIO_SESSION_BINDINGS: join(root, "stdio-transfer-bindings.json"),
-      KONTROL_ALLOWED_ROOTS: "/tmp",
+      KONTROL_ALLOWED_ROOTS: stubWorkspaceRoot,
       ACP_STDIO_AGENT_NAME: "stdio-transfer",
       ACP_STDIO_COMMAND: process.execPath,
       ACP_STDIO_ARGS_JSON: JSON.stringify(["-e", destinationChildCode]),
@@ -1455,7 +1464,7 @@ try {
     // Dispatch with a valid workspace creates a work session and returns both
     // the Kontrol-owned runId and the workSessionId.
     const r = await callReviewer("submit_to_coding_agent", { task: "do a thing", workspaceSessionId: WS });
-    assert.ok(!r.isError, "submit_to_coding_agent with workspaceSessionId succeeds");
+    assert.ok(!r.isError, `submit_to_coding_agent with workspaceSessionId succeeds: ${JSON.stringify(r)}`);
     assert.ok(r.structuredContent.runId, "returns a Kontrol runId");
     assert.ok(r.structuredContent.workSessionId, "returns a workSessionId");
     assert.equal(agentRegistry.getRun(r.structuredContent.runId)!.agentName, "cli-coding-agent");
@@ -1475,7 +1484,7 @@ try {
     const legacy = await callReviewer("submit_to_coding_agent", { task: "legacy exposed schema", sessionId: legacySessionId });
     assert.ok(!legacy.isError, `legacy sessionId alias resolves workspace from existing work session: ${JSON.stringify(legacy)}`);
     assert.equal(legacy.structuredContent.workSessionId, legacySessionId);
-    assert.equal(receivedRuns.at(-1)?.workspace_root, "/tmp", "legacy alias dispatch still supplies workspace_root");
+    assert.equal(receivedRuns.at(-1)?.workspace_root, stubWorkspaceRoot, "legacy alias dispatch still supplies workspace_root");
     await callReviewer("cancel_work_session", { sessionId: legacySessionId });
     finalizeTestAdapterStopped(legacySessionId, "test adapter stopped");
 
@@ -1659,10 +1668,44 @@ try {
         dependsOnCriterionIds: criterion.dependsOnCriterionIds?.map((id) => id.replace("entry-path", "delegated-entry-path")),
       })),
     };
-    const delegatedMission = await callOpenAIReviewer("submit_to_coding_agent", {
+    // P0: ordinary coding delegation rejects explicit agent_completion (both
+    // with and without missionContract), and omitting completionPolicy defaults
+    // to reviewer_approval_required + kontrol_enforced.
+    const rejectedAgentCompletion = await callOpenAIReviewer("submit_to_coding_agent", {
+      task: "Attempt to bypass reviewer approval",
+      workspaceSessionId: WS,
+      completionPolicy: "agent_completion",
+    });
+    assert.equal(rejectedAgentCompletion.isError, true, "submit_to_coding_agent must reject agent_completion");
+
+    // P0: call_acp_agent must also reject dispatching onto a fresh agent_completion
+    // work session with zero adapter POSTs.
+    const freshAgentCompletionSession = workSessions.create({
+      workspaceSessionId: WS,
+      submittedBy: "reviewer",
+      completionPolicy: "agent_completion",
+    });
+    const requestsBeforeAcpReject = receivedRuns.length;
+    const rejectedCallAcpAgent = await callOpenAIReviewer("call_acp_agent", {
+      agentName: "codex",
+      task: "Attempt to bypass reviewer approval via call_acp_agent",
+      workspaceSessionId: WS,
+      workSessionId: freshAgentCompletionSession.id,
+    });
+    assert.equal(rejectedCallAcpAgent.isError, true, "call_acp_agent must reject fresh agent_completion work session");
+    assert.equal(receivedRuns.length, requestsBeforeAcpReject, "rejected call_acp_agent must make zero adapter POSTs");
+
+    const rejectedMissionAgentCompletion = await callOpenAIReviewer("submit_to_coding_agent", {
       task: "Entry path parity mission",
       workspaceSessionId: WS,
       completionPolicy: "agent_completion",
+      missionContract: { objective: "Entry path parity mission", ...delegatedMissionOptions, workOrder: missionWorkOrder },
+    });
+    assert.equal(rejectedMissionAgentCompletion.isError, true, "mission-bearing submit_to_coding_agent must reject agent_completion");
+
+    const delegatedMission = await callOpenAIReviewer("submit_to_coding_agent", {
+      task: "Entry path parity mission",
+      workspaceSessionId: WS,
       missionContract: { objective: "Entry path parity mission", ...delegatedMissionOptions, workOrder: missionWorkOrder },
     });
     assert.equal(delegatedMission.isError, undefined, `mission-bearing delegation should dispatch: ${JSON.stringify(delegatedMission)}`);
@@ -1672,6 +1715,7 @@ try {
     const delegatedSupervisor = supervisorRuns.getByWorkSession(delegatedId)!;
     assert.equal(agentRegistry.getRun(delegatedMission.structuredContent.runId)?.agentName, "codex");
     assert.equal(workSessions.get(delegatedId)?.completionPolicy, "reviewer_approval_required", "mission-bearing delegation forces reviewer approval");
+    assert.equal(workSessions.get(delegatedId)?.workflowMode, "kontrol_enforced", "mission-bearing delegation enforces kontrol_enforced workflow mode");
     assert.equal(delegatedSupervisor.maxCycles, 25, "the delegation entry path preserves the separate emergency cycle ceiling");
     assert.equal(delegatedSupervisor.autonomyMode, begunSupervisor.autonomyMode);
     assert.equal(delegatedSupervisor.approvalMode, begunSupervisor.approvalMode);
@@ -1706,7 +1750,7 @@ try {
       workspaceId: WS,
     });
     assert.ok(!generic.isError, "call_acp_agent routes through registered agent with workspace");
-    assert.equal(receivedRuns.at(-1)?.workspace_root, "/tmp", "call_acp_agent supplies workspace_root");
+    assert.equal(receivedRuns.at(-1)?.workspace_root, stubWorkspaceRoot, "call_acp_agent supplies workspace_root");
     await callReviewer("cancel_work_session", { sessionId: generic.structuredContent.workSessionId });
     finalizeTestAdapterStopped(generic.structuredContent.workSessionId, "test adapter stopped");
   }
@@ -2040,6 +2084,49 @@ try {
 
     await callReviewer("cancel_work_session", { sessionId: wsId });
     finalizeTestAdapterStopped(wsId, "test adapter stopped");
+  }
+
+  // Drive the inner coordinator concurrently so an outer mutation wrapper
+  // cannot hide a reservation/route race.
+  {
+    const before = receivedRuns.length;
+    const same = {
+      task: "concurrent reservation arbitration fixture",
+      workspaceSessionId: WS,
+      agentName: "mimo-code",
+      clientMutationId: "inner-reservation-concurrent-1",
+      review: { transport: "manual" as const },
+    };
+    const reviewConfig = { ...config, principalRole: "reviewer" as const, principalId: "test-reviewer" };
+    const both = await Promise.all([dispatchToRegisteredAgent(reviewConfig, same), dispatchToRegisteredAgent(reviewConfig, same)]);
+    const accepted = both.find((result) => result.status === "accepted");
+    assert.ok(accepted?.workSessionId && accepted.runId, JSON.stringify(both));
+    assert.equal(both.every((result) => result.workSessionId === accepted.workSessionId), true,
+      "both return the original winning work session, never a losing route");
+    assert.equal(receivedRuns.length, before + 1, "one exact reservation launches at most one worker");
+    const replay = await dispatchToRegisteredAgent(reviewConfig, same);
+    assert.equal(replay.runId, accepted.runId);
+    assert.equal(replay.status, "accepted");
+    assert.equal(receivedRuns.length, before + 1);
+    await callReviewer("cancel_work_session", { sessionId: accepted.workSessionId });
+    finalizeTestAdapterStopped(accepted.workSessionId, "test adapter stopped");
+  }
+
+  {
+    const reviewConfig = { ...config, principalRole: "reviewer" as const, principalId: "test-reviewer" };
+    const ws = workSessions.create({ workspaceSessionId: WS, submittedBy: "webui", completionPolicy: "reviewer_approval_required" });
+    const same = { workspaceSessionId: WS, workSessionId: ws.id, task: "dispatch into a fresh bound session",
+      agentName: "mimo-code", review: { transport: "manual" as const } };
+    const before = receivedRuns.length;
+    const first = await dispatchToRegisteredAgent(reviewConfig, same);
+    assert.equal(first.status, "accepted", JSON.stringify(first));
+    workSessions.updateStatus(ws.id, "awaiting_review");
+    const replay = await dispatchToRegisteredAgent(reviewConfig, same);
+    assert.equal(replay.runId, first.runId);
+    assert.equal(replay.status, "accepted");
+    assert.equal(receivedRuns.length, before + 1);
+    await callReviewer("cancel_work_session", { sessionId: ws.id });
+    finalizeTestAdapterStopped(ws.id, "test adapter stopped");
   }
 
   // ── Scenario 5: continuation lease release / requeue ──
@@ -2477,9 +2564,10 @@ claimResult = await callReviewer("claim_review_handoff", { handoffId: handoff.id
     assert.notEqual(h1.reviewEpoch + ":" + h1.submissionId, h2.reviewEpoch + ":" + h2.submissionId, "handoffs bind to distinct submissions");
     // The original work session is never replaced by a fresh review.
     assert.equal(workSessions.get(sessionId)!.id, originalSessionId, "loop OFF does not create a new coding work session");
-    await reviewContext.call("claim_review_handoff", { handoffId: h2.id, expectedRevision: h2.revision, reviewThreadId: thread.id });
+    const claim2 = await reviewContext.call("claim_review_handoff", { handoffId: h2.id, expectedRevision: h2.revision, reviewThreadId: thread.id });
+    assert.ok(!claim2.isError, "claim h2 failed: " + JSON.stringify(claim2.content));
     const approved = await reviewContext.call("provide_review_feedback", { sessionId, verdict: "approve", comments: "thread review 2" });
-    assert.ok(!approved.isError, "the persistent authorized reviewer thread returns its verdict to the original work session");
+    assert.ok(!approved.isError, "the persistent authorized reviewer thread returns its verdict to the original work session: " + JSON.stringify(approved.content));
   }
 
   // ── Experiment E: a route change mid-flight supersedes a stale claim ──
@@ -2916,5 +3004,7 @@ claimResult = await callReviewer("claim_review_handoff", { handoffId: handoff.id
   supervisorRuns.close();
   approvalRequests.close();
   agentRegistry.close();
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch((err) => {
+    if (process.platform !== "win32") throw err;
+  });
 }

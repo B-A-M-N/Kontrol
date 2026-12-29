@@ -139,7 +139,13 @@ export function reduceWorkSessionEvent(sessionId: string, event: AgentActivityEv
     || event.type.startsWith("review.route.")) {
     markReviewerActionsStale(view);
   }
-  const terminalOutcome = workSessionTerminalOutcome(event.type, "webui_approval_required");
+  const attemptCompletion = event.type === "agent.run.completed" || event.type === "work_session.completed";
+  // Agent-completion still needs the authoritative row: an attempt can end
+  // with a durable reply wait open, and older hosts may omit the policy.
+  if (attemptCompletion && (view.completionPolicy === undefined || view.completionPolicy === "agent_completion")) {
+    markReviewerActionsStale(view);
+  }
+  const terminalOutcome = attemptCompletion ? undefined : workSessionTerminalOutcome(event.type, view.completionPolicy);
 
   // Coalesce adjacent transcript fragments so a fast agent does not turn each
   // 250ms flush into a separate visible activity row.

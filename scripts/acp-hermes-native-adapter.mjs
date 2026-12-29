@@ -19,7 +19,11 @@ import { readJsonBody, truncateUtf8Tail, writeAdapterError } from "./lib/adapter
 import { probeFailureCategory, probeFailureDetail } from "./lib/adapter-diagnostics.mjs";
 import { buildToolEnvironment } from "./lib/tool-environment.mjs";
 import { signWorkerToken, TOKEN_TTL_MS } from "./lib/acp-worker-token.mjs";
-import { canonicalizeExecutionIdentity } from "./lib/execution-identity.mjs";
+import {
+  canonicalizeExecutionIdentity,
+  canonicalizeWorkerExecutionAffinity,
+  checkRequiredExecutionAffinity,
+} from "./lib/execution-identity.mjs";
 import { adapterStatePath, atomicWriteJson, prepareOwnedChild, processStartToken, readJsonOr, reconcileOwnedProcesses, terminateProcessGroup } from "./lib/managed-agent-process.mjs";
 import { applyWorkspaceLeaseRenewal, workspaceLeaseDeadline, workspaceLeaseDeadlineReached } from "./lib/workspace-lease.mjs";
 import { formatHermesAcpAttempts, hermesAcpCandidates, selectHermesAcpEntry } from "./lib/hermes-acp-entry.mjs";
@@ -206,7 +210,7 @@ function validateHermesProfileSource(sourceRoot, workspaceRoot) {
     if (entry.isSymbolicLink() || !entry.isFile()) {
       throw new Error(`Hermes provider profile entry is invalid: ${name}`);
     }
-    if (name === "auth.json" && (entry.mode & 0o077) !== 0) {
+    if (name === "auth.json" && process.platform !== "win32" && (entry.mode & 0o077) !== 0) {
       throw new Error("Hermes provider profile auth.json must be mode 0600 or stricter.");
     }
   }
@@ -507,6 +511,20 @@ async function handle(req, res) {
       ...(adapterBuildIdentity.contentSha256 ? { contentSha256: adapterBuildIdentity.contentSha256 } : {}),
       ...(adapterBuildIdentity.artifactPath ? { artifactPath: adapterBuildIdentity.artifactPath } : {}),
       providerProfile: providerProfile ?? { configured: false },
+      executionIdentity: {
+        ...(agentIdentity?.agentId ? { agent_id: agentIdentity.agentId } : {}),
+        runtime_instance_id: RUNTIME_INSTANCE_ID,
+        adapter: "hermes-native",
+        adapter_generation: adapterGenerationId,
+        adapter_build_id: adapterBuildIdentity.buildId,
+        ...(adapterBuildIdentity.contentSha256 ? { adapter_content_sha256: adapterBuildIdentity.contentSha256 } : {}),
+        hermes_version: detectHermesVersion(),
+        runtime_generation: HERMES_RUNTIME_GENERATION,
+        ...(providerProfile?.provider ? { provider: providerProfile.provider } : {}),
+        ...(providerProfile?.model ? { model: providerProfile.model } : {}),
+        ...(providerProfile?.configSha256 ? { provider_config_sha256: providerProfile.configSha256 } : {}),
+        ...(providerProfile?.configSha256 ? { provider_generation: providerGeneration(HERMES_RUNTIME_GENERATION, providerProfile.configSha256) } : {}),
+      },
       workerReadiness,
       executionCapabilities: {
         read_only_audit: {
@@ -752,6 +770,8 @@ async function handle(req, res) {
     runtime_instance_id: RUNTIME_INSTANCE_ID,
     adapter: "hermes-native",
     adapter_generation: adapterGenerationId,
+    ...(adapterBuildIdentity.buildId ? { adapter_build_id: adapterBuildIdentity.buildId } : {}),
+    ...(adapterBuildIdentity.contentSha256 ? { adapter_content_sha256: adapterBuildIdentity.contentSha256 } : {}),
     hermes_version: detectHermesVersion(),
     runtime_generation: HERMES_RUNTIME_GENERATION,
     ...(sessionEffectiveProfile?.provider ? { provider: sessionEffectiveProfile.provider } : {}),
@@ -759,10 +779,30 @@ async function handle(req, res) {
     provider_generation: run.providerGeneration,
     ...(sessionEffectiveProfile?.configSha256 ? { provider_config_sha256: sessionEffectiveProfile.configSha256 } : {}),
   };
+  const resolvedAffinity = canonicalizeWorkerExecutionAffinity(run.executionIdentity, run.agentId);
+  run.affinitySha256 = resolvedAffinity?.affinitySha256;
+  if (body.required_execution_affinity) {
+    const affinityCheck = checkRequiredExecutionAffinity(body.required_execution_affinity, run.executionIdentity);
+    if (!affinityCheck.ok) {
+      return writeJson(res, 409, {
+        error: {
+          code: "execution_affinity_mismatch",
+          message: affinityCheck.reason,
+          mismatches: affinityCheck.mismatches,
+        },
+      });
+    }
+  }
   if (existingProviderBinding && existingProviderBinding.providerGeneration
     && existingProviderBinding.providerGeneration !== run.providerGeneration) {
     return writeJson(res, 409, {
       error: { code: "continuation_session_binding_conflict", message: "The persisted Hermes provider session belongs to a different provider/model configuration." },
+    });
+  }
+  if (existingProviderBinding?.affinitySha256 && run.affinitySha256
+    && existingProviderBinding.affinitySha256 !== run.affinitySha256) {
+    return writeJson(res, 409, {
+      error: { code: "continuation_session_binding_conflict", message: "The persisted Hermes provider session belongs to a different harness/model execution affinity." },
     });
   }
   if (run.workSessionId && hasActiveSession(run.workSessionId)) {
@@ -1387,6 +1427,15 @@ async function persistHermesProviderSession(run, msg) {
       providerSessionId: msg.providerSessionId,
       workspaceRoot: run.workspaceRoot,
       providerGeneration: run.providerGeneration,
+      adapter: run.executionIdentity?.adapter,
+      adapterGeneration: run.executionIdentity?.adapter_generation,
+      ...(run.executionIdentity?.adapter_build_id ? { adapterBuildId: run.executionIdentity.adapter_build_id } : {}),
+      ...(run.executionIdentity?.adapter_content_sha256 ? { adapterContentSha256: run.executionIdentity.adapter_content_sha256 } : {}),
+      runtimeGeneration: run.executionIdentity?.runtime_generation,
+      ...(run.executionIdentity?.provider ? { provider: run.executionIdentity.provider } : {}),
+      ...(run.executionIdentity?.model ? { model: run.executionIdentity.model } : {}),
+      ...(run.executionIdentity?.provider_config_sha256 ? { providerConfigSha256: run.executionIdentity.provider_config_sha256 } : {}),
+      ...(run.affinitySha256 ? { affinitySha256: run.affinitySha256 } : {}),
       createdAt: existing?.createdAt ?? new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });

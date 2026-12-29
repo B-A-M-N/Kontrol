@@ -161,7 +161,7 @@ function visit(file, rel, origin) {
   visited.add(rel);
   for (const specifier of relativeImportsOf(file)) {
     const resolved = resolve(dirname(file), specifier);
-    const childRel = relative(root, resolved);
+    const childRel = relative(root, resolved).replaceAll("\\", "/");
     if (!existsSync(resolved)) {
       missing.push(origin + " imports " + specifier + ", which does not exist in the checkout");
       continue;

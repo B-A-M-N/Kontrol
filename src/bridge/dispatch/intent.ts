@@ -1,5 +1,6 @@
+import type { BeginMissionInput } from "../../mission-control/types.js";
 /**
- * Canonical dispatch intent fingerprinting (`CanonicalDispatchIntentV2`) and
+ * Canonical dispatch intent fingerprinting (`CanonicalDispatchIntentV3`) and
  * shared dispatch input/output contracts.
  */
 import { createHash } from "node:crypto";
@@ -7,7 +8,8 @@ import type { MissionCriterionInput, WorkOrderInput } from "../../mission-ledger
 import type { QualificationKind } from "../../qualification/runtime-receipts.js";
 import type { ApprovalMode, AutonomyMode, SupervisorDecisionMode } from "../../supervisor-runs.js";
 import type { DispatchReviewOptions } from "./review-route-planner.js";
-import { requiresReviewerApproval, type CompletionPolicy } from "../../work-sessions/types.js";
+import { normalizeWorkSessionPolicy, requiresReviewerApproval, validWorkSessionPolicy, type CompletionPolicy, type WorkSession, type WorkflowMode } from "../../work-sessions/types.js";
+import { resolveReportDepth } from "../shared.js";
 
 function canonicalJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -31,13 +33,14 @@ function normalizeOptionalString(value?: string): string | null {
   return trimmed ? trimmed : null;
 }
 
-export interface CanonicalDispatchIntentV2 {
-  version: 2;
+export interface CanonicalDispatchIntentV4 {
+  version: 4;
   task: string;
   agentName: string | null;
   completionPolicy: CompletionPolicy;
   workflowMode: "direct" | "kontrol_enforced" | null;
   taskKind: "implementation" | "audit" | null;
+  reportDepth: "brief" | "full";
   review: {
     transport: "mcp_app" | "native_cdp" | "manual" | "scheduled_pull" | "mcp_events" | "https_webhook" | "email_relay" | null;
     enrollmentId: string | null;
@@ -48,6 +51,7 @@ export interface CanonicalDispatchIntentV2 {
     expectedConnectorIdentity: string | null;
     maxRounds: number | null;
     pinnedTargetId: string | null;
+    requiredActivationMode: string | null;
   } | null;
   mission: {
     objective: string;
@@ -65,6 +69,10 @@ export interface CanonicalDispatchIntentV2 {
     autonomyMode: AutonomyMode | null;
     approvalMode: ApprovalMode | null;
     decisionMode: "deterministic" | "webui_guarded";
+    webuiProvider: string | null;
+    webuiConversationMode: string | null;
+    webuiSettlementMode: string | null;
+    pinnedTargetId: string | null;
     workflowMode: "direct" | "kontrol_enforced" | null;
     maxWallTimeMinutes: number | null;
     workOrder: unknown | null;
@@ -76,8 +84,10 @@ export function canonicalIntentFingerprint(input: {
   task: string;
   agentName?: string;
   completionPolicy?: CompletionPolicy;
+  disallowAgentCompletion?: boolean;
   workflowMode?: "direct" | "kontrol_enforced";
   taskKind?: "implementation" | "audit";
+  reportDepth?: "brief" | "full";
   review?: DispatchReviewOptions;
   mission?: {
     objective: string;
@@ -95,22 +105,32 @@ export function canonicalIntentFingerprint(input: {
     autonomyMode?: AutonomyMode;
     approvalMode?: ApprovalMode;
     decisionMode?: SupervisorDecisionMode | "cloud_guarded";
+    webuiProvider?: BeginMissionInput["webuiProvider"];
+    webuiConversationMode?: BeginMissionInput["webuiConversationMode"];
+    webuiSettlementMode?: BeginMissionInput["webuiSettlementMode"];
+    pinnedTargetId?: BeginMissionInput["pinnedTargetId"];
     workflowMode?: "direct" | "kontrol_enforced";
     maxWallTimeMinutes?: number;
     workOrder?: unknown;
   };
   missionBaseline?: { baselineKind: string; baselineRef: string; baselineCommit: string };
-}): { canonicalIntent: string; intentFingerprint: string; intent: CanonicalDispatchIntentV2 } {
+}): { canonicalIntent: string; intentFingerprint: string; legacyV3IntentFingerprint: string; intent: CanonicalDispatchIntentV4 } {
   const rawCompletionPolicy: CompletionPolicy = input.mission
     ? "reviewer_approval_required"
     : input.completionPolicy ?? "reviewer_approval_required";
-  const effectiveCompletionPolicy: CompletionPolicy = requiresReviewerApproval(rawCompletionPolicy)
-    ? "reviewer_approval_required"
-    : "agent_completion";
-  const effectiveWorkflowMode: "direct" | "kontrol_enforced" | null =
-    input.workflowMode
-    ?? input.mission?.workflowMode
-    ?? (requiresReviewerApproval(effectiveCompletionPolicy) ? "kontrol_enforced" : null);
+  const resolved = normalizeWorkSessionPolicy({
+    completionPolicy: rawCompletionPolicy,
+    workflowMode: input.workflowMode ?? input.mission?.workflowMode
+      ?? (requiresReviewerApproval(rawCompletionPolicy) ? "kontrol_enforced" : undefined),
+  });
+  const effectiveCompletionPolicy: CompletionPolicy = requiresReviewerApproval(resolved.completionPolicy)
+    ? "reviewer_approval_required" : "agent_completion";
+  const effectiveWorkflowMode = resolved.workflowMode;
+  const effectiveReportDepth = resolveReportDepth(input.task, {
+    taskKind: input.taskKind,
+    workflowMode: effectiveWorkflowMode,
+    reportDepth: input.reportDepth,
+  });
 
   const normalizedReview = input.review
     ? {
@@ -125,12 +145,14 @@ export function canonicalIntentFingerprint(input: {
         ? input.review.maxRounds
         : null,
       pinnedTargetId: normalizeOptionalString(input.review.pinnedTargetId),
+      requiredActivationMode: input.review.requiredActivationMode ?? null,
     }
     : null;
   const hasAnyReviewField = Boolean(
     normalizedReview
     && (
       normalizedReview.transport !== null
+      || normalizedReview.enrollmentId !== null
       || normalizedReview.provider !== null
       || normalizedReview.conversationMode !== null
       || normalizedReview.settlementMode !== null
@@ -138,6 +160,7 @@ export function canonicalIntentFingerprint(input: {
       || normalizedReview.expectedConnectorIdentity !== null
       || normalizedReview.maxRounds !== null
       || normalizedReview.pinnedTargetId !== null
+      || normalizedReview.requiredActivationMode !== null
     ),
   );
 
@@ -162,6 +185,10 @@ export function canonicalIntentFingerprint(input: {
       decisionMode: (input.mission.decisionMode === "cloud_guarded"
         ? "webui_guarded"
         : (input.mission.decisionMode ?? "deterministic")) as "deterministic" | "webui_guarded",
+      webuiProvider: normalizeOptionalString(input.mission.webuiProvider),
+      webuiConversationMode: input.mission.webuiConversationMode ?? null,
+      webuiSettlementMode: input.mission.webuiSettlementMode ?? null,
+      pinnedTargetId: normalizeOptionalString(input.mission.pinnedTargetId),
       workflowMode: input.mission.workflowMode ?? null,
       maxWallTimeMinutes: typeof input.mission.maxWallTimeMinutes === "number" && Number.isFinite(input.mission.maxWallTimeMinutes)
         ? input.mission.maxWallTimeMinutes
@@ -173,8 +200,20 @@ export function canonicalIntentFingerprint(input: {
     }
     : null;
 
-  const intent: CanonicalDispatchIntentV2 = {
-    version: 2,
+  const intent: CanonicalDispatchIntentV4 = {
+    version: 4,
+    task: input.task,
+    agentName: normalizeOptionalString(input.agentName),
+    completionPolicy: effectiveCompletionPolicy,
+    workflowMode: effectiveWorkflowMode,
+    taskKind: input.taskKind ?? null,
+    reportDepth: effectiveReportDepth,
+    review: hasAnyReviewField ? normalizedReview : null,
+    mission,
+  };
+
+  const legacyV3Intent = {
+    version: 3 as const,
     task: input.task,
     agentName: normalizeOptionalString(input.agentName),
     completionPolicy: effectiveCompletionPolicy,
@@ -185,12 +224,17 @@ export function canonicalIntentFingerprint(input: {
   };
 
   const canonicalIntent = JSON.stringify(canonicalJsonValue(intent));
+  const legacyV3Canonical = JSON.stringify(canonicalJsonValue(legacyV3Intent));
   return {
     canonicalIntent,
     intentFingerprint: createHash("sha256").update(canonicalIntent).digest("hex"),
+    legacyV3IntentFingerprint: createHash("sha256").update(legacyV3Canonical).digest("hex"),
     intent,
   };
 }
+
+/** Compatibility alias for callers referencing the previous dispatch intent type name. */
+export type CanonicalDispatchIntentV3 = CanonicalDispatchIntentV4;
 
 export interface DurableDispatchInput {
   task: string;
@@ -200,16 +244,15 @@ export interface DurableDispatchInput {
   agentName?: string;
   dispatchIntent?: "optional_assist" | "required_delegate";
   completionPolicy?: CompletionPolicy;
+  disallowAgentCompletion?: boolean;
   workflowMode?: "direct" | "kontrol_enforced";
   taskKind?: "implementation" | "audit";
+  reportDepth?: "brief" | "full";
   review?: DispatchReviewOptions;
   submittedBy?: string;
-  allowNonReviewSessionReuse?: boolean;
   clientMutationId?: string;
   /** Optional explicit qualification workflow kind (K-154-008). */
   qualificationKind?: QualificationKind;
-  /** Optional enrolled federated participant ID to receive this work session (F-001). */
-  participantId?: string;
   mission?: {
     objective: string;
     desiredOutcome?: string;
@@ -226,6 +269,10 @@ export interface DurableDispatchInput {
     autonomyMode?: AutonomyMode;
     approvalMode?: ApprovalMode;
     decisionMode?: SupervisorDecisionMode;
+    webuiProvider?: BeginMissionInput["webuiProvider"];
+    webuiConversationMode?: BeginMissionInput["webuiConversationMode"];
+    webuiSettlementMode?: BeginMissionInput["webuiSettlementMode"];
+    pinnedTargetId?: BeginMissionInput["pinnedTargetId"];
     workflowMode?: "direct" | "kontrol_enforced";
     maxWallTimeMinutes?: number;
     workOrder?: WorkOrderInput;
@@ -243,6 +290,9 @@ export interface DurableDispatchResult {
   participantId?: string;
   assignmentId?: string;
   reviewRouteId?: string;
+  reviewerTransport?: string;
+  reviewInvocationMode?: string;
+  reviewEnrollmentId?: string;
   reviewDeliveryTransport?: "mcp_app" | "native_cdp" | "manual";
   reviewSettlementMode?: "reviewer_only" | "delivery_scoped_client";
   reviewReturnPathPrincipalId?: string;
@@ -258,4 +308,48 @@ export interface DurableDispatchResult {
   reason?: string;
   isError?: boolean;
   text?: string;
+}
+
+
+// Existing authority belongs to the persisted session, not a transport default.
+// The historical webui policy name has the same semantics as reviewer approval.
+export function resolveDispatchPolicy(
+  input: Pick<DurableDispatchInput, "completionPolicy" | "disallowAgentCompletion" | "workflowMode" | "mission">,
+  existing?: Pick<WorkSession, "completionPolicy" | "workflowMode">,
+): { ok: true; completionPolicy: CompletionPolicy; workflowMode?: WorkflowMode } | { ok: false; message: string } {
+  if (input.disallowAgentCompletion && input.completionPolicy === "agent_completion") {
+    return {
+      ok: false,
+      message: "Ordinary delegated coding requires reviewer_approval_required; agent_completion is not permitted on submit_to_coding_agent.",
+    };
+  }
+  if (input.mission?.workflowMode && input.workflowMode && input.mission.workflowMode !== input.workflowMode) {
+    return { ok: false, message: "The top-level workflow mode conflicts with the mission contract." };
+  }
+  const requestedPolicy = input.mission ? "reviewer_approval_required" : input.completionPolicy;
+  const requestedMode = input.workflowMode ?? input.mission?.workflowMode;
+  if (existing) {
+    if (!validWorkSessionPolicy(existing.completionPolicy, existing.workflowMode)) {
+      return { ok: false, message: "Invalid persisted work-session policy; reconcile before dispatch." };
+    }
+    if (input.disallowAgentCompletion && !requiresReviewerApproval(existing.completionPolicy)) {
+      return {
+        ok: false,
+        message: "Ordinary delegated coding requires reviewer_approval_required; cannot dispatch onto an agent_completion work session.",
+      };
+    }
+    if (requestedPolicy !== undefined
+      && requiresReviewerApproval(requestedPolicy) !== requiresReviewerApproval(existing.completionPolicy)) {
+      return { ok: false, message: "The requested completion policy conflicts with the persisted work session." };
+    }
+    if (requestedMode !== undefined && requestedMode !== existing.workflowMode) {
+      return { ok: false, message: "The requested workflow mode conflicts with the persisted work session." };
+    }
+    return { ok: true, completionPolicy: existing.completionPolicy, workflowMode: existing.workflowMode };
+  }
+  const completionPolicy = requestedPolicy ?? "reviewer_approval_required";
+  return { ok: true, ...normalizeWorkSessionPolicy({
+    completionPolicy,
+    workflowMode: requestedMode ?? (requiresReviewerApproval(completionPolicy) ? "kontrol_enforced" : undefined),
+  }) };
 }

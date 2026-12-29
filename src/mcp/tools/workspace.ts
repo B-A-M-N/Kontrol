@@ -90,6 +90,7 @@ export interface WorkspaceToolsDeps {
   readonly connectionContext?: ConnectionContext;
   readonly workSessions?: ReturnType<typeof createWorkSessionManager>;
   readonly trackToolEvent: ToolEnvelope["trackToolEvent"];
+  readonly resolveObservedSource?: ToolEnvelope["resolveObservedSource"];
   readonly prepareForMutation: (workspaceId: string) => Promise<void>;
   readonly processSessions: ProcessSessionManager;
   readonly scheduledExecutionPolicyFor?: (workSessionId: string) => import("../../work-session-action-guard.js").ScheduledExecutionPolicy | undefined;
@@ -208,6 +209,7 @@ export function registerWorkspaceTools(
     connectionContext,
     workSessions,
     trackToolEvent,
+    resolveObservedSource: deps.resolveObservedSource,
     scheduledExecutionPolicyFor,
   })) {
     registeredToolNames.add(name);
@@ -246,6 +248,7 @@ export function registerWorkspaceTools(
     connectionContext,
     workSessions,
     trackToolEvent,
+    resolveObservedSource: deps.resolveObservedSource,
   })) {
     registeredToolNames.add(name);
   }

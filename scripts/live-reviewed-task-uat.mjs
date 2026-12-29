@@ -60,7 +60,7 @@ function prepareFixtureWorkspace() {
   );
   execFileSync("git", ["init", "-q"], { cwd: wsPath });
   execFileSync("git", ["add", "package.json", "math.js", "math.test.js"], { cwd: wsPath });
-  execFileSync("git", ["commit", "-q", "--no-verify", "-m", "initial qualification fixture"], { cwd: wsPath });
+  execFileSync("git", ["-c", "user.name=Kontrol", "-c", "user.email=kontrol@local", "commit", "-q", "--no-verify", "-m", "initial qualification fixture"], { cwd: wsPath });
   return {
     fixture: wsPath,
     cleanup: () => {

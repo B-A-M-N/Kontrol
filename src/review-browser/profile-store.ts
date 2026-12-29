@@ -1,5 +1,5 @@
 import { chmod, lstat, mkdir, realpath } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { and, eq } from "drizzle-orm";
 import type { DatabaseHandle } from "../db/client.js";
 import { reviewBrowserProfiles, reviewBrowserProviderAuth } from "../db/schema.js";
@@ -40,7 +40,15 @@ async function ensurePrivateDirectory(path: string): Promise<void> {
   await mkdir(absolute, { recursive: true, mode: 0o700 });
   const stat = await lstat(absolute);
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Reviewer browser profile paths must be real directories, not symlinks.");
-  if (await realpath(absolute) !== absolute) throw new Error("Reviewer browser profile path resolves through a symlink.");
+  const resolvedReal = await realpath(absolute);
+  const darwinOsTmpPrefix = process.platform === "darwin"
+    && (absolute.startsWith("/var/") || absolute.startsWith("/tmp/"))
+    && resolvedReal === `/private${absolute}`;
+  const win32ShortNameMatch = process.platform === "win32"
+    && resolvedReal.toLowerCase() === join(await realpath(parent), basename(absolute)).toLowerCase();
+  if (resolvedReal !== absolute && !darwinOsTmpPrefix && !win32ShortNameMatch) {
+    throw new Error("Reviewer browser profile path resolves through a symlink.");
+  }
   if (typeof process.getuid === "function" && stat.uid !== process.getuid()) throw new Error("Reviewer browser profile directory belongs to another local user.");
   await chmod(absolute, 0o700);
 }

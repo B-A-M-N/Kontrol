@@ -18,7 +18,7 @@ Call `open_workspace` once per local folder or worktree, then reuse the returned
 
 The structured inspection set is available in every tool mode: `read`, `grep`, `glob`, `ls`, `git_status`, `git_log`, `git_diff`, `git_show`. Prefer these over shell equivalents: they enforce root allowlists, symlink containment, output bounds, and file-version hashes.
 
-- `read` returns content plus the SHA-256 of the complete file bytes, capped at 600 lines. Use `offset`/`nextOffset` for longer files.
+- `read` returns content plus the SHA-256 of the complete file bytes. Repeat the same read with `nextOffset` as `offset`; if `nextColumn` is present also pass it as `column` (a position within an oversized line). Both line and byte budgets apply. Restart paging if the file hash changed; advisory instructions do not count as source lines.
 - `grep`, `glob`, `ls`, and Git output share a bounded text cap and report truncation. Do not assume untruncated output.
 - `git_show` with a `path` returns the file or tree object at `<revision>:<path>`; without a path it returns revision metadata and stats.
 

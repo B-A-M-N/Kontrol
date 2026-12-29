@@ -44,8 +44,10 @@ function writeIndex(path: string, index: UploadIndex): void {
     closeSync(fd);
   }
   renameSync(temporary, path);
-  const dirFd = openSync(dirname(path), "r");
-  try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  if (process.platform !== "win32") {
+    const dirFd = openSync(dirname(path), "r");
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  }
 }
 
 function peerJobDirectory(stateDir: string, jobId: string, attemptId: string): string {
@@ -110,8 +112,10 @@ export function createPeerArtifactStore(stateDir: string): PeerArtifactStore {
           closeSync(fd);
         }
         renameSync(temporary, blobPath);
-        const dirFd = openSync(directory, "r");
-        try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+        if (process.platform !== "win32") {
+          const dirFd = openSync(directory, "r");
+          try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+        }
       }
       Object.defineProperty(index.files, path, { value: { sha256: digest, bytes: bytes.byteLength }, enumerable: true, configurable: true, writable: true });
       writeIndex(indexPath, index);

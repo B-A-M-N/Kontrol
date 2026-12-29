@@ -71,7 +71,7 @@ function writeCandidate(root, buildId, gitSha) {
     const walk = (dir, rel) => {
       for (const entry of readdirSync(dir).sort()) {
         const abs = join(dir, entry);
-        const relative = rel ? `${rel}/${entry}` : entry;
+        const relative = rel ? join(rel, entry) : entry;
         if (relative === "build-meta.json") continue;
         const info = lstatSync(abs);
         if (info.isDirectory()) walk(abs, relative);
@@ -118,7 +118,7 @@ function makeCheckout(name) {
   }
   // package-stage.mjs runs under the shared qualification executor; its lib
   // dependency must travel with the fixture just like the other lib modules.
-  for (const script of ["release-verify.mjs", "release-evidence-contract.mjs", "operational-capability-contract.mjs", "operational-receipt-contract.mjs", "deployment-profiles.mjs", "tool-environment.mjs", "validate-release.mjs", "qualification-process.mjs", "release-retention.mjs", "release-hash-v5.mjs"]) {
+  for (const script of ["release-verify.mjs", "release-evidence-contract.mjs", "operational-capability-contract.mjs", "operational-receipt-contract.mjs", "deployment-profiles.mjs", "tool-environment.mjs", "validate-release.mjs", "qualification-process.mjs", "release-retention.mjs", "release-hash-v5.mjs", "npm-command.mjs", "temp-cleanup.mjs"]) {
     copyFileSync(join(repoRoot, "scripts", "lib", script), join(root, "scripts", "lib", script));
   }
   mkdirSync(join(root, "deploy", "qualification"), { recursive: true });
@@ -421,5 +421,9 @@ writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(rec
   assert.equal(typeof stagedPkg.scripts.prepublishOnly, "string", "checkout manifest carries the refusal hook");
 }
 
-rmSync(tmp, { recursive: true, force: true });
+try {
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+} catch (err) {
+  if (process.platform !== "win32") throw err;
+}
 console.log("release-publish.test.mjs: all assertions passed");

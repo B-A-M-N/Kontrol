@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runQualificationProcess } from "./qualification-process.mjs";
+import { formatRedactedOutputTail, runQualificationProcess } from "./qualification-process.mjs";
 
 const NODE = process.execPath;
 let seq = 0;
@@ -64,8 +64,8 @@ await check("timeout", async () => {
   assert.ok(Date.now() - startedAt < 10_000, "timeout case must stay bounded");
 });
 
-// 4. SIGTERM ignorer escalates to SIGKILL and is reaped.
-await check("escalation", async () => {
+// 4. SIGTERM ignorer escalates to SIGKILL and is reaped (POSIX signal semantics).
+if (process.platform !== "win32") await check("escalation", async () => {
   const receipt = await runQualificationProcess({
     runId: ids(), phaseId: "escalate", command: NODE,
     args: childArgs("process.on('SIGTERM', () => {}); setInterval(() => {}, 50);"),
@@ -77,11 +77,11 @@ await check("escalation", async () => {
   assert.equal(receipt.groupReaped, true);
 });
 
-// 5. Same-group grandchild that ignores SIGTERM is reaped by escalation.
+// 5. Same-group grandchild that ignores SIGTERM is reaped by escalation (POSIX process-group semantics).
 // The parent waits for the grandchild's ready handshake before exiting: a
 // SIGTERM landing during node boot (before the handler installs) would kill
 // it and turn the scenario into a boot race instead of an ignore-TERM case.
-await check("group grandchild", async () => {
+if (process.platform !== "win32") await check("group grandchild", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qp-ready-"));
   const readyFile = join(dir, "ready");
   const script = [
@@ -166,6 +166,36 @@ await check("interrupted", async () => {
   });
   assert.equal(receipt.status, "INTERRUPTED");
   assert.equal(receipt.groupReaped, true);
+});
+
+// 9. CI-2: Failure output tail is exposed, bounded, and scrubbed of credentials.
+await check("failure tail redaction and bounds", async () => {
+  const receipt = await runQualificationProcess({
+    runId: ids(),
+    phaseId: "fail-redacted",
+    command: NODE,
+    args: childArgs([
+      "console.error('AssertionError: expected injected daemon-reload failure');",
+      "console.error('Authorization: Bearer super-secret-bearer-token-123456');",
+      "console.error('KONTROL_TUNNEL_REVIEWER_SECRET=my-very-secret-value-999');",
+      "console.error('leak=sk-1234567890abcdefghijklmnop');",
+      "process.exit(1);",
+    ].join("\n")),
+    deadlineMs: 5_000,
+    graceMs: 500,
+  });
+  assert.equal(receipt.status, "FAILED");
+  const tail = formatRedactedOutputTail(receipt.outputTail, { maxChars: 1024 });
+  assert.match(tail, /AssertionError: expected injected daemon-reload failure/);
+  assert.doesNotMatch(tail, /super-secret-bearer-token-123456/);
+  assert.doesNotMatch(tail, /my-very-secret-value-999/);
+  assert.doesNotMatch(tail, /sk-1234567890abcdefghijklmnop/);
+  assert.match(tail, /\[REDACTED\]/);
+
+  const huge = "x".repeat(5000) + "TAIL_MARKER_123";
+  const bounded = formatRedactedOutputTail(huge, { maxChars: 256 });
+  assert.ok(bounded.length < 400, "formatted output tail must stay bounded");
+  assert.match(bounded, /TAIL_MARKER_123/);
 });
 
 console.log(`qualification-process.test.mjs: ${results.length} scenarios passed (${results.join(", ")})`);

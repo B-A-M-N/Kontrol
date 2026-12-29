@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,13 +13,14 @@ import { createReplyDispatcher, resolveReplyDispatchTarget } from "./reply-dispa
 import type { BridgeConfig } from "./context.js";
 
 const root = await mkdtemp(join(tmpdir(), "kontrol-reply-dispatcher-test-"));
+const workspaceRoot = typeof realpathSync.native === "function" ? realpathSync.native(root) : realpathSync(root);
 const peers: Array<ReturnType<typeof createServer>> = [];
 
 try {
   const db = openDatabase(root);
   db.sqlite
-    .prepare("insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values (?, '/tmp', 'active', 'checkout', 'false', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
-    .run("ws-reply-dispatch");
+    .prepare("insert into workspace_sessions (id, root, status, mode, managed, created_at, last_used_at) values (?, ?, 'active', 'checkout', 'false', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
+    .run("ws-reply-dispatch", workspaceRoot);
   const workSessions = createWorkSessionManager(db);
   const session = workSessions.create({ workspaceSessionId: "ws-reply-dispatch", submittedBy: "tester" });
   const eventStore = createEventStore(db);
@@ -236,7 +238,7 @@ try {
         { type: "session.handoff.state", payload: { transferId: "native-reply-transfer", state: "committed" } },
       ] : [],
     },
-    workspaces: { getWorkspace: () => ({ id: "ws-reply-dispatch", root: "/tmp", mode: "checkout" }) },
+    workspaces: { getWorkspace: () => ({ id: "ws-reply-dispatch", root: workspaceRoot, mode: "checkout" }) },
     adapterSecret: "adapter-test-secret",
   } as unknown as BridgeConfig;
   dispatchOutbox.enqueue({
@@ -299,6 +301,8 @@ try {
     if (!peer.listening) return resolve();
     peer.close(() => resolve());
   })));
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch((err) => {
+    if (process.platform !== "win32") throw err;
+  });
 }
 console.log("bridge/reply-dispatcher.test.ts: all assertions passed");

@@ -411,7 +411,7 @@ async function run(): Promise<void> {
       void subBlockedA; void subBlockedB; void subExpired; void subReconcile; void subCompleted;
     } finally {
       db.close();
-      rmSync(stateDir, { recursive: true, force: true });
+      try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
     }
   }
 
@@ -519,7 +519,7 @@ async function run(): Promise<void> {
       assert.equal((slackRes.outcome as { code?: string }).code, "provider_notification_only");
     } finally {
       db.close();
-      rmSync(stateDir, { recursive: true, force: true });
+      try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
     }
   }
 
@@ -597,7 +597,7 @@ async function run(): Promise<void> {
       assert.match(nullGenStrict.promotionBlocker ?? "", /missing credential generation/);
     } finally {
       db.close();
-      rmSync(stateDir, { recursive: true, force: true });
+      try { rmSync(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
     }
   }
 

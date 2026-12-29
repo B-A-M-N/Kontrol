@@ -1,3 +1,4 @@
+import { TERMINAL_WORK_SESSION_STATUSES, validWorkSessionPolicy, type WorkSession } from "../work-sessions/types.js";
 /**
  * Shared types, constants, error class, and action-class validation for
  * the authoritative Kontrol review workflow.
@@ -38,13 +39,14 @@ export interface InvocationSettlementContext {
 
 export type WorkflowVerdict = "approve" | "changes_requested" | "reject";
 
-export const TERMINAL_STATUSES = new Set([
-  "approved",
-  "rejected",
-  "cancelled",
-  "failed",
-  "failed_protocol",
-]);
+export const TERMINAL_STATUSES = TERMINAL_WORK_SESSION_STATUSES;
+
+export function assertReviewPolicyAtCommit(current: WorkSession | undefined, expected: WorkSession): void {
+  if (!current || !validWorkSessionPolicy(current.completionPolicy, current.workflowMode)
+    || current.completionPolicy !== expected.completionPolicy || current.workflowMode !== expected.workflowMode) {
+    throw new WorkflowError("Work-session policy changed before review mutation.", "conflict", 409);
+  }
+}
 
 export const SUBMITTABLE_STATUSES = new Set([
   "in_progress",
@@ -98,6 +100,14 @@ export type SubmissionTransactionStage =
   | "after_outbox_resolved";
 
 export interface SubmitForReviewInput {
+  /** Internal, validated direct-audit report; committed with its submission. */
+  directAuditReport?: {
+    summary: string; reportSha256: string; coverageSha256: string;
+    expectedStatus: string; expectedReviewEpoch: number; expectedLatestSubmissionId?: string;
+    /** Internal live mutation/read authority, never supplied by public clients. */
+    authorizeSession: () => boolean;
+    authorizeOrigin: (sessionId: string) => boolean;
+  };
   workSessionId: string;
   diff?: string;
   message?: string;
@@ -113,6 +123,12 @@ export interface SubmitForReviewInput {
   snapshotCommit?: string;
   invocationOrigin?: "worker" | "client" | "review_barrier";
   producer?: SubmitForReviewProducerClaim;
+  clientWorkerIdentity?: {
+    harness: string;
+    provider?: string;
+    model: string;
+    agentId?: string;
+  };
   continuationBinding?: SubmissionContinuationBinding;
   /** Internal fault-injection hook for atomic rollback regression tests. */
   onTransactionStage?: (stage: SubmissionTransactionStage) => void;

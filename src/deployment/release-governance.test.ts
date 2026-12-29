@@ -100,7 +100,7 @@ try {
   };
   const launcherPath = installProductionCliLauncher(paths);
   assert.equal(existsSync(launcherPath), true);
-  const resolvedOut = execFileSync(launcherPath, [], {
+  const resolvedOut = execFileSync(process.execPath, [launcherPath], {
     env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true", KONTROL_STATE_DIR: stateDir },
     encoding: "utf8",
   });
@@ -125,7 +125,7 @@ try {
     pid: process.pid,
     processStartTime: "proc:999999999999999",
   }));
-  const reusedPidOut = execFileSync(launcherPath, [], {
+  const reusedPidOut = execFileSync(process.execPath, [launcherPath], {
     env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true", KONTROL_STATE_DIR: stateDir },
     encoding: "utf8",
   });
@@ -142,7 +142,7 @@ try {
         pid: process.pid,
         ...(badToken !== undefined ? { processStartTime: badToken } : {}),
       }));
-      const badTokenOut = execFileSync(launcherPath, [], {
+      const badTokenOut = execFileSync(process.execPath, [launcherPath], {
         env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true", KONTROL_STATE_DIR: stateDir },
         encoding: "utf8",
       });
@@ -159,7 +159,7 @@ try {
     pid: process.pid,
     processStartTime: processStartToken(process.pid),
   }));
-  const matchingPidOut = execFileSync(launcherPath, [], {
+  const matchingPidOut = execFileSync(process.execPath, [launcherPath], {
     env: { ...process.env, KONTROL_CLI_RESOLVE_ONLY: "true", KONTROL_STATE_DIR: stateDir },
     encoding: "utf8",
   });
@@ -1066,6 +1066,24 @@ try {
     assert.equal(postAcceptProviderDrift.allowed, true, "ordinary model/provider change must not block accepted deployment");
     assert.equal(postAcceptProviderDrift.posture, "accepted");
 
+    // Re-accepting before preflight refresh keeps artifact acceptance valid while
+    // surfacing providerConfigState=drifted in the returned projection.
+    const driftedAcceptance = acceptProductionRelease({
+      db: acceptDb,
+      stateDir: acceptState,
+      buildMetaPath: acceptBuildMeta,
+      artifactPath: candidatePath,
+      toolSurfaceVersionOverride: toolSurface,
+      operatorPrincipalId: "operator-human-1",
+      confirmationId: "confirm-accept-drift-check",
+      deploymentId: "dep-accept-1",
+    });
+    assert.equal(driftedAcceptance.ok, true);
+    if (driftedAcceptance.ok) {
+      assert.equal(driftedAcceptance.projection.providerReadiness?.providerConfigState, "drifted");
+      assert.equal(driftedAcceptance.projection.providerReadiness?.providerConfigDrift, true);
+    }
+
     // Optional targeted preflight + acceptance refresh still succeeds without reopening the window.
     writeInferenceEvidence({
       stateDir: acceptState,
@@ -1097,6 +1115,8 @@ try {
     assert.equal(refreshedAcceptance.ok, true);
     if (refreshedAcceptance.ok) {
       assert.equal(refreshedAcceptance.windowTransitioned, true);
+      assert.equal(refreshedAcceptance.projection.providerReadiness?.providerConfigState, "matched");
+      assert.equal(refreshedAcceptance.projection.providerReadiness?.providerConfigDrift, false);
     }
     const postRefreshDispatch = checkQualificationWindowDispatchAdmission({
       stateDir: acceptState,

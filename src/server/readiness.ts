@@ -43,6 +43,8 @@ export type ReadinessCheck = {
     reviewRoundTripReady: boolean;
     reviewRoundTripQualified: boolean;
     reviewRoundTripState?: "qualified" | "ready_unqualified" | "unready";
+    providerConfigState?: "matched" | "drifted" | "unknown";
+    providerConfigDrift?: boolean;
   };
 };
 export interface AgentDispatchabilityEvidence {
@@ -81,6 +83,10 @@ export interface ReadinessDeps {
   }) => boolean;
   webuiQualificationSubjectFingerprint?: () => string | undefined;
   approvalQualificationSubjectFingerprint?: () => string | undefined;
+  inspectProviderConfigReadiness?: () => {
+    providerConfigState: "matched" | "drifted" | "unknown";
+    providerConfigDrift: boolean;
+  } | undefined;
 }
 
 /** Cache protocol probes briefly and coalesce concurrent readiness requests. */
@@ -305,6 +311,7 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
     : approvalUIReady
       ? "ready_unqualified"
       : "unready";
+  const providerReadiness = deps.inspectProviderConfigReadiness?.();
 
   checks.agents = {
     ok: deploymentProfile === "webui_supervised"
@@ -347,6 +354,12 @@ export async function readinessChecks(deps: ReadinessDeps, req: Request, include
       reviewRoundTripReady: Boolean(coreReady && acpConfigured && agentsDispatchable),
       reviewRoundTripQualified: reviewRoundTripQualified,
       reviewRoundTripState: reviewRoundTripQualified ? "qualified" : (reviewRoundTripReady ? "ready_unqualified" : "unready"),
+      ...(providerReadiness
+        ? {
+            providerConfigState: providerReadiness.providerConfigState,
+            providerConfigDrift: providerReadiness.providerConfigDrift,
+          }
+        : {}),
     },
   };
   return checks;
