@@ -679,7 +679,8 @@ try {
   // P1.6: capability claims are scoped to the agent executable generation.
   // Replacing the agent executable mid-process must invalidate stale claims:
   // a v2/load-capable agent followed by a v1-only agent must not leave v2
-  // or loadSession advertised as current capability.
+  // or loadSession advertised as current capability (POSIX #!/bin/sh wrapper).
+  if (process.platform !== "win32") {
   const agentCodePath = join(state, "generation-agent-code.js");
   const agentWrapperPath = join(state, "generation-agent-wrapper.sh");
   // Minimal v1 agent without session-load support. Self-contained (not the
@@ -776,6 +777,7 @@ try {
   } finally {
     generationAdapter.kill("SIGTERM");
     await Promise.race([new Promise((resolve) => generationAdapter.once("exit", resolve)), new Promise((resolve) => setTimeout(resolve, 10_000))]);
+  }
   }
   console.log(`acp-stdio-duplex-integration: task reached child stdin; read-only sandbox ${readOnlySandboxAvailable ? "executed" : "failed closed"}`);
 } finally {
