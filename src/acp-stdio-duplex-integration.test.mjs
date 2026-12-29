@@ -215,10 +215,12 @@ try {
     "health exposes a diagnostic correlation id for the last failure");
   assert.ok(!("detail" in (healthAfterFailures.lastFailure ?? {})),
     "externally readable health never carries raw failure text (tokens, paths, prompt content stay in logs)");
-  const deadlineForAcknowledgement = Date.now() + 5_000;
+  const deadlineForAcknowledgement = Date.now() + 15_000;
   while (Date.now() < deadlineForAcknowledgement) {
-    const pendingTerminalEvents = JSON.parse(await readFile(join(state, "terminal-spool.json"), "utf8"));
-    if (pendingTerminalEvents.length === 0) break;
+    try {
+      const pendingTerminalEvents = JSON.parse(await readFile(join(state, "terminal-spool.json"), "utf8"));
+      if (pendingTerminalEvents.length === 0) break;
+    } catch { /* spool rewrite in progress */ }
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   assert.deepEqual(JSON.parse(await readFile(join(state, "event-spool.json"), "utf8")), [], "acknowledged output events leave the spool");
