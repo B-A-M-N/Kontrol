@@ -498,6 +498,11 @@ async function runAdapterCase(name) {
   }
 }
 
+if (process.platform !== "linux") {
+  console.log("scripts/scheduled-readonly-adapters-e2e.mjs: SKIPPED on non-Linux (Bubblewrap confinement is Linux-only)");
+  process.exit(0);
+}
+
 await runAdapterCase("crush");
 await runAdapterCase("hermes");
 console.log("scripts/scheduled-readonly-adapters-e2e.mjs: passed");

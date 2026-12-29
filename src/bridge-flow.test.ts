@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -58,7 +58,7 @@ const guardedDecisionRun = { id: "guarded-run", workSessionId: "guarded-session"
 assert.equal(evaluateSupervisorMutationAuthority({ run: guardedDecisionRun, session: undefined, actorKind: deliveryClientActor, mutation: "approve" }).allowed, false,
   "delivery-scoped clients inherit webui_guarded phase restrictions instead of owner authority");
 
-const root = await mkdtemp(join(tmpdir(), "kontrol-bridge-flow-"));
+const root = await realpath(await mkdtemp(join(tmpdir(), "kontrol-bridge-flow-")));
 const VERIFY_WS = "ws-verification-test";
 const UNCERTAIN_WS = "ws-uncertain-dispatch-test";
 const verificationWorkspaceRoot = join(root, "verification-workspace");
@@ -2561,9 +2561,10 @@ claimResult = await callReviewer("claim_review_handoff", { handoffId: handoff.id
     assert.notEqual(h1.reviewEpoch + ":" + h1.submissionId, h2.reviewEpoch + ":" + h2.submissionId, "handoffs bind to distinct submissions");
     // The original work session is never replaced by a fresh review.
     assert.equal(workSessions.get(sessionId)!.id, originalSessionId, "loop OFF does not create a new coding work session");
-    await reviewContext.call("claim_review_handoff", { handoffId: h2.id, expectedRevision: h2.revision, reviewThreadId: thread.id });
+    const claim2 = await reviewContext.call("claim_review_handoff", { handoffId: h2.id, expectedRevision: h2.revision, reviewThreadId: thread.id });
+    assert.ok(!claim2.isError, "claim h2 failed: " + JSON.stringify(claim2.content));
     const approved = await reviewContext.call("provide_review_feedback", { sessionId, verdict: "approve", comments: "thread review 2" });
-    assert.ok(!approved.isError, "the persistent authorized reviewer thread returns its verdict to the original work session");
+    assert.ok(!approved.isError, "the persistent authorized reviewer thread returns its verdict to the original work session: " + JSON.stringify(approved.content));
   }
 
   // ── Experiment E: a route change mid-flight supersedes a stale claim ──
