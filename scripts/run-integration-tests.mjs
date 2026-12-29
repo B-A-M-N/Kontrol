@@ -99,7 +99,9 @@ if (!onlyId && entries.length === 0) {
 
 const results = [];
 for (const entry of entries) {
-  const [command, ...args] = entry.command;
+  const [rawCommand, ...rawArgs] = entry.command;
+  const command = rawCommand === "tsx" ? process.execPath : rawCommand;
+  const args = rawCommand === "tsx" ? ["--import", "tsx", ...rawArgs] : rawArgs;
   const receipt = await runQualificationProcess({
     runId,
     phaseId: entry.id,

@@ -25,6 +25,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+if (process.platform === "win32") {
+  console.log("start-all.behavior.test.mjs: SKIPPED on win32 (POSIX bash/tmux/systemd)");
+  process.exit(0);
+}
+
 const realCheckoutRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const harnessRoot = mkdtempSync(join(tmpdir(), "kontrol-launcher-behavior-"));
 // The launcher derives DESKTOP_PWD from its own location and swaps the dist
