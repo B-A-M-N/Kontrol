@@ -263,7 +263,7 @@ function fakeExec(responses: Record<string, FakeResponse>): TailscaleExec & { ca
 
 // --- default exec honors KONTROL_TAILSCALE_BIN (proven via /bin/echo, never
 // a real tailscale spawn) and never rejects ---
-{
+if (process.platform !== "win32") {
   const previous = process.env.KONTROL_TAILSCALE_BIN;
   process.env.KONTROL_TAILSCALE_BIN = "/bin/echo";
   try {
@@ -363,9 +363,11 @@ function fakeExec(responses: Record<string, FakeResponse>): TailscaleExec & { ca
     assert.throws(() => defaultTailscaleExec(["down"]), /read-only/);
     assert.throws(() => defaultTailscaleExec(["serve", "reset"]), /read-only/);
     assert.throws(() => defaultTailscaleExec(["funnel", "reset"]), /read-only/);
-    // Read-only invocations still work (echo resolves a result).
-    const facts = await readTailscaleFacts();
-    assert.equal(facts.cliVersion, "version");
+    // Read-only invocations still work (echo resolves a result on POSIX).
+    if (process.platform !== "win32") {
+      const facts = await readTailscaleFacts();
+      assert.equal(facts.cliVersion, "version");
+    }
   } finally {
     if (previous === undefined) delete process.env.KONTROL_TAILSCALE_BIN;
     else process.env.KONTROL_TAILSCALE_BIN = previous;

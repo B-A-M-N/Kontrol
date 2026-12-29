@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -54,7 +54,8 @@ import { ReviewerInvocationStore } from "./invocation-store.js";
 import { createInvocationSettlementService } from "./settlement-service.js";
 import { createMcpEventsTransport } from "./transports/mcp-events.js";
 
-const tmpRoot = mkdtempSync(join(tmpdir(), "kontrol-kwake-r11-"));
+const rawTmpRoot = mkdtempSync(join(tmpdir(), "kontrol-kwake-r11-"));
+const tmpRoot = typeof realpathSync.native === "function" ? realpathSync.native(rawTmpRoot) : realpathSync(rawTmpRoot);
 
 function initGitRepo(dir: string): void {
   const gitId = resolveTestGitIdentity();
