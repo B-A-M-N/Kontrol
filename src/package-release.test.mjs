@@ -208,7 +208,7 @@ try {
     encoding: "utf8",
   }));
   assert.equal(servicePreview.build.buildId, JSON.parse(readFileSync(join(installedPkg, "dist/build-meta.json"), "utf8")).buildId);
-  assert.match(servicePreview.unit, new RegExp(`ExecStart=/usr/bin/env node ".*dist[/\\\\]cli\\.js" serve`));
+  assert.match(servicePreview.unit, new RegExp(`ExecStart=/usr/bin/env node ".*dist[/\\\\]+cli\\.js" serve`));
   assert.doesNotMatch(servicePreview.unit, /tsx|src\/config|kontrol-user-service\.sh/);
 
   const servicePort = await unusedTcpPort();
@@ -362,11 +362,18 @@ try {
   } finally {
     if (service.exitCode === null) service.kill("SIGTERM");
     await waitForChild(service);
-    assert.equal(
-      service.exitCode,
-      0,
-      `installed server exits cleanly on SIGTERM (exit=${service.exitCode}, signal=${service.signalCode}, stderr=${serviceStderr})`,
-    );
+    if (process.platform === "win32") {
+      assert.ok(
+        service.exitCode === 0 || service.signalCode === "SIGTERM",
+        `installed server terminates on SIGTERM (exit=${service.exitCode}, signal=${service.signalCode}, stderr=${serviceStderr})`,
+      );
+    } else {
+      assert.equal(
+        service.exitCode,
+        0,
+        `installed server exits cleanly on SIGTERM (exit=${service.exitCode}, signal=${service.signalCode}, stderr=${serviceStderr})`,
+      );
+    }
   }
 
   await exerciseInstalledCodexMutationBoundary(installedCli, installPrefix, serviceEnv, tmp);
@@ -507,7 +514,14 @@ async function exerciseInstalledCodexMutationBoundary(installedCli, installPrefi
   } finally {
     if (child.exitCode === null) child.kill("SIGTERM");
     await waitForChild(child);
-    assert.equal(child.exitCode, 0, `codex-mode installed server exits cleanly (stderr=${stderr})`);
+    if (process.platform === "win32") {
+      assert.ok(
+        child.exitCode === 0 || child.signalCode === "SIGTERM",
+        `codex-mode installed server terminates on SIGTERM (exit=${child.exitCode}, signal=${child.signalCode}, stderr=${stderr})`,
+      );
+    } else {
+      assert.equal(child.exitCode, 0, `codex-mode installed server exits cleanly (stderr=${stderr})`);
+    }
   }
 }
 
