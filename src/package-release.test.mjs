@@ -207,7 +207,7 @@ try {
     encoding: "utf8",
   }));
   assert.equal(servicePreview.build.buildId, JSON.parse(readFileSync(join(installedPkg, "dist/build-meta.json"), "utf8")).buildId);
-  assert.match(servicePreview.unit, new RegExp(`ExecStart=/usr/bin/env node ".*dist/cli\\.js" serve`));
+  assert.match(servicePreview.unit, new RegExp(`ExecStart=/usr/bin/env node ".*dist[/\\\\]cli\\.js" serve`));
   assert.doesNotMatch(servicePreview.unit, /tsx|src\/config|kontrol-user-service\.sh/);
 
   const servicePort = await unusedTcpPort();
@@ -440,7 +440,11 @@ try {
 
   console.log("package-release.test.mjs: shipped adapter imports validated");
 } finally {
-  rmSync(tmp, { recursive: true, force: true });
+  try {
+    rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (err) {
+    if (process.platform !== "win32") throw err;
+  }
 }
 
 async function exerciseInstalledCodexMutationBoundary(installedCli, installPrefix, baseEnv, tmpRoot) {

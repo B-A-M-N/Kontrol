@@ -421,5 +421,9 @@ writeFileSync(join(clean.root, "beta-qualification.json"), `${JSON.stringify(rec
   assert.equal(typeof stagedPkg.scripts.prepublishOnly, "string", "checkout manifest carries the refusal hook");
 }
 
-rmSync(tmp, { recursive: true, force: true });
+try {
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+} catch (err) {
+  if (process.platform !== "win32") throw err;
+}
 console.log("release-publish.test.mjs: all assertions passed");
