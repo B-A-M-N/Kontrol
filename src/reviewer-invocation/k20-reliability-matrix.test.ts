@@ -860,5 +860,5 @@ try {
   db.close();
   console.log("k20-reliability-matrix.test.ts: PASS (all 13/13 regression matrix items verified)");
 } finally {
-  rmSync(tmpRoot, { recursive: true, force: true });
+  try { rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
 }

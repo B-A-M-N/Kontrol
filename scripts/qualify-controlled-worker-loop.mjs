@@ -36,7 +36,7 @@ import { createHash, createHmac, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -226,6 +226,7 @@ async function executeWorkerRun(body, remoteRunId) {
 
 let runCounter = 0;
 const dispatches = new Map();
+const activeSessions = new Set();
 const server = createServer(async (req, res) => {
   if (req.method === "GET" && req.url === "/health") {
     res.writeHead(200, { "content-type": "application/json" });
@@ -262,7 +263,8 @@ const server = createServer(async (req, res) => {
     }
     res.writeHead(202, { "content-type": "application/json" });
     res.end(JSON.stringify(responseBody));
-    if (workSessionId) {
+    if (workSessionId && !activeSessions.has(workSessionId)) {
+      activeSessions.add(workSessionId);
       void executeWorkerRun({ ...body, session_id: workSessionId }, remoteRunId);
     }
     return;
@@ -307,7 +309,8 @@ async function main() {
 
   const runId = `r23wrk_${randomUUID().slice(0, 12)}`;
   const harnessRunId = `harness_${runId}`;
-  const tmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
+  const rawTmpRoot = mkdtempSync(join(tmpdir(), `kontrol-${runId}-`));
+  const tmpRoot = typeof realpathSync.native === "function" ? realpathSync.native(rawTmpRoot) : realpathSync(rawTmpRoot);
   const stateDir = join(tmpRoot, "state");
   const repoDir = join(tmpRoot, "workspace");
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -704,7 +707,13 @@ async function main() {
     );
 
     // Wait for Round 2 wake event produced autonomously by the spawned worker consuming the continuation!
-    const evt2 = await waitFor(() => receivedEvents.find((e) => e.payload?.invocationId && e.payload.invocationId !== inv1Id));
+    const evt2 = await waitFor(
+      () => receivedEvents.find((e) => e.payload?.invocationId && e.payload.invocationId !== inv1Id),
+      20_000,
+      50,
+    ).catch((err) => {
+      throw new Error(`${err instanceof Error ? err.message : String(err)} (receivedEvents=${receivedEvents.length}, workerEvents=${JSON.stringify(workerEvents)}, workerStderr=${JSON.stringify(workerStderr.join(""))})`);
+    });
     const inv2Id = evt2.payload?.invocationId;
     const workerDone = await waitFor(() => workerEvents.find((e) => e.event === "worker_loop_done"));
     const featureContent = readFileSync(join(repoDir, "feature.ts"), "utf8");
@@ -864,7 +873,7 @@ async function main() {
     else process.env.KONTROL_QUALIFICATION_PROFILE = prevProfile;
     if (prevLoopback === undefined) delete process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP;
     else process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP = prevLoopback;
-    rmSync(tmpRoot, { recursive: true, force: true });
+    try { rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 }
 

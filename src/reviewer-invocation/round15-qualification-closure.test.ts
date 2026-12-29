@@ -1017,5 +1017,9 @@ try {
   if (prevToolSurf === undefined) delete process.env.KONTROL_TOOL_SURFACE_VERSION;
   else process.env.KONTROL_TOOL_SURFACE_VERSION = prevToolSurf;
   if (mockWorker) await mockWorker.close();
-  rmSync(tmpRoot, { recursive: true, force: true });
+  try {
+    rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (error) {
+    if (process.platform !== "win32") throw error;
+  }
 }

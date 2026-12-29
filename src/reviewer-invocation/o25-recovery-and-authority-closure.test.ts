@@ -122,7 +122,7 @@ function withHarness<T>(fn: (h: {
     }))
     .finally(() => {
       db.close();
-      rmSync(dir, { recursive: true, force: true });
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
     });
 }
 

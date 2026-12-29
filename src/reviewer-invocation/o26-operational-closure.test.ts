@@ -162,7 +162,7 @@ describe("O26 Operational & Residual Recovery Closure", () => {
       assert.equal(resProm.outcome.code, "installation_not_promoted");
     } finally {
       db.close();
-      rmSync(dir, { recursive: true, force: true });
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
     }
   });
 
@@ -287,7 +287,7 @@ describe("O26 Operational & Residual Recovery Closure", () => {
       assert.equal(committedInv.length, 1, "O26-003: submission persists durable reviewer invocation");
     } finally {
       db.close();
-      rmSync(dir, { recursive: true, force: true });
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
     }
   });
 
@@ -455,7 +455,7 @@ describe("O26 Operational & Residual Recovery Closure", () => {
     } finally {
       await adapter.close();
       db.close();
-      rmSync(dir, { recursive: true, force: true });
+      try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
     }
   });
 });

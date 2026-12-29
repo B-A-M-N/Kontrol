@@ -565,7 +565,7 @@ async function main(): Promise<void> {
         /unreadable or corrupted/i,
         "Incomplete deploymentIdentity must fail closed",
       );
-      rmSync(incompleteDir, { recursive: true, force: true });
+      try { rmSync(incompleteDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
 
       // (b) Unreadable sibling scan directory fails closed (non-root)
       if (typeof process.getuid === "function" && process.getuid() !== 0) {
@@ -1061,7 +1061,7 @@ async function main(): Promise<void> {
     else process.env.KONTROL_QUALIFICATION_PROFILE = prevProfile;
     if (prevLoopback === undefined) delete process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP;
     else process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP = prevLoopback;
-    rmSync(root, { recursive: true, force: true });
+    try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 }
 

@@ -754,7 +754,7 @@ async function main() {
 
     console.log("o23-live-crush-closure.test.ts: all 6/6 suites passed");
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch (e) { if (process.platform !== "win32") throw e; }
   }
 }
 
