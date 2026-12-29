@@ -299,6 +299,8 @@ try {
     if (!peer.listening) return resolve();
     peer.close(() => resolve());
   })));
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch((err) => {
+    if (process.platform !== "win32") throw err;
+  });
 }
 console.log("bridge/reply-dispatcher.test.ts: all assertions passed");

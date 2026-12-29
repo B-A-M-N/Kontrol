@@ -3007,5 +3007,7 @@ claimResult = await callReviewer("claim_review_handoff", { handoffId: handoff.id
   supervisorRuns.close();
   approvalRequests.close();
   agentRegistry.close();
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch((err) => {
+    if (process.platform !== "win32") throw err;
+  });
 }

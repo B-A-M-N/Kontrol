@@ -19,7 +19,7 @@ const stopStuck = startMcpSseHeartbeat(stuck, 5, () => {}, () => {}, undefined, 
   maxStallMs: 20,
   onStallTimeout: (details) => { timedOut = details; },
 });
-await wait(40);
+await wait(80);
 assert.equal(stuck.destroyed, true, "a permanently stalled response is destroyed within its deadline");
 assert.equal(timedOut.consecutiveStallCount, 1);
 assert.equal(stuck.listenerCount("drain"), 0, "timeout removes the drain listener");

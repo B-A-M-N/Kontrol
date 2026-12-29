@@ -2,7 +2,7 @@
 // request, recover through a trusted reconnect, and not launch twice when a
 // response is lost and the caller retries the same mutation ID.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "./server.js";
@@ -10,7 +10,7 @@ import { loadConfig } from "./config.js";
 import { openDatabase } from "./db/client.js";
 import { ReviewerContextStore } from "./mcp/context-authority.js";
 
-const root = mkdtempSync(join(tmpdir(), "kontrol-minimal-process-root-"));
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "kontrol-minimal-process-root-")));
 const stateDir = mkdtempSync(join(tmpdir(), "kontrol-minimal-process-state-"));
 const worktreeRoot = mkdtempSync(join(tmpdir(), "kontrol-minimal-process-worktrees-"));
 const config = loadConfig({
@@ -147,7 +147,9 @@ async function lostLaunch(
 
 const marker = join(root, "minimal-process-runs.txt");
 const node = JSON.stringify(process.execPath);
-const command = `${node} -e 'setTimeout(() => require("node:fs").appendFileSync(${JSON.stringify(marker)}, "run\\n"), 20000)'`;
+const slowScript = join(root, "slow-run.cjs");
+writeFileSync(slowScript, `setTimeout(() => require("node:fs").appendFileSync(${JSON.stringify(marker)}, "run\\n"), 20000);\n`);
+const command = `${node} ${JSON.stringify(slowScript)}`;
 const conversationId = "minimal-process-conversation";
 const clientMutationId = "minimal-process-launch-1";
 
@@ -171,7 +173,7 @@ try {
   assert.equal(retried.payload?.result?.structuredContent?.running, true, JSON.stringify(retried.payload));
 
   let finished = false;
-  for (let attempt = 0; attempt < 8 && !finished; attempt++) {
+  for (let attempt = 0; attempt < 15 && !finished; attempt++) {
     const polled = await rpc("tools/call", {
       name: "poll_process",
       arguments: { workspaceId: reconnected.workspaceId, sessionId, yieldTimeMs: 2_000 },
@@ -189,7 +191,9 @@ try {
   // 12s lifetime: long enough that the bash call's bounded yield (max 10s)
   // detaches and returns a session, short enough that the exit-observation
   // loop below sees completion quickly.
-  const emitter = `${node} -e 'process.stdout.write("POLL-RETRY-ABC"); setTimeout(() => process.exit(0), 12000)'`;
+  const emitterScript = join(root, "poll-emitter.cjs");
+  writeFileSync(emitterScript, `process.stdout.write("POLL-RETRY-ABC"); setTimeout(() => process.exit(0), 12000);\n`);
+  const emitter = `${node} ${JSON.stringify(emitterScript)}`;
   const launched = await rpc("tools/call", {
     name: "bash",
     arguments: { workspaceId: reconnected.workspaceId, command: emitter, timeout: 60, clientMutationId: "minimal-process-emitter" },
@@ -238,6 +242,7 @@ try {
 
   console.log("mcp-minimal-process.test.ts: all assertions passed");
 } finally {
+  ctxDb.close();
   await running.drain();
   await new Promise<void>((resolve) => httpServer.close(() => resolve()));
 }

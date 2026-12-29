@@ -901,5 +901,7 @@ try {
   console.log("acp-gateway.test.ts: all assertions passed");
 } finally {
   await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
-  await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true })));
+  await Promise.all(tempDirs.map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch((err) => {
+    if (process.platform !== "win32") throw err;
+  })));
 }
