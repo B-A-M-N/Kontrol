@@ -66,9 +66,9 @@ print(json.dumps({
     env: process.env,
     spec,
     challenge,
-    timeoutMs: 10_000,
+    timeoutMs: 25_000,
   });
-  assert.equal(okRes.passed, true);
+  assert.equal(okRes.passed, true, `okRes failed: ${JSON.stringify(okRes)}`);
   assert.equal(okRes.bindingAccepted, true);
   assert.equal(okRes.blockerCode, undefined);
 

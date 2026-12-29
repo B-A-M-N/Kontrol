@@ -641,6 +641,11 @@ async function runHermes(root) {
   }
 }
 
+if (process.platform !== "linux") {
+  console.log("acp-readonly-adapters.integration: SKIPPED on non-Linux (Bubblewrap confinement is Linux-only)");
+  process.exit(0);
+}
+
 const root = await mkdtemp(join(tmpdir(), "kontrol-readonly-adapters-"));
 try {
   await mkdir(join(root, "crush"), { recursive: true });
