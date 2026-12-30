@@ -38,6 +38,7 @@ import { createContinuationManager } from "./continuation.js";
 import { createReviewWorkflowService } from "./review-workflow.js";
 import { createMissionLedger } from "./mission-ledger.js";
 import { createSupervisorRuns } from "./supervisor-runs.js";
+import { createDispatchOutbox } from "./dispatch-outbox.js";
 import { defaultLiveWaiters } from "./bridge/shared.js";
 import { createParticipantStore } from "./participants/store.js";
 import { createGoalStore } from "./goal-store.js";
@@ -66,6 +67,8 @@ mkdirSync(otherWsRoot, { recursive: true });
 mkdirSync(gitWsRoot, { recursive: true });
 mkdirSync(stateDir, { recursive: true });
 writeFileSync(join(wsRoot, "app.ts"), "export const v = 1;\n");
+writeFileSync(join(wsRoot, "app.test.mjs"), "import test from 'node:test';\ntest('ok', () => {});\n");
+writeFileSync(join(wsRoot, "package.json"), JSON.stringify({ name: "remediation-fixture", scripts: { test: "node --test app.test.mjs" } }) + "\n");
 writeFileSync(join(otherWsRoot, "other.ts"), "export const o = 1;\n");
 writeFileSync(join(gitWsRoot, "service.ts"), "export const answer = 42;\n");
 
@@ -101,6 +104,7 @@ const eventStore = createEventStore(db);
 const continuationManager = createContinuationManager(db);
 const missionLedger = createMissionLedger(db);
 const supervisorRuns = createSupervisorRuns(db);
+const dispatchOutbox = createDispatchOutbox(db);
 const goalStore = createGoalStore(db);
 const reviewWorkflow = createReviewWorkflowService({
   workSessions,
@@ -158,7 +162,7 @@ const executeParticipant = participantStore.get(executeReq.participantId)!;
 async function createProductionActor(
   name: string,
   connectionContext: ConnectionContext,
-  options: { acknowledgeFullCatalog?: boolean } = {},
+  options: { acknowledgeFullCatalog?: boolean; withAckCapability?: boolean } = {},
 ) {
   const server = createMcpServer(
     config,
@@ -169,7 +173,7 @@ async function createProductionActor(
     agentRegistry,
     eventStore,
     continuationManager,
-    undefined,
+    dispatchOutbox,
     undefined,
     undefined,
     undefined,
@@ -188,7 +192,7 @@ async function createProductionActor(
   );
   const client = new Client(
     { name, version: "1.0.0" },
-    options.acknowledgeFullCatalog
+    options.acknowledgeFullCatalog || options.withAckCapability
       ? { capabilities: { extensions: { [TOOL_CATALOG_ACK_CAPABILITY]: { contractVersion: 1 } } } }
       : undefined,
   );
@@ -962,6 +966,562 @@ try {
       reviewCheckpoints.reviewChanges = origReviewChanges;
     }
     void toctouSid;
+  }
+
+  // ── 7. Re-review P1 #1: Mission mutation & supervisor admin endpoints require
+  //       current, host-confirmed catalog admission (never bypassed by direct
+  //       tool-name calls on unacked, rejected, stale, capped, or action-missing
+  //       reviewer connections). Also verifies P3 #6 terminal event attribution.
+  {
+    const revMissionSession = workSessions.create({
+      workspaceSessionId: workspaceId,
+      submittedBy: "native-reviewer-1",
+      principalId: "native-reviewer-1",
+      ownerContextId: "v2:principal:native-reviewer-1",
+      completionPolicy: "reviewer_approval_required",
+    });
+    const revSnap = await reviewCheckpoints.captureCurrentSnapshot!({ workspaceId, root: wsRoot });
+    const revMission = missionLedger.createMission({
+      workSessionId: revMissionSession.id,
+      workspaceSessionId: workspaceId,
+      objective: "Verify every mission mutation enforces host-catalog admission",
+      supervisorInstructions: "SECRET_REREVIEW_SUPERVISOR_INSTRUCTIONS",
+      baselineKind: revSnap.kind,
+      baselineRef: revSnap.ref,
+      completionClaim: "real_world_outcome",
+      outcomeExpectedBehavior: "User sees verified endpoint output",
+      finalVerification: ["npm test"],
+      acceptanceCriteria: [
+        { id: "ac_rr_1", description: "Unit check passes", verificationType: "test", priority: "required", verificationCommand: "npm test" },
+        { id: "ac_rr_2", description: "External outcome confirmed", verificationType: "manual_review", priority: "required" },
+      ],
+    });
+    const revSupCreated = supervisorRuns.create({
+      workSessionId: revMissionSession.id,
+      workspaceSessionId: workspaceId,
+      missionId: revMission.id,
+    });
+    const revSupRun = supervisorRuns.transition({
+      id: revSupCreated.id,
+      expectedStatus: revSupCreated.status,
+      expectedRevision: revSupCreated.revision,
+      nextStatus: "awaiting_human",
+    })!;
+    await reviewWorkflow.submitForReview({
+      workSessionId: revMissionSession.id,
+      diff: "diff --git a/app.ts b/app.ts\n+export const rr = 1;\n",
+      message: "Submission for re-review admission tests",
+      snapshotKind: revSnap.kind,
+      snapshotRef: revSnap.ref,
+    });
+    const revSub = workSessions.getLatestSubmission(revMissionSession.id)!;
+    dispatchOutbox.enqueue({
+      eventType: "supervisor.correction.requested",
+      aggregateId: revSupRun.id,
+      aggregateRevision: revSupRun.revision,
+      payload: { workSessionId: revMissionSession.id },
+    });
+    db.sqlite.prepare("update dispatch_outbox set status = 'dead_lettered' where aggregate_id = ?").run(revSupRun.id);
+
+    const feedbackCountFor = (sid: string) =>
+      (db.sqlite.prepare("select count(*) as c from work_session_feedback where work_session_id = ?").get(sid) as { c: number }).c;
+
+    const snapshotState = () => ({
+      evidenceCount: missionLedger.getPacket(revMissionSession.id)?.evidence.length ?? 0,
+      findingCount: missionLedger.getPacket(revMissionSession.id)?.findings.length ?? 0,
+      feedbackCount: feedbackCountFor(revMissionSession.id),
+      eventCount: eventStore.getEventsForSession(revMissionSession.id).length,
+      supStatus: supervisorRuns.getByWorkSession(revMissionSession.id)!.status,
+      supRev: supervisorRuns.getByWorkSession(revMissionSession.id)!.revision,
+      deadLetterCount: dispatchOutbox.listByAggregate(revSupRun.id).filter((e) => e.status === "dead_lettered").length,
+    });
+    const initialState = snapshotState();
+
+    // (a) Unacknowledged reviewer
+    const unackedRev = await createProductionActor("rr-unacked-rev", {
+      authenticatedRole: "reviewer",
+      authSource: "oauth",
+      authenticatedPrincipalId: "native-reviewer-1",
+      trustedOwnerContextId: "v2:principal:native-reviewer-1",
+      mcpSessionId: "mcp-rr-unacked",
+    }, { withAckCapability: true });
+    actors.push(unackedRev);
+    await unackedRev.client.listTools();
+
+    // (b) Previously accepted reviewer whose subsequent ack was rejected
+    const rejectedAfterAcceptRev = await createProductionActor("rr-rejected-after-accept", {
+      authenticatedRole: "reviewer",
+      authSource: "oauth",
+      authenticatedPrincipalId: "native-reviewer-1",
+      trustedOwnerContextId: "v2:principal:native-reviewer-1",
+      mcpSessionId: "mcp-rr-rejected",
+    }, { acknowledgeFullCatalog: true });
+    actors.push(rejectedAfterAcceptRev);
+    await rejectedAfterAcceptRev.client.notification({
+      method: TOOL_CATALOG_ACK_METHOD,
+      params: {
+        contractVersion: 1,
+        serverVersion: rejectedAfterAcceptRev.client.getServerVersion()!.version,
+        hostCatalogSha256: "0".repeat(64),
+        hostToolCount: 1,
+      },
+    } as never);
+
+    // (c) Reviewer with stale connectionGeneration
+    const staleGenRev = await createProductionActor("rr-stale-gen", {
+      authenticatedRole: "reviewer",
+      authSource: "oauth",
+      authenticatedPrincipalId: "native-reviewer-1",
+      trustedOwnerContextId: "v2:principal:native-reviewer-1",
+      mcpSessionId: "mcp-rr-stale",
+    }, { acknowledgeFullCatalog: true });
+    actors.push(staleGenRev);
+    staleGenRev.connectionContext.hostConfirmedCatalog = {
+      ...staleGenRev.connectionContext.hostConfirmedCatalog!,
+      connectionGeneration: "stale-generation-from-previous-transport",
+    };
+    // Also simulate stale advertised/confirmed mismatch through server closure by
+    // re-sending a version-mismatched ack on another stale actor and testing direct generation mismatch.
+    const staleVersionRev = await createProductionActor("rr-stale-version", {
+      authenticatedRole: "reviewer",
+      authSource: "oauth",
+      authenticatedPrincipalId: "native-reviewer-1",
+      trustedOwnerContextId: "v2:principal:native-reviewer-1",
+      mcpSessionId: "mcp-rr-stale-ver",
+    }, { acknowledgeFullCatalog: true });
+    actors.push(staleVersionRev);
+    await staleVersionRev.client.notification({
+      method: TOOL_CATALOG_ACK_METHOD,
+      params: {
+        contractVersion: 1,
+        serverVersion: "0.0.0-stale-release",
+        hostCatalogSha256: staleVersionRev.connectionContext.serverAdvertisedCatalog!.fingerprint.sha256,
+        hostToolCount: staleVersionRev.connectionContext.serverAdvertisedCatalog!.fingerprint.toolCount,
+      },
+    } as never);
+
+    // (d) Cryptographically verified 55-tool capped host (valid prefix, lacks mission-control surface)
+    const cappedRev = await createProductionActor("rr-capped-host", {
+      authenticatedRole: "reviewer",
+      authSource: "oauth",
+      authenticatedPrincipalId: "native-reviewer-1",
+      trustedOwnerContextId: "v2:principal:native-reviewer-1",
+      mcpSessionId: "mcp-rr-capped",
+    }, { withAckCapability: true });
+    actors.push(cappedRev);
+    const cappedListed = await cappedRev.client.listTools();
+    const cappedPrefix = cappedListed.tools.slice(0, 55);
+    const cappedFp = fingerprintToolCatalog({ tools: cappedPrefix })!;
+    await cappedRev.client.notification({
+      method: TOOL_CATALOG_ACK_METHOD,
+      params: {
+        contractVersion: 1,
+        serverVersion: cappedRev.client.getServerVersion()!.version,
+        hostCatalogSha256: cappedFp.sha256,
+        hostToolCount: cappedFp.toolCount,
+      },
+    } as never);
+    assert.equal(cappedRev.connectionContext.hostConfirmedCatalog?.status, "confirmed_capped_prefix");
+
+    const assertAllMissionMutationsDenied = async (
+      label: string,
+      actor: { client: Client },
+      expectedCodePattern: RegExp,
+    ) => {
+      const calls: Array<{ name: string; args: Record<string, unknown> }> = [
+        {
+          name: "record_mission_outcome_observation",
+          args: {
+            workSessionId: revMissionSession.id,
+            evidenceBasis: "firsthand_external_observation",
+            actualBehavior: "Verified endpoint output",
+            externalEvidence: "Captured screenshot hash",
+            status: "confirmed",
+          },
+        },
+        {
+          name: "run_mission_verification",
+          args: { workSessionId: revMissionSession.id, criterionIds: ["ac_rr_1"] },
+        },
+        {
+          name: "continue_supervised_work",
+          args: {
+            workSessionId: revMissionSession.id,
+            comments: "Unauthorized continuation attempt",
+            workOrder: {
+              objectiveForThisTurn: "Should not persist",
+              requiredFindingIds: [],
+              requiredActions: ["Update app.ts"],
+              requiredVerification: ["node -e 'process.exit(0)'"],
+            },
+          },
+        },
+        {
+          name: "approve_supervised_work",
+          args: { workSessionId: revMissionSession.id, comments: "Unauthorized approval attempt" },
+        },
+        {
+          name: "pause_supervisor_run",
+          args: { workSessionId: revMissionSession.id, expectedRevision: revSupRun.revision },
+        },
+        {
+          name: "resume_supervisor_run",
+          args: { workSessionId: revMissionSession.id, expectedRevision: revSupRun.revision },
+        },
+        {
+          name: "redrive_supervisor_run",
+          args: { workSessionId: revMissionSession.id, expectedRevision: revSupRun.revision },
+        },
+      ];
+      for (const call of calls) {
+        const res = await actor.client.callTool({ name: call.name, arguments: call.args });
+        assert.equal(res.isError, true, `${label}: direct call to ${call.name} MUST be denied`);
+        assert.match(JSON.stringify(res.content), expectedCodePattern,
+          `${label}: ${call.name} must return structured mission admission denial`);
+      }
+      assert.deepEqual(snapshotState(), initialState,
+        `${label}: denied mission/supervisor mutations must produce ZERO state side effects`);
+    };
+
+    await assertAllMissionMutationsDenied("unacked reviewer", unackedRev, /mission_surface_unacknowledged/);
+    await assertAllMissionMutationsDenied("rejected-after-accept reviewer", rejectedAfterAcceptRev, /mission_surface_incomplete/);
+    await assertAllMissionMutationsDenied("stale-version reviewer", staleVersionRev, /mission_surface_incomplete|mission_surface_stale/);
+    await assertAllMissionMutationsDenied("capped 55-tool host", cappedRev, /mission_surface_incomplete/);
+
+    // (e) Optional supervisor controls missing from confirmed catalog -> mission_action_unconfirmed
+    // Craft a real confirmed catalog prefix that includes all mandatory
+    // supervised_mission_control tools but omits pause/resume/redrive.
+    const optionalMissingRev = await createProductionActor("rr-optional-missing", {
+      authenticatedRole: "reviewer",
+      authSource: "oauth",
+      authenticatedPrincipalId: "native-reviewer-1",
+      trustedOwnerContextId: "v2:principal:native-reviewer-1",
+      mcpSessionId: "mcp-rr-optional-missing",
+    }, { withAckCapability: true });
+    actors.push(optionalMissingRev);
+    const fullListedForSlice = await optionalMissingRev.client.listTools();
+    const pauseIdx = fullListedForSlice.tools.findIndex((t) => t.name === "pause_supervisor_run");
+    const approveIdx = fullListedForSlice.tools.findIndex((t) => t.name === "approve_supervised_work");
+    const recordOutcomeIdx = fullListedForSlice.tools.findIndex((t) => t.name === "record_mission_outcome_observation");
+    const missionEndIdx = Math.max(approveIdx, recordOutcomeIdx) + 1;
+    assert.ok(pauseIdx >= missionEndIdx, "pause_supervisor_run registers after mandatory mission-control tools");
+    const prefixWithoutAdmin = fullListedForSlice.tools.slice(0, pauseIdx);
+    const prefixWithoutAdminFp = fingerprintToolCatalog({ tools: prefixWithoutAdmin })!;
+    await optionalMissingRev.client.notification({
+      method: TOOL_CATALOG_ACK_METHOD,
+      params: {
+        contractVersion: 1,
+        serverVersion: optionalMissingRev.client.getServerVersion()!.version,
+        hostCatalogSha256: prefixWithoutAdminFp.sha256,
+        hostToolCount: prefixWithoutAdminFp.toolCount,
+      },
+    } as never);
+    assert.equal(optionalMissingRev.connectionContext.hostConfirmedCatalog?.status, "confirmed_capped_prefix");
+    assert.ok(
+      optionalMissingRev.connectionContext.hostConfirmedCatalog?.qualifiedProfiles.profiles.supervised_mission_control.qualified,
+      "prefix up to pause_supervisor_run qualifies supervised_mission_control without supervisor admin controls",
+    );
+    for (const adminTool of ["pause_supervisor_run", "resume_supervisor_run", "redrive_supervisor_run"]) {
+      const deniedAdmin = await optionalMissingRev.client.callTool({
+        name: adminTool,
+        arguments: { workSessionId: revMissionSession.id, expectedRevision: revSupRun.revision },
+      });
+      assert.equal(deniedAdmin.isError, true, `${adminTool} absent from confirmed catalog MUST be denied`);
+      assert.match(JSON.stringify(deniedAdmin.content), /mission_action_unconfirmed/,
+        `${adminTool} must fail with mission_action_unconfirmed`);
+    }
+    const inspectOptionalCaps = await optionalMissingRev.client.callTool({
+      name: "inspect_supervised_work",
+      arguments: { workSessionId: revMissionSession.id },
+    });
+    assert.notEqual(inspectOptionalCaps.isError, true);
+    const optCaps = (inspectOptionalCaps.structuredContent as { capabilities?: Record<string, unknown> }).capabilities!;
+    assert.equal(optCaps.canVerify, true);
+    assert.equal(optCaps.canContinue, true);
+    assert.equal(optCaps.canApprove, true);
+    assert.equal(optCaps.canPauseSupervisor, false);
+    assert.equal(optCaps.canResumeSupervisor, false);
+    assert.equal(optCaps.canRedriveSupervisor, false);
+    assert.deepEqual(snapshotState(), initialState, "denied optional admin tools must leave state untouched");
+
+    // (f) Full acknowledged reviewer succeeds across mission verification, outcome
+    // observation, pause/resume/redrive, and approval — and BOTH feedback and
+    // terminal events carry matching reviewerOwnerContextId (P3 #6).
+    const fullAckRev = await createProductionActor("rr-full-ack-rev", {
+      authenticatedRole: "reviewer",
+      authSource: "oauth",
+      authenticatedPrincipalId: "native-reviewer-1",
+      trustedOwnerContextId: "v2:principal:native-reviewer-1",
+      mcpSessionId: "mcp-rr-full-ack",
+    }, { acknowledgeFullCatalog: true });
+    actors.push(fullAckRev);
+
+    const redriveOk = await fullAckRev.client.callTool({
+      name: "redrive_supervisor_run",
+      arguments: { workSessionId: revMissionSession.id, expectedRevision: revSupRun.revision },
+    });
+    assert.notEqual(redriveOk.isError, true, `full-ack redrive must succeed: ${JSON.stringify(redriveOk)}`);
+    const afterRedriveRev = supervisorRuns.getByWorkSession(revMissionSession.id)!.revision;
+    const pauseOk = await fullAckRev.client.callTool({
+      name: "pause_supervisor_run",
+      arguments: { workSessionId: revMissionSession.id, expectedRevision: afterRedriveRev },
+    });
+    assert.notEqual(pauseOk.isError, true, `full-ack pause must succeed: ${JSON.stringify(pauseOk)}`);
+    const afterPauseRev = supervisorRuns.getByWorkSession(revMissionSession.id)!.revision;
+    const resumeOk = await fullAckRev.client.callTool({
+      name: "resume_supervisor_run",
+      arguments: { workSessionId: revMissionSession.id, expectedRevision: afterPauseRev },
+    });
+    assert.notEqual(resumeOk.isError, true, `full-ack resume must succeed: ${JSON.stringify(resumeOk)}`);
+
+    const verifyOk = await fullAckRev.client.callTool({
+      name: "run_mission_verification",
+      arguments: { workSessionId: revMissionSession.id, verificationScope: "full", verificationPhase: "final" },
+    });
+    assert.notEqual(verifyOk.isError, true, `full-ack verify must succeed: ${JSON.stringify(verifyOk)}`);
+    missionLedger.recordCompletionReport(revMission.id, {
+      submissionId: revSub.id,
+      snapshotKind: revSnap.kind,
+      snapshotRef: revSnap.ref,
+      status: "passed",
+      results: [{ command: "npm test", status: "passed" }],
+    });
+
+    const outcomeOk = await fullAckRev.client.callTool({
+      name: "record_mission_outcome_observation",
+      arguments: {
+        workSessionId: revMissionSession.id,
+        evidenceBasis: "firsthand_external_observation",
+        actualBehavior: "User sees verified endpoint output",
+        externalEvidence: "Observed directly in live check",
+        status: "confirmed",
+      },
+    });
+    assert.notEqual(outcomeOk.isError, true, `full-ack outcome observation must succeed: ${JSON.stringify(outcomeOk)}`);
+
+    const approveOk = await fullAckRev.client.callTool({
+      name: "approve_supervised_work",
+      arguments: {
+        workSessionId: revMissionSession.id,
+        evidence: [{
+          criterionId: "ac_rr_2",
+          submissionId: revSub.id,
+          reviewEpoch: revSub.reviewEpoch,
+          snapshotKind: revSnap.kind,
+          snapshotRef: revSnap.ref,
+          status: "passed",
+          details: { verifiedBy: "native-reviewer-1" },
+        }],
+        comments: "Verified end-to-end with full confirmed catalog.",
+      },
+    });
+    assert.notEqual(approveOk.isError, true, `full-ack approve must succeed: ${JSON.stringify(approveOk)}`);
+
+    // P3 #6: Verify BOTH review.feedback.provided AND agent.run.approved carry
+    // identical reviewer attribution including reviewerOwnerContextId.
+    const revEvents = eventStore.getEventsForSession(revMissionSession.id);
+    const fbEv = revEvents.find((e) => e.type === "review.feedback.provided");
+    const approvedEv = revEvents.find((e) => e.type === "agent.run.approved");
+    assert.ok(fbEv, "review.feedback.provided event must exist");
+    assert.ok(approvedEv, "agent.run.approved terminal event must exist");
+    for (const field of ["reviewerId", "reviewerPrincipalId", "reviewerOwnerContextId", "actorKind", "invocationOrigin"] as const) {
+      assert.equal(approvedEv!.payload[field], fbEv!.payload[field],
+        `P3 #6: agent.run.approved.${field} must match review.feedback.provided.${field}`);
+    }
+    assert.equal(approvedEv!.payload.reviewerPrincipalId, "native-reviewer-1");
+    assert.equal(approvedEv!.payload.reviewerOwnerContextId, "v2:principal:native-reviewer-1");
+  }
+
+  // ── 8. Re-review P1 #2: Denied/expired/revoked reviewer contexts CANNOT fall
+  //       through requireWorkSessionRead / requireWorkSessionMutation /
+  //       begin_supervised_work / submit_to_coding_agent via matching principal,
+  //       matching ownerContextId, or globalRecoveryCapability: true.
+  {
+    const ctxAuditRes = await scopedReviewer.client.callTool({
+      name: "begin_direct_audit",
+      arguments: { workspaceId, task: "Reviewer context denial target audit", requiredComponents: ["app.ts"] },
+    });
+    assert.notEqual(ctxAuditRes.isError, true);
+    const ctxAuditSid = (ctxAuditRes.structuredContent as { sessionId: string }).sessionId;
+
+    const ctxMissionSession = workSessions.create({
+      workspaceSessionId: workspaceId,
+      submittedBy: "native-reviewer-1",
+      principalId: "native-reviewer-1",
+      ownerContextId: "v2:principal:native-reviewer-1",
+      completionPolicy: "reviewer_approval_required",
+    });
+    const ctxSnap = await reviewCheckpoints.captureCurrentSnapshot!({ workspaceId, root: wsRoot });
+    const ctxMission = missionLedger.createMission({
+      workSessionId: ctxMissionSession.id,
+      workspaceSessionId: workspaceId,
+      objective: "Protect mission from denied reviewer contexts",
+      supervisorInstructions: "TOP_SECRET_DENIED_CONTEXT_SUPERVISOR_INSTRUCTIONS",
+      baselineKind: ctxSnap.kind,
+      baselineRef: ctxSnap.ref,
+      acceptanceCriteria: [
+        { id: "ac_ctx_1", description: "Check passes", verificationType: "manual_review", priority: "required" },
+      ],
+    });
+    const ctxSupCreated = supervisorRuns.create({
+      workSessionId: ctxMissionSession.id,
+      workspaceSessionId: workspaceId,
+      missionId: ctxMission.id,
+    });
+    const ctxSupRun = supervisorRuns.transition({
+      id: ctxSupCreated.id,
+      expectedStatus: ctxSupCreated.status,
+      expectedRevision: ctxSupCreated.revision,
+      nextStatus: "awaiting_human",
+    })!;
+    await reviewWorkflow.submitForReview({
+      workSessionId: ctxMissionSession.id,
+      diff: "diff --git a/app.ts b/app.ts\n+export const ctx = 1;\n",
+      message: "Context denial target submission",
+      snapshotKind: ctxSnap.kind,
+      snapshotRef: ctxSnap.ref,
+    });
+
+    const deniedCases: Array<{ label: string; context: ConnectionContext; expectedCode: RegExp }> = [
+      {
+        label: "invalid reviewer context with matching principal & owner",
+        context: {
+          authenticatedRole: "reviewer",
+          authSource: "oauth",
+          authenticatedPrincipalId: "native-reviewer-1",
+          trustedOwnerContextId: "v2:principal:native-reviewer-1",
+          mcpSessionId: "mcp-ctx-invalid",
+          reviewerContextDenialReason: "review_context_invalid",
+        },
+        expectedCode: /review_context_invalid|Forbidden/,
+      },
+      {
+        label: "expired reviewer context",
+        context: {
+          authenticatedRole: "reviewer",
+          authSource: "oauth",
+          authenticatedPrincipalId: "native-reviewer-1",
+          trustedOwnerContextId: "v2:principal:native-reviewer-1",
+          mcpSessionId: "mcp-ctx-expired",
+          reviewerContextDenialReason: "review_context_expired",
+        },
+        expectedCode: /review_context_expired|Forbidden/,
+      },
+      {
+        label: "revoked reviewer context",
+        context: {
+          authenticatedRole: "reviewer",
+          authSource: "oauth",
+          authenticatedPrincipalId: "native-reviewer-1",
+          trustedOwnerContextId: "v2:principal:native-reviewer-1",
+          mcpSessionId: "mcp-ctx-revoked",
+          reviewerContextDenialReason: "review_context_revoked",
+        },
+        expectedCode: /review_context_revoked|Forbidden/,
+      },
+      {
+        label: "denied context WITH globalRecoveryCapability: true",
+        context: {
+          authenticatedRole: "reviewer",
+          authSource: "tunnel_reviewer",
+          authenticatedPrincipalId: "native-reviewer-1",
+          trustedOwnerContextId: "v2:principal:native-reviewer-1",
+          mcpSessionId: "mcp-ctx-global-denied",
+          globalRecoveryCapability: true,
+          reviewerContextDenialReason: "review_context_revoked",
+        },
+        expectedCode: /review_context_revoked|Forbidden/,
+      },
+    ];
+
+    const beforeCtxEvents = eventStore.getEventsForSession(ctxMissionSession.id).length;
+    const beforeCtxFeedback = (db.sqlite.prepare("select count(*) as c from work_session_feedback where work_session_id = ?").get(ctxMissionSession.id) as { c: number }).c;
+
+    for (const tc of deniedCases) {
+      const deniedActor = await createProductionActor(`denied-${tc.context.mcpSessionId}`, tc.context, {
+        acknowledgeFullCatalog: true,
+      });
+      actors.push(deniedActor);
+
+      const deniedCalls: Array<{ name: string; args: Record<string, unknown> }> = [
+        { name: "get_work_session_snapshot", args: { sessionId: ctxMissionSession.id } },
+        { name: "get_direct_audit_contract", args: { sessionId: ctxAuditSid } },
+        { name: "inspect_supervised_work", args: { workSessionId: ctxMissionSession.id, detail: "full" } },
+        { name: "run_mission_verification", args: { workSessionId: ctxMissionSession.id } },
+        {
+          name: "continue_supervised_work",
+          args: {
+            workSessionId: ctxMissionSession.id,
+            comments: "Must not revive via fallback",
+            workOrder: {
+              objectiveForThisTurn: "Blocked",
+              requiredFindingIds: [],
+              requiredActions: ["Update app.ts"],
+              requiredVerification: ["true"],
+            },
+          },
+        },
+        { name: "approve_supervised_work", args: { workSessionId: ctxMissionSession.id } },
+        { name: "pause_supervisor_run", args: { workSessionId: ctxMissionSession.id, expectedRevision: ctxSupRun.revision } },
+        { name: "resume_supervisor_run", args: { workSessionId: ctxMissionSession.id, expectedRevision: ctxSupRun.revision } },
+        { name: "redrive_supervisor_run", args: { workSessionId: ctxMissionSession.id, expectedRevision: ctxSupRun.revision } },
+        {
+          name: "begin_supervised_work",
+          args: {
+            workspaceSessionId: workspaceId,
+            objective: "Should fail before dispatch",
+            acceptanceCriteria: [{ id: "ac-x", description: "check", verificationType: "manual_review" }],
+          },
+        },
+        {
+          name: "submit_to_coding_agent",
+          args: {
+            workspaceId,
+            task: "Should fail before dispatch",
+            dispatchIntent: "required_delegate",
+          },
+        },
+      ];
+
+      for (const call of deniedCalls) {
+        const res = await deniedActor.client.callTool({ name: call.name, arguments: call.args });
+        assert.equal(res.isError, true, `${tc.label}: ${call.name} MUST be denied`);
+        const serialized = JSON.stringify(res);
+        assert.match(serialized, tc.expectedCode, `${tc.label}: ${call.name} must cite denial reason`);
+        assert.doesNotMatch(serialized, /TOP_SECRET_DENIED_CONTEXT_SUPERVISOR_INSTRUCTIONS/,
+          `${tc.label}: ${call.name} must NEVER leak supervisorInstructions`);
+      }
+    }
+
+    assert.equal(eventStore.getEventsForSession(ctxMissionSession.id).length, beforeCtxEvents,
+      "denied reviewer contexts must produce zero mission events");
+    assert.equal(
+      (db.sqlite.prepare("select count(*) as c from work_session_feedback where work_session_id = ?").get(ctxMissionSession.id) as { c: number }).c,
+      beforeCtxFeedback,
+      "denied reviewer contexts must produce zero feedback records",
+    );
+    assert.equal(supervisorRuns.getByWorkSession(ctxMissionSession.id)!.status, "awaiting_human",
+      "denied reviewer contexts must not alter supervisor run state");
+
+    // Positive controls: valid scoped reviewer and valid global-recovery reviewer retain access
+    const validGlobalRev = await createProductionActor("rr-valid-global-rev", {
+      authenticatedRole: "reviewer",
+      authSource: "tunnel_reviewer",
+      authenticatedPrincipalId: "global-recovery-admin",
+      mcpSessionId: "mcp-valid-global-rev",
+      globalRecoveryCapability: true,
+    }, { acknowledgeFullCatalog: true });
+    actors.push(validGlobalRev);
+    const globalRead = await validGlobalRev.client.callTool({
+      name: "get_work_session_snapshot",
+      arguments: { sessionId: ctxMissionSession.id },
+    });
+    assert.notEqual(globalRead.isError, true, "valid globalRecoveryCapability reviewer must retain work-session read");
+    const scopedRead = await scopedReviewer.client.callTool({
+      name: "get_direct_audit_contract",
+      arguments: { sessionId: ctxAuditSid },
+    });
+    assert.notEqual(scopedRead.isError, true, "valid scoped reviewer must retain direct-audit contract read");
   }
 
   console.log("workflow-audit-remediation.test.ts: all assertions passed");

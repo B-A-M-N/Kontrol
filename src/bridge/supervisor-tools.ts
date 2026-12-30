@@ -18,7 +18,7 @@ import {
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { registerMutationAppTool } from "./app-tool.js";
 import { retryableMutationValidationResult } from "../mutation-receipts.js";
-import { forbidden, isReviewer, requireWorkSessionMutation, workspaceAppModelAndAppMeta } from "./shared.js";
+import { forbidden, isReviewer, requireMissionControlAction, requireWorkSessionMutation, workspaceAppModelAndAppMeta } from "./shared.js";
 import { parseCloudSupervisorDecision } from "../supervisor-model/schema.js";
 import { CLOUD_SUPERVISOR_SYSTEM_INSTRUCTIONS } from "../supervisor-model/packet.js";
 import {
@@ -485,6 +485,8 @@ export function registerSupervisorAdminTools(server: McpServer, config: BridgeCo
       if (autoDenied) return autoDenied;
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
+      const missionActionDenied = requireMissionControlAction(config, "pause_supervisor_run", { requireMissionLedger: false });
+      if (missionActionDenied) return missionActionDenied;
       const current = config.supervisorRuns?.getByWorkSession(workSessionId);
       const paused = current && config.supervisorRuns?.pause(current.id, expectedRevision);
       if (!paused) return { content: [{ type: "text" as const, text: "Supervisor run was not found or changed concurrently." }], isError: true };
@@ -511,6 +513,8 @@ export function registerSupervisorAdminTools(server: McpServer, config: BridgeCo
       if (autoDenied) return autoDenied;
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
+      const missionActionDenied = requireMissionControlAction(config, "resume_supervisor_run", { requireMissionLedger: false });
+      if (missionActionDenied) return missionActionDenied;
       const current = config.supervisorRuns?.getByWorkSession(workSessionId);
       const resumed = current && config.supervisorRuns?.resume(current.id, expectedRevision);
       if (!resumed) return { content: [{ type: "text" as const, text: "Supervisor run was not paused or changed concurrently." }], isError: true };
@@ -538,6 +542,8 @@ export function registerSupervisorAdminTools(server: McpServer, config: BridgeCo
       if (autoDenied) return autoDenied;
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
+      const missionActionDenied = requireMissionControlAction(config, "redrive_supervisor_run", { requireMissionLedger: false });
+      if (missionActionDenied) return missionActionDenied;
       const outbox = config.dispatchOutbox;
       if (!outbox) return { content: [{ type: "text" as const, text: "Dispatch outbox is unavailable." }], isError: true };
       const run = config.supervisorRuns?.getByWorkSession(workSessionId);

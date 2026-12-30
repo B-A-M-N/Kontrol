@@ -184,6 +184,7 @@ export interface BridgeConfig {
   /** Single authoritative per-connection workflow admission evaluator bound by createMcpServer. */
   evaluateWorkflowAdmission?: (
     profile: import("../mcp/tool-catalog-handshake.js").WorkflowProfileId,
+    options?: { requiredToolName?: string; requireMissionLedger?: boolean },
   ) => import("../mcp/tool-catalog-handshake.js").WorkflowAdmissionDecision;
 }
 

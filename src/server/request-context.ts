@@ -138,6 +138,8 @@ export interface McpHttpDeps {
     connectionContext: ConnectionContext,
     onToolCatalogHandshake?: (sessionId: string | undefined, result: {
       status: "accepted" | "rejected";
+      acknowledgementCoverage?: import("../mcp/tool-catalog-handshake.js").ToolCatalogAcknowledgementCoverage;
+      partialQualified?: boolean;
       serverVersion: string;
       captureId?: string;
       serverCatalogSha256?: string;

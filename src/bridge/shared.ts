@@ -213,9 +213,16 @@ export function isReviewer(role?: PrincipalRole): boolean {
  * attached to `connectionContext`. Never silently admits a mission on an
  * unacknowledged, stale, or incomplete host surface.
  */
-export function evaluateMissionControlAdmission(config: BridgeConfig): WorkflowAdmissionDecision {
+export function evaluateMissionControlAdmission(
+  config: BridgeConfig,
+  options: { requiredToolName?: string; requireMissionLedger?: boolean } = {},
+): WorkflowAdmissionDecision {
+  const requireLedger = options.requireMissionLedger !== false;
   if (config.evaluateWorkflowAdmission) {
-    return config.evaluateWorkflowAdmission("supervised_mission_control");
+    return config.evaluateWorkflowAdmission("supervised_mission_control", {
+      ...(options.requiredToolName ? { requiredToolName: options.requiredToolName } : {}),
+      requireMissionLedger: requireLedger,
+    });
   }
   const ctx = config.connectionContext;
   if (ctx) {
@@ -227,11 +234,11 @@ export function evaluateMissionControlAdmission(config: BridgeConfig): WorkflowA
       expectedMcpSessionId: ctx.mcpSessionId,
       expectedServerVersion: config.toolSurfaceVersion,
       requireHostConfirmation: true,
-      prerequisiteAvailable: Boolean(config.missionLedger),
-      prerequisiteMissingLabel: "mission_ledger",
+      ...(options.requiredToolName ? { requiredToolName: options.requiredToolName } : {}),
+      ...(requireLedger ? { prerequisiteAvailable: Boolean(config.missionLedger), prerequisiteMissingLabel: "mission_ledger" } : {}),
     });
   }
-  if (!config.missionLedger) {
+  if (requireLedger && !config.missionLedger) {
     return {
       allowed: false,
       profile: "supervised_mission_control",
@@ -250,6 +257,47 @@ export function evaluateMissionControlAdmission(config: BridgeConfig): WorkflowA
     serverAdvertisedQualified: true,
     hostConfirmedQualified: false,
   };
+}
+
+/**
+ * Single authoritative mission-action host-catalog admission guard shared by
+ * all mission mutation endpoints (`record_mission_outcome_observation`,
+ * `run_mission_verification`, `continue_supervised_work`,
+ * `approve_supervised_work`) and supervisor admin endpoints
+ * (`pause_supervisor_run`, `resume_supervisor_run`, `redrive_supervisor_run`).
+ *
+ * On every real MCP connection (`evaluateWorkflowAdmission` or
+ * `connectionContext` present), requires BOTH:
+ *   1. Current, verified `supervised_mission_control` host-catalog admission; and
+ *   2. Exact presence of `toolName` in the connection's current non-rejected
+ *      `hostConfirmedCatalog.confirmedToolNames` (preventing direct tool-name
+ *      bypass of optional or unconfirmed controls such as pause/resume/redrive).
+ *
+ * Preserves the narrowly scoped no-`connectionContext` unit-test harness path.
+ */
+export function requireMissionControlAction(
+  config: BridgeConfig,
+  toolName: string,
+  options: { requireMissionLedger?: boolean } = {},
+): { content: Array<{ type: "text"; text: string }>; isError: true } | null {
+  const admission = evaluateMissionControlAdmission(config, {
+    ...options,
+    requiredToolName: toolName,
+  });
+  if (!admission.allowed) {
+    const code = admission.errorCode ?? "mission_surface_incomplete";
+    const detail = admission.missingCapabilities.length
+      ? ` Missing capabilities: ${admission.missingCapabilities.join(", ")}.`
+      : "";
+    return {
+      content: [{
+        type: "text" as const,
+        text: `${code}: ${admission.reason ?? "This connection has not confirmed the complete supervised_mission_control surface."}${detail}`,
+      }],
+      isError: true as const,
+    };
+  }
+  return null;
 }
 
 /**
@@ -784,6 +832,13 @@ export function requireWorkerDeliveryBinding(config: BridgeConfig, sessionId: st
 }
 
 export function requireWorkSessionMutation(config: BridgeConfig, sessionId: string) {
+  // P1: A denied/invalid/expired/revoked reviewer context on a real MCP
+  // connection must NEVER regain mutation authority via globalRecoveryCapability,
+  // matching owner context, durable-principal recovery, or any fallback.
+  if (isReviewer(config.principalRole) && config.connectionContext) {
+    const reviewerDenied = reviewerAuthorityDenial(config);
+    if (reviewerDenied) return reviewerDenied;
+  }
   // Mutations must not inherit the durable-principal read-recovery branch:
   // result visibility is broader than the authority to resume, approve,
   // cancel, or otherwise modify a work session.
@@ -859,6 +914,9 @@ function canMutateWorkSession(config: BridgeConfig, sessionId: string): boolean 
     });
     return decision.allowed;
   }
+  if (isReviewer(config.principalRole) && ctx) {
+    if (reviewerAuthorityDenial(config)) return false;
+  }
   const session = config.workSessions.get(sessionId);
   if (config.connectionContext?.globalRecoveryCapability === true && isReviewer(config.principalRole)) {
     return true;
@@ -890,6 +948,13 @@ export function requireWorkSessionRead(config: BridgeConfig, sessionId: string) 
   const ctx = config.connectionContext;
   if (ctx?.authenticatedParticipant || ctx?.participantAuthError) {
     return requireParticipantOperation(config, "inspect_submission", { workSessionId: sessionId });
+  }
+  // P1: Enforce canonical reviewer-context denial on real MCP connections
+  // BEFORE globalRecoveryCapability, durable-principal recovery, or owner
+  // matching so an invalid/expired/revoked reviewer context can never revive.
+  if (isReviewer(config.principalRole) && ctx) {
+    const reviewerDenied = reviewerAuthorityDenial(config);
+    if (reviewerDenied) return reviewerDenied;
   }
   if (config.connectionContext?.globalRecoveryCapability === true && isReviewer(config.principalRole)) {
     return null;

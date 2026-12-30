@@ -11,7 +11,7 @@ import type { BridgeConfig } from "./context.js";
 import { dispatchToRegisteredAgent } from "./dispatch-service.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { supervisedMissionOptionsSchema, workOrderSchema } from "./context.js";
-import { evaluateMissionControlAdmission, forbidden, isReviewer, resolveDelegationContext, workspaceAppModelAndAppMeta } from "./shared.js";
+import { evaluateMissionControlAdmission, forbidden, isReviewer, resolveDelegationContext, reviewerAuthorityDenial, workspaceAppModelAndAppMeta } from "./shared.js";
 import { QUALIFICATION_KINDS } from "../qualification/runtime-receipts.js";
 import { z } from "zod/v4";
 
@@ -49,7 +49,7 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
         missionContract: supervisedMissionOptionsSchema.extend({
           objective: z.string(),
           workOrder: workOrderSchema.optional(),
-        }).optional().describe("Optional durable mission contract. When present, WebUI approval is mission-gated rather than only snapshot-gated."),
+        }).optional().describe("Optional durable mission contract. When present, reviewer approval is mission-gated rather than only snapshot-gated."),
         clientMutationId: z.string().min(1).max(200).optional(),
         qualificationKind: z.enum([...QUALIFICATION_KINDS] as [typeof QUALIFICATION_KINDS[number], ...typeof QUALIFICATION_KINDS[number][]]).optional().describe("Optional required qualification workflow kind when dispatching inside an active qualification window."),
       },
@@ -83,6 +83,10 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
     async ({ task, dispatchIntent = "optional_assist", workspaceId, workspaceSessionId, workSessionId, sessionId, agentName, completionPolicy, workflowMode, taskKind, reportDepth, review, missionContract, clientMutationId, qualificationKind }) => {
       if (!isReviewer(config.principalRole)) {
         return forbidden(config.principalRole, "submit_to_coding_agent");
+      }
+      if (config.connectionContext) {
+        const reviewerDenied = reviewerAuthorityDenial(config);
+        if (reviewerDenied) return reviewerDenied;
       }
       if ((completionPolicy as string | undefined) === "agent_completion") {
         return {

@@ -434,42 +434,51 @@ try {
 
   const workerServer = fakeServer();
   registerBridgeTools(workerServer as any, { ...config, principalRole: "worker" });
+  const makeConfirmedMissionCatalog = (connectionGeneration: string, mcpSessionId?: string) => {
+    const advertised = buildServerAdvertisedCatalog({
+      serverVersion: "test-bridge-flow",
+      connectionGeneration,
+      ...(mcpSessionId ? { mcpSessionId } : {}),
+      descriptor: {
+        tools: [...new Set([
+          ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.ordinary_coding_review,
+          ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.supervised_mission_control,
+          ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.direct_audit,
+          "pause_supervisor_run",
+          "resume_supervisor_run",
+          "redrive_supervisor_run",
+        ])].map((name) => ({ name })),
+      },
+    })!;
+    const confirmed = evaluateToolCatalogAcknowledgement({
+      advertised,
+      received: {
+        serverVersion: "test-bridge-flow",
+        hostCatalogSha256: advertised.fingerprint.sha256,
+        hostToolCount: advertised.fingerprint.toolCount,
+      },
+      authoritativeServerVersion: "test-bridge-flow",
+      clientSupportsExtension: true,
+      connectionGeneration,
+      ...(mcpSessionId ? { mcpSessionId } : {}),
+    }).hostConfirmedCatalog!;
+    return { connectionGeneration, serverAdvertisedCatalog: advertised, hostConfirmedCatalog: confirmed };
+  };
+
   const reviewerServer = fakeServer();
   registerBridgeTools(reviewerServer as any, {
     ...config,
+    toolSurfaceVersion: "test-bridge-flow",
     principalRole: "reviewer",
     connectionContext: {
       authenticatedPrincipalId: "test-reviewer",
       transportSessionId: "mcp-reviewer-main",
       mcpSessionId: "mcp-reviewer-main",
       globalRecoveryCapability: true,
+      ...makeConfirmedMissionCatalog("gen-reviewer-main", "mcp-reviewer-main"),
     },
   });
   const reviewerOpenAIServer = fakeServer();
-  const openaiMissionAdvertised = buildServerAdvertisedCatalog({
-    serverVersion: "test-bridge-flow",
-    connectionGeneration: "gen-reviewer-openai",
-    mcpSessionId: "mcp-reviewer-openai",
-    descriptor: {
-      tools: [...new Set([
-        ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.ordinary_coding_review,
-        ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.supervised_mission_control,
-        ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.direct_audit,
-      ])].map((name) => ({ name })),
-    },
-  })!;
-  const openaiMissionConfirmed = evaluateToolCatalogAcknowledgement({
-    advertised: openaiMissionAdvertised,
-    received: {
-      serverVersion: "test-bridge-flow",
-      hostCatalogSha256: openaiMissionAdvertised.fingerprint.sha256,
-      hostToolCount: openaiMissionAdvertised.fingerprint.toolCount,
-    },
-    authoritativeServerVersion: "test-bridge-flow",
-    clientSupportsExtension: true,
-    connectionGeneration: "gen-reviewer-openai",
-    mcpSessionId: "mcp-reviewer-openai",
-  }).hostConfirmedCatalog!;
   registerBridgeTools(reviewerOpenAIServer as any, {
     ...config,
     toolSurfaceVersion: "test-bridge-flow",
@@ -479,15 +488,31 @@ try {
       transportSessionId: "mcp-reviewer-openai",
       mcpSessionId: "mcp-reviewer-openai",
       clientPlatformHint: "ChatGPT OpenAI",
-      connectionGeneration: "gen-reviewer-openai",
-      serverAdvertisedCatalog: openaiMissionAdvertised,
-      hostConfirmedCatalog: openaiMissionConfirmed,
+      ...makeConfirmedMissionCatalog("gen-reviewer-openai", "mcp-reviewer-openai"),
     },
   });
   const reviewerOwnerAServer = fakeServer();
-  registerBridgeTools(reviewerOwnerAServer as any, { ...config, principalRole: "reviewer", connectionContext: { authenticatedPrincipalId: "owner-a", trustedOwnerContextId: "v2:context:owner-a" } });
+  registerBridgeTools(reviewerOwnerAServer as any, {
+    ...config,
+    toolSurfaceVersion: "test-bridge-flow",
+    principalRole: "reviewer",
+    connectionContext: {
+      authenticatedPrincipalId: "owner-a",
+      trustedOwnerContextId: "v2:context:owner-a",
+      ...makeConfirmedMissionCatalog("gen-owner-a"),
+    },
+  });
   const reviewerOwnerBServer = fakeServer();
-  registerBridgeTools(reviewerOwnerBServer as any, { ...config, principalRole: "reviewer", connectionContext: { authenticatedPrincipalId: "owner-b", trustedOwnerContextId: "v2:context:owner-b" } });
+  registerBridgeTools(reviewerOwnerBServer as any, {
+    ...config,
+    toolSurfaceVersion: "test-bridge-flow",
+    principalRole: "reviewer",
+    connectionContext: {
+      authenticatedPrincipalId: "owner-b",
+      trustedOwnerContextId: "v2:context:owner-b",
+      ...makeConfirmedMissionCatalog("gen-owner-b"),
+    },
+  });
   const reviewerTransportAServer = fakeServer();
   registerBridgeTools(reviewerTransportAServer as any, { ...config, principalRole: "reviewer", connectionContext: { transportSessionId: "transport-a", mcpSessionId: "transport-a" } });
   const reviewerTransportBServer = fakeServer();

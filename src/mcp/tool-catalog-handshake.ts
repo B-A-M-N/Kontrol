@@ -21,9 +21,21 @@ export type ToolCatalogHandshakeRejectionReason =
   | "tools_list_not_observed"
   | "client_capability_missing"
   | "server_version_mismatch"
+  | "capture_id_mismatch"
   | "host_catalog_fingerprint_mismatch"
   | "host_catalog_tool_count_mismatch"
   | "workflow_profile_incomplete";
+
+/**
+ * Separates protocol-level catalog coverage from exact full-catalog match:
+ * - `full_confirmed`: host cryptographically confirmed the complete server catalog.
+ * - `capped_prefix_confirmed`: host cryptographically confirmed an exact registration-order prefix (valid for workflows whose requirements fit in that prefix, never for full-surface missions).
+ * - `invalid_or_stale`: missing tools/list, unsupported extension, version/hash/captureId mismatch, or unverified tool count.
+ */
+export type ToolCatalogAcknowledgementCoverage =
+  | "full_confirmed"
+  | "capped_prefix_confirmed"
+  | "invalid_or_stale";
 
 export type WorkflowProfileId =
   | "ordinary_coding_review"
@@ -75,6 +87,7 @@ export interface HostConfirmedCatalog {
   readonly serverVersion: string;
   readonly connectionGeneration: string;
   readonly mcpSessionId?: string;
+  readonly captureId?: string;
   readonly hostCatalogSha256: string;
   readonly hostToolCount: number;
   readonly confirmedToolNames: readonly string[];
@@ -87,7 +100,8 @@ export type WorkflowAdmissionErrorCode =
   | "mission_surface_unacknowledged"
   | "mission_surface_incomplete"
   | "mission_surface_stale"
-  | "mission_surface_unavailable";
+  | "mission_surface_unavailable"
+  | "mission_action_unconfirmed";
 
 export interface WorkflowAdmissionDecision {
   readonly allowed: boolean;
@@ -128,16 +142,19 @@ export function buildServerAdvertisedCatalog(input: {
 export function evaluateToolCatalogAcknowledgement(input: {
   expected?: ToolCatalogFingerprint;
   advertised?: ServerAdvertisedCatalog;
-  received: Pick<ToolCatalogAcceptedNotification["params"], "serverVersion" | "hostCatalogSha256" | "hostToolCount">;
+  received: Pick<ToolCatalogAcceptedNotification["params"], "serverVersion" | "hostCatalogSha256" | "hostToolCount" | "captureId">;
   authoritativeServerVersion: string;
   clientSupportsExtension: boolean;
   observedToolNames?: readonly string[];
   requiredProfiles?: readonly WorkflowProfileId[];
   connectionGeneration?: string;
   mcpSessionId?: string;
+  expectedCaptureId?: string;
   confirmedAt?: string;
 }): {
   status: "accepted" | "rejected";
+  acknowledgementCoverage: ToolCatalogAcknowledgementCoverage;
+  partialQualified: boolean;
   reason?: ToolCatalogHandshakeRejectionReason;
   workflowQualification?: CatalogWorkflowQualification;
   hostConfirmedCatalog?: HostConfirmedCatalog;
@@ -149,6 +166,9 @@ export function evaluateToolCatalogAcknowledgement(input: {
   const confirmedAt = input.confirmedAt ?? new Date().toISOString();
   const generation = input.advertised?.connectionGeneration ?? input.connectionGeneration ?? "unbounded";
   const mcpSessionId = input.advertised?.mcpSessionId ?? input.mcpSessionId;
+  const normalizedCaptureId = typeof received.captureId === "string" && received.captureId.trim()
+    ? received.captureId.trim()
+    : undefined;
 
   const makeRejected = (
     reason: ToolCatalogHandshakeRejectionReason,
@@ -158,12 +178,21 @@ export function evaluateToolCatalogAcknowledgement(input: {
     const workflowQualification = observedNames !== undefined
       ? qualifyCatalogWorkflowProfiles(confirmedToolNames)
       : undefined;
+    const acknowledgementCoverage: ToolCatalogAcknowledgementCoverage =
+      confirmedStatus === "confirmed_full"
+        ? "full_confirmed"
+        : confirmedStatus === "confirmed_capped_prefix"
+          ? "capped_prefix_confirmed"
+          : "invalid_or_stale";
+    const partialQualified = confirmedStatus === "confirmed_capped_prefix"
+      && Boolean(workflowQualification && workflowQualification.qualifiedProfiles.length > 0);
     const hostConfirmedCatalog: HostConfirmedCatalog | undefined = workflowQualification
       ? {
           status: confirmedStatus,
           serverVersion: received.serverVersion,
           connectionGeneration: generation,
           ...(mcpSessionId ? { mcpSessionId } : {}),
+          ...(normalizedCaptureId ? { captureId: normalizedCaptureId } : {}),
           hostCatalogSha256: received.hostCatalogSha256,
           hostToolCount: received.hostToolCount,
           confirmedToolNames,
@@ -174,6 +203,8 @@ export function evaluateToolCatalogAcknowledgement(input: {
       : undefined;
     return {
       status: "rejected" as const,
+      acknowledgementCoverage,
+      partialQualified,
       reason,
       ...(workflowQualification ? { workflowQualification } : {}),
       ...(hostConfirmedCatalog ? { hostConfirmedCatalog } : {}),
@@ -183,6 +214,9 @@ export function evaluateToolCatalogAcknowledgement(input: {
   if (!expected) return makeRejected("tools_list_not_observed");
   if (!input.clientSupportsExtension) return makeRejected("client_capability_missing");
   if (received.serverVersion !== input.authoritativeServerVersion) return makeRejected("server_version_mismatch");
+  if (input.expectedCaptureId && normalizedCaptureId !== input.expectedCaptureId) {
+    return makeRejected("capture_id_mismatch");
+  }
 
   // Exact full-catalog confirmation.
   if (received.hostCatalogSha256 === expected.sha256 && received.hostToolCount === expected.toolCount) {
@@ -204,6 +238,7 @@ export function evaluateToolCatalogAcknowledgement(input: {
           serverVersion: input.authoritativeServerVersion,
           connectionGeneration: generation,
           ...(mcpSessionId ? { mcpSessionId } : {}),
+          ...(normalizedCaptureId ? { captureId: normalizedCaptureId } : {}),
           hostCatalogSha256: received.hostCatalogSha256,
           hostToolCount: received.hostToolCount,
           confirmedToolNames: fullNames,
@@ -213,6 +248,8 @@ export function evaluateToolCatalogAcknowledgement(input: {
       : undefined;
     return {
       status: "accepted",
+      acknowledgementCoverage: "full_confirmed",
+      partialQualified: false,
       ...(workflowQualification ? { workflowQualification } : {}),
       ...(hostConfirmedCatalog ? { hostConfirmedCatalog } : {}),
     };
@@ -255,6 +292,7 @@ export function evaluateWorkflowAdmission(input: {
   expectedMcpSessionId?: string;
   expectedServerVersion?: string;
   requireHostConfirmation: boolean;
+  requiredToolName?: string;
   prerequisiteAvailable?: boolean;
   prerequisiteMissingLabel?: string;
 }): WorkflowAdmissionDecision {
@@ -416,6 +454,18 @@ export function evaluateWorkflowAdmission(input: {
     };
   }
 
+  if (input.requiredToolName && !confirmed.confirmedToolNames.includes(input.requiredToolName)) {
+    return {
+      allowed: false,
+      profile,
+      errorCode: "mission_action_unconfirmed",
+      reason: `Tool "${input.requiredToolName}" is not present in this connection's current host-confirmed catalog (generation=${confirmed.connectionGeneration}). Re-list and acknowledge a catalog containing "${input.requiredToolName}" before invoking it.`,
+      missingCapabilities: [input.requiredToolName],
+      serverAdvertisedQualified: true,
+      hostConfirmedQualified: false,
+    };
+  }
+
   return {
     allowed: true,
     profile,
@@ -464,7 +514,14 @@ export const ToolCatalogAcceptedNotificationSchema = z.object({
   params: z.object({
     contractVersion: z.literal(1),
     serverVersion: z.string().min(1).max(256),
-    captureId: z.string().min(1).max(256).optional(),
+    captureId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(256)
+      .regex(/^[A-Za-z0-9._:-]+$/)
+      .optional()
+      .describe("Optional qualification-evidence capture correlation ID bound to the confirmed catalog and persisted by the qualification evidence store."),
     hostCatalogSha256: z.string().regex(/^[a-f0-9]{64}$/),
     hostToolCount: z.number().int().nonnegative(),
   }),
@@ -609,10 +666,31 @@ export const WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS: Readonly<Record<WorkflowP
   ]),
 });
 
+function formatCapabilityRequirement(req: CapabilityRequirement): string {
+  return req.kind === "tool" ? req.name : `${req.label}: missing (${req.tools.join(" | ")})`;
+}
+
 function formatMissingRequirements(requirements: readonly CapabilityRequirement[]): string[] {
-  return requirements.map((req) =>
-    req.kind === "tool" ? req.name : `${req.label}(${req.tools.join("|")})`,
-  );
+  return requirements.map(formatCapabilityRequirement);
+}
+
+function evaluateCapabilityRequirements(
+  requirements: readonly CapabilityRequirement[],
+  observedToolNames: Iterable<string>,
+): { qualified: boolean; missingCapabilities: string[] } {
+  const hostSet = new Set(observedToolNames);
+  const missingCapabilities: string[] = [];
+  for (const req of requirements) {
+    if (req.kind === "tool") {
+      if (!hostSet.has(req.name)) missingCapabilities.push(req.name);
+    } else if (!req.tools.some((tool) => hostSet.has(tool))) {
+      missingCapabilities.push(formatCapabilityRequirement(req));
+    }
+  }
+  return {
+    qualified: missingCapabilities.length === 0,
+    missingCapabilities,
+  };
 }
 
 /** Flat required-action projection for profiles whose requirements are concrete tool names. */
@@ -651,18 +729,10 @@ export function qualifyCatalogWorkflowProfiles(
   const qualifiedProfiles: WorkflowProfileId[] = [];
   const profileResults = {} as Record<WorkflowProfileId, WorkflowProfileQualification>;
   for (const profile of profiles) {
-    const requirements = WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS[profile];
-    const missingActions: string[] = [];
-    for (const req of requirements) {
-      if (req.kind === "tool") {
-        if (!hostSet.has(req.name)) missingActions.push(req.name);
-      } else {
-        if (!req.tools.some((tool) => hostSet.has(tool))) {
-          missingActions.push(`${req.label}(${req.tools.join("|")})`);
-        }
-      }
-    }
-    const qualified = missingActions.length === 0;
+    const { qualified, missingCapabilities: missingActions } = evaluateCapabilityRequirements(
+      WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS[profile],
+      hostSet,
+    );
     if (qualified) qualifiedProfiles.push(profile);
     profileResults[profile] = { profile, qualified, missingActions };
   }
@@ -725,9 +795,55 @@ export const REQUIRED_REVIEWER_WORKFLOW_ACTIONS = Object.freeze([
 export const REQUIRED_WORKER_WORKFLOW_ACTIONS = WORKFLOW_PROFILE_REQUIRED_ACTIONS.worker_execution;
 
 /**
- * Resolve the authoritative required-action manifest for a given connection
- * role so production qualification consumes the role-specific declarations
- * rather than leaving them as test-only constants.
+ * Authoritative structured capability requirements for a connection role,
+ * preserving `any_of` tool-mode alternatives (such as `edit | apply_patch`,
+ * `write | apply_patch`, and `bash | exec_command` for workers) so operational
+ * diagnostics never disagree with `qualifyCatalogWorkflowProfiles`.
+ */
+export function roleCapabilityRequirements(
+  role?: "worker" | "reviewer" | "client" | "peer",
+  options: { includeMissionControl?: boolean } = {},
+): readonly CapabilityRequirement[] {
+  if (role === "worker") return WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS.worker_execution;
+  if (role === "peer") return WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS.peer_workspace;
+  if (role === "reviewer" || role === "client") {
+    const names = options.includeMissionControl === false
+      ? Array.from(new Set([
+          ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.ordinary_coding_review,
+          ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.direct_audit,
+        ]))
+      : REQUIRED_REVIEWER_WORKFLOW_ACTIONS;
+    return Object.freeze(names.map(reqTool));
+  }
+  return Object.freeze(REQUIRED_ACP_WORKFLOW_ACTIONS.map(reqTool));
+}
+
+export interface RoleCatalogCapabilityEvaluation {
+  readonly qualified: boolean;
+  readonly missingCapabilities: readonly string[];
+  readonly requirements: readonly CapabilityRequirement[];
+}
+
+export function evaluateRoleCatalogCapabilities(
+  role: "worker" | "reviewer" | "client" | "peer" | undefined,
+  observedToolNames: Iterable<string>,
+  options: { includeMissionControl?: boolean } = {},
+): RoleCatalogCapabilityEvaluation {
+  const requirements = roleCapabilityRequirements(role, options);
+  const result = evaluateCapabilityRequirements(requirements, observedToolNames);
+  return {
+    qualified: result.qualified,
+    missingCapabilities: result.missingCapabilities,
+    requirements,
+  };
+}
+
+/**
+ * Resolve the authoritative literal required-action list for a given connection
+ * role. For roles with mutually exclusive tool-mode alternatives (notably
+ * `worker`), callers computing qualification or missing-action diagnostics MUST
+ * use `evaluateRoleCatalogCapabilities` / `roleCapabilityRequirements` so
+ * `any_of` groups are preserved.
  */
 export function requiredWorkflowActionsForRole(
   role?: "worker" | "reviewer" | "client" | "peer",

@@ -40,15 +40,16 @@ import type { DatabaseHandle } from "../db/client.js";
 import { installCachedToolList, installToolListFilter, observeToolListDescriptors, toolListDescriptorCacheKey } from "../mcp-tool-list-cache.js";
 import {
   buildServerAdvertisedCatalog,
+  evaluateRoleCatalogCapabilities,
   evaluateToolCatalogAcknowledgement,
   evaluateWorkflowAdmission,
   fingerprintToolCatalog,
-  requiredWorkflowActionsForRole,
   TOOL_CATALOG_ACK_METHOD,
   TOOL_CATALOG_ACK_CAPABILITY,
   ToolCatalogAcceptedNotificationSchema,
   type HostConfirmedCatalog,
   type ServerAdvertisedCatalog,
+  type ToolCatalogAcknowledgementCoverage,
   type ToolCatalogFingerprint,
   type WorkflowProfileId,
 } from "./tool-catalog-handshake.js";
@@ -273,6 +274,8 @@ export function createMcpServer(
   reviewRoutes?: import("../review-handoff/route-store.js").ReviewRouteStore,
   onToolCatalogHandshake?: (sessionId: string | undefined, result: {
     status: "accepted" | "rejected";
+    acknowledgementCoverage?: ToolCatalogAcknowledgementCoverage;
+    partialQualified?: boolean;
     serverVersion: string;
     captureId?: string;
     serverCatalogSha256?: string;
@@ -592,9 +595,8 @@ export function createMcpServer(
           ? ((descriptor as { tools: Array<{ name?: unknown; inputSchema?: Record<string, unknown>; outputSchema?: Record<string, unknown> }> }).tools)
           : [];
         const coverage = evaluateProtocolContractCoverage(listedTools);
-        const roleRequired = requiredWorkflowActionsForRole(connectionContext?.authenticatedRole);
-        const observedSet = new Set(advertised.toolNames);
-        const missingRoleActions = roleRequired.filter((name) => !observedSet.has(name));
+        const roleEval = evaluateRoleCatalogCapabilities(connectionContext?.authenticatedRole, advertised.toolNames);
+        const missingRoleActions = [...roleEval.missingCapabilities];
         onToolCatalogDiscovered(connectionContext?.mcpSessionId, {
           serverVersion: mcpToolSurface.version,
           serverCatalogSha256: advertised.fingerprint.sha256,
@@ -766,7 +768,7 @@ export function createMcpServer(
       qualificationEvidence,
       toolSurfaceVersion: mcpToolSurface.version,
       runtimeQualificationAuthority,
-      evaluateWorkflowAdmission: (profile) =>
+      evaluateWorkflowAdmission: (profile, options) =>
         evaluateWorkflowAdmission({
           profile,
           advertised: serverAdvertisedCatalog,
@@ -775,7 +777,10 @@ export function createMcpServer(
           expectedMcpSessionId: connectionContext?.mcpSessionId,
           expectedServerVersion: mcpToolSurface.version,
           requireHostConfirmation: profile === "supervised_mission_control",
-          prerequisiteAvailable: profile === "supervised_mission_control" ? Boolean(missionLedger) : true,
+          ...(options?.requiredToolName ? { requiredToolName: options.requiredToolName } : {}),
+          prerequisiteAvailable: profile === "supervised_mission_control" && options?.requireMissionLedger !== false
+            ? Boolean(missionLedger)
+            : true,
           prerequisiteMissingLabel: "mission_ledger",
         }),
     };
@@ -1093,6 +1098,8 @@ export function createMcpServer(
     }
     onToolCatalogHandshake?.(connectionContext?.mcpSessionId, {
       status: validation.status,
+      acknowledgementCoverage: validation.acknowledgementCoverage,
+      partialQualified: validation.partialQualified,
       serverVersion: mcpToolSurface.version,
       captureId: received.captureId,
       serverCatalogSha256: expected?.sha256,

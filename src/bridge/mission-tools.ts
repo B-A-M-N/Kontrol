@@ -14,7 +14,7 @@ import { checkQualificationWindowDispatchAdmission } from "../deployment/qualifi
 import { registerMutationAppTool } from "./app-tool.js";
 import { missionVerificationOptionsFromConfig } from "./verification-options.js";
 import { criterionUpdateSchema, dispatchAgentTask, findingSchema, findingUpdateSchema, resolveSupervisorActorKind, supervisedMissionOptionsSchema, supervisorPacket, workOrderSchema } from "./context.js";
-import { acquireCheckoutModifyLease, buildWorkSessionTaskContract, captureMissionBaseline, evaluateMissionControlAdmission, forbidden, isReviewer, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, renderMissionPrompt, workspaceAppModelAndAppMeta } from "./shared.js";
+import { acquireCheckoutModifyLease, buildWorkSessionTaskContract, captureMissionBaseline, evaluateMissionControlAdmission, forbidden, isReviewer, liveOwnerContextId, livePrincipalId, requireMissionControlAction, requireWorkSessionMutation, requireWorkSessionRead, renderMissionPrompt, reviewerAuthorityDenial, workspaceAppModelAndAppMeta } from "./shared.js";
 import { redactSupervisorOnlyPacket } from "../supervisor/mission-projection.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
@@ -97,6 +97,8 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "record_mission_outcome_observation");
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
+      const missionActionDenied = requireMissionControlAction(config, "record_mission_outcome_observation");
+      if (missionActionDenied) return missionActionDenied;
       const principalId = livePrincipalId(config);
       const mission = config.missionLedger?.getMissionByWorkSession(workSessionId);
       const latest = config.workSessions.get(workSessionId)?.latestSubmission;
@@ -121,7 +123,7 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
     "begin_supervised_work",
     {
       title: "Begin supervised work",
-      description: "Start bounded supervised delegation only when the reviewer explicitly needs a worker. Preflight the platform-native registered ACP harness when available (ChatGPT/OpenAI prefers Codex), otherwise another healthy registered agent, before creating mission state. A named agent overrides that preference. The reviewer/WebUI remains the completion authority.",
+      description: "Start bounded supervised delegation only when the reviewer explicitly needs a worker. Preflight the platform-native registered ACP harness when available (ChatGPT/OpenAI prefers Codex), otherwise another healthy registered agent, before creating mission state. A named agent overrides that preference. Only the authenticated designated reviewer may approve completion, independently of the selected presentation or delivery transport.",
       inputSchema: {
         workspaceSessionId: z.string(),
         objective: z.string().trim().min(1),
@@ -141,6 +143,10 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
     config,
     async ({ workspaceSessionId, objective, ...rest }: any) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "begin_supervised_work");
+      if (config.connectionContext) {
+        const reviewerDenied = reviewerAuthorityDenial(config);
+        if (reviewerDenied) return reviewerDenied;
+      }
       const callerPrincipalId = livePrincipalId(config);
       if (config.connectionContext && !callerPrincipalId) {
         return forbidden(config.principalRole, "begin_supervised_work");
@@ -242,15 +248,12 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       const missionExists = Boolean(config.missionLedger?.getMissionByWorkSession(workSessionId));
       const canMutate = reviewer && !requireWorkSessionMutation(config, workSessionId);
       const admission = evaluateMissionControlAdmission(config);
-      const confirmedNames = ctx?.hostConfirmedCatalog && ctx.hostConfirmedCatalog.status !== "rejected"
-        ? new Set(ctx.hostConfirmedCatalog.confirmedToolNames)
-        : undefined;
-      const hasToolControl = (toolName: string) => {
+      const hasToolControl = (toolName: string, requireMissionLedger = true) => {
         if (!canMutate) return false;
-        if (config.evaluateWorkflowAdmission) {
-          return admission.allowed && Boolean(confirmedNames?.has(toolName));
-        }
-        return admission.allowed;
+        return evaluateMissionControlAdmission(config, {
+          requiredToolName: toolName,
+          requireMissionLedger,
+        }).allowed;
       };
       const capabilities = {
         missionExists,
@@ -258,9 +261,9 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
         canVerify: hasToolControl("run_mission_verification"),
         canContinue: hasToolControl("continue_supervised_work"),
         canApprove: hasToolControl("approve_supervised_work"),
-        canPauseSupervisor: hasToolControl("pause_supervisor_run"),
-        canResumeSupervisor: hasToolControl("resume_supervisor_run"),
-        canRedriveSupervisor: hasToolControl("redrive_supervisor_run"),
+        canPauseSupervisor: hasToolControl("pause_supervisor_run", false),
+        canResumeSupervisor: hasToolControl("resume_supervisor_run", false),
+        canRedriveSupervisor: hasToolControl("redrive_supervisor_run", false),
         ...(ctx?.connectionGeneration ? { connectionGeneration: ctx.connectionGeneration } : {}),
         ...(!canMutate
           ? { reason: "Reviewer mutation authority is required for mission verification, continuation, and approval." }
@@ -291,6 +294,8 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "run_mission_verification");
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
+      const missionActionDenied = requireMissionControlAction(config, "run_mission_verification");
+      if (missionActionDenied) return missionActionDenied;
       if (!config.missionLedger) return textError("Mission ledger unavailable.");
       const result = await missionControl(config).verify({ workSessionId, criterionIds, verificationScope, verificationPhase });
       if (result.kind === "error") return textError(result.message);
@@ -334,6 +339,8 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "continue_supervised_work");
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
+      const missionActionDenied = requireMissionControlAction(config, "continue_supervised_work");
+      if (missionActionDenied) return missionActionDenied;
       let boundFindings;
       try { boundFindings = findings?.map(bindDirectAuditOrigin); }
       catch (error) { return textError(error instanceof Error ? error.message : String(error)); }
@@ -412,6 +419,8 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "approve_supervised_work");
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
+      const missionActionDenied = requireMissionControlAction(config, "approve_supervised_work");
+      if (missionActionDenied) return missionActionDenied;
       const principalId = livePrincipalId(config);
       if (config.connectionContext && !principalId) {
         return forbidden(config.principalRole, "approve_supervised_work");

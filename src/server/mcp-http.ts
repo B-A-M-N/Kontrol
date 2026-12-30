@@ -1493,9 +1493,12 @@ export async function handleMcpHttpRequest(deps: McpHttpDeps, req: Request, res:
                 deps.onWebUiToolSurfaceQualified?.(eventProvider);
               }
             }
-            logEvent(config.logging, handshake.status === "accepted" ? "info" : "warn", "mcp_tool_catalog_handshake", {
+            logEvent(config.logging, handshake.status === "accepted" || handshake.partialQualified ? "info" : "warn", "mcp_tool_catalog_handshake", {
               sessionIdPrefix: sessionIdPrefix(catalogSessionId),
               status: handshake.status,
+              acknowledgementCoverage: handshake.acknowledgementCoverage,
+              partialQualified: handshake.partialQualified,
+              qualifiedWorkflowProfiles: handshake.qualifiedWorkflowProfiles,
               serverCatalogSha256: handshake.serverCatalogSha256,
               hostCatalogSha256: handshake.hostCatalogSha256,
               toolCount: handshake.toolCount,

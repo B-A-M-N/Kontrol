@@ -14,6 +14,7 @@ import { assertRequiredInspectionTools, REQUIRED_INSPECTION_TOOLS, toolNames } f
 import {
   ALL_WORKFLOW_PROFILES,
   compareCatalogActionManifest,
+  evaluateRoleCatalogCapabilities,
   evaluateToolCatalogAcknowledgement,
   fingerprintToolCatalog,
   qualifyCatalogWorkflowProfiles,
@@ -22,6 +23,7 @@ import {
   REQUIRED_WORKER_WORKFLOW_ACTIONS,
   TOOL_CATALOG_ACK_CAPABILITY,
   TOOL_CATALOG_ACK_METHOD,
+  ToolCatalogAcceptedNotificationSchema,
   WORKFLOW_PROFILE_REQUIRED_ACTIONS,
 } from "./mcp/tool-catalog-handshake.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
@@ -1217,4 +1219,157 @@ async function createMcpServerForGitFixture(): Promise<void> {
     await checkpoints.drain();
     rmSync(webuiRoot, { recursive: true, force: true });
   }
+}
+
+// Re-review P2 #3, P2 #4, P3 #7:
+// - Role-level worker diagnostics MUST preserve any_of alternative requirements
+//   (never disagreeing with qualifyCatalogWorkflowProfiles).
+// - Capped prefix ack MUST be reported as acknowledgementCoverage="capped_prefix_confirmed"
+//   and partialQualified=true (distinct from invalid/forged acks).
+// - captureId must validate format, propagate onto HostConfirmedCatalog, and
+//   fail closed on expectedCaptureId mismatch.
+{
+  const baseWorkerTools = [...REQUIRED_WORKER_WORKFLOW_ACTIONS];
+
+  // Minimal/full mode satisfies any_of via edit, write, bash.
+  const fullModeWorker = [...baseWorkerTools, "edit", "write", "bash"];
+  const fullDiag = evaluateRoleCatalogCapabilities("worker", fullModeWorker);
+  assert.equal(fullDiag.qualified, true, `minimal/full worker must pass role diagnostics: ${fullDiag.missingCapabilities.join(", ")}`);
+  assert.deepEqual(fullDiag.missingCapabilities, []);
+  assert.equal(qualifyCatalogWorkflowProfiles(fullModeWorker).profiles.worker_execution.qualified, true);
+
+  // Codex mode satisfies any_of via apply_patch, exec_command.
+  const codexModeWorker = [...baseWorkerTools, "apply_patch", "exec_command"];
+  const codexDiag = evaluateRoleCatalogCapabilities("worker", codexModeWorker);
+  assert.equal(codexDiag.qualified, true, `codex-mode worker must pass role diagnostics: ${codexDiag.missingCapabilities.join(", ")}`);
+  assert.deepEqual(codexDiag.missingCapabilities, []);
+  assert.equal(qualifyCatalogWorkflowProfiles(codexModeWorker).profiles.worker_execution.qualified, true);
+
+  // Removing ALL file-mutation alternatives (edit, write, apply_patch) must fail
+  // BOTH qualifyCatalogWorkflowProfiles AND role diagnostics with readable group labels.
+  const noMutationWorker = [...baseWorkerTools, "bash"];
+  const noMutationDiag = evaluateRoleCatalogCapabilities("worker", noMutationWorker);
+  assert.equal(noMutationDiag.qualified, false, "worker without edit/write/apply_patch must fail role diagnostics");
+  assert.ok(noMutationDiag.missingCapabilities.includes("file_edit_or_patch: missing (edit | apply_patch)"));
+  assert.ok(noMutationDiag.missingCapabilities.includes("file_write_or_patch: missing (write | apply_patch)"));
+  assert.equal(qualifyCatalogWorkflowProfiles(noMutationWorker).profiles.worker_execution.qualified, false);
+
+  // Independently removing ALL command-execution alternatives (bash, exec_command)
+  // must fail BOTH qualifyCatalogWorkflowProfiles AND role diagnostics.
+  const noExecWorker = [...baseWorkerTools, "edit", "write"];
+  const noExecDiag = evaluateRoleCatalogCapabilities("worker", noExecWorker);
+  assert.equal(noExecDiag.qualified, false, "worker without bash/exec_command must fail role diagnostics");
+  assert.ok(noExecDiag.missingCapabilities.includes("command_execution: missing (bash | exec_command)"));
+  assert.equal(qualifyCatalogWorkflowProfiles(noExecWorker).profiles.worker_execution.qualified, false);
+
+  // Coverage semantics & captureId validation
+  const sampleDescriptors = [
+    ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.ordinary_coding_review,
+    ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.direct_audit,
+    ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.supervised_mission_control,
+  ]
+    .filter((v, idx, arr) => arr.indexOf(v) === idx)
+    .map((name) => ({ name, inputSchema: { type: "object" } }));
+  const fullFp = fingerprintToolCatalog({ tools: sampleDescriptors })!;
+  const advertised = {
+    serverVersion: "1.0.4+test",
+    connectionGeneration: "gen-cov-1",
+    mcpSessionId: "sess-cov-1",
+    fingerprint: fullFp,
+    toolNames: sampleDescriptors.map((d) => d.name),
+    toolDescriptors: sampleDescriptors,
+    observedAt: new Date().toISOString(),
+    advertisedProfiles: qualifyCatalogWorkflowProfiles(sampleDescriptors.map((d) => d.name)),
+  };
+
+  const fullAck = evaluateToolCatalogAcknowledgement({
+    advertised,
+    received: {
+      serverVersion: "1.0.4+test",
+      captureId: "cap_valid-1:ok",
+      hostCatalogSha256: fullFp.sha256,
+      hostToolCount: fullFp.toolCount,
+    },
+    authoritativeServerVersion: "1.0.4+test",
+    clientSupportsExtension: true,
+    expectedCaptureId: "cap_valid-1:ok",
+  });
+  assert.equal(fullAck.status, "accepted");
+  assert.equal(fullAck.acknowledgementCoverage, "full_confirmed");
+  assert.equal(fullAck.partialQualified, false);
+  assert.equal(fullAck.hostConfirmedCatalog?.captureId, "cap_valid-1:ok");
+
+  // Mismatched expectedCaptureId fails closed
+  const badCaptureAck = evaluateToolCatalogAcknowledgement({
+    advertised,
+    received: {
+      serverVersion: "1.0.4+test",
+      captureId: "cap_other",
+      hostCatalogSha256: fullFp.sha256,
+      hostToolCount: fullFp.toolCount,
+    },
+    authoritativeServerVersion: "1.0.4+test",
+    clientSupportsExtension: true,
+    expectedCaptureId: "cap_expected",
+  });
+  assert.equal(badCaptureAck.status, "rejected");
+  assert.equal(badCaptureAck.reason, "capture_id_mismatch");
+  assert.equal(badCaptureAck.acknowledgementCoverage, "invalid_or_stale");
+  assert.equal(badCaptureAck.partialQualified, false);
+
+  // Malformed captureId rejected by schema
+  const badSchema = ToolCatalogAcceptedNotificationSchema.safeParse({
+    method: TOOL_CATALOG_ACK_METHOD,
+    params: {
+      contractVersion: 1,
+      serverVersion: "1.0.4+test",
+      captureId: "bad capture id with spaces",
+      hostCatalogSha256: fullFp.sha256,
+      hostToolCount: fullFp.toolCount,
+    },
+  });
+  assert.equal(badSchema.success, false, "malformed captureId with spaces must fail schema validation");
+
+  // Valid cryptographic capped prefix (ordinary + direct_audit, omitting mission controls)
+  const ordinaryCount = Array.from(new Set([
+    ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.ordinary_coding_review,
+    ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.direct_audit,
+  ])).length;
+  const prefixFp = fingerprintToolCatalog({ tools: sampleDescriptors.slice(0, ordinaryCount) })!;
+  const cappedAck = evaluateToolCatalogAcknowledgement({
+    advertised,
+    received: {
+      serverVersion: "1.0.4+test",
+      captureId: "cap_capped-1",
+      hostCatalogSha256: prefixFp.sha256,
+      hostToolCount: prefixFp.toolCount,
+    },
+    authoritativeServerVersion: "1.0.4+test",
+    clientSupportsExtension: true,
+  });
+  assert.equal(cappedAck.status, "rejected");
+  assert.equal(cappedAck.reason, "host_catalog_tool_count_mismatch");
+  assert.equal(cappedAck.acknowledgementCoverage, "capped_prefix_confirmed");
+  assert.equal(cappedAck.partialQualified, true);
+  assert.equal(cappedAck.hostConfirmedCatalog?.status, "confirmed_capped_prefix");
+  assert.equal(cappedAck.hostConfirmedCatalog?.captureId, "cap_capped-1");
+  assert.ok(cappedAck.workflowQualification?.qualifiedProfiles.includes("ordinary_coding_review"));
+  assert.ok(cappedAck.workflowQualification?.qualifiedProfiles.includes("direct_audit"));
+  assert.ok(!cappedAck.workflowQualification?.qualifiedProfiles.includes("supervised_mission_control"));
+
+  // Forged hash with capped count -> invalid_or_stale (NOT capped_prefix_confirmed!)
+  const forgedAck = evaluateToolCatalogAcknowledgement({
+    advertised,
+    received: {
+      serverVersion: "1.0.4+test",
+      hostCatalogSha256: "f".repeat(64),
+      hostToolCount: prefixFp.toolCount,
+    },
+    authoritativeServerVersion: "1.0.4+test",
+    clientSupportsExtension: true,
+  });
+  assert.equal(forgedAck.status, "rejected");
+  assert.equal(forgedAck.reason, "host_catalog_fingerprint_mismatch");
+  assert.equal(forgedAck.acknowledgementCoverage, "invalid_or_stale");
+  assert.equal(forgedAck.partialQualified, false);
 }

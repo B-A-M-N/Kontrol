@@ -804,12 +804,13 @@ export function createServer(config = loadConfig(), deploymentContext: Deploymen
       return applied;
     }) as typeof agentRegistry.updateRunIfCurrent;
   }
-  // Seed the well-known topology: the WebUI is the ACP reviewer;
-  // the CLI coding agent registers itself as the ACP *agent* at runtime.
+  // Seed the well-known WebUI presentation/delivery adapter entry; reviewer
+  // actions submitted through WebUI execute under authenticated reviewer
+  // authority (never by virtue of the UI transport itself).
   agentRegistry.ensure({
     name: "webui",
     url: "ui://kontrol/workspace-app.html",
-    description: "Kontrol review WebUI — the reviewer surface that may explicitly submit bounded work to a coding agent and signs off (Nelson Wiggum Loop).",
+    description: "Kontrol review WebUI — an optional presentation and delivery surface through which authenticated designated reviewers inspect submissions and record bounded review decisions.",
     role: "reviewer",
     tags: ["webui", "reviewer"],
     ttlSeconds: 60 * 60 * 24 * 365,

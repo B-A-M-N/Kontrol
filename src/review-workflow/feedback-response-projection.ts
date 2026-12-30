@@ -87,6 +87,7 @@ export function buildTerminalFeedbackEventPayload(
     invocationOrigin: input.invocationOrigin,
     ...(extra.effectiveReviewerId ? { reviewerId: extra.effectiveReviewerId } : {}),
     ...(input.reviewerPrincipalId ? { reviewerPrincipalId: input.reviewerPrincipalId } : {}),
+    ...(input.reviewerOwnerContextId ? { reviewerOwnerContextId: input.reviewerOwnerContextId } : {}),
     ...(input.actorKind ? { actorKind: input.actorKind } : {}),
   };
 }

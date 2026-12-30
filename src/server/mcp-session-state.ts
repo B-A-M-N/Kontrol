@@ -160,6 +160,9 @@ export interface McpSessionState {
   toolSurfaceVersion?: string;
   toolCatalogHandshake?: {
     status: "pending" | "accepted" | "rejected";
+    acknowledgementCoverage?: "full_confirmed" | "capped_prefix_confirmed" | "invalid_or_stale";
+    partialQualified?: boolean;
+    qualifiedWorkflowProfiles?: string[];
     provider?: string;
     captureId?: string;
     evidenceId?: string;
