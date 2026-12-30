@@ -9,7 +9,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import type { BridgeConfig } from "./context.js";
 import type { Continuation } from "../continuation.js";
 import { registerMutationAppTool } from "./app-tool.js";
-import { assertWorkerSessionBinding, requireWorkSessionRead } from "./shared.js";
+import { assertWorkerSessionBinding, requireWorkSessionMutation, requireWorkSessionRead } from "./shared.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 
@@ -140,7 +140,7 @@ export function registerContinuationTools(server: McpServer, config: BridgeConfi
           isError: true,
         };
       }
-      const access = requireWorkSessionRead(config, continuation.sessionId);
+      const access = requireWorkSessionMutation(config, continuation.sessionId);
       if (access) return access;
       // P1 #13: a dispatched worker is bound to one work session; it must not
       // consume a continuation that belongs to a different session.

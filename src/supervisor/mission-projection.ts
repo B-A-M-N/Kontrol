@@ -35,3 +35,25 @@ export function compactMissionPacket(packet: MissionReviewPacket): MissionReview
     approval: packet.approval,
   };
 }
+
+/**
+ * Redact supervisor-only instructions and internal review metadata when
+ * projecting a mission summary to a non-reviewer owner-scoped client.
+ */
+export function redactSupervisorOnlyPacket(packet: unknown): unknown {
+  if (!packet || typeof packet !== "object") return packet;
+  const record = packet as Record<string, unknown>;
+  const missionContainer = record.mission;
+  if (!missionContainer || typeof missionContainer !== "object") return packet;
+  const missionRecord = missionContainer as Record<string, unknown>;
+  const innerMission = missionRecord.mission;
+  if (!innerMission || typeof innerMission !== "object") return packet;
+  const { supervisorInstructions: _redacted, ...safeMission } = innerMission as Record<string, unknown>;
+  return {
+    ...record,
+    mission: {
+      ...missionRecord,
+      mission: safeMission,
+    },
+  };
+}

@@ -197,7 +197,8 @@ export class CorrectionService {
       comments,
       requiredActions: workOrder.requiredActions,
       invocationOrigin: "internal_supervisor",
-      reviewerId: "supervisor-runtime",
+      actorKind: "internal_supervisor",
+      reviewerId: `supervisor:${workSessionId}`,
     });
   }
 }

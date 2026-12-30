@@ -39,12 +39,18 @@ import type { LiveWaiterRegistry } from "../bridge/shared.js";
 import type { DatabaseHandle } from "../db/client.js";
 import { installCachedToolList, installToolListFilter, observeToolListDescriptors, toolListDescriptorCacheKey } from "../mcp-tool-list-cache.js";
 import {
+  buildServerAdvertisedCatalog,
   evaluateToolCatalogAcknowledgement,
+  evaluateWorkflowAdmission,
   fingerprintToolCatalog,
+  requiredWorkflowActionsForRole,
   TOOL_CATALOG_ACK_METHOD,
   TOOL_CATALOG_ACK_CAPABILITY,
   ToolCatalogAcceptedNotificationSchema,
+  type HostConfirmedCatalog,
+  type ServerAdvertisedCatalog,
   type ToolCatalogFingerprint,
+  type WorkflowProfileId,
 } from "./tool-catalog-handshake.js";
 import { evaluateProtocolContractCoverage } from "./protocol-contract-registry.js";
 import { getMcpEventsCapabilityAdvertisement } from "../server/mcp-events-handler.js";
@@ -115,6 +121,57 @@ const WORKER_CONTROL_TOOL_NAMES = new Set([
   "post_agent_message",
   "await_agent_reply",
   "ack_agent_reply",
+]);
+
+/**
+ * Canonical capability profile for general authenticated worker connections
+ * (`authenticatedRole === "worker"` / `effectiveMcpProfile === "worker"` without
+ * a narrower PTY-review or worker-control binding). Retains implementation,
+ * inspection, testing, review submission, feedback consumption, audit coverage,
+ * and worker-side agent messaging while excluding reviewer approval, mission
+ * administration, work-session creation, delegation, policy approval, and
+ * project/system administration tools.
+ */
+export const GENERAL_WORKER_TOOL_NAMES: ReadonlySet<string> = new Set([
+  // Bound workspace access & structured inspection
+  "open_workspace",
+  "read",
+  "grep",
+  "glob",
+  "ls",
+  "git_status",
+  "git_log",
+  "git_diff",
+  "git_show",
+  "show_changes",
+  // Workspace mutation & bounded execution
+  "write",
+  "edit",
+  "staged_file_write",
+  "apply_patch",
+  "bash",
+  "exec_command",
+  "write_stdin",
+  "poll_process",
+  // Read-only skills & goals
+  "search_skills",
+  "get_goal",
+  // Worker-side work-session, review, continuation, audit & messaging
+  // (acknowledge_acp_run_output is excluded: workers must never self-acknowledge their own run output)
+  "get_work_session",
+  "get_work_result",
+  "get_acp_run_output",
+  "submit_for_review",
+  "await_review_feedback",
+  "check_review_status",
+  "update_audit_coverage",
+  "post_agent_message",
+  "await_agent_reply",
+  "ack_agent_reply",
+  "get_pending_agent_replies",
+  "list_agent_messages",
+  "get_continuation_prompt",
+  "mark_continuation_consumed",
 ]);
 
 /**
@@ -223,6 +280,10 @@ export function createMcpServer(
     toolCount?: number;
     acceptedAt: string;
     reason?: string;
+    qualifiedWorkflowProfiles?: WorkflowProfileId[];
+    hostConfirmedStatus?: HostConfirmedCatalog["status"];
+    hostConfirmedCatalog?: HostConfirmedCatalog;
+    connectionGeneration?: string;
   }) => void,
   reconcileScheduledJob?: (jobId: string) => Promise<import("../scheduling/scheduled-job-store.js").ScheduledJob | undefined>,
   qualificationEvidence?: import("../server/mcp-qualification-evidence.js").McpQualificationEvidenceJournal,
@@ -240,6 +301,9 @@ export function createMcpServer(
     supportedProtocols: string[];
     webuiAutomation: boolean;
     observedAt: string;
+    advertisedWorkflowProfiles?: WorkflowProfileId[];
+    missingRoleActions?: string[];
+    connectionGeneration?: string;
   }) => void,
   onApprovalAttentionTarget?: (workspaceSessionId: string, available: boolean) => void,
   runtimeQualificationAuthority?: import("../qualification/runtime-receipts.js").RuntimeQualificationAuthorityContext,
@@ -330,13 +394,19 @@ export function createMcpServer(
       || connectionContext?.authSource === "external_reviewer_token"
       || connectionContext?.invocationReviewerCatalog === true
       ? "external-invocation-reviewer:v1"
-      : isWebUiAutomation ? "webui-automation:v1" : "default",
+      : isWebUiAutomation
+        ? "webui-automation:v1"
+        : (connectionContext?.authenticatedRole === "worker" || connectionContext?.effectiveMcpProfile === "worker")
+          && !connectionContext?.agentPtyReviewBinding
+          && !connectionContext?.workerControlBinding
+          ? "worker:v1"
+          : "default",
     hasNativeSurface ? "native-surface:v1" : "no-native-surface",
   ]);
-  // Peer-restricted, PTY-relay, automated WebUI reviewer, and federated
-  // participant servers expose only their narrow capability profile: unauthorized
-  // tools are hidden from tools/list AND rejected at execution if invoked by
-  // name despite a stale catalog (F-015, F-017).
+  // Peer-restricted, PTY-relay, general worker, automated WebUI reviewer, and
+  // federated participant servers expose only their narrow capability profile:
+  // unauthorized tools are hidden from tools/list AND rejected at execution if
+  // invoked by name despite a stale catalog (F-015, F-017).
   const peerTools = connectionContext?.authenticatedRole === "peer"
     ? peerAllowedToolNames(connectionContext.peerCapabilities ?? [])
     : undefined;
@@ -345,6 +415,10 @@ export function createMcpServer(
   const isParticipantConnection = Boolean(
     connectionContext?.authenticatedParticipant || connectionContext?.participantAuthError,
   );
+  const isGeneralWorkerConnection = !isPtyReviewCredential
+    && !isWorkerControlCredential
+    && !isParticipantConnection
+    && (connectionContext?.authenticatedRole === "worker" || connectionContext?.effectiveMcpProfile === "worker");
   const participantStoreForBoundary = isParticipantConnection && db ? createParticipantStore(db) : undefined;
   const canParticipantSeeToolLive = (name: string): boolean => {
     if (!isParticipantConnection) return true;
@@ -371,6 +445,7 @@ export function createMcpServer(
     if (peerTools) return peerTools.has(name);
     if (isPtyReviewCredential) return PTY_RELAY_TOOL_NAMES.has(name);
     if (isWorkerControlCredential) return WORKER_CONTROL_TOOL_NAMES.has(name);
+    if (isGeneralWorkerConnection) return GENERAL_WORKER_TOOL_NAMES.has(name);
     if (isParticipantConnection) return canParticipantSeeToolLive(name);
     if (isInvocationReviewerCatalog) return INVOCATION_REVIEWER_TOOL_NAMES.has(name);
     if (effectiveWebUiAutomation) return WEBUI_AUTOMATION_TOOL_NAMES.has(name);
@@ -384,7 +459,7 @@ export function createMcpServer(
       ? withExecutionEnvelopeSchema(name, rawDefinition.inputSchema)
       : { inputSchema: rawDefinition.inputSchema, injected: [] as readonly string[] };
     const definition = envelope.injected.length > 0 ? { ...rawDefinition, inputSchema: envelope.inputSchema } : rawDefinition;
-    const guardedCallback = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation || isInvocationReviewerCatalog || isParticipantConnection
+    const guardedCallback = peerTools || isPtyReviewCredential || isWorkerControlCredential || isGeneralWorkerConnection || isWebUiAutomation || isInvocationReviewerCatalog || isParticipantConnection
       ? async (args: unknown, extra: unknown) => {
           if (isParticipantConnection) {
             if (!db || !participantStoreForBoundary) {
@@ -436,25 +511,101 @@ export function createMcpServer(
     }, guardedCallback as typeof callback);
   }) as typeof server.registerTool;
 
-  let toolCatalogFingerprint: ToolCatalogFingerprint | undefined = connectionContext?.toolCatalogFingerprint;
+  const statelessHydrated = Boolean(
+    connectionContext?.statelessCatalogHydrated
+    && connectionContext.connectionGeneration
+    && connectionContext.serverAdvertisedCatalog
+    && connectionContext.serverAdvertisedCatalog.serverVersion === mcpToolSurface.version
+    && connectionContext.serverAdvertisedCatalog.connectionGeneration === connectionContext.connectionGeneration,
+  );
+  const connectionGeneration = statelessHydrated
+    ? connectionContext!.connectionGeneration!
+    : randomUUID();
+  let serverAdvertisedCatalog: ServerAdvertisedCatalog | undefined = statelessHydrated
+    ? connectionContext?.serverAdvertisedCatalog
+    : undefined;
+  let hostConfirmedCatalog: HostConfirmedCatalog | undefined = statelessHydrated
+    && connectionContext?.hostConfirmedCatalog
+    && connectionContext.hostConfirmedCatalog.connectionGeneration === connectionGeneration
+    && connectionContext.hostConfirmedCatalog.serverVersion === mcpToolSurface.version
+    ? connectionContext.hostConfirmedCatalog
+    : undefined;
+  // Preserve a server-side stateless-HTTP tools/list fingerprint passed by
+  // stateless-handler.ts so a follow-up TOOL_CATALOG_ACK_METHOD notification
+  // can validate against it, while ALWAYS resetting any prior host confirmation
+  // on stateful reconnects (non-statelessHydrated) and binding a fresh
+  // connectionGeneration so reconnects never inherit stale mission qualifications.
+  let toolCatalogFingerprint: ToolCatalogFingerprint | undefined =
+    serverAdvertisedCatalog?.fingerprint ?? connectionContext?.toolCatalogFingerprint;
+  if (connectionContext && !statelessHydrated) {
+    connectionContext.connectionGeneration = connectionGeneration;
+    connectionContext.serverAdvertisedCatalog = undefined;
+    connectionContext.hostConfirmedCatalog = undefined;
+    connectionContext.observedToolNames = undefined;
+    connectionContext.qualifiedWorkflowProfiles = undefined;
+    connectionContext.hostToolCatalogCapped = undefined;
+  }
   const toolListDescriptorObservation = observeToolListDescriptors(
     server,
     ListToolsRequestSchema,
     (descriptor) => {
-      toolCatalogFingerprint = fingerprintToolCatalog(descriptor);
-      if (toolCatalogFingerprint && onToolCatalogDiscovered) {
+      const observedAt = new Date().toISOString();
+      const advertised = buildServerAdvertisedCatalog({
+        serverVersion: mcpToolSurface.version,
+        connectionGeneration,
+        mcpSessionId: connectionContext?.mcpSessionId,
+        descriptor,
+        observedAt,
+      });
+      serverAdvertisedCatalog = advertised;
+      toolCatalogFingerprint = advertised?.fingerprint;
+      // If the advertised catalog changed after an earlier host acknowledgement,
+      // immediately invalidate host confirmation so stale qualifications never persist.
+      if (hostConfirmedCatalog && advertised) {
+        const stillMatchesFull = hostConfirmedCatalog.status === "confirmed_full"
+          && hostConfirmedCatalog.hostCatalogSha256 === advertised.fingerprint.sha256
+          && hostConfirmedCatalog.hostToolCount === advertised.fingerprint.toolCount
+          && hostConfirmedCatalog.serverVersion === advertised.serverVersion
+          && hostConfirmedCatalog.connectionGeneration === advertised.connectionGeneration;
+        const stillMatchesPrefix = hostConfirmedCatalog.status === "confirmed_capped_prefix"
+          && hostConfirmedCatalog.serverVersion === advertised.serverVersion
+          && hostConfirmedCatalog.connectionGeneration === advertised.connectionGeneration
+          && fingerprintToolCatalog({
+            tools: advertised.toolDescriptors.slice(0, hostConfirmedCatalog.hostToolCount),
+          })?.sha256 === hostConfirmedCatalog.hostCatalogSha256;
+        if (!stillMatchesFull && !stillMatchesPrefix) {
+          hostConfirmedCatalog = undefined;
+        }
+      } else if (!advertised) {
+        hostConfirmedCatalog = undefined;
+      }
+      if (connectionContext) {
+        connectionContext.toolCatalogFingerprint = toolCatalogFingerprint;
+        connectionContext.serverAdvertisedCatalog = advertised;
+        connectionContext.observedToolNames = advertised?.toolNames;
+        connectionContext.hostConfirmedCatalog = hostConfirmedCatalog;
+        connectionContext.qualifiedWorkflowProfiles = hostConfirmedCatalog?.qualifiedProfiles.qualifiedProfiles;
+        connectionContext.hostToolCatalogCapped = hostConfirmedCatalog?.status === "confirmed_capped_prefix";
+      }
+      if (advertised && onToolCatalogDiscovered) {
         const listedTools = Array.isArray((descriptor as { tools?: unknown[] } | undefined)?.tools)
           ? ((descriptor as { tools: Array<{ name?: unknown; inputSchema?: Record<string, unknown>; outputSchema?: Record<string, unknown> }> }).tools)
           : [];
         const coverage = evaluateProtocolContractCoverage(listedTools);
+        const roleRequired = requiredWorkflowActionsForRole(connectionContext?.authenticatedRole);
+        const observedSet = new Set(advertised.toolNames);
+        const missingRoleActions = roleRequired.filter((name) => !observedSet.has(name));
         onToolCatalogDiscovered(connectionContext?.mcpSessionId, {
           serverVersion: mcpToolSurface.version,
-          serverCatalogSha256: toolCatalogFingerprint.sha256,
-          toolCount: toolCatalogFingerprint.toolCount,
+          serverCatalogSha256: advertised.fingerprint.sha256,
+          toolCount: advertised.fingerprint.toolCount,
           requiredProtocolToolsPresent: coverage.requiredProtocolToolsPresent,
           supportedProtocols: coverage.supportedProtocols,
           webuiAutomation: isWebUiAutomation,
-          observedAt: new Date().toISOString(),
+          observedAt,
+          advertisedWorkflowProfiles: advertised.advertisedProfiles.qualifiedProfiles,
+          missingRoleActions,
+          connectionGeneration,
         });
       }
     },
@@ -471,6 +622,8 @@ export function createMcpServer(
           ? `pty-review:${connectionContext?.agentPtyReviewBinding?.bindingId}:${connectionContext?.agentPtyReviewBinding?.processGeneration}`
           : isWorkerControlCredential
             ? `worker-control:${connectionContext?.workerControlBinding?.bindingId}:${connectionContext?.workerControlBinding?.runId ?? "pty"}`
+            : isGeneralWorkerConnection
+              ? "worker:v1"
             : peerTools ? `peer:${peerToolProfileKey(connectionContext?.peerCapabilities)}`
               : isParticipantConnection
                 ? `participant:${connectionContext?.authenticatedParticipant?.participantId ?? "unknown"}:${connectionContext?.authenticatedParticipant?.credentialGeneration ?? 0}:${[...(connectionContext?.authenticatedParticipant?.effectiveCapabilities ?? [])].sort().join(",")}`
@@ -480,7 +633,7 @@ export function createMcpServer(
     ListToolsRequestSchema,
     TOOL_LIST_DESCRIPTOR_CACHE_MAX_ENTRIES,
   );
-  const visibilityFilterInstallation = peerTools || isPtyReviewCredential || isWorkerControlCredential || isWebUiAutomation || isInvocationReviewerCatalog || isParticipantConnection
+  const visibilityFilterInstallation = peerTools || isPtyReviewCredential || isWorkerControlCredential || isGeneralWorkerConnection || isWebUiAutomation || isInvocationReviewerCatalog || isParticipantConnection
     ? installToolListFilter(server, ListToolsRequestSchema, canSeeTool)
     : undefined;
   server.server.registerCapabilities({
@@ -503,7 +656,7 @@ export function createMcpServer(
   const { trackToolEvent, resolveObservedSource, prepareForMutation } = envelope;
 
   registerWorkspaceAppResources(server, config, onWorkspaceAppResource);
-  if (config.goalsEnabled && goalStore) registerGoalTools(server, config, workspaces, goalStore);
+  if (config.goalsEnabled && goalStore) registerGoalTools(server, config, workspaces, goalStore, workSessions, connectionContext);
 
   // Front bridge slice (sessions/dispatch/messaging/result/events/review)
   // registers BEFORE the workspace core tools: tools/list order is
@@ -613,6 +766,18 @@ export function createMcpServer(
       qualificationEvidence,
       toolSurfaceVersion: mcpToolSurface.version,
       runtimeQualificationAuthority,
+      evaluateWorkflowAdmission: (profile) =>
+        evaluateWorkflowAdmission({
+          profile,
+          advertised: serverAdvertisedCatalog,
+          confirmed: hostConfirmedCatalog,
+          expectedConnectionGeneration: connectionGeneration,
+          expectedMcpSessionId: connectionContext?.mcpSessionId,
+          expectedServerVersion: mcpToolSurface.version,
+          requireHostConfirmation: profile === "supervised_mission_control",
+          prerequisiteAvailable: profile === "supervised_mission_control" ? Boolean(missionLedger) : true,
+          prerequisiteMissingLabel: "mission_ledger",
+        }),
     };
     registerBridgeToolsFront(server, bridgeConfig);
   }
@@ -910,10 +1075,22 @@ export function createMcpServer(
     );
     const validation = evaluateToolCatalogAcknowledgement({
       expected,
+      advertised: serverAdvertisedCatalog,
       received,
       authoritativeServerVersion: mcpToolSurface.version,
       clientSupportsExtension,
+      connectionGeneration,
+      mcpSessionId: connectionContext?.mcpSessionId,
+      confirmedAt: acceptedAt,
     });
+    // Always replace prior confirmation state so a rejected handshake can
+    // never leave an earlier qualification active.
+    hostConfirmedCatalog = validation.hostConfirmedCatalog;
+    if (connectionContext) {
+      connectionContext.hostConfirmedCatalog = hostConfirmedCatalog;
+      connectionContext.qualifiedWorkflowProfiles = hostConfirmedCatalog?.qualifiedProfiles.qualifiedProfiles;
+      connectionContext.hostToolCatalogCapped = hostConfirmedCatalog?.status === "confirmed_capped_prefix";
+    }
     onToolCatalogHandshake?.(connectionContext?.mcpSessionId, {
       status: validation.status,
       serverVersion: mcpToolSurface.version,
@@ -923,6 +1100,10 @@ export function createMcpServer(
       toolCount: expected?.toolCount,
       acceptedAt,
       reason: validation.reason,
+      qualifiedWorkflowProfiles: validation.workflowQualification?.qualifiedProfiles,
+      hostConfirmedStatus: hostConfirmedCatalog?.status,
+      hostConfirmedCatalog,
+      connectionGeneration,
     });
   });
   assertRequiredInspectionTools(workspaceToolNames);

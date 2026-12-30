@@ -1495,8 +1495,10 @@ function checkpointEnv(indexPath: string): NodeJS.ProcessEnv {
     GIT_INDEX_FILE: indexPath,
     GIT_AUTHOR_NAME: "Kontrol",
     GIT_AUTHOR_EMAIL: "kontrol@users.noreply.local",
+    GIT_AUTHOR_DATE: "1970-01-01T00:00:00Z",
     GIT_COMMITTER_NAME: "Kontrol",
     GIT_COMMITTER_EMAIL: "kontrol@users.noreply.local",
+    GIT_COMMITTER_DATE: "1970-01-01T00:00:00Z",
   };
 }
 

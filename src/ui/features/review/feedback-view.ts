@@ -124,7 +124,11 @@ export function renderFeedbackFormForSubmission(view: WorkSessionViewState, subm
     : verdict === "changes_requested" ? view.reviewerActions?.requestChanges : view.reviewerActions?.reject;
   const baseDisabled = (verdict: string): boolean => {
     const action = authorityFor(verdict);
+    const missionApprovalBlocked = verdict === "approve"
+      && Boolean(view.mission)
+      && view.missionCapabilities?.canApprove !== true;
     return action?.enabled !== true
+      || missionApprovalBlocked
       || isSubmitting
       || outcomeUnknown
       || view.reviewerActionsStale === true

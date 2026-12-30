@@ -145,6 +145,10 @@ export interface McpHttpDeps {
       toolCount?: number;
       acceptedAt: string;
       reason?: string;
+      qualifiedWorkflowProfiles?: import("../mcp/tool-catalog-handshake.js").WorkflowProfileId[];
+      hostConfirmedStatus?: import("../mcp/tool-catalog-handshake.js").HostConfirmedCatalog["status"];
+      hostConfirmedCatalog?: import("../mcp/tool-catalog-handshake.js").HostConfirmedCatalog;
+      connectionGeneration?: string;
     }) => void,
     onToolCatalogDiscovered?: (sessionId: string | undefined, discovery: {
       serverVersion: string;

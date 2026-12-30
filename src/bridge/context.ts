@@ -181,6 +181,10 @@ export interface BridgeConfig {
   qualificationEvidence?: McpQualificationEvidenceJournal;
   /** Immutable MCP tool-surface version observed by this server process. */
   toolSurfaceVersion?: string;
+  /** Single authoritative per-connection workflow admission evaluator bound by createMcpServer. */
+  evaluateWorkflowAdmission?: (
+    profile: import("../mcp/tool-catalog-handshake.js").WorkflowProfileId,
+  ) => import("../mcp/tool-catalog-handshake.js").WorkflowAdmissionDecision;
 }
 
 

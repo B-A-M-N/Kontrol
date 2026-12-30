@@ -26,7 +26,7 @@ import {
 } from "../acp-registry.js";
 import { evaluateWorkSessionAuditCompletion, resolveSubmissionProducerRun } from "../mission/audit-completeness.js";
 import { isTerminalWorkSessionStatus, isWorkSessionReviewPending, type WorkSessionStatus } from "../work-sessions/types.js";
-import { validateAuditReport } from "../mission/audit-report.js";
+import { auditFindingSchema, MAX_AUDIT_FINDINGS, validateAuditReport } from "../mission/audit-report.js";
 import {
   assertWorkerSessionBinding,
   buildWorkSessionTaskContract,
@@ -38,6 +38,7 @@ import {
   requireWorkSessionMutation,
   requireWorkSessionRead,
   reviewerAuthorityDenial,
+  workspaceScopeSessionKey,
 } from "./shared.js";
 import { resolveLogicalTerminalOutcome } from "../work-session-lifecycle.js";
 import { TERMINAL_STATUSES as TERMINAL_WORK_SESSION_STATUSES } from "../review-workflow.js";
@@ -571,18 +572,23 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       );
       const deliveredBytes = totalCoveredBytes(mergedRanges);
       const fullCoverage = !info.storageTruncated && coversFullByteRange(mergedRanges, info.totalBytes);
-      const reportDeliveryState = info.storageTruncated
-        ? "storage_truncated"
-        : fullCoverage
-          ? "report_delivered"
-          : deliveredBytes > 0
-            ? "report_partial"
-            : "execution_completed";
-      config.agentRegistry.updateRun(run.runId, {
-        reportDeliveryState,
-        reportDeliveredBytes: Math.min(info.totalBytes, deliveredBytes),
-        reportDeliveredRangesJson: JSON.stringify(mergedRanges),
-      });
+      const isWorkerCaller = config.principalRole === "worker" || config.connectionContext?.authenticatedRole === "worker";
+      const reportDeliveryState = isWorkerCaller
+        ? (run.reportDeliveryState ?? "execution_completed")
+        : info.storageTruncated
+          ? "storage_truncated"
+          : fullCoverage
+            ? "report_delivered"
+            : deliveredBytes > 0
+              ? "report_partial"
+              : "execution_completed";
+      if (!isWorkerCaller) {
+        config.agentRegistry.updateRun(run.runId, {
+          reportDeliveryState,
+          reportDeliveredBytes: Math.min(info.totalBytes, deliveredBytes),
+          reportDeliveredRangesJson: JSON.stringify(mergedRanges),
+        });
+      }
       return {
         content: [{ type: "text" as const, text: page.text }],
         structuredContent: {
@@ -673,8 +679,27 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
               auditSource: { kind: liveBaseline.baselineKind, ref: liveBaseline.baselineRef },
             };
           }
-        } catch {
-          // Non-snapshot test stubs keep existing boundSourceRef.
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          return {
+            content: [{
+              type: "text" as const,
+              text: `audit_source_unavailable: Cannot refresh live workspace snapshot during re-audit (${detail}). Refusing to stamp coverage against a stale source revision.`,
+            }],
+            structuredContent: {
+              sessionId,
+              coverage: session.auditCoverage ?? [],
+              auditCompleteness: {
+                auditLifecycleState: "investigation_in_progress",
+                inspectionComplete: false,
+                readyToSubmitReport: false,
+                completionEligible: false,
+                missingComponents: [],
+                blockingReasons: ["audit_source_unavailable"],
+              },
+            },
+            isError: true,
+          };
         }
       }
       if (boundSourceRef) {
@@ -788,6 +813,19 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       annotations: { readOnlyHint: false },
     },
     async ({ runId, contentSha256 }) => {
+      if (
+        config.principalRole === "worker"
+        || config.principalRole === "peer"
+        || config.connectionContext?.authenticatedRole === "worker"
+        || config.connectionContext?.authenticatedRole === "peer"
+        || config.connectionContext?.authenticatedParticipant
+        || config.connectionContext?.participantAuthError
+      ) {
+        return {
+          content: [{ type: "text" as const, text: "Forbidden: workers, peers, and participants cannot acknowledge ACP run output; reviewer or owner verification is required." }],
+          isError: true,
+        };
+      }
       const run = config.agentRegistry.getRun(runId);
       if (!run) {
         return { content: [{ type: "text" as const, text: "ACP run not found." }], isError: true };
@@ -853,16 +891,58 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
     },
     config,
     async ({ workspaceId, task, requiredComponents, title }) => {
+      const ctx = config.connectionContext;
+      if (
+        config.principalRole === "worker"
+        || config.principalRole === "peer"
+        || ctx?.authenticatedRole === "worker"
+        || ctx?.authenticatedRole === "peer"
+        || ctx?.agentPtyReviewBinding
+        || ctx?.workerControlBinding
+        || ctx?.authenticatedParticipant
+        || ctx?.participantAuthError
+        || ctx?.webuiAutomation
+        || ctx?.invocationReviewerCatalog
+      ) {
+        return { content: [{ type: "text" as const, text: `Forbidden: begin_direct_audit is not permitted for role ${config.principalRole ?? "unknown"}.` }], isError: true };
+      }
       const denied = reviewerAuthorityDenial(config);
       if (denied) return denied;
+      if (ctx?.workspaceSessionId && ctx.workspaceSessionId !== workspaceId) {
+        return { content: [{ type: "text" as const, text: "Forbidden: workspace does not match this connection's bound workspace." }], isError: true };
+      }
+      if (ctx && !(ctx.globalRecoveryCapability === true && config.principalRole === "reviewer")) {
+        try {
+          const ws = config.workspaces.getWorkspace(workspaceId);
+          const activeLease = config.workSessions.getActiveWorkspaceLease?.(ws.root);
+          if (activeLease?.workSessionId) {
+            const leaseSession = config.workSessions.get(activeLease.workSessionId);
+            const callerPrincipal = livePrincipalId(config);
+            const callerOwner = liveOwnerContextId(config);
+            const foreignPrincipal = Boolean(leaseSession?.principalId && callerPrincipal && leaseSession.principalId !== callerPrincipal);
+            const foreignOwner = Boolean(leaseSession?.ownerContextId && callerOwner && leaseSession.ownerContextId !== callerOwner);
+            if (foreignPrincipal || (foreignOwner && !leaseSession?.principalId)) {
+              return { content: [{ type: "text" as const, text: "Forbidden: workspace is actively leased by another principal." }], isError: true };
+            }
+          }
+        } catch {
+          // Handled by captureMissionBaseline below.
+        }
+      }
       const taskKind = classifyWorkSessionTaskKind(task, "read_only_audit");
-      let auditSource: { kind: "git" | "filesystem"; ref: string } | undefined;
+      let auditSource: { kind: "git" | "filesystem"; ref: string };
       try {
         const baseline = await captureMissionBaseline(config, workspaceId);
         auditSource = { kind: baseline.baselineKind, ref: baseline.baselineRef };
-      } catch {
-        // Non-snapshot test stubs may omit reviewCheckpoints; real workspaces
-        // always bind their server-owned source snapshot at begin.
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return {
+          content: [{
+            type: "text" as const,
+            text: `audit_source_unavailable: Cannot begin direct audit without capturing an immutable initial workspace source snapshot (${detail}).`,
+          }],
+          isError: true,
+        };
       }
       const taskContract = {
         ...buildWorkSessionTaskContract(task, {
@@ -870,7 +950,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           requiredComponents,
           reportDepth: "full",
         }),
-        ...(auditSource ? { auditSource } : {}),
+        auditSource,
       };
       const session = config.workSessions.create({
         workspaceSessionId: workspaceId,
@@ -887,7 +967,10 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
       // session keeps its durable owner/principal identity, so a new
       // transport reattaches explicitly (reattach_direct_audit) instead of
       // inheriting an unscoped global active session.
-      config.workspaces.setActiveSession(workspaceId, session.id, liveConnectionIdentity(config).mcpSessionId);
+      const scopeKey = workspaceScopeSessionKey(config);
+      if (scopeKey || !config.connectionContext) {
+        config.workspaces.setActiveSession(workspaceId, session.id, scopeKey);
+      }
       return {
         content: [{
           type: "text" as const,
@@ -926,11 +1009,29 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
     },
     config,
     async ({ sessionId }) => {
+      const ctx = config.connectionContext;
+      if (
+        config.principalRole === "worker"
+        || config.principalRole === "peer"
+        || ctx?.authenticatedRole === "worker"
+        || ctx?.authenticatedRole === "peer"
+        || ctx?.agentPtyReviewBinding
+        || ctx?.workerControlBinding
+        || ctx?.authenticatedParticipant
+        || ctx?.participantAuthError
+        || ctx?.webuiAutomation
+        || ctx?.invocationReviewerCatalog
+      ) {
+        return { content: [{ type: "text" as const, text: `Forbidden: reattach_direct_audit is not permitted for role ${config.principalRole ?? "unknown"}.` }], isError: true };
+      }
       const denied = reviewerAuthorityDenial(config);
       if (denied) return denied;
       const session = config.workSessions.get(sessionId);
       if (!session) {
         return { content: [{ type: "text" as const, text: "Session not found." }], isError: true };
+      }
+      if (ctx?.workspaceSessionId && ctx.workspaceSessionId !== session.workspaceSessionId) {
+        return { content: [{ type: "text" as const, text: "Forbidden: audit belongs to a different workspace than this connection." }], isError: true };
       }
       // Authorization: the reattaching transport must carry the same durable
       // principal or owner context that created the audit. A missing identity
@@ -952,7 +1053,10 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
           isError: true,
         };
       }
-      config.workspaces.setActiveSession(session.workspaceSessionId, session.id, liveConnectionIdentity(config).mcpSessionId);
+      const scopeKey = workspaceScopeSessionKey(config);
+      if (scopeKey || !config.connectionContext) {
+        config.workspaces.setActiveSession(session.workspaceSessionId, session.id, scopeKey);
+      }
       return {
         content: [{ type: "text" as const, text: `Audit session ${sessionId} reattached to this transport; tool telemetry now attributes to it.` }],
         structuredContent: { sessionId, workspaceId: session.workspaceSessionId, reattached: true },
@@ -972,7 +1076,7 @@ export function registerWorkResultTools(server: McpServer, config: BridgeConfig)
         // P1: the structured report contract. An explicit array (possibly
         // empty) states the findings; each finding carries its disposition,
         // and a FIXED finding must carry independent verification evidence.
-        findings: z.array(z.unknown()).optional().describe("Structured audit findings with dispositions. Required: pass an explicit array (empty when the audit found nothing)."),
+        findings: z.array(auditFindingSchema).max(MAX_AUDIT_FINDINGS).describe("Required structured audit findings with dispositions. Pass [] when the audit found nothing; every finding carries a disposition, and FIXED requires independent verification evidence."),
         clientMutationId: z.string().min(1).max(200).optional(),
       },
       outputSchema: {

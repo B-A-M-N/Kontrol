@@ -21,6 +21,10 @@ import { resolveReviewerAuthority, reviewerAuthorityErrorText } from "../mcp/rev
 import { unquoteGitPath } from "../review-browser/webui-cloud-projection.js";
 import { authorizeParticipantOperation } from "../participants/authorization-service.js";
 import type { ParticipantOperation } from "../participants/types.js";
+import {
+  evaluateWorkflowAdmission,
+  type WorkflowAdmissionDecision,
+} from "../mcp/tool-catalog-handshake.js";
 
 export interface LiveWaiterRegistry {
   add(sessionId: string): string;
@@ -201,6 +205,63 @@ export function isReviewer(role?: PrincipalRole): boolean {
   return role === "reviewer";
 }
 
+/**
+ * Single authoritative supervised-mission admission gate for both
+ * `submit_to_coding_agent({ missionContract })` and `begin_supervised_work`.
+ * Always delegates to `evaluateWorkflowAdmission` when running on a real MCP
+ * connection (`config.evaluateWorkflowAdmission`) or when any catalog state is
+ * attached to `connectionContext`. Never silently admits a mission on an
+ * unacknowledged, stale, or incomplete host surface.
+ */
+export function evaluateMissionControlAdmission(config: BridgeConfig): WorkflowAdmissionDecision {
+  if (config.evaluateWorkflowAdmission) {
+    return config.evaluateWorkflowAdmission("supervised_mission_control");
+  }
+  const ctx = config.connectionContext;
+  if (ctx) {
+    return evaluateWorkflowAdmission({
+      profile: "supervised_mission_control",
+      advertised: ctx.serverAdvertisedCatalog,
+      confirmed: ctx.hostConfirmedCatalog,
+      expectedConnectionGeneration: ctx.connectionGeneration,
+      expectedMcpSessionId: ctx.mcpSessionId,
+      expectedServerVersion: config.toolSurfaceVersion,
+      requireHostConfirmation: true,
+      prerequisiteAvailable: Boolean(config.missionLedger),
+      prerequisiteMissingLabel: "mission_ledger",
+    });
+  }
+  if (!config.missionLedger) {
+    return {
+      allowed: false,
+      profile: "supervised_mission_control",
+      errorCode: "mission_surface_unavailable",
+      reason: "Mission ledger is unavailable.",
+      missingCapabilities: ["mission_ledger"],
+      serverAdvertisedQualified: false,
+      hostConfirmedQualified: false,
+    };
+  }
+  // Direct unit harness without connectionContext (no MCP transport).
+  return {
+    allowed: true,
+    profile: "supervised_mission_control",
+    missingCapabilities: [],
+    serverAdvertisedQualified: true,
+    hostConfirmedQualified: false,
+  };
+}
+
+/**
+ * Per-connection workspace-state scope key (for setActiveSession /
+ * getCurrentWorkSessionId). On stateless HTTP where mcpSessionId is absent,
+ * uses the server-verified owner context rather than sharing the global
+ * DEFAULT_WORKSPACE_SESSION_ID slot across unrelated callers.
+ */
+export function workspaceScopeSessionKey(config: ReviewerContextSource): string | undefined {
+  return liveConnectionIdentity(config).mcpSessionId ?? liveOwnerContextId(config);
+}
+
 import { isActionableReviewerContext, type VerifiedReviewerContext } from "../review-routing/defaults.js";
 
 export type ReviewerContextSource = Pick<
@@ -297,10 +358,12 @@ export function liveOwnerContextId(config: ReviewerContextSource): string | unde
   return mcpOwnerContextId(identity);
 }
 
-/** Durable authenticated principal, distinct from transport/conversation scope. */
+/** Durable authenticated principal, distinct from transport/conversation scope and auth-source fallback labels. */
 export function livePrincipalId(config: ReviewerContextSource): string | undefined {
-  return config.connectionContext?.authenticatedPrincipalId?.trim()
-    || config.principalId?.trim();
+  if (config.connectionContext) {
+    return config.connectionContext.authenticatedPrincipalId?.trim() || undefined;
+  }
+  return config.principalId?.trim() || undefined;
 }
 
 export async function captureMissionBaseline(
@@ -664,14 +727,36 @@ export function resolveDelegationContext(
  * defeats the correlation contract. Enforced only when a binding is present
  * (a non-dispatched client has no connectionWorkSessionId and is unrestricted).
  */
+function isLiveWorkerLeaseValid(
+  lease: ReturnType<BridgeConfig["workSessions"]["getWorkspaceLeaseForSession"]>,
+  nonce: string | undefined,
+): boolean {
+  if (!nonce) return !lease;
+  if (!lease) return false;
+  if (lease.leaseNonce !== nonce) return false;
+  const expiresMs = Date.parse(lease.expiresAt);
+  return Number.isFinite(expiresMs) && expiresMs > Date.now();
+}
+
 export function assertWorkerSessionBinding(config: BridgeConfig, sessionId: string) {
-  if (config.principalRole === "worker" && config.connectionWorkSessionId && sessionId !== config.connectionWorkSessionId) {
-    return forbidden(config.principalRole, "cross-session access");
-  }
-  if (config.principalRole === "worker" && config.connectionWorkSessionId === sessionId) {
-    const lease = config.workSessions.getWorkspaceLeaseForSession(sessionId);
-    if (lease && lease.leaseNonce !== config.connectionWorkspaceLeaseNonce) {
-      return forbidden(config.principalRole, "stale workspace lease");
+  if (config.principalRole === "worker") {
+    const boundSessionId = config.connectionWorkSessionId ?? config.connectionContext?.workSessionId;
+    if (!boundSessionId && config.connectionContext) {
+      return forbidden(config.principalRole, "unbound worker session access");
+    }
+    if (boundSessionId && sessionId !== boundSessionId) {
+      return forbidden(config.principalRole, "cross-session access");
+    }
+    if (boundSessionId === sessionId) {
+      const lease = config.workSessions.getWorkspaceLeaseForSession(sessionId);
+      const nonce = config.connectionWorkspaceLeaseNonce ?? config.connectionContext?.workspaceLeaseNonce;
+      if (nonce) {
+        if (!isLiveWorkerLeaseValid(lease, nonce)) {
+          return forbidden(config.principalRole, "stale workspace lease");
+        }
+      } else if (lease) {
+        return forbidden(config.principalRole, "stale workspace lease");
+      }
     }
   }
   return null;
@@ -688,10 +773,11 @@ export function assertWorkerSessionBinding(config: BridgeConfig, sessionId: stri
  */
 export function requireWorkerDeliveryBinding(config: BridgeConfig, sessionId: string) {
   if (config.principalRole !== "worker") return null;
-  if (!config.connectionWorkSessionId) {
+  const boundSessionId = config.connectionWorkSessionId ?? config.connectionContext?.workSessionId;
+  if (!boundSessionId) {
     return forbidden(config.principalRole, "unbound worker has no message delivery authority");
   }
-  if (config.connectionWorkSessionId !== sessionId) {
+  if (boundSessionId !== sessionId) {
     return forbidden(config.principalRole, "cross-session message delivery");
   }
   return assertWorkerSessionBinding(config, sessionId);
@@ -751,10 +837,12 @@ export function requireParticipantOperation(
 
 function canMutateWorkSession(config: BridgeConfig, sessionId: string): boolean {
   if (config.principalRole === "worker") {
-    if (config.connectionWorkSessionId !== sessionId) return false;
+    const boundSessionId = config.connectionWorkSessionId ?? config.connectionContext?.workSessionId;
+    if (boundSessionId !== sessionId) return false;
     const lease = config.workSessions.getWorkspaceLeaseForSession(sessionId);
-    if (lease && lease.leaseNonce !== config.connectionWorkspaceLeaseNonce) return false;
-    return true;
+    const nonce = config.connectionWorkspaceLeaseNonce ?? config.connectionContext?.workspaceLeaseNonce;
+    if (nonce) return isLiveWorkerLeaseValid(lease, nonce);
+    return !lease;
   }
   const ctx = config.connectionContext;
   if (ctx?.authenticatedParticipant || ctx?.participantAuthError) {
@@ -784,7 +872,21 @@ function canMutateWorkSession(config: BridgeConfig, sessionId: string): boolean 
 }
 
 export function requireWorkSessionRead(config: BridgeConfig, sessionId: string) {
-  if (config.principalRole === "worker" && (config.connectionWorkSessionId === sessionId || !config.connectionWorkSessionId)) return null;
+  if (config.principalRole === "worker") {
+    const boundSessionId = config.connectionWorkSessionId ?? config.connectionContext?.workSessionId;
+    if (boundSessionId) {
+      return boundSessionId === sessionId
+        ? null
+        : forbidden(config.principalRole, "cross-session work-session read");
+    }
+    // Fail closed on real MCP connections: an unbound worker connection must
+    // never read arbitrary work sessions. Legacy unit harnesses without
+    // connectionContext preserve their existing fixture behavior.
+    if (config.connectionContext) {
+      return forbidden(config.principalRole, "unbound worker work-session read");
+    }
+    return null;
+  }
   const ctx = config.connectionContext;
   if (ctx?.authenticatedParticipant || ctx?.participantAuthError) {
     return requireParticipantOperation(config, "inspect_submission", { workSessionId: sessionId });
@@ -960,7 +1062,7 @@ export function renderMissionPrompt(config: BridgeConfig, workSessionId: string,
   // worker requirement and must not be confused with the user-authored mission
   // contract or work-order instructions.
   lines.push("");
-  lines.push("Submit evidence in your review summary. The WebUI supervisor decides mission completion; do not self-approve.");
+  lines.push("Submit evidence in your review summary. The authenticated designated reviewer decides mission completion; do not self-approve.");
   return lines.join("\n");
 }
 

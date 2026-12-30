@@ -126,6 +126,20 @@ export interface ConnectionContext {
   approvalCorrelationId?: string;
   /** Exact catalog observed for this authenticated modern-protocol client. */
   toolCatalogFingerprint?: { sha256: string; toolCount: number };
+  /** Unique per-McpServer connection generation; invalidates stale catalog qualifications on reconnect. */
+  connectionGeneration?: string;
+  /** Internal server-only flag set exclusively by stateless-handler.ts when rehydrating verified per-client catalog state across stateless HTTP requests. */
+  statelessCatalogHydrated?: boolean;
+  /** Server-advertised tools/list snapshot for this exact connection generation (never proves host retention). */
+  serverAdvertisedCatalog?: import("./tool-catalog-handshake.js").ServerAdvertisedCatalog;
+  /** Host-confirmed catalog acknowledgement bound to this exact connection generation. */
+  hostConfirmedCatalog?: import("./tool-catalog-handshake.js").HostConfirmedCatalog;
+  /** Exact tool names observed in tools/list for this connection (server-advertised). */
+  observedToolNames?: readonly string[];
+  /** Workflow profiles confirmed by the host for this connection generation (empty/undefined until acknowledged). */
+  qualifiedWorkflowProfiles?: readonly import("./tool-catalog-handshake.js").WorkflowProfileId[];
+  /** True when the host acknowledged a verified capped prefix of the server catalog. */
+  hostToolCatalogCapped?: boolean;
   /** Client-declared capabilities, used for catalog handshake and optional surface extensions. */
   clientCapabilities?: { extensions?: Record<string, unknown> };
   /**

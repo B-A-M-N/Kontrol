@@ -7,6 +7,9 @@ export const AUDIT_INSPECTION_TOOLS = Object.freeze([
   "kontrol-read",
   "kontrol-grep",
   "kontrol-glob",
+  "kontrol-ls",
+  "git_status",
+  "git_log",
   "git_show",
   "git_diff",
 ] as const);

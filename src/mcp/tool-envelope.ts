@@ -19,6 +19,7 @@ import { toolNames } from "./tool-names.js";
 import { WorkspaceMutationAuthorityError, WorkspaceMutationBlockedError } from "./mutation-barrier.js";
 import type { ConnectionContext } from "./connection-context.js";
 import { assertWorkerWorkspaceBinding } from "./process-tool-response.js";
+import { mcpOwnerContextId } from "./owner-context.js";
 import { peerMayProposePatches, peerOwnsWorktree, peerSensitivePathDenied, peerWorkspaceDenied } from "../peer/workspace-guard.js";
 
 export interface ToolEnvelopeDeps {
@@ -53,11 +54,19 @@ export interface ToolEnvelope {
 export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
   const { config, workspaces, reviewCheckpoints, workSessions, eventStore, connectionContext, scheduledExecutionPolicyFor } = deps;
 
+  function activeWorkspaceWorkSessionId(workspaceId: string): string | undefined {
+    if (connectionContext?.workSessionId) return connectionContext.workSessionId;
+    if (connectionContext) {
+      const scopeKey = connectionContext.mcpSessionId ?? mcpOwnerContextId(connectionContext);
+      if (!scopeKey) return undefined;
+      return workspaces.getCurrentWorkSessionId(workspaceId, scopeKey);
+    }
+    return workspaces.getCurrentWorkSessionId(workspaceId);
+  }
+
   async function resolveObservedSource(workspaceId: string): Promise<ObservedSourceSnapshot | null | undefined> {
     if (!workSessions) return undefined;
-    const workSessionId =
-      connectionContext?.workSessionId
-        ?? workspaces.getCurrentWorkSessionId(workspaceId, connectionContext?.mcpSessionId);
+    const workSessionId = activeWorkspaceWorkSessionId(workspaceId);
     if (!workSessionId) return undefined;
     try {
       const workspace = workspaces.getWorkspace(workspaceId);
@@ -103,9 +112,7 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
       // bound to THIS MCP connection, falling back to the per-transport active
       // session for non-delegated (direct) tool calls. The shared project record
       // never acts as an attribution fallback.
-      const workSessionId =
-        connectionContext?.workSessionId
-          ?? workspaces.getCurrentWorkSessionId(workspaceId, connectionContext?.mcpSessionId);
+      const workSessionId = activeWorkspaceWorkSessionId(workspaceId);
       if (!workSessionId) return;
 
       const session = workSessions.get(workSessionId);
@@ -130,12 +137,11 @@ export function createToolEnvelope(deps: ToolEnvelopeDeps): ToolEnvelope {
         ? shellTelemetrySync(String(input.command ?? ""), 160)
         : undefined;
       // Only stamp _kontrolSource when a live observed snapshot was obtained.
-      // When observedSource === null (live capture failed), leave the event
-      // unstamped so audit provenance fails closed rather than stamping stale
-      // historical auditSource.
-      const effectiveSource = observedSource === null
-        ? undefined
-        : (observedSource ?? session.taskContract?.auditSource);
+      // Never fall back to historical taskContract.auditSource when live
+      // snapshot capture was omitted or failed — provenance must fail closed.
+      const effectiveSource = observedSource && observedSource.kind && observedSource.ref
+        ? observedSource
+        : undefined;
       const basePersistedInput = shellTelemetryInput
         ? { commandHash: shellTelemetryInput.commandHash, commandPreview: shellTelemetryInput.commandPreview, commandLength: shellTelemetryInput.commandLength }
         : cleanRedactedInput;

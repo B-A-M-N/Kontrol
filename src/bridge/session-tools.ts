@@ -11,7 +11,7 @@ import type { WorkSession, WorkSessionSubmission } from "../work-sessions/types.
 import { cancelRemoteRun, selectHealthyAgent } from "../acp-gateway.js";
 import { TERMINAL_STATUSES } from "../review-workflow.js";
 import { registerMutationAppTool } from "./app-tool.js";
-import { assertWorkerSessionBinding, buildWorkSessionTaskContract, forbidden, isReviewer, liveConnectionIdentity, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, reviewClaimContextId, reviewerAuthorityDenial, workspaceAppModelAndAppMeta } from "./shared.js";
+import { assertWorkerSessionBinding, buildWorkSessionTaskContract, forbidden, isReviewer, liveConnectionIdentity, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, reviewClaimContextId, reviewerAuthorityDenial, workspaceAppModelAndAppMeta, workspaceScopeSessionKey } from "./shared.js";
 import { resolveReviewerAuthority, reviewerAuthorityErrorText } from "../mcp/reviewer-authority.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
@@ -125,18 +125,69 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
     },
     config,
     async ({ workspaceId, title, task, reportDepth, completionPolicy, workerIdentity }) => {
+      const ctx = config.connectionContext;
+      if (
+        config.principalRole === "worker"
+        || config.principalRole === "peer"
+        || ctx?.authenticatedRole === "worker"
+        || ctx?.authenticatedRole === "peer"
+        || ctx?.agentPtyReviewBinding
+        || ctx?.workerControlBinding
+        || ctx?.authenticatedParticipant
+        || ctx?.participantAuthError
+        || ctx?.webuiAutomation
+        || ctx?.invocationReviewerCatalog
+      ) {
+        return forbidden(config.principalRole, "start_work_session");
+      }
+      if (ctx?.reviewerContextDenialReason) {
+        const denied = reviewerAuthorityDenial(config);
+        if (denied) return denied;
+        return forbidden(config.principalRole, "start_work_session");
+      }
+      const verifiedPrincipalId = livePrincipalId(config);
+      if (ctx) {
+        // Require a verified authenticated principal; never allow anonymous
+        // connections or auth mechanisms ("oauth", "connector_token") to
+        // masquerade as a human/actor principal.
+        if (!verifiedPrincipalId || ctx.authSource === "anonymous") {
+          return forbidden(config.principalRole, "start_work_session");
+        }
+        if (ctx.workspaceSessionId && ctx.workspaceSessionId !== workspaceId) {
+          return forbidden(config.principalRole, "start_work_session");
+        }
+      }
       try {
-        config.workspaces.getWorkspace(workspaceId);
+        const workspace = config.workspaces.getWorkspace(workspaceId);
+        // Validate workspace ownership: if an active checkout modify lease is
+        // currently held by another principal/owner, a non-global-recovery
+        // caller may not pollute that workspace with a new work session.
+        if (ctx && !(ctx.globalRecoveryCapability === true && isReviewer(config.principalRole))) {
+          const activeLease = config.workSessions.getActiveWorkspaceLease?.(workspace.root);
+          if (activeLease && activeLease.workSessionId) {
+            const leaseSession = config.workSessions.get(activeLease.workSessionId);
+            const callerOwner = liveOwnerContextId(config);
+            const foreignPrincipal = Boolean(leaseSession?.principalId && verifiedPrincipalId && leaseSession.principalId !== verifiedPrincipalId);
+            const foreignOwner = Boolean(leaseSession?.ownerContextId && callerOwner && leaseSession.ownerContextId !== callerOwner);
+            if (foreignPrincipal || (foreignOwner && !leaseSession?.principalId)) {
+              return forbidden(config.principalRole, "start_work_session");
+            }
+          }
+        }
         const taskContract = (task || reportDepth)
           ? buildWorkSessionTaskContract(task ?? title ?? "", { reportDepth })
           : undefined;
+        // Persist a truthful actor identity — never substitute authSource
+        // ("oauth", "connector_token") or hardcoded "cli" for a human principal.
+        const submittedBy = verifiedPrincipalId
+          ?? (config.principalRole === "reviewer" ? "reviewer" : "client");
         const session = config.workSessions.create({
           workspaceSessionId: workspaceId,
-          submittedBy: "cli",
+          submittedBy,
           title,
           completionPolicy,
           ownerContextId: liveOwnerContextId(config) ?? config.principalId,
-          principalId: livePrincipalId(config),
+          principalId: verifiedPrincipalId,
           ...(taskContract ? { taskKind: taskContract.taskKind, taskContract } : {}),
         });
         if (workerIdentity) {
@@ -154,7 +205,10 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
             sourceDispatchIdempotencyKey: `client:${session.id}:initial`,
           });
         }
-        config.workspaces.setActiveSession(workspaceId, session.id, liveConnectionIdentity(config).mcpSessionId);
+        const scopeKey = workspaceScopeSessionKey(config);
+        if (scopeKey || !config.connectionContext) {
+          config.workspaces.setActiveSession(workspaceId, session.id, scopeKey);
+        }
         return {
           content: [{ type: "text" as const, text: `Session ${session.id} active. Tool calls will be logged. ${session.completionPolicy === "agent_completion" ? "This session does not require reviewer approval." : "Use submit_for_review when ready."}` }],
           structuredContent: { sessionId: session.id, status: "in_progress", completionPolicy: session.completionPolicy, workflowMode: session.workflowMode },
@@ -479,6 +533,16 @@ export function registerSessionTools(server: McpServer, config: BridgeConfig): v
     async ({ sessionId }) => {
       const startedAt = performance.now();
       try {
+        if (
+          config.principalRole === "worker"
+          || config.principalRole === "peer"
+          || config.connectionContext?.authenticatedRole === "worker"
+          || config.connectionContext?.authenticatedRole === "peer"
+          || config.connectionContext?.authenticatedParticipant
+          || config.connectionContext?.participantAuthError
+        ) {
+          return forbidden(config.principalRole, "get_work_session_snapshot");
+        }
         const access = requireWorkSessionRead(config, sessionId);
         if (access) return access;
         const buildSnapshot = () => {

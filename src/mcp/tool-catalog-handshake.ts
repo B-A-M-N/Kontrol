@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod/v4";
 import { CANONICAL_WEBUI_PROTOCOL_TOOL_NAMES } from "./protocol-contract-registry.js";
+import { CANONICAL_INVOCATION_REVIEWER_TOOL_NAMES } from "../reviewer-invocation/catalog-descriptor.js";
 
 export const TOOL_CATALOG_ACK_METHOD = "notifications/experimental/kontrol/tool-catalog-accepted";
 export const TOOL_CATALOG_ACK_CAPABILITY = "kontrol.dev/tool-catalog-ack-v1";
@@ -21,27 +22,407 @@ export type ToolCatalogHandshakeRejectionReason =
   | "client_capability_missing"
   | "server_version_mismatch"
   | "host_catalog_fingerprint_mismatch"
-  | "host_catalog_tool_count_mismatch";
+  | "host_catalog_tool_count_mismatch"
+  | "workflow_profile_incomplete";
+
+export type WorkflowProfileId =
+  | "ordinary_coding_review"
+  | "supervised_mission_control"
+  | "direct_audit"
+  | "worker_execution"
+  | "external_invocation_reviewer"
+  | "webui_automation_reviewer"
+  | "worker_control"
+  | "pty_review_relay"
+  | "participant_execution"
+  | "participant_review"
+  | "peer_workspace";
+
+export type CapabilityRequirement =
+  | { readonly kind: "tool"; readonly name: string }
+  | { readonly kind: "any_of"; readonly label: string; readonly tools: readonly string[] };
+
+const reqTool = (name: string): CapabilityRequirement => Object.freeze({ kind: "tool", name });
+const reqAny = (label: string, tools: readonly string[]): CapabilityRequirement =>
+  Object.freeze({ kind: "any_of", label, tools: Object.freeze([...tools]) });
+
+export interface WorkflowProfileQualification {
+  profile: WorkflowProfileId;
+  qualified: boolean;
+  missingActions: string[];
+}
+
+export interface CatalogWorkflowQualification {
+  qualifiedProfiles: WorkflowProfileId[];
+  profiles: Record<WorkflowProfileId, WorkflowProfileQualification>;
+}
+
+/** Server-advertised tools/list snapshot — never proves host retention or callability. */
+export interface ServerAdvertisedCatalog {
+  readonly serverVersion: string;
+  readonly connectionGeneration: string;
+  readonly mcpSessionId?: string;
+  readonly fingerprint: ToolCatalogFingerprint;
+  readonly toolNames: readonly string[];
+  readonly toolDescriptors: readonly Record<string, unknown>[];
+  readonly observedAt: string;
+  readonly advertisedProfiles: CatalogWorkflowQualification;
+}
+
+/** Host-confirmed catalog bound to exact connection generation, version, and hash. */
+export interface HostConfirmedCatalog {
+  readonly status: "confirmed_full" | "confirmed_capped_prefix" | "rejected";
+  readonly serverVersion: string;
+  readonly connectionGeneration: string;
+  readonly mcpSessionId?: string;
+  readonly hostCatalogSha256: string;
+  readonly hostToolCount: number;
+  readonly confirmedToolNames: readonly string[];
+  readonly qualifiedProfiles: CatalogWorkflowQualification;
+  readonly confirmedAt: string;
+  readonly reason?: ToolCatalogHandshakeRejectionReason;
+}
+
+export type WorkflowAdmissionErrorCode =
+  | "mission_surface_unacknowledged"
+  | "mission_surface_incomplete"
+  | "mission_surface_stale"
+  | "mission_surface_unavailable";
+
+export interface WorkflowAdmissionDecision {
+  readonly allowed: boolean;
+  readonly profile: WorkflowProfileId;
+  readonly errorCode?: WorkflowAdmissionErrorCode;
+  readonly reason?: string;
+  readonly missingCapabilities: readonly string[];
+  readonly serverAdvertisedQualified: boolean;
+  readonly hostConfirmedQualified: boolean;
+}
+
+export function buildServerAdvertisedCatalog(input: {
+  serverVersion: string;
+  connectionGeneration: string;
+  mcpSessionId?: string;
+  descriptor: unknown;
+  observedAt?: string;
+}): ServerAdvertisedCatalog | undefined {
+  const fingerprint = fingerprintToolCatalog(input.descriptor);
+  if (!fingerprint) return undefined;
+  const rawTools = (input.descriptor as { tools?: unknown[] }).tools ?? [];
+  const toolDescriptors = rawTools.filter(
+    (tool): tool is Record<string, unknown> => Boolean(tool && typeof tool === "object" && typeof (tool as { name?: unknown }).name === "string"),
+  );
+  const toolNames = toolDescriptors.map((tool) => String(tool.name));
+  return {
+    serverVersion: input.serverVersion,
+    connectionGeneration: input.connectionGeneration,
+    ...(input.mcpSessionId ? { mcpSessionId: input.mcpSessionId } : {}),
+    fingerprint,
+    toolNames,
+    toolDescriptors,
+    observedAt: input.observedAt ?? new Date().toISOString(),
+    advertisedProfiles: qualifyCatalogWorkflowProfiles(toolNames),
+  };
+}
 
 export function evaluateToolCatalogAcknowledgement(input: {
   expected?: ToolCatalogFingerprint;
+  advertised?: ServerAdvertisedCatalog;
   received: Pick<ToolCatalogAcceptedNotification["params"], "serverVersion" | "hostCatalogSha256" | "hostToolCount">;
   authoritativeServerVersion: string;
   clientSupportsExtension: boolean;
-}): { status: "accepted" | "rejected"; reason?: ToolCatalogHandshakeRejectionReason } {
-  const { expected, received } = input;
-  const reason: ToolCatalogHandshakeRejectionReason | undefined = !expected
-    ? "tools_list_not_observed"
-    : !input.clientSupportsExtension
-      ? "client_capability_missing"
-      : received.serverVersion !== input.authoritativeServerVersion
-        ? "server_version_mismatch"
-        : received.hostCatalogSha256 !== expected.sha256
-          ? "host_catalog_fingerprint_mismatch"
-          : received.hostToolCount !== expected.toolCount
-            ? "host_catalog_tool_count_mismatch"
-            : undefined;
-  return reason ? { status: "rejected", reason } : { status: "accepted" };
+  observedToolNames?: readonly string[];
+  requiredProfiles?: readonly WorkflowProfileId[];
+  connectionGeneration?: string;
+  mcpSessionId?: string;
+  confirmedAt?: string;
+}): {
+  status: "accepted" | "rejected";
+  reason?: ToolCatalogHandshakeRejectionReason;
+  workflowQualification?: CatalogWorkflowQualification;
+  hostConfirmedCatalog?: HostConfirmedCatalog;
+} {
+  const expected = input.advertised?.fingerprint ?? input.expected;
+  const observedNames = input.advertised?.toolNames ?? input.observedToolNames;
+  const descriptors = input.advertised?.toolDescriptors;
+  const received = input.received;
+  const confirmedAt = input.confirmedAt ?? new Date().toISOString();
+  const generation = input.advertised?.connectionGeneration ?? input.connectionGeneration ?? "unbounded";
+  const mcpSessionId = input.advertised?.mcpSessionId ?? input.mcpSessionId;
+
+  const makeRejected = (
+    reason: ToolCatalogHandshakeRejectionReason,
+    confirmedToolNames: readonly string[] = [],
+    confirmedStatus: HostConfirmedCatalog["status"] = "rejected",
+  ) => {
+    const workflowQualification = observedNames !== undefined
+      ? qualifyCatalogWorkflowProfiles(confirmedToolNames)
+      : undefined;
+    const hostConfirmedCatalog: HostConfirmedCatalog | undefined = workflowQualification
+      ? {
+          status: confirmedStatus,
+          serverVersion: received.serverVersion,
+          connectionGeneration: generation,
+          ...(mcpSessionId ? { mcpSessionId } : {}),
+          hostCatalogSha256: received.hostCatalogSha256,
+          hostToolCount: received.hostToolCount,
+          confirmedToolNames,
+          qualifiedProfiles: workflowQualification,
+          confirmedAt,
+          reason,
+        }
+      : undefined;
+    return {
+      status: "rejected" as const,
+      reason,
+      ...(workflowQualification ? { workflowQualification } : {}),
+      ...(hostConfirmedCatalog ? { hostConfirmedCatalog } : {}),
+    };
+  };
+
+  if (!expected) return makeRejected("tools_list_not_observed");
+  if (!input.clientSupportsExtension) return makeRejected("client_capability_missing");
+  if (received.serverVersion !== input.authoritativeServerVersion) return makeRejected("server_version_mismatch");
+
+  // Exact full-catalog confirmation.
+  if (received.hostCatalogSha256 === expected.sha256 && received.hostToolCount === expected.toolCount) {
+    const fullNames = observedNames ?? [];
+    const workflowQualification = observedNames !== undefined
+      ? qualifyCatalogWorkflowProfiles(fullNames)
+      : undefined;
+    if (input.requiredProfiles?.length && workflowQualification) {
+      const missingRequiredProfile = input.requiredProfiles.some(
+        (profile) => !workflowQualification.profiles[profile]?.qualified,
+      );
+      if (missingRequiredProfile) {
+        return makeRejected("workflow_profile_incomplete", fullNames, "confirmed_full");
+      }
+    }
+    const hostConfirmedCatalog: HostConfirmedCatalog | undefined = workflowQualification
+      ? {
+          status: "confirmed_full",
+          serverVersion: input.authoritativeServerVersion,
+          connectionGeneration: generation,
+          ...(mcpSessionId ? { mcpSessionId } : {}),
+          hostCatalogSha256: received.hostCatalogSha256,
+          hostToolCount: received.hostToolCount,
+          confirmedToolNames: fullNames,
+          qualifiedProfiles: workflowQualification,
+          confirmedAt,
+        }
+      : undefined;
+    return {
+      status: "accepted",
+      ...(workflowQualification ? { workflowQualification } : {}),
+      ...(hostConfirmedCatalog ? { hostConfirmedCatalog } : {}),
+    };
+  }
+
+  // Cryptographically verify a capped host prefix: NEVER assume a capped host
+  // kept the first N tools from toolCount alone — require the SHA-256 of the
+  // exact registration-order prefix descriptors[0..hostToolCount) to match.
+  if (
+    descriptors
+    && received.hostToolCount > 0
+    && received.hostToolCount < descriptors.length
+  ) {
+    const prefixDescriptors = descriptors.slice(0, received.hostToolCount);
+    const prefixFp = fingerprintToolCatalog({ tools: prefixDescriptors });
+    if (prefixFp && prefixFp.sha256 === received.hostCatalogSha256) {
+      const prefixNames = (observedNames ?? []).slice(0, received.hostToolCount);
+      return makeRejected("host_catalog_tool_count_mismatch", prefixNames, "confirmed_capped_prefix");
+    }
+    return makeRejected("host_catalog_fingerprint_mismatch");
+  }
+
+  if (received.hostCatalogSha256 !== expected.sha256) {
+    return makeRejected("host_catalog_fingerprint_mismatch");
+  }
+  return makeRejected("host_catalog_tool_count_mismatch");
+}
+
+/**
+ * Single authoritative workflow-admission evaluator shared by workspace-server,
+ * delegation-tools, and mission-tools. Distinguishes server-advertised catalog
+ * state from host-confirmed capability state and fails closed on missing,
+ * unacknowledged, stale, or incomplete host evidence.
+ */
+export function evaluateWorkflowAdmission(input: {
+  profile: WorkflowProfileId;
+  advertised?: ServerAdvertisedCatalog;
+  confirmed?: HostConfirmedCatalog;
+  expectedConnectionGeneration?: string;
+  expectedMcpSessionId?: string;
+  expectedServerVersion?: string;
+  requireHostConfirmation: boolean;
+  prerequisiteAvailable?: boolean;
+  prerequisiteMissingLabel?: string;
+}): WorkflowAdmissionDecision {
+  const { profile, advertised, confirmed } = input;
+  const fullMissing = formatMissingRequirements(WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS[profile]);
+
+  if (input.prerequisiteAvailable === false) {
+    return {
+      allowed: false,
+      profile,
+      errorCode: "mission_surface_unavailable",
+      reason: `Required control-plane dependency (${input.prerequisiteMissingLabel ?? "mission_ledger"}) is unavailable.`,
+      missingCapabilities: [input.prerequisiteMissingLabel ?? "mission_ledger"],
+      serverAdvertisedQualified: false,
+      hostConfirmedQualified: false,
+    };
+  }
+
+  const advertisedMatchesConnection = Boolean(
+    advertised
+    && (!input.expectedConnectionGeneration || advertised.connectionGeneration === input.expectedConnectionGeneration)
+    && (!input.expectedMcpSessionId || advertised.mcpSessionId === input.expectedMcpSessionId)
+    && (!input.expectedServerVersion || advertised.serverVersion === input.expectedServerVersion),
+  );
+  const advertisedCheck = advertisedMatchesConnection && advertised
+    ? advertised.advertisedProfiles.profiles[profile]
+    : undefined;
+  const serverAdvertisedQualified = Boolean(advertisedCheck?.qualified);
+
+  if (!advertised || !advertisedMatchesConnection) {
+    return {
+      allowed: false,
+      profile,
+      errorCode: advertised ? "mission_surface_stale" : "mission_surface_unacknowledged",
+      reason: advertised
+        ? "Server tool-catalog observation belongs to a stale connection generation, session, or server version; re-list and re-acknowledge tools before mission admission."
+        : "No current tools/list observation exists for this connection.",
+      missingCapabilities: fullMissing,
+      serverAdvertisedQualified: false,
+      hostConfirmedQualified: false,
+    };
+  }
+
+  if (!serverAdvertisedQualified) {
+    return {
+      allowed: false,
+      profile,
+      errorCode: "mission_surface_incomplete",
+      reason: `Server catalog for this connection does not expose the complete ${profile} workflow surface.`,
+      missingCapabilities: advertisedCheck?.missingActions ?? fullMissing,
+      serverAdvertisedQualified: false,
+      hostConfirmedQualified: false,
+    };
+  }
+
+  if (!input.requireHostConfirmation) {
+    return {
+      allowed: true,
+      profile,
+      missingCapabilities: [],
+      serverAdvertisedQualified: true,
+      hostConfirmedQualified: Boolean(
+        confirmed
+        && confirmed.status !== "rejected"
+        && confirmed.connectionGeneration === advertised.connectionGeneration
+        && confirmed.serverVersion === advertised.serverVersion
+        && confirmed.qualifiedProfiles.profiles[profile]?.qualified,
+      ),
+    };
+  }
+
+  // Host confirmation is mandatory for mission admission regardless of global
+  // KONTROL_MCP_REQUIRE_TOOL_CATALOG_ACK setting.
+  if (!confirmed) {
+    return {
+      allowed: false,
+      profile,
+      errorCode: "mission_surface_unacknowledged",
+      reason: `Host has not acknowledged its active tool catalog via ${TOOL_CATALOG_ACK_METHOD} for this connection generation.`,
+      missingCapabilities: fullMissing,
+      serverAdvertisedQualified: true,
+      hostConfirmedQualified: false,
+    };
+  }
+
+  const confirmedMatchesGeneration =
+    confirmed.connectionGeneration === advertised.connectionGeneration
+    && confirmed.serverVersion === advertised.serverVersion
+    && (!advertised.mcpSessionId || confirmed.mcpSessionId === advertised.mcpSessionId);
+
+  if (!confirmedMatchesGeneration) {
+    return {
+      allowed: false,
+      profile,
+      errorCode: "mission_surface_stale",
+      reason: "Host catalog acknowledgement is stale (connection generation, session, or server version changed).",
+      missingCapabilities: fullMissing,
+      serverAdvertisedQualified: true,
+      hostConfirmedQualified: false,
+    };
+  }
+
+  if (confirmed.status === "rejected") {
+    return {
+      allowed: false,
+      profile,
+      errorCode: "mission_surface_incomplete",
+      reason: `Host catalog acknowledgement was rejected (${confirmed.reason ?? "unknown"}).`,
+      missingCapabilities: confirmed.qualifiedProfiles.profiles[profile]?.missingActions ?? fullMissing,
+      serverAdvertisedQualified: true,
+      hostConfirmedQualified: false,
+    };
+  }
+
+  // Re-verify cryptographic binding against the CURRENT advertised descriptors
+  // so catalog drift after acknowledgement immediately invalidates admission.
+  if (confirmed.status === "confirmed_full") {
+    if (
+      confirmed.hostCatalogSha256 !== advertised.fingerprint.sha256
+      || confirmed.hostToolCount !== advertised.fingerprint.toolCount
+    ) {
+      return {
+        allowed: false,
+        profile,
+        errorCode: "mission_surface_stale",
+        reason: "Server tool catalog changed after host acknowledgement; re-list and re-acknowledge the current catalog.",
+        missingCapabilities: fullMissing,
+        serverAdvertisedQualified: true,
+        hostConfirmedQualified: false,
+      };
+    }
+  } else if (confirmed.status === "confirmed_capped_prefix") {
+    const prefixFp = fingerprintToolCatalog({
+      tools: advertised.toolDescriptors.slice(0, confirmed.hostToolCount),
+    });
+    if (!prefixFp || prefixFp.sha256 !== confirmed.hostCatalogSha256) {
+      return {
+        allowed: false,
+        profile,
+        errorCode: "mission_surface_stale",
+        reason: "Capped host prefix acknowledgement no longer matches the current server tool catalog.",
+        missingCapabilities: fullMissing,
+        serverAdvertisedQualified: true,
+        hostConfirmedQualified: false,
+      };
+    }
+  }
+
+  const confirmedProfile = confirmed.qualifiedProfiles.profiles[profile];
+  if (!confirmedProfile?.qualified) {
+    return {
+      allowed: false,
+      profile,
+      errorCode: "mission_surface_incomplete",
+      reason: `Host-confirmed tool catalog (${confirmed.hostToolCount} tools, ${confirmed.status}) lacks required ${profile} capabilities.`,
+      missingCapabilities: confirmedProfile?.missingActions ?? fullMissing,
+      serverAdvertisedQualified: true,
+      hostConfirmedQualified: false,
+    };
+  }
+
+  return {
+    allowed: true,
+    profile,
+    missingCapabilities: [],
+    serverAdvertisedQualified: true,
+    hostConfirmedQualified: true,
+  };
 }
 
 function canonicalJson(value: unknown): string {
@@ -91,6 +472,203 @@ export const ToolCatalogAcceptedNotificationSchema = z.object({
 
 export type ToolCatalogAcceptedNotification = z.infer<typeof ToolCatalogAcceptedNotificationSchema>;
 
+/**
+ * Authoritative role- and workflow-specific capability manifests.
+ * Supports mutually exclusive tool-mode alternatives (e.g. `write`/`edit`/`bash`
+ * in minimal/full vs `apply_patch`/`exec_command` in codex) without weakening
+ * capability enforcement.
+ */
+export const WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS: Readonly<Record<WorkflowProfileId, readonly CapabilityRequirement[]>> = Object.freeze({
+  ordinary_coding_review: Object.freeze([
+    reqTool("open_workspace"),
+    reqTool("discover_agents"),
+    reqTool("submit_to_coding_agent"),
+    reqTool("get_work_result"),
+    reqTool("provide_review_feedback"),
+    reqTool("open_approval_center"),
+    reqTool("list_pending_approvals"),
+    reqTool("report_approval_presentation"),
+    reqTool("acknowledge_approval_presentation"),
+    reqTool("provide_policy_approval"),
+  ]),
+  supervised_mission_control: Object.freeze([
+    reqTool("open_workspace"),
+    reqTool("discover_agents"),
+    reqTool("begin_supervised_work"),
+    reqTool("inspect_supervised_work"),
+    reqTool("run_mission_verification"),
+    reqTool("continue_supervised_work"),
+    reqTool("approve_supervised_work"),
+    reqTool("record_mission_outcome_observation"),
+    reqTool("get_work_result"),
+  ]),
+  direct_audit: Object.freeze([
+    reqTool("open_workspace"),
+    reqTool("begin_direct_audit"),
+    reqTool("get_direct_audit_contract"),
+    reqTool("reattach_direct_audit"),
+    reqTool("update_audit_coverage"),
+    reqTool("complete_direct_audit"),
+    reqTool("get_work_result"),
+  ]),
+  worker_execution: Object.freeze([
+    // Bound workspace reopening & structured read-only inspection
+    reqTool("open_workspace"),
+    reqTool("read"),
+    reqTool("grep"),
+    reqTool("glob"),
+    reqTool("ls"),
+    reqTool("git_status"),
+    reqTool("git_log"),
+    reqTool("git_diff"),
+    reqTool("git_show"),
+    // Supported file mutation (mode-aware: edit/write in minimal/full, apply_patch in codex)
+    reqAny("file_edit_or_patch", ["edit", "apply_patch"]),
+    reqAny("file_write_or_patch", ["write", "apply_patch"]),
+    // Bounded command execution & process observation
+    reqAny("command_execution", ["bash", "exec_command"]),
+    reqTool("poll_process"),
+    reqTool("write_stdin"),
+    // Work-session result retrieval, review submission & continuation
+    // (acknowledge_acp_run_output is reviewer/owner-only — workers must never self-acknowledge output)
+    reqTool("get_work_session"),
+    reqTool("get_work_result"),
+    reqTool("get_acp_run_output"),
+    reqTool("submit_for_review"),
+    reqTool("await_review_feedback"),
+    reqTool("check_review_status"),
+    reqTool("get_continuation_prompt"),
+    reqTool("mark_continuation_consumed"),
+    reqTool("post_agent_message"),
+    reqTool("await_agent_reply"),
+    reqTool("ack_agent_reply"),
+    reqTool("update_audit_coverage"),
+  ]),
+  external_invocation_reviewer: Object.freeze(
+    [...CANONICAL_INVOCATION_REVIEWER_TOOL_NAMES].map(reqTool),
+  ),
+  webui_automation_reviewer: Object.freeze([
+    reqTool("read"),
+    reqTool("grep"),
+    reqTool("glob"),
+    reqTool("ls"),
+    reqTool("git_status"),
+    reqTool("git_log"),
+    reqTool("git_diff"),
+    reqTool("git_show"),
+    reqTool("get_review_submission"),
+    reqTool("get_supervisor_decision_input"),
+    reqTool("resolve_agent_message"),
+    reqTool("provide_review_feedback"),
+    reqTool("submit_supervisor_decision"),
+    reqTool("acknowledge_human_approval_notice"),
+  ]),
+  worker_control: Object.freeze([
+    reqTool("post_agent_message"),
+    reqTool("await_agent_reply"),
+    reqTool("ack_agent_reply"),
+  ]),
+  pty_review_relay: Object.freeze([
+    reqTool("submit_for_review"),
+    reqTool("await_review_feedback"),
+    reqTool("post_agent_message"),
+    reqTool("await_agent_reply"),
+  ]),
+  participant_execution: Object.freeze([
+    reqTool("open_workspace"),
+    reqTool("read"),
+    reqTool("grep"),
+    reqTool("glob"),
+    reqTool("ls"),
+    reqTool("git_status"),
+    reqTool("git_log"),
+    reqTool("git_diff"),
+    reqTool("git_show"),
+    reqAny("file_edit_or_patch", ["edit", "apply_patch"]),
+    reqTool("submit_for_review"),
+    reqTool("await_review_feedback"),
+    reqTool("get_work_session"),
+  ]),
+  participant_review: Object.freeze([
+    reqTool("get_review_submission"),
+    reqTool("provide_review_feedback"),
+    reqTool("list_pending_reviews"),
+    reqTool("check_review_status"),
+    reqTool("get_work_session"),
+  ]),
+  peer_workspace: Object.freeze([
+    reqTool("open_workspace"),
+    reqTool("read"),
+    reqTool("grep"),
+    reqTool("glob"),
+    reqTool("ls"),
+    reqTool("git_status"),
+    reqTool("git_log"),
+    reqTool("git_diff"),
+    reqTool("git_show"),
+  ]),
+});
+
+function formatMissingRequirements(requirements: readonly CapabilityRequirement[]): string[] {
+  return requirements.map((req) =>
+    req.kind === "tool" ? req.name : `${req.label}(${req.tools.join("|")})`,
+  );
+}
+
+/** Flat required-action projection for profiles whose requirements are concrete tool names. */
+export const WORKFLOW_PROFILE_REQUIRED_ACTIONS: Readonly<Record<WorkflowProfileId, readonly string[]>> = Object.freeze(
+  Object.fromEntries(
+    (Object.keys(WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS) as WorkflowProfileId[]).map((profile) => [
+      profile,
+      Object.freeze(
+        WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS[profile]
+          .filter((req): req is { readonly kind: "tool"; readonly name: string } => req.kind === "tool")
+          .map((req) => req.name),
+      ),
+    ]),
+  ) as Record<WorkflowProfileId, readonly string[]>,
+);
+
+export const ALL_WORKFLOW_PROFILES: readonly WorkflowProfileId[] = Object.freeze([
+  "ordinary_coding_review",
+  "supervised_mission_control",
+  "direct_audit",
+  "worker_execution",
+  "external_invocation_reviewer",
+  "webui_automation_reviewer",
+  "worker_control",
+  "pty_review_relay",
+  "participant_execution",
+  "participant_review",
+  "peer_workspace",
+]);
+
+export function qualifyCatalogWorkflowProfiles(
+  hostToolNames: Iterable<string>,
+  profiles: readonly WorkflowProfileId[] = ALL_WORKFLOW_PROFILES,
+): CatalogWorkflowQualification {
+  const hostSet = new Set(hostToolNames);
+  const qualifiedProfiles: WorkflowProfileId[] = [];
+  const profileResults = {} as Record<WorkflowProfileId, WorkflowProfileQualification>;
+  for (const profile of profiles) {
+    const requirements = WORKFLOW_PROFILE_CAPABILITY_REQUIREMENTS[profile];
+    const missingActions: string[] = [];
+    for (const req of requirements) {
+      if (req.kind === "tool") {
+        if (!hostSet.has(req.name)) missingActions.push(req.name);
+      } else {
+        if (!req.tools.some((tool) => hostSet.has(tool))) {
+          missingActions.push(`${req.label}(${req.tools.join("|")})`);
+        }
+      }
+    }
+    const qualified = missingActions.length === 0;
+    if (qualified) qualifiedProfiles.push(profile);
+    profileResults[profile] = { profile, qualified, missingActions };
+  }
+  return { qualifiedProfiles, profiles: profileResults };
+}
+
 export const REQUIRED_ACP_WORKFLOW_ACTIONS = Object.freeze([
   "open_workspace",
   "discover_agents",
@@ -100,11 +678,19 @@ export const REQUIRED_ACP_WORKFLOW_ACTIONS = Object.freeze([
   "get_acp_run_output",
   "acknowledge_acp_run_output",
   "submit_for_review",
+  "await_review_feedback",
   "provide_review_feedback",
   "open_approval_center",
   "list_pending_approvals",
+  "report_approval_presentation",
+  "acknowledge_approval_presentation",
   "provide_policy_approval",
   "begin_supervised_work",
+  "inspect_supervised_work",
+  "run_mission_verification",
+  "continue_supervised_work",
+  "approve_supervised_work",
+  "record_mission_outcome_observation",
   "update_audit_coverage",
   "begin_direct_audit",
   "get_direct_audit_contract",
@@ -112,10 +698,6 @@ export const REQUIRED_ACP_WORKFLOW_ACTIONS = Object.freeze([
   "complete_direct_audit",
 ]);
 
-// P0: role-specific required-action sets. A reviewer connection must not be
-// certified complete while reviewer-only actions are absent, and a worker
-// connection must not be certified complete while worker-only actions are
-// absent; the union alone can hide exactly the role's missing surface.
 export const REQUIRED_REVIEWER_WORKFLOW_ACTIONS = Object.freeze([
   "open_workspace",
   "discover_agents",
@@ -128,6 +710,11 @@ export const REQUIRED_REVIEWER_WORKFLOW_ACTIONS = Object.freeze([
   "acknowledge_approval_presentation",
   "provide_policy_approval",
   "begin_supervised_work",
+  "inspect_supervised_work",
+  "run_mission_verification",
+  "continue_supervised_work",
+  "approve_supervised_work",
+  "record_mission_outcome_observation",
   "update_audit_coverage",
   "begin_direct_audit",
   "get_direct_audit_contract",
@@ -135,14 +722,32 @@ export const REQUIRED_REVIEWER_WORKFLOW_ACTIONS = Object.freeze([
   "complete_direct_audit",
 ]);
 
-export const REQUIRED_WORKER_WORKFLOW_ACTIONS = Object.freeze([
-  "open_workspace",
-  "get_work_result",
-  "get_acp_run_output",
-  "acknowledge_acp_run_output",
-  "submit_for_review",
-  "update_audit_coverage",
-]);
+export const REQUIRED_WORKER_WORKFLOW_ACTIONS = WORKFLOW_PROFILE_REQUIRED_ACTIONS.worker_execution;
+
+/**
+ * Resolve the authoritative required-action manifest for a given connection
+ * role so production qualification consumes the role-specific declarations
+ * rather than leaving them as test-only constants.
+ */
+export function requiredWorkflowActionsForRole(
+  role?: "worker" | "reviewer" | "client" | "peer",
+  options: { includeMissionControl?: boolean } = {},
+): readonly string[] {
+  if (role === "worker") return REQUIRED_WORKER_WORKFLOW_ACTIONS;
+  if (role === "peer") return WORKFLOW_PROFILE_REQUIRED_ACTIONS.peer_workspace;
+  if (role === "reviewer" || role === "client") {
+    if (options.includeMissionControl === false) {
+      return Object.freeze([
+        ...new Set([
+          ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.ordinary_coding_review,
+          ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.direct_audit,
+        ]),
+      ]);
+    }
+    return REQUIRED_REVIEWER_WORKFLOW_ACTIONS;
+  }
+  return REQUIRED_ACP_WORKFLOW_ACTIONS;
+}
 
 /**
  * Per-protocol required WebUI tool surfaces (P0-14 / P0-15).

@@ -10,6 +10,7 @@ export type { AutonomyMode, ApprovalMode, SupervisorDecisionMode };
 export interface MissionCaller {
   ownerContextId?: string;
   principalId?: string;
+  actorKind?: import("../supervisor/action-authority.js").SupervisorActorKind;
 }
 
 export interface BeginMissionInput {
@@ -59,6 +60,7 @@ export interface ContinueMissionInput {
   findingUpdates?: Parameters<import("../mission-ledger.js").MissionLedger["updateFindingStatus"]>[1];
   evidence?: ReviewerEvidenceInput[];
   workOrder: WorkOrderInput & { reviewCoverage?: string[]; uncertainty?: unknown[] };
+  caller?: MissionCaller;
 }
 
 export type ContinueMissionResult =
@@ -74,6 +76,7 @@ export interface ApproveMissionInput {
   comments?: string;
   reviewCoverage?: string[];
   uncertainty?: unknown[];
+  caller?: MissionCaller;
 }
 
 export type ApproveMissionResult =

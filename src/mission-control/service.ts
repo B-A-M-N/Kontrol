@@ -272,6 +272,8 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
       }
 
       missionLedger.createWorkOrder(mission.id, workSessionId, workOrder);
+      const reviewerPrincipalId = input.caller?.principalId?.trim() || undefined;
+      const reviewerOwnerContextId = input.caller?.ownerContextId?.trim() || undefined;
       const result = await deps.reviewWorkflow.provideFeedback({
         sessionId: workSessionId,
         submissionId: latest.id,
@@ -281,7 +283,10 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
         comments,
         requiredActions: workOrder.requiredActions,
         invocationOrigin: "internal_supervisor",
-        reviewerId: "supervisor-runtime",
+        reviewerId: reviewerPrincipalId,
+        reviewerPrincipalId,
+        reviewerOwnerContextId,
+        actorKind: input.caller?.actorKind,
       });
       return { kind: "running", continuationId: result.continuationId, findingResolutionErrors, packet: await ports.buildPacket(workSessionId) };
     },
@@ -312,6 +317,8 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
         const reasons = [...approval.reasons, ...findingResolutionErrors];
         return { kind: "blocked", reasons, message: `Approval blocked: ${reasons.join("; ")}`, packet: await ports.buildPacket(workSessionId) };
       }
+      const reviewerPrincipalId = input.caller?.principalId?.trim() || undefined;
+      const reviewerOwnerContextId = input.caller?.ownerContextId?.trim() || undefined;
       try {
         await deps.reviewWorkflow.provideFeedback({
           sessionId: workSessionId,
@@ -321,7 +328,10 @@ export function createMissionControlService(deps: MissionControlDeps): MissionCo
           verdict: "approve",
           comments,
           invocationOrigin: "internal_supervisor",
-          reviewerId: "webui",
+          reviewerId: reviewerPrincipalId,
+          reviewerPrincipalId,
+          reviewerOwnerContextId,
+          actorKind: input.caller?.actorKind,
           completionReportSha256: missionLedger.getCompletionReportHash(workSessionId, context),
         });
       } catch (error) {

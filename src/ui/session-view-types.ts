@@ -401,6 +401,25 @@ export interface WorkSessionViewState {
   mission?: MissionPacketView;
   missionLoading?: boolean;
   missionError?: string;
+  missionErrorKind?: "unknown_tool" | "unauthorized" | "unavailable_capability" | "not_found" | "transport";
+  /** Monotonic request sequence to drop stale async mission-refresh responses across reconnects or session switches. */
+  missionRefreshSeq?: number;
+  /** Authoritative per-action mission capability projection from the current connection. */
+  missionCapabilities?: {
+    missionExists: boolean;
+    canInspect: boolean;
+    canVerify: boolean;
+    canContinue: boolean;
+    canApprove: boolean;
+    canPauseSupervisor?: boolean;
+    canResumeSupervisor?: boolean;
+    canRedriveSupervisor?: boolean;
+    connectionGeneration?: string;
+    reason?: string;
+  };
+  /** Distinguishes "mission exists" from "mission inspection/control tools are available on this connection". */
+  missionControlsAvailable?: boolean;
+  missionControlsUnavailableReason?: string;
   /** Per-session/run/submission report reader state (separated from acknowledgement). */
   auditReport?: {
     targetKey: string;

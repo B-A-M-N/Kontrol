@@ -12,6 +12,7 @@ import { dispatchToRegisteredAgent } from "./dispatch-service.js";
 import { loadSkillIndex } from "../skills.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { forbidden, isReviewer, resolveDelegationContext } from "./shared.js";
+import { assertWorkerWorkspaceBinding } from "../mcp/process-tool-response.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 
@@ -47,9 +48,29 @@ export function registerAgentTools(server: McpServer, config: BridgeConfig): voi
           isError: true,
         };
       }
-      // P1 #29: Use workspace root if workspaceId provided, else fall back to server cwd
+      if (
+        config.principalRole === "peer"
+        || config.connectionContext?.authenticatedRole === "peer"
+        || config.connectionContext?.authenticatedParticipant
+        || config.connectionContext?.participantAuthError
+      ) {
+        return forbidden(config.principalRole, "search_skills");
+      }
+      // P1 #29: Use workspace root if workspaceId provided; workers are
+      // strictly confined to their signed bound workspace and never fall back
+      // to process.cwd() or another workspace.
       let cwd = process.cwd();
-      if (workspaceId) {
+      if (config.principalRole === "worker" || config.connectionContext?.authenticatedRole === "worker") {
+        const effectiveWorkspaceId = workspaceId ?? config.connectionContext?.workspaceSessionId ?? "";
+        const bindingErr = assertWorkerWorkspaceBinding(config.connectionContext, config.workSessions, effectiveWorkspaceId);
+        if (bindingErr) return bindingErr;
+        if (!effectiveWorkspaceId) return forbidden(config.principalRole, "search_skills");
+        try {
+          cwd = config.workspaces.getWorkspace(effectiveWorkspaceId).root;
+        } catch {
+          return forbidden(config.principalRole, "search_skills");
+        }
+      } else if (workspaceId) {
         try {
           const ws = config.workspaces.getWorkspace(workspaceId);
           cwd = ws.root;

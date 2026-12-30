@@ -76,7 +76,9 @@ export function registerBridgeToolsFront(server: McpServer, config: BridgeConfig
 
 /**
  * Back slice: continuation, missions, supervisor administration, scheduling, and handoff.
- * Not on the ChatGPT dispatch path; registers after the workspace tools.
+ * Intentionally kept on the full surface (after workspace tools, outside the capped ~55-tool
+ * host window). Capped clients cannot inspect, verify, continue, or approve missions and are
+ * prevented from admitting a missionContract via submit_to_coding_agent (mission_surface_incomplete).
  */
 export function registerBridgeToolsBack(server: McpServer, config: BridgeConfig): void {
   const guarded = withWebUiAutomationGuard(server, config);

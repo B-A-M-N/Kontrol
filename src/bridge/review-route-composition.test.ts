@@ -39,6 +39,11 @@ import { createWebUiProjectBindingStore } from "../webui-projects/store.js";
 import { createWebUiProjectService, type WebUiProjectBrowserAdapter } from "../webui-projects/service.js";
 import { createWebUiReviewBootstrap } from "../webui-projects/bootstrap.js";
 import { resolveReviewContextForWorkspace } from "../webui-projects/resolver.js";
+import {
+  buildServerAdvertisedCatalog,
+  evaluateToolCatalogAcknowledgement,
+  WORKFLOW_PROFILE_REQUIRED_ACTIONS,
+} from "../mcp/tool-catalog-handshake.js";
 import { registerBridgeTools, runContinuationTick, type BridgeConfig } from "../acp-bridge.js";
 import { dispatchToRegisteredAgent } from "./dispatch-service.js";
 import { reviewBrowserProfiles, reviewBrowserProviderAuth } from "../db/schema.js";
@@ -284,10 +289,41 @@ try {
 
   const reviewerServer = fakeServer();
   registerBridgeTools(reviewerServer as any, { ...baseConfig, principalRole: "reviewer" });
-  const workerServer = fakeServer();
-  registerBridgeTools(workerServer as any, { ...baseConfig, principalRole: "worker" });
   const callReviewer = (name: string, args: any) => reviewerServer.handlers.get(name)!(args);
-  const callWorker = (name: string, args: any) => workerServer.handlers.get(name)!(args);
+  const callWorker = (name: string, args: any) => {
+    const boundSessionId = typeof args?.sessionId === "string" ? args.sessionId : undefined;
+    const lease = boundSessionId ? workSessions.getWorkspaceLeaseForSession(boundSessionId) : undefined;
+    const session = boundSessionId ? workSessions.get(boundSessionId) : undefined;
+    const correlatedRun = boundSessionId ? agentRegistry.getRunByWorkSessionId(boundSessionId) : undefined;
+    const latestAttempt = correlatedRun ? agentRegistry.getLatestDispatchAttemptForRun?.(correlatedRun.runId) : undefined;
+    const boundWorkerServer = fakeServer();
+    registerBridgeTools(boundWorkerServer as any, {
+      ...baseConfig,
+      principalRole: "worker",
+      connectionWorkSessionId: boundSessionId,
+      connectionWorkspaceLeaseNonce: lease?.leaseNonce,
+      connectionContext: {
+        authenticatedRole: "worker",
+        authSource: "worker_token",
+        effectiveMcpProfile: "worker",
+        authenticatedPrincipalId: boundSessionId ? `worker-work-session:${boundSessionId}` : "worker-unbound",
+        workSessionId: boundSessionId,
+        workspaceSessionId: session?.workspaceSessionId,
+        workspaceLeaseNonce: lease?.leaseNonce,
+        runId: correlatedRun?.runId,
+        ...(correlatedRun && latestAttempt?.agentId ? {
+          workerAttemptBinding: {
+            runId: correlatedRun.runId,
+            attemptNumber: latestAttempt.attemptNumber,
+            agentId: latestAttempt.agentId,
+            ...(latestAttempt.dispatchIdempotencyKey ? { dispatchIdempotencyKey: latestAttempt.dispatchIdempotencyKey } : {}),
+            ...(latestAttempt.executionIdentitySha256 ? { executionIdentitySha256: latestAttempt.executionIdentitySha256 } : {}),
+          },
+        } : {}),
+      },
+    });
+    return boundWorkerServer.handlers.get(name)!(args);
+  };
 
   // ── Test 1: real review.transport: "mcp_app" closed-loop workflow ──
   {
@@ -756,9 +792,40 @@ try {
     const attached = new Promise<string>(resolve => { entered = resolve; });
     let release!: () => void;
     const unblock = new Promise<void>(resolve => { release = resolve; });
+    const missionAdvertised = buildServerAdvertisedCatalog({
+      descriptor: {
+        tools: Array.from(new Set([
+          ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.ordinary_coding_review,
+          ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.supervised_mission_control,
+        ])).map((name) => ({ name, inputSchema: { type: "object" } })),
+      },
+      serverVersion: "test-mission-v1",
+      connectionGeneration: "gen-1",
+      mcpSessionId: "mcp-mission-test",
+    })!;
+    const missionConfirmed = evaluateToolCatalogAcknowledgement({
+      received: {
+        serverVersion: "test-mission-v1",
+        hostCatalogSha256: missionAdvertised.fingerprint.sha256,
+        hostToolCount: missionAdvertised.fingerprint.toolCount,
+      },
+      advertised: missionAdvertised,
+      clientSupportsExtension: true,
+      connectionGeneration: "gen-1",
+      mcpSessionId: "mcp-mission-test",
+      authoritativeServerVersion: "test-mission-v1",
+    }).hostConfirmedCatalog;
     registerBridgeTools(missionServer as any, {
       ...baseConfig,
       principalRole: "reviewer",
+      toolSurfaceVersion: "test-mission-v1",
+      connectionContext: {
+        ...baseConfig.connectionContext,
+        mcpSessionId: "mcp-mission-test",
+        connectionGeneration: "gen-1",
+        serverAdvertisedCatalog: missionAdvertised,
+        hostConfirmedCatalog: missionConfirmed,
+      },
       missionLedger,
       supervisorRuns,
       webuiReviewBootstrap: {

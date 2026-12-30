@@ -22,6 +22,7 @@ export interface MissionHost {
   callServerToolChecked(request: { name: string; arguments: Record<string, unknown> }): Promise<CallToolResult>;
   refreshMission(view: WorkSessionViewState): Promise<void>;
   hydrateWorkSessionSnapshot?(view: WorkSessionViewState): Promise<void>;
+  uiMutationsAllowed?(): boolean;
 }
 
 let host: MissionHost;
@@ -395,19 +396,29 @@ export function renderMissionPanel(view: WorkSessionViewState): HTMLElement {
     if (run.updatedAt) panel.append(element("div", { className: "approval-detail", text: `Last supervisor progress: ${new Date(run.updatedAt).toLocaleString()}` }));
     if (run.deadlineAt) panel.append(element("div", { className: "approval-detail", text: `Autonomous deadline: ${new Date(run.deadlineAt).toLocaleString()}` }));
     if (run.lastError) panel.append(element("div", { className: "feedback-error", text: `Supervisor error: ${run.lastError}` }));
-    const control = element("button", { className: "feedback-btn changes", type: "button", text: run.status === "paused" ? "Resume supervisor" : "Pause supervisor" });
-    control.addEventListener("click", () => {
-      if (!host.getApp()) return;
-      control.setAttribute("disabled", "true");
-      void host.callServerToolChecked({ name: run.status === "paused" ? "resume_supervisor_run" : "pause_supervisor_run", arguments: { workSessionId: view.workSessionId, expectedRevision: run.revision, clientMutationId: host.newClientMutationId() } })
-        .then(() => host.refreshMission(view))
-        .catch((error) => { view.notice = { tone: "error", message: `Supervisor control failed: ${error instanceof Error ? error.message : String(error)}` }; host.scheduleRender(); });
-    });
-    panel.append(control);
-    if (run.status === "awaiting_human") {
+    const mutationsAllowed = host.uiMutationsAllowed ? host.uiMutationsAllowed() : true;
+    const capsForSupervisor = view.missionCapabilities;
+    const canToggleSupervisor = mutationsAllowed && (
+      run.status === "paused"
+        ? Boolean(capsForSupervisor?.canResumeSupervisor ?? capsForSupervisor?.canContinue)
+        : Boolean(capsForSupervisor?.canPauseSupervisor ?? capsForSupervisor?.canContinue)
+    );
+    if (canToggleSupervisor) {
+      const control = element("button", { className: "feedback-btn changes", type: "button", text: run.status === "paused" ? "Resume supervisor" : "Pause supervisor" });
+      control.addEventListener("click", () => {
+        if (!host.getApp() || (host.uiMutationsAllowed && !host.uiMutationsAllowed())) return;
+        control.setAttribute("disabled", "true");
+        void host.callServerToolChecked({ name: run.status === "paused" ? "resume_supervisor_run" : "pause_supervisor_run", arguments: { workSessionId: view.workSessionId, expectedRevision: run.revision, clientMutationId: host.newClientMutationId() } })
+          .then(() => host.refreshMission(view))
+          .catch((error) => { view.notice = { tone: "error", message: `Supervisor control failed: ${error instanceof Error ? error.message : String(error)}` }; host.scheduleRender(); });
+      });
+      panel.append(control);
+    }
+    const canRedrive = mutationsAllowed && Boolean(capsForSupervisor?.canRedriveSupervisor ?? capsForSupervisor?.canContinue);
+    if (run.status === "awaiting_human" && canRedrive) {
       const redrive = element("button", { className: "feedback-btn changes", type: "button", text: "Redrive stalled supervisor action" });
       redrive.addEventListener("click", () => {
-        if (!host.getApp()) return;
+        if (!host.getApp() || (host.uiMutationsAllowed && !host.uiMutationsAllowed())) return;
         redrive.setAttribute("disabled", "true");
         void host.callServerToolChecked({ name: "redrive_supervisor_run", arguments: { workSessionId: view.workSessionId, expectedRevision: run.revision, clientMutationId: host.newClientMutationId() } })
           .then(() => host.refreshMission(view))
@@ -422,11 +433,31 @@ export function renderMissionPanel(view: WorkSessionViewState): HTMLElement {
     return `${status === "verified" ? "✓" : "○"} ${criterion.description} — ${humanizeStatus(status)}${criterion.dependsOnCriterionIds?.length ? ` · depends on ${criterion.dependsOnCriterionIds.join(", ")}` : ""}`;
   });
   for (const item of progress) panel.append(element("div", { className: "approval-detail", text: item }));
+  const mutationsAllowed = host.uiMutationsAllowed ? host.uiMutationsAllowed() : true;
+  const caps = view.missionCapabilities;
+  // Fail-closed capability gating: never render mutating mission controls
+  // unless BOTH authoritative capabilities AND live connection state permit them.
+  const canVerify = mutationsAllowed && Boolean(caps?.canVerify);
+  const canContinue = mutationsAllowed && Boolean(caps?.canContinue);
+  const canApprove = mutationsAllowed && Boolean(caps?.canApprove);
   const blockers = packet.approval.reasons;
   if (blockers.length) {
     panel.append(element("div", { className: "feedback-error", text: `Mission predicate unmet (not a pending policy approval): ${blockers.join("; ")}` }));
-  } else {
+  } else if (canApprove) {
     panel.append(element("div", { className: "feedback-submitted", text: "Mission evidence is complete and approval is available." }));
+  } else {
+    panel.append(element("div", { className: "status warning", text: "Mission evidence is complete, but approval controls are unavailable on this connection surface." }));
+  }
+  if (caps && (!canVerify || !canContinue || !canApprove)) {
+    const unavailable = [
+      !canVerify ? "verification" : undefined,
+      !canContinue ? "continuation" : undefined,
+      !canApprove ? "approval" : undefined,
+    ].filter(Boolean).join(", ");
+    panel.append(element("div", {
+      className: "status warning",
+      text: `Read-only mission view: ${unavailable} unavailable on this connection.${caps.reason ? ` ${caps.reason}` : ""}`,
+    }));
   }
   const openFindings = packet.findings.filter((finding) => !["verified_resolved", "waived"].includes(finding.status));
   for (const finding of openFindings) {
@@ -438,8 +469,8 @@ export function renderMissionPanel(view: WorkSessionViewState): HTMLElement {
   const refresh = element("button", { className: "feedback-btn changes", type: "button", text: "Refresh mission" });
   refresh.addEventListener("click", () => { void host.refreshMission(view); });
   panel.append(refresh);
-  if (packet.criteria.some((criterion) => criterion.verificationCommand || criterion.runtimeProbe)
-    || packet.findings.some((finding) => finding.status === "claimed_resolved" && (finding.requiredVerification?.length ?? 0) > 0)) {
+  if (canVerify && (packet.criteria.some((criterion) => criterion.verificationCommand || criterion.runtimeProbe)
+    || packet.findings.some((finding) => finding.status === "claimed_resolved" && (finding.requiredVerification?.length ?? 0) > 0))) {
     const verify = element("button", { className: "feedback-btn approve", type: "button", text: "Run declared verification" });
     verify.addEventListener("click", () => {
       if (!host.getApp()) return;
@@ -450,7 +481,7 @@ export function renderMissionPanel(view: WorkSessionViewState): HTMLElement {
     });
     panel.append(verify);
   }
-  if (view.activeSubmissionId && !packet.approval.allowed) panel.append(renderMissionCorrectionForm(view));
+  if (canContinue && view.activeSubmissionId && !packet.approval.allowed) panel.append(renderMissionCorrectionForm(view));
   return panel;
 }
 

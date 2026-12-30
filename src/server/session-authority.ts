@@ -845,6 +845,7 @@ export function authenticatedConnection(req: Request, deps: McpHttpDeps, request
                     : "anonymous",
     ...(deps.oauthEnabled() && oauthScopes.length > 0 ? { oauthScopes } : {}),
     authenticatedPrincipalId: participantAuthError === "conflicting_auth_headers" ? undefined : effectivePrincipalId,
+    ...(workerClaims && participantAuthError !== "conflicting_auth_headers" ? { effectiveMcpProfile: "worker" as const } : {}),
     ...(verifiedWebUiReviewer ? { webuiAutomation: true, webuiProvider, effectiveMcpProfile: "browser_reviewer" as const } : webuiProvider ? { webuiProvider } : {}),
     ...externalEnrollmentFields,
     ...(effectiveConnectorIdentity ? { connectorIdentity: effectiveConnectorIdentity } : {}),

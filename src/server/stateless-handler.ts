@@ -6,6 +6,7 @@
  * session-authority, stream-lifecycle).
  */
 
+import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { createMcpHandler, InMemoryServerEventBus, isInitializeRequest, isLegacyRequest, checkResourceAllowed } from "@modelcontextprotocol/server";
 import {
@@ -36,14 +37,18 @@ import {
   type Transport,
 } from "../mcp/workspace-server.js";
 import type { Request, Response } from "express";
-import { fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
+import { buildServerAdvertisedCatalog, fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
+import { readMcpToolSurface } from "../mcp/tool-names.js";
 import type { McpHttpDeps } from "./request-context.js";
 import { maybeHandleMcpEventsRpc } from "./mcp-events-handler.js";
 import { authenticatedConnection, isLoopbackAddress, presentsPtyReviewScope, ptyReviewCredential } from "./session-authority.js";
 import {
   type CatalogRefreshPhase,
+  modernAdvertisedCatalogMap,
   modernCatalogAcknowledgementMap,
   modernCatalogMap,
+  modernClientCapabilitiesMap,
+  modernConfirmedCatalogMap,
   modernEventBus,
   modernNativeSurfaceCapabilityMap,
 } from "./stream-lifecycle.js";
@@ -120,6 +125,9 @@ export async function handleModernMcpHttpRequest(
     : undefined;
   const catalogMap = modernCatalogMap(deps);
   const acknowledgementMap = modernCatalogAcknowledgementMap(deps);
+  const advertisedCatalogMap = modernAdvertisedCatalogMap(deps);
+  const confirmedCatalogMap = modernConfirmedCatalogMap(deps);
+  const clientCapabilitiesMap = modernClientCapabilitiesMap(deps);
   const nativeSurfaceCapMap = modernNativeSurfaceCapabilityMap(deps);
   // Instance-scoped identity for persisted `io.kontrol.nativeSurface`
   // capability across stateless modern MCP requests. Requires an explicit
@@ -154,15 +162,36 @@ export async function handleModernMcpHttpRequest(
   const persistedNativeSurfaceCapability =
     connectionContext.nativeSurfaceCapability
     ?? (nativeSurfaceIdentity ? nativeSurfaceCapMap.get(nativeSurfaceIdentity) : undefined);
+  if (catalogIdentity && connectionContext.clientCapabilities) {
+    if (!clientCapabilitiesMap.has(catalogIdentity) && clientCapabilitiesMap.size >= 256) {
+      const oldest = clientCapabilitiesMap.keys().next().value as string | undefined;
+      if (oldest !== undefined) clientCapabilitiesMap.delete(oldest);
+    }
+    clientCapabilitiesMap.delete(catalogIdentity);
+    clientCapabilitiesMap.set(catalogIdentity, connectionContext.clientCapabilities);
+  }
+  const persistedAdvertisedCatalog = catalogIdentity ? advertisedCatalogMap.get(catalogIdentity) : undefined;
+  const persistedConfirmedCatalog = catalogIdentity ? confirmedCatalogMap.get(catalogIdentity) : undefined;
+  const persistedClientCapabilities = connectionContext.clientCapabilities
+    ?? (catalogIdentity ? clientCapabilitiesMap.get(catalogIdentity) : undefined);
   const contextForModernRequest: ConnectionContext = {
     ...connectionContext,
     ...(persistedNativeSurfaceCapability
       ? { nativeSurfaceCapability: persistedNativeSurfaceCapability }
       : {}),
+    ...(persistedClientCapabilities ? { clientCapabilities: persistedClientCapabilities } : {}),
     ...(clientInstance && principalId && !connectionContext.approvalCorrelationId
       ? { approvalCorrelationId: `client-instance:${principalId}:${clientInstance}` }
       : {}),
-    toolCatalogFingerprint: catalogIdentity ? catalogMap.get(catalogIdentity) : undefined,
+    toolCatalogFingerprint: persistedAdvertisedCatalog?.fingerprint ?? (catalogIdentity ? catalogMap.get(catalogIdentity) : undefined),
+    ...(persistedAdvertisedCatalog
+      ? {
+          statelessCatalogHydrated: true,
+          connectionGeneration: persistedAdvertisedCatalog.connectionGeneration,
+          serverAdvertisedCatalog: persistedAdvertisedCatalog,
+          ...(persistedConfirmedCatalog ? { hostConfirmedCatalog: persistedConfirmedCatalog } : {}),
+        }
+      : {}),
   };
 
   const requestId = res.locals.requestId as string | undefined;
@@ -273,6 +302,16 @@ export async function handleModernMcpHttpRequest(
             if (oldest !== undefined) acknowledgementMap.delete(oldest);
           }
           acknowledgementMap.set(catalogIdentity, handshake.status === "accepted");
+          if (handshake.hostConfirmedCatalog) {
+            if (!confirmedCatalogMap.has(catalogIdentity) && confirmedCatalogMap.size >= 256) {
+              const oldest = confirmedCatalogMap.keys().next().value as string | undefined;
+              if (oldest !== undefined) confirmedCatalogMap.delete(oldest);
+            }
+            confirmedCatalogMap.delete(catalogIdentity);
+            confirmedCatalogMap.set(catalogIdentity, handshake.hostConfirmedCatalog);
+          } else {
+            confirmedCatalogMap.delete(catalogIdentity);
+          }
           logEvent(deps.config.logging, handshake.status === "accepted" ? "info" : "warn", "mcp_modern_tool_catalog_handshake", {
             requestId,
             status: handshake.status,
@@ -415,8 +454,21 @@ export async function handleModernMcpHttpRequest(
     if (catalogIdentity && requestBody?.method === "tools/list" && response.ok) {
       try {
         const payload = await response.clone().json() as { result?: unknown };
+        const serverVersion = readMcpToolSurface().version;
+        const previousAdvertised = advertisedCatalogMap.get(catalogIdentity);
         const fingerprint = fingerprintToolCatalog(payload.result);
-        if (fingerprint) {
+        const generation = previousAdvertised
+          && fingerprint
+          && previousAdvertised.fingerprint.sha256 === fingerprint.sha256
+          && previousAdvertised.serverVersion === serverVersion
+          ? previousAdvertised.connectionGeneration
+          : randomUUID();
+        const advertised = buildServerAdvertisedCatalog({
+          serverVersion,
+          connectionGeneration: generation,
+          descriptor: payload.result,
+        });
+        if (fingerprint && advertised) {
           // Keep only a bounded set of authenticated client/profile receipts.
           if (!catalogMap.has(catalogIdentity) && catalogMap.size >= 256) {
             const oldest = catalogMap.keys().next().value as string | undefined;
@@ -424,9 +476,17 @@ export async function handleModernMcpHttpRequest(
           }
           catalogMap.delete(catalogIdentity);
           catalogMap.set(catalogIdentity, fingerprint);
-          if (!contextForModernRequest.toolCatalogFingerprint
-            || contextForModernRequest.toolCatalogFingerprint.sha256 !== fingerprint.sha256) {
+          if (!advertisedCatalogMap.has(catalogIdentity) && advertisedCatalogMap.size >= 256) {
+            const oldest = advertisedCatalogMap.keys().next().value as string | undefined;
+            if (oldest !== undefined) advertisedCatalogMap.delete(oldest);
+          }
+          advertisedCatalogMap.delete(catalogIdentity);
+          advertisedCatalogMap.set(catalogIdentity, advertised);
+          if (!previousAdvertised
+            || previousAdvertised.fingerprint.sha256 !== fingerprint.sha256
+            || previousAdvertised.serverVersion !== serverVersion) {
             acknowledgementMap.set(catalogIdentity, false);
+            confirmedCatalogMap.delete(catalogIdentity);
           }
         }
       } catch {

@@ -34,19 +34,34 @@ ACP review workflow:
 
 - Reviewer tools and worker tools are separate. Workers must never approve their
   own work or operate on a work session they are not bound to.
-- Reviewer and delegation routing: the active WebUI model is the primary
-  reviewer, orchestrator, and inspector. Review, audit, diagnosis, architecture,
-  and code-edit work starts directly in the opened workspace. ACP workers are
-  optional bounded assistance only; call `discover_agents` before delegation,
-  dispatch only a currently dispatchable healthy `role: agent` peer, and when
-  optional assistance is unavailable return to direct workspace work without
-  trying an alternate ACP path. When the caller platform is identifiable,
-  prefer its healthy registered native harness (for example ChatGPT/OpenAI to
-  Codex); otherwise use any healthy registered ACP peer. `agentName` is an
-  explicit override. The platform hint affects routing only, never authority.
+- Reviewer and delegation routing: the authenticated designated reviewer
+  retains review and approval authority independently of the presentation
+  transport (native MCP/ACP events, optional WebUI, or authorized external
+  review adapters). Review, audit, diagnosis, architecture, and code-edit work
+  starts directly in the opened workspace. ACP workers are optional bounded
+  assistance only; call `discover_agents` before delegation, dispatch only a
+  currently dispatchable healthy `role: agent` peer, and when optional
+  assistance is unavailable return to direct workspace work without trying an
+  alternate ACP path. When the caller platform is identifiable, prefer its
+  healthy registered native harness (for example ChatGPT/OpenAI to Codex);
+  otherwise use any healthy registered ACP peer. `agentName` is an explicit
+  override. The platform hint affects routing only, never authority.
   A normal review must not enter supervised work.
   Ordinary non-Git directories are valid checkout workspaces; Git is required
   only for managed worktrees.
+- Role-specific capability manifests and catalog qualification: general
+  authenticated workers receive the bounded `GENERAL_WORKER_TOOL_NAMES`
+  profile enforced at both `tools/list` and direct execution. Supervised
+  mission admission (`begin_supervised_work` and `submit_to_coding_agent` with
+  `missionContract`) requires host-confirmed catalog evidence for the current
+  connection generation proving the complete `supervised_mission_control`
+  surface; unacknowledged, stale, or capped catalogs fail closed while
+  retaining ordinary delegated coding. `inspect_supervised_work` enforces
+  fail-closed authorization (blocking workers, peers, participants, and
+  foreign owners) and redacts `supervisorInstructions` from non-reviewer owner
+  summaries. Direct audits (`begin_direct_audit`) fail closed on baseline
+  capture failure, require bounded `findings` arrays on completion, and bind
+  deterministic Git/filesystem source snapshots across inspection observations.
 - Review checkpoints are backend-neutral: Git workspaces use immutable Git
   snapshots, while ordinary directories use content-addressed filesystem
   snapshots without initializing or mutating Git. Submissions, approval, and

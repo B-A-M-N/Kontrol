@@ -45,7 +45,7 @@ import {
   mergeAuthoritativeApprovals,
   rehydrateWorkspaceApprovals,
 } from "./approval-hydrator.js";
-import { refreshMission } from "./mission-hydrator.js";
+import { invalidateMissionCapabilities, refreshMission } from "./mission-hydrator.js";
 import { fetchReviewDiff } from "./review-hydrator.js";
 
 export const WORKSPACE_EVENT_WAIT_MS = 18_000;
@@ -443,6 +443,7 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
 
   const hydration = (async () => {
     const hydrationStartSeq = view.lastSeq;
+    invalidateMissionCapabilities(view);
     view.missionLoading = true;
     view.missionError = undefined;
     host.scheduleRender();
@@ -511,7 +512,16 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
       }
     }
     view.lastSeq = Math.max(view.lastSeq, snap.lastSeq);
-    if (!snapshotIsCurrent) return;
+    if (!snapshotIsCurrent) {
+      if (snap.hasMission) {
+        view.missionLoading = true;
+        void refreshMission(view);
+      } else {
+        view.missionLoading = false;
+      }
+      host.scheduleRender();
+      return;
+    }
     view.latestFeedback = snap.latestFeedback;
     if (snap.latestFeedback?.submissionId) {
       view.feedbackStateBySubmission.set(snap.latestFeedback.submissionId, "submitted");
@@ -592,7 +602,11 @@ export async function hydrateWorkSessionSnapshot(view: WorkSessionViewState): Pr
     } else {
       view.missionLoading = false;
       view.mission = undefined;
+      view.missionCapabilities = undefined;
+      view.missionControlsAvailable = undefined;
+      view.missionControlsUnavailableReason = undefined;
       view.missionError = undefined;
+      view.missionErrorKind = undefined;
     }
     host.scheduleRender();
   })().catch((error) => {

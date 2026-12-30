@@ -325,6 +325,7 @@ export function registerInspectionTools(
           });
         }
       }
+      const observedSourceBefore = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
       const newlyApplicable = readPath.skillRead
         ? []
         : await workspaces.loadApplicableInstructions(workspace, input.path, connectionContext?.mcpSessionId);
@@ -378,7 +379,12 @@ export function registerInspectionTools(
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
-      const observedSource = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      const observedSourceAfter = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      const observedSource = observedSourceBefore && observedSourceAfter
+        && observedSourceBefore.kind === observedSourceAfter.kind
+        && observedSourceBefore.ref === observedSourceAfter.ref
+        ? observedSourceAfter
+        : (observedSourceBefore !== undefined || observedSourceAfter !== undefined ? null : undefined);
       trackToolEvent(workspaceId, toolNames.read, input, responseForOutput, startedAt, observedSource);
 
       return {
@@ -480,6 +486,7 @@ export function registerInspectionTools(
           });
         }
       }
+      const observedSourceBefore = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
       const newlyApplicable = input.path ? await workspaces.loadApplicableInstructions(workspace, input.path, connectionContext?.mcpSessionId) : [];
       const response = await grepFilesTool({ ...input, limit: Math.min(input.limit ?? 100, MAX_INSPECTION_ITEMS) }, {
         cwd: workspace.root,
@@ -521,7 +528,12 @@ export function registerInspectionTools(
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
-      const observedSource = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      const observedSourceAfter = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      const observedSource = observedSourceBefore && observedSourceAfter
+        && observedSourceBefore.kind === observedSourceAfter.kind
+        && observedSourceBefore.ref === observedSourceAfter.ref
+        ? observedSourceAfter
+        : (observedSourceBefore !== undefined || observedSourceAfter !== undefined ? null : undefined);
       trackToolEvent(workspaceId, toolNames.grep, input, { ...responseWithInstructions, content: inspection.content }, startedAt, observedSource);
 
       return {
@@ -617,6 +629,7 @@ export function registerInspectionTools(
           });
         }
       }
+      const observedSourceBefore = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
       const newlyApplicable = input.path ? await workspaces.loadApplicableInstructions(workspace, input.path, connectionContext?.mcpSessionId) : [];
       const response = await findFilesTool({ ...input, limit: Math.min(input.limit ?? 200, MAX_INSPECTION_ITEMS) }, {
         cwd: workspace.root,
@@ -658,7 +671,12 @@ export function registerInspectionTools(
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
-      const observedSource = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      const observedSourceAfter = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      const observedSource = observedSourceBefore && observedSourceAfter
+        && observedSourceBefore.kind === observedSourceAfter.kind
+        && observedSourceBefore.ref === observedSourceAfter.ref
+        ? observedSourceAfter
+        : (observedSourceBefore !== undefined || observedSourceAfter !== undefined ? null : undefined);
       trackToolEvent(workspaceId, toolNames.glob, input, { ...responseWithInstructions, content: inspection.content }, startedAt, observedSource);
 
       return {
@@ -750,6 +768,7 @@ export function registerInspectionTools(
           });
         }
       }
+      const observedSourceBefore = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
       const newlyApplicable = await workspaces.loadApplicableInstructions(workspace, input.path, connectionContext?.mcpSessionId);
       const response = await listDirectoryTool({ ...input, limit: Math.min(input.limit ?? MAX_INSPECTION_ITEMS, MAX_INSPECTION_ITEMS) }, {
         cwd: workspace.root,
@@ -789,7 +808,12 @@ export function registerInspectionTools(
         success: true,
         durationMs: Math.round(performance.now() - startedAt),
       });
-      const observedSource = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      const observedSourceAfter = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      const observedSource = observedSourceBefore && observedSourceAfter
+        && observedSourceBefore.kind === observedSourceAfter.kind
+        && observedSourceBefore.ref === observedSourceAfter.ref
+        ? observedSourceAfter
+        : (observedSourceBefore !== undefined || observedSourceAfter !== undefined ? null : undefined);
       trackToolEvent(workspaceId, toolNames.ls, input, { ...responseWithInstructions, content: inspection.content }, startedAt, observedSource);
 
       return {

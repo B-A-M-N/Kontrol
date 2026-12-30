@@ -11,7 +11,7 @@ import type { BridgeConfig } from "./context.js";
 import { dispatchToRegisteredAgent } from "./dispatch-service.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { supervisedMissionOptionsSchema, workOrderSchema } from "./context.js";
-import { forbidden, isReviewer, resolveDelegationContext, workspaceAppModelAndAppMeta } from "./shared.js";
+import { evaluateMissionControlAdmission, forbidden, isReviewer, resolveDelegationContext, workspaceAppModelAndAppMeta } from "./shared.js";
 import { QUALIFICATION_KINDS } from "../qualification/runtime-receipts.js";
 import { z } from "zod/v4";
 
@@ -96,6 +96,25 @@ export function registerDelegationTools(server: McpServer, config: BridgeConfig)
           content: [{ type: "text" as const, text: resolved.error ?? "Unknown workspace. Open a workspace via open_workspace before dispatching a coding agent." }],
           isError: true,
         };
+      }
+      if (missionContract) {
+        const admission = evaluateMissionControlAdmission(config);
+        if (!admission.allowed) {
+          const code = admission.errorCode ?? "mission_surface_incomplete";
+          const detail = admission.missingCapabilities.length
+            ? ` Missing capabilities: ${admission.missingCapabilities.join(", ")}.`
+            : "";
+          return {
+            content: [{ type: "text" as const, text: `${code}: ${admission.reason ?? "This connection has not confirmed the complete supervised_mission_control surface."}${detail} Use a full-surface reviewer connection that acknowledges its tool catalog, or omit missionContract for ordinary delegated coding.` }],
+            structuredContent: {
+              workspaceSessionId: resolved.workspaceSessionId,
+              status: "rejected",
+              error: code,
+              reason: admission.reason ?? code,
+            },
+            isError: true,
+          };
+        }
       }
       const result = await dispatchToRegisteredAgent(config, {
         task,

@@ -52,7 +52,8 @@ export class ApprovalService {
       verdict: "approve",
       comments: "Automatically approved after current trusted mission verification.",
       invocationOrigin: "internal_supervisor",
-      reviewerId: "supervisor-runtime",
+      actorKind: "internal_supervisor",
+      reviewerId: `supervisor:${workSessionId}`,
       completionReportSha256: missionLedger.getCompletionReportHash(workSessionId, {
         submissionId: latest.id,
         ...submissionSnapshotFields(latest),

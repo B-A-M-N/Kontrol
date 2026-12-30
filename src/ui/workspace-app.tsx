@@ -139,6 +139,7 @@ import {
   reconcileAuthoritativeApprovals,
   rehydrateActiveSessions,
   rehydrateWorkspaceApprovals,
+  invalidateMissionCapabilities,
   refreshMission,
   setHydrationHost,
   watchWorkspaceEvents,
@@ -515,6 +516,7 @@ setLifecycleHost({
     getApp: () => app,
     refreshMission,
     hydrateWorkSessionSnapshot: (view) => hydrateWorkSessionSnapshot(view),
+    uiMutationsAllowed,
   });
 
   setFeedbackHost({
@@ -761,11 +763,13 @@ function installAppErrorHandler(target: App): void {
     }
     if (!connected) {
       connectionState = "DISCONNECTED";
+      for (const view of workSessionViews.values()) invalidateMissionCapabilities(view, "Disconnected from server.");
       errorMessage = message;
       renderConnectionError(message);
       return;
     }
     connectionState = "DEGRADED";
+    for (const view of workSessionViews.values()) invalidateMissionCapabilities(view, "Connection degraded; reconnecting.");
     render();
     void reconnectApp({ failure, cause: error }).catch(() => undefined);
   });

@@ -34,6 +34,8 @@ function uniqueNonEmpty<T>(items: (T | undefined | null | false)[]): T[] {
 
 export type AuditFindingDisposition = (typeof AUDIT_FINDING_DISPOSITIONS)[number];
 
+export const MAX_AUDIT_FINDINGS = 200;
+
 export const auditFindingSchema = z.object({
   id: z.string().min(1).max(120),
   area: z.string().min(1).max(200),
@@ -140,6 +142,9 @@ export function validateAuditReport(input: {
   const problems: string[] = [];
   if (!Array.isArray(input.findings)) {
     return { ok: false, findings: [], problems: ["findings must be an array of structured findings"] };
+  }
+  if (input.findings.length > MAX_AUDIT_FINDINGS) {
+    return { ok: false, findings: [], problems: [`findings exceeds maximum of ${MAX_AUDIT_FINDINGS} entries`] };
   }
   // Build observed inspection paths for validation (mirroring evaluateWorkSessionAuditCompletion).
   const observedInspectionPaths = uniqueNonEmpty(

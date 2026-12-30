@@ -167,6 +167,7 @@ export function registerGitTools(
           });
         }
       }
+      const observedSourceBefore = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
       const newlyApplicable = requestedPath
         ? await workspaces.loadApplicableInstructions(workspace, requestedPath, connectionContext?.mcpSessionId)
         : [];
@@ -185,7 +186,12 @@ export function registerGitTools(
       const inspection = inspectionMetadata(responseContent, undefined);
       const content = inspection.content;
       logToolCall(config, { tool: name, workspaceId, path: requestedPath, success: true, durationMs: Math.round(performance.now() - startedAt) });
-      const observedSource = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      const observedSourceAfter = resolveObservedSource ? await resolveObservedSource(workspaceId) : undefined;
+      const observedSource = observedSourceBefore && observedSourceAfter
+        && observedSourceBefore.kind === observedSourceAfter.kind
+        && observedSourceBefore.ref === observedSourceAfter.ref
+        ? observedSourceAfter
+        : (observedSourceBefore !== undefined || observedSourceAfter !== undefined ? null : undefined);
       trackToolEvent(workspaceId, name, { path: requestedPath, ...input }, { content, isError: false }, startedAt, observedSource);
       return {
         content,

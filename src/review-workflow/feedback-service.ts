@@ -104,6 +104,7 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
         }) ?? [];
       }
 
+      const effectiveReviewerId = input.reviewerPrincipalId?.trim() || input.reviewerId?.trim() || undefined;
       const feedback = workSessions.submitFeedback({
         workSessionId: input.sessionId,
         submissionId: input.submissionId,
@@ -111,7 +112,7 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
         comments: input.comments,
         requiredActions: input.requiredActions,
         allowedNextActions: resolvedAllowed,
-        reviewerId: input.reviewerId,
+        reviewerId: effectiveReviewerId,
         completionReportSha256: input.completionReportSha256,
       });
 
@@ -151,7 +152,11 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
           comments: input.comments,
           requiredActions: input.requiredActions,
           allowedNextActions: resolvedAllowed,
-          reviewerId: input.reviewerId,
+          reviewerId: effectiveReviewerId,
+          invocationOrigin: input.invocationOrigin,
+          ...(input.reviewerPrincipalId ? { reviewerPrincipalId: input.reviewerPrincipalId } : {}),
+          ...(input.reviewerOwnerContextId ? { reviewerOwnerContextId: input.reviewerOwnerContextId } : {}),
+          ...(input.actorKind ? { actorKind: input.actorKind } : {}),
           ...(acceptedCoveragePaths.length > 0
             ? { acceptedIncompleteCoverage: true, uncoveredPaths: acceptedCoveragePaths }
             : {}),
@@ -163,7 +168,14 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
         appendWorkflowEvent({
           type: terminalEvent,
           sessionId: input.sessionId,
-          payload: { runId: correlatedRun?.runId, verdict: input.verdict },
+          payload: {
+            runId: correlatedRun?.runId,
+            verdict: input.verdict,
+            invocationOrigin: input.invocationOrigin,
+            ...(effectiveReviewerId ? { reviewerId: effectiveReviewerId } : {}),
+            ...(input.reviewerPrincipalId ? { reviewerPrincipalId: input.reviewerPrincipalId } : {}),
+            ...(input.actorKind ? { actorKind: input.actorKind } : {}),
+          },
         });
         const completedAtIso = new Date().toISOString();
         enqueueExternalWorkflowEvent(db.sqlite, {

@@ -11,57 +11,518 @@ import {
   readMcpServerVersionFromBuildMeta,
 } from "./mcp/tool-logging.js";
 import { assertRequiredInspectionTools, REQUIRED_INSPECTION_TOOLS, toolNames } from "./mcp/tool-names.js";
-import { compareCatalogActionManifest, fingerprintToolCatalog, REQUIRED_ACP_WORKFLOW_ACTIONS, TOOL_CATALOG_ACK_CAPABILITY, TOOL_CATALOG_ACK_METHOD } from "./mcp/tool-catalog-handshake.js";
+import {
+  ALL_WORKFLOW_PROFILES,
+  compareCatalogActionManifest,
+  evaluateToolCatalogAcknowledgement,
+  fingerprintToolCatalog,
+  qualifyCatalogWorkflowProfiles,
+  REQUIRED_ACP_WORKFLOW_ACTIONS,
+  REQUIRED_REVIEWER_WORKFLOW_ACTIONS,
+  REQUIRED_WORKER_WORKFLOW_ACTIONS,
+  TOOL_CATALOG_ACK_CAPABILITY,
+  TOOL_CATALOG_ACK_METHOD,
+  WORKFLOW_PROFILE_REQUIRED_ACTIONS,
+} from "./mcp/tool-catalog-handshake.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { loadConfig } from "./config.js";
 import { ProcessSessionManager } from "./process-sessions.js";
 import { WorkspaceRegistry } from "./workspaces.js";
 import { openDatabase } from "./db/client.js";
 import { createWorkSessionManager } from "./work-sessions.js";
+import { createAgentRegistryManager } from "./acp-registry.js";
+import { createEventStore } from "./event-log.js";
+import { createContinuationManager } from "./continuation.js";
+import { createReviewWorkflowService } from "./review-workflow.js";
+import { createMissionLedger } from "./mission-ledger.js";
+import { defaultLiveWaiters } from "./bridge/shared.js";
 import { resolveTestGitIdentity } from "./test-git-identity.js";
 import { registerBridgeToolsFront } from "./bridge/register.js";
 
-// ChatGPT ordering probe (ACP-enabled path): the ACP-disabled matrix below
-// never registers bridge tools, so its <55 check skips them. Probe the front
-// slice directly (registration order = tools/list order) and prove the
-// critical workflow tools fit, with headroom for open_workspace as the
-// first workspace tool after the front slice.
+// Real ACP + policy + workspace catalog qualification: reconstructs the actual
+// tools/list order from createMcpServer (front bridge slice + policy tools +
+// workspace tools + back slice), evaluates full vs capped (55-tool) surfaces
+// against explicit workflow profiles without filtering out missing actions,
+// and verifies general worker capability boundaries.
 {
-  const registered: string[] = [];
-  const fakeServer = {
-    registerTool: (name: string, _cfg: unknown, _handler: unknown) => { registered.push(name); },
+  const realRoot = mkdtempSync(join(tmpdir(), "kontrol-real-catalog-contract-"));
+  const realWs = join(realRoot, "workspace");
+  const realState = join(realRoot, "state");
+  mkdirSync(realWs, { recursive: true });
+  mkdirSync(realState, { recursive: true });
+  const realCfg = loadConfig({
+    KONTROL_CONFIG_DIR: join(realRoot, "cfg"),
+    KONTROL_ALLOWED_ROOTS: realWs,
+    KONTROL_STATE_DIR: realState,
+    KONTROL_WORKTREE_ROOT: join(realRoot, "worktrees"),
+    KONTROL_AUTH_MODE: "tunnel",
+    KONTROL_TUNNEL_REVIEWER_SECRET: "r".repeat(40),
+    KONTROL_ACP_ENABLED: "true",
+    KONTROL_POLICY_MODE: "ask",
+    KONTROL_WIDGETS: "changes",
+    KONTROL_TOOL_MODE: "full",
+    KONTROL_LOG_LEVEL: "error",
+  });
+  const realDb = openDatabase(realState);
+  const realWorkspaces = new WorkspaceRegistry(realCfg);
+  const realCheckpoints = createReviewCheckpointManager({ snapshotStoreRoot: join(realRoot, "snaps") });
+  const realProcesses = new ProcessSessionManager({ childEnvironmentAllowlist: [] });
+  const realSessions = createWorkSessionManager(realDb);
+  const realAgents = createAgentRegistryManager(realDb);
+  const realEvents = createEventStore(realDb);
+  const realContinuations = createContinuationManager(realDb);
+  const realLedger = createMissionLedger(realDb);
+  const realWorkflow = createReviewWorkflowService({
+    workSessions: realSessions,
+    agentRegistry: realAgents,
+    continuationManager: realContinuations,
+    eventStore: realEvents,
+    db: realDb,
+    workspaces: realWorkspaces,
+    reviewCheckpoints: realCheckpoints,
+    missionLedger: realLedger,
+  });
+
+  type HandshakeObs = Parameters<NonNullable<Parameters<typeof createMcpServer>[26]>>[1];
+  let reviewerHandshake: HandshakeObs | undefined;
+  const getReviewerHandshake = (): HandshakeObs | undefined => reviewerHandshake;
+  let reviewerDiscovery: Parameters<NonNullable<Parameters<typeof createMcpServer>[35]>>[1] | undefined;
+  const reviewerCtx: import("./mcp/connection-context.js").ConnectionContext = {
+    authenticatedRole: "reviewer",
+    authenticatedPrincipalId: "contract-reviewer",
+    authSource: "tunnel_reviewer",
+    mcpSessionId: "contract-reviewer-session",
   };
-  registerBridgeToolsFront(fakeServer as never, {} as never);
-  const CRITICAL = [
-    "get_work_session", "submit_to_coding_agent", "call_acp_agent",
-    "discover_agents", "get_work_result", "get_acp_run_output", "await_work_session_events",
-    "post_reviewer_message", "post_agent_message", "resolve_agent_message",
-    "ack_agent_reply", "provide_review_feedback", "submit_for_review",
-    "check_review_status", "list_pending_reviews",
-    "get_supervisor_decision_input", "submit_supervisor_decision",
-  ];
-  for (const critical of CRITICAL) {
-    const at = registered.indexOf(critical);
-    assert.ok(at >= 0, `front bridge slice must register ${critical}`);
-    assert.ok(at < 55, `front bridge tool ${critical} must be within the first 55 (found at ${at + 1})`);
+  const reviewerServer = createMcpServer(
+    realCfg, realWorkspaces, realCheckpoints, realProcesses,
+    realSessions, realAgents, realEvents, realContinuations,
+    undefined, {} as never, undefined, undefined, realLedger,
+    reviewerCtx, realWorkflow, defaultLiveWaiters,
+    undefined, undefined, undefined, undefined, realDb,
+    undefined, undefined, undefined, undefined, undefined,
+    (_sid, res) => { reviewerHandshake = res; },
+    undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    (_sid, disc) => { reviewerDiscovery = disc; },
+  );
+  const reviewerClient = new Client({ name: "contract-reviewer", version: "1.0.0" }, {
+    capabilities: { extensions: { [TOOL_CATALOG_ACK_CAPABILITY]: { contractVersion: 1 } } },
+  });
+  const [revCt, revSt] = InMemoryTransport.createLinkedPair();
+
+  const workerCtx: import("./mcp/connection-context.js").ConnectionContext = {
+    authenticatedRole: "worker",
+    authenticatedPrincipalId: "worker-work-session:wsess_fixture",
+    authSource: "worker_token",
+    effectiveMcpProfile: "worker",
+    workSessionId: "wsess_fixture",
+    workspaceSessionId: "ws_fixture",
+    mcpSessionId: "contract-worker-session",
+  };
+  const workerServer = createMcpServer(
+    realCfg, realWorkspaces, realCheckpoints, realProcesses,
+    realSessions, realAgents, realEvents, realContinuations,
+    undefined, {} as never, undefined, undefined, realLedger,
+    workerCtx, realWorkflow, defaultLiveWaiters,
+    undefined, undefined, undefined, undefined, realDb,
+  );
+  const workerClient = new Client({ name: "contract-worker", version: "1.0.0" });
+  const [wrkCt, wrkSt] = InMemoryTransport.createLinkedPair();
+
+  await Promise.all([
+    reviewerServer.connect(revSt),
+    reviewerClient.connect(revCt),
+    workerServer.connect(wrkSt),
+    workerClient.connect(wrkCt),
+  ]);
+  try {
+    const fullListed = await reviewerClient.listTools();
+    const fullNames = fullListed.tools.map((t) => t.name);
+    const cappedTools = fullListed.tools.slice(0, 55);
+    const cappedNames = cappedTools.map((t) => t.name);
+
+    // 1. Actual 55-tool window: front bridge + policy tools + open_workspace
+    // must keep the complete ordinary_coding_review and direct_audit profiles
+    // inside the first 55 tools of the real server catalog.
+    for (const profile of ["ordinary_coding_review", "direct_audit"] as const) {
+      for (const action of WORKFLOW_PROFILE_REQUIRED_ACTIONS[profile]) {
+        const at = fullNames.indexOf(action);
+        assert.ok(at >= 0, `full catalog must register ${action} for ${profile}`);
+        assert.ok(at < 55, `${profile} required action ${action} must fit inside the real first 55 tools (found at ${at + 1})`);
+      }
+    }
+    const cappedQualification = qualifyCatalogWorkflowProfiles(cappedNames);
+    assert.equal(cappedQualification.profiles.ordinary_coding_review.qualified, true,
+      `capped 55-tool host must qualify for ordinary_coding_review (missing: ${cappedQualification.profiles.ordinary_coding_review.missingActions.join(", ")})`);
+    assert.equal(cappedQualification.profiles.direct_audit.qualified, true,
+      `capped 55-tool host must qualify for direct_audit (missing: ${cappedQualification.profiles.direct_audit.missingActions.join(", ")})`);
+    assert.equal(cappedQualification.profiles.supervised_mission_control.qualified, false,
+      "capped 55-tool host must NOT qualify for supervised_mission_control because mission controls live on the full back surface");
+
+    // 2. Full-surface catalog must satisfy ALL unfiltered required-action lists
+    // and ALL workflow profiles without filtering out missing actions.
+    const fullAcpCompare = compareCatalogActionManifest(fullListed.tools, fullListed.tools, REQUIRED_ACP_WORKFLOW_ACTIONS);
+    assert.equal(fullAcpCompare.hostActionsAvailable, true,
+      `full catalog missing REQUIRED_ACP_WORKFLOW_ACTIONS: ${fullAcpCompare.missingRequiredActions.join(", ")}`);
+    const fullReviewerCompare = compareCatalogActionManifest(fullListed.tools, fullListed.tools, REQUIRED_REVIEWER_WORKFLOW_ACTIONS);
+    assert.equal(fullReviewerCompare.hostActionsAvailable, true,
+      `full catalog missing REQUIRED_REVIEWER_WORKFLOW_ACTIONS: ${fullReviewerCompare.missingRequiredActions.join(", ")}`);
+    const fullQualification = qualifyCatalogWorkflowProfiles(fullNames);
+    for (const profile of ALL_WORKFLOW_PROFILES) {
+      assert.equal(fullQualification.profiles[profile].qualified, true,
+        `full catalog must qualify for ${profile} (missing: ${fullQualification.profiles[profile].missingActions.join(", ")})`);
+    }
+    assert.ok(reviewerDiscovery?.advertisedWorkflowProfiles?.includes("supervised_mission_control"),
+      "tools/list discovery must record server-advertised profiles including supervised_mission_control");
+    assert.equal(reviewerCtx.hostConfirmedCatalog, undefined,
+      "observing tools/list must NEVER create a host-confirmed catalog before acknowledgement");
+    assert.deepEqual(reviewerDiscovery?.missingRoleActions, [],
+      "full reviewer catalog must have zero missing role-specific actions");
+
+    // 3. Negative tests: removing ANY required action from supervised_mission_control,
+    // REQUIRED_REVIEWER_WORKFLOW_ACTIONS, or REQUIRED_WORKER_WORKFLOW_ACTIONS must fail.
+    for (const required of WORKFLOW_PROFILE_REQUIRED_ACTIONS.supervised_mission_control) {
+      const degraded = fullNames.filter((name) => name !== required);
+      const check = qualifyCatalogWorkflowProfiles(degraded, ["supervised_mission_control"]).profiles.supervised_mission_control;
+      assert.equal(check.qualified, false, `removing ${required} must fail supervised_mission_control qualification`);
+      assert.deepEqual(check.missingActions, [required]);
+    }
+    for (const required of REQUIRED_REVIEWER_WORKFLOW_ACTIONS) {
+      const degraded = fullListed.tools.filter((tool) => tool.name !== required);
+      const cmp = compareCatalogActionManifest(fullListed.tools, degraded, REQUIRED_REVIEWER_WORKFLOW_ACTIONS);
+      assert.equal(cmp.hostActionsAvailable, false, `removing ${required} must fail REQUIRED_REVIEWER_WORKFLOW_ACTIONS`);
+      assert.deepEqual(cmp.missingRequiredActions, [required]);
+    }
+    for (const required of REQUIRED_WORKER_WORKFLOW_ACTIONS) {
+      const degraded = fullListed.tools.filter((tool) => tool.name !== required);
+      const cmp = compareCatalogActionManifest(fullListed.tools, degraded, REQUIRED_WORKER_WORKFLOW_ACTIONS);
+      assert.equal(cmp.hostActionsAvailable, false, `removing ${required} must fail REQUIRED_WORKER_WORKFLOW_ACTIONS`);
+      assert.deepEqual(cmp.missingRequiredActions, [required]);
+    }
+
+    // 4. Mission admission matrix (all 12 catalog/handshake scenarios):
+    const openedReal = await reviewerClient.callTool({ name: "open_workspace", arguments: { path: realWs, mode: "checkout" } });
+    const realWorkspaceId = (openedReal.structuredContent as { workspaceId: string }).workspaceId;
+    const countSessions = () => (realDb.sqlite.prepare("select count(*) as c from work_sessions").get() as { c: number }).c;
+    const countMissions = () => (realDb.sqlite.prepare("select count(*) as c from mission_contracts").get() as { c: number }).c;
+    const missionArgs = {
+      task: "Attempt mission admission",
+      workspaceId: realWorkspaceId,
+      missionContract: {
+        objective: "Verify fail-closed mission admission",
+        acceptanceCriteria: [{ id: "c1", description: "check", verificationType: "manual_review" }],
+      },
+    };
+    const beginMissionArgs = {
+      workspaceSessionId: realWorkspaceId,
+      objective: "Verify fail-closed begin_supervised_work admission",
+      acceptanceCriteria: [{ id: "c1", description: "check", verificationType: "manual_review" }],
+    };
+
+    // Scenario 1: Full catalog observed, NO acknowledgement -> MUST fail closed (no sessions/missions created).
+    const sessionsAtStart = countSessions();
+    const missionsAtStart = countMissions();
+    const unackedSubmit = await reviewerClient.callTool({ name: "submit_to_coding_agent", arguments: missionArgs });
+    assert.equal(unackedSubmit.isError, true, "unacknowledged catalog must block submit_to_coding_agent({ missionContract })");
+    assert.equal((unackedSubmit.structuredContent as { error?: string } | undefined)?.error, "mission_surface_unacknowledged");
+    const unackedBegin = await reviewerClient.callTool({ name: "begin_supervised_work", arguments: beginMissionArgs });
+    assert.equal(unackedBegin.isError, true, "unacknowledged catalog must block begin_supervised_work");
+    assert.match(JSON.stringify(unackedBegin.content), /mission_surface_unacknowledged/);
+    assert.equal(countSessions(), sessionsAtStart, "denied unacknowledged mission must create zero sessions");
+    assert.equal(countMissions(), missionsAtStart, "denied unacknowledged mission must create zero missions");
+
+    // Scenario 2: Correct full catalog acknowledgement -> qualifies supervised_mission_control.
+    const fullFp = fingerprintToolCatalog({ tools: fullListed.tools })!;
+    await reviewerClient.notification({
+      method: TOOL_CATALOG_ACK_METHOD,
+      params: {
+        contractVersion: 1,
+        serverVersion: reviewerClient.getServerVersion()!.version,
+        hostCatalogSha256: fullFp.sha256,
+        hostToolCount: fullFp.toolCount,
+      },
+    } as never);
+    assert.equal(reviewerHandshake?.status, "accepted");
+    assert.equal(reviewerHandshake?.hostConfirmedStatus, "confirmed_full");
+    assert.ok(reviewerHandshake?.qualifiedWorkflowProfiles?.includes("supervised_mission_control"));
+    // Verify mission admission passes the surface gate (reaches agent preflight, not mission_surface_*).
+    const ackedBegin = await reviewerClient.callTool({ name: "begin_supervised_work", arguments: beginMissionArgs });
+    assert.doesNotMatch(JSON.stringify(ackedBegin.content), /mission_surface_/, "acknowledged full surface must pass mission admission gate");
+
+    // Scenario 3 & 10: Previously accepted full catalog followed by incorrect hash with matching toolCount ->
+    // MUST wipe out prior confirmation and block mission admission.
+    await reviewerClient.notification({
+      method: TOOL_CATALOG_ACK_METHOD,
+      params: {
+        contractVersion: 1,
+        serverVersion: reviewerClient.getServerVersion()!.version,
+        hostCatalogSha256: "f".repeat(64),
+        hostToolCount: fullFp.toolCount,
+      },
+    } as never);
+    assert.equal(reviewerHandshake?.status, "rejected");
+    assert.equal(reviewerHandshake?.reason, "host_catalog_fingerprint_mismatch");
+    assert.deepEqual(reviewerHandshake?.qualifiedWorkflowProfiles, []);
+    const afterBadHash = await reviewerClient.callTool({ name: "submit_to_coding_agent", arguments: missionArgs });
+    assert.equal(afterBadHash.isError, true, "rejected handshake must wipe prior mission qualification");
+    assert.equal((afterBadHash.structuredContent as { error?: string } | undefined)?.error, "mission_surface_incomplete");
+
+    // Scenario 4: Incorrect server version -> rejected and blocked.
+    await reviewerClient.notification({
+      method: TOOL_CATALOG_ACK_METHOD,
+      params: {
+        contractVersion: 1,
+        serverVersion: "0.0.0-stale",
+        hostCatalogSha256: fullFp.sha256,
+        hostToolCount: fullFp.toolCount,
+      },
+    } as never);
+    assert.equal(reviewerHandshake?.status, "rejected");
+    assert.equal(reviewerHandshake?.reason, "server_version_mismatch");
+    const afterBadVersion = await reviewerClient.callTool({ name: "submit_to_coding_agent", arguments: missionArgs });
+    assert.equal(afterBadVersion.isError, true);
+
+    // Scenario 6: Exact cryptographically verified capped 55-tool prefix ->
+    // qualifies ordinary_coding_review and direct_audit, but blocks supervised_mission_control.
+    const cappedFp = fingerprintToolCatalog({ tools: cappedTools })!;
+    await reviewerClient.notification({
+      method: TOOL_CATALOG_ACK_METHOD,
+      params: {
+        contractVersion: 1,
+        serverVersion: reviewerClient.getServerVersion()!.version,
+        hostCatalogSha256: cappedFp.sha256,
+        hostToolCount: cappedFp.toolCount,
+      },
+    } as never);
+    assert.equal(getReviewerHandshake()?.status, "rejected");
+    assert.equal(getReviewerHandshake()?.reason, "host_catalog_tool_count_mismatch");
+    assert.equal(getReviewerHandshake()?.hostConfirmedStatus, "confirmed_capped_prefix");
+    assert.ok(getReviewerHandshake()?.qualifiedWorkflowProfiles?.includes("ordinary_coding_review"));
+    assert.ok(getReviewerHandshake()?.qualifiedWorkflowProfiles?.includes("direct_audit"));
+    assert.equal(getReviewerHandshake()?.qualifiedWorkflowProfiles?.includes("supervised_mission_control"), false,
+      "capped handshake must not qualify supervised_mission_control");
+
+    const blockedMission = await reviewerClient.callTool({ name: "submit_to_coding_agent", arguments: missionArgs });
+    assert.equal(blockedMission.isError, true, "capped connection must reject submit_to_coding_agent with missionContract");
+    assert.equal((blockedMission.structuredContent as { error?: string } | undefined)?.error, "mission_surface_incomplete");
+    // Ordinary delegated coding (without missionContract) remains available on the capped surface!
+    const ordinaryOnCapped = await reviewerClient.callTool({
+      name: "submit_to_coding_agent",
+      arguments: { task: "Ordinary bounded coding without mission", workspaceId: realWorkspaceId, dispatchIntent: "optional_assist" },
+    });
+    assert.notEqual((ordinaryOnCapped.structuredContent as { error?: string } | undefined)?.error, "mission_surface_incomplete",
+      "ordinary delegated coding must remain available on capped surfaces");
+
+    // Scenario 7: Incorrect capped subset (same count 55, wrong subset/ordering -> wrong hash) -> ZERO profiles qualified!
+    const wrongSubset55 = [...fullListed.tools.slice(0, 54), fullListed.tools[60]!];
+    const wrongSubsetFp = fingerprintToolCatalog({ tools: wrongSubset55 })!;
+    await reviewerClient.notification({
+      method: TOOL_CATALOG_ACK_METHOD,
+      params: {
+        contractVersion: 1,
+        serverVersion: reviewerClient.getServerVersion()!.version,
+        hostCatalogSha256: wrongSubsetFp.sha256,
+        hostToolCount: 55,
+      },
+    } as never);
+    assert.equal(reviewerHandshake?.status, "rejected");
+    assert.equal(reviewerHandshake?.reason, "host_catalog_fingerprint_mismatch");
+    assert.equal(reviewerHandshake?.hostConfirmedStatus, "rejected");
+    assert.deepEqual(reviewerHandshake?.qualifiedWorkflowProfiles, [],
+      "unverified/reordered capped subset must qualify zero workflow profiles");
+
+    // Scenario 11: Concurrent/repeated handshakes (accepted followed immediately by rejected).
+    await Promise.all([
+      reviewerClient.notification({
+        method: TOOL_CATALOG_ACK_METHOD,
+        params: {
+          contractVersion: 1,
+          serverVersion: reviewerClient.getServerVersion()!.version,
+          hostCatalogSha256: fullFp.sha256,
+          hostToolCount: fullFp.toolCount,
+        },
+      } as never),
+      reviewerClient.notification({
+        method: TOOL_CATALOG_ACK_METHOD,
+        params: {
+          contractVersion: 1,
+          serverVersion: reviewerClient.getServerVersion()!.version,
+          hostCatalogSha256: "e".repeat(64),
+          hostToolCount: fullFp.toolCount,
+        },
+      } as never),
+    ]);
+    assert.equal(reviewerHandshake?.status, "rejected");
+    const afterConcurrentReject = await reviewerClient.callTool({ name: "submit_to_coding_agent", arguments: missionArgs });
+    assert.equal(afterConcurrentReject.isError, true, "trailing rejected handshake must keep mission admission blocked");
+
+    // Scenario 5: Client WITHOUT TOOL_CATALOG_ACK_CAPABILITY -> rejected & blocked.
+    {
+      let noCapHandshake: HandshakeObs | undefined = undefined;
+      const getNoCapHandshake = (): HandshakeObs | undefined => noCapHandshake;
+      const noCapServer = createMcpServer(
+        realCfg, realWorkspaces, realCheckpoints, realProcesses,
+        realSessions, realAgents, realEvents, realContinuations,
+        undefined, {} as never, undefined, undefined, realLedger,
+        { authenticatedRole: "reviewer", authenticatedPrincipalId: "nocap-rev", authSource: "tunnel_reviewer", mcpSessionId: "nocap-s" },
+        realWorkflow, defaultLiveWaiters,
+        undefined, undefined, undefined, undefined, realDb,
+        undefined, undefined, undefined, undefined, undefined,
+        (_sid, res) => { noCapHandshake = res; },
+      );
+      const noCapClient = new Client({ name: "nocap-client", version: "1.0.0" });
+      const [ncCt, ncSt] = InMemoryTransport.createLinkedPair();
+      await Promise.all([noCapServer.connect(ncSt), noCapClient.connect(ncCt)]);
+      try {
+        const listed = await noCapClient.listTools();
+        const fp = fingerprintToolCatalog({ tools: listed.tools })!;
+        await noCapClient.notification({
+          method: TOOL_CATALOG_ACK_METHOD,
+          params: { contractVersion: 1, serverVersion: noCapClient.getServerVersion()!.version, hostCatalogSha256: fp.sha256, hostToolCount: fp.toolCount },
+        } as never);
+        assert.equal(getNoCapHandshake()?.status, "rejected");
+        assert.equal(getNoCapHandshake()?.reason, "client_capability_missing");
+        const denied = await noCapClient.callTool({ name: "submit_to_coding_agent", arguments: missionArgs });
+        assert.equal(denied.isError, true, "client missing ack capability must be denied mission admission");
+      } finally {
+        await Promise.all([noCapClient.close(), noCapServer.close()]);
+      }
+    }
+
+    // Scenario 9: Reconnect reusing the same ConnectionContext object after a prior accepted ack ->
+    // new connection generation MUST clear stale confirmation and block mission admission.
+    {
+      await reviewerClient.notification({
+        method: TOOL_CATALOG_ACK_METHOD,
+        params: { contractVersion: 1, serverVersion: reviewerClient.getServerVersion()!.version, hostCatalogSha256: fullFp.sha256, hostToolCount: fullFp.toolCount },
+      } as never);
+      const readCtx = (): import("./mcp/connection-context.js").ConnectionContext => reviewerCtx;
+      assert.equal(readCtx().hostConfirmedCatalog?.status, "confirmed_full");
+      const reconnectedServer = createMcpServer(
+        realCfg, realWorkspaces, realCheckpoints, realProcesses,
+        realSessions, realAgents, realEvents, realContinuations,
+        undefined, {} as never, undefined, undefined, realLedger,
+        reviewerCtx, // intentionally reuse same context object to test reconnect reset!
+        realWorkflow, defaultLiveWaiters,
+        undefined, undefined, undefined, undefined, realDb,
+      );
+      const reconnectedClient = new Client({ name: "reconnected-reviewer", version: "1.0.0" }, {
+        capabilities: { extensions: { [TOOL_CATALOG_ACK_CAPABILITY]: { contractVersion: 1 } } },
+      });
+      const [rcCt, rcSt] = InMemoryTransport.createLinkedPair();
+      await Promise.all([reconnectedServer.connect(rcSt), reconnectedClient.connect(rcCt)]);
+      try {
+        await reconnectedClient.listTools();
+        const staleAttempt = await reconnectedClient.callTool({ name: "submit_to_coding_agent", arguments: missionArgs });
+        assert.equal(staleAttempt.isError, true, "reconnected session without current-generation ack must be rejected");
+        assert.equal((staleAttempt.structuredContent as { error?: string } | undefined)?.error, "mission_surface_unacknowledged");
+      } finally {
+        await Promise.all([reconnectedClient.close(), reconnectedServer.close()]);
+      }
+    }
+
+    assert.equal(countSessions(), sessionsAtStart, "no denied mission admission scenario may create a work session");
+    assert.equal(countMissions(), missionsAtStart, "no denied mission admission scenario may create a mission contract");
+
+    // 5. General worker capability profile in BOTH full/minimal and codex tool modes:
+    // exposes worker_execution tools (including mode-appropriate mutation/execution tools),
+    // hides reviewer/mission/session-creation/admin tools, and rejects stale direct calls.
+    const workerListed = await workerClient.listTools();
+    const workerNames = workerListed.tools.map((t) => t.name);
+    const workerQual = qualifyCatalogWorkflowProfiles(workerNames, ["worker_execution"]);
+    assert.equal(workerQual.profiles.worker_execution.qualified, true,
+      `general worker catalog (full mode) must qualify worker_execution (missing: ${workerQual.profiles.worker_execution.missingActions.join(", ")})`);
+    const workerCompare = compareCatalogActionManifest(workerListed.tools, workerListed.tools, REQUIRED_WORKER_WORKFLOW_ACTIONS);
+    assert.equal(workerCompare.hostActionsAvailable, true);
+    // Removing ALL file-mutation alternatives must fail worker_execution qualification.
+    const noMutationWorker = qualifyCatalogWorkflowProfiles(
+      workerNames.filter((n) => n !== "write" && n !== "edit" && n !== "apply_patch"),
+      ["worker_execution"],
+    );
+    assert.equal(noMutationWorker.profiles.worker_execution.qualified, false,
+      "worker catalog lacking file mutation tools must fail worker_execution qualification");
+    // Verify codex mode worker ALSO qualifies worker_execution using apply_patch + exec_command!
+    {
+      const codexCfg = loadConfig({
+        KONTROL_CONFIG_DIR: join(realRoot, "cfg-codex"),
+        KONTROL_ALLOWED_ROOTS: realWs,
+        KONTROL_STATE_DIR: realState,
+        KONTROL_WORKTREE_ROOT: join(realRoot, "worktrees"),
+        KONTROL_AUTH_MODE: "tunnel",
+        KONTROL_TUNNEL_REVIEWER_SECRET: "r".repeat(40),
+        KONTROL_ACP_ENABLED: "true",
+        KONTROL_POLICY_MODE: "ask",
+        KONTROL_WIDGETS: "changes",
+        KONTROL_TOOL_MODE: "codex",
+        KONTROL_LOG_LEVEL: "error",
+      });
+      const codexWorkerServer = createMcpServer(
+        codexCfg, realWorkspaces, realCheckpoints, realProcesses,
+        realSessions, realAgents, realEvents, realContinuations,
+        undefined, {} as never, undefined, undefined, realLedger,
+        { ...workerCtx, mcpSessionId: "contract-worker-codex" },
+        realWorkflow, defaultLiveWaiters,
+        undefined, undefined, undefined, undefined, realDb,
+      );
+      const codexWorkerClient = new Client({ name: "contract-worker-codex", version: "1.0.0" });
+      const [cwCt, cwSt] = InMemoryTransport.createLinkedPair();
+      await Promise.all([codexWorkerServer.connect(cwSt), codexWorkerClient.connect(cwCt)]);
+      try {
+        const cwListed = await codexWorkerClient.listTools();
+        const cwNames = cwListed.tools.map((t) => t.name);
+        const cwQual = qualifyCatalogWorkflowProfiles(cwNames, ["worker_execution"]);
+        assert.equal(cwQual.profiles.worker_execution.qualified, true,
+          `codex-mode worker must qualify worker_execution via apply_patch/exec_command (missing: ${cwQual.profiles.worker_execution.missingActions.join(", ")})`);
+        assert.equal(cwNames.includes("apply_patch"), true);
+        assert.equal(cwNames.includes("write"), false);
+      } finally {
+        await Promise.all([codexWorkerClient.close(), codexWorkerServer.close()]);
+      }
+    }
+    for (const forbiddenForWorker of [
+      "start_work_session",
+      "acknowledge_acp_run_output",
+      "submit_to_coding_agent",
+      "provide_review_feedback",
+      "provide_policy_approval",
+      "begin_supervised_work",
+      "inspect_supervised_work",
+      "run_mission_verification",
+      "continue_supervised_work",
+      "approve_supervised_work",
+      "get_work_session_snapshot",
+      "enqueue_peer_job",
+    ]) {
+      assert.equal(workerNames.includes(forbiddenForWorker), false,
+        `general worker tools/list must omit ${forbiddenForWorker}`);
+      const staleCall = await workerClient.callTool({ name: forbiddenForWorker, arguments: {} });
+      assert.equal(staleCall.isError, true,
+        `general worker direct call to hidden tool ${forbiddenForWorker} must fail closed`);
+    }
+
+    // Also verify evaluateToolCatalogAcknowledgement enforces requiredProfiles directly.
+    const incompleteProfileAck = evaluateToolCatalogAcknowledgement({
+      expected: cappedFp,
+      received: { serverVersion: "1.0.4", hostCatalogSha256: cappedFp.sha256, hostToolCount: cappedFp.toolCount },
+      authoritativeServerVersion: "1.0.4",
+      clientSupportsExtension: true,
+      observedToolNames: cappedNames,
+      requiredProfiles: ["supervised_mission_control"],
+    });
+    assert.equal(incompleteProfileAck.status, "rejected");
+    assert.equal(incompleteProfileAck.reason, "workflow_profile_incomplete");
+
+    // Keep explicit front-slice probe for registration budget visibility.
+    const registered: string[] = [];
+    registerBridgeToolsFront({ registerTool: (name: string) => { registered.push(name); } } as never, {} as never);
+    assert.ok(registered.length + 1 <= 55, `front slice (${registered.length}) + open_workspace must fit in 55`);
+    console.log(`mcp-tool-surface-contract.test.ts: real catalog (${fullNames.length} full, ${workerNames.length} worker, front slice ${registered.length}) — passed`);
+  } finally {
+    await Promise.all([reviewerClient.close(), reviewerServer.close(), workerClient.close(), workerServer.close()]);
+    await realCheckpoints.drain();
+    realSessions.close();
+    realDb.close();
+    rmSync(realRoot, { recursive: true, force: true });
   }
-  assert.ok(registered.length + 1 <= 55,
-    `front slice (${registered.length}) + open_workspace must fit in 55, got ${registered.length + 1}`);
-  const fullServerTools = [{ name: "open_workspace" }, ...registered.map((name) => ({ name }))];
-  const fullComparison = compareCatalogActionManifest(
-    fullServerTools,
-    fullServerTools,
-    REQUIRED_ACP_WORKFLOW_ACTIONS.filter((a) => fullServerTools.some((t) => t.name === a)),
-  );
-  assert.equal(fullComparison.hostActionsAvailable, true);
-  const degradedComparison = compareCatalogActionManifest(
-    fullServerTools,
-    fullServerTools.filter((t) => t.name !== "submit_to_coding_agent"),
-    ["open_workspace", "submit_to_coding_agent"],
-  );
-  assert.equal(degradedComparison.hostActionsAvailable, false);
-  assert.deepEqual(degradedComparison.missingRequiredActions, ["submit_to_coding_agent"]);
-  console.log(`mcp-tool-surface-contract.test.ts: front bridge slice ${registered.length} tools, critical workflow within 55 — passed`);
 }
 
 // Packaged candidates with the same npm version but different executable-tree

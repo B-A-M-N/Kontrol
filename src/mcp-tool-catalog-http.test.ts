@@ -194,6 +194,30 @@ try {
   assert.equal(modernAfterAck.response.status, 200, JSON.stringify(modernAfterAck.payload));
   assert.notEqual(modernAfterAck.payload?.error?.code, -32012,
     "modern catalog acknowledgement survives the next stateless HTTP request");
+  const modernWorkspaceId = modernAfterAck.payload?.result?.structuredContent?.workspaceId;
+  assert.equal(typeof modernWorkspaceId, "string", "modern open_workspace returns workspaceId");
+
+  // ADV-04: Stateless 2026-07-28 HTTP clients that acknowledged the full catalog
+  // retain hostConfirmedCatalog across requests and pass supervised_mission_control
+  // catalog admission (proceeding past the catalog gate to agent discovery rather
+  // than failing with mission_surface_unacknowledged / mission_surface_incomplete).
+  const modernMissionBegin = await modernRpc("tools/call", {
+    name: "begin_supervised_work",
+    arguments: {
+      workspaceSessionId: modernWorkspaceId,
+      title: "Stateless HTTP mission admission check",
+      objective: "Verify confirmed stateless catalog passes mission admission gate",
+      acceptanceCriteria: [
+        { id: "ac-1", description: "Mission admitted over stateless HTTP", verificationType: "manual_review" },
+      ],
+    },
+  }, ++nextId);
+  assert.equal(modernMissionBegin.response.status, 200, JSON.stringify(modernMissionBegin.payload));
+  const modernMissionText = String(modernMissionBegin.payload?.result?.content?.[0]?.text ?? "");
+  assert.doesNotMatch(modernMissionText, /mission_surface_unacknowledged|mission_surface_incomplete/,
+    `ADV-04: acknowledged stateless HTTP client must pass catalog qualification gate: ${modernMissionText}`);
+  assert.match(modernMissionText, /No healthy dispatchable ACP agent/,
+    `ADV-04: after passing catalog qualification, begin_supervised_work reaches agent discovery: ${modernMissionText}`);
 
   const modernListenAbort = new AbortController();
   const modernListenResponse = await fetch(url, {

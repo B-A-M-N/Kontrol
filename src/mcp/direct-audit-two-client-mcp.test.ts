@@ -202,8 +202,16 @@ try {
       "a new transport starts unbound",
     );
 
-    // P1: finalization requires the structured findings array — the report
-    // substance is a server-validated contract, not a model claim.
+    // P1: finalization requires the structured findings array — both in the
+    // advertised MCP JSON schema and at runtime.
+    const auditTools = await auditor.client.listTools();
+    const completeTool = auditTools.tools.find((tool) => tool.name === "complete_direct_audit");
+    assert.ok(completeTool, "complete_direct_audit must be listed");
+    const completeRequired = Array.isArray((completeTool.inputSchema as { required?: unknown })?.required)
+      ? (completeTool.inputSchema as { required: string[] }).required
+      : [];
+    assert.ok(completeRequired.includes("findings"), "complete_direct_audit inputSchema must declare findings as required");
+
     const withoutFindings = await auditor.client.callTool({
       name: "complete_direct_audit",
       arguments: { sessionId, reportSummary: "Audit complete." },
@@ -213,6 +221,11 @@ try {
       (withoutFindings.content as Array<{ text?: string }>).map((item) => item.text ?? "").join("\n"),
       /findings/,
     );
+    const malformedFindings = await auditor.client.callTool({
+      name: "complete_direct_audit",
+      arguments: { sessionId, reportSummary: "Audit complete.", findings: [{ id: "bad-only-id" }] },
+    });
+    assert.equal(malformedFindings.isError, true, "malformed findings must be rejected by the schema");
     const reattached = await auditorReconnect.client.callTool({ name: "reattach_direct_audit", arguments: { sessionId } });
     assert.equal(reattached.isError, undefined, "a fresh transport for the same principal reattaches");
     assert.equal(
@@ -451,6 +464,86 @@ test("independent second alpha check", () => assert.match(readFileSync("src/alph
     assert.match(JSON.stringify(incompleteChecks.content), /independent passing check/);
     const unknown = await auditorReconnect.client.callTool({ name: "reattach_direct_audit", arguments: { sessionId: "wsess-does-not-exist" } });
     assert.equal(unknown.isError, true, "unknown sessions fail closed");
+
+    // Empty findings array ([]) must be accepted for a clean audit with verified coverage.
+    const cleanAudit = await auditorReconnect.client.callTool({
+      name: "begin_direct_audit",
+      arguments: { workspaceId, task: "Clean audit check", requiredComponents: ["src/"] },
+    });
+    assert.ok(!cleanAudit.isError, JSON.stringify(cleanAudit));
+    const cleanSessionId = (cleanAudit.structuredContent as { sessionId: string }).sessionId;
+    const cleanSourceRef = workSessions.get(cleanSessionId)!.taskContract!.auditSource!.ref;
+    workSessions.logToolEvent({
+      workSessionId: cleanSessionId, workspaceSessionId: workspaceId, tool: "read", path: "src/alpha.ts",
+      inputJson: JSON.stringify({ path: "src/alpha.ts", _kontrolSource: { kind: "filesystem", ref: cleanSourceRef } }), success: true, elapsedMs: 1,
+    });
+    workSessions.updateAuditCoverage(cleanSessionId, [
+      { area: "src/", status: "inspected", evidenceReferences: ["src/alpha.ts:1"], sourceRevision: cleanSourceRef },
+    ]);
+    const cleanCompleted = await auditorReconnect.client.callTool({
+      name: "complete_direct_audit",
+      arguments: { sessionId: cleanSessionId, reportSummary: "No defects found.", findings: [] },
+    });
+    assert.ok(!cleanCompleted.isError, `empty findings [] must be accepted: ${JSON.stringify(cleanCompleted)}`);
+
+    // Fail-closed baseline capture: if captureMissionBaseline throws,
+    // begin_direct_audit returns audit_source_unavailable and creates NO
+    // work session and NO active-session binding.
+    {
+      const brokenCheckpoints = {
+        ...reviewCheckpoints,
+        async reviewChanges() {
+          throw new Error("simulated snapshot failure");
+        },
+      };
+      const brokenBridgeConfig = {
+        db,
+        workspaces,
+        workSessions,
+        eventStore,
+        reviewWorkflow,
+        reviewCheckpoints: brokenCheckpoints,
+        missionLedger,
+        agentRegistry,
+        principalRole: "reviewer",
+        principalId: "principal-broken-baseline",
+        connectionContext: {
+          transportSessionId: "transport-broken-baseline",
+          mcpSessionId: "transport-broken-baseline",
+          conversationId: "transport-broken-baseline",
+          authenticatedPrincipalId: "principal-broken-baseline",
+          authenticatedRole: "reviewer",
+        },
+        connectionMcpSessionId: "transport-broken-baseline",
+      } as unknown as BridgeConfig;
+      const brokenServer = new McpServer({ name: "broken-baseline", version: "1.0.0" });
+      registerWorkResultTools(brokenServer, brokenBridgeConfig);
+      const brokenClient = new Client({ name: "broken-baseline", version: "1.0.0" });
+      const [bCt, bSt] = InMemoryTransport.createLinkedPair();
+      await Promise.all([brokenServer.connect(bSt), brokenClient.connect(bCt)]);
+      try {
+        const countBefore = (db.sqlite.prepare("select count(*) as c from work_sessions").get() as { c: number }).c;
+        const failedBegin = await brokenClient.callTool({
+          name: "begin_direct_audit",
+          arguments: { workspaceId, task: "Must fail closed without baseline", requiredComponents: ["src/"] },
+        });
+        assert.equal(failedBegin.isError, true, "baseline failure must reject begin_direct_audit");
+        assert.match(
+          (failedBegin.content as Array<{ text?: string }>).map((i) => i.text ?? "").join("\n"),
+          /audit_source_unavailable/,
+        );
+        const countAfter = (db.sqlite.prepare("select count(*) as c from work_sessions").get() as { c: number }).c;
+        assert.equal(countAfter, countBefore, "failed begin_direct_audit must not create a work_sessions row");
+        assert.equal(
+          workspaces.getCurrentWorkSessionId(workspaceId, "transport-broken-baseline"),
+          undefined,
+          "failed begin_direct_audit must not bind an active session on the transport",
+        );
+      } finally {
+        await brokenClient.close();
+        await brokenServer.close();
+      }
+    }
   } finally {
     await Promise.all([
       auditor.client.close(), auditorReconnect.client.close(), foreign.client.close(),

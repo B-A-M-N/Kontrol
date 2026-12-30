@@ -1,4 +1,9 @@
 import { dispatchToRegisteredAgent } from "./bridge/dispatch-service.js";
+import {
+  buildServerAdvertisedCatalog,
+  evaluateToolCatalogAcknowledgement,
+  WORKFLOW_PROFILE_REQUIRED_ACTIONS,
+} from "./mcp/tool-catalog-handshake.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
@@ -441,14 +446,42 @@ try {
     },
   });
   const reviewerOpenAIServer = fakeServer();
+  const openaiMissionAdvertised = buildServerAdvertisedCatalog({
+    serverVersion: "test-bridge-flow",
+    connectionGeneration: "gen-reviewer-openai",
+    mcpSessionId: "mcp-reviewer-openai",
+    descriptor: {
+      tools: [...new Set([
+        ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.ordinary_coding_review,
+        ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.supervised_mission_control,
+        ...WORKFLOW_PROFILE_REQUIRED_ACTIONS.direct_audit,
+      ])].map((name) => ({ name })),
+    },
+  })!;
+  const openaiMissionConfirmed = evaluateToolCatalogAcknowledgement({
+    advertised: openaiMissionAdvertised,
+    received: {
+      serverVersion: "test-bridge-flow",
+      hostCatalogSha256: openaiMissionAdvertised.fingerprint.sha256,
+      hostToolCount: openaiMissionAdvertised.fingerprint.toolCount,
+    },
+    authoritativeServerVersion: "test-bridge-flow",
+    clientSupportsExtension: true,
+    connectionGeneration: "gen-reviewer-openai",
+    mcpSessionId: "mcp-reviewer-openai",
+  }).hostConfirmedCatalog!;
   registerBridgeTools(reviewerOpenAIServer as any, {
     ...config,
+    toolSurfaceVersion: "test-bridge-flow",
     principalRole: "reviewer",
     connectionContext: {
       authenticatedPrincipalId: "test-reviewer-openai",
       transportSessionId: "mcp-reviewer-openai",
       mcpSessionId: "mcp-reviewer-openai",
       clientPlatformHint: "ChatGPT OpenAI",
+      connectionGeneration: "gen-reviewer-openai",
+      serverAdvertisedCatalog: openaiMissionAdvertised,
+      hostConfirmedCatalog: openaiMissionConfirmed,
     },
   });
   const reviewerOwnerAServer = fakeServer();
@@ -632,11 +665,16 @@ try {
   }
 
   {
-    const reviewed = await callWorker("start_work_session", {
+    const workerDenied = await callWorker("start_work_session", {
       workspaceId: WS,
       completionPolicy: "webui_approval_required",
     });
-    assert.ok(!reviewed.isError, "start_work_session accepts reviewed completion policy");
+    assert.ok(workerDenied.isError, "worker must not be permitted to create work sessions via start_work_session");
+    const reviewed = await callReviewer("start_work_session", {
+      workspaceId: WS,
+      completionPolicy: "webui_approval_required",
+    });
+    assert.ok(!reviewed.isError, "start_work_session accepts reviewed completion policy for authorized owner/reviewer");
     assert.equal(workSessions.get(reviewed.structuredContent.sessionId)!.completionPolicy, "webui_approval_required");
   }
 

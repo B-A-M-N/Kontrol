@@ -271,7 +271,7 @@ export function renderWorkSessionView(view: WorkSessionViewState): void {
   const reportKey = view.auditReport
     ? `${view.auditReport.targetKey}:${view.auditReport.loadGeneration}:${view.auditReport.status}:${view.auditReport.contentSha256 ?? ""}:${view.auditReport.acknowledged ? "ack" : "unack"}:${view.auditReport.error ?? ""}`
     : "no-report";
-  const missionKey = `${view.missionLoading ? "loading" : "ready"}:${view.missionError ?? ""}:${view.mission ? JSON.stringify(view.mission) : "none"}:${view.auditCompleteness ? JSON.stringify(view.auditCompleteness) : "no-audit"}:${reportKey}`;
+  const missionKey = `${host.uiMutationsAllowed() ? "mut-ok" : "mut-off"}:${view.missionLoading ? "loading" : "ready"}:${view.missionControlsAvailable === false ? "controls-unavailable" : "controls-ok"}:${view.missionErrorKind ?? ""}:${view.missionCapabilities ? JSON.stringify(view.missionCapabilities) : "no-caps"}:${view.missionControlsUnavailableReason ?? ""}:${view.missionError ?? ""}:${view.mission ? JSON.stringify(view.mission) : "none"}:${view.auditCompleteness ? JSON.stringify(view.auditCompleteness) : "no-audit"}:${reportKey}`;
   if (dom.mission.dataset.stateKey !== missionKey) {
     dom.mission.replaceChildren();
     if (view.missionLoading) {
@@ -279,6 +279,11 @@ export function renderWorkSessionView(view: WorkSessionViewState): void {
     } else {
       if (view.mission) {
         dom.mission.append(renderMissionPanel(view));
+        if (view.missionError && view.missionErrorKind === "transport") {
+          dom.mission.append(element("div", { className: "status warning", text: `Temporary supervision refresh error (showing last known read-only packet): ${view.missionError}` }));
+        }
+      } else if (view.missionControlsAvailable === false && view.missionControlsUnavailableReason) {
+        dom.mission.append(element("div", { className: "status warning", text: view.missionControlsUnavailableReason }));
       } else if (view.missionError) {
         dom.mission.append(element("div", { className: "status error", text: `Supervision state could not be loaded: ${view.missionError}` }));
       }
@@ -326,7 +331,7 @@ export function renderWorkSessionView(view: WorkSessionViewState): void {
       setPayloadContainer(dom.reviewPayload);
     }
     const fbState = view.feedbackStateBySubmission.get(submission.submissionId) ?? "idle";
-    const feedbackKey = `${submission.submissionId}:${fbState}:${view.feedbackErrorBySubmission.get(submission.submissionId) ?? ""}:${view.mission ? "mission" : "review"}`;
+    const feedbackKey = `${submission.submissionId}:${fbState}:${view.feedbackErrorBySubmission.get(submission.submissionId) ?? ""}:${view.mission ? "mission" : "review"}:${view.missionCapabilities?.canApprove ? "approve-ok" : "approve-off"}:${host.uiMutationsAllowed() ? "mut-ok" : "mut-off"}`;
     if (dom.reviewFeedbackKey !== feedbackKey) {
       dom.reviewFeedback.replaceChildren(
         fbState === "submitted"

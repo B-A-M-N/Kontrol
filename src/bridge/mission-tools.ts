@@ -13,8 +13,9 @@ import { selectHealthyAgent } from "../acp-gateway.js";
 import { checkQualificationWindowDispatchAdmission } from "../deployment/qualification-window.js";
 import { registerMutationAppTool } from "./app-tool.js";
 import { missionVerificationOptionsFromConfig } from "./verification-options.js";
-import { criterionUpdateSchema, dispatchAgentTask, findingSchema, findingUpdateSchema, supervisedMissionOptionsSchema, supervisorPacket, workOrderSchema } from "./context.js";
-import { acquireCheckoutModifyLease, buildWorkSessionTaskContract, captureMissionBaseline, forbidden, isReviewer, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, renderMissionPrompt, workspaceAppModelAndAppMeta } from "./shared.js";
+import { criterionUpdateSchema, dispatchAgentTask, findingSchema, findingUpdateSchema, resolveSupervisorActorKind, supervisedMissionOptionsSchema, supervisorPacket, workOrderSchema } from "./context.js";
+import { acquireCheckoutModifyLease, buildWorkSessionTaskContract, captureMissionBaseline, evaluateMissionControlAdmission, forbidden, isReviewer, liveOwnerContextId, livePrincipalId, requireWorkSessionMutation, requireWorkSessionRead, renderMissionPrompt, workspaceAppModelAndAppMeta } from "./shared.js";
+import { redactSupervisorOnlyPacket } from "../supervisor/mission-projection.js";
 import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import { normalizeWorkspaceSnapshotIdentity } from "../review-checkpoints.js";
@@ -140,6 +141,18 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
     config,
     async ({ workspaceSessionId, objective, ...rest }: any) => {
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "begin_supervised_work");
+      const callerPrincipalId = livePrincipalId(config);
+      if (config.connectionContext && !callerPrincipalId) {
+        return forbidden(config.principalRole, "begin_supervised_work");
+      }
+      const missionAdmission = evaluateMissionControlAdmission(config);
+      if (!missionAdmission.allowed) {
+        const code = missionAdmission.errorCode ?? "mission_surface_incomplete";
+        const detail = missionAdmission.missingCapabilities.length
+          ? ` Missing capabilities: ${missionAdmission.missingCapabilities.join(", ")}.`
+          : "";
+        return textError(`${code}: ${missionAdmission.reason ?? "This connection has not confirmed the complete supervised_mission_control surface."}${detail}`);
+      }
       const windowAdmission = checkQualificationWindowDispatchAdmission({
         stateDir: config.serverConfig?.stateDir,
         db: config.db,
@@ -155,7 +168,7 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       const result = await dispatchToRegisteredAgent(config, {
         task: objective, workspaceSessionId, agentName: rest.agentName, clientMutationId: rest.clientMutationId,
         completionPolicy: "reviewer_approval_required", workflowMode: missionOptions.data.workflowMode ?? "kontrol_enforced",
-        dispatchIntent: "required_delegate", submittedBy: livePrincipalId(config) ?? "reviewer",
+        dispatchIntent: "required_delegate", submittedBy: callerPrincipalId ?? "reviewer",
         mission: { objective, ...missionOptions.data, workOrder: rest.workOrder },
       });
       if (!result.workSessionId) return textError(result.error ?? result.reason ?? result.text ?? "Supervised work was not admitted.");
@@ -181,14 +194,84 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       title: "Inspect supervised work",
       description: "Return a bounded model-visible mission packet. summary returns unresolved criteria, blocking findings, the current work order, latest evidence, progress, and the latest report; current adds recent tool activity; full explicitly loads complete mission history and cumulative diff metadata.",
       inputSchema: { workSessionId: z.string(), detail: z.enum(["summary", "current", "full"]).optional().describe("Defaults to summary. Use current for recent tool activity or full for complete history and cumulative diff metadata.") },
-      outputSchema: { packet: z.unknown() },
+      outputSchema: {
+        packet: z.unknown(),
+        capabilities: z.object({
+          missionExists: z.boolean(),
+          canInspect: z.boolean(),
+          canVerify: z.boolean(),
+          canContinue: z.boolean(),
+          canApprove: z.boolean(),
+          canPauseSupervisor: z.boolean().optional(),
+          canResumeSupervisor: z.boolean().optional(),
+          canRedriveSupervisor: z.boolean().optional(),
+          connectionGeneration: z.string().optional(),
+          reason: z.string().optional(),
+        }).optional(),
+      },
       _meta: workspaceAppModelAndAppMeta(),
       annotations: { readOnlyHint: true },
     },
     async ({ workSessionId, detail }) => {
+      const ctx = config.connectionContext;
+      if (
+        config.principalRole === "worker"
+        || config.principalRole === "peer"
+        || ctx?.authenticatedRole === "worker"
+        || ctx?.authenticatedRole === "peer"
+        || ctx?.authenticatedParticipant
+        || ctx?.participantAuthError
+        || ctx?.agentPtyReviewBinding
+        || ctx?.workerControlBinding
+        || ctx?.webuiAutomation
+        || ctx?.invocationReviewerCatalog
+        || ctx?.reviewerContextDenialReason
+      ) {
+        return forbidden(config.principalRole, "inspect_supervised_work");
+      }
+      const access = requireWorkSessionRead(config, workSessionId);
+      if (access) return access;
+      const reviewer = isReviewer(config.principalRole);
+      if (detail === "full" && !reviewer) {
+        return forbidden(config.principalRole, "inspect_supervised_work");
+      }
       const result = await missionControl(config).inspect(workSessionId, detail ?? "summary");
       if (result.kind === "not_found") return textError("Session not found.");
-      return { content: [{ type: "text" as const, text: "Supervisor review packet ready." }], structuredContent: { packet: result.packet } };
+      // Non-reviewer owner-scoped clients never receive supervisor-only instructions.
+      const packet = reviewer ? result.packet : redactSupervisorOnlyPacket(result.packet);
+      const missionExists = Boolean(config.missionLedger?.getMissionByWorkSession(workSessionId));
+      const canMutate = reviewer && !requireWorkSessionMutation(config, workSessionId);
+      const admission = evaluateMissionControlAdmission(config);
+      const confirmedNames = ctx?.hostConfirmedCatalog && ctx.hostConfirmedCatalog.status !== "rejected"
+        ? new Set(ctx.hostConfirmedCatalog.confirmedToolNames)
+        : undefined;
+      const hasToolControl = (toolName: string) => {
+        if (!canMutate) return false;
+        if (config.evaluateWorkflowAdmission) {
+          return admission.allowed && Boolean(confirmedNames?.has(toolName));
+        }
+        return admission.allowed;
+      };
+      const capabilities = {
+        missionExists,
+        canInspect: true,
+        canVerify: hasToolControl("run_mission_verification"),
+        canContinue: hasToolControl("continue_supervised_work"),
+        canApprove: hasToolControl("approve_supervised_work"),
+        canPauseSupervisor: hasToolControl("pause_supervisor_run"),
+        canResumeSupervisor: hasToolControl("resume_supervisor_run"),
+        canRedriveSupervisor: hasToolControl("redrive_supervisor_run"),
+        ...(ctx?.connectionGeneration ? { connectionGeneration: ctx.connectionGeneration } : {}),
+        ...(!canMutate
+          ? { reason: "Reviewer mutation authority is required for mission verification, continuation, and approval." }
+          : !admission.allowed
+            ? { reason: admission.reason }
+            : {}),
+      };
+      return {
+        content: [{ type: "text" as const, text: "Supervisor review packet ready." }],
+        structuredContent: { packet, capabilities },
+      };
     },
   );
 
@@ -254,7 +337,24 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       let boundFindings;
       try { boundFindings = findings?.map(bindDirectAuditOrigin); }
       catch (error) { return textError(error instanceof Error ? error.message : String(error)); }
-      const result = await missionControl(config).continue({ workSessionId, comments, findings: boundFindings, criterionUpdates, findingUpdates, evidence, workOrder });
+      const principalId = livePrincipalId(config);
+      if (config.connectionContext && !principalId) {
+        return forbidden(config.principalRole, "continue_supervised_work");
+      }
+      const result = await missionControl(config).continue({
+        workSessionId,
+        comments,
+        findings: boundFindings,
+        criterionUpdates,
+        findingUpdates,
+        evidence,
+        workOrder,
+        caller: {
+          principalId,
+          ownerContextId: liveOwnerContextId(config),
+          actorKind: resolveSupervisorActorKind(config),
+        },
+      });
       switch (result.kind) {
         case "error": return textError(result.message);
         case "stopped":
@@ -312,7 +412,24 @@ export function registerMissionTools(server: McpServer, config: BridgeConfig): v
       if (!isReviewer(config.principalRole)) return forbidden(config.principalRole, "approve_supervised_work");
       const access = requireWorkSessionMutation(config, workSessionId);
       if (access) return access;
-      const result = await missionControl(config).approve({ workSessionId, criterionUpdates, findingUpdates, evidence, comments, reviewCoverage, uncertainty });
+      const principalId = livePrincipalId(config);
+      if (config.connectionContext && !principalId) {
+        return forbidden(config.principalRole, "approve_supervised_work");
+      }
+      const result = await missionControl(config).approve({
+        workSessionId,
+        criterionUpdates,
+        findingUpdates,
+        evidence,
+        comments,
+        reviewCoverage,
+        uncertainty,
+        caller: {
+          principalId,
+          ownerContextId: liveOwnerContextId(config),
+          actorKind: resolveSupervisorActorKind(config),
+        },
+      });
       switch (result.kind) {
         case "error": return textError(result.message);
         case "blocked":

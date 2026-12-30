@@ -11,7 +11,7 @@ export {
   reconcileAuthoritativeApprovals,
   rehydrateWorkspaceApprovals,
 } from "./data/approval-hydrator.js";
-export { refreshMission } from "./data/mission-hydrator.js";
+export { invalidateMissionCapabilities, refreshMission } from "./data/mission-hydrator.js";
 export { fetchReviewDiff } from "./data/review-hydrator.js";
 export {
   hydrateWorkSessionSnapshot,

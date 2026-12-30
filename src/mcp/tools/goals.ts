@@ -4,6 +4,9 @@ import * as z from "zod/v4";
 import type { ServerConfig } from "../../config.js";
 import type { GoalStore, WorkspaceGoal } from "../../goal-store.js";
 import type { WorkspaceRegistry } from "../../workspaces.js";
+import type { createWorkSessionManager } from "../../work-sessions.js";
+import type { ConnectionContext } from "../connection-context.js";
+import { assertWorkerWorkspaceBinding } from "../process-tool-response.js";
 import { logToolCall } from "../tool-logging.js";
 import { resultOutputSchema } from "../tool-schemas.js";
 import { toolWidgetDescriptorMeta } from "../tool-context.js";
@@ -35,7 +38,28 @@ function goalToolResponse(tool: "get_goal" | "create_goal" | "update_goal", work
   };
 }
 
-export function registerGoalTools(server: McpServer, config: ServerConfig, workspaces: WorkspaceRegistry, goalStore: GoalStore): void {
+export function registerGoalTools(
+  server: McpServer,
+  config: ServerConfig,
+  workspaces: WorkspaceRegistry,
+  goalStore: GoalStore,
+  workSessions?: ReturnType<typeof createWorkSessionManager>,
+  connectionContext?: ConnectionContext,
+): void {
+  const denyRestrictedGoalMutation = (tool: "create_goal" | "update_goal") => {
+    if (
+      connectionContext?.authenticatedRole === "worker"
+      || connectionContext?.authenticatedRole === "peer"
+      || connectionContext?.authenticatedParticipant
+      || connectionContext?.participantAuthError
+      || connectionContext?.webuiAutomation
+      || connectionContext?.invocationReviewerCatalog
+    ) {
+      return { content: [textBlock(`Forbidden: ${tool} is not permitted for this connection role.`)], isError: true as const };
+    }
+    return undefined;
+  };
+
   registerAppTool(server, "get_goal", {
     title: "Get goal",
     description: "Retrieve the durable goal for an open workspace. Call after opening a workspace, after context compaction or resume, and before continuing long-running work. Returns null when no goal exists.",
@@ -45,6 +69,15 @@ export function registerGoalTools(server: McpServer, config: ServerConfig, works
     annotations: { readOnlyHint: true },
   }, async ({ workspaceId }) => {
     const startedAt = performance.now();
+    if (
+      connectionContext?.authenticatedRole === "peer"
+      || connectionContext?.authenticatedParticipant
+      || connectionContext?.participantAuthError
+    ) {
+      return { content: [textBlock("Forbidden: get_goal is not permitted for peer or participant connections.")], isError: true as const };
+    }
+    const bindingErr = assertWorkerWorkspaceBinding(connectionContext, workSessions, workspaceId);
+    if (bindingErr) return bindingErr;
     workspaces.getWorkspace(workspaceId);
     const goal = goalStore.getGoal(workspaceId);
     logToolCall(config, { tool: "get_goal", workspaceId, success: true, durationMs: Math.round(performance.now() - startedAt) });
@@ -62,6 +95,8 @@ export function registerGoalTools(server: McpServer, config: ServerConfig, works
     ...toolWidgetDescriptorMeta(config, "goal"),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   }, async ({ workspaceId, objective }) => {
+    const denied = denyRestrictedGoalMutation("create_goal");
+    if (denied) return denied;
     const startedAt = performance.now();
     workspaces.getWorkspace(workspaceId);
     const goal = goalStore.createGoal({ workspaceId, objective });
@@ -80,6 +115,8 @@ export function registerGoalTools(server: McpServer, config: ServerConfig, works
     ...toolWidgetDescriptorMeta(config, "goal"),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   }, async ({ workspaceId, status }) => {
+    const denied = denyRestrictedGoalMutation("update_goal");
+    if (denied) return denied;
     const startedAt = performance.now();
     workspaces.getWorkspace(workspaceId);
     const goal = goalStore.updateGoal({ workspaceId, status });

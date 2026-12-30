@@ -7,7 +7,7 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import { z } from "zod/v4";
 import type { BridgeConfig } from "../context.js";
 import { registerMutationAppTool } from "../app-tool.js";
-import { forbidden, isReviewer, reviewClaimContextId, requireWorkSessionRead } from "../shared.js";
+import { forbidden, isReviewer, livePrincipalId, reviewClaimContextId, requireWorkSessionRead } from "../shared.js";
 import { authorizeParticipantReviewTool } from "../review-participant-guard.js";
 import { authorizeParticipantOperation } from "../../participants/authorization-service.js";
 import { createReviewPacket } from "../../review-thread/review-packet.js";
@@ -198,6 +198,10 @@ export function registerHandoffLifecycleTools(server: McpServer, config: BridgeC
         }
         const reviewerContextId = handoffContextId(handoff.workSessionId);
         if (!reviewerContextId) return forbidden(config.principalRole, "submit_handoff_feedback");
+        const reviewerPrincipal = livePrincipalId(config);
+        if (config.connectionContext && !reviewerPrincipal) {
+          return forbidden(config.principalRole, "submit_handoff_feedback");
+        }
         if (handoff.revision !== expectedRevision) {
           return { content: [{ type: "text" as const, text: "Stale handoff revision." }], isError: true };
         }
@@ -205,7 +209,7 @@ export function registerHandoffLifecycleTools(server: McpServer, config: BridgeC
           sessionId: handoff.workSessionId,
           submissionId: handoff.submissionId,
           reviewerOwnerContextId: reviewerContextId,
-          reviewerPrincipalId: config.principalId ?? `role:${config.principalRole ?? "reviewer"}`,
+          reviewerPrincipalId: reviewerPrincipal ?? config.principalId ?? `role:${config.principalRole ?? "reviewer"}`,
           invocationOrigin: "authenticated_reviewer",
           diffSha256: handoff.diffSha256,
           reviewEpoch: handoff.reviewEpoch,
@@ -213,7 +217,7 @@ export function registerHandoffLifecycleTools(server: McpServer, config: BridgeC
           comments,
           requiredActions,
           allowedNextActions,
-          reviewerId: config.principalId ?? "handoff-reviewer",
+          reviewerId: reviewerPrincipal ?? config.principalId,
         });
         return {
           content: [{ type: "text" as const, text: `Handoff ${handoff.id} feedback recorded: ${verdict}.` }],

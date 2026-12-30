@@ -103,7 +103,7 @@ export async function admitWorkSessionForDispatch(
       const taskKind = input.taskKind ?? classifyWorkSessionTaskKind(task);
       const created = config.workSessions.create({
         workspaceSessionId,
-        submittedBy: input.submittedBy ?? "webui",
+        submittedBy: input.submittedBy ?? livePrincipalId(config) ?? (config.principalRole === "reviewer" ? "reviewer" : "client"),
         title: task.slice(0, 80),
         completionPolicy: effectiveCompletionPolicy,
         workflowMode: effectiveWorkflowMode,

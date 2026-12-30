@@ -56,7 +56,12 @@ import type { MutationReceiptStore } from "../mutation-receipts.js";
 import type { LiveWaiterRegistry } from "../acp-bridge.js";
 import type { Request, Response } from "express";
 import { readMcpToolSurface } from "../mcp/tool-names.js";
-import { fingerprintToolCatalog, TOOL_CATALOG_ACK_METHOD } from "../mcp/tool-catalog-handshake.js";
+import {
+  fingerprintToolCatalog,
+  TOOL_CATALOG_ACK_METHOD,
+  type HostConfirmedCatalog,
+  type ServerAdvertisedCatalog,
+} from "../mcp/tool-catalog-handshake.js";
 
 import type { McpHttpDeps } from "./request-context.js";
 import type { NativeSurfaceCapability } from "../native-surface/types.js";
@@ -67,6 +72,9 @@ export type CatalogRefreshPhase = "initialized" | "get_stream" | "request_retry"
 const modernEventBuses = new WeakMap<McpHttpDeps, InMemoryServerEventBus>();
 const modernCatalogs = new WeakMap<McpHttpDeps, Map<string, { sha256: string; toolCount: number }>>();
 const modernCatalogAcknowledgements = new WeakMap<McpHttpDeps, Map<string, boolean>>();
+const modernAdvertisedCatalogs = new WeakMap<McpHttpDeps, Map<string, ServerAdvertisedCatalog>>();
+const modernConfirmedCatalogs = new WeakMap<McpHttpDeps, Map<string, HostConfirmedCatalog>>();
+const modernClientCapabilities = new WeakMap<McpHttpDeps, Map<string, ConnectionContext["clientCapabilities"]>>();
 const modernNativeSurfaceCapabilities = new WeakMap<McpHttpDeps, Map<string, NativeSurfaceCapability>>();
 
 export function modernEventBus(deps: McpHttpDeps): InMemoryServerEventBus {
@@ -98,6 +106,33 @@ export function modernCatalogAcknowledgementMap(deps: McpHttpDeps): Map<string, 
     modernCatalogAcknowledgements.set(deps, acknowledgements);
   }
   return acknowledgements;
+}
+
+export function modernAdvertisedCatalogMap(deps: McpHttpDeps): Map<string, ServerAdvertisedCatalog> {
+  let map = modernAdvertisedCatalogs.get(deps);
+  if (!map) {
+    map = new Map();
+    modernAdvertisedCatalogs.set(deps, map);
+  }
+  return map;
+}
+
+export function modernConfirmedCatalogMap(deps: McpHttpDeps): Map<string, HostConfirmedCatalog> {
+  let map = modernConfirmedCatalogs.get(deps);
+  if (!map) {
+    map = new Map();
+    modernConfirmedCatalogs.set(deps, map);
+  }
+  return map;
+}
+
+export function modernClientCapabilitiesMap(deps: McpHttpDeps): Map<string, ConnectionContext["clientCapabilities"]> {
+  let map = modernClientCapabilities.get(deps);
+  if (!map) {
+    map = new Map();
+    modernClientCapabilities.set(deps, map);
+  }
+  return map;
 }
 
 export function modernNativeSurfaceCapabilityMap(deps: McpHttpDeps): Map<string, NativeSurfaceCapability> {

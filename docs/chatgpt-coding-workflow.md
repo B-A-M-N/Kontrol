@@ -104,41 +104,62 @@ Set `KONTROL_SKILLS=0` to hide skills from workspace output.
 
 ## Tool Names
 
-Kontrol exposes these tool names:
+Kontrol exposes structured inspection tools across every tool mode (`minimal`,
+`full`, and `codex`):
 
 - `open_workspace`
-- `read`
-- `write`
-- `edit`
-- `bash`
+- `read`, `grep`, `glob`, `ls`
+- `git_status`, `git_log`, `git_diff`, `git_show`
 
-By default, Kontrol also runs in `KONTROL_TOOL_MODE=minimal`, so dedicated
-`grep`, `glob`, and `ls` tools are hidden. Use `bash` with command-line tools
-such as `rg`, `find`, and `ls` for search and directory inspection.
+`read`, `grep`, `glob`, `ls`, and structured Git inspection are the preferred
+inspection interface across all modes.
 
-Use `KONTROL_TOOL_MODE=full` to restore dedicated search and directory tools.
+In `KONTROL_TOOL_MODE=minimal` (default) and `KONTROL_TOOL_MODE=full`, the
+mutation and execution surface exposes:
 
-The experimental Codex-style surface is enabled with
-`KONTROL_TOOL_MODE=codex`. It exposes:
+- `write`, `edit`
+- `bash`, `poll_process`, `exec_command`, `write_stdin`
 
-- `open_workspace`
-- `read`
+In `KONTROL_TOOL_MODE=codex`, the mutation and execution surface switches to:
+
 - `apply_patch`
-- `exec_command`
-- `write_stdin`
+- `exec_command`, `write_stdin`, `poll_process`
+
+Shell commands (`bash` / `exec_command`) are for builds, tests, package
+scripts, and operations that require a shell—never a workaround for missing
+structured inspection tools.
 
 Review and code-edit requests are handled directly through the opened workspace
-by the WebUI model. ACP delegation is optional bounded assistance: discover
-agents first, dispatch only a currently healthy dispatchable worker, and use the
-direct workspace as the fallback when assistance is unavailable. The WebUI
-remains the reviewer and approval authority. Ordinary non-Git directories are
-valid checkout workspaces; managed worktrees are the Git-only mode.
+by the active reviewer/host model. ACP delegation is optional bounded
+assistance: discover agents first, dispatch only a currently healthy
+dispatchable worker, and use the direct workspace as the fallback when
+assistance is unavailable. The authenticated designated reviewer retains review
+and approval authority independently of the presentation transport (native MCP
+events, WebUI, or supported external review adapters). Ordinary non-Git
+directories are valid checkout workspaces; managed worktrees are the Git-only
+mode.
 
-In this mode, the structured read-only tools `read`, `grep`, `glob`, and `ls`
-remain available for inspection. `exec_command` returns a process session ID
-when a command is still running after its yield window. Use `write_stdin` to
-poll it, send input, resize a PTY, or send Ctrl-C. Set `tty: true` only for
-commands that need a terminal.
+Supervised mission admission (`begin_supervised_work` or `submit_to_coding_agent`
+with `missionContract`) requires a host-confirmed catalog for the current
+connection generation that includes the complete `supervised_mission_control`
+surface (`begin_supervised_work`, `inspect_supervised_work`,
+`run_mission_verification`, `continue_supervised_work`,
+`approve_supervised_work`, `record_mission_outcome_observation`). Capped hosts
+(such as 55-tool surfaces) retain ordinary delegated coding and direct-audit
+workflows while mission admission fails closed.
+
+Direct audits (`begin_direct_audit` -> structured inspection ->
+`update_audit_coverage` -> `complete_direct_audit`) bind an immutable
+server-captured workspace baseline at creation, stamp live source revisions on
+observed inspection events, require an explicit `findings` array (`[]` when no
+defects were found), and require independent passing verification receipts for
+any finding marked `FIXED`.
+
+In Codex mode (`KONTROL_TOOL_MODE=codex`), the structured read-only tools
+`read`, `grep`, `glob`, `ls`, and Git inspection remain available. `exec_command`
+returns a process session ID when a command is still running after its yield
+window. Use `write_stdin` to poll it, send input, resize a PTY, or send Ctrl-C.
+Set `tty: true` only for commands that need a terminal.
 
 ## Direct, Delegated, and Review-Bound Work
 
