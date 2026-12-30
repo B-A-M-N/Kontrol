@@ -15,33 +15,17 @@ import { validateFeedbackPreflight } from "./feedback-validation.js";
 import { assertFeedbackCommitAuthority } from "./direct-audit-approval.js";
 import { requireCurrentReviewClaim } from "./review-claim-authority.js";
 import { WorkflowError, type ProvideFeedbackInput, type ProvideFeedbackResult, type ReviewWorkflowDeps } from "./types.js";
-import { buildBeforeCommitPayload, projectFeedbackResponse } from "./feedback-response-projection.js";
+import { buildBeforeCommitPayload, buildFeedbackEventPayload, buildTerminalFeedbackEventPayload, projectFeedbackResponse } from "./feedback-response-projection.js";
 import { approvalLeaseBlock, withWorkspaceBoundary } from "./workspace-boundary.js";
 
 export function createFeedbackService(deps: ReviewWorkflowDeps) {
   const {
-    workSessions,
-    eventStore,
-    continuationManager,
-    agentRegistry,
-    db,
-    workspaces,
-    missionLedger,
-    dispatchOutbox,
-    reviewRoutes,
-    reviewBrowserJobs,
-    onBrowserTargetsSettled,
+    workSessions, eventStore, continuationManager, agentRegistry, db, workspaces,
+    missionLedger, dispatchOutbox, reviewRoutes, reviewBrowserJobs, onBrowserTargetsSettled,
   } = deps;
 
   async function provideFeedbackInner(input: ProvideFeedbackInput): Promise<ProvideFeedbackResult> {
-    const {
-      session,
-      currentPending,
-      approvalLeaseRoot,
-      approvalCoverage,
-      resolvedAllowed,
-      nextStatus,
-    } = await validateFeedbackPreflight(deps, input);
+    const { session, currentPending, approvalLeaseRoot, approvalCoverage, resolvedAllowed, nextStatus } = await validateFeedbackPreflight(deps, input);
 
     const publishQueue: EventStoreEvent[] = [];
     const appendWorkflowEvent = (event: Parameters<typeof eventStore.appendEvent>[0]) => {
@@ -144,38 +128,23 @@ export function createFeedbackService(deps: ReviewWorkflowDeps) {
       const feedbackEvent = appendWorkflowEvent({
         type: "review.feedback.provided",
         sessionId: input.sessionId,
-        payload: {
+        payload: buildFeedbackEventPayload(input, {
           feedbackId: feedback.id,
-          submissionId: input.submissionId,
           reviewedDiffHash: currentPending.diffSha256,
-          verdict: input.verdict,
-          comments: input.comments,
-          requiredActions: input.requiredActions,
           allowedNextActions: resolvedAllowed,
-          reviewerId: effectiveReviewerId,
-          invocationOrigin: input.invocationOrigin,
-          ...(input.reviewerPrincipalId ? { reviewerPrincipalId: input.reviewerPrincipalId } : {}),
-          ...(input.reviewerOwnerContextId ? { reviewerOwnerContextId: input.reviewerOwnerContextId } : {}),
-          ...(input.actorKind ? { actorKind: input.actorKind } : {}),
-          ...(acceptedCoveragePaths.length > 0
-            ? { acceptedIncompleteCoverage: true, uncoveredPaths: acceptedCoveragePaths }
-            : {}),
-        },
+          effectiveReviewerId,
+          acceptedCoveragePaths,
+        }),
       });
 
       if (input.verdict !== "changes_requested") {
-        const terminalEvent = input.verdict === "approve" ? "agent.run.approved" : "agent.run.rejected";
         appendWorkflowEvent({
-          type: terminalEvent,
+          type: input.verdict === "approve" ? "agent.run.approved" : "agent.run.rejected",
           sessionId: input.sessionId,
-          payload: {
+          payload: buildTerminalFeedbackEventPayload(input, {
             runId: correlatedRun?.runId,
-            verdict: input.verdict,
-            invocationOrigin: input.invocationOrigin,
-            ...(effectiveReviewerId ? { reviewerId: effectiveReviewerId } : {}),
-            ...(input.reviewerPrincipalId ? { reviewerPrincipalId: input.reviewerPrincipalId } : {}),
-            ...(input.actorKind ? { actorKind: input.actorKind } : {}),
-          },
+            effectiveReviewerId,
+          }),
         });
         const completedAtIso = new Date().toISOString();
         enqueueExternalWorkflowEvent(db.sqlite, {

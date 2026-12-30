@@ -48,6 +48,49 @@ export function buildBeforeCommitPayload(input: {
   };
 }
 
+export function buildFeedbackEventPayload(
+  input: ProvideFeedbackInput,
+  extra: {
+    feedbackId: string;
+    reviewedDiffHash: string;
+    allowedNextActions?: string[];
+    effectiveReviewerId?: string;
+    acceptedCoveragePaths: string[];
+  },
+): Record<string, unknown> {
+  return {
+    feedbackId: extra.feedbackId,
+    submissionId: input.submissionId,
+    reviewedDiffHash: extra.reviewedDiffHash,
+    verdict: input.verdict,
+    comments: input.comments,
+    requiredActions: input.requiredActions,
+    allowedNextActions: extra.allowedNextActions,
+    reviewerId: extra.effectiveReviewerId,
+    invocationOrigin: input.invocationOrigin,
+    ...(input.reviewerPrincipalId ? { reviewerPrincipalId: input.reviewerPrincipalId } : {}),
+    ...(input.reviewerOwnerContextId ? { reviewerOwnerContextId: input.reviewerOwnerContextId } : {}),
+    ...(input.actorKind ? { actorKind: input.actorKind } : {}),
+    ...(extra.acceptedCoveragePaths.length > 0
+      ? { acceptedIncompleteCoverage: true, uncoveredPaths: extra.acceptedCoveragePaths }
+      : {}),
+  };
+}
+
+export function buildTerminalFeedbackEventPayload(
+  input: ProvideFeedbackInput,
+  extra: { runId?: string; effectiveReviewerId?: string },
+): Record<string, unknown> {
+  return {
+    runId: extra.runId,
+    verdict: input.verdict,
+    invocationOrigin: input.invocationOrigin,
+    ...(extra.effectiveReviewerId ? { reviewerId: extra.effectiveReviewerId } : {}),
+    ...(input.reviewerPrincipalId ? { reviewerPrincipalId: input.reviewerPrincipalId } : {}),
+    ...(input.actorKind ? { actorKind: input.actorKind } : {}),
+  };
+}
+
 export function projectFeedbackResponse(
   input: Pick<ProvideFeedbackInput, "verdict" | "submissionId"> & { status: string },
   result: CommittedFeedbackTxState,

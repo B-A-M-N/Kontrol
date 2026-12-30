@@ -366,7 +366,7 @@ async function main() {
   execFileSync("git", ["init", "-q"], { cwd: repoDir });
   writeFileSync(join(repoDir, "feature.ts"), "export const version = 0;\n", "utf8");
   execFileSync("git", ["add", "."], { cwd: repoDir });
-  execFileSync("git", ["-c", "user.name=Kontrol", "-c", "user.email=kontrol@local", "commit", "-q", "-m", "initial"], { cwd: repoDir });
+  execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Kontrol", "-c", "user.email=kontrol@local", "commit", "-q", "-m", "initial"], { cwd: repoDir });
 
   // Enable isolated qualification profile + loopback HTTP toggle (scoped to this process)
   const prevProfile = process.env.KONTROL_QUALIFICATION_PROFILE;

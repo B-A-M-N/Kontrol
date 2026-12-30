@@ -347,7 +347,7 @@ async function main() {
   execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore" });
   writeFileSync(join(repoDir, "feature.ts"), "export const version = 0;\n", "utf8");
   execFileSync("git", ["add", "feature.ts"], { cwd: repoDir, stdio: "ignore" });
-  execFileSync("git", ["-c", "user.name=Kontrol", "-c", "user.email=kontrol@local", "commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "user.name=Kontrol", "-c", "user.email=kontrol@local", "commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
 
   const prevProfile = process.env.KONTROL_QUALIFICATION_PROFILE;
   const prevLoopback = process.env.KONTROL_MCP_EVENTS_ALLOW_LOOPBACK_HTTP;
